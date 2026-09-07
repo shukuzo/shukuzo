@@ -1,0 +1,331 @@
+# plainstyle:begin  The Clippy configuration of PlainStyle, replaced by `plainstyle update`.
+
+# Budgets. Each number is stated in the "Budgets" chapter.
+array-size-threshold = 16384
+enum-variant-size-threshold = 64
+large-error-threshold = 49
+max-fn-params-bools = 0
+max-struct-bools = 3
+min-ident-chars-threshold = 1
+pass-by-value-size-limit = 16
+stack-size-threshold = 65536
+too-many-arguments-threshold = 7
+too-many-lines-threshold = 70
+trivial-copy-size-limit = 16
+
+# Switches.
+allowed-idents-below-min-chars = ["A", "E", "F", "K", "N", "R", "T", "V", "W"]
+avoid-breaking-exported-api = false
+check-inconsistent-struct-field-initializers = true
+disallowed-names = ["acc", "bar", "baz", "foo", "obj", "res", "ret", "temp", "tmp", "val"]
+inherent-impl-lint-scope = "crate"
+upper-case-acronyms-aggressive = true
+
+# What test code may do that production code may not.
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+
+# Macros outside the closed list of the "Macros" chapter.
+disallowed-macros = [
+    { path = "core::column", reason = "MACRO-1: a source position is not program data" },
+    { path = "core::debug_assert", reason = "PANIC-7: a check worth making is worth making in every profile" },
+    { path = "core::debug_assert_eq", reason = "PANIC-7: a check worth making is worth making in every profile" },
+    { path = "core::debug_assert_ne", reason = "PANIC-7: a check worth making is worth making in every profile" },
+    { path = "core::env", reason = "RES-1: the build must not read ambient state" },
+    { path = "core::file", reason = "MACRO-1: a source position is not program data" },
+    { path = "core::include", reason = "MACRO-1: textual inclusion is a preprocessor" },
+    { path = "core::line", reason = "MACRO-1: a source position is not program data" },
+    { path = "core::module_path", reason = "MACRO-1: a source position is not program data" },
+    { path = "core::option_env", reason = "RES-1: the build must not read ambient state" },
+    { path = "core::ptr::addr_of", reason = "UNSAFE-7: write `&raw const place`" },
+    { path = "core::ptr::addr_of_mut", reason = "UNSAFE-7: write `&raw mut place`" },
+    { path = "std::thread_local", reason = "ASYNC-10: thread-local state is ambient state" },
+]
+
+disallowed-methods = [
+    # One spelling per conversion: the target type is named.
+    { path = "alloc::borrow::ToOwned::to_owned", reason = "OPS-3: name the target type: String::from, Vec::from, T::clone" },
+    { path = "alloc::string::ToString::to_string", reason = "OPS-3: render with Display into a sink, or name the target: String::from" },
+    { path = "core::convert::Into::into", reason = "OPS-3: name the target type: T::from(value)" },
+    { path = "core::convert::TryInto::try_into", reason = "OPS-3: name the target type: T::try_from(value)" },
+    { path = "slice::to_vec", reason = "OPS-3: name the target type: Vec::from" },
+
+    # One spelling per control-flow shape.
+    { path = "bool::then", reason = "FLOW-11: write the if expression" },
+    { path = "bool::then_some", reason = "FLOW-11: write the if expression" },
+    { path = "core::iter::Iterator::for_each", reason = "ITER-1: side effects belong in a for loop" },
+    { path = "core::iter::Iterator::inspect", reason = "ITER-1: side effects belong in a for loop" },
+    { path = "core::iter::Iterator::reduce", reason = "ITER-1: write the loop and name the accumulator" },
+    { path = "core::iter::Iterator::scan", reason = "ITER-1: write the loop and name the state" },
+    { path = "core::iter::Iterator::try_fold", reason = "ITER-1: write the loop and use `?`" },
+    { path = "core::iter::Iterator::try_for_each", reason = "ITER-1: write the loop and use `?`" },
+    { path = "core::option::Option::map_or", reason = "FLOW-6: write map(..).unwrap_or(..) or a match" },
+    { path = "core::option::Option::map_or_else", reason = "FLOW-6: write a match" },
+    { path = "core::option::Option::ok_or_else", reason = "FLOW-2: use ok_or for an error that costs nothing to build, or let-else" },
+    { path = "core::option::Option::unwrap_or_default", reason = "OPS-7: name the default value: unwrap_or(T::ZERO)" },
+    { path = "core::option::Option::unwrap_or_else", reason = "FLOW-6: write a match" },
+    { path = "core::result::Result::map_or", reason = "FLOW-6: write a match" },
+    { path = "core::result::Result::map_or_else", reason = "FLOW-6: write a match" },
+    { path = "core::result::Result::unwrap_or_default", reason = "OPS-7: write a match" },
+    { path = "core::result::Result::unwrap_or_else", reason = "FLOW-6: write a match" },
+    { path = "alloc::collections::btree_map::Entry::or_default", reason = "OPS-7: name the value: or_insert(T::EMPTY)" },
+    { path = "alloc::collections::btree_map::Entry::or_insert_with", reason = "COLL-5: name the value: or_insert(value)" },
+    { path = "alloc::collections::btree_map::Entry::or_insert_with_key", reason = "COLL-5: write a match on the entry" },
+    { path = "alloc::collections::btree_map::Entry::and_modify", reason = "COLL-5: write a match on the entry" },
+
+    # Ambient authority: reached only at the composition root.
+    { path = "std::env::args", reason = "CLI-2: panics on non-Unicode arguments, and the environment is a parameter: read args_os in main" },
+    { path = "std::env::args_os", reason = "CLI-2: the environment is a parameter; read it in main" },
+    { path = "std::env::current_dir", reason = "RES-1: the environment is a parameter; read it in main" },
+    { path = "std::env::current_exe", reason = "RES-1: the environment is a parameter; read it in main" },
+    { path = "std::env::home_dir", reason = "RES-1: the environment is a parameter; read it in main" },
+    { path = "std::env::remove_var", reason = "RES-1: the environment is not written" },
+    { path = "std::env::set_current_dir", reason = "RES-1: the environment is not written" },
+    { path = "std::env::set_var", reason = "RES-1: the environment is not written" },
+    { path = "std::env::temp_dir", reason = "RES-1: the environment is a parameter; read it in main" },
+    { path = "std::env::var", reason = "CLI-9: the environment is a parameter; read it in main" },
+    { path = "std::env::var_os", reason = "CLI-9: the environment is a parameter; read it in main" },
+    { path = "std::env::vars", reason = "CLI-9: panics on non-Unicode values, and the environment is a parameter: read vars_os in main" },
+    { path = "std::env::vars_os", reason = "CLI-9: the environment is a parameter; read it in main" },
+    { path = "std::fs::read", reason = "IO-3: an unbounded read: open the file, then read through take(limit)" },
+    { path = "std::fs::read_to_string", reason = "IO-3: an unbounded read: open the file, then read through take(limit)" },
+    { path = "std::hash::RandomState::new", reason = "RES-4: entropy is read in main" },
+    { path = "std::io::read_to_string", reason = "IO-3: an unbounded read: read through take(limit)" },
+    { path = "std::io::stderr", reason = "CLI-5: output is a parameter; main passes the handle" },
+    { path = "std::io::stdin", reason = "CLI-5: input is a parameter; main passes the handle" },
+    { path = "std::io::stdout", reason = "CLI-5: output is a parameter; main passes the handle" },
+    { path = "std::panic::catch_unwind", reason = "PANIC-6: a panic is a bug: only a binary catches one, at the boundary of one request or task, under #[expect]" },
+    { path = "std::panic::resume_unwind", reason = "PANIC-6: a panic is not a way to return" },
+    { path = "std::panic::set_hook", reason = "PANIC-6: process-global state belongs to main" },
+    { path = "std::panic::take_hook", reason = "PANIC-6: process-global state belongs to main" },
+    { path = "std::process::abort", reason = "CLI-7: return an error to main" },
+    { path = "std::process::exit", reason = "CLI-7: return the code from main, so that destructors run" },
+    { path = "std::process::id", reason = "RES-1: the environment is a parameter; read it in main" },
+    { path = "std::sync::mpsc::channel", reason = "CONC-4: an unbounded queue hides overload; use sync_channel(bound)" },
+    { path = "std::thread::Scope::spawn", reason = "CONC-1: panics if the thread cannot be created; use Builder::spawn_scoped" },
+    { path = "std::thread::available_parallelism", reason = "CONC-3: the environment is a parameter; read it in main" },
+    { path = "std::thread::sleep", reason = "CONC-13: waiting reads the clock; take a deadline, or wait in main" },
+    { path = "std::thread::spawn", reason = "CONC-1: detached and panics on failure; use thread::scope with Builder::spawn_scoped" },
+    { path = "std::thread::Builder::spawn", reason = "CONC-1: a detached thread has no owner; use thread::scope with Builder::spawn_scoped" },
+    { path = "std::time::Instant::elapsed", reason = "RES-3: time is a parameter; read the clock in main" },
+    { path = "std::time::Instant::now", reason = "RES-3: time is a parameter; read the clock in main" },
+    { path = "std::time::SystemTime::elapsed", reason = "RES-3: time is a parameter; read the clock in main" },
+    { path = "std::time::SystemTime::now", reason = "RES-3: time is a parameter; read the clock in main" },
+
+    # Reflection and leaks.
+    { path = "alloc::boxed::Box::leak", reason = "DROP-9: leaking is banned outside an unsafe crate" },
+    { path = "alloc::string::String::leak", reason = "DROP-9: leaking is banned outside an unsafe crate" },
+    { path = "alloc::vec::Vec::leak", reason = "DROP-9: leaking is banned outside an unsafe crate" },
+    { path = "core::any::type_name", reason = "MACRO-4: behavior never depends on the spelling of a name" },
+    { path = "core::any::type_name_of_val", reason = "MACRO-4: behavior never depends on the spelling of a name" },
+    { path = "core::mem::transmute", reason = "UNSAFE-7: use the specific conversion: from_le_bytes, to_bits, pointer::cast" },
+    { path = "core::mem::zeroed", reason = "UNINIT-3: construct the value explicitly" },
+
+    # Stable sorts allocate.
+    { path = "slice::sort", reason = "COLL-10: stable sort allocates; use sort_unstable" },
+    { path = "slice::sort_by", reason = "COLL-10: stable sort allocates; use sort_unstable_by" },
+    { path = "slice::sort_by_cached_key", reason = "COLL-10: allocates; use sort_unstable_by_key" },
+    { path = "slice::sort_by_key", reason = "COLL-10: stable sort allocates; use sort_unstable_by_key" },
+
+    # Standard-library functions that panic on a runtime argument. Each has a
+    # total sibling, named in its reason.
+    { path = "slice::chunks", reason = "PANIC-3: panics on a zero size; use as_chunks::<N>() or a NonZero size" },
+    { path = "slice::chunks_exact", reason = "PANIC-3: panics on a zero size; use as_chunks::<N>() or a NonZero size" },
+    { path = "slice::chunks_exact_mut", reason = "PANIC-3: panics on a zero size; use as_chunks_mut::<N>() or a NonZero size" },
+    { path = "slice::chunks_mut", reason = "PANIC-3: panics on a zero size; use as_chunks_mut::<N>() or a NonZero size" },
+    { path = "slice::clone_from_slice", reason = "INDEX-8: panics on unequal lengths; cut both sides to one length first" },
+    { path = "slice::copy_from_slice", reason = "INDEX-8: panics on unequal lengths; assign arrays, or cut both sides to one length first" },
+    { path = "slice::copy_within", reason = "INDEX-8: panics on an out-of-range source or destination" },
+    { path = "slice::rchunks", reason = "PANIC-3: panics on a zero size; use as_rchunks::<N>() or a NonZero size" },
+    { path = "slice::rchunks_exact", reason = "PANIC-3: panics on a zero size; use as_rchunks::<N>() or a NonZero size" },
+    { path = "slice::rotate_left", reason = "PANIC-3: panics when the distance exceeds the length" },
+    { path = "slice::rotate_right", reason = "PANIC-3: panics when the distance exceeds the length" },
+    { path = "slice::select_nth_unstable", reason = "PANIC-3: panics on an out-of-range index" },
+    { path = "slice::split_at", reason = "PANIC-3: panics past the end; use split_at_checked" },
+    { path = "slice::split_at_mut", reason = "PANIC-3: panics past the end; use split_at_mut_checked" },
+    { path = "slice::swap", reason = "PANIC-3: panics on an out-of-range index; use get_disjoint_mut" },
+    { path = "slice::swap_with_slice", reason = "INDEX-8: panics on unequal lengths" },
+    { path = "slice::windows", reason = "PANIC-3: panics on a zero size; use array_windows::<N>() or a NonZero size" },
+    { path = "str::split_at", reason = "TEXT-3: panics off a character boundary; use split_at_checked" },
+    { path = "str::split_at_mut", reason = "PANIC-3: panics off a character boundary; use split_at_mut_checked" },
+    { path = "alloc::string::String::drain", reason = "PANIC-3: panics on an out-of-range or off-boundary range" },
+    { path = "alloc::string::String::insert", reason = "PANIC-3: panics on an out-of-range or off-boundary index" },
+    { path = "alloc::string::String::insert_str", reason = "PANIC-3: panics on an out-of-range or off-boundary index" },
+    { path = "alloc::string::String::remove", reason = "PANIC-3: panics on an out-of-range or off-boundary index" },
+    { path = "alloc::string::String::replace_range", reason = "PANIC-3: panics on an out-of-range or off-boundary range" },
+    { path = "alloc::string::String::split_off", reason = "PANIC-3: panics on an out-of-range or off-boundary index" },
+    { path = "alloc::string::String::truncate", reason = "PANIC-3: panics off a character boundary" },
+    { path = "alloc::vec::Vec::drain", reason = "PANIC-3: panics on an out-of-range range" },
+    { path = "alloc::vec::Vec::extend_from_within", reason = "PANIC-3: panics on an out-of-range range" },
+    { path = "alloc::vec::Vec::insert", reason = "PANIC-3: panics on an out-of-range index" },
+    { path = "alloc::vec::Vec::remove", reason = "PANIC-3: panics on an out-of-range index" },
+    { path = "alloc::vec::Vec::splice", reason = "PANIC-3: panics on an out-of-range range" },
+    { path = "alloc::vec::Vec::split_off", reason = "PANIC-3: panics on an out-of-range index" },
+    { path = "alloc::vec::Vec::swap_remove", reason = "PANIC-3: panics on an out-of-range index" },
+    { path = "alloc::collections::vec_deque::VecDeque::drain", reason = "PANIC-3: panics on an out-of-range range" },
+    { path = "alloc::collections::vec_deque::VecDeque::insert", reason = "PANIC-3: panics on an out-of-range index" },
+    { path = "alloc::collections::vec_deque::VecDeque::range", reason = "COLL-3: panics on an out-of-range range" },
+    { path = "alloc::collections::vec_deque::VecDeque::split_off", reason = "PANIC-3: panics on an out-of-range index" },
+    { path = "alloc::collections::vec_deque::VecDeque::swap", reason = "PANIC-3: panics on an out-of-range index" },
+    { path = "core::time::Duration::from_secs_f32", reason = "ARITH-12: panics on a negative, non-finite or too-large value; use try_from_secs_f32" },
+    { path = "core::time::Duration::from_secs_f64", reason = "ARITH-12: panics on a negative, non-finite or too-large value; use try_from_secs_f64" },
+    { path = "core::time::Duration::mul_f32", reason = "ARITH-12: panics on a negative, non-finite or too-large result" },
+    { path = "core::time::Duration::mul_f64", reason = "ARITH-12: panics on a negative, non-finite or too-large result" },
+    { path = "core::time::Duration::div_f32", reason = "ARITH-12: panics on a negative, non-finite or too-large result" },
+    { path = "core::time::Duration::div_f64", reason = "ARITH-12: panics on a negative, non-finite or too-large result" },
+    { path = "i8::ilog", reason = "PANIC-3: panics on a value below one or a base below two; use checked_ilog" },
+    { path = "i8::ilog2", reason = "PANIC-3: panics on a value below one; use checked_ilog2" },
+    { path = "i8::ilog10", reason = "PANIC-3: panics on a value below one; use checked_ilog10" },
+    { path = "i8::div_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_div_euclid" },
+    { path = "i8::rem_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_rem_euclid" },
+    { path = "i16::ilog", reason = "PANIC-3: panics on a value below one or a base below two; use checked_ilog" },
+    { path = "i16::ilog2", reason = "PANIC-3: panics on a value below one; use checked_ilog2" },
+    { path = "i16::ilog10", reason = "PANIC-3: panics on a value below one; use checked_ilog10" },
+    { path = "i16::div_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_div_euclid" },
+    { path = "i16::rem_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_rem_euclid" },
+    { path = "i32::ilog", reason = "PANIC-3: panics on a value below one or a base below two; use checked_ilog" },
+    { path = "i32::ilog2", reason = "PANIC-3: panics on a value below one; use checked_ilog2" },
+    { path = "i32::ilog10", reason = "PANIC-3: panics on a value below one; use checked_ilog10" },
+    { path = "i32::div_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_div_euclid" },
+    { path = "i32::rem_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_rem_euclid" },
+    { path = "i64::ilog", reason = "PANIC-3: panics on a value below one or a base below two; use checked_ilog" },
+    { path = "i64::ilog2", reason = "PANIC-3: panics on a value below one; use checked_ilog2" },
+    { path = "i64::ilog10", reason = "PANIC-3: panics on a value below one; use checked_ilog10" },
+    { path = "i64::div_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_div_euclid" },
+    { path = "i64::rem_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_rem_euclid" },
+    { path = "i128::ilog", reason = "PANIC-3: panics on a value below one or a base below two; use checked_ilog" },
+    { path = "i128::ilog2", reason = "PANIC-3: panics on a value below one; use checked_ilog2" },
+    { path = "i128::ilog10", reason = "PANIC-3: panics on a value below one; use checked_ilog10" },
+    { path = "i128::div_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_div_euclid" },
+    { path = "i128::rem_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_rem_euclid" },
+    { path = "isize::ilog", reason = "PANIC-3: panics on a value below one or a base below two; use checked_ilog" },
+    { path = "isize::ilog2", reason = "PANIC-3: panics on a value below one; use checked_ilog2" },
+    { path = "isize::ilog10", reason = "PANIC-3: panics on a value below one; use checked_ilog10" },
+    { path = "isize::div_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_div_euclid" },
+    { path = "isize::rem_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_rem_euclid" },
+    { path = "u8::ilog", reason = "PANIC-3: panics on a value below one or a base below two; use checked_ilog" },
+    { path = "u8::ilog2", reason = "PANIC-3: panics on a value below one; use checked_ilog2" },
+    { path = "u8::ilog10", reason = "PANIC-3: panics on a value below one; use checked_ilog10" },
+    { path = "u8::div_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_div_euclid" },
+    { path = "u8::rem_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_rem_euclid" },
+    { path = "u16::ilog", reason = "PANIC-3: panics on a value below one or a base below two; use checked_ilog" },
+    { path = "u16::ilog2", reason = "PANIC-3: panics on a value below one; use checked_ilog2" },
+    { path = "u16::ilog10", reason = "PANIC-3: panics on a value below one; use checked_ilog10" },
+    { path = "u16::div_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_div_euclid" },
+    { path = "u16::rem_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_rem_euclid" },
+    { path = "u32::ilog", reason = "PANIC-3: panics on a value below one or a base below two; use checked_ilog" },
+    { path = "u32::ilog2", reason = "PANIC-3: panics on a value below one; use checked_ilog2" },
+    { path = "u32::ilog10", reason = "PANIC-3: panics on a value below one; use checked_ilog10" },
+    { path = "u32::div_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_div_euclid" },
+    { path = "u32::rem_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_rem_euclid" },
+    { path = "u64::ilog", reason = "PANIC-3: panics on a value below one or a base below two; use checked_ilog" },
+    { path = "u64::ilog2", reason = "PANIC-3: panics on a value below one; use checked_ilog2" },
+    { path = "u64::ilog10", reason = "PANIC-3: panics on a value below one; use checked_ilog10" },
+    { path = "u64::div_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_div_euclid" },
+    { path = "u64::rem_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_rem_euclid" },
+    { path = "u128::ilog", reason = "PANIC-3: panics on a value below one or a base below two; use checked_ilog" },
+    { path = "u128::ilog2", reason = "PANIC-3: panics on a value below one; use checked_ilog2" },
+    { path = "u128::ilog10", reason = "PANIC-3: panics on a value below one; use checked_ilog10" },
+    { path = "u128::div_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_div_euclid" },
+    { path = "u128::rem_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_rem_euclid" },
+    { path = "usize::ilog", reason = "PANIC-3: panics on a value below one or a base below two; use checked_ilog" },
+    { path = "usize::ilog2", reason = "PANIC-3: panics on a value below one; use checked_ilog2" },
+    { path = "usize::ilog10", reason = "PANIC-3: panics on a value below one; use checked_ilog10" },
+    { path = "usize::div_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_div_euclid" },
+    { path = "usize::rem_euclid", reason = "ARITH-4: panics on overflow or a zero argument; use checked_rem_euclid" },
+    # Text: the Unicode-aware forms. The ASCII form is the default; the Unicode form states its reason.
+    { path = "char::is_alphabetic", reason = "TEXT-8: Unicode-aware: write is_ascii_alphabetic, or state why the domain is Unicode text" },
+    { path = "char::is_alphanumeric", reason = "TEXT-8: Unicode-aware: write is_ascii_alphanumeric, or state why the domain is Unicode text" },
+    { path = "char::is_lowercase", reason = "TEXT-8: Unicode-aware: write is_ascii_lowercase, or state why the domain is Unicode text" },
+    { path = "char::is_numeric", reason = "TEXT-8: Unicode-aware: write is_ascii_digit, or state why the domain is Unicode text" },
+    { path = "char::is_uppercase", reason = "TEXT-8: Unicode-aware: write is_ascii_uppercase, or state why the domain is Unicode text" },
+    { path = "char::is_whitespace", reason = "TEXT-8: Unicode-aware: write is_ascii_whitespace, or state why the domain is Unicode text" },
+    { path = "char::to_lowercase", reason = "TEXT-8: Unicode-aware: write to_ascii_lowercase, or state why the domain is Unicode text" },
+    { path = "char::to_uppercase", reason = "TEXT-8: Unicode-aware: write to_ascii_uppercase, or state why the domain is Unicode text" },
+    { path = "str::split_whitespace", reason = "TEXT-8: Unicode-aware: write split_ascii_whitespace, or state why the domain is Unicode text" },
+    { path = "str::to_lowercase", reason = "TEXT-8: Unicode-aware and allocates: write to_ascii_lowercase, or state why the domain is Unicode text" },
+    { path = "str::to_uppercase", reason = "TEXT-8: Unicode-aware and allocates: write to_ascii_uppercase, or state why the domain is Unicode text" },
+    { path = "str::trim", reason = "TEXT-8: Unicode-aware: write trim_ascii, or state why the domain is Unicode text" },
+    { path = "str::trim_end", reason = "TEXT-8: Unicode-aware: write trim_ascii_end, or state why the domain is Unicode text" },
+    { path = "str::trim_start", reason = "TEXT-8: Unicode-aware: write trim_ascii_start, or state why the domain is Unicode text" },
+    # Lossy conversions: output for a person only.
+    { path = "alloc::string::String::from_utf8_lossy", reason = "TEXT-1: replaces invalid bytes without a word: use from_utf8 and name the error, or state that the text is only shown" },
+    { path = "std::ffi::OsStr::to_string_lossy", reason = "TEXT-11: replaces what is not Unicode: use to_str and name the error, or state that the text is only shown" },
+    { path = "std::path::Path::to_string_lossy", reason = "TEXT-11: replaces what is not Unicode: use to_str and name the error, or state that the text is only shown" },
+    # More functions that panic on a runtime argument.
+    { path = "alloc::collections::btree_map::BTreeMap::range", reason = "COLL-3: panics when the lower bound is above the upper bound" },
+    { path = "alloc::collections::btree_map::BTreeMap::range_mut", reason = "COLL-3: panics when the lower bound is above the upper bound" },
+    { path = "alloc::collections::btree_set::BTreeSet::range", reason = "COLL-3: panics when the lower bound is above the upper bound" },
+    { path = "core::time::Duration::new", reason = "ARITH-12: panics when the nanoseconds carry past the largest second count; use from_secs, from_millis, from_micros or from_nanos" },
+    { path = "std::time::Instant::duration_since", reason = "ARITH-12: saturates today and is documented as free to panic; use checked_duration_since or saturating_duration_since" },
+    { path = "std::collections::hash_map::Entry::or_default", reason = "OPS-7: name the value: or_insert(T::EMPTY)" },
+    { path = "std::collections::hash_map::Entry::or_insert_with", reason = "COLL-5: name the value: or_insert(value)" },
+    { path = "std::collections::hash_map::Entry::or_insert_with_key", reason = "COLL-5: write a match on the entry" },
+    { path = "std::collections::hash_map::Entry::and_modify", reason = "COLL-5: write a match on the entry" },
+    # A hash container names a hasher that reads no entropy.
+    { path = "std::collections::HashMap::new", reason = "COLL-2: name the hasher: with_hasher(BuildHasherDefault::new())" },
+    { path = "std::collections::HashMap::with_capacity", reason = "COLL-2: name the hasher: with_hasher(BuildHasherDefault::new())" },
+    { path = "std::collections::HashSet::new", reason = "COLL-2: name the hasher: with_hasher(BuildHasherDefault::new())" },
+    { path = "std::collections::HashSet::with_capacity", reason = "COLL-2: name the hasher: with_hasher(BuildHasherDefault::new())" },
+    # Optimizer barriers.
+    { path = "core::hint::black_box", reason = "PERF-7: belongs to a benchmark, which states why the value must stay opaque" },
+
+    # Relaxed float arithmetic: Zig's @setFloatMode(.optimized), one operation at a time.
+    { path = "f32::algebraic_add", reason = "PERF-8: relaxed float arithmetic needs a measurement and a strict twin" },
+    { path = "f32::algebraic_sub", reason = "PERF-8: relaxed float arithmetic needs a measurement and a strict twin" },
+    { path = "f32::algebraic_mul", reason = "PERF-8: relaxed float arithmetic needs a measurement and a strict twin" },
+    { path = "f32::algebraic_div", reason = "PERF-8: relaxed float arithmetic needs a measurement and a strict twin" },
+    { path = "f32::algebraic_rem", reason = "PERF-8: relaxed float arithmetic needs a measurement and a strict twin" },
+    { path = "f64::algebraic_add", reason = "PERF-8: relaxed float arithmetic needs a measurement and a strict twin" },
+    { path = "f64::algebraic_sub", reason = "PERF-8: relaxed float arithmetic needs a measurement and a strict twin" },
+    { path = "f64::algebraic_mul", reason = "PERF-8: relaxed float arithmetic needs a measurement and a strict twin" },
+    { path = "f64::algebraic_div", reason = "PERF-8: relaxed float arithmetic needs a measurement and a strict twin" },
+    { path = "f64::algebraic_rem", reason = "PERF-8: relaxed float arithmetic needs a measurement and a strict twin" },
+]
+
+# Types that need a written reason before they are used.
+disallowed-types = [
+    { path = "alloc::rc::Rc", reason = "MEM-7: shared ownership needs a reason; an index into a Vec is the default" },
+    { path = "alloc::rc::Weak", reason = "MEM-7: shared ownership needs a reason; an index into a Vec is the default" },
+    { path = "alloc::sync::Weak", reason = "MEM-7: shared ownership needs a reason; an index into a Vec is the default" },
+    { path = "core::any::Any", reason = "GEN-4: no downcasting: a closed set of types is an enum" },
+    { path = "core::cell::Cell", reason = "LIFE-6: interior mutability needs a reason" },
+    { path = "core::cell::LazyCell", reason = "LIFE-6: lazy initialization hides work; compute the value where it is needed" },
+    { path = "core::cell::OnceCell", reason = "LIFE-6: interior mutability needs a reason" },
+    { path = "core::cell::RefCell", reason = "LIFE-6: borrow failures are runtime panics; restructure ownership" },
+    { path = "core::cell::UnsafeCell", reason = "LIFE-6: belongs to an unsafe crate" },
+    { path = "core::mem::ManuallyDrop", reason = "DROP-9: leaking is banned outside an unsafe crate" },
+    { path = "core::mem::MaybeUninit", reason = "UNINIT-2: uninitialized memory is a measured optimization in an unsafe crate" },
+    { path = "core::sync::atomic::AtomicBool", reason = "CONC-11: shared mutable state needs a reason" },
+    { path = "core::sync::atomic::AtomicI16", reason = "CONC-11: shared mutable state needs a reason" },
+    { path = "core::sync::atomic::AtomicI32", reason = "CONC-11: shared mutable state needs a reason" },
+    { path = "core::sync::atomic::AtomicI64", reason = "CONC-11: shared mutable state needs a reason" },
+    { path = "core::sync::atomic::AtomicI8", reason = "CONC-11: shared mutable state needs a reason" },
+    { path = "core::sync::atomic::AtomicIsize", reason = "CONC-11: shared mutable state needs a reason" },
+    { path = "core::sync::atomic::AtomicPtr", reason = "CONC-11: shared mutable state needs a reason" },
+    { path = "core::sync::atomic::AtomicU16", reason = "CONC-11: shared mutable state needs a reason" },
+    { path = "core::sync::atomic::AtomicU32", reason = "CONC-11: shared mutable state needs a reason" },
+    { path = "core::sync::atomic::AtomicU64", reason = "CONC-11: shared mutable state needs a reason" },
+    { path = "core::sync::atomic::AtomicU8", reason = "CONC-11: shared mutable state needs a reason" },
+    { path = "core::sync::atomic::AtomicUsize", reason = "CONC-11: shared mutable state needs a reason" },
+    { path = "std::collections::LinkedList", reason = "COLL-1: use Vec or VecDeque" },
+    { path = "std::sync::Barrier", reason = "CONC-7: shared mutable state needs a reason" },
+    { path = "std::sync::Condvar", reason = "CONC-7: shared mutable state needs a reason" },
+    { path = "std::sync::LazyLock", reason = "RES-1: a lazily initialized global is ambient state; build the value in main" },
+    { path = "std::sync::Mutex", reason = "CONC-7: shared mutable state needs a reason" },
+    { path = "std::sync::Once", reason = "RES-1: a once-initialized global is ambient state; build the value in main" },
+    { path = "std::sync::OnceLock", reason = "RES-1: a once-initialized global is ambient state; build the value in main" },
+    { path = "std::sync::RwLock", reason = "CONC-7: shared mutable state needs a reason" },
+
+    # Arithmetic chosen by a wrapper type instead of the operation.
+    { path = "core::num::Saturating", reason = "ARITH-1: name the arithmetic on the operation: saturating_add" },
+    { path = "core::num::Wrapping", reason = "ARITH-1: name the arithmetic on the operation: wrapping_add" },
+]
+
+# plainstyle:end
+
+# A workspace may add one line below the block, and no other: the types for which it implements
+# arithmetic operators under OPS-1, for example
+#   arithmetic-side-effects-allowed = ["Vector", "Rgb"]
+# The gate checks that each name has an operator implementation in the workspace.

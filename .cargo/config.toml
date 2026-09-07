@@ -1,0 +1,3 @@
+# A version is resolved only after it has been public for two weeks.
+[registry]
+global-min-publish-age = "14 days"

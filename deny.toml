@@ -1,0 +1,290 @@
+# The dependency graph, checked by `cargo deny check`.
+#
+# The checks are the standard's, and `plainstyle update` replaces them. The
+# lists marked "admitted by the workspace" are the workspace's own: each entry
+# is a decision someone made after reading the crate, the advisory or the
+# license, and `plainstyle update` keeps them. The standard ships them empty.
+
+[graph]
+# Optional dependencies are part of the graph too.
+all-features = true
+
+[advisories]
+# A vulnerability, an unsound release or a yanked version anywhere in the graph
+# is an error: it is compiled into the program. An unmaintained crate is an
+# error where the workspace depends on it directly; deeper in the graph it is
+# the choice of the dependency that pulls it in (DEP-1).
+yanked = "deny"
+unmaintained = "workspace"
+# Admitted by the workspace: { id = "RUSTSEC-...", reason = "..." }.
+ignore = [
+    { id = "RUSTSEC-2023-0091", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); SIMD miscompilations unreachable: sc-executor sets wasm_simd(false)" },
+    { id = "RUSTSEC-2026-0087", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); SIMD miscompilations unreachable: sc-executor sets wasm_simd(false)" },
+    { id = "RUSTSEC-2025-0118", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); shared memory unreachable: sc-executor sets wasm_threads(false)" },
+    { id = "RUSTSEC-2026-0020", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); WASI is never linked by sc-executor" },
+    { id = "RUSTSEC-2026-0021", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); WASI is never linked by sc-executor" },
+    { id = "RUSTSEC-2026-0269", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); WASI is never linked by sc-executor" },
+    { id = "RUSTSEC-2026-0085", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); the component model is never enabled by sc-executor" },
+    { id = "RUSTSEC-2026-0091", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); the component model is never enabled by sc-executor" },
+    { id = "RUSTSEC-2026-0092", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); the component model is never enabled by sc-executor" },
+    { id = "RUSTSEC-2026-0093", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); the component model is never enabled by sc-executor" },
+    { id = "RUSTSEC-2026-0316", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); the component model is never enabled by sc-executor" },
+    { id = "RUSTSEC-2026-0363", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); the component model is never enabled by sc-executor" },
+    { id = "RUSTSEC-2026-0086", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); sc-executor compiles with Cranelift, never Winch" },
+    { id = "RUSTSEC-2026-0089", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); sc-executor compiles with Cranelift, never Winch" },
+    { id = "RUSTSEC-2026-0094", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); sc-executor compiles with Cranelift, never Winch" },
+    { id = "RUSTSEC-2026-0095", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); sc-executor compiles with Cranelift, never Winch" },
+    { id = "RUSTSEC-2024-0438", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); Windows device names are unreachable: no WASI filesystem and no Windows target" },
+    { id = "RUSTSEC-2026-0088", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); reachable through sc-executor's pooling Cranelift engine, but the guest is only finalized chain runtime code that every Subtensor node executes on this same wasmtime" },
+    { id = "RUSTSEC-2026-0096", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); reachable through sc-executor's pooling Cranelift engine, but the guest is only finalized chain runtime code that every Subtensor node executes on this same wasmtime" },
+    { id = "RUSTSEC-2026-0222", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); reachable through sc-executor's pooling Cranelift engine, but the guest is only finalized chain runtime code that every Subtensor node executes on this same wasmtime" },
+    { id = "RUSTSEC-2026-0118", reason = "hickory-proto 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no compatible fix; the loop is in DnssecDnsHandle, which compiles only with the dnssec-ring or dnssec-aws-lc-rs feature, and no crate in the graph enables either (0.24.4 predates the bug)" },
+    { id = "RUSTSEC-2026-0119", reason = "hickory-proto 0.24.4 under libp2p-dns and libp2p-mdns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no compatible fix; the node runs only the litep2p network backend and no mDNS, so libp2p never builds a resolver or mDNS packet; litep2p's resolver encodes only its own one-question queries and decodes responses, re-encoding a received message only in DnssecDnsHandle, which the graph does not compile" },
+    { id = "RUSTSEC-2026-0379", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no 8.x fix; reachable on aarch64, where Cranelift lowers br_table in runtime code, which comes from verified chain state or a file the operator names" },
+    { id = "RUSTSEC-2026-0380", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no 8.x fix; reachable through Cranelift compiling runtime code, which comes from verified chain state or a file the operator names" },
+    { id = "RUSTSEC-2026-0424", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); the component model is never enabled by sc-executor" },
+    { id = "RUSTSEC-2026-0566", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); WASI is never linked by sc-executor" },
+    { id = "RUSTSEC-2026-0571", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); WASI is never linked by sc-executor" },
+    { id = "RUSTSEC-2026-0567", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); 8.0.1 has no threads feature to build without; the engines disable Wasm threads and validation rejects shared memories" },
+    { id = "RUSTSEC-2026-0569", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); Caller::get_module_export does not exist in 8.0.1" },
+    { id = "RUSTSEC-2026-0573", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); 8.0.1 has no Wasm GC heap" },
+    { id = "RUSTSEC-2026-0487", reason = "hickory-proto 0.24.4 under libp2p-dns and libp2p-mdns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no compatible fix; record text is parsed only behind the text-parsing feature, which nothing enables" },
+    { id = "RUSTSEC-2026-0489", reason = "hickory-proto 0.24.4 under libp2p-dns and libp2p-mdns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no compatible fix; record text is parsed only behind the text-parsing feature, which nothing enables" },
+    { id = "RUSTSEC-2026-0490", reason = "hickory-proto 0.24.4 under libp2p-dns and libp2p-mdns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no compatible fix; zone files are parsed only behind the text-parsing feature, which nothing enables" },
+    { id = "RUSTSEC-2026-0491", reason = "hickory-proto 0.24.4 under libp2p-dns and libp2p-mdns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no compatible fix; reachable when a dialed address carries a DNS name: a reply accepted from the configured name server can make the decoder reserve room for 65,535 records" },
+    { id = "RUSTSEC-2026-0514", reason = "hickory-resolver 0.24.4 under libp2p-dns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no compatible fix; DNSSEC validation is never enabled" },
+    { id = "RUSTSEC-2026-0504", reason = "hickory-proto 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no fixed release of hickory-proto; DNSSEC validation is never compiled in" },
+    { id = "RUSTSEC-2026-0505", reason = "hickory-proto 0.24.4 under libp2p-dns and libp2p-mdns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no fixed release of hickory-proto; DNSSEC validation is never compiled in" },
+    { id = "RUSTSEC-2026-0511", reason = "hickory-proto 0.24.4 under libp2p-dns and libp2p-mdns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no fixed release of hickory-proto; DNSSEC validation is never compiled in" },
+    { id = "RUSTSEC-2026-0512", reason = "hickory-proto 0.24.4 under libp2p-dns and libp2p-mdns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no fixed release of hickory-proto; DNSSEC validation is never compiled in" },
+    { id = "RUSTSEC-2026-0530", reason = "hickory-proto 0.24.4 under libp2p-dns and libp2p-mdns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no fixed release of hickory-proto; DNSSEC validation is never compiled in" },
+    { id = "RUSTSEC-2026-0531", reason = "hickory-proto 0.24.4 under libp2p-dns and libp2p-mdns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no fixed release of hickory-proto; DNSSEC validation is never compiled in" },
+    { id = "RUSTSEC-2026-0532", reason = "hickory-proto 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no fixed release of hickory-proto; DNSSEC validation is never compiled in" },
+    { id = "RUSTSEC-2026-0549", reason = "hickory-proto 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no fixed release of hickory-proto; DNSSEC validation is never compiled in" },
+    { id = "RUSTSEC-2026-0550", reason = "hickory-proto 0.24.4 under libp2p-dns and libp2p-mdns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no fixed release of hickory-proto; DNSSEC validation is never compiled in" },
+    { id = "RUSTSEC-2026-0551", reason = "hickory-proto 0.24.4 under libp2p-dns and libp2p-mdns and 0.25.2 under litep2p inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no fixed release of hickory-proto; DNSSEC validation is never compiled in" },
+    { id = "RUSTSEC-2026-0403", reason = "zstd-safe 5.0.2 under wasmtime-cache and 6.0.6 under sp-maybe-compressed-blob inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no compatible fix; legacy frames are not compiled in and both callers decode into slices" },
+    { id = "RUSTSEC-2026-0381", reason = "webpki-roots 0.25.4 under libp2p-websocket inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no compatible fix; the node runs litep2p, which trusts the platform's roots, and starts no telemetry" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 under elliptic-curve 0.13 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no compatible fix; native signing uses secp256k1, and no use of k256 on a secret was found" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 formats the node's log timestamps in local time as the SDK's logger does, and Arrow and DataFusion keep it in the graph; the advisory reports no defect and no release closes it" },
+    { reason = "core2 0.4.0 under cid and multihash inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); every release of core2 is withdrawn, and with std both compile its code out", crate = "core2@0.4.0" },
+]
+
+[licenses]
+# Admitted by the workspace: the licenses its own license accepts. The standard
+# lists the permissive licenses that every license accepts.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    # The SDK's client crates: the exception lets a program link them whatever its own license.
+    "GPL-3.0-or-later WITH Classpath-exception-2.0",
+    # Wasmtime and Cranelift: Apache-2.0 with a wider grant for compiled output.
+    "Apache-2.0 WITH LLVM-exception",
+    # A public-domain dedication and a permissive license without a notice duty on binaries.
+    "CC0-1.0",
+    "BSL-1.0",
+]
+# Admitted by the workspace: { crate = "...", allow = ["..."] }, one license for one crate.
+exceptions = [
+    # File-level copyleft: both crates are used as published, with no file of theirs changed.
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    { allow = ["MPL-2.0"], crate = "webpki-roots" },
+]
+# The list is a policy, not an inventory: an entry no crate uses is fine.
+unused-allowed-license = "allow"
+
+# A package that is not published needs no license (API-8).
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+# Admitted by the workspace: { crate = "...", reason = "..." } for a version
+# that a dependency pins; skip-tree for a dependency that pins many.
+skip = []
+skip-tree = [
+    { reason = "the SDK revision Subtensor locks fixes every version below its service crate, the older releases it holds beside Arrow's and DataFusion's included", crate = "sc-service" },
+]
+wildcards = "deny"
+# A path dependency inside this workspace carries no version.
+allow-wildcard-paths = true
+# Refused as a dependency of a package of the workspace (DEP-12). The gate lets
+# a refused crate through where only a crate outside the workspace depends on
+# it: that crate was admitted as a whole (DEP-1).
+deny = [
+    { crate = "anyhow", reason = "an error is an enum of the failures that can happen, not an erased box" },
+    { crate = "eyre", reason = "an error is an enum of the failures that can happen, not an erased box" },
+    { crate = "thiserror", reason = "write the Display and Error impls" },
+    { crate = "snafu", reason = "write the Display and Error impls" },
+    { crate = "derive_more", reason = "the derive list is closed: write the impl" },
+    { crate = "async-trait", reason = "write `async fn` in the trait" },
+    { crate = "derive_builder", reason = "a value is built with a struct literal that names every field" },
+    { crate = "typed-builder", reason = "a value is built with a struct literal that names every field" },
+    { crate = "bon", reason = "a value is built with a struct literal that names every field" },
+    { crate = "derive-new", reason = "write the constructor" },
+    { crate = "educe", reason = "the derive list is closed: write the impl" },
+    { crate = "derivative", reason = "the derive list is closed: write the impl" },
+    { crate = "smart-default", reason = "a default value is a named constant" },
+    { crate = "strum", reason = "write the match: the names and the conversions of an enum are written out" },
+    { crate = "strum_macros", reason = "write the match: the names and the conversions of an enum are written out" },
+    { crate = "num_enum", reason = "write the TryFrom impl as a match" },
+    { crate = "getset", reason = "a field is read by its name, or through a method that is written" },
+    { crate = "enum_dispatch", reason = "write the match that forwards each call" },
+    { crate = "delegate", reason = "write the method that forwards the call" },
+    { crate = "lazy_static", reason = "a lazily initialized global is ambient state: build the value in main" },
+    { crate = "once_cell", reason = "a lazily initialized global is ambient state: build the value in main" },
+    { crate = "ctor", reason = "no code runs before main" },
+    { crate = "inventory", reason = "a registry filled at link time is a hidden global: write the table" },
+    { crate = "linkme", reason = "a registry filled at link time is a hidden global: write the table" },
+    { crate = "paste", reason = "a name is written out, not assembled by a macro" },
+    # Refused by the workspace: { crate = "...", wrappers = ["..."], reason = "..." }, where
+    # wrappers names the packages that may depend on the crate.
+    # The workspace's own refusals follow this line.
+    { crate = "shukuzo-core", wrappers = ["shukuzo-store", "shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-core_bench", "shukuzo-node_bench", "shukuzo-sql_bench", "shukuzo-store_bench"], reason = "the workspace's direction is core, then store, then SQL, then the node" },
+    { crate = "shukuzo-executor", wrappers = ["shukuzo-store", "shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-test-support", "shukuzo-executor_bench", "shukuzo-node_bench"], reason = "the executor sits beside core, below the store" },
+    { crate = "shukuzo-store", wrappers = ["shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-node_bench", "shukuzo-sql_bench", "shukuzo-store_bench"], reason = "the workspace's direction is core, then store, then SQL, then the node" },
+    { crate = "shukuzo-sql", wrappers = ["shukuzo-node", "shukuzo", "shukuzo-node_bench", "shukuzo-sql_bench"], reason = "the workspace's direction is core, then store, then SQL, then the node" },
+    { crate = "shukuzo-node", wrappers = ["shukuzo", "shukuzo-node_bench"], reason = "the workspace's direction is core, then store, then SQL, then the node, then the binary" },
+    { crate = "shukuzo-test-support", wrappers = ["shukuzo-store", "shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-node_bench", "shukuzo-sql_bench", "shukuzo-store_bench"], reason = "test support serves the packages above core" },
+    { crate = "datafusion", wrappers = ["shukuzo-sql", "shukuzo-sql_bench"], reason = "only SQL and its benchmarks run the query engine" },
+    { crate = "parquet", wrappers = ["shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-sql_bench"], reason = "only SQL, the node and their benchmarks write Parquet" },
+    { crate = "redb", wrappers = ["shukuzo-store", "shukuzo-sql", "shukuzo-node", "shukuzo", "shukuzo-store_bench"], reason = "core and the executor never open the database" },
+    { crate = "sc-state-db", wrappers = ["sc-client-db"], reason = "the SDK's state pruning stays inside its client database; the store keeps the state" },
+    { crate = "sc-allocator", wrappers = ["sc-executor-common", "sc-executor-wasmtime", "shukuzo-executor", "shukuzo-executor_bench"], reason = "only the executor and its benchmarks use the runtime allocator directly" },
+    { crate = "tokio-util", wrappers = ["datafusion-execution", "h2", "jsonrpsee-client-transport", "jsonrpsee-server", "litep2p", "tokio-stream", "tower", "unsigned-varint"], reason = "no package of the workspace uses tokio-util" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Admitted by the workspace: repositories, or the organizations that own them.
+allow-git = ["https://github.com/RaoFoundation/polkadot-sdk.git"]
+allow-org = { github = [] }
+
+[bans.build]
+# Admitted by the workspace: the third-party crates whose build script was read (DEP-14).
+allow-build-scripts = [
+    # Compile native code the crate ships, link a library of the system, or link an archive the crate ships.
+    # jemalloc runs its configure and make, zstd can use cmake, and RocksDB fetches its sources with git only
+    # where the package lacks them, which a registry package does not.
+    "blake3",
+    "clang-sys",
+    "iana-time-zone-haiku",
+    "ipconfig",
+    "librocksdb-sys",
+    "lz4-sys",
+    "network-interface",
+    "ntapi",
+    "psm",
+    "ring",
+    "rustix",
+    "secp256k1-sys",
+    "signal-hook",
+    "stacker",
+    "system-configuration-sys",
+    "tikv-jemalloc-sys",
+    "wasmtime-runtime",
+    "winapi",
+    "winapi-i686-pc-windows-gnu",
+    "winapi-x86_64-pc-windows-gnu",
+    "windows_aarch64_gnullvm",
+    "windows_aarch64_msvc",
+    "windows_i686_gnu",
+    "windows_i686_gnullvm",
+    "windows_i686_msvc",
+    "windows_x86_64_gnu",
+    "windows_x86_64_gnullvm",
+    "windows_x86_64_msvc",
+    "wit-bindgen",
+    "zstd-sys",
+    # Start a program besides the compiler: git for the revision of the checkout, protoc for network schemas,
+    # rustfmt on generated code.
+    "cranelift-codegen",
+    "litep2p",
+    "sc-network",
+    "sc-network-light",
+    "sc-network-sync",
+    "wasm-bindgen-shared",
+    "wasmtime-cache",
+    # Generate Rust or tables into the build directory from data the crate ships.
+    "bigdecimal",
+    "bindgen",
+    "chrono-tz",
+    "cpp_demangle",
+    "cranelift-isle",
+    "crc32c",
+    "crunchy",
+    "libsecp256k1",
+    "names",
+    "oid-registry",
+    "prometheus",
+    "ref-cast",
+    "rustversion",
+    "sc-sysinfo",
+    "serde",
+    "serde_core",
+    "snap",
+    "ss58-registry",
+    "target-lexicon",
+    "thiserror",
+    "typenum",
+    # Probe the compiler or the target and print configuration.
+    "ahash",
+    "anyhow",
+    "async-io",
+    "bitcoin-internals",
+    "crc32fast",
+    "crossbeam-epoch",
+    "crossbeam-utils",
+    "curve25519-dalek",
+    "expander",
+    "flatbuffers",
+    "fs-err",
+    "generic-array",
+    "getrandom",
+    "httparse",
+    "icu_normalizer_data",
+    "icu_properties_data",
+    "indexmap",
+    "io-lifetimes",
+    "libc",
+    "libm",
+    "matrixmultiply",
+    "memoffset",
+    "mockall_derive",
+    "moka",
+    "nix",
+    "num-traits",
+    "object",
+    "parity-scale-codec",
+    "parking_lot_core",
+    "paste",
+    "portable-atomic",
+    "prettyplease",
+    "proc-macro-error",
+    "proc-macro-error-attr",
+    "proc-macro2",
+    "quote",
+    "rayon-core",
+    "redb",
+    "rustls",
+    "sc-consensus-slots",
+    "sc-executor-wasmtime",
+    "serde_json",
+    "snow",
+    "sp-io",
+    "static_init",
+    "static_init_macro",
+    "syn",
+    "tiny-keccak",
+    "wasm-bindgen",
+    "wasmtime",
+    "zerocopy",
+    "zstd-safe",
+]

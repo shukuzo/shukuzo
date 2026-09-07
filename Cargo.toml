@@ -1,0 +1,586 @@
+[workspace]
+resolver = "3"
+exclude = ["vendor/redb"]
+members = []
+default-members = []
+
+[workspace.package]
+license = "Apache-2.0"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+
+[workspace.dependencies]
+yoke = { version = "=0.8.0", features = ["derive"] }
+signal-hook = { version = "=0.3.18", default-features = false }
+nix = { version = "=0.31.3", default-features = false }
+rpds = { version = "=1.2.1" }
+arc-swap = { version = "=1.9.0" }
+zstd = { version = "=0.13.4", default-features = false, features = ["zdict_builder"] }
+crc = { version = "=3.2.1", default-features = false }
+crc32c = { version = "=0.6.9" }
+rustix = { version = "=1.1.6", default-features = false }
+shukuzo-allocator = { path = "crates/allocator" }
+shukuzo-executor = { path = "crates/executor" }
+shukuzo-test-support = { path = "crates/test-support" }
+shukuzo-test-utils = { path = "crates/test-utils" }
+http = { version = "=1.3.1", default-features = false }
+http-body-util = { version = "=0.1.3", default-features = false }
+httparse = { version = "=1.10.1", default-features = false, features = ["std"] }
+hyper = { version = "=1.11.1", default-features = false }
+soketto = { version = "=0.8.1", default-features = false, features = ["http"] }
+hyper-util = { version = "=0.1.17", default-features = false }
+schnellru = { version = "=0.2.4", default-features = false }
+foldhash = { version = "=0.1.5", default-features = false }
+hashbrown = { version = "=0.15.5", default-features = false }
+smallvec = { version = "=1.15.1", default-features = false }
+log = { version = "=0.4.34", default-features = false }
+parking_lot = { version = "=0.12.5", features = ["arc_lock", "send_guard"] }
+sc-consensus-grandpa = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+trie-db = { version = "=0.30.1", default-features = false }
+flate2 = { version = "=1.1.10", default-features = false }
+sc-executor = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-allocator = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-executor-common = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+datafusion = { version = "=55.0.0", default-features = false }
+petgraph = { version = "=0.8.3", default-features = false }
+bytes = { version = "=1.12.1", default-features = false }
+arrow-csv = { version = "=59.3.3", default-features = false }
+arrow-json = { version = "=59.3.3", default-features = false }
+tempfile = { version = "=3.27.0", default-features = false }
+blake2b_simd = { version = "=1.0.3" }
+sp-core = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-externalities = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-runtime = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-trie = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-state-machine = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-storage = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-version = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-blockchain = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-client-api = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-database = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-io = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-wasm-interface = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-runtime-interface = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-consensus-grandpa = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-maybe-compressed-blob = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-crypto-hashing = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-chain-spec = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-crypto-ec-utils = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+cumulus-primitives-proof-size-hostfunction = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+frame-benchmarking = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-client-db = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-api = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-block-builder = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-block-builder = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-inherents = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-transaction-pool = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-session = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-consensus-aura = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-consensus-slots = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-consensus-babe = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+frame-system-rpc-runtime-api = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-service = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-rpc-server = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-consensus = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-consensus-aura = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-consensus-babe = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-consensus-babe-rpc = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-consensus-epochs = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-transaction-pool = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-transaction-pool-api = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-timestamp = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-consensus = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-network = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-network-common = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-network-sync = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-keystore = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-cli = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-rpc = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-rpc-api = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-rpc = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-rpc-spec-v2 = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sc-utils = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+substrate-frame-rpc-system = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+substrate-prometheus-endpoint = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+jsonrpsee = { version = "=0.24.11", default-features = false }
+forwarded-header-value = { version = "=0.1.1", default-features = false }
+governor = { version = "=0.6.3", default-features = false, features = ["std", "dashmap", "jitter", "quanta"] }
+frame-metadata = { version = "=23.0.1", default-features = false }
+parity-scale-codec = { version = "=3.7.5", default-features = false }
+scale-info = { version = "=2.11.6", default-features = false }
+ethereum = { version = "=0.18.2", default-features = false }
+scale-value = { version = "=0.18.0", default-features = false }
+evm-core = { version = "=0.43.0", default-features = false }
+rlp = { version = "=0.6.1", default-features = false }
+frame-decode = { version = "=0.18.1", default-features = false }
+scale-decode = { version = "=0.16.2", default-features = false }
+scale-bits = { version = "=0.7.0", default-features = false }
+scale-type-resolver = { version = "=0.2.0", default-features = false }
+arrow = { version = "=59.3.3", default-features = false }
+arrow-flight = { version = "=59.3.3", default-features = false, features = ["flight-sql"] }
+flatbuffers = { version = "=25.12.19", default-features = false }
+tonic = { version = "=0.14.7", default-features = false, features = ["transport", "codegen", "router"] }
+prost-types = { version = "=0.14.4", default-features = false }
+prost = { version = "=0.14.4", default-features = false }
+# The node decodes SDK network responses with the SDK's prost 0.12.
+prost-sdk = { package = "prost", version = "=0.12.6", default-features = false }
+parquet = { version = "=59.3.3", default-features = false }
+tokio = { version = "=1.53.3", default-features = false }
+clap = { version = "=4.5.48", default-features = false }
+rustyline = { version = "=18.0.1", default-features = false }
+tracing = { version = "=0.1.44", default-features = false }
+tracing-log = { version = "=0.2.0", default-features = false }
+tracing-subscriber = { version = "=0.3.20", default-features = false }
+chrono = { version = "=0.4.45", default-features = false }
+fdlimit = { version = "=0.3.0", default-features = false }
+console = { version = "=0.15.11", default-features = false }
+sc-tracing = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+sp-panic-handler = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
+serde = { version = "=1.0.228", default-features = false }
+serde_json = { version = "=1.0.145", default-features = false }
+tikv-jemallocator = { version = "=0.5.4", features = ["unprefixed_malloc_on_supported_platforms"] }
+hex = { version = "=0.4.3", default-features = false }
+array-bytes = { version = "=6.2.3", default-features = false }
+url = { version = "=2.5.9", default-features = false }
+futures = { version = "=0.3.31", default-features = false }
+event-listener = { version = "=2.5.3", default-features = false }
+async-channel = { version = "=1.9.0", default-features = false }
+wat = { version = "=1.258.0", default-features = false }
+# sc-executor-wasmtime's engine; shukuzo-executor enables exactly its features, so it builds once.
+wasmtime = { version = "=8.0.1", default-features = false }
+wasmparser = { version = "=0.258.3", default-features = false }
+hash-db = { version = "=0.16.0", default-features = false }
+redb = { version = "=4.2.0", default-features = false }
+either = { version = "=1.15.0", default-features = false }
+rand = { version = "=0.9.4", default-features = false }
+rayon = { version = "=1.11.0" }
+parity-db = { version = "=0.4.13", default-features = false }
+rocksdb = { version = "=0.21.0", default-features = false, features = ["snappy"] }
+finality-grandpa = { version = "=0.16.3", default-features = false }
+
+
+[patch.crates-io]
+redb = { path = "vendor/redb" }
+sp-crypto-hashing = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
+
+# Dependencies are CPU-bound in tests and block execution; the SDK builds its own the same way.
+[profile.dev.package."*"]
+debug = false
+opt-level = 3
+
+# Workspace crates build at opt-level 1 in development: unoptimized frames overflow the default
+# thread stacks in the deep-recursion decoder tests and in DataFusion planning on runtime workers.
+[profile.dev.package.shukuzo-core]
+opt-level = 1
+
+[profile.dev.package.shukuzo-store]
+opt-level = 1
+
+[profile.dev.package.shukuzo-sql]
+opt-level = 1
+
+[profile.dev.package.shukuzo-node]
+opt-level = 1
+
+[profile.dev.package.shukuzo]
+opt-level = 1
+
+[profile.dev.package.shukuzo-test-support]
+opt-level = 1
+
+[profile.dev.package.shukuzo-test-utils]
+opt-level = 1
+
+# The executor runs every host call of every executed block and monomorphizes the SDK's allocator and
+# host functions; it builds as the SDK's executor it replaces does.
+[profile.dev.package.shukuzo-executor]
+opt-level = 3
+
+# redb's debug builds track every open page under a lock and recheck its whole allocator whenever
+# the file resizes: its own consistency bookkeeping, which the release binary never has and the
+# workspace's tests do not check.
+[profile.dev.package.redb]
+debug-assertions = false
+
+# Rust line tables otherwise give the RocksDB C++ build full debug information.
+[profile.release.package.librocksdb-sys]
+debug = false
+
+[profile.release-test.package."*"]
+debug = false
+
+# Use the workspace's dev opt levels for release-test while keeping release checks.
+[profile.release-test.package.shukuzo-core]
+opt-level = 1
+
+[profile.release-test.package.shukuzo-store]
+opt-level = 1
+
+[profile.release-test.package.shukuzo-sql]
+opt-level = 1
+
+[profile.release-test.package.shukuzo-node]
+opt-level = 1
+
+[profile.release-test.package.shukuzo]
+opt-level = 1
+
+[profile.release-test.package.shukuzo-test-support]
+opt-level = 1
+
+[profile.release-test.package.shukuzo-test-utils]
+opt-level = 1
+
+# The SDK and Subtensor ship their node under this profile.
+[profile.production]
+inherits = "release"
+lto = true
+codegen-units = 1
+panic = "unwind" # reason: the SDK executor recovers host panics
+debug = false
+
+[profile.release.package.shukuzo-core]
+overflow-checks = true
+
+[profile.release.package.shukuzo-executor]
+overflow-checks = true
+
+[profile.release.package.shukuzo-store]
+overflow-checks = true
+
+[profile.release.package.shukuzo-sql]
+overflow-checks = true
+
+[profile.release.package.shukuzo-node]
+overflow-checks = true
+
+[profile.release.package.shukuzo]
+overflow-checks = true
+
+# plainstyle:begin  The lint tables and profiles of PlainStyle, replaced by `plainstyle update`.
+
+# ---------------------------------------------------------------------------
+# Lints. Every entry is `deny`: there are no warnings. A diagnostic is either
+# an error or it is not emitted. The floor, what rustc and Clippy report by
+# default, is denied whole. Every lint above it is named on a line of its own
+# with the rule it enforces. The toolchain is pinned in rust-toolchain.toml,
+# so only a toolchain upgrade can add a lint to the floor, and an upgrade is a
+# commit of its own.
+# ---------------------------------------------------------------------------
+
+[workspace.lints.rust]
+# The floor: every lint that rustc reports by default. Negative priority lets
+# the single entries below override it.
+warnings = { level = "deny", priority = -1 } # CI-5
+
+# Allow-by-default lints this style turns on.
+ambiguous_negative_literals = "deny" # ARITH-11
+closure_returning_async_block = "deny" # ASYNC-15
+elided_lifetimes_in_paths = "deny" # LIFE-3
+explicit_outlives_requirements = "deny" # LIFE-3
+ffi_unwind_calls = "deny" # ABI-2
+impl_trait_redundant_captures = "deny" # ITER-8
+macro_use_extern_crate = "deny" # MACRO-2
+meta_variable_misuse = "deny" # MACRO-2
+missing_abi = "deny" # ABI-1
+non_ascii_idents = "deny" # NAME-13
+redundant_imports = "deny" # FILE-4
+redundant_lifetimes = "deny" # LIFE-3
+single_use_lifetimes = "deny" # LIFE-3
+trivial_casts = "deny" # CAST-1
+trivial_numeric_casts = "deny" # CAST-1
+unit_bindings = "deny" # LIAB-1
+unnameable_types = "deny" # GEN-19
+unreachable_pub = "deny" # FILE-7
+unsafe_code = "deny" # UNSAFE-1
+unsafe_op_in_unsafe_fn = "deny" # UNSAFE-5
+unstable_features = "deny" # API-5
+unused_crate_dependencies = "deny" # LIAB-1
+unused_extern_crates = "deny" # LIAB-1
+unused_import_braces = "deny" # FILE-5
+unused_lifetimes = "deny" # STRUCT-10
+unused_macro_rules = "deny" # MACRO-2
+unused_qualifications = "deny" # FILE-4
+unused_results = "deny" # FLOW-10
+
+[workspace.lints.rustdoc]
+# The rustdoc lints that warn by default are in the floor of `warnings`.
+# Allow-by-default lints this style turns on.
+missing_crate_level_docs = "deny" # DOC-1
+private_doc_tests = "deny" # DOC-9
+unescaped_backticks = "deny" # DOC-8
+
+[workspace.lints.clippy]
+# The floor: Clippy's default groups.
+all = { level = "deny", priority = -1 } # CI-5
+
+# Members of the floor switched off, each for a stated reason.
+manual_unwrap_or_default = "allow" # suggests `unwrap_or_default`, which hides the value
+unwrap_or_default = "allow"        # suggests `or_default`, which hides the value
+
+# Pedantic lints, chosen one by one. The group is never enabled whole.
+assert_is_empty = "deny" # TEST-19
+assigning_clones = "deny" # MEM-8
+bool_to_int_with_if = "deny" # CAST-1
+borrow_as_ptr = "deny" # CAST-1
+cast_lossless = "deny" # CAST-1
+cast_possible_truncation = "deny" # CAST-1
+cast_possible_wrap = "deny" # CAST-1
+cast_precision_loss = "deny" # CAST-1
+cast_ptr_alignment = "deny" # UNSAFE-8
+cast_sign_loss = "deny" # CAST-1
+checked_conversions = "deny" # CAST-1
+cloned_instead_of_copied = "deny" # ITER-4
+collapsible_else_if = "deny" # FLOW-15
+decimal_bitwise_operands = "deny" # ARITH-11
+default_trait_access = "deny" # OPS-7
+doc_broken_link = "deny" # DOC-8
+doc_link_with_quotes = "deny" # DOC-8
+doc_markdown = "deny" # DOC-8
+elidable_lifetime_names = "deny" # LIFE-3
+enum_glob_use = "deny" # FILE-5
+expl_impl_clone_on_copy = "deny" # STRUCT-7
+explicit_deref_methods = "deny" # LIFE-12
+flat_map_option = "deny" # ITER-3
+float_cmp = "deny" # ARITH-10
+fn_params_excessive_bools = "deny" # FN-3
+format_collect = "deny" # TEXT-5
+format_push_string = "deny" # TEXT-5
+implicit_clone = "deny" # DROP-8
+inconsistent_struct_constructor = "deny" # STRUCT-11
+index_refutable_slice = "deny" # MATCH-11
+inline_always = "deny" # PERF-5
+into_iter_without_iter = "deny" # GEN-9
+items_after_statements = "deny" # FILE-11
+iter_not_returning_iterator = "deny" # LIAB-7
+iter_without_into_iter = "deny" # GEN-9
+large_digit_groups = "deny" # ARITH-11
+large_futures = "deny" # ASYNC-18
+large_stack_arrays = "deny" # MEM-10
+large_types_passed_by_value = "deny" # FN-11
+linkedlist = "deny" # COLL-1
+manual_assert = "deny" # TEST-19
+manual_assert_eq = "deny" # TEST-19
+manual_bit_width = "deny" # ARITH-7
+manual_ilog2 = "deny" # ARITH-7
+manual_is_power_of_two = "deny" # ARITH-7
+manual_let_else = "deny" # FLOW-3
+manual_midpoint = "deny" # ARITH-7
+match_bool = "deny" # MATCH-3
+match_same_arms = "deny" # MATCH-4
+match_wildcard_for_single_variants = "deny" # MATCH-1
+mismatching_type_param_order = "deny" # GEN-8
+needless_continue = "deny" # FLOW-5
+needless_pass_by_value = "deny" # FN-11
+needless_raw_string_hashes = "deny" # TEXT-13
+no_effect_underscore_binding = "deny" # MATCH-14
+no_mangle_with_rust_abi = "deny" # ABI-1
+nonminimal_bool = "deny" # FLOW-12
+option_option = "deny" # TYPE-12
+overly_complex_bool_expr = "deny" # FLOW-12
+ptr_as_ptr = "deny" # CAST-1
+ptr_cast_constness = "deny" # CAST-1
+pub_underscore_fields = "deny" # NAME-15
+redundant_closure_for_method_calls = "deny" # ITER-4
+redundant_else = "deny" # FLOW-5
+ref_as_ptr = "deny" # CAST-1
+ref_option = "deny" # LIFE-2
+ref_option_ref = "deny" # LIFE-2
+self_only_used_in_recursion = "deny" # FN-15
+stable_sort_primitive = "deny" # COLL-10
+string_add_assign = "deny" # TEXT-5
+struct_excessive_bools = "deny" # STRUCT-5
+too_many_lines = "deny" # FN-1
+trivially_copy_pass_by_ref = "deny" # FN-11
+unchecked_time_subtraction = "deny" # ARITH-12
+uninlined_format_args = "deny" # TEXT-6
+unnecessary_box_returns = "deny" # MEM-7
+unnecessary_join = "deny" # TEXT-5
+unnecessary_wraps = "deny" # ERR-11
+unnested_or_patterns = "deny" # MATCH-12
+unreadable_literal = "deny" # ARITH-11
+unused_async = "deny" # ASYNC-3
+unused_self = "deny" # FN-15
+used_underscore_binding = "deny" # MATCH-14
+used_underscore_items = "deny" # NAME-15
+wildcard_imports = "deny" # FILE-5
+zero_sized_map_values = "deny" # COLL-1
+
+# Cargo lints, chosen one by one. The group is never enabled whole.
+# `cargo_common_metadata` is left out: a workspace that publishes adds it (API-8).
+negative_feature_names = "deny" # CFG-3
+redundant_feature_names = "deny" # CFG-3
+wildcard_dependencies = "deny" # DEP-6
+
+# Nursery lints, chosen one by one.
+as_ptr_cast_mut = "deny" # UNSAFE-7
+branches_sharing_code = "deny" # LIAB-4
+clear_with_drain = "deny" # COLL-8
+coerce_container_to_any = "deny" # GEN-4
+collection_is_never_read = "deny" # LIAB-1
+derive_partial_eq_without_eq = "deny" # STRUCT-7
+doc_link_code = "deny" # DOC-8
+equatable_if_let = "deny" # MATCH-3
+fallible_impl_from = "deny" # OPS-3
+iter_on_empty_collections = "deny" # ITER-3
+iter_on_single_items = "deny" # ITER-3
+iter_with_drain = "deny" # ITER-3
+large_stack_frames = "deny" # MEM-10
+literal_string_with_formatting_args = "deny" # TEXT-6
+needless_collect = "deny" # ITER-9
+needless_pass_by_ref_mut = "deny" # LIFE-9
+needless_type_cast = "deny" # CAST-1
+non_send_fields_in_send_ty = "deny" # UNSAFE-7
+or_fun_call = "deny" # FLOW-2
+path_buf_push_overwrite = "deny" # IO-1
+read_zero_byte_vec = "deny" # UNINIT-1
+search_is_some = "deny" # ITER-3
+set_contains_or_insert = "deny" # COLL-4
+significant_drop_in_scrutinee = "deny" # DROP-4
+string_lit_as_bytes = "deny" # TEXT-1
+suspicious_operation_groupings = "deny" # OPS-6
+too_long_first_doc_paragraph = "deny" # DOC-1
+trait_duplication_in_bounds = "deny" # GEN-2
+transmute_undefined_repr = "deny" # UNSAFE-7
+type_repetition_in_bounds = "deny" # GEN-2
+unnecessary_struct_initialization = "deny" # STRUCT-3
+unused_peekable = "deny" # LIAB-1
+unused_rounding = "deny" # ARITH-10
+use_self = "deny" # FILE-4
+useless_let_if_seq = "deny" # LIFE-11
+volatile_composites = "deny" # FFI-10
+while_float = "deny" # ARITH-10
+
+# Restriction lints, chosen one by one. The group is never enabled whole.
+alloc_instead_of_core = "deny" # FILE-5
+allow_attributes = "deny" # JUST-1
+allow_attributes_without_reason = "deny" # JUST-1
+as_conversions = "deny" # CAST-1
+as_pointer_underscore = "deny" # CAST-1
+as_underscore = "deny" # CAST-1
+assertions_on_result_states = "deny" # TEST-4
+cfg_not_test = "deny" # CFG-4
+clone_on_ref_ptr = "deny" # CONC-12
+create_dir = "deny" # IO-7
+dbg_macro = "deny" # MACRO-1
+default_numeric_fallback = "deny" # ARITH-11
+default_union_representation = "deny" # FFI-5
+doc_include_without_cfg = "deny" # MACRO-5
+doc_paragraphs_missing_punctuation = "deny" # DOC-10
+empty_drop = "deny" # DROP-1
+empty_enum_variants_with_brackets = "deny" # TYPE-11
+empty_structs_with_brackets = "deny" # TYPE-11
+error_impl_error = "deny" # NAME-10
+exit = "deny" # CLI-7
+field_scoped_visibility_modifiers = "deny" # FILE-7
+filetype_is_file = "deny" # IO-9
+float_cmp_const = "deny" # ARITH-10
+fn_to_numeric_cast_any = "deny" # CAST-1
+get_unwrap = "deny" # PANIC-2
+host_endian_bytes = "deny" # ARITH-9
+impl_trait_in_params = "deny" # GEN-3
+indexing_slicing = "deny" # INDEX-1
+infinite_loop = "deny" # PANIC-10
+inline_modules = "deny" # FILE-2
+iter_over_hash_type = "deny" # COLL-2
+large_include_file = "deny" # MACRO-5
+let_underscore_must_use = "deny" # FLOW-10
+lossy_float_literal = "deny" # ARITH-10
+map_err_ignore = "deny" # ERR-7
+map_with_unused_argument_over_ranges = "deny" # ITER-3
+mem_forget = "deny" # DROP-9
+min_ident_chars = "deny" # NAME-4
+mixed_read_write_in_expression = "deny" # FN-10
+mod_module_files = "deny" # FILE-2
+modulo_arithmetic = "deny" # ARITH-4
+multiple_inherent_impl = "deny" # STRUCT-6
+multiple_unsafe_ops_per_block = "deny" # UNSAFE-3
+mutex_atomic = "deny" # CONC-7
+mutex_integer = "deny" # CONC-7
+needless_raw_strings = "deny" # TEXT-13
+non_ascii_literal = "deny" # TEXT-13
+non_zero_suggestions = "deny" # TYPE-9
+panic = "deny" # PANIC-2
+partial_pub_fields = "deny" # STRUCT-1
+pathbuf_init_then_push = "deny" # IO-1
+pointer_format = "deny" # TEXT-6
+precedence_bits = "deny" # ARITH-5
+print_stderr = "deny" # CLI-5
+print_stdout = "deny" # CLI-5
+pub_use = "deny" # FILE-6
+pub_without_shorthand = "deny" # FILE-7
+rc_buffer = "deny" # MEM-7
+rc_mutex = "deny" # MEM-7
+redundant_test_prefix = "deny" # NAME-11
+ref_patterns = "deny" # MATCH-6
+renamed_function_params = "deny" # NAME-4
+rest_pat_in_fully_bound_structs = "deny" # MATCH-7
+rest_pattern_accessible_field = "deny" # MATCH-7
+same_name_method = "deny" # OPS-5
+shadow_same = "deny" # LIFE-9
+shadow_unrelated = "deny" # LIFE-10
+single_char_lifetime_names = "deny" # LIFE-4
+std_instead_of_core = "deny" # FILE-5
+str_to_string = "deny" # OPS-3
+string_add = "deny" # TEXT-5
+string_lit_chars_any = "deny" # TEXT-7
+string_slice = "deny" # TEXT-3
+suspicious_xor_used_as_pow = "deny" # ARITH-1
+todo = "deny" # PANIC-2
+try_err = "deny" # FLOW-1
+undocumented_unsafe_blocks = "deny" # UNSAFE-4
+unimplemented = "deny" # PANIC-2
+unnecessary_safety_comment = "deny" # UNSAFE-4
+unnecessary_safety_doc = "deny" # DOC-11
+unnecessary_self_imports = "deny" # FILE-5
+unseparated_literal_suffix = "deny" # ARITH-11
+unused_result_ok = "deny" # FLOW-10
+unused_trait_names = "deny" # FILE-4
+unwrap_used = "deny" # PANIC-2
+use_debug = "deny" # TEXT-6
+verbose_file_reads = "deny" # IO-3
+wildcard_enum_match_arm = "deny" # MATCH-1
+
+# ---------------------------------------------------------------------------
+# Profiles. Dev and release differ in optimization level. Both trap on
+# overflow and both abort on panic. A workspace whose dependency catches
+# panics as part of its contract writes, in both profiles,
+#   panic = "unwind" # reason: <why the dependency needs it>
+# and keeps that line when the block is updated (PANIC-6).
+# ---------------------------------------------------------------------------
+
+[profile.dev]
+# Line tables keep file and line in backtraces; full debug information and the
+# incremental cache were most of the build directory, and saved no rebuild time.
+debug = "line-tables-only"
+incremental = false
+overflow-checks = true
+panic = "abort"
+
+[profile.release]
+codegen-units = 1
+debug = "line-tables-only"
+incremental = false
+lto = "fat"
+opt-level = 3
+overflow-checks = true
+panic = "abort"
+
+# The release profile for the gate's tests: the same checks and the same panic
+# behavior, without the whole-program optimization that only the shipped
+# artifact needs.
+[profile.release-test]
+inherits = "release"
+codegen-units = 16
+lto = false
+
+# The release profile for an artifact that is bound by size (PERF-4).
+[profile.small]
+inherits = "release"
+debug = false
+opt-level = "z"
+strip = "symbols"
+
+# plainstyle:end
