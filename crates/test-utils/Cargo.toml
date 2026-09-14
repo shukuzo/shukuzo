@@ -1,0 +1,23 @@
+[package]
+name = "shukuzo-test-utils"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+parking_lot.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+zstd.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+nix.workspace = true
+
+[lints]
+workspace = true

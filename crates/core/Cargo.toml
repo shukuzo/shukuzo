@@ -1,0 +1,48 @@
+[package]
+name = "shukuzo-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[features]
+testing = []
+
+[dependencies]
+ethereum = { workspace = true, features = ["with-scale"] }
+sp-runtime = { workspace = true }
+hash-db = { workspace = true }
+sp-trie = { workspace = true }
+parity-scale-codec = { workspace = true, features = ["derive", "std"] }
+trie-db = { workspace = true }
+sp-core = { workspace = true }
+sp-storage = { workspace = true }
+scale-info = { workspace = true, features = ["decode"] }
+sp-crypto-hashing = { workspace = true }
+frame-metadata = { workspace = true, features = ["current", "std", "legacy"] }
+arrow = { workspace = true }
+petgraph = { workspace = true }
+scale-type-resolver = { workspace = true, features = ["scale-info"] }
+frame-decode = { workspace = true }
+scale-bits = { workspace = true }
+parking_lot.workspace = true
+event-listener.workspace = true
+
+[dev-dependencies]
+scale-decode = { workspace = true }
+shukuzo-test-utils.workspace = true
+scale-info = { workspace = true, features = ["derive"] }
+zstd.workspace = true
+flate2 = { workspace = true, features = ["rust_backend"] }
+serde_json = { workspace = true, features = ["std"] }
+hex = { workspace = true, features = ["std"] }
+# The tests build trie databases with the standard hasher, as the node does.
+sp-trie = { workspace = true, features = ["std"] }
+sp-runtime = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true
