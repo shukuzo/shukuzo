@@ -2,6 +2,7 @@
 resolver = "3"
 exclude = ["vendor/redb"]
 members = [
+    "crates/allocator",
     "crates/core",
     "crates/test-utils",
 ]
