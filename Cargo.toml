@@ -5,9 +5,11 @@ members = [
     "crates/allocator",
     "crates/core",
     "crates/test-utils",
+    "crates/executor",
 ]
 default-members = [
     "crates/core",
+    "crates/executor",
 ]
 
 [workspace.package]

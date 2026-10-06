@@ -1,0 +1,60 @@
+[package]
+name = "shukuzo-executor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+wasmtime = { workspace = true, features = ["cache", "cranelift", "jitdump", "parallel-compilation", "pooling-allocator"] }
+sc-allocator.workspace = true
+sc-executor.workspace = true
+sc-executor-common.workspace = true
+sp-core = { workspace = true, features = ["std"] }
+sp-crypto-hashing = { workspace = true, features = ["std"] }
+sp-io = { workspace = true, features = ["std"] }
+sp-runtime-interface = { workspace = true, features = ["std"] }
+sp-version = { workspace = true, features = ["std"] }
+sp-wasm-interface = { workspace = true, features = ["std", "wasmtime"] }
+parity-scale-codec.workspace = true
+schnellru.workspace = true
+parking_lot.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+
+[features]
+# The test support other packages share: the executor's counters.
+testing = []
+
+# The executor's integration tests read the test support; its unit tests compile them under `cfg(test)`.
+[[test]]
+name = "executor"
+path = "tests/executor/main.rs"
+required-features = ["testing"]
+
+# This fixture runs as an ordinary executable so Cargo applies the shipped panic strategy.
+[[example]]
+name = "host_panic"
+path = "tests/executor/host_panic_main.rs"
+
+[dev-dependencies]
+shukuzo-test-utils.workspace = true
+frame-benchmarking = { workspace = true, features = ["std"] }
+sp-crypto-ec-utils = { workspace = true, features = ["bls12-381", "std"] }
+cumulus-primitives-proof-size-hostfunction = { workspace = true, features = ["std"] }
+sp-runtime = { workspace = true, features = ["std"] }
+sp-state-machine = { workspace = true, features = ["std"] }
+sp-externalities = { workspace = true, features = ["std"] }
+sp-panic-handler.workspace = true
+sp-trie.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+hex = { workspace = true, features = ["std"] }
+zstd.workspace = true
+wat.workspace = true
+
+[lints]
+workspace = true

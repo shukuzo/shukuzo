@@ -1,0 +1,747 @@
+//! Crafted modules through both executors: every refusal and boundary of the call protocol answers
+//! with the SDK executor's exact value.
+
+mod proofs;
+mod trie_roots;
+
+use parity_scale_codec::Encode as _;
+use sc_executor::error::Error;
+use sc_executor::{RuntimeVersionOf as _, WasmExecutor};
+use shukuzo_executor::{Executor, MissingImports};
+use sp_core::traits::{
+    CallContext, CodeExecutor as _, ReadRuntimeVersion as _, WrappedRuntimeCode,
+};
+use sp_state_machine::BasicExternalities;
+use std::borrow::Cow;
+
+use crate::wasm::{HEAP_BASE, MEMORY, code, legacy, runtime, version};
+
+/// An entry point that returns its input.
+pub(crate) const ECHO: &str = r#"(func (export "echo") (param $ptr i32) (param $len i32) (result i64)
+    (i64.or
+        (i64.extend_i32_u (local.get $ptr))
+        (i64.shl (i64.extend_i32_u (local.get $len)) (i64.const 32))))"#;
+
+/// A runtime whose `Core_version` returns `answer` from its data.
+pub(crate) fn answering(answer: &[u8]) -> String {
+    let bytes: String = answer.iter().map(|byte| format!("\\{byte:02x}")).collect();
+    format!(
+        r#"(data (i32.const 0) "{bytes}")
+        (func (export "Core_version") (param i32 i32) (result i64)
+            (i64.shl (i64.const {}) (i64.const 32)))"#,
+        answer.len()
+    )
+}
+
+/// The SDK's executor and Shukuzo's, as the node builds them.
+struct Pair {
+    sdk: WasmExecutor<crate::HostFunctions>,
+    ours: Executor<crate::HostFunctions>,
+}
+
+impl Pair {
+    fn new() -> Self {
+        Self { sdk: crate::sdk(), ours: crate::ours() }
+    }
+
+    /// Both executors' answers to `method` of `wasm`, on chain with `heap_pages` or off chain.
+    fn call(
+        &self,
+        wasm: &[u8],
+        heap_pages: Option<u64>,
+        context: CallContext,
+        method: &str,
+        data: &[u8],
+    ) -> [Result<Vec<u8>, Error>; 2] {
+        let fetcher = WrappedRuntimeCode(Cow::Borrowed(wasm));
+        let code = code(&fetcher, heap_pages);
+        let mut ext = BasicExternalities::default();
+        [
+            self.sdk.call(&mut ext, &code, method, data, context).0,
+            self.ours.call(&mut ext, &code, method, data, context).0,
+        ]
+    }
+
+    fn onchain(&self, wasm: &[u8], method: &str, data: &[u8]) -> [Result<Vec<u8>, Error>; 2] {
+        self.call(wasm, None, CallContext::Onchain, method, data)
+    }
+
+    /// Both executors' `runtime_version` and `read_runtime_version` of `wasm`.
+    fn versions(&self, wasm: &[u8]) -> [String; 4] {
+        let fetcher = WrappedRuntimeCode(Cow::Borrowed(wasm));
+        let code = code(&fetcher, None);
+        let mut ext = BasicExternalities::default();
+        [
+            format!("{:?}", self.sdk.runtime_version(&mut ext, &code)),
+            format!("{:?}", self.ours.runtime_version(&mut ext, &code)),
+            format!("{:?}", self.sdk.read_runtime_version(wasm, &mut ext)),
+            format!("{:?}", self.ours.read_runtime_version(wasm, &mut ext)),
+        ]
+    }
+}
+
+/// The SDK's answer is `expected`, and Shukuzo's is the SDK's.
+fn assert_answers(answers: [Result<Vec<u8>, Error>; 2], expected: &str) {
+    let [sdk, ours] = answers.map(|answer| format!("{answer:?}"));
+    assert_eq!(sdk, expected);
+    assert_eq!(ours, sdk);
+}
+
+/// The SDK's answer is an error whose debug form starts with `prefix`, and Shukuzo's is the SDK's.
+/// Returns that form.
+fn assert_refusals(answers: [Result<Vec<u8>, Error>; 2], prefix: &str) -> String {
+    let [sdk, ours] = answers.map(|answer| format!("{answer:?}"));
+    assert!(sdk.starts_with(prefix), "{sdk}");
+    assert_eq!(ours, sdk);
+    sdk
+}
+
+#[test]
+fn memory_forms_answer_as_the_sdk() {
+    let pair = Pair::new();
+    let input = b"forms";
+    let success = format!("{:?}", Ok::<_, Error>(input.to_vec()));
+    let unexported = r#"Err(Other("memory is not exported under `memory` name"))"#;
+    for (field, expected) in [
+        (MEMORY, success.as_str()),
+        (r#"(import "env" "memory" (memory 1))"#, success.as_str()),
+        (r#"(import "env" "heap" (memory 1))"#, unexported),
+        ("(memory 1)", unexported),
+        (
+            r#"(memory 1)
+(global (export "memory") i32 (i32.const 0))"#,
+            r#"Err(Other("the `memory` export should have memory type"))"#,
+        ),
+    ] {
+        assert_answers(pair.onchain(&runtime(&[field, HEAP_BASE, ECHO]), "echo", input), expected);
+    }
+}
+
+#[test]
+fn heap_base_forms_answer_as_the_sdk() {
+    let pair = Pair::new();
+    for (field, expected) in [
+        ("", r#"Err(Other("__heap_base is not found"))"#),
+        (r#"(func (export "__heap_base"))"#, r#"Err(Other("__heap_base is not a global"))"#),
+        (
+            r#"(global (export "__heap_base") i64 (i64.const 1024))"#,
+            r#"Err(Other("__heap_base is not a i32"))"#,
+        ),
+    ] {
+        assert_answers(pair.onchain(&runtime(&[MEMORY, field, ECHO]), "echo", &[]), expected);
+    }
+}
+
+#[test]
+fn entry_point_forms_answer_as_the_sdk() {
+    let pair = Pair::new();
+    for (field, expected) in [
+        ("", r#"Err(Other("Exported method echo is not found"))"#),
+        (
+            r#"(global (export "echo") i32 (i32.const 0))"#,
+            r#"Err(Other("Export echo is not a function"))"#,
+        ),
+        (
+            r#"(func (export "echo") (param i32) (result i64) (i64.const 0))"#,
+            r#"Err(Other("Exported function 'echo' has invalid signature."))"#,
+        ),
+    ] {
+        assert_answers(pair.onchain(&runtime(&[MEMORY, HEAP_BASE, field]), "echo", &[]), expected);
+    }
+}
+
+/// The SDK resolves the entry point before it builds an allocator from `__heap_base`
+/// (`runtime.rs:169-173`), so a hostile heap base is never reached for a missing method.
+#[test]
+fn a_hostile_heap_base_answers_as_the_sdk() {
+    let pair = Pair::new();
+    let hostile = r#"(global (export "__heap_base") i32 (i32.const -1))"#;
+    assert_answers(
+        pair.onchain(&runtime(&[MEMORY, hostile]), "echo", &[]),
+        r#"Err(Other("Exported method echo is not found"))"#,
+    );
+    assert_answers(
+        pair.onchain(&runtime(&[MEMORY, hostile, ECHO]), "echo", &[]),
+        r#"Err(RuntimePanicked("attempt to multiply with overflow"))"#,
+    );
+}
+
+#[test]
+fn imports_answer_as_the_sdk() {
+    let pair = Pair::new();
+    for (field, expected) in [
+        (
+            r#"(import "other" "f" (func))"#,
+            r#"Err(RuntimeConstruction(Other("host doesn't provide any imports from non-env module: other:f")))"#,
+        ),
+        (
+            r#"(import "env" "g" (global i32))"#,
+            r#"Err(RuntimeConstruction(Other("host doesn't provide any non function imports: env:g")))"#,
+        ),
+        (
+            r#"(import "env" "t" (table 1 funcref))"#,
+            r#"Err(RuntimeConstruction(Other("host doesn't provide any non function imports: env:t")))"#,
+        ),
+        (
+            r#"(import "env" "ext_missing_version_1" (func))"#,
+            r#"Err(RuntimeConstruction(Other("runtime requires function imports which are not present on the host: 'env:ext_missing_version_1'")))"#,
+        ),
+    ] {
+        assert_answers(
+            pair.onchain(&runtime(&[field, MEMORY, HEAP_BASE, ECHO]), "echo", &[]),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn traps_and_panics_answer_as_the_sdk() {
+    let pair = Pair::new();
+    let _ = assert_refusals(
+        pair.onchain(
+            &runtime(&[
+                MEMORY,
+                HEAP_BASE,
+                r#"(func (export "echo") (param i32 i32) (result i64) unreachable)"#,
+            ]),
+            "echo",
+            &[],
+        ),
+        r#"Err(AbortedDueToTrap(MessageWithBacktrace { message: "wasm trap: wasm `unreachable` instruction executed", backtrace: Some("#,
+    );
+    let _ = assert_refusals(
+        pair.onchain(
+            &runtime(&[
+                r#"(import "env" "ext_panic_handler_abort_on_panic_version_1" (func $abort (param i64)))"#,
+                MEMORY,
+                HEAP_BASE,
+                r#"(data (i32.const 0) "boom")"#,
+                r#"(func (export "echo") (param i32 i32) (result i64)
+                    (call $abort (i64.const 0x400000000))
+                    unreachable)"#,
+            ]),
+            "echo",
+            &[],
+        ),
+        r#"Err(AbortedDueToPanic(MessageWithBacktrace { message: "boom", backtrace: Some("#,
+    );
+}
+
+#[test]
+fn memory_bounds_answer_as_the_sdk() {
+    let pair = Pair::new();
+    let returning = |answer: &str| {
+        runtime(&[
+            MEMORY,
+            HEAP_BASE,
+            &format!(r#"(func (export "echo") (param i32 i32) (result i64) (i64.const {answer}))"#),
+        ])
+    };
+    assert_answers(
+        pair.onchain(&returning("0xffffffff00000000"), "echo", &[]),
+        "Err(OutputExceedsBounds)",
+    );
+    assert_answers(
+        pair.onchain(&returning("0x00000001ffffffff"), "echo", &[]),
+        "Err(OutputExceedsBounds)",
+    );
+    assert_answers(pair.onchain(&returning("0x0000000000010000"), "echo", &[]), "Ok([])");
+    let one_page = runtime(&[
+        r#"(memory (export "memory") 1 1)"#,
+        HEAP_BASE,
+        r#"(data (i32.const 65535) "\ab")"#,
+        r#"(func (export "last_byte") (param i32 i32) (result i64)
+            (i64.const 0x000000010000ffff))
+        (func (export "empty_at_end") (param i32 i32) (result i64)
+            (i64.const 0x0000000000010000))
+        (func (export "empty_past_end") (param i32 i32) (result i64)
+            (i64.const 0x0000000000010001))
+        (func (export "at_end") (param i32 i32) (result i64)
+            (i64.const 0x0000000100010000))
+        (func (export "across_end") (param i32 i32) (result i64)
+            (i64.const 0x000000020000ffff))"#,
+    ]);
+    for (method, expected) in [
+        ("last_byte", "Ok([171])"),
+        ("empty_at_end", "Ok([])"),
+        ("empty_past_end", "Err(OutputExceedsBounds)"),
+        ("at_end", "Err(OutputExceedsBounds)"),
+        ("across_end", "Err(OutputExceedsBounds)"),
+    ] {
+        assert_answers(pair.call(&one_page, Some(0), CallContext::Onchain, method, &[]), expected);
+    }
+    let refusal = assert_refusals(
+        pair.onchain(
+            &runtime(&[
+                r#"(import "env" "ext_misc_print_utf8_version_1" (func $print (param i64)))"#,
+                MEMORY,
+                HEAP_BASE,
+                r#"(func (export "echo") (param i32 i32) (result i64)
+                    (call $print (i64.const 0x00000010fffffff8))
+                    (i64.const 0))"#,
+            ]),
+            "echo",
+            &[],
+        ),
+        "Err(AbortedDueToTrap(MessageWithBacktrace { message: ",
+    );
+    assert!(refusal.contains("memory read is out of bounds"), "{refusal}");
+}
+
+/// With `:heappages` zero the memory is the module's one page: a heap from 32,744 holds the empty
+/// input's 16 bytes and one 32 KiB allocation ending exactly at the page boundary, and no byte more.
+#[test]
+fn heap_exhaustion_at_the_page_boundary_answers_as_the_sdk() {
+    let pair = Pair::new();
+    let wasm = runtime(&[
+        r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
+        MEMORY,
+        r#"(global (export "__heap_base") i32 (i32.const 32744))"#,
+        r#"(func (export "fill") (param i32 i32) (result i64)
+            (i32.store (i32.const 0) (call $malloc (i32.const 32768)))
+            (i64.const 0x400000000))"#,
+        r#"(func (export "overflow") (param i32 i32) (result i64)
+            (drop (call $malloc (i32.const 32768)))
+            (drop (call $malloc (i32.const 1)))
+            (i64.const 0))"#,
+    ]);
+    let zero = Some(0);
+    assert_answers(
+        pair.call(&wasm, zero, CallContext::Onchain, "fill", &[]),
+        &format!("{:?}", Ok::<_, Error>(32768_u32.to_le_bytes().to_vec())),
+    );
+    let _ = assert_refusals(
+        pair.call(&wasm, zero, CallContext::Onchain, "overflow", &[]),
+        r#"Err(AbortedDueToTrap(MessageWithBacktrace { message: "host code panicked while being called by the runtime: Failed to allocate memory: \"Allocator ran out of space\"""#,
+    );
+    assert_answers(
+        pair.call(&wasm, zero, CallContext::Onchain, "fill", &[0; 40_000]),
+        "Err(Allocator(AllocatorOutOfSpace))",
+    );
+    assert_answers(
+        pair.onchain(&wasm, "fill", &vec![0; 33 * 1024 * 1024]),
+        "Err(Allocator(RequestedAllocationTooLarge))",
+    );
+}
+
+/// The allocator's imports return the SDK's pointers for one sequence of allocations and frees,
+/// and refuse an invalid free, a second free and an oversized allocation with the SDK's trap text.
+#[test]
+fn allocator_calls_answer_as_the_sdk() {
+    let pair = Pair::new();
+    let imports = [
+        r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
+        r#"(import "env" "ext_allocator_free_version_1" (func $free (param i32)))"#,
+    ];
+    let sequence = runtime(&[
+        imports[0],
+        imports[1],
+        MEMORY,
+        HEAP_BASE,
+        r#"(func (export "sequence") (param i32 i32) (result i64)
+            (local $first i32) (local $second i32)
+            (local.set $first (call $malloc (i32.const 8)))
+            (local.set $second (call $malloc (i32.const 100)))
+            (call $free (local.get $first))
+            (i32.store (i32.const 0) (local.get $first))
+            (i32.store (i32.const 4) (local.get $second))
+            (i32.store (i32.const 8) (call $malloc (i32.const 5)))
+            (call $free (local.get $second))
+            (i32.store (i32.const 12) (call $malloc (i32.const 70000)))
+            (i32.store (i32.const 16) (call $malloc (i32.const 0)))
+            (i32.store (i32.const 20) (call $malloc (i32.const 100)))
+            (i64.const 0x1800000000))"#,
+    ]);
+    let [sdk, ours] = pair.onchain(&sequence, "sequence", &[]).map(|answer| format!("{answer:?}"));
+    assert!(sdk.starts_with("Ok(["), "{sdk}");
+    assert_eq!(ours, sdk);
+    let refusing = |body: &str| {
+        runtime(&[
+            imports[0],
+            imports[1],
+            MEMORY,
+            HEAP_BASE,
+            &format!(
+                r#"(func (export "refused") (param i32 i32) (result i64) {body} (i64.const 0))"#
+            ),
+        ])
+    };
+    let trap = r#"Err(AbortedDueToTrap(MessageWithBacktrace { message: "host code panicked while being called by the runtime: "#;
+    let _ = assert_refusals(
+        pair.onchain(&refusing("(call $free (i32.const 12))"), "refused", &[]),
+        &format!("{trap}Failed to deallocate memory: "),
+    );
+    let _ = assert_refusals(
+        pair.onchain(
+            &refusing(
+                "(call $free (call $malloc (i32.const 8)))
+                (call $free (i32.sub (call $malloc (i32.const 16)) (i32.const 16)))",
+            ),
+            "refused",
+            &[],
+        ),
+        &format!("{trap}Failed to deallocate memory: "),
+    );
+    let _ = assert_refusals(
+        pair.onchain(&refusing("(drop (call $malloc (i32.const 0x2000001)))"), "refused", &[]),
+        &format!(r#"{trap}Failed to allocate memory: \"Requested allocation size is too large\"""#),
+    );
+}
+
+const TWOX_128: &str =
+    r#"(import "env" "ext_hashing_twox_128_version_1" (func $twox_128 (param i64) (result i32)))"#;
+
+/// The hash's import returns the SDK's digests at the SDK's pointers, and refuses an input beyond
+/// the memory and a digest the heap cannot hold with the SDK's trap text.
+#[test]
+fn hash_calls_answer_as_the_sdk() {
+    let pair = Pair::new();
+    let hashes = runtime(&[
+        TWOX_128,
+        MEMORY,
+        HEAP_BASE,
+        r#"(data (i32.const 0) "shukuzo")"#,
+        r#"(func (export "hashes") (param i32 i32) (result i64)
+            (local $first i32) (local $second i32)
+            (local.set $first (call $twox_128 (i64.const 0x700000000)))
+            (local.set $second (call $twox_128 (i64.const 0)))
+            (i32.store (i32.const 64) (local.get $first))
+            (i32.store (i32.const 68) (local.get $second))
+            (i64.store (i32.const 72) (i64.load (local.get $first)))
+            (i64.store (i32.const 80) (i64.load offset=8 (local.get $first)))
+            (i64.store (i32.const 88) (i64.load (local.get $second)))
+            (i64.store (i32.const 96) (i64.load offset=8 (local.get $second)))
+            (i64.const 0x2800000040))"#,
+    ]);
+    let [sdk, ours] = pair.onchain(&hashes, "hashes", &[]).map(|answer| format!("{answer:?}"));
+    let digest = |input: &[u8]| {
+        let digest = format!("{:?}", sp_core::hashing::twox_128(input));
+        digest[1..digest.len() - 1].to_owned()
+    };
+    assert!(sdk.starts_with("Ok(["), "{sdk}");
+    assert!(sdk.contains(&digest(b"shukuzo")), "{sdk}");
+    assert!(sdk.contains(&digest(b"")), "{sdk}");
+    assert_eq!(ours, sdk);
+    let refusal = assert_refusals(
+        pair.onchain(
+            &runtime(&[
+                TWOX_128,
+                MEMORY,
+                HEAP_BASE,
+                r#"(func (export "unbounded") (param i32 i32) (result i64)
+                    (drop (call $twox_128 (i64.const 0x00000010fffffff8)))
+                    (i64.const 0))"#,
+            ]),
+            "unbounded",
+            &[],
+        ),
+        "Err(AbortedDueToTrap(MessageWithBacktrace { message: ",
+    );
+    assert!(
+        refusal.contains("memory read is out of bounds: could not marshal the 'data' argument through the WASM FFI boundary while executing 'twox_128' from interface 'Hashing'"),
+        "{refusal}"
+    );
+    let exhausted = runtime(&[
+        r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
+        TWOX_128,
+        MEMORY,
+        r#"(global (export "__heap_base") i32 (i32.const 32744))"#,
+        r#"(func (export "exhausted") (param i32 i32) (result i64)
+            (drop (call $malloc (i32.const 32768)))
+            (drop (call $twox_128 (i64.const 0)))
+            (i64.const 0))"#,
+    ]);
+    let _ = assert_refusals(
+        pair.call(&exhausted, Some(0), CallContext::Onchain, "exhausted", &[]),
+        r#"Err(AbortedDueToTrap(MessageWithBacktrace { message: "Allocator ran out of space""#,
+    );
+}
+
+/// The host functions open sp-io's spans, in the order the runtime calls them, as the SDK's
+/// generated host functions do, in every profile: the probe records each span's target and name
+/// where the host function builds it, whether or not a subscriber enables the trace level.
+#[test]
+fn host_functions_open_the_sdk_spans() {
+    let pair = Pair::new();
+    let wasm = runtime(&[
+        r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
+        r#"(import "env" "ext_allocator_free_version_1" (func $free (param i32)))"#,
+        TWOX_128,
+        r#"(import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))"#,
+        r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))"#,
+        MEMORY,
+        HEAP_BASE,
+        r#"(func (export "spans") (param i32 i32) (result i64)
+            (call $free (call $malloc (i32.const 8)))
+            (drop (call $twox_128 (i64.const 0x400000000)))
+            (drop (call $get (i64.const 0)))
+            (call $set (i64.const 0) (i64.const 0))
+            (i64.const 0))"#,
+    ]);
+    let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
+    let code = code(&fetcher, None);
+    let sdk = shukuzo_executor::testing::spans(|| {
+        let answer = pair
+            .sdk
+            .call(&mut BasicExternalities::default(), &code, "spans", &[], CallContext::Onchain)
+            .0;
+        assert_eq!(format!("{answer:?}"), "Ok([])");
+    });
+    let ours = shukuzo_executor::testing::spans(|| {
+        let answer = pair
+            .ours
+            .call(&mut BasicExternalities::default(), &code, "spans", &[], CallContext::Onchain)
+            .0;
+        assert_eq!(format!("{answer:?}"), "Ok([])");
+    });
+    // The SDK's executor runs sp-io's own host functions, which open these spans where the trace
+    // level is on, and passes no probe.
+    assert!(sdk.is_empty(), "{sdk:?}");
+    assert_eq!(
+        ours,
+        [
+            ("sp_io::allocator", "malloc_version_1"),
+            ("sp_io::allocator", "free_version_1"),
+            ("sp_io::hashing", "twox_128_version_1"),
+            ("sp_io::storage", "get_version_1"),
+            ("sp_io::storage", "set_version_1"),
+        ]
+    );
+}
+
+/// An allocation whose arithmetic overflows unwinds inside the allocator. The SDK has moved its
+/// allocator out of the host state for the allocation, so reading its statistics after the call
+/// panics; a legacy runtime's version then fails to prepare instead of being unknown. The memory is
+/// the whole 4 GiB, and the empty input's 16 bytes leave the heap 24 bytes below 2^32, which one
+/// 16-byte allocation and its header exceed.
+#[test]
+fn an_unwinding_allocator_answers_as_the_sdk() {
+    let pair = Pair::new();
+    let malloc = r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#;
+    let memory = r#"(memory (export "memory") 5536)"#;
+    let heap_base = r#"(global (export "__heap_base") i32 (i32.const -40))"#;
+    let unwinding = |name: &str| {
+        format!(
+            r#"(func (export "{name}") (param i32 i32) (result i64)
+                (drop (call $malloc (i32.const 16)))
+                (i64.const 0))"#
+        )
+    };
+    assert_answers(
+        pair.onchain(&runtime(&[malloc, memory, heap_base, &unwinding("unwind")]), "unwind", &[]),
+        r#"Err(RuntimePanicked("Allocator is always set and only unavailable when doing an allocation/deallocation; qed"))"#,
+    );
+    let [sdk, ours, sdk_read, ours_read] =
+        pair.versions(&legacy(&[malloc, memory, heap_base, &unwinding("Core_version")]));
+    assert_eq!(
+        sdk,
+        r#"Err(RuntimeConstruction(Instantiation("panic in call to get runtime version")))"#
+    );
+    assert_eq!(ours, sdk);
+    assert!(sdk_read.contains("Allocator is always set and only unavailable"), "{sdk_read}");
+    assert_eq!(ours_read, sdk_read);
+}
+
+/// On chain `:heappages` selects the heap, truncated to `u32` as the SDK casts it; off chain the
+/// executor's own.
+#[test]
+fn heap_pages_select_the_memory_as_the_sdk() {
+    let pair = Pair::new();
+    let wasm = runtime(&[
+        MEMORY,
+        HEAP_BASE,
+        r#"(func (export "pages") (param i32 i32) (result i64)
+            (i32.store (i32.const 0) (memory.size))
+            (i64.const 0x400000000))"#,
+    ]);
+    let pages = |count: u32| format!("{:?}", Ok::<_, Error>(count.to_le_bytes().to_vec()));
+    let three = Some(3);
+    assert_answers(pair.call(&wasm, three, CallContext::Onchain, "pages", &[]), &pages(4));
+    assert_answers(
+        pair.call(&wasm, three, CallContext::Offchain, "pages", &[]),
+        &pages(1 + crate::HEAP_PAGES),
+    );
+    assert_answers(
+        pair.call(&wasm, None, CallContext::Onchain, "pages", &[]),
+        &pages(1 + crate::HEAP_PAGES),
+    );
+    assert_answers(
+        pair.call(&wasm, Some(u64::from(u32::MAX) + 4), CallContext::Onchain, "pages", &[]),
+        &pages(4),
+    );
+}
+
+fn assert_versions(pair: &Pair, wasm: &[u8], prepared: &str, read: &str) {
+    let [sdk, ours, sdk_read, ours_read] = pair.versions(wasm);
+    assert_eq!(sdk, prepared);
+    assert_eq!(ours, sdk);
+    assert_eq!(sdk_read, read);
+    assert_eq!(ours_read, sdk_read);
+}
+
+#[test]
+fn versions_answer_as_the_sdk() {
+    let pair = Pair::new();
+    let embedded = version(1);
+    assert_versions(
+        &pair,
+        &runtime(&[MEMORY, HEAP_BASE]),
+        &format!("{:?}", Ok::<_, Error>(embedded.clone())),
+        &format!("{:?}", Ok::<_, String>(embedded.encode())),
+    );
+    let answered = version(2);
+    let answer = answering(&answered.encode());
+    assert_versions(
+        &pair,
+        &legacy(&[MEMORY, HEAP_BASE, &answer]),
+        &format!("{:?}", Ok::<_, Error>(answered.clone())),
+        &format!("{:?}", Ok::<_, String>(answered.encode())),
+    );
+    assert_versions(
+        &pair,
+        &legacy(&[MEMORY, HEAP_BASE]),
+        r#"Err(ApiError("Unknown version"))"#,
+        r#"Err("Other: Exported method Core_version is not found")"#,
+    );
+    assert_versions(
+        &pair,
+        &legacy(&[MEMORY, HEAP_BASE, &answering(&[1])]),
+        r#"Err(RuntimeConstruction(Instantiation("failed to decode \"Core_version\" result using old runtime version")))"#,
+        &format!("{:?}", Ok::<_, String>(vec![1_u8])),
+    );
+    // A legacy runtime may import what the host lacks: the read stubs it, and a call of it traps.
+    let missing = r#"(import "env" "ext_missing_version_1" (func $missing))"#;
+    assert_versions(
+        &pair,
+        &legacy(&[missing, MEMORY, HEAP_BASE, &answer]),
+        r#"Err(RuntimeConstruction(Other("runtime requires function imports which are not present on the host: 'env:ext_missing_version_1'")))"#,
+        &format!("{:?}", Ok::<_, String>(answered.encode())),
+    );
+    let [_, _, sdk_read, ours_read] = pair.versions(&legacy(&[
+        missing,
+        MEMORY,
+        HEAP_BASE,
+        r#"(func (export "Core_version") (param i32 i32) (result i64) (call $missing) (i64.const 0))"#,
+    ]));
+    assert!(
+        sdk_read.starts_with(r#"Err("Execution aborted due to trap: call to a missing function env:ext_missing_version_1"#),
+        "{sdk_read}"
+    );
+    assert_eq!(ours_read, sdk_read);
+    let [_, _, sdk_read, ours_read] = pair.versions(b"not a module");
+    assert!(
+        sdk_read.starts_with(
+            r#"Err("Failed to create runtime blob: Other(\"cannot deserialize module: "#
+        ),
+        "{sdk_read}"
+    );
+    assert_eq!(ours_read, sdk_read);
+}
+
+/// A start function that calls the host runs before any heap exists. Both executors refuse the
+/// call as an instantiation failure; the SDK's host function panics on its unset memory and its
+/// wrapper turns the panic into the trap, Shukuzo's host function returns its error.
+#[test]
+fn a_start_function_calling_the_host_is_refused() {
+    let pair = Pair::new();
+    let wasm = runtime(&[
+        r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
+        MEMORY,
+        HEAP_BASE,
+        "(func $start (drop (call $malloc (i32.const 8))))",
+        "(start $start)",
+        ECHO,
+    ]);
+    let [sdk, ours] = pair.onchain(&wasm, "echo", &[]).map(|answer| format!("{answer:?}"));
+    assert!(
+        sdk.starts_with(
+            r#"Err(RuntimeConstruction(Other("failed to instantiate a new WASM module instance: "#
+        ),
+        "{sdk}"
+    );
+    assert!(
+        sdk.contains(
+            "host code panicked while being called by the runtime: memory is always set; qed"
+        ),
+        "{sdk}"
+    );
+    assert!(
+        ours.starts_with(
+            r#"Err(RuntimeConstruction(Other("failed to instantiate a new WASM module instance: "#
+        ),
+        "{ours}"
+    );
+    assert!(ours.contains("the runtime called the host before its instance existed"), "{ours}");
+}
+
+/// `uncached_call` reads no version and caches nothing: a runtime whose `Core_version` answers
+/// bytes no version decodes from still answers its export, a missing host function is refused or
+/// stubbed as asked, and a trap is the SDK's.
+#[test]
+fn uncached_calls_answer_as_the_sdk() {
+    let pair = Pair::new();
+    let uncached = |wasm: &[u8], allow_missing: bool, method: &str| -> [String; 2] {
+        let blob = || sc_executor_common::runtime_blob::RuntimeBlob::new(wasm).expect("blob");
+        let mut ext = BasicExternalities::default();
+        let missing = if allow_missing { MissingImports::Stub } else { MissingImports::Reject };
+        [
+            format!(
+                "{:?}",
+                pair.sdk.uncached_call(blob(), &mut ext, allow_missing, method, &[1, 2, 3])
+            ),
+            format!("{:?}", pair.ours.uncached_call(blob(), &mut ext, missing, method, &[1, 2, 3])),
+        ]
+    };
+    let malformed = legacy(&[MEMORY, HEAP_BASE, ECHO, &answering(&[0xFF])]);
+    let answers = uncached(&malformed, false, "echo");
+    assert_eq!(answers[0], "Ok([1, 2, 3])");
+    assert_eq!(answers[1], answers[0]);
+    let missing = legacy(&[
+        r#"(import "env" "ext_missing_version_1" (func $missing))"#,
+        MEMORY,
+        HEAP_BASE,
+        ECHO,
+        r#"(func (export "calls_missing") (param i32 i32) (result i64) call $missing i64.const 0)"#,
+    ]);
+    for (allow_missing, method, prefix) in [
+        (false, "echo", "Err(Other(\"Failed to create module"),
+        (true, "echo", "Ok([1, 2, 3])"),
+        (true, "calls_missing", "Err(AbortedDueToTrap("),
+    ] {
+        let answers = uncached(&missing, allow_missing, method);
+        assert!(answers[0].starts_with(prefix), "{}", answers[0]);
+        assert_eq!(answers[1], answers[0]);
+    }
+}
+
+#[test]
+fn disabled_wasm_features_are_refused_as_the_sdk() {
+    let pair = Pair::new();
+    let allowed = runtime(&[MEMORY, HEAP_BASE, ECHO]);
+    assert_answers(pair.onchain(&allowed, "echo", b"ok"), "Ok([111, 107])");
+    for (feature, memory, extra, refusal) in [
+        ("simd", MEMORY, "(func (drop (v128.const i32x4 0 0 0 0)))", "cannot deserialize module"),
+        ("reference types", MEMORY, "(func (drop (ref.null func)))", "cannot deserialize module"),
+        (
+            "bulk memory",
+            MEMORY,
+            "(func (memory.copy (i32.const 0) (i32.const 0) (i32.const 0)))",
+            "cannot deserialize module",
+        ),
+        (
+            "multi value",
+            MEMORY,
+            "(func (result i32 i32) (i32.const 0) (i32.const 0))",
+            "cannot deserialize module",
+        ),
+        ("multi memory", MEMORY, "(memory 1)", "cannot create module"),
+        ("threads", r#"(memory (export "memory") 1 2 shared)"#, "", "cannot deserialize module"),
+        ("memory64", r#"(memory (export "memory") i64 1)"#, "", "cannot deserialize module"),
+    ] {
+        let wasm = runtime(&[memory, HEAP_BASE, ECHO, extra]);
+        let refused =
+            assert_refusals(pair.onchain(&wasm, "echo", b"ok"), "Err(RuntimeConstruction(");
+        assert!(refused.contains(refusal), "{feature}: {refused}");
+    }
+    assert_answers(pair.onchain(&allowed, "echo", b"ok"), "Ok([111, 107])");
+}
