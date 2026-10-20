@@ -1,0 +1,98 @@
+[package]
+name = "shukuzo-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+rpds.workspace = true
+arc-swap.workspace = true
+crc32c = { workspace = true }
+zstd = { workspace = true }
+substrate-prometheus-endpoint.workspace = true
+schnellru.workspace = true
+foldhash = { workspace = true, features = ["std"] }
+hashbrown.workspace = true
+parking_lot.workspace = true
+event-listener.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+log = { workspace = true }
+sp-consensus-slots = { workspace = true, features = ["std"] }
+sp-consensus-grandpa = { workspace = true, features = ["std"] }
+sp-blockchain = { workspace = true }
+sc-client-api = { workspace = true }
+sp-database = { workspace = true }
+finality-grandpa = { workspace = true, features = ["derive-codec"] }
+sc-executor = { workspace = true }
+sc-executor-common = { workspace = true }
+sp-io = { workspace = true }
+sp-crypto-ec-utils = { workspace = true, features = ["bls12-381", "std"] }
+cumulus-primitives-proof-size-hostfunction = { workspace = true, features = ["std"] }
+sp-runtime-interface = { workspace = true, features = ["std"] }
+sp-externalities = { workspace = true, features = ["std"] }
+sp-version = { workspace = true }
+sp-crypto-hashing = { workspace = true }
+sp-maybe-compressed-blob = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["std", "raw_value"] }
+blake2b_simd = { workspace = true }
+shukuzo-core = { path = "../core" }
+shukuzo-executor.workspace = true
+redb = { workspace = true }
+rustix = { workspace = true, features = ["fs"] }
+either = { workspace = true }
+rayon = { workspace = true }
+sp-core = { workspace = true, features = ["serde"] }
+sp-panic-handler = { workspace = true }
+sp-runtime = { workspace = true }
+sp-storage = { workspace = true, features = ["serde"] }
+sp-state-machine = { workspace = true, features = ["std"] }
+sp-trie = { workspace = true }
+trie-db = { workspace = true }
+hash-db = { workspace = true }
+parity-scale-codec = { workspace = true }
+frame-metadata = { workspace = true, features = ["current"] }
+frame-decode = { workspace = true }
+scale-info = { workspace = true, features = ["serde"] }
+arrow = { workspace = true }
+hex = { workspace = true, features = ["std"] }
+tempfile = { workspace = true }
+
+[features]
+# The test support other packages share.
+testing = ["shukuzo-core/testing"]
+
+# The store's integration tests read the test support; its unit tests compile them under `cfg(test)`.
+[[test]]
+name = "store"
+path = "tests/store/main.rs"
+required-features = ["testing"]
+
+[dev-dependencies]
+shukuzo-core = { path = "../core", features = ["testing"] }
+crc = { workspace = true }
+shukuzo-test-support.workspace = true
+shukuzo-test-utils.workspace = true
+sc-chain-spec = { workspace = true }
+sc-client-db = { workspace = true, features = ["test-helpers"] }
+sc-consensus-grandpa = { workspace = true }
+sp-wasm-interface = { workspace = true }
+wat = { workspace = true }
+wasmparser = { workspace = true }
+frame-benchmarking = { workspace = true, features = ["std"] }
+frame-metadata = { workspace = true, features = ["legacy"] }
+scale-info = { workspace = true, features = ["derive"] }
+sp-runtime = { workspace = true, features = ["serde"] }
+flate2 = { workspace = true, features = ["rust_backend"] }
+serde_json = { workspace = true, features = ["std"] }
+hex = { workspace = true, features = ["std"] }
+smallvec.workspace = true
+
+[lints]
+workspace = true

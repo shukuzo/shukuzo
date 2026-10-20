@@ -1,0 +1,2092 @@
+use core::num::NonZeroU32;
+use core::ops::RangeInclusive;
+use core::sync::atomic;
+use core::{assert_matches, iter};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Cursor, Read as _, Seek as _, SeekFrom, Write as _};
+use std::sync::Arc;
+
+use frame_decode::storage::encode_storage_key_prefix;
+use frame_metadata::{v14, v15};
+use parity_scale_codec::{Compact, Decode as _, Encode};
+use redb::{Database, ReadableTable as _};
+use scale_info::{Path, TypeInfo, meta_type};
+use serde_json::json;
+use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_store::file::{File, Kind};
+use shukuzo_store::pruning::Pruning;
+use shukuzo_store::runtime::Code;
+use shukuzo_store::{ErrorKind, Store, StoreError, proof, verify};
+use sp_core::crypto::AccountId32;
+use sp_runtime::generic::Preamble;
+use sp_runtime::{MultiAddress, OpaqueExtrinsic};
+use sp_storage::StateVersion;
+use sp_storage::well_known_keys::CODE;
+
+use crate::code::{
+    EventRecord, Phase, advance_bodies_through, advance_body, advance_through, event, file,
+    history, history_keeping, history_with_bodies, metadata_code, written,
+};
+use crate::support::executor;
+
+type Row = (Vec<u8>, Entry, Vec<u8>, u32, bool);
+
+#[derive(Encode, TypeInfo)]
+struct Alias([u8; 32]);
+
+#[expect(trivial_numeric_casts, reason = "the derived encoder casts each variant index")]
+mod calls;
+
+use calls::{Call, KeysCall};
+
+fn entry(name: &str) -> Entry {
+    Entry::Main(Entry::of(&encode_storage_key_prefix("Keys", name)).into_owned())
+}
+
+fn key(name: &str, account: &[u8]) -> Vec<u8> {
+    [encode_storage_key_prefix("Keys", name).as_slice(), account].concat()
+}
+
+fn index() -> Entry {
+    Entry::Index(Path {
+        segments: AccountId32::type_info().path.segments.into_iter().map(str::to_owned).collect(),
+    })
+}
+
+fn keys_pallet(upgraded: bool) -> v14::PalletMetadata {
+    v14::PalletMetadata {
+        name: "Pallet",
+        storage: Some(v14::PalletStorageMetadata {
+            prefix: "Keys",
+            entries: [
+                ("First", if upgraded { meta_type::<Alias>() } else { meta_type::<AccountId32>() }),
+                ("Second", meta_type::<AccountId32>()),
+                ("Empty", meta_type::<AccountId32>()),
+            ]
+            .into_iter()
+            .map(|(name, key)| v14::StorageEntryMetadata {
+                name,
+                modifier: v14::StorageEntryModifier::Default,
+                ty: v14::StorageEntryType::Map {
+                    hashers: vec![v14::StorageHasher::Identity],
+                    key,
+                    value: meta_type::<u32>(),
+                },
+                default: 0_u32.encode(),
+                docs: Vec::new(),
+            })
+            .collect(),
+        }),
+        calls: None,
+        event: None,
+        constants: Vec::new(),
+        error: None,
+        index: 0,
+    }
+}
+
+fn runtime(spec: u32, upgraded: bool, raw: bool) -> Vec<u8> {
+    let pallets = vec![keys_pallet(upgraded)];
+    let metadata = if raw {
+        shukuzo_test_support::runtime::pallets_metadata(pallets)
+    } else {
+        v15::RuntimeMetadataV15::new(
+            pallets
+                .into_iter()
+                .map(|pallet| v15::PalletMetadata {
+                    name: pallet.name,
+                    storage: pallet.storage,
+                    calls: pallet.calls,
+                    event: pallet.event,
+                    constants: pallet.constants,
+                    error: pallet.error,
+                    index: pallet.index,
+                    docs: Vec::new(),
+                })
+                .collect(),
+            v15::ExtrinsicMetadata {
+                version: 4,
+                address_ty: meta_type::<MultiAddress<AccountId32, u32>>(),
+                call_ty: meta_type::<Call>(),
+                signature_ty: meta_type::<[u8; 64]>(),
+                extra_ty: meta_type::<()>(),
+                signed_extensions: Vec::new(),
+            },
+            meta_type::<()>(),
+            Vec::new(),
+            v15::OuterEnums {
+                call_enum_ty: meta_type::<Call>(),
+                event_enum_ty: meta_type::<()>(),
+                error_enum_ty: meta_type::<()>(),
+            },
+            v15::CustomMetadata { map: BTreeMap::new() },
+        )
+        .into()
+    };
+    metadata_code(spec, 1, metadata)
+}
+
+fn body(address: Option<MultiAddress<AccountId32, u32>>) -> OpaqueExtrinsic {
+    let mut bytes = match address {
+        Some(address) => Preamble::<_, _, _>::Signed(address, [13_u8; 64], ()),
+        None => Preamble::Bare(4),
+    }
+    .encode();
+    bytes.extend(Call::Keys(KeysCall::Read(17)).encode());
+    OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
+}
+
+fn rows(store: &Store, bytes: &[u8], from: u64, to: u64) -> Vec<Row> {
+    let mut input = tempfile::tempfile().unwrap();
+    input.write_all(bytes).unwrap();
+    let budget = crate::budget();
+    let (selected, start) = if from == to {
+        (
+            Kind::Storage(shukuzo_store::file::Storage::Snapshot(index())),
+            u32::try_from(from - 1).unwrap(),
+        )
+    } else {
+        (
+            Kind::Storage(shukuzo_store::file::Storage::Changes(index())),
+            u32::try_from(from).unwrap(),
+        )
+    };
+    let shukuzo_store::file::ReadFile { kind, range, rows: native, charge: _charge } =
+        shukuzo_store::file::read_selected_test(
+            &mut input,
+            store.chain(),
+            &budget,
+            (&selected, start),
+        )
+        .unwrap();
+    match (&kind, &range) {
+        (
+            Kind::Storage(shukuzo_store::file::Storage::Snapshot(entry)),
+            shukuzo_store::file::Range::Snapshot(at),
+        ) => {
+            assert_eq!(entry, &index());
+            assert_eq!((u64::from(*at) + 1, u64::from(*at) + 1), (from, to));
+        }
+        (
+            Kind::Storage(shukuzo_store::file::Storage::Changes(entry)),
+            shukuzo_store::file::Range::Changes(blocks),
+        ) => {
+            assert_eq!(entry, &index());
+            assert_eq!((u64::from(*blocks.start()), u64::from(*blocks.end()) + 1), (from, to));
+        }
+        _ => panic!("expected native index file"),
+    }
+    native
+        .into_iter()
+        .map(|row| {
+            let mut input = row.key();
+            let (value, entry, suffix) = <(Vec<u8>, Entry, Vec<u8>)>::decode(&mut input).unwrap();
+            assert_eq!(input, b"");
+            assert_eq!((value.as_slice(), &entry, suffix.as_slice()).encode(), row.key());
+            let payload = shukuzo_store::file::storage(row.payload()).unwrap();
+            if let Some(StorageBytes { hashed, bytes }) = payload {
+                assert!(!hashed);
+                assert_eq!(bytes, b"");
+            }
+            (value, entry, suffix, row.block, payload.is_some())
+        })
+        .collect()
+}
+
+/// The bytes of the file `store` pins for `kind` at `from`.
+fn pinned(store: &Arc<Store>, kind: &Kind, from: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = store.pin(kind, from).unwrap().reader().unwrap().read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+/// Closes the snapshots of the bootstrap block, as the store's first closing does.
+/// Whether a closed range of `kind` covers `block`; a kept segment is no closed range.
+fn closed(store: &Store, kind: &Kind, block: u32) -> bool {
+    store.capture().unwrap().records().any(|shukuzo_store::testing::RecordEntry { kind: held, from: _, record }| {
+        held == kind
+            && matches!(&record.range, shukuzo_store::file::Range::Changes(blocks) if blocks.contains(&block))
+    })
+}
+
+fn close_snapshots(store: &Store) {
+    crate::code::settle(store).unwrap();
+}
+
+#[test]
+fn index_membership_is_derived_from_state() {
+    let alice = [3_u8; 32];
+    let bob = [5_u8; 32];
+    let code = runtime(1, false, false);
+    let initial = BTreeMap::from([
+        (CODE.to_vec(), code),
+        (key("First", &alice), 1_u32.encode()),
+        (key("Second", &bob), 2_u32.encode()),
+    ]);
+    let mut next = initial.clone();
+    let _ = next.remove(&key("First", &alice));
+    let _ = next.insert(key("First", &bob), 7_u32.encode());
+    let mut changed = next.clone();
+    let _ = changed.insert(key("First", &bob), 11_u32.encode());
+    let _ = changed.remove(&key("Second", &bob));
+    let mut upgraded = changed.clone();
+    let _ = upgraded.insert(key("Second", &bob), 12_u32.encode());
+    let _ = upgraded.insert(CODE.to_vec(), runtime(2, true, false));
+    // reason: the upgrade at block 3 changes the index sources from block 4.
+    let states = [initial, next, changed, upgraded.clone(), upgraded];
+    let bodies = [
+        (StateVersion::V1, Vec::new()),
+        (StateVersion::V0, vec![body(Some(MultiAddress::Id(AccountId32::new(alice)))), body(None)]),
+        (StateVersion::V1, Vec::new()),
+        (StateVersion::V1, vec![body(Some(MultiAddress::Id(AccountId32::new(bob))))]),
+        (StateVersion::V1, Vec::new()),
+    ];
+    let states = crate::code::after_bootstrap(&states);
+    let bodies = [&bodies[..1], &bodies[..]].concat();
+    let first = crate::code::first_before_file_end(states.len());
+    let states = crate::code::through_file_range(&states, first);
+    let bodies = crate::code::bodies_through_file_range(&bodies, first);
+    let (_directory, store, headers, mut authority, _document) =
+        history_with_bodies(&states, first, json!({}), &bodies);
+    advance_body(
+        &store,
+        &mut authority,
+        &headers[1],
+        &states[0],
+        &states[1],
+        bodies[1].0,
+        &bodies[1].1,
+    );
+    let proven = verify::merkle_values(
+        vec![(headers[1].clone(), store.state().unwrap().merkle().unwrap().clone())],
+        authority.head().unwrap(),
+        crate::budget().charge(0).unwrap(),
+    )
+    .unwrap();
+    let bytes =
+        file(&store, &Kind::Storage(shukuzo_store::file::Storage::Snapshot(index())), first + 1)
+            .unwrap();
+    let mut actual = rows(&store, &bytes, u64::from(first) + 2, u64::from(first) + 2);
+    actual.sort();
+    let mut expected = vec![
+        (alice.to_vec(), entry("First"), alice.to_vec(), first + 1, true),
+        (bob.to_vec(), entry("Second"), bob.to_vec(), first + 1, true),
+    ];
+    expected.sort();
+    assert_eq!(actual, expected);
+    for entry in [Entry::Main(Entry::of(CODE).into_owned()), entry("First")] {
+        let bytes =
+            file(&store, &Kind::Storage(shukuzo_store::file::Storage::Snapshot(entry)), first + 1)
+                .unwrap();
+        let _ = written::storage(&store, &store, &bytes, &proven).unwrap();
+    }
+    let second = file(
+        &store,
+        &Kind::Storage(shukuzo_store::file::Storage::Snapshot(entry("Second"))),
+        first + 1,
+    )
+    .unwrap();
+    for index in 2..states.len() {
+        advance_body(
+            &store,
+            &mut authority,
+            &headers[index],
+            &states[index - 1],
+            &states[index],
+            bodies[index].0,
+            &bodies[index].1,
+        );
+    }
+    let _ = written::storage(&store, &store, &second, &proven).unwrap();
+    assert!(
+        file(
+            &store,
+            &Kind::Storage(shukuzo_store::file::Storage::Changes(entry("Second"))),
+            first + 1
+        )
+        .is_some()
+    );
+    let bytes =
+        file(&store, &Kind::Storage(shukuzo_store::file::Storage::Changes(index())), first + 1)
+            .unwrap();
+    let mut actual = rows(&store, &bytes, u64::from(first) + 1, 32);
+    actual.sort();
+    let mut expected = vec![
+        (alice.to_vec(), entry("First"), alice.to_vec(), first + 2, false),
+        (bob.to_vec(), entry("First"), bob.to_vec(), first + 2, true),
+        (alice.to_vec(), Entry::Extrinsics, Compact(0_u32).encode(), first + 2, true),
+        (bob.to_vec(), entry("First"), bob.to_vec(), first + 5, false),
+        (bob.to_vec(), entry("Second"), bob.to_vec(), first + 3, false),
+        (bob.to_vec(), entry("Second"), bob.to_vec(), first + 4, true),
+        (bob.to_vec(), Entry::Extrinsics, Compact(0_u32).encode(), first + 4, true),
+    ];
+    expected.sort();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        rows(
+            &store,
+            &file(&store, &Kind::Storage(shukuzo_store::file::Storage::Snapshot(index())), 31)
+                .unwrap(),
+            32,
+            32
+        ),
+        vec![(bob.to_vec(), entry("Second"), bob.to_vec(), 31, true)]
+    );
+}
+
+#[test]
+fn index_closing_uses_its_sources() {
+    let alice = [3_u8; 32];
+    let bob = [5_u8; 32];
+    let initial = BTreeMap::from([
+        (CODE.to_vec(), runtime(1, false, false)),
+        (key("First", &alice), 1_u32.encode()),
+        (key("Second", &bob), 2_u32.encode()),
+    ]);
+    let mut next = initial.clone();
+    let _ = next.remove(&key("First", &alice));
+    let _ = next.insert(key("First", &bob), 7_u32.encode());
+    let mut changed = next.clone();
+    let _ = changed.insert(key("First", &bob), 11_u32.encode());
+    // reason: the upgrade writes `:code` at the third block; the last block executes it.
+    let _ = changed.insert(CODE.to_vec(), runtime(2, true, false));
+    let upgraded = changed.clone();
+    let states = [initial, next, changed, upgraded];
+    let bodies = [
+        (StateVersion::V1, Vec::new()),
+        (StateVersion::V0, vec![body(Some(MultiAddress::Id(AccountId32::new(alice))))]),
+        (StateVersion::V1, Vec::new()),
+        (StateVersion::V1, vec![body(Some(MultiAddress::Id(AccountId32::new(bob))))]),
+    ];
+    let (directory, store, headers, mut authority, document) =
+        history_keeping(&states, 28, json!({}), &bodies, |_| Pruning::default());
+    drop(store);
+    let reopen = || crate::code::open(directory.path(), &document, None);
+    let store = reopen();
+    close_snapshots(&store);
+    advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
+    let kind = Kind::Storage(shukuzo_store::file::Storage::Changes(index()));
+    // reason: closing is deterministic, so an identical store's closed file names the file
+    // this one writes.
+    let (_twin_directory, twin, twin_headers, mut twin_authority, _) =
+        history_keeping(&states, 28, json!({}), &bodies, |_| Pruning::default());
+    close_snapshots(&twin);
+    advance_bodies_through(&twin, &mut twin_authority, &twin_headers, &states, &bodies);
+    let expected = file(&twin, &kind, 29).unwrap();
+    let identity = File::import(&mut Cursor::new(&expected)).unwrap();
+    let obstruction = directory.path().join(identity.name());
+    fs::create_dir(&obstruction).unwrap();
+    let before = store.state().unwrap().merkle().unwrap().clone();
+    assert!(
+        matches!({ let _closing = store.import_lock().upgradable_read(); store.close().map(|closed| assert_eq!(closed, Some(30..=31))) }, Err(ref error) if error.kind() == ErrorKind::Backend && iter::successors(core::error::Error::source(error), |source| source.source()).any(<dyn core::error::Error + 'static>::is::<std::io::Error>))
+    );
+    assert_matches!(
+        store.pin(&kind, 29),
+        Err(ref error) if error.kind() == ErrorKind::Unavailable
+    );
+    assert!(!closed(&store, &Kind::Chain(shukuzo_store::file::Chain::Merkle), 30));
+    let _ = store
+        .pin(&Kind::Storage(shukuzo_store::file::Storage::Snapshot(entry("Second"))), 28)
+        .unwrap();
+    assert_eq!(store.state().unwrap().merkle().unwrap().clone(), before);
+    fs::remove_dir(&obstruction).unwrap();
+    drop(store);
+    // reason: the failed close applied its range to the state database before writing its
+    // files, so the open finishes it.
+    let store = reopen();
+    let pending = directory.path().join("pending");
+    assert!(!pending.exists() || fs::read_dir(&pending).unwrap().next().is_none());
+    assert!(closed(&store, &Kind::Chain(shukuzo_store::file::Chain::Merkle), 30));
+    let bytes = pinned(&store, &kind, 29);
+    assert_eq!(bytes, expected);
+    let mut actual = rows(&store, &bytes, 29, 32);
+    actual.sort();
+    // reason: the first history point 29 is typed by the bootstrap state's `:code`, so its
+    // index snapshot holds every member its sources hold; the changes file keeps the body
+    // occurrences from 29, as `Extrinsics` does, and storage presence changes from 30.
+    let mut expected = vec![
+        (alice.to_vec(), Entry::Extrinsics, Compact(0_u32).encode(), 29, true),
+        (bob.to_vec(), entry("First"), bob.to_vec(), 31, false),
+        (bob.to_vec(), Entry::Extrinsics, Compact(0_u32).encode(), 31, true),
+    ];
+    expected.sort();
+    assert_eq!(actual, expected);
+    let mut point = rows(
+        &store,
+        &pinned(&store, &Kind::Storage(shukuzo_store::file::Storage::Snapshot(index())), 29),
+        30,
+        30,
+    );
+    point.sort();
+    let mut expected = vec![
+        (bob.to_vec(), entry("First"), bob.to_vec(), 29, true),
+        (bob.to_vec(), entry("Second"), bob.to_vec(), 29, true),
+    ];
+    expected.sort();
+    assert_eq!(point, expected);
+    // reason: the upgrade at 31 keeps the index's declarations, so no schema starts within
+    // the file range.
+    assert_matches!(
+        store.pin(&Kind::Storage(shukuzo_store::file::Storage::Snapshot(index())), 31),
+        Err(ref error) if error.kind() == ErrorKind::Unavailable
+    );
+    assert_matches!(
+        store.pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(entry("Second"))),
+            30
+        ),
+        Err(ref error) if error.kind() == ErrorKind::Unavailable
+    );
+    assert_matches!(
+        store.pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(entry("Empty"))),
+            30
+        ),
+        Err(ref error) if error.kind() == ErrorKind::Unavailable
+    );
+    let _ = store
+        .pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Extrinsics)), 29)
+        .unwrap();
+    assert_eq!(store.state().unwrap().merkle().unwrap().clone(), before);
+    drop(store);
+    let store = reopen();
+    let snapshot = Kind::Storage(shukuzo_store::file::Storage::Snapshot(index()));
+    let derived = [(kind.clone(), bytes), (snapshot.clone(), pinned(&store, &snapshot, 29))];
+    drop(store);
+    let store = reopen();
+    for (kind, bytes) in &derived {
+        assert_eq!(&pinned(&store, kind, 29), bytes);
+    }
+}
+
+#[test]
+fn derived_changes_survive_reopen() {
+    for leading in [false, true] {
+        let alice = [3_u8; 32];
+        let bob = [5_u8; 32];
+        let mut initial = BTreeMap::from([
+            (CODE.to_vec(), runtime(1, false, false)),
+            (key("First", &alice), 1_u32.encode()),
+            (key("Second", &bob), 2_u32.encode()),
+        ]);
+        if leading {
+            let _ = initial.remove(&key("First", &alice));
+        }
+        let mut next = initial.clone();
+        let _ = next.remove(&key("First", &alice));
+        let _ = next.insert(key("First", &bob), 7_u32.encode());
+        let mut changed = next.clone();
+        if leading {
+            let _ = changed.remove(&key("First", &bob));
+        } else {
+            let _ = changed.insert(key("First", &bob), 11_u32.encode());
+        }
+        // reason: the upgrade writes `:code` at the third block; the last block executes it.
+        let _ = changed.insert(CODE.to_vec(), runtime(2, true, false));
+        let upgraded = changed.clone();
+        let states = [initial, next, changed, upgraded];
+        let bodies = [
+            (StateVersion::V1, Vec::new()),
+            (
+                StateVersion::V0,
+                vec![body(Some(MultiAddress::Id(AccountId32::new(alice)))), body(None)],
+            ),
+            (StateVersion::V1, Vec::new()),
+            (StateVersion::V1, vec![body(Some(MultiAddress::Id(AccountId32::new(bob))))]),
+        ];
+        // reason: history begins after the bootstrap block, so 27 bootstraps the state 28
+        // keeps.
+        let all: Vec<_> = iter::once(states[0].clone()).chain(states.iter().cloned()).collect();
+        let all_bodies: Vec<_> =
+            iter::once((StateVersion::V1, Vec::new())).chain(bodies.iter().cloned()).collect();
+        let (directory, store, all_headers, mut authority, document) =
+            history_keeping(&all, 27, json!({}), &all_bodies, |_| Pruning::default());
+        let headers = &all_headers[1..];
+        advance_body(
+            &store,
+            &mut authority,
+            &headers[0],
+            &all[0],
+            &states[0],
+            bodies[0].0,
+            &bodies[0].1,
+        );
+        drop(store);
+        let reopen = || crate::code::open(directory.path(), &document, None);
+        let store = reopen();
+        close_snapshots(&store);
+        advance_bodies_through(&store, &mut authority, headers, &states, &bodies);
+        let kind = Kind::Storage(shukuzo_store::file::Storage::Changes(index()));
+        // reason: block 29 moves `First` from alice to bob and carries alice's signed body; the
+        // code written at 30 types `First` by an alias from 31, so bob leaves it there unless
+        // 30 removed him already; 31 carries bob's signed body.
+        let signed = |account: [u8; 32], block| {
+            (account.to_vec(), Entry::Extrinsics, Compact(0_u32).encode(), block, true)
+        };
+        let member = |account: [u8; 32], block, present| {
+            (account.to_vec(), entry("First"), account.to_vec(), block, present)
+        };
+        let mut expected = if leading {
+            vec![member(bob, 29, true), signed(alice, 29), member(bob, 30, false), signed(bob, 31)]
+        } else {
+            vec![
+                member(alice, 29, false),
+                member(bob, 29, true),
+                signed(alice, 29),
+                member(bob, 31, false),
+                signed(bob, 31),
+            ]
+        };
+        expected.sort();
+        let selected = |store: &Arc<Store>| {
+            let mut held = rows(store, &file(store, &kind, 28).unwrap(), 28, 32);
+            held.sort();
+            held
+        };
+        assert_eq!(selected(&store), expected);
+        let held = pinned(&store, &kind, 28);
+        drop(store);
+        let store = reopen();
+        assert_eq!(pinned(&store, &kind, 28), held);
+        assert_eq!(selected(&store), expected);
+        drop(store);
+        let store = reopen();
+        assert_eq!(
+            store.changes(&kind, 28).unwrap().file(),
+            File::import(&mut Cursor::new(&held)).unwrap()
+        );
+        assert_eq!(selected(&store), expected);
+        drop(store);
+        // reason: an entry's state at 28 is its snapshot there, or the bootstrap snapshot at
+        // 27 with its changes from 28, so its two snapshots are one input.
+        let snapshots = |name: &str| {
+            [27, 28].map(|from| {
+                (Kind::Storage(shukuzo_store::file::Storage::Snapshot(entry(name))), from)
+            })
+        };
+        let sources = [
+            snapshots("First").to_vec(),
+            snapshots("Second").to_vec(),
+            vec![(Kind::Storage(shukuzo_store::file::Storage::Changes(entry("First"))), 28)],
+            vec![(Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Extrinsics)), 28)],
+        ];
+        // reason: a query prepares an index the store lacks from every source its declaration
+        // names, here on a copy whose catalogue lost the index file and the sources `omitted`.
+        let prepared = |omitted: &[(Kind, u32)]| {
+            let copies = shukuzo_test_utils::directory::scratch();
+            let copied = copies.path().join("store");
+            shukuzo_test_utils::directory::copy(directory.path(), &copied);
+            let db = Database::open(copied.join("store.redb")).unwrap();
+            let write = db.begin_write().unwrap();
+            {
+                let mut files = write.open_table(crate::code::FILES).unwrap();
+                for (source, from) in iter::once(&(kind.clone(), 28)).chain(omitted) {
+                    assert!(files.remove((source.clone(), *from)).unwrap().is_some(), "{source:?}");
+                }
+            }
+            write.commit().unwrap();
+            drop(db);
+            let store = crate::code::open(&copied, &document, None);
+            let head = store.finalized(None).unwrap().unwrap();
+            prepare(&store, &head, 28..=31).map(|()| selected(&store))
+        };
+        assert_eq!(prepared(&[]).unwrap(), expected);
+        for omitted in sources.iter().skip(usize::from(leading)) {
+            assert_matches!(
+                prepared(omitted),
+                Err(StoreError::MissingHistory { block: _ }),
+                "omitted {omitted:?}"
+            );
+        }
+    }
+}
+
+#[test]
+/// A body whose address names no account, an `Index` address here, has no index row and
+/// refuses nothing: a store that imported it and stopped before closing its range reopens and
+/// closes it.
+fn derived_changes_skip_bodies_without_a_signed_account() {
+    for raw in [false, true] {
+        for by_index in [false, true] {
+            let state = BTreeMap::from([(CODE.to_vec(), runtime(1, false, raw))]);
+            let states = [state.clone(), state];
+            let bodies = [
+                (StateVersion::V1, Vec::new()),
+                (StateVersion::V1, vec![body(by_index.then_some(MultiAddress::Index(7_u32)))]),
+            ];
+            // reason: history begins after the bootstrap block, so 29 bootstraps the state 30
+            // keeps.
+            let all: Vec<_> = iter::once(states[0].clone()).chain(states.iter().cloned()).collect();
+            let all_bodies: Vec<_> =
+                iter::once((StateVersion::V1, Vec::new())).chain(bodies.iter().cloned()).collect();
+            let (directory, store, all_headers, mut authority, document) =
+                history_keeping(&all, 29, json!({}), &all_bodies, |_| Pruning::default());
+            let headers = &all_headers[1..];
+            advance_body(
+                &store,
+                &mut authority,
+                &headers[0],
+                &all[0],
+                &states[0],
+                bodies[0].0,
+                &bodies[0].1,
+            );
+            drop(store);
+            let store = crate::code::open(directory.path(), &document, None);
+            close_snapshots(&store);
+            advance_body(
+                &store,
+                &mut authority,
+                &headers[1],
+                &states[0],
+                &states[1],
+                bodies[1].0,
+                &bodies[1].1,
+            );
+            drop(store);
+            let store = crate::code::open(directory.path(), &document, None);
+            let closed = {
+                let _closing = store.import_lock().upgradable_read();
+                store.close()
+            };
+            let kind = Kind::Storage(shukuzo_store::file::Storage::Changes(index()));
+            assert_eq!(closed.unwrap(), Some(31..=31), "by index {by_index}");
+            assert_eq!(store.changes(&kind, 30).unwrap().range(), 30..=31);
+            assert_eq!(rows(&store, &pinned(&store, &kind, 30), 30, 32), []);
+        }
+    }
+}
+
+#[test]
+fn index_sources_survive_pruning() {
+    let alice = [3_u8; 32];
+    let bob = [5_u8; 32];
+    let old = runtime(1, false, false);
+    let metadata = Code::new(&old, &executor()).unwrap().metadata().unwrap();
+    let mut metadata =
+        <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
+            &mut metadata.original().encode().as_slice(),
+        )
+        .unwrap();
+    let frame_metadata::RuntimeMetadata::V15(ref mut portable) = metadata.1 else { unreachable!() };
+    let storage = portable.pallets[0].storage.as_mut().unwrap();
+    let mut added = storage.entries[0].clone();
+    added.name = "Later".into();
+    storage.entries.push(added);
+    let added = metadata_code(2, 1, metadata);
+    let initial = BTreeMap::from([
+        (CODE.to_vec(), old),
+        (key("First", &alice), 1_u32.encode()),
+        (key("Second", &bob), 2_u32.encode()),
+        (key("Later", &alice), 3_u32.encode()),
+    ]);
+    let mut next = initial.clone();
+    let _ = next.insert(CODE.to_vec(), added);
+    let mut removed = next.clone();
+    let _ = removed.insert(CODE.to_vec(), runtime(3, false, false));
+    let mut states = vec![initial, next, removed.clone(), removed.clone()];
+    let blocks_per_file =
+        crate::support::chain::chain(&[shukuzo_test_support::spec::small_genesis()])
+            .requested_blocks_per_file()
+            .unwrap()
+            .get();
+    states.resize((2 * blocks_per_file + 4) as usize, removed);
+    // reason: code changing often enough in the second range has a snapshot at its end, above
+    // the index's first range and below the last window.
+    let toggled = runtime(4, false, false);
+    for at in [8, 10, 12] {
+        let _ = states[at].insert(CODE.to_vec(), toggled.clone());
+    }
+    let bodies = vec![(StateVersion::V1, Vec::new()); states.len()];
+    let mut lost = Vec::new();
+    for window in [None, Some(NonZeroU32::new(2).unwrap())] {
+        let (directory, store, headers, finalized, document) =
+            crate::code::signed_history(&states, 28, json!({}), &bodies, |_| Pruning {
+                states: window,
+                blocks: window,
+            });
+        drop(store);
+        let reopen = || crate::code::open(directory.path(), &document, None);
+        let store = reopen();
+        close_snapshots(&store);
+        for at in 1..4 {
+            crate::code::commit_body(
+                &store,
+                &finalized[at],
+                &headers[at],
+                &states[at - 1],
+                &states[at],
+                bodies[at].0,
+                &bodies[at].1,
+            );
+        }
+        {
+            let _closing = store.import_lock().upgradable_read();
+            store.close().map(|closed| assert_eq!(closed, Some(30..=31)))
+        }
+        .unwrap();
+        assert_matches!(
+            store.pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(entry("Later"))),
+                30
+            ),
+            Err(ref error) if error.kind() == ErrorKind::Unavailable
+        );
+        let bytes =
+            pinned(&store, &Kind::Storage(shukuzo_store::file::Storage::Changes(index())), 29);
+        assert_eq!(
+            rows(&store, &bytes, 29, 32),
+            // reason: blocks 30 and 31 are the first executed by the added and removed code.
+            [
+                (alice.to_vec(), entry("Later"), alice.to_vec(), 30, true),
+                (alice.to_vec(), entry("Later"), alice.to_vec(), 31, false),
+            ]
+        );
+        let bytes =
+            pinned(&store, &Kind::Storage(shukuzo_store::file::Storage::Snapshot(index())), 29);
+        assert_eq!(
+            rows(&store, &bytes, 30, 30),
+            // reason: the first history point 29 holds every member its sources hold.
+            [
+                (alice.to_vec(), entry("First"), alice.to_vec(), 29, true),
+                (bob.to_vec(), entry("Second"), bob.to_vec(), 29, true),
+            ]
+        );
+        let _ = store.prune().unwrap();
+        drop(store);
+        let store = reopen();
+        let _ =
+            store.pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(index())), 29).unwrap();
+        for source in [
+            Entry::Main(Entry::of(CODE).into_owned()),
+            entry("First"),
+            entry("Second"),
+            entry("Empty"),
+            entry("Later"),
+        ] {
+            if store
+                .pin(&Kind::Storage(shukuzo_store::file::Storage::Snapshot(source.clone())), 29)
+                .is_err()
+            {
+                lost.push((window, source));
+            }
+        }
+        assert!(
+            store
+                .availability(headers[1].number..=headers[3].number)
+                .unwrap()
+                .as_slice()
+                .iter()
+                .all(|interval| {
+                    [entry("First"), entry("Second"), entry("Empty"), entry("Later")].iter().all(
+                        |source| {
+                            interval.available.contains(source)
+                                == match window {
+                                    Some(count) => {
+                                        interval.at
+                                            >= headers[3].number.saturating_sub(count.get() - 1)
+                                    }
+                                    None => true,
+                                }
+                        },
+                    )
+                })
+        );
+        for at in 4..(blocks_per_file + 4) as usize {
+            crate::code::commit_body(
+                &store,
+                &finalized[at],
+                &headers[at],
+                &states[at - 1],
+                &states[at],
+                bodies[at].0,
+                &bodies[at].1,
+            );
+        }
+        {
+            let _closing = store.import_lock().upgradable_read();
+            store.close().map(|closed| assert_eq!(closed, Some(32..=63)))
+        }
+        .unwrap();
+        let _ = store
+            .pin(
+                &Kind::Storage(shukuzo_store::file::Storage::Snapshot(Entry::Main(
+                    Entry::of(CODE).into_owned(),
+                ))),
+                2 * blocks_per_file - 1,
+            )
+            .unwrap();
+        let pinned =
+            store.pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(index())), 29).unwrap();
+        let _ = store.prune().unwrap();
+        let _ = store
+            .pin(&Kind::Storage(shukuzo_store::file::Storage::Snapshot(entry("Later"))), 29)
+            .unwrap();
+        drop(pinned);
+        let _ = store.prune().unwrap();
+        drop(store);
+        let store = reopen();
+        // reason: the index replays from its snapshot at 29 through changes from 29, so those
+        // and the sources they derive from stay with any window.
+        let _ =
+            store.pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(index())), 29).unwrap();
+        let _ = store
+            .pin(&Kind::Storage(shukuzo_store::file::Storage::Snapshot(entry("Later"))), 29)
+            .unwrap();
+        let _ =
+            store.pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(index())), 32).unwrap();
+        let _ =
+            store.pin(&Kind::Storage(shukuzo_store::file::Storage::Snapshot(index())), 29).unwrap();
+        assert!(store.availability(62..=63).unwrap().as_slice().iter().all(|interval| {
+            [index(), entry("First"), entry("Second"), entry("Empty")]
+                .iter()
+                .all(|source| interval.available.contains(source))
+        }));
+        for at in (blocks_per_file + 4) as usize..states.len() {
+            crate::code::commit_body(
+                &store,
+                &finalized[at],
+                &headers[at],
+                &states[at - 1],
+                &states[at],
+                bodies[at].0,
+                &bodies[at].1,
+            );
+        }
+        {
+            let _closing = store.import_lock().upgradable_read();
+            store.close().map(|closed| assert_eq!(closed, Some(64..=95)))
+        }
+        .unwrap();
+        let _ = store.prune().unwrap();
+        drop(store);
+        let store = reopen();
+        for from in [32, 64] {
+            let _ = store
+                .pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(index())), from)
+                .unwrap();
+            let _ = store
+                .pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Extrinsics)), from)
+                .unwrap();
+        }
+        let _ =
+            store.pin(&Kind::Storage(shukuzo_store::file::Storage::Snapshot(index())), 29).unwrap();
+        // reason: the index replays from its snapshot at 29 through changes from 29, so those
+        // and the sources they derive from stay with any window.
+        let _ =
+            store.pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(index())), 29).unwrap();
+        let _ = store
+            .pin(&Kind::Storage(shukuzo_store::file::Storage::Snapshot(entry("Later"))), 29)
+            .unwrap();
+        assert!(
+            store
+                .availability(3 * blocks_per_file - 2..=3 * blocks_per_file - 1)
+                .unwrap()
+                .as_slice()
+                .iter()
+                .all(|interval| {
+                    [
+                        index(),
+                        entry("First"),
+                        entry("Second"),
+                        entry("Empty"),
+                        Entry::Main(Entry::of(CODE).into_owned()),
+                    ]
+                    .iter()
+                    .all(|source| interval.available.contains(source))
+                })
+        );
+        // reason: the index files kept below the window keep the code typing their blocks, so a
+        // later pruning still derives the index's sources from it.
+        let _ = store.prune().unwrap();
+        drop(store);
+        let store = reopen();
+        assert!(
+            store
+                .pin(
+                    &Kind::Storage(shukuzo_store::file::Storage::Snapshot(Entry::Main(
+                        Entry::of(CODE).into_owned()
+                    ))),
+                    headers[1].number
+                )
+                .is_ok(),
+            "{window:?}: the code typing the kept index range"
+        );
+        assert!(
+            store
+                .pin(
+                    &Kind::Storage(shukuzo_store::file::Storage::Snapshot(entry("Later"))),
+                    headers[1].number
+                )
+                .is_ok(),
+            "{window:?}: a source the kept index range derives from"
+        );
+        let history = store
+            .code_history(
+                finalized.last().unwrap(),
+                headers[1].number..=headers[3].number,
+                sp_core::traits::CallContext::Onchain,
+                Some(&crate::budget()),
+            )
+            .unwrap();
+        for shukuzo_store::code::Run { states: _, selection } in shukuzo_store::code::prepare(
+            history.sources(),
+            sp_core::traits::CallContext::Onchain,
+            &mut history.charge().unwrap(),
+        )
+        .unwrap()
+        {
+            let _ = selection.unwrap().code().metadata().unwrap();
+        }
+    }
+    assert!(lost.is_empty(), "pruning deleted required source snapshots: {lost:?}");
+}
+
+#[test]
+fn runtime_sources_close_pruning() {
+    let alice = [3_u8; 32];
+    let bob = [5_u8; 32];
+    let metadata = Code::new(&runtime(2, true, false), &executor()).unwrap().metadata().unwrap();
+    let mut metadata =
+        <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
+            &mut metadata.original().encode().as_slice(),
+        )
+        .unwrap();
+    let frame_metadata::RuntimeMetadata::V15(ref mut portable) = metadata.1 else { unreachable!() };
+    let storage = portable.pallets[0].storage.as_mut().unwrap();
+    let mut later = storage.entries[1].clone();
+    later.name = "Later".into();
+    storage.entries.push(later);
+    let next_code = metadata_code(2, 1, metadata);
+    let initial = BTreeMap::from([
+        (CODE.to_vec(), runtime(1, false, false)),
+        (key("First", &alice), 1_u32.encode()),
+        (key("Second", &bob), 2_u32.encode()),
+        (key("Later", &alice), 3_u32.encode()),
+    ]);
+    let mut before = initial.clone();
+    let _ = before.remove(&key("Later", &alice));
+    let _ = before.insert(key("Later", &bob), 7_u32.encode());
+    let mut upgraded = before.clone();
+    let _ = upgraded.insert(CODE.to_vec(), next_code);
+    let _ = upgraded.insert(key("First", &alice), 4_u32.encode());
+    let mut after = upgraded.clone();
+    let _ = after.insert(key("First", &alice), 9_u32.encode());
+    let mut states = vec![initial, before, upgraded.clone(), upgraded];
+    states.resize(36, after);
+    let bodies = vec![(StateVersion::V1, Vec::new()); states.len()];
+    let mut issues = Vec::new();
+    for received in [true, false] {
+        let case = received;
+        let (directory, store, headers, finalized, document) =
+            crate::code::signed_history(&states, 28, json!({}), &bodies, |_| Pruning {
+                states: Some(NonZeroU32::new(2).unwrap()),
+                blocks: Some(NonZeroU32::new(2).unwrap()),
+            });
+        drop(store);
+        let reopen = || crate::code::open(directory.path(), &document, None);
+        let omit_indices = || {
+            let db = Database::open(directory.path().join("store.redb")).unwrap();
+            let write = db.begin_write().unwrap();
+            {
+                let mut files = write.open_table(crate::code::FILES).unwrap();
+                for kind in [
+                    Kind::Storage(shukuzo_store::file::Storage::Snapshot(index())),
+                    Kind::Storage(shukuzo_store::file::Storage::Changes(index())),
+                ] {
+                    let ranges: Vec<_> = files
+                        .range((kind.clone(), 0)..=(kind.clone(), u32::MAX))
+                        .unwrap()
+                        .map(|row| row.unwrap().0.value().1)
+                        .collect();
+                    for from in ranges {
+                        let _ = files.remove((kind.clone(), from)).unwrap();
+                    }
+                }
+            }
+            write.commit().unwrap();
+        };
+        let store = reopen();
+        close_snapshots(&store);
+        for at in 1..4 {
+            crate::code::commit_body(
+                &store,
+                &finalized[at],
+                &headers[at],
+                &states[at - 1],
+                &states[at],
+                bodies[at].0,
+                &bodies[at].1,
+            );
+        }
+        {
+            let _closing = store.import_lock().upgradable_read();
+            store.close().map(|closed| assert_eq!(closed, Some(30..=31)))
+        }
+        .unwrap();
+        let bytes =
+            pinned(&store, &Kind::Storage(shukuzo_store::file::Storage::Snapshot(index())), 29);
+        let mut actual = rows(&store, &bytes, 30, 30);
+        actual.sort();
+        // reason: the first history point 29 holds every member its sources hold.
+        let mut expected = vec![
+            (alice.to_vec(), entry("First"), alice.to_vec(), 29, true),
+            (bob.to_vec(), entry("Second"), bob.to_vec(), 29, true),
+        ];
+        expected.sort();
+        assert_eq!(actual, expected);
+        let bytes =
+            pinned(&store, &Kind::Storage(shukuzo_store::file::Storage::Changes(index())), 29);
+        let mut actual = rows(&store, &bytes, 29, 32);
+        actual.sort();
+        // reason: block 31 is the first executed by the upgraded code that changes the sources,
+        // which adds `Later`, whose member enters the index there.
+        let mut expected = vec![
+            (alice.to_vec(), entry("First"), alice.to_vec(), 31, false),
+            (bob.to_vec(), entry("Later"), bob.to_vec(), 31, true),
+        ];
+        expected.sort();
+        assert_eq!(actual, expected);
+        let store = if received {
+            store
+        } else {
+            drop(store);
+            omit_indices();
+            reopen()
+        };
+        let _ = store.prune().unwrap();
+        for at in 4..states.len() {
+            crate::code::commit_body(
+                &store,
+                &finalized[at],
+                &headers[at],
+                &states[at - 1],
+                &states[at],
+                bodies[at].0,
+                &bodies[at].1,
+            );
+        }
+        {
+            let _closing = store.import_lock().upgradable_read();
+            store.close().map(|closed| assert_eq!(closed, Some(32..=63)))
+        }
+        .unwrap();
+        let _ = store
+            .pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(entry("First"))), 32)
+            .unwrap();
+        let store = if received {
+            store
+        } else {
+            drop(store);
+            omit_indices();
+            reopen()
+        };
+        let _ = store.prune().unwrap();
+        drop(store);
+        let store = reopen();
+        if store
+            .pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(entry("First"))), 32)
+            .is_err()
+        {
+            issues.push((case, "First", 32));
+        }
+    }
+    assert!(issues.is_empty(), "runtime closure omitted or kept the wrong files: {issues:?}");
+}
+
+#[test]
+fn index_sources_survive_pruning_with_open_code() {
+    // reason: genesis is typed by its own code, which this store keeps open, not in files.
+    let states = [BTreeMap::from([
+        (CODE.to_vec(), runtime(1, false, false)),
+        (key("First", &[3; 32]), 1_u32.encode()),
+        (key("Second", &[5; 32]), 2_u32.encode()),
+    ])];
+    let (directory, store, _, _, document) =
+        history_with_bodies(&states, 0, json!({}), &[(StateVersion::V1, Vec::new())]);
+    let before = store.state().unwrap().merkle().unwrap().clone();
+    let kind = Kind::Storage(shukuzo_store::file::Storage::Snapshot(index()));
+    let bytes = file(&store, &kind, 0).unwrap();
+    let identity = File::import(&mut Cursor::new(&bytes)).unwrap();
+    drop(store);
+    let store = written::open(directory.path(), &document);
+    let _ = store.prune().unwrap();
+    assert_eq!(store.pin(&kind, 0).unwrap().file(), identity);
+    assert_eq!(fs::read(directory.path().join(identity.name())).unwrap(), bytes);
+    assert_eq!(store.state().unwrap().merkle().unwrap().clone(), before);
+}
+
+#[test]
+fn index_closing_uses_its_sources_across_candidate_gaps() {
+    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let alice = [3_u8; 32];
+    let bob = [5_u8; 32];
+    let present = runtime(1, false, false);
+    let metadata = Code::new(&present, &executor()).unwrap().metadata().unwrap();
+    let mut metadata =
+        <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
+            &mut metadata.original().encode().as_slice(),
+        )
+        .unwrap();
+    let frame_metadata::RuntimeMetadata::V15(value) = &mut metadata.1 else { unreachable!() };
+    value.pallets[0].storage.as_mut().unwrap().entries.retain(|entry| entry.name == "First");
+    let absent = metadata_code(2, 1, metadata);
+    // reason: blocks 29 and 31 execute `present`, the code of their parent states.
+    let states: Vec<_> = [&absent, &present, &absent, &present, &absent]
+        .into_iter()
+        .map(|code| {
+            BTreeMap::from([
+                (CODE.to_vec(), code.clone()),
+                (key("First", &alice), 1_u32.encode()),
+                (key("Second", &bob), 2_u32.encode()),
+            ])
+        })
+        .collect();
+    let bodies = vec![(StateVersion::V1, Vec::new()); states.len()];
+    let (_directory, store, headers, mut authority, _document) =
+        history_with_bodies(&states, 27, json!({}), &bodies);
+    close_snapshots(&store);
+    advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
+    {
+        let _closing = store.import_lock().upgradable_read();
+        store.close().map(|closed| assert_eq!(closed, Some(29..=31)))
+    }
+    .unwrap();
+    assert!(matches!(
+        proof::produce::interval(&store, 29..=29, &BTreeSet::from([index()]), None),
+        Err(StoreError::MissingHistory { block: 29 })
+    ));
+    let proof =
+        proof::produce::interval(&store, 31..=31, &BTreeSet::from([index()]), None).unwrap();
+    let _ = proof.verify(store.chain(), &budget).unwrap();
+    let proof::kind::Kind::Interval { files, blocks: _, entries: _, merkle: _ } = proof.kind else {
+        unreachable!()
+    };
+    let capture = store.capture().unwrap();
+    let named = capture
+        .records()
+        .filter_map(|shukuzo_store::testing::RecordEntry { kind, from: _, record }| {
+            let Kind::Storage(
+                shukuzo_store::file::Storage::Snapshot(entry)
+                | shukuzo_store::file::Storage::Changes(entry),
+            ) = kind
+            else {
+                return None;
+            };
+            if files.contains(&record.file) { Some(entry.clone()) } else { None }
+        })
+        .collect::<BTreeSet<_>>();
+    for source in [Entry::Main(Entry::of(CODE).into_owned()), entry("First"), entry("Second")] {
+        assert!(named.contains(&source));
+    }
+    for number in [29, 31] {
+        let bytes =
+            pinned(&store, &Kind::Storage(shukuzo_store::file::Storage::Changes(index())), number);
+        let mut actual = rows(&store, &bytes, u64::from(number), u64::from(number) + 1);
+        actual.sort();
+        let mut expected = vec![
+            (alice.to_vec(), entry("First"), alice.to_vec(), number, true),
+            (bob.to_vec(), entry("Second"), bob.to_vec(), number, true),
+        ];
+        expected.sort();
+        assert_eq!(actual, expected);
+    }
+    assert_matches!(
+        store.pin(&Kind::Storage(shukuzo_store::file::Storage::Changes(index())), 30),
+        Err(ref error) if error.kind() == ErrorKind::Unavailable
+    );
+    let _ = store.pin(&Kind::Storage(shukuzo_store::file::Storage::Snapshot(index())), 31).unwrap();
+}
+
+#[test]
+fn index_closing_uses_its_sources_with_empty_bodies_or_no_signed_account() {
+    for raw in [false, true] {
+        for by_index in [false, true] {
+            let state = BTreeMap::from([(CODE.to_vec(), runtime(1, false, raw))]);
+            let states = [state.clone(), state];
+            let bodies = [
+                (StateVersion::V1, Vec::new()),
+                (StateVersion::V1, vec![body(by_index.then_some(MultiAddress::Index(7_u32)))]),
+            ];
+            // reason: history begins after the bootstrap block, so 29 bootstraps the state 30
+            // keeps.
+            let all: Vec<_> = iter::once(states[0].clone()).chain(states.iter().cloned()).collect();
+            let all_bodies: Vec<_> =
+                iter::once((StateVersion::V1, Vec::new())).chain(bodies.iter().cloned()).collect();
+            let (_directory, store, all_headers, mut authority, _document) =
+                history_with_bodies(&all, 29, json!({}), &all_bodies);
+            let headers = &all_headers[1..];
+            advance_body(
+                &store,
+                &mut authority,
+                &headers[0],
+                &all[0],
+                &states[0],
+                bodies[0].0,
+                &bodies[0].1,
+            );
+            close_snapshots(&store);
+            advance_body(
+                &store,
+                &mut authority,
+                &headers[1],
+                &states[0],
+                &states[1],
+                bodies[1].0,
+                &bodies[1].1,
+            );
+            {
+                let _closing = store.import_lock().upgradable_read();
+                assert_eq!(store.close().unwrap(), Some(31..=31), "by index {by_index}");
+            }
+            let bytes =
+                pinned(&store, &Kind::Storage(shukuzo_store::file::Storage::Changes(index())), 30);
+            assert_eq!(rows(&store, &bytes, 30, 32), []);
+            // reason: the first history point, 30, holds the index's and its sources'
+            // snapshots, so the closing at 31 needs none.
+            for entry in [index(), entry("Empty")] {
+                let kind = Kind::Storage(shukuzo_store::file::Storage::Snapshot(entry));
+                let _ = store.pin(&kind, 30).unwrap();
+                assert_matches!(
+                    store.pin(&kind, 31),
+                    Err(ref error) if error.kind() == ErrorKind::Unavailable
+                );
+            }
+        }
+    }
+}
+
+/// Finney block 9,495,815 under the metadata of its parent's runtime closes with its account
+/// index: each signed extrinsic has its signed account's row at its position, extrinsic 9's under
+/// the account its `MultiAddress::Raw` address names.
+#[test]
+fn finalized_raw_address_signer_closes_with_its_index_row() {
+    use shukuzo_test_support::raw_signer;
+    let (_, extrinsics, metadata) = raw_signer::block();
+    // reason: decoded metadata is not Clone; the code below serves its own decoding.
+    let table =
+        shukuzo_core::extrinsic::table::Table::new(Arc::new(raw_signer::block().2), &[0; 32])
+            .unwrap()
+            .unwrap();
+    let state = BTreeMap::from([(CODE.to_vec(), metadata_code(490, 1, metadata))]);
+    let states = [state.clone(), state.clone(), state];
+    let body =
+        extrinsics.iter().map(|encoded| OpaqueExtrinsic::from_bytes(encoded).unwrap()).collect();
+    let bodies =
+        [(StateVersion::V1, Vec::new()), (StateVersion::V1, Vec::new()), (StateVersion::V1, body)];
+    let (_directory, store, headers, mut authority, _document) =
+        history_with_bodies(&states, 29, json!({}), &bodies);
+    for at in 1..states.len() {
+        advance_body(
+            &store,
+            &mut authority,
+            &headers[at],
+            &states[at - 1],
+            &states[at],
+            bodies[at].0,
+            &bodies[at].1,
+        );
+        if at == 1 {
+            close_snapshots(&store);
+        }
+    }
+    {
+        let _closing = store.import_lock().upgradable_read();
+        assert_eq!(store.close().unwrap(), Some(31..=31));
+    }
+    let bytes = pinned(&store, &Kind::Storage(shukuzo_store::file::Storage::Changes(index())), 30);
+    let budget = crate::budget();
+    let expected: Vec<Row> = extrinsics
+        .iter()
+        .enumerate()
+        .filter_map(|(position, encoded)| {
+            let account = table.signed_account(encoded, &mut budget.charge(0).unwrap()).unwrap()?;
+            Some((account.to_vec(), Entry::Extrinsics, Compact(position as u32).encode(), 31, true))
+        })
+        .collect();
+    assert_eq!(
+        expected.iter().map(|row| row.2[0] >> 2).collect::<Vec<_>>(),
+        [3, 4, 5, 6, 7, 8, 9, 10, 11]
+    );
+    assert_eq!(expected[6].0, raw_signer::ACCOUNT);
+    let mut actual = rows(&store, &bytes, 30, 32);
+    actual.retain(|row| row.1 == Entry::Extrinsics);
+    let mut expected = expected;
+    expected.sort();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn unclosed_index_preparation_preserves_native_terms() {
+    let mut counts = Vec::new();
+    for by_index in [false, true] {
+        let alice = [3_u8; 32];
+        let bob = [5_u8; 32];
+        let initial = BTreeMap::from([
+            (CODE.to_vec(), runtime(1, false, false)),
+            (key("First", &alice), 1_u32.encode()),
+        ]);
+        let mut next = initial.clone();
+        let _ = next.remove(&key("First", &alice));
+        let _ = next.insert(key("First", &bob), 2_u32.encode());
+        let mut overwritten = next.clone();
+        let _ = overwritten.insert(key("First", &bob), 3_u32.encode());
+        let mut upgraded = overwritten.clone();
+        let _ = upgraded.insert(CODE.to_vec(), runtime(2, true, false));
+        let states = [initial.clone(), initial, next, overwritten, upgraded.clone(), upgraded];
+        let signed = if by_index {
+            MultiAddress::Index(7_u32)
+        } else {
+            MultiAddress::Id(AccountId32::new(alice))
+        };
+        let bodies = [
+            (StateVersion::V1, Vec::new()),
+            (StateVersion::V1, Vec::new()),
+            (StateVersion::V0, vec![body(Some(signed)), body(None)]),
+            (StateVersion::V1, Vec::new()),
+            (StateVersion::V1, Vec::new()),
+            (StateVersion::V1, Vec::new()),
+        ];
+        let first = 10;
+        let (_directory, store, headers, mut authority, _document) =
+            history_with_bodies(&states, first, json!({}), &bodies);
+        advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
+        let blocks = first + 2..=first + 5;
+        let kind = Kind::Storage(shukuzo_store::file::Storage::Changes(index()));
+        assert_matches!(
+            store.pin(&kind, *blocks.start()),
+            Err(ref error) if error.kind() == ErrorKind::Unavailable
+        );
+        let head = store.finalized(None).unwrap().unwrap();
+        let history = store
+            .history(
+                &head,
+                &[shukuzo_store::import::Requested {
+                    entries: Some(BTreeSet::from([index()])),
+                    blocks: blocks.clone(),
+                }],
+                None,
+            )
+            .unwrap();
+        let oracle_budget = crate::budget();
+        let mut retained = oracle_budget.charge(0).unwrap();
+        let mut expected = Vec::new();
+        let original = history.index_rows(
+            &index(),
+            blocks.clone(),
+            2,
+            Some(&oracle_budget),
+            &mut |rows, charge| {
+                retained.absorb(charge);
+                expected.extend(rows);
+                Ok(true)
+            },
+        );
+        let prepared = prepare(&store, &head, blocks.clone());
+        original.unwrap();
+        prepared.expect("complete unclosed sources must prepare native Index terms");
+        prepare(&store, &head, *blocks.start()..=*blocks.start())
+            .expect("complete unclosed sources must prepare a partial native Index role");
+        let _ = store.pin(&kind, *blocks.start()).unwrap();
+        expected.sort_unstable_by(|left, right| {
+            (left.key(), left.block).cmp(&(right.key(), right.block))
+        });
+        assert_ne!(expected, []);
+        counts.push(expected.len());
+        let mut oracle = tempfile::tempfile().unwrap();
+        let _ = shukuzo_store::file::write_test(
+            &mut oracle,
+            shukuzo_test_utils::directory::scratch().path(),
+            store.chain(),
+            &kind,
+            &shukuzo_store::file::Range::Changes(blocks.clone()),
+            &expected,
+            32 << 20,
+        )
+        .unwrap();
+        let _ = oracle.seek(SeekFrom::Start(0)).unwrap();
+        let mut expected_bytes = Vec::new();
+        let _ = oracle.read_to_end(&mut expected_bytes).unwrap();
+        assert_eq!(
+            pinned(&store, &kind, *blocks.start()),
+            expected_bytes,
+            "unclosed preparation must preserve native Index domain-1 bytes"
+        );
+    }
+    // reason: only the `Id` signer's body has a row; an `Index` address names no account and is
+    // no refusal.
+    assert_eq!(counts, [counts[1] + 1, counts[1]]);
+}
+
+/// Prepares the account index over `blocks` at `head` as a query does.
+fn prepare(
+    store: &Arc<Store>,
+    head: &shukuzo_store::finality::Finalized,
+    blocks: RangeInclusive<u32>,
+) -> Result<(), StoreError> {
+    let history = store.history(
+        head,
+        &[shukuzo_store::import::Requested {
+            entries: Some(BTreeSet::from([index()])),
+            blocks: blocks.clone(),
+        }],
+        None,
+    )?;
+    store.prepare_index(Arc::new(history), index(), blocks, &crate::budget(), &|| true).map(drop)
+}
+
+const ALICE: [u8; 32] = [3; 32];
+
+/// Index source entries the withheld-bodies source writes at 30, with their accounts.
+const WRITTEN: [(&str, [u8; 32]); 3] =
+    [("First", [5; 32]), ("Second", [6; 32]), ("Empty", [7; 32])];
+
+/// A store with the scratch directory it owns.
+type Opened = (shukuzo_test_utils::directory::Scratch, Arc<Store>);
+
+/// A source over 28..=31 whose block 30 writes each `WRITTEN` entry and new code and signs
+/// one body as `ALICE`, before it closes the range.
+fn withheld() -> Opened {
+    let state = BTreeMap::from([(CODE.to_vec(), runtime(1, false, false))]);
+    // reason: each Index source entry is written at 30, and its kept segment carries the write.
+    let mut changed = state.clone();
+    for (name, account) in WRITTEN {
+        let _ = changed.insert(key(name, &account), 1_u32.encode());
+    }
+    // reason: block 31's metadata is read from the code at 30, whose source is likewise
+    // a kept segment; the new code declares the same entries.
+    let _ = changed.insert(CODE.to_vec(), runtime(2, false, false));
+    let states = vec![state.clone(), state, changed.clone(), changed];
+    let bodies = [
+        (StateVersion::V1, Vec::new()),
+        (StateVersion::V1, Vec::new()),
+        (StateVersion::V1, vec![body(Some(MultiAddress::Id(AccountId32::new(ALICE))))]),
+        (StateVersion::V1, Vec::new()),
+    ];
+    let (source_directory, source, headers, mut authority, _document) =
+        history_with_bodies(&states, 28, json!({}), &bodies);
+    for at in 1..states.len() {
+        advance_body(
+            &source,
+            &mut authority,
+            &headers[at],
+            &states[at - 1],
+            &states[at],
+            bodies[at].0,
+            &bodies[at].1,
+        );
+    }
+    (source_directory, source)
+}
+
+/// The Index rows block 30 of the withheld-bodies source derives.
+fn withheld_rows() -> Vec<Row> {
+    // reason: each write in `WRITTEN` at 30 is an Index member of its account, beside the
+    // signer the body contributes.
+    [(ALICE.to_vec(), Entry::Extrinsics, Compact(0_u32).encode(), 30, true)]
+        .into_iter()
+        .chain(
+            WRITTEN
+                .map(|(name, account)| (account.to_vec(), entry(name), account.to_vec(), 30, true)),
+        )
+        .collect()
+}
+
+#[test]
+fn index_membership_is_derived_with_raw_bodies() {
+    for raw in [false, true] {
+        for address in
+            [None, Some(MultiAddress::Index(7_u32)), Some(MultiAddress::Raw(vec![7; 31]))]
+        {
+            let state = BTreeMap::from([(CODE.to_vec(), runtime(1, false, raw))]);
+            let bodies = [(StateVersion::V1, Vec::new()), (StateVersion::V1, vec![body(address)])];
+            let first = crate::code::first_before_file_end(bodies.len());
+            let states = crate::code::through_file_range(&[state.clone(), state], first);
+            let bodies = crate::code::bodies_through_file_range(&bodies, first);
+            let (_directory, store, headers, mut authority, _document) =
+                history_with_bodies(&states, first, json!({}), &bodies);
+            advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
+            crate::code::settle(&store).unwrap();
+            let bytes = file(
+                &store,
+                &Kind::Storage(shukuzo_store::file::Storage::Changes(index())),
+                first + 1,
+            )
+            .unwrap();
+            assert_eq!(rows(&store, &bytes, u64::from(first) + 1, 32), []);
+        }
+    }
+}
+
+#[test]
+fn interval_proof_names_index_sources() {
+    index_sources_in_interval_proof();
+}
+
+fn index_sources_in_interval_proof() {
+    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let alice = [3_u8; 32];
+    let initial = BTreeMap::from([
+        (CODE.to_vec(), runtime(1, false, false)),
+        (key("First", &alice), 1_u32.encode()),
+        (key("Second", &alice), 2_u32.encode()),
+    ]);
+    let mut next = initial.clone();
+    let _ = next.remove(&key("First", &alice));
+    let states = [initial, next.clone(), next];
+    let bodies = [
+        (StateVersion::V1, Vec::new()),
+        (StateVersion::V1, vec![body(Some(MultiAddress::Id(AccountId32::new(alice))))]),
+        (StateVersion::V1, Vec::new()),
+    ];
+    let Entry::Index(account) = index() else { unreachable!() };
+    let alias = Path {
+        segments: Alias::type_info().path.segments.into_iter().map(str::to_owned).collect(),
+    };
+    let (_directory, store, headers, mut authority, _document) = crate::code::history_aliased(
+        &states,
+        29,
+        json!({}),
+        json!([[account.segments, alias.segments]]),
+        &bodies,
+        |_| Pruning::default(),
+    );
+    {
+        let _closing = store.import_lock().upgradable_read();
+        store.close().map(|closed| assert_eq!(closed, Some(29..=29)))
+    }
+    .unwrap();
+    advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
+    {
+        let _closing = store.import_lock().upgradable_read();
+        store.close().map(|closed| assert_eq!(closed, Some(31..=31)))
+    }
+    .unwrap();
+    // reason: an alias group's least complete path identifies its index; a request names any member.
+    let identity = store.chain().extension().index_entry(index());
+    // reason: the index is first available at the first history point 30, typed by the
+    // bootstrap state's `:code` at 29.
+    for requested in [index(), Entry::Index(alias.clone())] {
+        let proof =
+            proof::produce::interval(&store, 31..=31, &BTreeSet::from([requested]), None).unwrap();
+        let either::Either::Right(proven) = proof.verify(store.chain(), &budget).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(proven.blocks().first().unwrap().1.header().number, 29);
+        assert_eq!(proven.blocks().last().unwrap().1.header().number, 31);
+        let proof::kind::Kind::Interval { files, entries, blocks: _, merkle: _ } = proof.kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(entries, BTreeSet::from([identity.clone()]));
+        let code = Kind::Storage(shukuzo_store::file::Storage::Snapshot(Entry::Main(
+            Entry::of(CODE).into_owned(),
+        )));
+        assert!(files.contains(&store.pin(&code, 29).unwrap().file()));
+        for source in [identity.clone(), entry("First"), entry("Second")] {
+            let file = store
+                .pin(&Kind::Storage(shukuzo_store::file::Storage::Snapshot(source)), 30)
+                .unwrap()
+                .file();
+            assert!(files.contains(&file));
+        }
+    }
+    // reason: the index's snapshot at 30 is above the warp target 29, which validation has not
+    // reached; a history capture serves the kept file rather than refusing it.
+    let head = store.finalized(None).unwrap().unwrap();
+    let history = store
+        .history(
+            &head,
+            &[shukuzo_store::import::Requested {
+                entries: Some(BTreeSet::from([index()])),
+                blocks: 30..=30,
+            }],
+            None,
+        )
+        .unwrap();
+    let mut sources = Vec::new();
+    let _ = history
+        .files(&identity, 30..=30, |kind, blocks| {
+            sources.push((kind.clone(), blocks));
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        sources.contains(&(shukuzo_store::file::Storage::Snapshot(identity.clone()), 30..=30)),
+        "the index's own snapshot answers at 30: {sources:?}"
+    );
+}
+
+#[test]
+fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
+    // reason: an `Index` address names no account, so its body has no row and is no refusal;
+    // both prepare.
+    for by_index in [false, true] {
+        let alice = [3_u8; 32];
+        let bob = [5_u8; 32];
+        let initial = BTreeMap::from([
+            (CODE.to_vec(), runtime(1, false, false)),
+            (key("First", &alice), 1_u32.encode()),
+        ]);
+        let mut next = initial.clone();
+        let _ = next.remove(&key("First", &alice));
+        let _ = next.insert(key("First", &bob), 2_u32.encode());
+        let mut overwritten = next.clone();
+        let _ = overwritten.insert(key("First", &bob), 3_u32.encode());
+        let mut upgraded = overwritten.clone();
+        let _ = upgraded.insert(CODE.to_vec(), runtime(2, true, false));
+        let states = [initial.clone(), initial, next, overwritten, upgraded.clone(), upgraded];
+        let signed = if by_index {
+            MultiAddress::Index(7_u32)
+        } else {
+            MultiAddress::Id(AccountId32::new(alice))
+        };
+        let bodies = [
+            (StateVersion::V1, Vec::new()),
+            (StateVersion::V1, Vec::new()),
+            (StateVersion::V0, vec![body(Some(signed)), body(None)]),
+            (StateVersion::V1, Vec::new()),
+            (StateVersion::V1, Vec::new()),
+            (StateVersion::V1, Vec::new()),
+        ];
+        let first = 10;
+        let (directory, store, headers, mut authority, document) =
+            history_keeping(&states, first, json!({}), &bodies, |_| Pruning::default());
+        advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
+        let blocks = first + 2..=first + 5;
+        let kind = Kind::Storage(shukuzo_store::file::Storage::Changes(index()));
+        assert_matches!(
+            store.pin(&kind, *blocks.start()),
+            Err(ref error) if error.kind() == ErrorKind::Unavailable
+        );
+        let head = store.finalized(None).unwrap().unwrap();
+        let history = Arc::new(
+            store
+                .history(
+                    &head,
+                    &[shukuzo_store::import::Requested {
+                        entries: Some(BTreeSet::from([index()])),
+                        blocks: blocks.clone(),
+                    }],
+                    None,
+                )
+                .unwrap(),
+        );
+        let oracle_budget = crate::budget();
+        let mut retained = oracle_budget.charge(0).unwrap();
+        let mut expected = Vec::new();
+        let original = history.index_rows(
+            &index(),
+            blocks.clone(),
+            2,
+            Some(&oracle_budget),
+            &mut |rows, charge| {
+                retained.absorb(charge);
+                expected.extend(rows);
+                Ok(true)
+            },
+        );
+        let small = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap());
+        let error = match store.prepare_index(
+            Arc::clone(&history),
+            index(),
+            blocks.clone(),
+            &small,
+            &|| true,
+        ) {
+            Ok(_) => panic!("Index construction must receive its own bounded resource"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::Exhausted);
+        assert_matches!(
+            store.pin(&kind, *blocks.start()),
+            Err(ref error) if error.kind() == ErrorKind::Unavailable
+        );
+        let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+        let error = match store.prepare_index(
+            Arc::clone(&history),
+            index(),
+            blocks.clone(),
+            &budget,
+            &|| false,
+        ) {
+            Ok(_) => panic!("cancelled Index preparation must not publish coverage"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), ErrorKind::Request);
+        assert_matches!(
+            store.pin(&kind, *blocks.start()),
+            Err(ref error) if error.kind() == ErrorKind::Unavailable
+        );
+        let names = || {
+            fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| {
+                    name.to_str().is_some_and(|name| {
+                        name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let before = names();
+        // reason: the first-history snapshot request reads from the point before
+        // `first + 1`, which `history`, captured from `blocks`, does not cover.
+        let covering = Arc::new(
+            store
+                .history(
+                    &head,
+                    &[shukuzo_store::import::Requested {
+                        entries: Some(BTreeSet::from([index()])),
+                        blocks: first + 1..=*blocks.end(),
+                    }],
+                    None,
+                )
+                .unwrap(),
+        );
+        let remaining = budget.remaining_shared();
+        {
+            let installed = atomic::AtomicUsize::new(0);
+            let error = match store.prepare_index(
+                Arc::clone(&covering),
+                index(),
+                first + 1..=*blocks.end(),
+                &budget,
+                &|| {
+                    let added = fs::read_dir(directory.path())
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name())
+                        .filter(|name| {
+                            name.to_str().is_some_and(|name| {
+                                name.len() == 64
+                                    && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            }) && !before.contains(name)
+                        })
+                        .count();
+                    let _ = installed.fetch_max(added, atomic::Ordering::Relaxed);
+                    added == 0
+                },
+            ) {
+                Ok(_) => panic!("post-staging cancellation must not publish Index coverage"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), ErrorKind::Request);
+            assert_eq!(
+                installed.load(atomic::Ordering::Relaxed),
+                1,
+                "cancellation must occur after one canonical Index output was installed"
+            );
+            assert_eq!(budget.remaining_shared(), remaining);
+            assert_eq!(
+                names(),
+                before,
+                "cancelled preparation must remove its newly owned canonical output"
+            );
+            assert_matches!(
+                store.pin(&kind, first + 1),
+                Err(ref error) if error.kind() == ErrorKind::Unavailable
+            );
+        }
+        let refuse = |store: &Arc<Store>,
+                      history: Arc<_>,
+                      span: RangeInclusive<u32>,
+                      admit_preview: bool| {
+            let existing: Vec<_> = before
+                .iter()
+                .map(|name| (name, fs::read(directory.path().join(name)).unwrap()))
+                .collect();
+            let installed = Arc::new(atomic::AtomicBool::new(false));
+            let observed = Arc::clone(&installed);
+            let accounted = atomic::AtomicUsize::new(0);
+            let output = directory.path().to_owned();
+            let prior = before.clone();
+            let preview = atomic::AtomicBool::new(admit_preview);
+            let admitted = budget.child_with_reservation(move |bytes| {
+                if bytes > accounted.load(atomic::Ordering::Relaxed) {
+                    for entry in fs::read_dir(&output).unwrap() {
+                        let name = entry.unwrap().file_name();
+                        if name.to_str().is_some_and(|name| {
+                            name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        }) && !prior.contains(&name)
+                        {
+                            if preview.swap(false, atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            observed.store(true, atomic::Ordering::Relaxed);
+                            return Err(shukuzo_core::memory::MemoryError::Exhausted);
+                        }
+                    }
+                }
+                accounted.store(bytes, atomic::Ordering::Relaxed);
+                Ok(())
+            });
+            let from = *span.start();
+            let error = match store.prepare_index(history, index(), span, &admitted, &|| true) {
+                Ok(_) => panic!("post-staging refusal must not publish Index coverage"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), ErrorKind::Exhausted);
+            assert!(
+                installed.load(atomic::Ordering::Relaxed),
+                "resource refusal must occur after a canonical Index output was installed"
+            );
+            drop(admitted);
+            assert_eq!(budget.remaining_shared(), remaining);
+            assert_eq!(
+                names(),
+                before,
+                "refused preparation must remove its newly owned canonical output"
+            );
+            for (name, bytes) in existing {
+                assert_eq!(fs::read(directory.path().join(name)).unwrap(), bytes);
+            }
+            assert_matches!(
+                store.pin(&kind, from),
+                Err(ref error) if error.kind() == ErrorKind::Unavailable
+            );
+        };
+        refuse(&store, covering, first + 1..=*blocks.end(), false);
+        drop((history, store));
+        let store = crate::code::open(directory.path(), &document, None);
+        assert_eq!(names(), before);
+        assert_matches!(
+            store.pin(&kind, first + 1),
+            Err(ref error) if error.kind() == ErrorKind::Unavailable
+        );
+        let history = Arc::new(
+            store
+                .history(
+                    &head,
+                    &[shukuzo_store::import::Requested {
+                        entries: Some(BTreeSet::from([index()])),
+                        blocks: blocks.clone(),
+                    }],
+                    None,
+                )
+                .unwrap(),
+        );
+        // Allow the prospective catalogue reservation, then refuse result capture.
+        refuse(&store, Arc::clone(&history), blocks.clone(), true);
+        let prepared =
+            store.prepare_index(Arc::clone(&history), index(), blocks.clone(), &budget, &|| true);
+        original.unwrap();
+        let complete =
+            prepared.expect("query-specific Index sources must be complete before lookup");
+        assert_eq!(complete.entry(), &index());
+        assert_eq!(complete.blocks(), blocks);
+        assert!(
+            complete
+                .files()
+                .any(|(kind, range)| matches!(kind, shukuzo_store::file::Storage::Changes(_))
+                    && range == blocks)
+        );
+        drop(complete);
+        let held = pinned(&store, &kind, *blocks.start());
+        let lookup = Arc::new(
+            shukuzo_core::memory::Budget::new(shukuzo_store::import::BATCH_BYTES / 2).unwrap(),
+        );
+        let complete = store
+            .prepare_index(Arc::clone(&history), index(), blocks.clone(), &lookup, &|| true)
+            .expect("complete coverage must not rebuild native ordering input");
+        assert_eq!(complete.blocks(), blocks);
+        assert_eq!(pinned(&store, &kind, *blocks.start()), held);
+        assert_eq!(store.finalized(None).unwrap().unwrap(), head);
+
+        expected.sort_unstable_by(|left, right| {
+            (left.key(), left.block).cmp(&(right.key(), right.block))
+        });
+        assert_ne!(expected, []);
+        let mut oracle = tempfile::tempfile().unwrap();
+        let _ = shukuzo_store::file::write_test(
+            &mut oracle,
+            shukuzo_test_utils::directory::scratch().path(),
+            store.chain(),
+            &kind,
+            &shukuzo_store::file::Range::Changes(blocks.clone()),
+            &expected,
+            32 << 20,
+        )
+        .unwrap();
+        let _ = oracle.seek(SeekFrom::Start(0)).unwrap();
+        let mut expected_bytes = Vec::new();
+        let _ = oracle.read_to_end(&mut expected_bytes).unwrap();
+        assert_eq!(
+            pinned(&store, &kind, *blocks.start()),
+            expected_bytes,
+            "query-specific preparation must preserve native Index domain-1 bytes"
+        );
+        drop((complete, history, store));
+        let reopened = crate::code::open(directory.path(), &document, None);
+        assert_eq!(pinned(&reopened, &kind, *blocks.start()), expected_bytes);
+    }
+}
+
+/// Each synchronization count of `registry`, by file.
+fn syncs(registry: &substrate_prometheus_endpoint::Registry) -> BTreeMap<String, u64> {
+    registry
+        .gather()
+        .into_iter()
+        .filter(|family| family.get_name() == "shukuzo_syncs_total")
+        .flat_map(|family| family.get_metric().to_vec())
+        .map(|metric| {
+            (metric.get_label()[0].get_value().to_owned(), metric.get_counter().get_value() as u64)
+        })
+        .collect()
+}
+
+/// Index publication synchronizes the store's directory once before it records the files it
+/// derived, beside each file's own synchronization and directory synchronization, and the store
+/// counts each.
+#[test]
+fn index_publication_counts_its_directory_synchronization() {
+    // reason: the source has not closed its range, so a query prepares the index from the kept
+    // segments and publishes it.
+    let (directory, source) = withheld();
+    let chain = Arc::clone(source.chain());
+    drop(source);
+    let registry = substrate_prometheus_endpoint::Registry::new();
+    let receiver = Store::open(
+        directory.path(),
+        chain,
+        Vec::new(),
+        Some(Pruning::default()),
+        shukuzo_store::Resources {
+            pools: crate::pools(),
+            budgets: shukuzo_store::Budgets {
+                cache_bytes: 64 << 20,
+                open_files: crate::OPEN_FILES,
+            },
+        },
+        Some(&registry),
+        &crate::RANDOMNESS,
+    )
+    .unwrap();
+    let head = receiver.finalized(None).unwrap().unwrap();
+    let before = syncs(&registry);
+    prepare(&receiver, &head, 30..=31).unwrap();
+    let after = syncs(&registry);
+    let delta = |file: &str| after[file] - before[file];
+    assert!(delta("history") > 0, "{before:?} {after:?}");
+    assert_eq!(delta("directory"), delta("history") + 1, "{before:?} {after:?}");
+    let kind = Kind::Storage(shukuzo_store::file::Storage::Changes(index()));
+    assert_eq!(rows(&receiver, &pinned(&receiver, &kind, 30), 30, 32), withheld_rows());
+}
+
+/// Overlapping statements can capture the same head before either prepares its event index.
+#[test]
+fn overlapping_event_index_preparations_survive_reopen() {
+    let account = [7_u8; 32];
+    let key = encode_storage_key_prefix("Keys", "Events");
+    let mut pallet = keys_pallet(false);
+    pallet.storage.as_mut().unwrap().entries.push(v14::StorageEntryMetadata {
+        name: "Events",
+        modifier: v14::StorageEntryModifier::Default,
+        ty: v14::StorageEntryType::Plain(meta_type::<Vec<EventRecord<AccountId32>>>()),
+        default: vec![0],
+        docs: Vec::new(),
+    });
+    let code = metadata_code(1, 1, shukuzo_test_support::runtime::pallets_metadata(vec![pallet]));
+    let states: Vec<_> = (10..=15)
+        .map(|block| {
+            BTreeMap::from([
+                (CODE.to_vec(), code.clone()),
+                (key.to_vec(), event(Phase::ApplyExtrinsic(block), AccountId32::new(account))),
+            ])
+        })
+        .collect();
+    let import = || {
+        let (directory, store, headers, mut authority, document) = history(&states, 10, json!({}));
+        advance_through(&store, &mut authority, &headers, &states);
+        (directory, store, document)
+    };
+    let capture = |store: &Arc<Store>| {
+        let head = store.finalized(None).unwrap().unwrap();
+        Arc::new(
+            store
+                .history(
+                    &head,
+                    &[shukuzo_store::import::Requested {
+                        entries: Some(BTreeSet::from([index()])),
+                        blocks: 12..=15,
+                    }],
+                    None,
+                )
+                .unwrap(),
+        )
+    };
+    let budget = crate::budget();
+    let prepare = |store: &Arc<Store>, captured, blocks| {
+        store.prepare_index(captured, index(), blocks, &budget, &|| true).unwrap()
+    };
+    let read = |store: &Arc<Store>| {
+        let complete = Arc::new(prepare(store, capture(store), 12..=15));
+        let prefix = account.as_slice().encode();
+        let mut charge = budget.charge(0).unwrap();
+        let mut rows = complete
+            .rows(&prefix, 32, &mut charge, &|| true)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows.sort_by_key(|row| row.block);
+        let mut scanned = Vec::new();
+        for (kind, blocks) in complete.files() {
+            let range = (*blocks.start()).max(12)..=(*blocks.end()).min(15);
+            if !range.is_empty() {
+                let mut cursor = complete.scan(kind, range, 16 << 20).unwrap();
+                cursor.restrict_prefix(prefix.clone()).unwrap();
+                while let Some(batch) = cursor.read(16 << 20).unwrap() {
+                    scanned.extend(batch);
+                }
+            }
+        }
+        scanned.sort_by_key(|row| row.block);
+        assert_eq!(scanned, rows, "range scans and prefix candidates");
+        rows
+    };
+    let (_clean_dir, clean, _) = import();
+    let expected = read(&clean);
+    assert_eq!(expected.iter().map(|row| row.block).collect::<Vec<_>>(), [12, 13, 14, 15]);
+    let kind = Kind::Storage(shukuzo_store::file::Storage::Changes(index()));
+    let ranges = |store: &Store| {
+        store
+            .capture()
+            .unwrap()
+            .records()
+            .filter(|record| record.kind == &kind)
+            .filter_map(|record| match &record.record.range {
+                shukuzo_store::file::Range::Changes(blocks)
+                | shukuzo_store::file::Range::Segment(blocks) => Some(blocks.clone()),
+                shukuzo_store::file::Range::Snapshot(_) => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (directory, store, document) = import();
+    let captured = capture(&store);
+    drop(prepare(&store, Arc::clone(&captured), 12..=14));
+    drop(prepare(&store, captured, 13..=15));
+    let before = read(&store);
+    drop(store);
+    let store = crate::code::open(directory.path(), &document, None);
+    assert_eq!(read(&store), expected, "durable event occurrences");
+    assert_eq!(before, expected, "uninterrupted event occurrences");
+
+    assert_eq!(ranges(&store), [12..=14, 15..=15]);
+
+    // Older writers could persist nested and crossing files together. Install those exact
+    // ranges from the control's events and keep the unique tail of the crossing file.
+    let (legacy_dir, legacy, document) = import();
+    for blocks in [12..=14, 13..=13, 14..=15] {
+        let records: Vec<_> =
+            expected.iter().filter(|row| blocks.contains(&row.block)).cloned().collect();
+        let _ = shukuzo_store::close::testing::record_rows(
+            &legacy,
+            &kind,
+            &shukuzo_store::file::Range::Changes(blocks),
+            &records,
+            &budget,
+        )
+        .unwrap();
+    }
+    drop(legacy);
+    let legacy = crate::code::open(legacy_dir.path(), &document, None);
+    assert_eq!(ranges(&legacy), [12..=14, 13..=13, 14..=15]);
+    assert_eq!(read(&legacy), expected, "previously published overlapping files");
+}

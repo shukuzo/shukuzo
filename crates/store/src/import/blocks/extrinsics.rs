@@ -1,0 +1,289 @@
+use core::ops::RangeInclusive;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::import::{Direction, blocks::BodyWalk};
+use crate::{StoreError, file, finality};
+
+/// Reads complete bodies into `output` through the first body reaching either target and returns
+/// the blocks it read. The following body's payload remains unread; an accepted body can exceed
+/// the byte target.
+pub(crate) fn read_batch(
+    mut input: file::raw::paged::rows::BlockRows<'_>,
+    walk: &BodyWalk<'_>,
+    output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
+    budget: Option<&Arc<shukuzo_core::memory::Budget>>,
+    admit: &mut shukuzo_core::memory::Charge,
+    active: Option<&dyn Fn() -> bool>,
+) -> Result<RangeInclusive<u32>, StoreError> {
+    let BodyWalk { blocks, direction, max_blocks, max_bytes } = *walk;
+    if blocks.is_empty() {
+        return Ok(blocks.clone());
+    }
+    let reverse = direction == Direction::Reverse;
+    let mut working = crate::import::charge(budget, input.block_scan_bytes()?)?;
+    let mut expected = Some(if reverse { *blocks.end() } else { *blocks.start() });
+    let mut count = 0_usize;
+    let mut bytes = 0_usize;
+    while let Some(block) = expected {
+        crate::import::require_active(active)?;
+        if input.block()? != Some(block) {
+            return Err(StoreError::MalformedBody);
+        }
+        let mut read = false;
+        while input.block()? == Some(block) {
+            let Some(required) =
+                input.required_with(Some(&|| active.is_some_and(|active| !active())))?
+            else {
+                return Err(StoreError::QueryClosed);
+            };
+            if required > working.bytes() {
+                working.grow(required - working.bytes())?;
+            }
+            let Some(page) = input.read(required)? else { break };
+            take_page(&page, block, output, admit, &mut bytes, &mut read)?;
+        }
+        count += 1;
+        if count >= max_blocks || bytes >= max_bytes {
+            return Ok(if reverse { block..=*blocks.end() } else { *blocks.start()..=block });
+        }
+        expected = if reverse {
+            block.checked_sub(1).filter(|next| *next >= *blocks.start())
+        } else {
+            block.checked_add(1).filter(|next| *next <= *blocks.end())
+        };
+    }
+    Ok(blocks.clone())
+}
+
+/// Reads the rows of one page of `block` into `output`, `read` telling whether an earlier page
+/// already held the block's body row; a second row of the block is refused.
+fn take_page(
+    page: &[file::Row],
+    block: u32,
+    output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
+    admit: &mut shukuzo_core::memory::Charge,
+    bytes: &mut usize,
+    read: &mut bool,
+) -> Result<(), StoreError> {
+    for row in page {
+        if *read {
+            return Err(StoreError::MalformedBody);
+        }
+        take_row(row, block, output, admit, bytes)?;
+        *read = true;
+    }
+    Ok(())
+}
+
+/// Reads the one body row of `block` into `output`; a second row of the block is refused.
+fn take_row(
+    row: &file::Row,
+    block: u32,
+    output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
+    admit: &mut shukuzo_core::memory::Charge,
+    bytes: &mut usize,
+) -> Result<(), StoreError> {
+    let extrinsics = file::extrinsics(row.key(), row.payload())?;
+    let left = usize::try_from(extrinsics.left()).expect("an extrinsic count fits usize");
+    let mut extrinsics = extrinsics.peekable();
+    // reason: an empty body's one item stands for it and holds no extrinsic.
+    let empty = extrinsics
+        .next_if(|item| {
+            matches!(item, Ok(file::Extrinsic { ordinal: None, hashed: _, encoded: _ }))
+        })
+        .is_some();
+    let extrinsics = extrinsics
+        .map(|item| item.map(|file::Extrinsic { encoded, ordinal: _, hashed: _ }| encoded));
+    let _ = output.insert(block, body(left - usize::from(empty), extrinsics, admit, bytes)?);
+    Ok(())
+}
+
+/// One body of `count` extrinsics, its slots admitted with its map entry and each extrinsic
+/// before it is copied; `bytes` gains each extrinsic's bytes and slot.
+pub(crate) fn body<'input>(
+    count: usize,
+    extrinsics: impl Iterator<Item = Result<&'input [u8], StoreError>>,
+    admit: &mut shukuzo_core::memory::Charge,
+    bytes: &mut usize,
+) -> Result<Vec<Vec<u8>>, StoreError> {
+    finality::admission(
+        admit,
+        count * size_of::<Vec<u8>>() + crate::availability::tree_bytes::<(u32, Vec<Vec<u8>>)>(1)?,
+    )?;
+    let mut body = Vec::with_capacity(count);
+    for extrinsic in extrinsics {
+        let extrinsic = extrinsic?;
+        finality::admission(admit, extrinsic.len())?;
+        let total = bytes
+            .checked_add(extrinsic.len() + size_of::<Vec<u8>>())
+            .ok_or(StoreError::SizeOverflow)?;
+        *bytes = total;
+        body.push(Vec::from(extrinsic));
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::file;
+    use crate::import::Direction;
+    use shukuzo_core::memory::Budget;
+    use sp_core::H256;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn body_output_does_not_retain_decode_workspace() {
+        const COUNT: u32 = 8192;
+        const BYTES: usize = 8 << 20;
+        let payload = |index: u32| {
+            let mut bytes = vec![7; 32];
+            bytes[..4].copy_from_slice(&index.to_le_bytes());
+            parity_scale_codec::Encode::encode(&bytes)
+        };
+        let body = [
+            parity_scale_codec::Encode::encode(&parity_scale_codec::Compact(COUNT)),
+            (0..COUNT).flat_map(payload).collect(),
+        ]
+        .concat();
+        let rows: Vec<_> = (1..=2)
+            .map(|block| {
+                file::raw::body(block, sp_storage::StateVersion::V0, &[&body], BYTES).unwrap()
+            })
+            .collect();
+        let kind =
+            file::Kind::Storage(file::Storage::Changes(shukuzo_core::merkle::Entry::Extrinsics));
+        let range = file::Range::Changes(1..=2);
+        let binding = file::tests::binding(H256::zero(), &kind, &range).unwrap();
+        let mut output = tempfile::tempfile().unwrap();
+        let (_, region) = crate::tests::write_rows(
+            &mut output,
+            &binding,
+            file::packed::RegionKey::of(&kind, &range),
+            file::Domain { first: 1, last: 2 },
+            &rows,
+            BYTES,
+        )
+        .unwrap();
+        let budget = std::sync::Arc::new(Budget::new(BYTES).unwrap());
+        let mut charge = budget.charge(8 * size_of::<Vec<Vec<u8>>>()).unwrap();
+
+        let mut outputs = Vec::with_capacity(8);
+        for iteration in 0..8 {
+            let direction =
+                if iteration % 2 != 0 { Direction::Reverse } else { Direction::Forward };
+            let block = if direction == Direction::Reverse { 2 } else { 1 };
+            let _reader = budget.charge(file::READ_BYTES).unwrap();
+            let reader = file::raw::Pages::from_checked_region(
+                file::Input::Shared(std::sync::Arc::new(output.try_clone().unwrap())),
+                &region,
+                None,
+                file::READ_BYTES,
+            )
+            .unwrap();
+            let input = file::raw::paged::rows::BlockRows::new(reader, 1..=2, None, direction);
+            let (max_blocks, max_bytes) =
+                if iteration % 4 < 2 { (1, usize::MAX) } else { (usize::MAX, 1) };
+            let mut decoded = BTreeMap::new();
+            let walk = crate::import::blocks::BodyWalk {
+                blocks: &(1..=2),
+                direction,
+                max_blocks,
+                max_bytes,
+            };
+            let covered =
+                super::read_batch(input, &walk, &mut decoded, Some(&budget), &mut charge, None)
+                    .unwrap();
+            assert_eq!(covered, block..=block);
+            let (number, body) = decoded.pop_first().unwrap();
+            assert!(decoded.is_empty());
+            assert_eq!(number, block);
+            assert_eq!(body.capacity(), COUNT as usize);
+            for (index, bytes) in body.iter().enumerate() {
+                assert_eq!(*bytes, payload(index as u32));
+            }
+            outputs.push(body);
+        }
+        assert_eq!(outputs.len(), 8);
+        let retained = outputs.capacity() * size_of::<Vec<Vec<u8>>>()
+            + outputs
+                .iter()
+                .map(|body| {
+                    body.capacity() * size_of::<Vec<u8>>()
+                        + body.iter().map(Vec::capacity).sum::<usize>()
+                })
+                .sum::<usize>();
+        assert!(charge.bytes() >= retained);
+        drop(outputs);
+        drop(charge);
+        assert_eq!(budget.remaining_shared(), budget.limit());
+    }
+
+    /// A body file refuses a block of its range it holds no row for.
+    #[test]
+    fn body_rows_refuse_a_missing_block() {
+        const BYTES: usize = 8 << 20;
+        let extrinsic = parity_scale_codec::Encode::encode(&vec![1_u8, 2, 3]);
+        let body =
+            [parity_scale_codec::Encode::encode(&parity_scale_codec::Compact(1_u32)), extrinsic]
+                .concat();
+        let row = |block: u32| {
+            file::raw::body(block, sp_storage::StateVersion::V0, &[&body], BYTES).unwrap()
+        };
+        let budget = std::sync::Arc::new(Budget::new(BYTES).unwrap());
+        for (rows, blocks) in [(vec![row(1), row(2)], 1..=2), (vec![row(1), row(3)], 1..=3)] {
+            let kind = file::Kind::Storage(file::Storage::Changes(
+                shukuzo_core::merkle::Entry::Extrinsics,
+            ));
+            let range = file::Range::Changes(1..=3);
+            let binding = file::tests::binding(H256::zero(), &kind, &range).unwrap();
+            let mut output = tempfile::tempfile().unwrap();
+            let (_, region) = crate::tests::write_rows(
+                &mut output,
+                &binding,
+                file::packed::RegionKey::of(&kind, &range),
+                file::Domain { first: 1, last: 3 },
+                &rows,
+                BYTES,
+            )
+            .unwrap();
+            let _reader = budget.charge(file::READ_BYTES).unwrap();
+            let reader = file::raw::Pages::from_checked_region(
+                file::Input::Shared(std::sync::Arc::new(output)),
+                &region,
+                None,
+                file::READ_BYTES,
+            )
+            .unwrap();
+            let input = file::raw::paged::rows::BlockRows::new(
+                reader,
+                blocks.clone(),
+                None,
+                Direction::Forward,
+            );
+            let mut decoded = BTreeMap::new();
+            let walk = crate::import::blocks::BodyWalk {
+                blocks: &blocks,
+                direction: Direction::Forward,
+                max_blocks: usize::MAX,
+                max_bytes: usize::MAX,
+            };
+            let read = super::read_batch(
+                input,
+                &walk,
+                &mut decoded,
+                Some(&budget),
+                &mut shukuzo_core::memory::Charge::default(),
+                None,
+            );
+            if *blocks.end() == 2 {
+                assert_eq!(read.unwrap(), blocks, "a complete file reads");
+                assert_eq!(decoded.len(), 2);
+                continue;
+            }
+            let error = read.unwrap_err();
+            assert!(matches!(error, crate::StoreError::MalformedBody), "{error}");
+        }
+        assert_eq!(budget.remaining_shared(), budget.limit());
+    }
+}

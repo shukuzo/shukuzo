@@ -1,0 +1,89 @@
+use crate::StoreError;
+use crate::proof::Proof;
+use crate::proof::kind::Kind;
+use parity_scale_codec::Encode as _;
+use shukuzo_core::{block::Header, merkle::Entry};
+use sp_core::H256;
+
+#[test]
+fn proof_refuses_a_future_version_before_decoding_its_body() {
+    for bytes in [&[2, 0, 0, 0][..], &[2, 0, 0, 0, 255, 255, 255][..]] {
+        let error = Proof::from_bytes(bytes).unwrap_err();
+        assert!(matches!(error, StoreError::UnsupportedProofVersion { version: 2 }));
+        assert_eq!(error.to_string(), "proof version 2 is unsupported, expected 1");
+    }
+}
+
+fn example(kind: Kind) -> Proof {
+    Proof {
+        version: 1,
+        chain: H256::repeat_byte(0x11),
+        specification: H256::repeat_byte(0x22),
+        extension: H256::repeat_byte(0x33),
+        query: Some(String::from("q")),
+        finality: vec![(
+            Header {
+                parent_hash: H256::repeat_byte(0x44),
+                number: 7,
+                state_root: H256::repeat_byte(0x55),
+                extrinsics_root: H256::repeat_byte(0x66),
+                digest: Default::default(),
+            },
+            Some(vec![0x71]),
+        )],
+        kind,
+    }
+}
+
+fn envelope(body: &[u8]) -> Vec<u8> {
+    [
+        &[1, 0, 0, 0][..],
+        &[0x11; 32],
+        &[0x22; 32],
+        &[0x33; 32],
+        &[1, 4, b'q', 4],
+        &[0x44; 32],
+        &[28],
+        &[0x55; 32],
+        &[0x66; 32],
+        &[0, 1, 4, 0x71],
+        body,
+    ]
+    .concat()
+}
+
+#[test]
+fn point_proof_preserves_the_complete_version_one_envelope() {
+    let bytes = envelope(&[0, 7, 0, 0, 0, 0, 4, 4, b'k', 1, 4, b'v', 4, 8, 0xAB, 0xCD]);
+    let proof = example(Kind::Point {
+        block: 7,
+        child: None,
+        rows: vec![(vec![b'k'], Some(vec![b'v']))],
+        proof: sp_trie::StorageProof::new([vec![0xAB, 0xCD]]),
+    });
+    assert_eq!(proof.encode(), bytes);
+    assert_eq!(Proof::from_bytes(&bytes).unwrap().encode(), bytes);
+}
+
+#[test]
+fn interval_proof_preserves_the_complete_version_one_envelope() {
+    let body = [
+        &[1, 7, 0, 0, 0, 8, 0, 0, 0, 4, 4, 8, 7, 0, 0, 0, 4, 0x71, 8, 0, 0, 0, 0, 4][..],
+        &[
+            0x07, 0xAD, 0x24, 0xDD, 0x8E, 0x8E, 0x16, 0x05, 0xC7, 0xAD, 0x7D, 0xEA, 0xC0, 0x3B,
+            0xE7, 0xB4, 0x12, 0x9C, 0xB7, 0x92, 0x28, 0x00, 0xE8, 0x4A, 0x6D, 0x81, 0xCA, 0xEE,
+            0x4E, 0x2F, 0xE0, 0x49,
+        ],
+        &[4, 0, 0, 0, 0, 0, 0, 0],
+    ]
+    .concat();
+    let bytes = envelope(&body);
+    let proof = example(Kind::Interval {
+        blocks: 7..=8,
+        entries: std::collections::BTreeSet::from([Entry::Extrinsics]),
+        merkle: vec![(7, vec![0x71]), (8, Vec::new())],
+        files: vec![crate::File::import(&mut std::io::Cursor::new(b"kept")).unwrap()],
+    });
+    assert_eq!(proof.encode(), bytes);
+    assert_eq!(Proof::from_bytes(&bytes).unwrap().encode(), bytes);
+}

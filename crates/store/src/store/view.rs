@@ -1,0 +1,147 @@
+//! The state database: `state.redb`, holding the flat rows, `branches/1` and the live counts after
+//! the last applied file range, and the row naming that range's last block. It changes once per
+//! range, at the close, and at the state import and pruning, so the per-block commits of
+//! the chain database never pay for it.
+
+use crate::StoreError;
+use redb::{Database, ReadOnlyTable, ReadTransaction, ReadableDatabase as _, TableDefinition};
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+/// The last block of the last range applied to the flat rows and branch rows, or of the imported
+/// state before the first close.
+pub(crate) const APPLIED: TableDefinition<'_, (), (u32, [u8; 32])> =
+    TableDefinition::new("applied");
+
+/// Format versions of the state database and its flat rows.
+pub(crate) const METADATA: TableDefinition<'_, u8, u32> = TableDefinition::new("state_metadata");
+
+/// The version key for the flat-row encoding.
+pub(crate) const FLAT_LAYOUT: u8 = 1;
+
+/// The state database's file name in the store directory.
+pub(crate) const FILE: &str = "state.redb";
+
+/// The branch rows by SDK prefixed key.
+pub(crate) type BranchTable = ReadOnlyTable<&'static [u8], (i32, &'static [u8])>;
+
+/// The flat rows of the main trie by key.
+pub(crate) type StateTable = ReadOnlyTable<&'static [u8], crate::state::flat::Row<'static>>;
+
+/// The flat rows of child tries by child key and key.
+pub(crate) type ChildTable =
+    ReadOnlyTable<(&'static [u8], &'static [u8]), crate::state::flat::Row<'static>>;
+
+/// One snapshot of the state database with the tables reads open from it, each by the first read
+/// that needs it. Every publication between two closes shares one: within a publication the flat
+/// rows are exactly the state after `applied`, and every range after it has its key index and its
+/// node index.
+#[expect(
+    clippy::disallowed_types,
+    reason = "each table opens on the first read that needs it and stays open for the view's life"
+)]
+pub(crate) struct View {
+    pub applied: u32,
+    pub read: ReadTransaction,
+    pub branches: OnceLock<BranchTable>,
+    pub state: OnceLock<StateTable>,
+    pub children: OnceLock<ChildTable>,
+    /// After `read` and its tables: redb's database drop closes the memory they use.
+    pub _db: Arc<Database>,
+}
+
+impl View {
+    /// The current snapshot of `db` with the applied block it records: an open's, a state
+    /// import's, or the one a range's close takes before its record publishes it.
+    pub(crate) fn new(db: &Arc<Database>) -> Result<Self, StoreError> {
+        let read = db.begin_read()?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a state database without state has applied nothing, as an empty store's DRAINED"
+        )]
+        let applied = read.open_table(APPLIED)?.get(())?.map_or(0, |row| row.value().0);
+        Ok(Self::at(read, applied, db))
+    }
+
+    /// The current snapshot of `db` with this view's applied block. A join and a pruning pass's
+    /// forget apply no range, so they publish the range the installed view names:
+    /// a range whose close applied it and then failed before its record stays open, with its key
+    /// index, until that close records it.
+    pub(crate) fn again(&self, db: &Arc<Database>) -> Result<Self, StoreError> {
+        Ok(Self::at(db.begin_read()?, self.applied, db))
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "each table opens on the first read that needs it and stays open for the view's life"
+    )]
+    fn at(read: ReadTransaction, applied: u32, db: &Arc<Database>) -> Self {
+        Self {
+            applied,
+            read,
+            branches: OnceLock::new(),
+            state: OnceLock::new(),
+            children: OnceLock::new(),
+            _db: Arc::clone(db),
+        }
+    }
+
+    pub(crate) fn branches(&self) -> Result<&BranchTable, StoreError> {
+        super::opened(&self.branches, || {
+            Ok(self.read.open_table(crate::nodes::branches::BRANCHES)?)
+        })
+    }
+
+    pub(crate) fn state(&self) -> Result<&StateTable, StoreError> {
+        super::opened(&self.state, || Ok(self.read.open_table(crate::state::STATE)?))
+    }
+
+    pub(crate) fn children(&self) -> Result<&ChildTable, StoreError> {
+        super::opened(&self.children, || Ok(self.read.open_table(crate::state::CHILDREN)?))
+    }
+}
+
+/// Opens the state database of the existing store in `directory`. A store is named only after
+/// its state database (`create`), so a store without one lost it, and opening refuses it: its
+/// flat rows are the state every read below the key indexes answers from.
+pub(crate) fn open(
+    directory: &Path,
+    builder: &redb::Builder,
+    writes: &crate::metrics::Writes,
+) -> Result<Database, StoreError> {
+    match super::existing(directory.join(FILE), builder, writes.database("state")) {
+        Err(StoreError::Open(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(StoreError::MissingStore)
+        }
+        opened => opened,
+    }
+}
+
+/// Creates the empty state database of a store being created in `directory`, synchronized
+/// before it is named and before the chain database is, which names the store: a state database
+/// beside no chain database is an interrupted creation's, which the next creating open finishes
+/// by naming its staged chain database.
+pub(crate) fn create(
+    directory: &Path,
+    builder: &redb::Builder,
+    identity: &[u8; super::STORE_ID_BYTES],
+    writes: &crate::metrics::Writes,
+) -> Result<Database, StoreError> {
+    let path = directory.join(FILE);
+    let writes = writes.database("state");
+    let creating = directory.join("pending").join(FILE);
+    let db = super::created(&creating, path.clone(), builder, writes.clone())?;
+    let write = db.begin_write()?;
+    super::create_state_tables(&write)?;
+    let mut metadata = write.open_table(METADATA)?;
+    let _ = metadata.insert(0, crate::format::STORE)?;
+    let _ = metadata.insert(FLAT_LAYOUT, crate::state::flat::LAYOUT)?;
+    drop(metadata);
+    let _ = write.open_table(super::STORE_ID)?.insert((), *identity)?;
+    crate::sync::commit(write, &writes)?;
+    fs::rename(&creating, &path).map_err(StoreError::Rename)?;
+    crate::sync::directory(writes.sync, directory);
+    writes.directory_syncs.inc();
+    Ok(db)
+}

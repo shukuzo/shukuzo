@@ -1,0 +1,355 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use shukuzo_core::merkle::{Entry, StorageBytes};
+
+use crate::file;
+use crate::pruning::tests::retention::append;
+use crate::store::backend::tests::Signed;
+use crate::store::drain::tests::History;
+
+#[test]
+fn interval_proof_workspace_is_independent_of_block_count() {
+    use crate::proof::kind::Kind;
+    use crate::proof::produce::{commitments, interval};
+    use crate::state::kept::Publication;
+    use sc_client_api::backend::{Backend as _, TrieCacheContext};
+
+    let key = |index: u32| {
+        let mut key = vec![0x80; 32];
+        key[..4].copy_from_slice(&index.to_be_bytes());
+        key
+    };
+    let writes = (0..256).map(|index| (key(index), Some(vec![index as u8; 64]))).collect();
+    let mut history = History::new(32, vec![(None, writes)]);
+    for number in 32..=95 {
+        history.store.close_all().unwrap();
+        let mut writes = vec![(key(0), Some(vec![number as u8; 64]))];
+        if number == 48 {
+            writes.push((key(1), None));
+        } else if number == 64 {
+            writes.push((key(1), Some(vec![9; 64])));
+        }
+        let _ = history.commit(writes, Vec::new());
+    }
+    history.store.close_all().unwrap();
+    let entries = BTreeSet::from([Entry::Main(Entry::of(&key(0)).into_owned())]);
+    let expected = history
+        .states
+        .iter()
+        .map(|(header, sdk)| {
+            let state = history.store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
+            let values = state.merkle().unwrap();
+            assert_eq!(values.root(), *sdk.root());
+            (header.number, values.encode(header.number))
+        })
+        .collect::<Vec<_>>();
+    let mut measurements = Vec::new();
+    for count in [8, 64] {
+        let blocks = 32..=31 + count;
+        let publication = Publication::current(history.store.core());
+        let produce = || {
+            commitments(&publication, &history.store.chain().genesis_hash(), blocks.clone())
+                .unwrap()
+        };
+        drop(produce());
+        let (merkle, peak) = crate::tests::allocated(produce);
+        let retained = usize::try_from(crate::tests::live()).unwrap();
+        let workspace = peak - retained;
+        assert_eq!(merkle, expected[1..=count as usize]);
+        eprintln!(
+            "interval blocks={count} peak_bytes={peak} retained_bytes={retained} workspace_bytes={workspace}"
+        );
+        measurements.push(workspace);
+        let proof = interval(&history.store, blocks, &entries, None).unwrap();
+        let Kind::Interval { merkle, .. } = &proof.kind else { panic!("interval proof") };
+        for (number, bytes) in merkle {
+            assert_eq!(bytes, &expected[(number - 31) as usize].1);
+        }
+    }
+    assert!(
+        measurements[1] <= 2 * measurements[0],
+        "eight and sixty-four blocks retain the same inventory workspace: {measurements:?}"
+    );
+}
+
+#[test]
+fn point_proof_finality_reads_closed_blocks_on_a_partly_settled_backfill() {
+    use sp_storage::well_known_keys::CODE;
+
+    let (_directory, store, headers, justification) =
+        crate::close::gap::tests::warped_later_proof();
+    let published = store.core().published.load_full();
+    let read = &published.read;
+    let result = super::path(
+        &store,
+        read,
+        crate::finality::HeaderTables {
+            blocks: &read.open_table(crate::block::BLOCKS).unwrap(),
+            published: &published.published,
+        },
+        headers[1].number..=headers[1].number,
+        crate::store::resume(read).unwrap().map(|(number, _)| number),
+    );
+    assert!(
+        result.is_ok(),
+        "a proof includes the closed block beside its unsettled predecessor: {result:?}"
+    );
+    let rows = result.unwrap();
+    assert!(super::finalizes(&store, &rows), "the chain's own fold finalizes the path");
+    // reason: a path jumps over the justified header below the block it names, so the path
+    // that names that header shows the justification the store read for it.
+    let settled = super::path(
+        &store,
+        read,
+        crate::finality::HeaderTables {
+            blocks: &read.open_table(crate::block::BLOCKS).unwrap(),
+            published: &published.published,
+        },
+        headers[0].number..=headers[0].number,
+        crate::store::resume(read).unwrap().map(|(number, _)| number),
+    )
+    .unwrap();
+    assert_eq!(
+        settled.iter().find(|row| row.header == headers[0]).unwrap().proof.as_deref(),
+        Some(justification.as_slice())
+    );
+    // reason: below the block the proof names the path may jump from one justified header to
+    // the next; from that block on its ancestry has no hole.
+    let named = rows.iter().position(|row| row.header == headers[1]).unwrap();
+    for pair in rows[named..].windows(2) {
+        assert_eq!(
+            pair[1].header.parent_hash,
+            pair[0].header.hash(),
+            "the proof's ancestry has no hole"
+        );
+    }
+    let target = store.authority_set().head().unwrap().header().clone();
+    assert_eq!(target.parent_hash, headers[1].hash());
+    let expected = BTreeMap::from([
+        (CODE.to_vec(), Some(crate::import::tests::kept::runtime(false))),
+        (b"absent".to_vec(), None),
+    ]);
+    let keys: BTreeSet<_> = expected.keys().cloned().collect();
+    let proof = crate::proof::produce::point(&store, target.number, None, &keys, None).unwrap();
+    assert!(proof.finality.iter().any(|(header, _)| header == &headers[1]));
+    let either::Either::Left(read) =
+        proof.verify(store.chain(), &crate::store::tests::budget()).unwrap()
+    else {
+        panic!("point proof")
+    };
+    assert_eq!(read.finalized().header(), &target);
+    assert!(read.child().is_none());
+    assert_eq!(read.values(), &expected);
+}
+
+/// A point proof's finality path is the hard fork, the latest justified header below the block
+/// and the headers from there to the block's own justification, however many blocks lie between
+/// the hard fork and the block, and the offline verifier accepts it.
+#[test]
+fn point_proof_path_does_not_grow_with_the_chain() {
+    let value = |number: u32| Some(vec![number as u8; 40]);
+    let mut history = History::new(32, vec![(None, vec![(b"key".to_vec(), value(31))])]);
+    for number in 32..=95 {
+        history.store.close_all().unwrap();
+        let _ = history.commit(vec![(b"key".to_vec(), value(number))], Vec::new());
+    }
+    history.store.close_all().unwrap();
+    let keys = BTreeSet::from([b"key".to_vec()]);
+    let mut lengths = Vec::new();
+    for block in [32, 40, 90] {
+        let proof = crate::proof::produce::point(&history.store, block, None, &keys, None).unwrap();
+        lengths.push(proof.finality.len());
+        let either::Either::Left(read) =
+            proof.verify(history.store.chain(), &crate::store::tests::budget()).unwrap()
+        else {
+            panic!("point proof")
+        };
+        assert_eq!(read.finalized().header().number, block);
+        assert_eq!(read.values(), &BTreeMap::from([(b"key".to_vec(), value(block))]));
+    }
+    assert_eq!(lengths, [2, 3, 3], "the path names the hard fork, one jump and the block");
+}
+
+/// An interval proof's path jumps to the latest justified header below its first block and
+/// then holds every header of its range.
+#[test]
+fn interval_proof_path_holds_every_header_of_its_range_after_one_jump() {
+    let mut history = History::new(32, vec![(None, vec![(b"key".to_vec(), Some(vec![1; 40]))])]);
+    for number in 32..=95_u32 {
+        history.store.close_all().unwrap();
+        let _ = history.commit(vec![(b"key".to_vec(), Some(vec![number as u8; 40]))], Vec::new());
+    }
+    history.store.close_all().unwrap();
+    let published = history.store.core().published.load_full();
+    let read = &published.read;
+    let rows = super::path(
+        &history.store,
+        read,
+        crate::finality::HeaderTables {
+            blocks: &read.open_table(crate::block::BLOCKS).unwrap(),
+            published: &published.published,
+        },
+        70..=80,
+        crate::store::resume(read).unwrap().map(|(number, _)| number),
+    )
+    .unwrap();
+    let numbers: Vec<u32> = rows.iter().map(|row| row.header.number).collect();
+    assert_eq!(numbers, [31, 69].into_iter().chain(70..=80).collect::<Vec<_>>());
+    assert!(super::finalizes(&history.store, &rows));
+}
+
+/// Records a single-entry snapshot of the fixture's authenticated state at the boundary.
+fn snapshot_at(
+    store: &std::sync::Arc<crate::Store>,
+    entry: &Entry,
+    block: u32,
+    key: &[u8],
+    value: Option<&[u8]>,
+) -> file::Kind {
+    let kind = file::Kind::Storage(file::Storage::Snapshot(entry.clone()));
+    let rows: Vec<_> = value
+        .map(|value| {
+            file::raw::storage(key, block, Some(StorageBytes::hashed(value)), file::READ_BYTES)
+                .unwrap()
+        })
+        .into_iter()
+        .collect();
+    let _ = crate::close::testing::record_rows(
+        store,
+        &kind,
+        &file::Range::Snapshot(block),
+        &rows,
+        &crate::store::tests::budget(),
+    )
+    .unwrap()
+    .unwrap();
+    kind
+}
+
+#[test]
+fn a_public_anchor_survives_the_head_becoming_historical() {
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), Some(1));
+    let key = b"old public anchor";
+    let entry = Entry::Main(Entry::of(key).into_owned());
+    let mut head = append(
+        &chain,
+        &store,
+        &chain.headers[0],
+        vec![(key.to_vec(), Some(vec![3; 40]))],
+        Vec::new(),
+    );
+    head = append(&chain, &store, &head, Vec::new(), Vec::new());
+    assert_eq!(head.number, 31);
+    let snapshot = snapshot_at(&store, &entry, 31, key, Some(&[3; 40]));
+    for _ in 32..=63 {
+        head = append(&chain, &store, &head, Vec::new(), Vec::new());
+    }
+    let floor = head.clone();
+    assert_eq!(floor.number, 63);
+    let file = store.pin(&snapshot, 31).unwrap().file();
+    assert_eq!(store.prune().unwrap(), Some(63));
+    assert_eq!(store.core().facts().first_kept, 63);
+    assert!(!crate::prune::tests::retirements(&store).contains_key(&(snapshot.clone(), 31)));
+    assert!(matches!(
+        store.changes(&snapshot, 31),
+        Err(crate::StoreError::MissingHistory { block: 31 })
+    ));
+    let finalized = store.finalized(None).unwrap().unwrap();
+    let request = crate::import::Requested { entries: None, blocks: 31..=63 };
+    let history = store.history(&finalized, &[request], None).unwrap();
+    assert!(matches!(
+        history.scan_sources(&entry, 31..=31, |_, _| Ok(())),
+        Err(crate::StoreError::MissingHistory { block: 31 })
+    ));
+    let proof = super::interval(&store, 63..=63, &BTreeSet::from([entry]), None).unwrap();
+    let crate::proof::kind::Kind::Interval { files, .. } = &proof.kind else {
+        panic!("expected interval proof");
+    };
+    assert!(files.contains(&file));
+    assert!(proof.verify(store.chain(), &crate::store::tests::budget()).unwrap().is_right());
+
+    head = append(&chain, &store, &head, vec![(key.to_vec(), Some(vec![4; 40]))], Vec::new());
+    for _ in 65..=95 {
+        head = append(&chain, &store, &head, Vec::new(), Vec::new());
+    }
+    assert_eq!(store.core().facts().first_kept, 63);
+    assert!(store.core().facts().drained > floor.number);
+    assert_eq!(store.pin(&snapshot, 31).unwrap().file(), file);
+    assert!(!crate::prune::tests::retirements(&store).contains_key(&(snapshot, 31)));
+    assert_eq!(store.value(&head.hash(), key).unwrap(), Some(vec![4; 40]));
+    assert_eq!(store.value(&floor.hash(), key).unwrap(), Some(vec![3; 40]));
+}
+
+#[test]
+fn a_floor_snapshot_keeps_its_predecessor_private() {
+    use sp_state_machine::Backend as _;
+
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), Some(1));
+    let key = b"private before deletion";
+    let entry = Entry::Main(Entry::of(key).into_owned());
+    let mut head = append(
+        &chain,
+        &store,
+        &chain.headers[0],
+        vec![(key.to_vec(), Some(vec![3; 40]))],
+        Vec::new(),
+    );
+    head = append(&chain, &store, &head, Vec::new(), Vec::new());
+    let snapshot = snapshot_at(&store, &entry, 31, key, Some(&[3; 40]));
+    for _ in 32..=62 {
+        head = append(&chain, &store, &head, Vec::new(), Vec::new());
+    }
+    let child = append(&chain, &store, &head, vec![(key.to_vec(), None)], Vec::new());
+    let _ = snapshot_at(&store, &entry, 63, key, None);
+    let file = store.pin(&snapshot, 31).unwrap().file();
+    let replacement = store.pin(&snapshot, 63).unwrap().file();
+    assert_ne!(file, replacement);
+    assert_eq!(store.prune().unwrap(), Some(63));
+    assert_eq!(
+        crate::prune::tests::retirements(&store).get(&(snapshot.clone(), 31)),
+        Some(&file.hash().0)
+    );
+    assert_eq!(store.value(&child.hash(), key).unwrap(), None);
+    let replay = store.replay_parent(&child).unwrap().unwrap();
+    assert_eq!(replay.storage(key).unwrap(), Some(vec![3; 40]));
+
+    let published = store.core().published.load_full();
+    let public = published.file_catalogue(crate::store::FileAccess::Public).unwrap();
+    let physical = published.file_catalogue(crate::store::FileAccess::Physical).unwrap();
+    let parent = head.number..=head.number;
+    let names_predecessor_snapshot = |catalogue| {
+        super::chosen(catalogue, &published.published, &entry, &parent)
+            .unwrap()
+            .iter()
+            .any(|(_, record)| record.file == file)
+    };
+    assert!(names_predecessor_snapshot(&physical));
+    assert!(!names_predecessor_snapshot(&public));
+    drop(published);
+
+    let finalized = store.finalized(None).unwrap().unwrap();
+    let request = crate::import::Requested { entries: None, blocks: 63..=63 };
+    let history = store.history(&finalized, &[request], None).unwrap();
+    let mut snapshots = Vec::new();
+    history
+        .scan_sources(&entry, 63..=63, |kind, range| {
+            if matches!(kind, file::Storage::Snapshot(_)) {
+                snapshots.push(range);
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(snapshots.as_slice(), core::slice::from_ref(&(63..=63)));
+
+    let proof = super::interval(&store, 63..=63, &BTreeSet::from([entry]), None).unwrap();
+    let crate::proof::kind::Kind::Interval { files, .. } = &proof.kind else {
+        panic!("expected interval proof");
+    };
+    assert!(!files.contains(&file));
+    assert!(files.contains(&replacement));
+    assert!(proof.verify(store.chain(), &crate::store::tests::budget()).unwrap().is_right());
+}

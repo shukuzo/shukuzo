@@ -1,0 +1,1272 @@
+use core::ops::RangeInclusive;
+use std::sync::Arc;
+
+use parity_scale_codec::Encode as _;
+use parking_lot::Mutex;
+use shukuzo_core::merkle::{Entry, StorageBytes};
+use sp_core::H256;
+
+use crate::close::merge::{Merge, Parent, Role};
+use crate::file::{self, Kind};
+use crate::import::cursor;
+use crate::import::index::fold::Fold;
+use crate::import::index::{Sources, Wanted};
+use crate::{StoreError, schema};
+use shukuzo_core::memory::{Budget, Charge};
+
+#[clippy::has_significant_drop]
+pub(crate) struct Input {
+    cursor: cursor::Rows,
+    page: std::vec::IntoIter<file::Row>,
+    next: Option<file::Row>,
+    ended: bool,
+    charge: Mutex<Charge>,
+    fixed: usize,
+    role: Role,
+}
+
+impl Input {
+    /// Reads `kind` over `blocks` through `published`, the one publication its reader captured
+    /// with the lease that keeps its files.
+    pub(crate) fn new(
+        core: &Arc<crate::store::Core>,
+        chain: &H256,
+        kind: file::Storage,
+        blocks: RangeInclusive<u32>,
+        budget: Option<&Arc<Budget>>,
+        published: Arc<crate::store::Committed>,
+    ) -> Result<Self, StoreError> {
+        let role =
+            if matches!(kind, file::Storage::Snapshot(_)) { Role::Base } else { Role::Change };
+        let fixed = kind.encoded_size() + size_of::<cursor::Rows>();
+        let charge = crate::import::charge(budget, fixed)?;
+        let hold = crate::store::Hold::Captured(published.published.first_kept);
+        let mut cursor =
+            cursor::Rows::new(Arc::clone(core), chain, Kind::Storage(kind), blocks, 0, hold)?;
+        cursor.capture_through(published);
+        Ok(Self {
+            cursor,
+            page: Vec::new().into_iter(),
+            next: None,
+            ended: false,
+            charge: Mutex::new(charge),
+            fixed,
+            role,
+        })
+    }
+    fn peek(
+        &mut self,
+        active: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<&file::Row>, StoreError> {
+        crate::import::require_active(active)?;
+        while self.next.is_none() && !self.ended {
+            if let Some(row) = self.page.next() {
+                self.next = Some(row);
+                break;
+            }
+            self.page = Vec::new().into_iter();
+            let mut scratch = crate::import::charge(self.charge.get_mut().budget(), 0)?;
+            let read = self.cursor.read_with(
+                &mut scratch,
+                &|bytes: usize| {
+                    let bytes = bytes.checked_add(self.fixed).ok_or(StoreError::SizeOverflow)?;
+                    self.charge.lock().resize(bytes).map_err(StoreError::from)
+                },
+                active,
+            )?;
+            match read {
+                Some(rows) => self.page = rows.into_iter(),
+                None => self.ended = true,
+            }
+        }
+        Ok(self.next.as_ref())
+    }
+    pub(crate) fn take(
+        &mut self,
+        active: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<file::Row>, StoreError> {
+        self.take_if(active, |_| true)
+    }
+
+    pub(crate) fn take_if(
+        &mut self,
+        active: Option<&dyn Fn() -> bool>,
+        predicate: impl FnOnce(&mut file::Row) -> bool,
+    ) -> Result<Option<file::Row>, StoreError> {
+        let _ = self.peek(active)?;
+        let next = self.next.take_if(predicate);
+        if next.is_some() {
+            taken(self.role);
+        }
+        Ok(next)
+    }
+}
+
+/// Counts one row taken from a source, by the role of that source, for the tests that count what
+/// the derivation reads.
+fn taken(role: Role) {
+    cfg_select! {
+        test => tests::READS.with(|reads| {
+            let mut counts = reads.get();
+            let [from_snapshot, from_changes, ..] = &mut counts;
+            *if role == Role::Base { from_snapshot } else { from_changes } += 1;
+            reads.set(counts);
+        }),
+        _ => {
+            let _ = role;
+        }
+    }
+}
+
+/// Counts one row of a merge by its role, for the tests that count what the derivation reads.
+fn replayed(role: Role) {
+    cfg_select! {
+        test => tests::READS.with(|reads| {
+            let mut counts = reads.get();
+            let [base, changes, ..] = &mut counts;
+            *if role == Role::Change { changes } else { base } += 1;
+            reads.set(counts);
+        }),
+        _ => {
+            let _ = role;
+        }
+    }
+}
+
+/// Adds the reads of a finished cursor to the tally the tests that count what the derivation
+/// reads look at.
+fn finished(cursor: &cursor::Rows) {
+    cfg_select! {
+        test => tests::READS.with(|reads| {
+            let mut counts = reads.get();
+            for read in cursor.reads() {
+                counts[2] += read.bytes;
+                counts[3] += read.payloads;
+                counts[5] += read.cached;
+            }
+            reads.set(counts);
+        }),
+        _ => {
+            let _ = cursor;
+        }
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        finished(&self.cursor);
+    }
+}
+
+/// Derives one Index changes range from its sources through the shared membership fold. Each
+/// member source entry is one key-ordered merge of its parent state at the range's parent and
+/// its changes; event values and bodies arrive per row. Derived Index files are never read.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "index streaming receives storage and body declarations, the history boundary, and explicit resource and output owners"
+)]
+pub(crate) fn rows(
+    core: &Arc<crate::store::Core>,
+    captured: Option<&Arc<crate::store::Committed>>,
+    chain: &crate::chain::Chain,
+    index: &Entry,
+    schemas: &[(RangeInclusive<u32>, Option<Sources>)],
+    declarations: &[(RangeInclusive<u32>, Option<schema::FileSchema>)],
+    blocks: RangeInclusive<u32>,
+    history: u32,
+    budget: Option<&Arc<Budget>>,
+    batch_rows: usize,
+    active: Option<&dyn Fn() -> bool>,
+    emit: &mut dyn FnMut(Vec<file::Row>, Charge) -> Result<bool, StoreError>,
+) -> Result<(), StoreError> {
+    let Some(parent) = blocks.start().checked_sub(1) else {
+        return Err(StoreError::MissingParentState { block: *blocks.start() });
+    };
+    let point = parent.max(history);
+    let wanted = [Wanted { index, declarations: schemas, blocks: blocks.clone() }];
+    let read = Read { core, genesis: chain.genesis_hash(), point, budget };
+    derive(
+        &read,
+        captured,
+        Fold::new(
+            &wanted,
+            declarations,
+            chain.extension(),
+            history,
+            crate::import::charge(budget, 0)?,
+            batch_rows,
+        )?,
+        blocks,
+        active,
+        emit,
+    )
+}
+
+/// Derives the Index rows of `blocks` through `fold`, every read going through `read`.
+fn derive(
+    read: &Read<'_>,
+    captured: Option<&Arc<crate::store::Committed>>,
+    mut fold: Fold<'_>,
+    blocks: RangeInclusive<u32>,
+    active: Option<&dyn Fn() -> bool>,
+    emit: &mut dyn FnMut(Vec<file::Row>, Charge) -> Result<bool, StoreError>,
+) -> Result<(), StoreError> {
+    let Read { core, genesis, point, budget } = *read;
+    let end = *blocks.end();
+    let emit = &mut |_, rows, charge| emit(rows, charge);
+    // Every read goes through this one publication, loaded under the lease, so the parent
+    // state's merkle values, base keys and carried event values, the changes and the bodies
+    // answer one publication's view, whose files the lease keeps.
+    let (_lease_guard, published) = match captured {
+        Some(captured) => (None, Arc::clone(captured)),
+        None => {
+            let lease = core.lease(point);
+            let _files_guard = core.files.read();
+            (Some(lease), core.published.load_full())
+        }
+    };
+    if !fold.entries().is_empty() {
+        let (publication, merkle) = parent_view(core, &published, point, budget, &genesis)?;
+        while let Some(entry) = fold.entries().first().cloned() {
+            let Some(begun) = fold.begin(&entry)? else { continue };
+            // reason: the fold yields only main storage index sources.
+            let Entry::Main(key) = &entry else { unreachable!("an index source is main storage") };
+            if begun.event() {
+                let carried = carried_value(&publication, read, &merkle.0, key.bytes())?;
+                fold.carry(carried);
+            }
+            let state =
+                Origin { published: &published, publication: &publication, merkle: &merkle.0 };
+            let range = point.saturating_add(1)..=end;
+            let source = Source { entry: &entry, key, event: begun.event() };
+            let more = replay_entry(read, range, &state, &source, &mut fold, emit, active)?;
+            if !more || !fold.end(emit)? {
+                return Ok(());
+            }
+        }
+    }
+    let _ = fold.begin(&Entry::Extrinsics)?;
+    if !replay_bodies(read, blocks, published, &mut fold, emit, active)? {
+        return Ok(());
+    }
+    let _ = fold.finish(emit)?;
+    Ok(())
+}
+
+/// What every read of one replay goes through.
+#[derive(Clone, Copy)]
+struct Read<'read> {
+    /// The store's core.
+    core: &'read Arc<crate::store::Core>,
+    /// The chain's genesis hash.
+    genesis: H256,
+    /// The parent point the replay starts from.
+    point: u32,
+    /// Charges the reads' memory.
+    budget: Option<&'read Arc<Budget>>,
+}
+
+/// The publication the replay reads and the parent state it starts from.
+struct Origin<'state> {
+    /// The publication every read answers.
+    published: &'state Arc<crate::store::Committed>,
+    /// The kept history of `published`.
+    publication: &'state Arc<crate::state::kept::Publication>,
+    /// The merkle values of the parent state.
+    merkle: &'state shukuzo_core::merkle::MerkleValues,
+}
+
+/// One source entry the replay feeds the fold.
+#[derive(Clone, Copy)]
+struct Source<'source> {
+    /// The source entry.
+    entry: &'source Entry,
+    /// The entry's main storage key.
+    key: &'source shukuzo_core::merkle::Key<Box<[u8]>>,
+    /// Whether the fold carries the entry's values as event values.
+    event: bool,
+}
+
+/// Replays one source entry's rows into the fold, from its parent state where the source is a
+/// member and from its changes alone where only event values are carried. False once the fold
+/// wants no more.
+fn replay_entry(
+    read: &Read<'_>,
+    range: RangeInclusive<u32>,
+    state: &Origin<'_>,
+    source: &Source<'_>,
+    fold: &mut Fold<'_>,
+    emit: &mut crate::import::index::fold::Emit<'_>,
+    active: Option<&dyn Fn() -> bool>,
+) -> Result<bool, StoreError> {
+    let &Read { core, genesis, point, budget } = read;
+    let Origin { published, publication: _, merkle: _ } = *state;
+    let Source { entry, key, event } = *source;
+    if fold.member() {
+        let base = parent_base(read, state, entry, key)?;
+        let (mut merge, _merge_guard) = Merge::entry(
+            core,
+            &genesis,
+            entry,
+            base,
+            range,
+            &crate::close::merge::Selection::captured(published, |installed| installed),
+            budget,
+        )?;
+        replay(&mut merge, fold, emit, active)
+    } else if event && point < *range.end() {
+        let mut changes = Input::new(
+            core,
+            &genesis,
+            file::Storage::Changes(entry.clone()),
+            range,
+            budget,
+            Arc::clone(published),
+        )?;
+        replay_changes(&mut changes, fold, emit, active)
+    } else {
+        Ok(true)
+    }
+}
+
+/// Feeds the extrinsic bodies of `blocks` to the fold. False once the fold wants no more.
+fn replay_bodies(
+    read: &Read<'_>,
+    blocks: RangeInclusive<u32>,
+    published: Arc<crate::store::Committed>,
+    fold: &mut Fold<'_>,
+    emit: &mut crate::import::index::fold::Emit<'_>,
+    active: Option<&dyn Fn() -> bool>,
+) -> Result<bool, StoreError> {
+    let &Read { core, genesis, budget, point: _ } = read;
+    let mut bodies = Input::new(
+        core,
+        &genesis,
+        file::Storage::Changes(Entry::Extrinsics),
+        blocks,
+        budget,
+        published,
+    )?;
+    while let Some(row) = bodies.take(active)? {
+        if !fold.body(&row, emit)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The publication and the merkle values of the parent state at `point`, read under the files lock.
+fn parent_view(
+    core: &Arc<crate::store::Core>,
+    published: &Arc<crate::store::Committed>,
+    point: u32,
+    budget: Option<&Arc<Budget>>,
+    genesis: &H256,
+) -> Result<
+    (Arc<crate::state::kept::Publication>, (shukuzo_core::merkle::MerkleValues, Charge)),
+    StoreError,
+> {
+    let publication = Arc::new(crate::state::kept::Publication::new(core, Arc::clone(published)));
+    let merkle = crate::state::kept::merkle(&publication, point, budget, genesis)?;
+    Ok((publication, merkle))
+}
+
+/// The value of `key` in the parent state, with the spare capacity of its buffer given back.
+fn carried_value(
+    publication: &crate::state::kept::Publication,
+    read: &Read<'_>,
+    merkle: &shukuzo_core::merkle::MerkleValues,
+    key: &[u8],
+) -> Result<Option<(Vec<u8>, Charge)>, StoreError> {
+    let &Read { genesis, point, budget, core: _ } = read;
+    let found = crate::state::kept::get(
+        publication,
+        &genesis,
+        Some(point),
+        Some(merkle),
+        budget,
+        None,
+        key,
+    )?;
+    Ok(found.map(shrunk))
+}
+
+/// A carried value with the spare capacity of its buffer given back.
+fn shrunk(found: crate::state::kept::Charged) -> (Vec<u8>, Charge) {
+    let crate::state::kept::Charged {
+        value: StorageBytes { hashed: _, bytes: mut value },
+        mut charge,
+    } = found;
+    let capacity = value.capacity();
+    value.shrink_to_fit();
+    charge.shrink(capacity - value.capacity());
+    (value, charge)
+}
+
+/// The parent state of `entry` at `point`: its snapshot file where the publication has one, else
+/// its keys through kept history, and none where the inventory proves the source absent.
+fn parent_base<'published>(
+    read: &Read<'_>,
+    state: &Origin<'published>,
+    entry: &Entry,
+    key: &shukuzo_core::merkle::Key<Box<[u8]>>,
+) -> Result<Option<Parent<'published>>, StoreError> {
+    let &Read { core: _, genesis, point, budget } = read;
+    let &Origin { published, publication, merkle } = state;
+    if merkle.position(key.bytes()).is_none() {
+        return Ok(None);
+    }
+    let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
+    let Some(record) = published.published.catalogue.get(&(kind.clone(), point)) else {
+        let keys = crate::state::kept::HistoryRows::new(
+            publication,
+            &genesis,
+            Some(point),
+            crate::state::kept::Entries::Single(key.clone()),
+            budget,
+            &(core::ops::Bound::Included(key.bytes()), core::ops::Bound::Unbounded),
+        )?;
+        return Ok(Some(Parent::Keys { rows: Box::new(keys), point }));
+    };
+    let pin = record.held(&genesis, &kind);
+    Ok(Some(Parent::Snapshot { pin: Box::new(pin), point }))
+}
+
+/// Feeds the rows of `merge` to `fold`, or stops with `false` when the fold wants no more.
+fn replay(
+    merge: &mut Merge<'_>,
+    fold: &mut Fold<'_>,
+    emit: &mut crate::import::index::fold::Emit<'_>,
+    active: Option<&dyn Fn() -> bool>,
+) -> Result<bool, StoreError> {
+    while let Some(row) = merge.next_role() {
+        crate::import::require_active(active)?;
+        let (row, role) = row?;
+        replayed(role);
+        let more = match role {
+            Role::Base => {
+                let parent = if file::storage(row.payload())?.is_some() {
+                    crate::import::index::Presence::Present
+                } else {
+                    crate::import::index::Presence::Absent
+                };
+                fold.base(row.key(), parent, emit)?
+            }
+            Role::Change => fold.change(&row, emit)?,
+        };
+        if !more {
+            decoded(merge);
+            return Ok(false);
+        }
+    }
+    decoded(merge);
+    Ok(true)
+}
+
+/// Feeds the changes of `changes` to `fold`, or stops with `false` when the fold wants no more.
+fn replay_changes(
+    changes: &mut Input,
+    fold: &mut Fold<'_>,
+    emit: &mut crate::import::index::fold::Emit<'_>,
+    active: Option<&dyn Fn() -> bool>,
+) -> Result<bool, StoreError> {
+    while let Some(row) = changes.take(active)? {
+        if !fold.change(&row, emit)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Counts the payload units a source merge decoded and the pages it took from the store's cache.
+fn decoded(merge: &Merge<'_>) {
+    cfg_select! {
+        test => tests::READS.with(|reads| {
+            let mut counts = reads.get();
+            let [decoded, cached] = merge.unit_decodes();
+            counts[3] += decoded;
+            counts[5] += cached;
+            reads.set(counts);
+        }),
+        _ => {
+            let _ = merge;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::Cell;
+    use core::ops::RangeInclusive;
+    use std::sync::Arc;
+
+    use parity_scale_codec::Encode as _;
+    use scale_info::TypeInfo as _;
+    use shukuzo_core::merkle::{Entry, StorageBytes};
+    use sp_core::H256;
+    use sp_core::crypto::AccountId32;
+
+    use crate::file::{self, Kind};
+    use crate::import::index::Sources;
+    use crate::import::index::tests::{Blob, entry, evented, extension, metadata, path, schema};
+    use shukuzo_core::memory::{Budget, Charge};
+
+    thread_local! {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "a tally of the rows one thread read, read back on that thread"
+        )]
+        pub(crate) static READS: Cell<[u64; 6]> = const { Cell::new([0; 6]) };
+    }
+
+    /// Records `prefix`'s entry in the flat state's authenticated inventory.
+    fn inventory(write: &redb::WriteTransaction, prefix: &[u8]) {
+        use sp_trie::TrieMut as _;
+        let mut db = sp_trie::MemoryDB::<sp_runtime::traits::BlakeTwo256>::default();
+        let mut root = H256::zero();
+        let _ =
+            sp_trie::TrieDBMutBuilder::<sp_trie::LayoutV1<sp_runtime::traits::BlakeTwo256>>::new(
+                &mut db, &mut root,
+            )
+            .build()
+            .insert(&[prefix, &[0]].concat(), &[1])
+            .unwrap();
+        let values = crate::store::tests::merkle_from_trie(&db, &root, &[prefix.to_vec()]);
+        let mut table = write.open_table(crate::store::MERKLE).unwrap();
+        for element in values.elements() {
+            let _ = table.insert(element.key(), element.value()).unwrap();
+        }
+    }
+
+    fn install(store: &crate::Store, entry: &Entry, end: u32, rows: &[file::Row]) {
+        let kind = Kind::Storage(file::Storage::Changes(entry.clone()));
+        let range = file::Range::Changes(1..=end);
+        let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+        let identity = file::write_test(
+            output.as_file_mut(),
+            shukuzo_test_utils::directory::scratch().path(),
+            store.chain(),
+            &kind,
+            &range,
+            rows,
+            32 << 20,
+        )
+        .unwrap();
+        let _ = output.persist(store.core().directory.join(identity.name())).unwrap();
+        let record = file::tests::record(store, identity, &kind, 1);
+        let write = store.core().db.begin_write().unwrap();
+        let mut publication = store.core().facts();
+        {
+            let key = (kind, 1);
+            publication.insert(store.core(), &key, &record).unwrap();
+            let _ = crate::store::tests::advance(&write, crate::store::FILES)
+                .unwrap()
+                .insert(key, record)
+                .unwrap();
+        }
+        let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (end, [0; 32])).unwrap();
+        store.commit_flushed(write, publication).unwrap();
+    }
+
+    #[test]
+    fn declaration_boundaries_apply_same_block_writes_before_membership() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let source_entry = entry("First");
+        let Entry::Main(prefix) = &source_entry else { unreachable!() };
+        let alice = vec![3u8; 32];
+        let bob = vec![5u8; 32];
+        let carol = vec![7u8; 32];
+        let writes = [
+            (bob.clone(), 1, true),
+            (alice.clone(), 2, false),
+            (carol.clone(), 3, true),
+            (bob.clone(), 5, false),
+            (alice.clone(), 5, true),
+        ];
+        let mut rows: Vec<_> = writes
+            .iter()
+            .map(|(suffix, block, present)| {
+                file::raw::storage(
+                    &[prefix.bytes(), suffix.as_slice()].concat(),
+                    *block,
+                    if *present { Some(StorageBytes::inline(&[][..])) } else { None },
+                    usize::MAX,
+                )
+                .unwrap()
+            })
+            .collect();
+        rows.sort_unstable_by(|left, right| {
+            (left.key(), left.block).cmp(&(right.key(), right.block))
+        });
+        crate::store::tests::stated(&store, |write| {
+            let _ = write
+                .open_table(crate::state::STATE)
+                .unwrap()
+                .insert(
+                    [prefix.bytes(), alice.as_slice()].concat().as_slice(),
+                    crate::state::flat::Row::at(Some(StorageBytes::inline(&[][..])), 0),
+                )
+                .unwrap();
+        });
+        let write = store.core().db.begin_write().unwrap();
+        inventory(&write, prefix.bytes());
+        store.commit_flushed(write, store.core().facts()).unwrap();
+        install(&store, &source_entry, 6, &rows);
+        let index = Entry::Index(path(AccountId32::type_info()));
+        let selected = |upgraded| {
+            let mut sources =
+                schema(&metadata(upgraded), &extension(false), &index).unwrap().unwrap();
+            sources.retain(|entry, _| entry == &source_entry);
+            Some(sources)
+        };
+        let schemas = [(0..=2, selected(false)), (3..=4, selected(true)), (5..=6, selected(false))];
+        let mut expected: Vec<crate::import::Row> = [
+            (&bob, 1, true),
+            (&alice, 2, false),
+            (&bob, 3, false),
+            (&alice, 5, true),
+            (&carol, 5, true),
+        ]
+        .into_iter()
+        .map(|(key, block, present)| crate::import::Row {
+            key: (key, &source_entry, key.as_slice()).encode(),
+            block,
+            value: if present { Some(StorageBytes::inline(Vec::new())) } else { None },
+        })
+        .collect();
+        let budget = Arc::new(Budget::new(16 << 20).unwrap());
+        let before = budget.remaining_shared();
+        let mut actual = Vec::new();
+        READS.set([0; 6]);
+        super::rows(
+            store.core(),
+            None,
+            store.chain(),
+            &index,
+            &schemas,
+            &[],
+            1..=6,
+            0,
+            Some(&budget),
+            2,
+            None,
+            &mut |rows: Vec<file::Row>, _charge: Charge| {
+                assert!(rows.len() <= 2);
+                actual.extend(rows.into_iter().map(|row| {
+                    let present = file::storage(row.payload()).unwrap().is_some();
+                    crate::import::Row {
+                        key: row.key().to_vec(),
+                        block: row.block,
+                        value: if present { Some(StorageBytes::inline(Vec::new())) } else { None },
+                    }
+                }));
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(budget.remaining_shared(), before);
+        assert_eq!(READS.get()[0], 1);
+        assert_eq!(READS.get()[1], 5);
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 5);
+    }
+
+    #[test]
+    fn native_source_is_single_pass_bounded_and_cancellable() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open_with_blocks_per_file(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+            4096,
+        );
+        let source_entry = entry("First");
+        let Entry::Main(prefix) = &source_entry else { unreachable!() };
+        let key = [prefix.bytes(), &[3u8; 32]].concat();
+        let end = store.chain().blocks_per_file() - 1;
+        let rows: Vec<_> = (1..=end)
+            .map(|block| {
+                file::raw::storage(
+                    &key,
+                    block,
+                    if block % 2 == 0 { Some(StorageBytes::inline(&[][..])) } else { None },
+                    usize::MAX,
+                )
+                .unwrap()
+            })
+            .collect();
+        let kind = Kind::Storage(file::Storage::Changes(source_entry.clone()));
+        let range = file::Range::Changes(1..=end);
+        let mut output = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        let identity = file::write_test(
+            output.as_file_mut(),
+            shukuzo_test_utils::directory::scratch().path(),
+            store.chain(),
+            &kind,
+            &range,
+            &rows,
+            32 << 20,
+        )
+        .unwrap();
+        let _ = output.persist(directory.path().join(identity.name())).unwrap();
+        let record = file::tests::record(&store, identity, &kind, 1);
+        crate::store::tests::stated(&store, |write| {
+            let _ = write
+                .open_table(crate::state::STATE)
+                .unwrap()
+                .insert(
+                    key.as_slice(),
+                    crate::state::flat::Row::at(Some(StorageBytes::inline(&[][..])), 0),
+                )
+                .unwrap();
+        });
+        let write = store.core().db.begin_write().unwrap();
+        let mut publication = store.core().facts();
+        inventory(&write, prefix.bytes());
+        {
+            let key = (kind, 1);
+            publication.insert(store.core(), &key, &record).unwrap();
+            let _ = crate::store::tests::advance(&write, crate::store::FILES)
+                .unwrap()
+                .insert(key, record)
+                .unwrap();
+        }
+        let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (end, [0; 32])).unwrap();
+        store.commit_flushed(write, publication).unwrap();
+        let index = Entry::Index(path(AccountId32::type_info()));
+        let schemas = [(0..=end, schema(&metadata(false), &extension(false), &index).unwrap())];
+        let run = |end: u32, cancel: bool| {
+            READS.set([0; 6]);
+            let budget = Arc::new(Budget::new(16 << 20).unwrap());
+            let before = budget.remaining_shared();
+            let mut count = 0;
+            let mut calls = 0;
+            super::rows(
+                store.core(),
+                None,
+                store.chain(),
+                &index,
+                &schemas,
+                &[],
+                1..=end,
+                0,
+                Some(&budget),
+                17,
+                None,
+                &mut |rows: Vec<file::Row>, _charge: Charge| {
+                    assert!(rows.len() <= 17);
+                    count += rows.len();
+                    calls += 1;
+                    Ok(!cancel)
+                },
+            )
+            .unwrap();
+            assert_eq!(budget.remaining_shared(), before);
+            (count, calls, READS.get())
+        };
+        let small_end = store.chain().blocks_per_file() / 4;
+        let small = run(small_end, false);
+        let large = run(end, false);
+        assert_eq!(small.0, small_end as usize);
+        assert_eq!(large.0, end as usize);
+        assert_eq!(small.2[0], 1);
+        assert_eq!(large.2[0], 1);
+        assert_eq!(large.2[1], u64::from(end));
+        // The account's versions form one run, whose header and values share one page at
+        // either length: a single pass decodes it once, and the second run takes it from the
+        // store's cache.
+        assert_eq!([small.2[3], small.2[5]], [1, 0], "small payload pages: {:?}", small.2);
+        assert_eq!([large.2[3], large.2[5]], [0, 1], "large payload pages: {:?}", large.2);
+        let stopped = run(end, true);
+        assert_eq!(stopped.0, 17);
+        assert_eq!(stopped.1, 1);
+        assert!(stopped.2[1] <= 18);
+        let budget = Arc::new(Budget::new(1).unwrap());
+        let error = super::rows(
+            store.core(),
+            None,
+            store.chain(),
+            &index,
+            &schemas,
+            &[],
+            1..=end,
+            0,
+            Some(&budget),
+            17,
+            None,
+            &mut |_: Vec<file::Row>, _: Charge| panic!("refused source emitted rows"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
+        assert_eq!(budget.remaining_shared(), 1);
+    }
+
+    /// One write of a source key: the whole storage key, its block and whether it is present.
+    type Write = (Vec<u8>, u32, bool);
+
+    /// An index's selected sources under the declaration of one block range.
+    type Declared = (RangeInclusive<u32>, Option<Sources>);
+
+    /// A generation write of a main-storage key at a block, with its value or a deletion.
+    type Written = (Vec<u8>, u32, Option<Vec<u8>>);
+
+    /// A store whose flat state at block 0 holds `present`, with `prefix`'s source entry in the
+    /// authenticated inventory.
+    fn kept(
+        present: &[Vec<u8>],
+        prefix: &[u8],
+    ) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>) {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        crate::store::tests::stated(&store, |write| {
+            let mut state = write.open_table(crate::state::STATE).unwrap();
+            for key in present {
+                let _ = state
+                    .insert(
+                        key.as_slice(),
+                        crate::state::flat::Row::at(Some(StorageBytes::inline(&[][..])), 0),
+                    )
+                    .unwrap();
+            }
+        });
+        let write = store.core().db.begin_write().unwrap();
+        inventory(&write, prefix);
+        store.commit_flushed(write, store.core().facts()).unwrap();
+        (directory, store)
+    }
+
+    /// Records history as kept through `end`.
+    fn resume(store: &crate::Store, end: u32) {
+        let write = store.core().db.begin_write().unwrap();
+        let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (end, [0; 32])).unwrap();
+        store.commit_flushed(write, store.core().facts()).unwrap();
+    }
+
+    /// `writes` as kept Storage rows, in key and block order.
+    fn stored(writes: &[Write]) -> Vec<file::Row> {
+        let mut rows: Vec<_> = writes
+            .iter()
+            .map(|(key, block, present)| {
+                file::raw::storage(
+                    key,
+                    *block,
+                    if *present { Some(StorageBytes::inline(&[][..])) } else { None },
+                    usize::MAX,
+                )
+                .unwrap()
+            })
+            .collect();
+        rows.sort_unstable_by(|left, right| {
+            (left.key(), left.block).cmp(&(right.key(), right.block))
+        });
+        rows
+    }
+
+    /// `writes` as main-storage changes of a segment.
+    fn opened(writes: &[Write]) -> Vec<crate::close::tests::Change> {
+        writes
+            .iter()
+            .map(|(key, block, present)| {
+                crate::close::tests::change(
+                    crate::generation::KeyRef::Storage { child: None, key },
+                    *block,
+                    if *present { Some(StorageBytes::inline(&[][..])) } else { None },
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// A generation of `writes`, one change set per written block, published over `blocks`.
+    fn generation(
+        store: &crate::Store,
+        writes: &[Write],
+        blocks: RangeInclusive<u32>,
+    ) -> Arc<crate::generation::Generation> {
+        let values: Vec<_> = writes
+            .iter()
+            .map(|(key, block, present)| (key.clone(), *block, present.then(Vec::new)))
+            .collect();
+        valued(store, &values, blocks)
+    }
+
+    /// A generation of `writes` with their values, one change set per written block, published
+    /// over `blocks`.
+    fn valued(
+        store: &crate::Store,
+        writes: &[Written],
+        blocks: RangeInclusive<u32>,
+    ) -> Arc<crate::generation::Generation> {
+        let mut main = std::collections::BTreeMap::<u32, Vec<(Vec<u8>, Option<Vec<u8>>)>>::new();
+        for (key, block, value) in writes {
+            main.entry(*block).or_default().push((key.clone(), value.clone()));
+        }
+        let changes: Vec<_> = main
+            .into_iter()
+            .map(|(number, mut main)| {
+                main.sort_unstable();
+                Arc::new(
+                    crate::changes::Changes::new(
+                        number,
+                        sp_storage::StateVersion::V1,
+                        main,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let generation = crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
+        generation.append(&changes).unwrap();
+        let mut published = store.core().facts();
+        published.generations = Arc::new(vec![crate::store::LiveGeneration {
+            ordinal: 1,
+            blocks,
+            generation: Arc::clone(&generation),
+        }]);
+        store.core().install(store.core().opened(published).unwrap());
+        generation
+    }
+
+    /// Drains `generation` as the closing owner does: the current catalogue holds its `writes` in
+    /// a segment before its map is retired.
+    fn drain(store: &crate::Store, generation: &crate::generation::Generation, writes: &[Write]) {
+        crate::close::tests::segment_rows(store, opened(writes)).unwrap();
+        let mut published = store.core().facts();
+        published.generations = Arc::default();
+        store.core().install(store.core().opened(published).unwrap());
+        let _ = generation.clear();
+    }
+
+    /// `index`'s rows of the selected `sources` over `blocks`, in key and block order, emitted one
+    /// per batch with `emitted` called after each, and the fold's base and change row counts.
+    fn streamed(
+        store: &crate::Store,
+        (index, schemas): (&Entry, &[Declared]),
+        blocks: RangeInclusive<u32>,
+        budget: &Arc<Budget>,
+        emitted: &mut dyn FnMut(),
+    ) -> (Vec<crate::import::Row>, [u64; 2]) {
+        READS.set([0; 6]);
+        let before = budget.remaining_shared();
+        let mut actual = Vec::new();
+        super::rows(
+            store.core(),
+            None,
+            store.chain(),
+            index,
+            schemas,
+            &[],
+            blocks,
+            0,
+            Some(budget),
+            1,
+            None,
+            &mut |rows: Vec<file::Row>, _charge: Charge| {
+                assert_eq!(rows.len(), 1);
+                actual.extend(rows.into_iter().map(|row| {
+                    let present = file::storage(row.payload()).unwrap().is_some();
+                    crate::import::Row {
+                        key: row.key().to_vec(),
+                        block: row.block,
+                        value: if present { Some(StorageBytes::inline(Vec::new())) } else { None },
+                    }
+                }));
+                emitted();
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(budget.remaining_shared(), before);
+        actual.sort_unstable();
+        let [base, changes, ..] = READS.get();
+        (actual, [base, changes])
+    }
+
+    /// The Index rows of `writes`, each a membership transition of every member `members` decodes
+    /// from the key's suffix after its 32-byte source prefix.
+    fn transitions(
+        writes: &[Write],
+        members: impl Fn(&[u8]) -> Vec<Vec<u8>>,
+    ) -> Vec<crate::import::Row> {
+        let mut rows: Vec<_> = writes
+            .iter()
+            .flat_map(|(key, block, present)| {
+                let source = Entry::Main(Entry::of(key).into_owned());
+                let suffix = &key[32..];
+                members(suffix).into_iter().map(move |member| crate::import::Row {
+                    key: (member, &source, suffix).encode(),
+                    block: *block,
+                    value: if *present { Some(StorageBytes::inline(Vec::new())) } else { None },
+                })
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// The AccountId32 index with only `sources` selected, under one declaration through `end`.
+    fn accounts(sources: &[&Entry], end: u32) -> (Entry, [Declared; 1]) {
+        let index = Entry::Index(path(AccountId32::type_info()));
+        let mut selected = schema(&metadata(false), &extension(false), &index).unwrap().unwrap();
+        selected.retain(|entry, _| sources.contains(&entry));
+        (index, [(0..=end, Some(selected))])
+    }
+
+    /// Index streaming reads a source entry's changes from a segment that also holds other
+    /// entries, as storage keys beside the entry's parent keys.
+    #[test]
+    fn index_streaming_reads_segment_changes() {
+        let source = entry("First");
+        let Entry::Main(prefix) = &source else { unreachable!("main storage source") };
+        let key = |account: u8| [prefix.bytes(), &[account; 32]].concat();
+        let (_directory, store) = kept(&[key(3)], prefix.bytes());
+        let writes = [
+            (key(5), 1, true),
+            (key(3), 2, false),
+            (key(7), 3, true),
+            (key(5), 5, false),
+            (key(3), 5, true),
+        ];
+        let Entry::Main(other) = entry("Second") else { unreachable!("main storage source") };
+        let mut rows = opened(&writes);
+        rows.extend(opened(&[([other.bytes(), &[3; 40]].concat(), 2, true)]));
+        crate::close::tests::segment_rows(&store, rows).unwrap();
+        resume(&store, 6);
+        let (index, schemas) = accounts(&[&source], 6);
+        let budget = Arc::new(Budget::new(16 << 20).unwrap());
+        let (actual, reads) = streamed(&store, (&index, &schemas), 1..=6, &budget, &mut || {});
+        assert_eq!(actual, transitions(&writes, |suffix| vec![suffix.to_vec()]));
+        assert_eq!(reads, [1, 5]);
+    }
+
+    /// A drain during index streaming preserves every captured version and keeps the replay
+    /// from opening the replacement file.
+    #[test]
+    fn index_streaming_keeps_a_drained_generation() {
+        let first = entry("First");
+        let second = entry("Second");
+        let (Entry::Main(first_prefix), Entry::Main(second_prefix)) = (&first, &second) else {
+            unreachable!("main storage sources")
+        };
+        let identity = |account: u8| [first_prefix.bytes(), &[account; 32]].concat();
+        let hashed = |account: u8| {
+            [second_prefix.bytes(), &sp_core::hashing::twox_64(&[account; 32]), &[account; 32]]
+                .concat()
+        };
+        let (_directory, store) = kept(&[identity(3)], first_prefix.bytes());
+        let writes = [
+            (identity(5), 1, true),
+            (identity(3), 2, false),
+            (identity(7), 3, true),
+            (identity(3), 5, true),
+            (identity(5), 5, false),
+            (identity(3), 6, false),
+            (hashed(9), 1, true),
+            (hashed(11), 2, true),
+            (hashed(9), 3, false),
+            (hashed(9), 4, true),
+            (hashed(11), 5, false),
+            (hashed(11), 6, true),
+        ];
+        let generation = generation(&store, &writes, 1..=6);
+        resume(&store, 6);
+        let (index, schemas) = accounts(&[&first, &second], 6);
+        let budget = Arc::new(Budget::new(16 << 20).unwrap());
+        let mut drained = None;
+        let mut held = usize::MAX;
+        let (actual, reads) =
+            streamed(&store, (&index, &schemas), 1..=6, &budget, &mut || match drained {
+                None => {
+                    drain(&store, &generation, &writes);
+                    drained = Some((READS.get()[1], budget.remaining_shared()));
+                }
+                Some(_) => held = held.min(budget.remaining_shared()),
+            });
+        let members = |suffix: &[u8]| vec![suffix[suffix.len() - 32..].to_vec()];
+        assert_eq!(actual, transitions(&writes, members));
+        assert_eq!(reads, [1, 12]);
+        let (folded, unheld) = drained.unwrap();
+        assert!(0 < folded && folded < 6, "drained within the first entry");
+        assert!(
+            held + file::READ_BYTES / 2 > unheld,
+            "the capture must avoid opening a replacement reader: {held} of {unheld}"
+        );
+    }
+
+    /// Index streaming folds each version once where a segment overlaps a closed
+    /// changes file, and where a drained generation's replacing file holds the rows the
+    /// generation delivered, the drain falling within a key's versions.
+    #[test]
+    fn index_streaming_folds_each_duplicated_version_once() {
+        let source = entry("First");
+        let Entry::Main(prefix) = &source else { unreachable!("main storage source") };
+        let key = |account: u8| [prefix.bytes(), &[account; 32]].concat();
+        let (_directory, store) = kept(&[key(3)], prefix.bytes());
+        let writes = [
+            (key(5), 1, true),
+            (key(3), 2, false),
+            (key(7), 3, true),
+            (key(3), 5, true),
+            (key(5), 5, false),
+            (key(3), 7, false),
+            (key(7), 7, false),
+            (key(3), 8, true),
+            (key(5), 8, true),
+        ];
+        let within = |blocks: RangeInclusive<u32>| -> Vec<Write> {
+            writes.iter().filter(|(_, block, _)| blocks.contains(block)).cloned().collect()
+        };
+        install(&store, &source, 4, &stored(&within(1..=4)));
+        crate::close::tests::segment_rows(&store, opened(&within(1..=6))).unwrap();
+        let generation = generation(&store, &within(7..=8), 7..=8);
+        resume(&store, 8);
+        let (index, schemas) = accounts(&[&source], 8);
+        let budget = Arc::new(Budget::new(16 << 20).unwrap());
+        let mut drained = false;
+        let (actual, reads) = streamed(&store, (&index, &schemas), 1..=8, &budget, &mut || {
+            if !drained {
+                drain(&store, &generation, &within(7..=8));
+                drained = true;
+            }
+        });
+        assert_eq!(actual, transitions(&writes, |suffix| vec![suffix.to_vec()]));
+        assert_eq!(reads, [1, 9]);
+    }
+
+    /// Index streaming folds a key longer than a file page, and than a reader's default
+    /// allowance, through every input kind: its parent key, a closed changes file, a segment
+    /// and a generation. Each of its versions fills a page alone, so each input refills within
+    /// the key.
+    #[test]
+    fn index_streaming_reads_keys_longer_than_a_page() {
+        let source = entry("Repeated");
+        let Entry::Main(prefix) = &source else { unreachable!("main storage source") };
+        let (left, right) = (Blob(vec![3; 62]), Blob(vec![5; 63]));
+        let key = |length: usize| {
+            [prefix.bytes(), &(left.clone(), right.clone(), vec![0x5A_u8; length]).encode()]
+                .concat()
+        };
+        let long = key(file::READ_BYTES + (16 << 10));
+        let short = key(1);
+        assert!(long.len() > file::raw::paged::PAGE);
+        let (_directory, store) = kept(core::slice::from_ref(&long), prefix.bytes());
+        let writes = [
+            (short.clone(), 1, true),
+            (long.clone(), 2, false),
+            (long.clone(), 3, true),
+            (long.clone(), 4, false),
+            (long.clone(), 5, true),
+            (short.clone(), 6, false),
+            (long.clone(), 7, false),
+            (long.clone(), 8, true),
+        ];
+        let within = |blocks: RangeInclusive<u32>| -> Vec<Write> {
+            writes.iter().filter(|(_, block, _)| blocks.contains(block)).cloned().collect()
+        };
+        install(&store, &source, 4, &stored(&within(1..=4)));
+        crate::close::tests::segment_rows(&store, opened(&within(5..=6))).unwrap();
+        let _ = generation(&store, &within(7..=8), 7..=8);
+        resume(&store, 8);
+        let index = Entry::Index(path(Blob::type_info()));
+        let mut selected =
+            schema(&evented::<()>(false, false, true), &extension(false), &index).unwrap().unwrap();
+        selected.retain(|entry, _| entry == &source);
+        let schemas = [(0..=8, Some(selected))];
+        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let (actual, reads) = streamed(&store, (&index, &schemas), 1..=8, &budget, &mut || {});
+        assert_eq!(actual, transitions(&writes, |_| vec![left.encode(), right.encode()]));
+        assert_eq!(reads, [1, 8]);
+    }
+
+    /// The rows a merged generation builds are charged to the query: a value larger than the
+    /// budget refuses the query, though membership never decodes it.
+    #[test]
+    fn index_streaming_charges_generation_rows() {
+        let source = entry("First");
+        let Entry::Main(prefix) = &source else { unreachable!("main storage source") };
+        let key = [prefix.bytes(), &[5; 32]].concat();
+        let (_directory, store) = kept(&[], prefix.bytes());
+        let _ = valued(&store, &[(key.clone(), 1, Some(vec![9; 4 << 20]))], 1..=1);
+        resume(&store, 1);
+        let (index, schemas) = accounts(&[&source], 1);
+        let refused = Arc::new(Budget::new(3 << 20).unwrap());
+        let before = refused.remaining_shared();
+        let error = super::rows(
+            store.core(),
+            None,
+            store.chain(),
+            &index,
+            &schemas,
+            &[],
+            1..=1,
+            0,
+            Some(&refused),
+            1,
+            None,
+            &mut |_: Vec<file::Row>, _: Charge| Ok(true),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Exhausted, "{error}");
+        assert_eq!(refused.remaining_shared(), before);
+        let budget = Arc::new(Budget::new(16 << 20).unwrap());
+        let (actual, reads) = streamed(&store, (&index, &schemas), 1..=1, &budget, &mut || {});
+        assert_eq!(actual, transitions(&[(key, 1, true)], |suffix| vec![suffix.to_vec()]));
+        assert_eq!(reads, [0, 1]);
+    }
+
+    /// A parent key reconstructed through kept history stays charged while the merge converts,
+    /// holds and hands out its row: a budget that holds the fold's work on the key, but not the
+    /// row as well, refuses.
+    #[test]
+    fn index_streaming_charges_reconstructed_base_keys() {
+        let source = entry("Repeated");
+        let Entry::Main(prefix) = &source else { unreachable!("main storage source") };
+        let long = [
+            prefix.bytes(),
+            &(Blob(vec![3; 62]), Blob(vec![5; 63]), vec![0x5A_u8; 4 << 20]).encode(),
+        ]
+        .concat();
+        let (_directory, store) = kept(core::slice::from_ref(&long), prefix.bytes());
+        resume(&store, 1);
+        let index = Entry::Index(path(Blob::type_info()));
+        let mut selected =
+            schema(&evented::<()>(false, false, true), &extension(false), &index).unwrap().unwrap();
+        selected.retain(|entry, _| entry == &source);
+        let schemas = [(0..=1, Some(selected))];
+        // reason: the merge hands its winning row out by move rather than copying its key, so the
+        // fold's work and the held row peak just above six key lengths.
+        let refused = Arc::new(Budget::new(long.len() * 6).unwrap());
+        let before = refused.remaining_shared();
+        let error = super::rows(
+            store.core(),
+            None,
+            store.chain(),
+            &index,
+            &schemas,
+            &[],
+            1..=1,
+            0,
+            Some(&refused),
+            1,
+            None,
+            &mut |_: Vec<file::Row>, _: Charge| Ok(true),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Exhausted, "{error}");
+        assert_eq!(refused.remaining_shared(), before);
+        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let (actual, reads) = streamed(&store, (&index, &schemas), 1..=1, &budget, &mut || {});
+        assert_eq!(actual, []);
+        assert_eq!(reads, [1, 0]);
+    }
+}

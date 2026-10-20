@@ -1,0 +1,52 @@
+[package]
+name = "shukuzo-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+archive = ["dep:sc-client-api", "dep:sc-client-db"]
+node = ["dep:futures", "dep:sc-network", "dep:sc-service", "dep:tokio"]
+
+[dependencies]
+futures = { workspace = true, features = ["std"], optional = true }
+shukuzo-executor.workspace = true
+shukuzo-test-utils.workspace = true
+finality-grandpa.workspace = true
+flate2 = { workspace = true, features = ["rust_backend"] }
+frame-metadata = { workspace = true, features = ["current", "decode"] }
+hex.workspace = true
+parity-scale-codec.workspace = true
+sc-client-api = { workspace = true, optional = true }
+sc-client-db = { workspace = true, optional = true }
+sc-consensus-grandpa.workspace = true
+sc-network = { workspace = true, optional = true }
+sc-service = { workspace = true, optional = true }
+scale-info = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["std"] }
+sp-consensus-aura = { workspace = true, features = ["std"] }
+sp-consensus-babe = { workspace = true, features = ["std"] }
+sp-consensus-grandpa = { workspace = true, features = ["std"] }
+sp-core = { workspace = true, features = ["std"] }
+sp-crypto-hashing.workspace = true
+sp-inherents = { workspace = true, features = ["std"] }
+sp-runtime = { workspace = true, features = ["std"] }
+sp-runtime-interface.workspace = true
+sp-state-machine = { workspace = true, features = ["std"] }
+sp-storage.workspace = true
+sp-version = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"], optional = true }
+tracing = { workspace = true, features = ["std"] }
+tracing-log = { workspace = true, features = ["log-tracer", "std"] }
+tracing-subscriber = { workspace = true, features = ["registry", "env-filter", "std"] }
+sp-wasm-interface = { workspace = true, features = ["std"] }
+wat.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true

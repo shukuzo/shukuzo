@@ -1,0 +1,69 @@
+//! Generated headers and state changes.
+
+use crate::spec::Header;
+use sp_core::H256;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
+use sp_storage::StateVersion;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A body of no extrinsics as the network encodes it: its extrinsic count, zero.
+pub fn empty_body() -> Vec<u8> {
+    parity_scale_codec::Encode::encode(&parity_scale_codec::Compact(0_u32))
+}
+
+/// Block `number` over `parent`, whose state root is `state_root`.
+pub fn header(number: u32, parent: H256, state_root: H256) -> Header {
+    Header {
+        number,
+        parent_hash: parent,
+        state_root,
+        extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::<Vec<u8>>::new(), StateVersion::V1),
+        digest: Default::default(),
+    }
+}
+
+/// The child of `parent` with state root `state_root`.
+pub fn child(parent: &Header, state_root: H256) -> Header {
+    header(parent.number + 1, parent.hash(), state_root)
+}
+
+/// The chain from block `first` over `parent` with one block per state root of `roots`.
+pub fn chain(first: u32, parent: H256, roots: impl IntoIterator<Item = H256>) -> Vec<Header> {
+    let empty = BlakeTwo256::ordered_trie_root(Vec::<Vec<u8>>::new(), StateVersion::V1);
+    headers(first, parent, roots.into_iter().map(|root| (root, empty)))
+}
+
+/// The chain from `first` over `parent`, with each block's state and extrinsics roots.
+pub fn headers(
+    first: u32,
+    mut parent: H256,
+    roots: impl IntoIterator<Item = (H256, H256)>,
+) -> Vec<Header> {
+    roots
+        .into_iter()
+        .enumerate()
+        .map(|(index, (state_root, extrinsics_root))| {
+            let header = Header {
+                number: first + index as u32,
+                parent_hash: parent,
+                state_root,
+                extrinsics_root,
+                digest: Default::default(),
+            };
+            parent = header.hash();
+            header
+        })
+        .collect()
+}
+
+/// The ordered writes from `before` to `after`, omitting values that remain equal.
+pub fn changes(
+    before: &BTreeMap<Vec<u8>, Vec<u8>>,
+    after: &BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let keys: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    keys.into_iter()
+        .filter(|key| before.get(*key) != after.get(*key))
+        .map(|key| (key.clone(), after.get(key).cloned()))
+        .collect()
+}

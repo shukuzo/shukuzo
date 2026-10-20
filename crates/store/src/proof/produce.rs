@@ -1,0 +1,536 @@
+use core::ops::RangeInclusive;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use parity_scale_codec::Encode as _;
+use shukuzo_core::merkle::Entry;
+use sp_core::H256;
+use sp_storage::ChildInfo;
+use sp_storage::well_known_keys::{CODE, DEFAULT_CHILD_STORAGE_KEY_PREFIX};
+
+use crate::file::{self, Kind, Record};
+use crate::proof::{Proof, kind};
+use crate::{Store, StoreError, availability, code, finality};
+
+/// Export exact raw keys, including proved absence, from kept finalized state: their values and
+/// the SDK's read proof of them over the block's state.
+pub fn point(
+    store: &Store,
+    block: u32,
+    child: Option<ChildInfo>,
+    keys: &BTreeSet<Vec<u8>>,
+    query: Option<String>,
+) -> Result<Proof, StoreError> {
+    use sp_state_machine::Backend as _;
+    use sp_state_machine::backend::AsTrieBackend as _;
+    if keys.is_empty() {
+        return Err(StoreError::InvalidRange);
+    }
+    // reason: the hold comes first, so the publication the finality path reads keeps the block
+    // for as long as the proof reads it; a publication that no longer keeps the block refuses it.
+    let hold = crate::store::Hold::Read(store.core().lease(block));
+    let published = store.core().published.load_full();
+    hold.check(&published.published, block)?;
+    let finality = path(
+        store,
+        &published.read,
+        finality::HeaderTables {
+            blocks: &published.read.open_table(crate::block::BLOCKS)?,
+            published: &published.published,
+        },
+        block..=block,
+        published.published.finalized.map(|(number, _)| number),
+    )?;
+    // reason: a block whose state is not validated yet, or no longer kept, refuses each
+    // requested entry as unavailable before the state is opened.
+    let entries = match &child {
+        Some(child) => BTreeSet::from([
+            Entry::Child(Box::<[u8]>::from(child.storage_key())),
+            Entry::Main(Entry::of(DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned()),
+        ]),
+        None => keys.iter().map(|key| Entry::Main(Entry::of(key).into_owned())).collect(),
+    };
+    for entry in &entries {
+        availability::held(store, &published.published, &(block..=block), entry)?;
+    }
+    let Some(row) = finality
+        .iter()
+        .find(|finality::Row { header, proof: _, encoded: _ }| header.number == block)
+    else {
+        return Err(StoreError::MissingHistory { block });
+    };
+    let state =
+        store.state_with_header(&published, &row.header, hold, |metrics| &metrics.historical)?;
+    drop(published);
+    let mut rows = Vec::new();
+    for key in keys {
+        let value = match &child {
+            Some(child) => state.child_storage(child, key)?,
+            None => state.storage(key)?,
+        };
+        rows.push((key.clone(), value));
+    }
+    let proved = match &child {
+        Some(child) => {
+            sp_state_machine::prove_child_read_on_trie_backend(state.as_trie_backend(), child, keys)
+        }
+        None => sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), keys),
+    };
+    let Ok(proof) = proved else { return Err(StoreError::ReadState) };
+    drop(state);
+    Ok(envelope(store, query, finality, kind::Kind::Point { block, child, rows, proof }))
+}
+
+/// Export closed file identities and the complete commitment range needed to import them.
+/// Open IPC rows must first be closed before an interval can name immutable files.
+pub fn interval(
+    store: &Store,
+    blocks: RangeInclusive<u32>,
+    entries: &BTreeSet<Entry>,
+    query: Option<String>,
+) -> Result<Proof, StoreError> {
+    if entries.is_empty() {
+        return Err(StoreError::InvalidRange);
+    }
+    let entries: BTreeSet<Entry> =
+        entries.iter().map(|entry| store.chain().extension().index_entry(entry.clone())).collect();
+    let serving = *blocks.start();
+    let published = capture(store, &blocks, &entries)?;
+    let metadata = published.metadata()?;
+    let first = crate::import::index::first_point(metadata)?;
+    let catalogue = published.file_catalogue(crate::store::FileAccess::Public)?;
+    let mut gathered = Gathered {
+        files: BTreeMap::new(),
+        from: *blocks.start(),
+        to: *blocks.end(),
+        pending: entries.iter().map(|entry| (entry.clone(), blocks.clone())).collect(),
+    };
+    while let Some((entry, span)) = gathered.pending.pop_front() {
+        availability::prerequisite(store, &published, &catalogue, &span, &entry)?;
+        let selected = chosen(&catalogue, &published.published, &entry, &span)?;
+        follow(store, &published, &entry, selected, first, &mut gathered)?;
+    }
+    let Gathered { files, from, to, pending: _ } = gathered;
+    availability::merkle(&published.published, &catalogue, from..=to)?;
+    let read = &published.read;
+    let finalized_path = path(
+        store,
+        read,
+        finality::HeaderTables {
+            blocks: &read.open_table(crate::block::BLOCKS)?,
+            published: &published.published,
+        },
+        from..=to,
+        published.published.finalized.map(|(number, _)| number),
+    );
+    if let Err(StoreError::MissingHeader { block }) = finalized_path {
+        return Err(StoreError::MissingHistory { block });
+    }
+    let finality = finalized_path?;
+    let serves_state = entries.iter().any(|entry| !matches!(entry, Entry::Extrinsics));
+    let merkle = commitments(
+        &crate::state::kept::Publication::held(
+            store.core(),
+            std::sync::Arc::clone(&published),
+            if serves_state { Some(crate::store::Hold::Captured(serving)) } else { None },
+            serving,
+        )?,
+        &store.chain().genesis_hash(),
+        from..=to,
+    )?;
+    Ok(envelope(
+        store,
+        query,
+        finality,
+        kind::Kind::Interval { blocks, entries, merkle, files: files.into_values().collect() },
+    ))
+}
+
+/// Captures the proof files, commitments and runtime declarations in one revision.
+fn capture(
+    store: &Store,
+    blocks: &RangeInclusive<u32>,
+    entries: &BTreeSet<Entry>,
+) -> Result<std::sync::Arc<crate::store::Committed>, StoreError> {
+    let _lease_guard = store.core().lease(*blocks.start());
+    let _files_guard = store.core().files.read();
+    let published = store.core().published.load_full();
+    for entry in entries {
+        availability::held(store, &published.published, blocks, entry)?;
+    }
+    Ok(published)
+}
+
+/// The files of `entry` that cover `span`, each with its kind.
+fn chosen(
+    catalogue: &crate::store::FileCatalogue<'_>,
+    published: &crate::store::Published,
+    entry: &Entry,
+    span: &RangeInclusive<u32>,
+) -> Result<Vec<(file::Storage, Record)>, StoreError> {
+    let body = matches!(entry, Entry::Extrinsics);
+    let mut selected = Vec::new();
+    let mut start = *span.start();
+    let snapshot = file::Storage::Snapshot(entry.clone());
+    if body {
+        let kind = Kind::Storage(snapshot.clone());
+        for (key, row) in catalogue.candidates().range((kind.clone(), start)..=(kind, *span.end()))
+        {
+            if catalogue.permits(key, row)? {
+                selected.push((snapshot.clone(), row.record().clone()));
+            }
+        }
+    } else {
+        let latest = catalogue.latest(entry, start)?;
+        let anchor = crate::state::kept::bounded(published, latest, start, None);
+        if let Some(crate::import::history::point::Catalogued { key: (_, origin), held: record }) =
+            anchor.snapshot()
+        {
+            start = *origin;
+            selected.push((snapshot, record.record().clone()));
+        }
+    }
+    let delta = file::Storage::Changes(entry.clone());
+    let kind = Kind::Storage(delta.clone());
+    for (key, row) in catalogue.candidates().range((kind.clone(), 0)..=(kind, *span.end())) {
+        let end = *row.record().range.blocks().end();
+        let covers = end > start || body && end == start;
+        if covers && catalogue.permits(key, row)? {
+            selected.push((delta.clone(), row.record().clone()));
+        }
+    }
+    if body {
+        let ranges: Vec<_> = selected
+            .iter()
+            .filter(|(file_kind, _)| matches!(file_kind, file::Storage::Changes(_)))
+            .map(|(_, Record { range, file: _, crc: _, writes: _ })| range.blocks())
+            .collect();
+        selected.retain(|(file_kind, Record { range, file: _, crc: _, writes: _ })| {
+            !matches!(file_kind, file::Storage::Snapshot(_))
+                || !ranges.iter().any(|covered| covered.contains(range.blocks().start()))
+        });
+    }
+    Ok(selected)
+}
+
+/// What an interval proof gathers while it follows its entries' dependencies.
+struct Gathered {
+    /// The files the proof names, by hash.
+    files: BTreeMap<H256, file::File>,
+    /// The first block whose commitments the proof holds.
+    from: u32,
+    /// The last block whose commitments the proof holds.
+    to: u32,
+    /// The entries still to follow, each with the blocks it is needed over.
+    pending: VecDeque<(Entry, RangeInclusive<u32>)>,
+}
+
+/// Adds the files of `entry` to the gathered files, widens the gathered blocks over their
+/// commitments and queues the entries they depend on.
+fn follow(
+    store: &Store,
+    current: &std::sync::Arc<crate::store::Committed>,
+    entry: &Entry,
+    selected: Vec<(file::Storage, Record)>,
+    first: u32,
+    gathered: &mut Gathered,
+) -> Result<(), StoreError> {
+    let Gathered { files, from, to, pending } = gathered;
+    let body = matches!(entry, Entry::Extrinsics);
+    for (file_kind, Record { file, range, crc: _, writes: _ }) in selected {
+        if files.insert(file.hash(), file).is_some() {
+            continue;
+        }
+        let range = range.blocks();
+        let changes = matches!(file_kind, file::Storage::Changes(_));
+        let point = file_point(entry, first, &file_kind, &range);
+        *from = (*from).min(point);
+        *to = (*to).max(*range.end());
+        if changes && !body && !matches!(entry, Entry::Index(_)) {
+            pending.push_back((entry.clone(), point..=point));
+        }
+        if matches!(entry, Entry::Child(_)) {
+            pending.push_back((
+                Entry::Main(Entry::of(DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned()),
+                point..=*range.end(),
+            ));
+        }
+        if matches!(entry, Entry::Index(_) | Entry::Extrinsics) {
+            let states = code::parents(&range);
+            *from = (*from).min(*states.start());
+            pending.push_back((Entry::Main(Entry::of(CODE).into_owned()), states));
+        }
+        if matches!(entry, Entry::Index(_)) {
+            index_sources(store, current, entry, point, &range, &file_kind, pending)?;
+        }
+    }
+    Ok(())
+}
+
+// reason: imported Changes files start after genesis and require their preceding state; an
+// index's storage rows derive after its snapshot at the first history point.
+fn file_point(entry: &Entry, first: u32, kind: &file::Storage, range: &RangeInclusive<u32>) -> u32 {
+    let body = matches!(entry, Entry::Extrinsics);
+    let point = *range.start() - u32::from(matches!(kind, file::Storage::Changes(_)) && !body);
+    if matches!(entry, Entry::Index(_)) {
+        crate::import::index::derived_after(kind, point, first)
+    } else {
+        point
+    }
+}
+
+fn index_sources(
+    store: &Store,
+    current: &std::sync::Arc<crate::store::Committed>,
+    entry: &Entry,
+    point: u32,
+    range: &RangeInclusive<u32>,
+    kind: &file::Storage,
+    pending: &mut VecDeque<(Entry, RangeInclusive<u32>)>,
+) -> Result<(), StoreError> {
+    let changes = matches!(kind, file::Storage::Changes(_));
+    let (typed, _typed) = code::history::metadata(store, current, point..=*range.end(), None)?;
+    for (blocks, metadata, _) in typed {
+        let (candidates, _candidates_charge) = store.indices(&metadata, None, None)?;
+        for source in candidates.get(entry).into_iter().flat_map(BTreeMap::keys) {
+            let extrinsics = matches!(source, Entry::Extrinsics);
+            if extrinsics && !changes {
+                continue;
+            }
+            let start =
+                if extrinsics { (*blocks.start()).max(*range.start()) } else { *blocks.start() };
+            if start <= *blocks.end() {
+                pending.push_back((source.clone(), start..=*blocks.end()));
+            }
+        }
+        pending.push_back((Entry::Main(Entry::of(CODE).into_owned()), code::parents(&blocks)));
+    }
+    Ok(())
+}
+
+fn envelope(
+    store: &Store,
+    query: Option<String>,
+    finality: Vec<finality::Row>,
+    kind: kind::Kind,
+) -> Proof {
+    Proof {
+        version: crate::proof::VERSION,
+        chain: store.chain().genesis_hash(),
+        specification: store.chain().hash(),
+        extension: store.chain().extension().hash(),
+        query,
+        finality: finality
+            .into_iter()
+            .map(|finality::Row { header, proof, encoded: _ }| (header, proof))
+            .collect(),
+        kind,
+    }
+}
+
+/// A proof's finality path over `blocks`: the configured hard forks up to the latest at or
+/// below the first block, the justified headers a fold jumps on from there ([`jumps`]), then
+/// every header to the first justified or configured block at or above the last. Where the
+/// chain's own fold does not finalize the jumps, the path is every header from the hard fork.
+fn path(
+    store: &Store,
+    read: &redb::ReadTransaction,
+    tables: finality::HeaderTables<'_>,
+    blocks: RangeInclusive<u32>,
+    finalized: Option<u32>,
+) -> Result<Vec<finality::Row>, StoreError> {
+    let target = *blocks.end();
+    let Some(head) = finalized.filter(|head| target <= *head) else {
+        return Err(StoreError::MissingHistory { block: target });
+    };
+    let forks = store.chain().extension().hard_forks();
+    // reason: the verifier's fold adopts a configured hard fork's block by its hash across a gap,
+    // so the path runs from the latest one at or below the first block the proof names, and
+    // below the first from it; `Request::new` refused an empty hard-fork list.
+    let from = forks
+        .get(forks.partition_point(|fork| fork.block.1 <= *blocks.start()).max(1) - 1)
+        .expect("Chain::new refused an empty hard-fork list")
+        .block
+        .1;
+    let span = Span { from, target, head };
+    let jumped = jumps(store, read, tables, span, *blocks.start())?;
+    if !jumped.is_empty() {
+        let rows = headers(store, tables, span, jumped)?;
+        if finalizes(store, &rows) {
+            return Ok(rows);
+        }
+    }
+    headers(store, tables, span, Vec::new())
+}
+
+/// The blocks a finality path spans.
+#[derive(Clone, Copy)]
+struct Span {
+    /// The latest configured hard fork at or below the first block the proof names.
+    from: u32,
+    /// The last block the proof names.
+    target: u32,
+    /// The finalized head.
+    head: u32,
+}
+
+/// The justified headers between the hard fork at `span.from` and `start`, the first block a
+/// proof names, that a verifier's fold takes one by one across the gap below each: the last
+/// block of every authority set ending there, whose header signals and enacts the next set and
+/// whose justification its own set signed, then the latest justified block below `start`. A
+/// fold reads a signal only on a path that holds its header, so the jumps stop at the first set
+/// a header before its last block signals, and none crosses a recorded signal.
+fn jumps(
+    store: &Store,
+    read: &redb::ReadTransaction,
+    tables: finality::HeaderTables<'_>,
+    span: Span,
+    start: u32,
+) -> Result<Vec<finality::Row>, StoreError> {
+    let signals = read.open_table(finality::SIGNALS)?;
+    let mut ends = BTreeSet::new();
+    for row in read.open_table(finality::AUTHORITY_SET_CHANGES)?.range::<u64>(..)? {
+        let end = row?.1.value();
+        if span.from < end && end < start {
+            let _ = ends.insert(end);
+        }
+    }
+    let mut rows = Vec::new();
+    let mut at = span.from;
+    for end in ends {
+        if signalled(&signals, at + 1..=end)? != [end] {
+            return Ok(rows);
+        }
+        let row = finality::header(store, tables, end, Some(span.head))?;
+        let Some(row) = row.filter(|row| row.proof.is_some()) else { return Ok(rows) };
+        rows.push(row);
+        at = end;
+    }
+    for number in (at + 1..start).rev() {
+        let Some(row) = finality::header(store, tables, number, Some(span.head))? else { break };
+        if row.proof.is_some() {
+            if signalled(&signals, at + 1..=number)?.is_empty() {
+                rows.push(row);
+            }
+            break;
+        }
+    }
+    Ok(rows)
+}
+
+/// The blocks of `blocks` whose headers the store recorded a GRANDPA signal of, ascending.
+fn signalled(
+    signals: &redb::ReadOnlyTable<(u32, [u8; size_of::<H256>()]), &'static [u8]>,
+    blocks: RangeInclusive<u32>,
+) -> Result<Vec<u32>, StoreError> {
+    let first = (*blocks.start(), [0; size_of::<H256>()]);
+    let last = (*blocks.end(), [u8::MAX; size_of::<H256>()]);
+    let mut numbers = Vec::new();
+    for row in signals.range(first..=last)? {
+        numbers.push(row?.0.value().0);
+    }
+    Ok(numbers)
+}
+
+/// Whether the chain's authority fold finalizes every header of `rows`, as a verifier's does.
+fn finalizes(store: &Store, rows: &[finality::Row]) -> bool {
+    let mut authorities = store.chain().authority_set();
+    let mut path = Vec::new();
+    for finality::Row { header, proof, encoded: _ } in rows {
+        path.push(header.clone());
+        match authorities.advance(&path, proof.as_deref()) {
+            Ok(Some(_)) => path.clear(),
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    path.is_empty()
+}
+
+/// The path's rows: the configured hard forks through `span.from`, then `jumped`, then every
+/// header after the last of them to the first justified or configured block at or above the
+/// target.
+fn headers(
+    store: &Store,
+    tables: finality::HeaderTables<'_>,
+    span: Span,
+    jumped: Vec<finality::Row>,
+) -> Result<Vec<finality::Row>, StoreError> {
+    let Span { from, target, head } = span;
+    let first = store.chain().first_hard_fork().1;
+    let forks = store.chain().extension().hard_forks();
+    // reason: each header has one source, as `import::Blocks::headers` reads them: genesis is
+    // the chain's derived header, a block from the first open row on is its open row, and every
+    // other block is its block file's row.
+    let mut rows = Vec::new();
+    if first == 0 {
+        let genesis = store.chain().genesis();
+        let row = finality::Row { header: genesis.clone(), proof: None, encoded: genesis.encode() };
+        let complete = justified(forks, target, &row);
+        rows.push(row);
+        if complete {
+            return Ok(rows);
+        }
+    }
+    let after = match jumped.last() {
+        Some(row) => row.header.number,
+        None => from,
+    };
+    let adopted =
+        forks.iter().map(|fork| fork.block.1).filter(|number| *number > 0 && *number <= from);
+    for number in adopted {
+        let row = finality::header(store, tables, number, Some(head))?;
+        let Some(row) = row else { return Err(StoreError::MissingHeader { block: number }) };
+        let complete = justified(forks, target, &row);
+        rows.push(row);
+        if complete {
+            return Ok(rows);
+        }
+    }
+    rows.extend(jumped);
+    for number in after + 1..=head {
+        let row = finality::header(store, tables, number, Some(head))?;
+        let Some(row) = row else { return Err(StoreError::MissingHeader { block: number }) };
+        let complete = justified(forks, target, &row);
+        rows.push(row);
+        if complete {
+            return Ok(rows);
+        }
+    }
+    Err(StoreError::UnknownJustification { block: target })
+}
+
+fn justified(
+    forks: &[crate::chain::AuthoritySetHardFork],
+    target: u32,
+    row: &finality::Row,
+) -> bool {
+    row.header.number >= target
+        && (row.proof.is_some() || forks.iter().any(|fork| fork.block.1 == row.header.number))
+}
+
+/// The encoded merkle values of the finalized `blocks`, read through `publication`, which the
+/// caller's lease at or below their first block keeps serving them. Each inventory is released
+/// after encoding, before reading the next block.
+pub(crate) fn commitments(
+    publication: &crate::state::kept::Publication,
+    chain: &H256,
+    blocks: RangeInclusive<u32>,
+) -> Result<Vec<(u32, Vec<u8>)>, StoreError> {
+    if publication
+        .at(*blocks.end())?
+        .published
+        .finalized
+        .is_none_or(|(head, _)| *blocks.end() > head)
+    {
+        return Err(StoreError::MissingHistory { block: *blocks.start() });
+    }
+    let mut output = Vec::new();
+    for number in blocks {
+        let (values, _retained) = crate::state::kept::merkle(publication, number, None, chain)?;
+        output.push((number, values.encode(number)));
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests;

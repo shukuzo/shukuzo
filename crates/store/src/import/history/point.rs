@@ -1,0 +1,5085 @@
+pub(crate) mod latest;
+
+use core::ops::{Bound, ControlFlow, RangeInclusive};
+use core::{fmt, mem};
+use std::sync::Arc;
+
+use either::Either;
+use parity_scale_codec::Encode as _;
+use shukuzo_core::merkle::{Entry, StorageBytes};
+use sp_core::H256;
+
+use crate::StoreError;
+pub(crate) use crate::availability::Provenance;
+use crate::file::raw::StorageRow;
+use crate::file::{self, Kind, Storage};
+use crate::generation::KeyRef;
+use crate::import::cursor::FileReads;
+use crate::store::{Committed, Core, Published};
+
+pub(crate) const NATIVE_TUPLE_LENGTH_BYTES: usize = 2 * 5;
+
+/// The block after which history holds every write of a read's entry, so a key without a later
+/// version is absent there.
+#[derive(Clone, Copy)]
+pub(crate) enum Absent {
+    /// Fixed by an import capture's availability rows, which already require the entry kept.
+    Captured(Option<u32>),
+    /// The complete component's empty baseline where it has no preceding snapshot.
+    Baseline,
+}
+
+impl Absent {
+    fn at(self, published: &Published, entry: &Entry, block: u32) -> Option<u32> {
+        match self {
+            Self::Captured(at) => at,
+            Self::Baseline => crate::state::kept::baseline(published, block, entry),
+        }
+    }
+}
+
+/// The most one batch holds: its rows and their bytes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limit {
+    /// The rows of one batch.
+    pub rows: usize,
+    /// The bytes of one batch's rows.
+    pub bytes: usize,
+}
+
+/// What a cursor over the rows of one entry at one block reads.
+pub(crate) struct Request {
+    /// The entry read.
+    pub entry: Entry,
+    /// The block read at.
+    pub block: u32,
+    /// The prefix every key read starts with.
+    pub prefix: Vec<u8>,
+    /// The most one batch holds.
+    pub limit: Limit,
+    /// Where the proof of the entry's absence comes from.
+    pub absent: Absent,
+    /// Whether the rows carry the block that wrote them.
+    pub provenance: Provenance,
+    /// The admission each batch's workspace is charged to.
+    pub admit: shukuzo_core::memory::Charge,
+}
+
+/// Logical positions and admitted decoded tails; each batch releases its physical sources.
+pub struct Rows<'borrow, R: StorageRow> {
+    core: Arc<Core>,
+    chain: H256,
+    entry: Entry,
+    block: u32,
+    prefix: Vec<u8>,
+    from: Bound<Vec<u8>>,
+    to: Bound<Vec<u8>>,
+    limit: Limit,
+    /// The next batch's row limit: the row limit, or for a growing cursor one row doubling to it.
+    rows: usize,
+    absent: Absent,
+    provenance: Provenance,
+    admit: shukuzo_core::memory::Charge,
+    reserved: usize,
+    ended: bool,
+    reads: Reads,
+    seen: Option<&'borrow mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send + 'borrow)>,
+    /// The publication of the State whose read this cursor serves; otherwise each batch reads
+    /// the current publication under the files lock.
+    publication: Option<Arc<crate::state::kept::Publication>>,
+    /// A test's signal that the first read captured its tables.
+    captured: [Option<std::sync::mpsc::SyncSender<()>>; capture_signals()],
+    /// The sources the last batch merged, each at its saved head, which the next batch resumes
+    /// while the publication they were opened from still serves the block.
+    merge: Option<Box<Merge>>,
+    hold: crate::store::Hold,
+    /// The row type each batch hands out.
+    handed: core::marker::PhantomData<fn() -> R>,
+}
+
+impl<R: StorageRow> fmt::Debug for Rows<'_, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = f.debug_struct("Rows");
+        let _ = shown.field("chain", &self.chain).field("block", &self.block);
+        shown.field("prefix", &self.prefix).field("ended", &self.ended).finish_non_exhaustive()
+    }
+}
+
+/// The number of capture signals a cursor keeps for the ordering test.
+const fn capture_signals() -> usize {
+    cfg_select! {
+        test => 1,
+        _ => 0,
+    }
+}
+
+/// A batch's sources kept for the next: the publication they were opened from, the boundary
+/// they were cut at and the workspace they hold.
+struct Merge {
+    tables: Arc<Committed>,
+    boundary: Option<u32>,
+    inputs: Vec<Input<'static>>,
+    bytes: usize,
+    /// The buffer the next handed value is read into, unless the value it last held was kept.
+    spare: Vec<u8>,
+}
+
+type FlatRows = Either<
+    redb::Range<'static, &'static [u8], crate::state::flat::Row<'static>>,
+    redb::Range<'static, (&'static [u8], &'static [u8]), crate::state::flat::Row<'static>>,
+>;
+
+/// A flat row the merge holds as a source's head: its key's and its row's guards, whose value is
+/// copied only if the key wins.
+type FlatHead = Either<
+    (
+        redb::AccessGuard<'static, &'static [u8]>,
+        redb::AccessGuard<'static, crate::state::flat::Row<'static>>,
+    ),
+    (
+        redb::AccessGuard<'static, (&'static [u8], &'static [u8])>,
+        redb::AccessGuard<'static, crate::state::flat::Row<'static>>,
+    ),
+>;
+
+/// A captured transition a held source stands at: its changes and the item within them.
+type HeldHead = Option<(Arc<crate::changes::Changes>, u32)>;
+
+/// The key a flat head holds, past its child trie's name where it is a child's.
+fn flat_key(row: &FlatHead) -> &[u8] {
+    match row {
+        Either::Left((key, _)) => key.value(),
+        Either::Right((key, _)) => key.value().1,
+    }
+}
+
+fn flat_value(row: &FlatHead) -> crate::state::flat::Row<'_> {
+    match row {
+        Either::Left((_, row)) | Either::Right((_, row)) => row.value(),
+    }
+}
+
+/// One source of a batch's merge and whether it has ended.
+pub(crate) struct Input<'file> {
+    source: Source<'file>,
+    /// Whether the source holds no key after its last head.
+    ended: bool,
+}
+
+impl fmt::Debug for Input<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Input").field("ended", &self.ended).finish_non_exhaustive()
+    }
+}
+
+/// A batch's row as the merge handed it: built in the batch, or a Keys source's winning run,
+/// whose value [`Rows::value`] reads through its source when its key is handed out.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a batch hands out a walked run in place, and a boxed run would allocate once per key"
+)]
+pub(crate) enum Handed<R> {
+    Row(R),
+    Walked { source: usize, run: file::raw::paged::Walked },
+}
+
+/// A source of a point merge, each holding at most one head: the least key at or after the
+/// cursor with a version it serves.
+enum Source<'file> {
+    Flat(Flat),
+    Held(Held),
+    Keys(Keys<'file>),
+    Fenced(Fenced),
+    Indexed(Indexed),
+}
+
+/// The entry's flat rows, where the flat state serves the block.
+pub(crate) struct Flat {
+    child: Option<Vec<u8>>,
+    capacity: usize,
+    native: FlatRows,
+    /// The entry's snapshot at or before the drained block, which a row's value reports as its
+    /// block where it is newer than the row's write.
+    snapshot: Option<u32>,
+    /// The least row, the block it reports and its length, its value read only if its key wins.
+    head: Option<(FlatHead, u32, usize)>,
+}
+
+/// Captured transitions walked in key order. Payloads are read only when their key wins.
+struct Held {
+    source: Arc<crate::state::Lineage>,
+    from: Bound<Vec<u8>>,
+    /// The least key at or after the cursor with a version this source serves.
+    head: HeldHead,
+    /// The last head, after whose key the walk resumes.
+    after: HeldHead,
+    capacity: usize,
+}
+
+/// A closed range's Keys or a snapshot's, walked in key order from its fence: each run's version
+/// at or before the block is chosen from its entry, and its value read only when its key wins the
+/// merge.
+struct Keys<'file> {
+    identity: crate::File,
+    pages: file::raw::paged::Pages<'file>,
+    next: Option<file::raw::paged::At>,
+    /// The current page's upper-bound result; prefix, upper key and window stay fixed for this
+    /// source's walk, including when a retained merge resumes in another batch.
+    bounds: Option<(u32, bool)>,
+    /// The cursor's lower bound, until the walk passes it within its first page.
+    from: Bound<Vec<u8>>,
+    /// The first block whose versions this source serves; earlier ones are the snapshot's.
+    lower: u32,
+    /// The least run at or after the cursor with a version this source serves.
+    head: Option<file::raw::paged::Walked>,
+    capacity: usize,
+}
+
+/// A closed range's Keys or a snapshot's, not yet opened: its region's kept fences place its
+/// first key after the cursor's bound, so it opens only when the merge reaches that key, and one
+/// the merge never reaches costs no reader.
+struct Fenced {
+    /// The file's hold, its region and the reads finding it, which its opening takes.
+    opening: Option<(crate::pin::Pin<'static>, Arc<crate::pin::CheckedRegion>, file::raw::Reads)>,
+    lower: u32,
+}
+
+/// An unapplied file range's kept segments as one source: each key's latest version at or before
+/// the block from its key index, read from the one segment holding it, holding one segment's
+/// reader at a time.
+struct Indexed {
+    keys: crate::state::index::KeyIndex,
+    /// The cursor's lower bound, then the last key walked: the head's, while it has one.
+    from: Bound<Vec<u8>>,
+    /// The head's version in the reader's segment, whose value is read only if it wins.
+    head: Option<file::raw::paged::Selected>,
+    /// The open segment's first block, its file and its reader.
+    reader: Option<(u32, crate::File, file::raw::paged::Pages<'static>)>,
+    /// The workspace admitted for the readers and the row.
+    workspace: usize,
+    capacity: usize,
+    /// The counters of the readers released.
+    reads: Reads,
+}
+
+impl<R: StorageRow> Rows<'static, R> {
+    pub(crate) fn new(
+        core: Arc<Core>,
+        chain: &H256,
+        request: Request,
+        hold: crate::store::Hold,
+    ) -> Self {
+        let Request { entry, block, prefix, limit, absent, provenance, admit } = request;
+        Self {
+            core,
+            chain: *chain,
+            entry,
+            block,
+            prefix,
+            from: Bound::Unbounded,
+            to: Bound::Unbounded,
+            limit,
+            rows: limit.rows,
+            absent,
+            provenance,
+            admit,
+            reserved: 0,
+            ended: false,
+            reads: Vec::new(),
+            seen: None,
+            publication: None,
+            captured: [const { None }; capture_signals()],
+            merge: None,
+            hold,
+            handed: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<R: StorageRow> Rows<'_, R> {
+    pub(crate) fn with_publication(
+        mut self,
+        publication: Arc<crate::state::kept::Publication>,
+    ) -> Self {
+        self.publication = Some(publication);
+        self
+    }
+
+    /// Starts with a batch of `rows` and doubles each batch up to the row limit, so a reader that
+    /// stops after its first keys has read at most twice as many rows as it took, plus one.
+    pub(crate) fn growing(mut self, rows: usize) -> Self {
+        self.rows = rows.clamp(1, self.limit.rows);
+        self
+    }
+
+    /// The next batch's row limit.
+    pub(crate) fn batch(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn seek(
+        &mut self,
+        from: &Bound<&[u8]>,
+        to: &Bound<&[u8]>,
+    ) -> Result<(), StoreError> {
+        let (from, to) = (*from, *to);
+        let unbounded =
+            matches!(self.from, Bound::Unbounded) && matches!(self.to, Bound::Unbounded);
+        if !unbounded || self.reserved != 0 || self.ended {
+            return Err(StoreError::InvalidCursor);
+        }
+        let bytes = [from, to]
+            .into_iter()
+            .map(|bound| match bound {
+                Bound::Included(key) | Bound::Excluded(key) => key.len(),
+                Bound::Unbounded => 0,
+            })
+            .sum();
+        crate::finality::admission(&mut self.admit, bytes)?;
+        let lower = match from {
+            Bound::Unbounded => Bound::Included(self.prefix.as_slice()),
+            bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound,
+        };
+        self.ended = crate::store::inverted(&lower, &to)
+            || matches!((lower, to),
+                (Bound::Included(first), Bound::Excluded(second))
+                    | (Bound::Excluded(first), Bound::Included(second)) if first == second);
+        self.from = from.map(Vec::from);
+        self.to = to.map(Vec::from);
+        Ok(())
+    }
+
+    /// The value of the run a batch handed as [`Handed::Walked`], read now through the source
+    /// that walked it, which the kept merge holds until the next batch, into the merge's spare
+    /// buffer: whether it is hashed and its bytes, `None` for a deletion.
+    pub(crate) fn value(
+        &mut self,
+        source: usize,
+        walked: &file::raw::paged::Walked,
+    ) -> Result<Option<StorageBytes<Vec<u8>>>, StoreError> {
+        // reason: a batch hands walked runs only from a kept merge, which the next batch takes.
+        let merge = self.merge.as_mut().expect("the handed batch's merge");
+        let input = merge.inputs.get_mut(source).expect("a handed run's source is in the merge");
+        let Source::Keys(keys) = &mut input.source else {
+            unreachable!("a walked run's source walks Keys")
+        };
+        // reason: a handed run chose a version; its stored value is its native payload past the
+        // tag and length.
+        let (_, payload) = walked.chosen().expect("a handed run's version");
+        let mut value = mem::take(&mut merge.spare);
+        value.clear();
+        let Ok(()) = value.try_reserve_exact(payload.saturating_sub(5)) else {
+            return Err(StoreError::OutOfMemory);
+        };
+        valued();
+        match keys.pages.walked_value(walked, &mut value)? {
+            Some(hashed) => Ok(Some(StorageBytes { hashed, bytes: value })),
+            None => {
+                merge.spare = value;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Gives back a value this cursor handed out and its reader did not keep, for the next.
+    pub(crate) fn recycle(&mut self, value: Vec<u8>) {
+        if let Some(merge) = &mut self.merge {
+            merge.spare = value;
+        }
+    }
+
+    /// The next batch, its Keys winners handed as walked runs whose values [`Rows::value`] reads
+    /// when the key is handed out; for a State's cursor, whose merge is kept between batches.
+    pub(crate) fn handed(&mut self) -> Batch<Handed<R>> {
+        self.next_batch()
+    }
+
+    /// Tells the test that the first read captured its tables.
+    fn signal_capture(&mut self) {
+        if let Some(captured) = self.captured.first_mut().and_then(Option::take) {
+            captured.send(()).expect("the test awaits the capture");
+        }
+    }
+
+    fn next_batch<T: handout::Handout<R>>(&mut self) -> Batch<T> {
+        if self.ended {
+            return None;
+        }
+        let result = self.read(None);
+        batch(&mut self.ended, result, mem::take(&mut self.reads))
+    }
+
+    /// The tables a batch reads: a State's publication owns its tables and identities; a cursor
+    /// that escapes its call loads the current publication for each batch, which its lease keeps
+    /// serving its block.
+    fn tables(&self) -> Result<Arc<Committed>, StoreError> {
+        Ok(match &self.publication {
+            Some(publication) => arc_swap::Guard::into_inner(publication.at(self.block)?),
+            None => self.core.published.load_full(),
+        })
+    }
+
+    /// Moves the cursor past the last key a batch returned and doubles the next batch's rows.
+    fn resume_after<T: handout::Handout<R>>(
+        &mut self,
+        result: &Result<Option<Vec<T>>, StoreError>,
+    ) {
+        if let Ok(Some(output)) = result
+            && let Some(last) = output.last()
+        {
+            self.from = Bound::Excluded(Vec::from(last.key()));
+            self.rows = self.rows.saturating_mul(2).min(self.limit.rows);
+        }
+    }
+
+    fn read<T: handout::Handout<R>>(
+        &mut self,
+        active: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<Vec<T>>, StoreError> {
+        self.reads.clear();
+        crate::import::require_active(active)?;
+        let tables = self.tables()?;
+        let published = &*tables;
+        self.hold.check(&published.published, self.block)?;
+        self.signal_capture();
+        // reason: a publication's files and tables are immutable, so sources opened from the
+        // one still serving the block resume at their saved heads.
+        let mut resumed =
+            self.merge.take().filter(|merge| core::ptr::eq(Arc::as_ptr(&merge.tables), published));
+        let counters = self.reads.capacity() * READ_ROW_BYTES;
+        let (carried, spare) = carried(resumed.as_deref_mut());
+        let mut used = 0_usize;
+        batch_reserve(counters + carried, &mut used, &mut self.reserved, &mut self.admit)?;
+        let (mut inputs, boundary, opened) = match resumed {
+            Some(merge) => (merge.inputs, merge.boundary, None),
+            None => {
+                // reason: the inventory answers only a block before the drained one; at a
+                // later block the flat rows hold the entry, so a closing, which reads its
+                // range there while a reader may hold the inventory's preparation, never
+                // waits for it.
+                let (boundary, opened) =
+                    open_view(published, &self.entry, self.block, self.absent, &mut |bytes| {
+                        batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit)
+                    })?;
+                (Vec::new(), boundary, Some(opened))
+            }
+        };
+        #[expect(clippy::disallowed_methods, reason = "an unbounded cursor has no kept lower key")]
+        let from_bytes = bound_key(&self.from).map_or(0, <[u8]>::len);
+        let mut handed = 0_usize;
+        let frame = Frame {
+            provenance: self.provenance,
+            published,
+            entry: &self.entry,
+            block: self.block,
+            prefix: self.prefix.as_slice(),
+            from: &self.from,
+            to: self.to.as_ref().map(Vec::as_slice),
+            from_bytes,
+            chain: self.chain,
+            blocks_per_file: self.core.chain.blocks_per_file(),
+            boundary,
+            core: &self.core,
+            active,
+        };
+        let limit = Limit { rows: self.rows, bytes: self.limit.bytes };
+        let result = fill::<R, T>(
+            &frame,
+            &mut inputs,
+            opened.as_ref(),
+            &mut self.seen,
+            limit,
+            &mut |bytes| batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit),
+            &mut handed,
+        );
+        self.resume_after(&result);
+        measured(&mut inputs, &mut self.reads);
+        // reason: only a State's cursor keeps its sources between batches: the State holds
+        // the publication anyway, while a cursor that escapes its call (SQL) holds no
+        // publication between batches, as a read transaction lives exactly as long as its
+        // publication. An ended source stays: a run it handed reads its value through it.
+        if matches!(result, Ok(Some(_))) && self.publication.is_some() {
+            self.merge = Some(Box::new(Merge {
+                tables,
+                boundary,
+                inputs,
+                bytes: used - counters - handed,
+                spare,
+            }));
+        }
+        result
+    }
+}
+
+/// The bytes a resumed merge holds and the buffer its next handed value is read into.
+fn carried(resumed: Option<&mut Merge>) -> (usize, Vec<u8>) {
+    // reason: a merge opened afresh has no handed value to reuse.
+    match resumed {
+        Some(merge) => (merge.bytes, mem::take(&mut merge.spare)),
+        None => (0, Vec::new()),
+    }
+}
+
+/// What one batch reads its sources through: the cursor's bounds, the read view it settled and
+/// the boundary above which its sources merge.
+struct Frame<'frame> {
+    provenance: Provenance,
+    published: &'frame Committed,
+    /// The entry read.
+    entry: &'frame Entry,
+    /// The block read at.
+    block: u32,
+    /// The prefix every key read starts with.
+    prefix: &'frame [u8],
+    /// The cursor's lower bound.
+    from: &'frame Bound<Vec<u8>>,
+    /// The cursor's upper bound.
+    to: Bound<&'frame [u8]>,
+    /// The bytes of the lower bound's key, which each source opened from it admits.
+    from_bytes: usize,
+    /// The genesis hash, which names the files read.
+    chain: H256,
+    /// The blocks of one file range.
+    blocks_per_file: u32,
+    boundary: Option<u32>,
+    core: &'frame Core,
+    active: Option<&'frame dyn Fn() -> bool>,
+}
+
+/// The sources a batch's first read opens besides the entry's changes files: its snapshot file
+/// and whether the flat rows are a source.
+struct Opened<'catalogue> {
+    snapshot: Option<Catalogued<'catalogue>>,
+    flat: bool,
+}
+
+/// The boundary above which a batch's first read merges its sources, with the sources it opens;
+/// the bounds' bytes are admitted first.
+fn open_view<'published>(
+    published: &'published Committed,
+    entry: &Entry,
+    block: u32,
+    absent: Absent,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+) -> Result<(Option<u32>, Opened<'published>), StoreError> {
+    let entry_bytes = crate::availability::entry_bytes(entry)?;
+    let bound_bytes = entry_bytes.checked_mul(4).ok_or(StoreError::SizeOverflow)?;
+    reserve(bound_bytes)?;
+    let absent = absent.at(&published.published, entry, block);
+    let flat = flat_source(&published.published, block, absent);
+    let (boundary, snapshot) = if flat {
+        (Some(published.published.view.applied), None)
+    } else {
+        let sources = crate::state::kept::source(
+            &published.published,
+            &published.published.catalogue,
+            entry,
+            block,
+            absent,
+        );
+        (sources.boundary(), sources.snapshot())
+    };
+    require_boundary(boundary, block)?;
+    Ok((boundary, Opened { snapshot, flat }))
+}
+
+/// Merges a batch's sources and hands the rows they win, at most `limit`: the rows and the bytes
+/// of one batch. A batch that held any row admits its last key to the cursor's next bound.
+fn fill<'frame, R: StorageRow, T: handout::Handout<R>>(
+    frame: &Frame<'frame>,
+    inputs: &mut Vec<Input<'static>>,
+    opened: Option<&Opened<'frame>>,
+    seen: &mut Option<&mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send)>,
+    limit: Limit,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    handed: &mut usize,
+) -> Result<Option<Vec<T>>, StoreError> {
+    open_sources(frame, inputs, opened, seen, reserve)?;
+    for input in inputs.iter_mut() {
+        if input.head().is_none() && !input.ended {
+            input.advance::<R>(frame, reserve)?;
+        }
+    }
+    let output = drain::<R, T>(frame, inputs, limit, &mut *reserve, &mut *handed)?;
+    let Some(last) = output.last() else { return Ok(None) };
+    // reason: the cursor's bound replaces the last one; it is not the sources' carried
+    // workspace, so a later batch does not count it again.
+    reserve(last.key().len())?;
+    *handed += last.key().len();
+    merged(output.len());
+    Ok(Some(output))
+}
+
+/// Steps the source at the top of the heap to its next head and restores the heap.
+fn step<R: StorageRow>(
+    frame: &Frame<'_>,
+    heap: &mut Vec<usize>,
+    sources: &mut [Input<'static>],
+    index: usize,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let input = sources.get_mut(index).expect("a settled heap entry indexes an input");
+    input.advance::<R>(frame, reserve)?;
+    replace(heap, sources);
+    Ok(())
+}
+
+/// Pops the rows the merge hands from the heap of the sources that have a head.
+fn drain<R: StorageRow, T: handout::Handout<R>>(
+    frame: &Frame<'_>,
+    inputs: &mut [Input<'static>],
+    bounds: Limit,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    handed: &mut usize,
+) -> Result<Vec<T>, StoreError> {
+    let Limit { rows, bytes: limit } = bounds;
+    // reason: the rows a batch holds are admitted ahead in doubling steps, so a batch calls the
+    // admission once per doubling, not per row, and admits at most twice what it holds.
+    let (mut held, mut prepaid) = (0_usize, 0_usize);
+    let mut output = Vec::new();
+    let mut bytes = 0_usize;
+    reserve(inputs.len() * size_of::<usize>())?;
+    *handed += inputs.len() * size_of::<usize>();
+    let mut heap = Vec::new();
+    let Ok(()) = heap.try_reserve_exact(inputs.len()) else { return Err(StoreError::OutOfMemory) };
+    for (index, input) in inputs.iter().enumerate() {
+        if input.head().is_some() {
+            push(&mut heap, inputs, index);
+        }
+    }
+    while let Some(&first) = heap.first() {
+        let input = inputs.get_mut(first).expect("a heap entry indexes an input");
+        // reason: a fenced source opens once its first key is the least head; its fence orders
+        // it before every version of that key.
+        if matches!(input.source, Source::Fenced(_)) {
+            step::<R>(frame, &mut heap, inputs, first, reserve)?;
+            continue;
+        }
+        // reason: the heap holds exactly the sources that have a row.
+        let length = input.length::<R>().expect("a heap source holds a row");
+        if !output.is_empty() && bytes.saturating_add(length) > limit {
+            break;
+        }
+        let stop = output.len() + 1 >= rows || bytes.saturating_add(length) >= limit;
+        let row = T::take(input, first, reserve)?;
+        // reason: the row holds what its source walked, so it is admitted before that source
+        // walks its next head beside it.
+        let holds = 3 * size_of::<T>() + row.capacity(output.last());
+        if holds > prepaid {
+            let ahead = holds.max(held);
+            reserve(ahead)?;
+            *handed += ahead;
+            prepaid += ahead;
+        }
+        prepaid -= holds;
+        held += holds;
+        // reason: a stepped source replaces the top in place and sinks to its next head's place;
+        // one that ends, or a batch that stops, leaves the heap.
+        if stop {
+            pop(&mut heap, inputs);
+        } else {
+            step::<R>(frame, &mut heap, inputs, first, reserve)?;
+        }
+        // reason: the top orders the newest version of the least key first, so every other
+        // source at this key holds an older version; a source whose next head is back on top
+        // holds a later key, so no other source holds this one.
+        while let Some(&older) = heap.first()
+            && older != first
+            && heap_head(inputs, older).0 == row.key()
+        {
+            inputs.get_mut(older).expect("a heap entry indexes an input").release();
+            if stop {
+                pop(&mut heap, inputs);
+            } else {
+                step::<R>(frame, &mut heap, inputs, older, reserve)?;
+            }
+        }
+        crate::import::require_active(frame.active)?;
+        bytes = bytes.checked_add(row.bytes()).ok_or(StoreError::SizeOverflow)?;
+        output.push(row);
+        if output.len() >= rows || bytes >= limit {
+            break;
+        }
+    }
+    Ok(output)
+}
+
+/// One batch of a stream from its read, ending the stream on an error or after the last rows; an
+/// end that read something still hands out those reads.
+pub(crate) fn batch<T, Counted: Default + PartialEq>(
+    ended: &mut bool,
+    result: Result<Option<Vec<T>>, StoreError>,
+    reads: Counted,
+) -> Option<(Result<Vec<T>, StoreError>, Counted)> {
+    match result {
+        Ok(Some(rows)) => Some((Ok(rows), reads)),
+        Ok(None) => {
+            *ended = true;
+            if reads != Counted::default() { Some((Ok(Vec::new()), reads)) } else { None }
+        }
+        Err(error) => {
+            *ended = true;
+            Some((Err(error), reads))
+        }
+    }
+}
+
+/// Opens the sources a batch merges above the frame's boundary the first time it reads: the
+/// entry's flat rows where they are a source, its changes files and snapshot, and the
+/// generations and key indexes of the unapplied ranges.
+fn open_sources<'frame>(
+    frame: &Frame<'frame>,
+    inputs: &mut Vec<Input<'static>>,
+    opened: Option<&Opened<'frame>>,
+    seen: &mut Option<&mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send)>,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let Some(&Opened { snapshot, flat }) = opened else { return Ok(()) };
+    let from_bytes = frame.from_bytes;
+    if flat {
+        inputs.push(Input {
+            source: Source::Flat(flat_rows(
+                &frame.published.published.view,
+                frame.entry,
+                flat_snapshot(&frame.published.published, frame.entry, frame.block),
+                frame.prefix,
+                &frame.from.as_ref().map(Vec::as_slice),
+                &frame.to,
+                reserve,
+            )?),
+            ended: false,
+        });
+    }
+    open_files(frame, inputs, snapshot, from_bytes, seen, reserve)?;
+    open_held(frame, inputs, from_bytes, reserve)?;
+    open_indexed(frame, inputs, from_bytes, reserve)
+}
+
+/// Opens the entry's changes files and snapshot as sources, each from the bounds and one
+/// admission.
+fn open_files<'frame>(
+    frame: &Frame<'frame>,
+    inputs: &mut Vec<Input<'static>>,
+    snapshot: Option<Catalogued<'frame>>,
+    from_bytes: usize,
+    seen: &mut Option<&mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send)>,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let (entry, block, prefix) = (frame.entry, frame.block, frame.prefix);
+    let (from, to) = (frame.from, frame.to);
+    let (chain, blocks_per_file) = (frame.chain, frame.blocks_per_file);
+    let (published, boundary, active) = (frame.published, frame.boundary, frame.active);
+    files(
+        &published.published,
+        entry,
+        block,
+        snapshot,
+        boundary,
+        blocks_per_file,
+        |kind, first, record, lower, kept| {
+            crate::import::require_active(active)?;
+            // reason: the files an unapplied range's key index names are one source, through
+            // that index.
+            if crate::state::index::indexed(
+                &record.record().range,
+                published.published.view.applied,
+            ) && crate::state::index::covering(&published.published.indexes, first).is_some()
+            {
+                return Ok(());
+            }
+            reserve(3 * size_of::<Input<'static>>() + 3 * READ_ROW_BYTES)?;
+            if let Some(seen) = seen.as_mut() {
+                seen(record.record().file)?;
+            }
+            // reason: the source outlives this batch's borrow of the publication.
+            let held = record.held(&chain, kind).owned();
+            // reason: a changes file's range record keeps its region once its checked row does;
+            // a snapshot's is found through its directory.
+            let (region, opening) = match kept.map(|kept| (kept, kept.region())) {
+                Some((_, Some(region))) => (Arc::clone(region), file::raw::Reads::default()),
+                Some((kept, None)) => kept.find(&chain)?,
+                None => held.region()?,
+            };
+            let from_key = match from {
+                Bound::Unbounded => prefix,
+                Bound::Included(key) | Bound::Excluded(key) => key.as_slice(),
+            };
+            // reason: the kept fences tell, with no reader, whether the region holds a key in
+            // the cursor's bounds and whether its first key is after the cursor's bound.
+            let fenced = match region.index().get().map(file::raw::paged::PageIndex::fences) {
+                None => false,
+                Some(None) => return Ok(()),
+                Some(Some((first_key, last))) => {
+                    let past = match from {
+                        Bound::Excluded(_) => from_key >= last,
+                        Bound::Included(_) | Bound::Unbounded => from_key > last,
+                    };
+                    let beyond = match to {
+                        Bound::Included(to) => first_key > to,
+                        Bound::Excluded(to) => first_key >= to,
+                        Bound::Unbounded => false,
+                    } || (first_key > prefix && !first_key.starts_with(prefix));
+                    if past || beyond {
+                        return Ok(());
+                    }
+                    from_key < first_key
+                }
+            };
+            let source = if fenced {
+                Source::Fenced(Fenced { opening: Some((held, region, opening)), lower })
+            } else {
+                reserve(from_bytes.max(prefix.len()))?;
+                let start = match from {
+                    Bound::Unbounded => Bound::Included(Vec::from(prefix)),
+                    bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound.clone(),
+                };
+                Source::Keys(Keys::open(held, &region, opening, start, lower, &mut *reserve)?)
+            };
+            inputs.push(Input { source, ended: false });
+            Ok(())
+        },
+    )
+}
+
+/// Opens the captured generations of the unapplied ranges as sources.
+fn open_held(
+    frame: &Frame<'_>,
+    inputs: &mut Vec<Input<'static>>,
+    from_bytes: usize,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let (block, from) = (frame.block, frame.from);
+    let (published, boundary, active) = (frame.published, frame.boundary, frame.active);
+    for (_, range, source) in &published.sources {
+        crate::import::require_active(active)?;
+        if *range.start() > block || boundary.is_some_and(|at| *range.end() <= at) {
+            continue;
+        }
+        reserve(3 * size_of::<Input<'static>>() + from_bytes)?;
+        inputs.push(Input {
+            source: Source::Held(Held {
+                source: Arc::clone(source),
+                from: from.clone(),
+                head: None,
+                after: None,
+                capacity: 0,
+            }),
+            ended: false,
+        });
+    }
+    Ok(())
+}
+
+/// Opens the key indexes of the unapplied ranges as sources.
+fn open_indexed(
+    frame: &Frame<'_>,
+    inputs: &mut Vec<Input<'static>>,
+    from_bytes: usize,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let (entry, block) = (frame.entry, frame.block);
+    let (prefix, from) = (frame.prefix, frame.from);
+    let (published, boundary) = (frame.published, frame.boundary);
+    for (_, index) in published.published.indexes.range(..=block) {
+        if index.last().is_none_or(|last| boundary.is_some_and(|at| last <= at)) {
+            continue;
+        }
+        let Some(keys) = index.keys(entry) else { continue };
+        reserve(3 * size_of::<Input<'static>>() + from_bytes)?;
+        reserve(prefix.len())?;
+        let start = match from {
+            Bound::Unbounded => Bound::Included(Vec::from(prefix)),
+            bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound.clone(),
+        };
+        inputs.push(Input {
+            source: Source::Indexed(Indexed {
+                keys: keys.clone(),
+                from: start,
+                head: None,
+                reader: None,
+                workspace: 0,
+                capacity: 0,
+                reads: Reads::new(),
+            }),
+            ended: false,
+        });
+    }
+    Ok(())
+}
+
+/// Whether source `first`'s row merges before source `second`'s: the lesser key, then the newer
+/// version, then the later source, which is the one the catalogue lists over the earlier.
+fn before(inputs: &[Input<'_>], first: usize, second: usize) -> bool {
+    let (key, block) = heap_head(inputs, second);
+    precedes(inputs, first, key, block, second)
+}
+
+/// The head of source `index`, which the heap holds only while it has one.
+fn heap_head<'inputs>(inputs: &'inputs [Input<'_>], index: usize) -> (&'inputs [u8], u32) {
+    inputs.get(index).and_then(Input::head).expect("a heap entry is a source with a head")
+}
+
+/// Whether source `first`'s row merges before the head `key` at `block` of source `second`, as
+/// [`before`].
+fn precedes(inputs: &[Input<'_>], first: usize, key: &[u8], block: u32, second: usize) -> bool {
+    let left = heap_head(inputs, first);
+    // reason: a fenced source opens before any version of its first key is handed, so its own
+    // versions of that key merge with theirs; a version's block alone cannot order it first,
+    // since a version may be written at the last block a number holds.
+    match left.0.cmp(key) {
+        core::cmp::Ordering::Less => true,
+        core::cmp::Ordering::Greater => false,
+        core::cmp::Ordering::Equal => {
+            (fenced(inputs, first), left.1, first) > (fenced(inputs, second), block, second)
+        }
+    }
+}
+
+/// Whether source `index` is a fenced source, not yet opened.
+fn fenced(inputs: &[Input<'_>], index: usize) -> bool {
+    inputs.get(index).is_some_and(|input| matches!(input.source, Source::Fenced(_)))
+}
+
+/// Adds source `index` to the binary heap of sources ordered by `before`.
+fn push(heap: &mut Vec<usize>, inputs: &[Input<'_>], index: usize) {
+    heap.push(index);
+    let mut at = heap.len() - 1;
+    while at > 0 {
+        let parent = (at - 1) / 2;
+        let [below, above] = heap
+            .get_disjoint_mut([at, parent])
+            .expect("a heap position and its parent are two positions in the heap");
+        if !before(inputs, *below, *above) {
+            break;
+        }
+        mem::swap(below, above);
+        at = parent;
+    }
+}
+
+/// Removes the heap's first source; no other source's head is compared with its own.
+fn pop(heap: &mut Vec<usize>, inputs: &[Input<'_>]) {
+    let last = heap.pop().expect("a heap pops only while it holds a source");
+    if let Some(first) = heap.first_mut() {
+        *first = last;
+    }
+    sink(heap, inputs);
+}
+
+/// Restores the heap after its first source stepped: it sinks to its next head's place, or
+/// leaves the heap if it has none.
+fn replace(heap: &mut Vec<usize>, inputs: &[Input<'_>]) {
+    let first = heap.first().expect("a heap is restored only while it holds a source");
+    match inputs.get(*first).and_then(Input::head) {
+        Some((key, block)) => sunk(heap, inputs, key, block),
+        None => pop(heap, inputs),
+    }
+}
+
+/// Sinks the heap's first source below every source that merges before it.
+fn sink(heap: &mut [usize], inputs: &[Input<'_>]) {
+    if let Some(&first) = heap.first() {
+        let (key, block) = heap_head(inputs, first);
+        sunk(heap, inputs, key, block);
+    }
+}
+
+/// [`sink`] with the first source's head, `key` at `block`, read once.
+fn sunk(heap: &mut [usize], inputs: &[Input<'_>], key: &[u8], block: u32) {
+    let &sinking = heap.first().expect("a heap sinks only while it holds a source");
+    let mut at = 0;
+    loop {
+        let (left, right) = (2 * at + 1, 2 * at + 2);
+        let Some(&left_source) = heap.get(left) else { return };
+        let (least, least_source) = match heap.get(right) {
+            Some(&right_source) if before(inputs, right_source, left_source) => {
+                (right, right_source)
+            }
+            Some(_) | None => (left, left_source),
+        };
+        if !precedes(inputs, least_source, key, block, sinking) {
+            return;
+        }
+        let [here, below] = heap
+            .get_disjoint_mut([at, least])
+            .expect("a heap position and its child are two positions in the heap");
+        mem::swap(here, below);
+        at = least;
+    }
+}
+
+fn source_boundary(
+    published: &Published,
+    entry: &Entry,
+    block: u32,
+    absent: Option<u32>,
+) -> (bool, Option<u32>) {
+    let flat = crate::state::kept::flat_available(published, block);
+    let snapshot =
+        crate::state::kept::source(published, &published.catalogue, entry, block, absent)
+            .snapshot();
+    let boundary = (if flat { Some(published.view.applied) } else { None })
+        .or_else(|| snapshot.map(|catalogued| catalogued.key.1))
+        .into_iter()
+        .chain(absent)
+        .max();
+    (flat, boundary)
+}
+
+/// Charges `bytes` more to a batch that has used `used`, and reserves from `admit` what its use
+/// passes beyond `reserved`.
+fn batch_reserve(
+    bytes: usize,
+    used: &mut usize,
+    reserved: &mut usize,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<(), StoreError> {
+    *used = used.checked_add(bytes).ok_or(StoreError::SizeOverflow)?;
+    if *used > *reserved {
+        crate::finality::admission(admit, *used - *reserved)?;
+        *reserved = *used;
+    }
+    Ok(())
+}
+
+fn require_boundary(boundary: Option<u32>, block: u32) -> Result<(), StoreError> {
+    if boundary.is_none() {
+        return Err(StoreError::MissingHistory { block });
+    }
+    Ok(())
+}
+
+fn flat_rows(
+    tables: &crate::store::view::View,
+    entry: &Entry,
+    snapshot: Option<u32>,
+    prefix: &[u8],
+    from: &Bound<&[u8]>,
+    to: &Bound<&[u8]>,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+) -> Result<Flat, StoreError> {
+    let (from, to) = (*from, *to);
+    let child_bytes = match entry {
+        Entry::Child(child) => {
+            sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX.len() + child.len()
+        }
+        Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => 0,
+    };
+    reserve(3 * size_of::<Input<'static>>() + child_bytes)?;
+    let child = match entry {
+        Entry::Child(child) => Some(
+            [sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, child.as_ref()]
+                .concat(),
+        ),
+        Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => None,
+    };
+    let lower = match from {
+        Bound::Unbounded => Bound::Included(prefix),
+        bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound,
+    };
+    let sum = flat_bound_bytes(child.as_ref(), &lower)?
+        .checked_add(flat_bound_bytes(child.as_ref(), &to)?)
+        .and_then(|bytes| bytes.checked_mul(2));
+    reserve(sum.ok_or(StoreError::SizeOverflow)?)?;
+    let native = match child.as_ref() {
+        None => Either::Left(tables.state()?.range::<&[u8]>((lower, to))?),
+        Some(child) => Either::Right(tables.children()?.range((
+            lower.map(|key| (child.as_slice(), key)),
+            to.map(|key| (child.as_slice(), key)),
+        ))?),
+    };
+    Ok(Flat { child, capacity: 0, native, snapshot, head: None })
+}
+
+fn flat_snapshot(published: &Published, entry: &Entry, block: u32) -> Option<u32> {
+    crate::state::kept::source(published, &published.catalogue, entry, block, None)
+        .snapshot()
+        .map(|catalogued| catalogued.key.1)
+}
+
+/// The bytes redb holds for `bound` of a flat range: it serializes each variable tuple component
+/// with at most five length bytes, then copies its encoded bound.
+fn flat_bound_bytes(child: Option<&Vec<u8>>, bound: &Bound<&[u8]>) -> Result<usize, StoreError> {
+    match bound {
+        Bound::Unbounded => Ok(0),
+        Bound::Included(key) | Bound::Excluded(key) => match child {
+            None => Ok(key.len()),
+            Some(child) => {
+                let sum = key
+                    .len()
+                    .checked_add(child.len())
+                    .and_then(|bytes| bytes.checked_add(NATIVE_TUPLE_LENGTH_BYTES));
+                sum.ok_or(StoreError::SizeOverflow)
+            }
+        },
+    }
+}
+
+/// The files of `wanted` a scan at `block` merges above its boundary: its changes files after the
+/// boundary, from the range record by file range in catalogue order, then `snapshot`, its
+/// snapshot at the boundary where the boundary is one.
+fn files<'published>(
+    published: &'published Published,
+    wanted: &Entry,
+    block: u32,
+    snapshot: Option<Catalogued<'published>>,
+    boundary: Option<u32>,
+    blocks_per_file: u32,
+    mut receive: impl FnMut(
+        &'published Kind,
+        u32,
+        &'published crate::pin::Kept,
+        u32,
+        Option<&'published crate::pin::RangeFile>,
+    ) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let at = boundary.expect("state source boundary was checked");
+    // reason: a range's files hold only its blocks, so none before the boundary's range ends
+    // after the boundary.
+    for (_, entries) in published.ranges.range(at / blocks_per_file..=block / blocks_per_file) {
+        for file in entries.get(wanted).into_iter().flatten() {
+            let ((kind, from), record) = file.row();
+            if *from <= block && *record.record().range.blocks().end() > at {
+                receive(kind, *from, record, at.saturating_add(1), Some(file))?;
+            }
+        }
+    }
+    if let Some(Catalogued { key: (kind, from), held: record }) = snapshot {
+        receive(kind, *from, record, *from, None)?;
+    }
+    Ok(())
+}
+
+fn generation(range: &RangeInclusive<u32>, block: u32, boundary: Option<u32>) -> bool {
+    *range.start() <= block && boundary.is_none_or(|at| *range.end() > at)
+}
+
+impl Keys<'_> {
+    /// A Keys source over `region` of `pin`'s file, found with the reads `opening`, its walk
+    /// starting at `from` and serving the versions from block `lower`.
+    fn open(
+        pin: crate::pin::Pin<'static>,
+        region: &crate::pin::CheckedRegion,
+        opening: file::raw::Reads,
+        from: Bound<Vec<u8>>,
+        lower: u32,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<Keys<'static>, StoreError> {
+        let workspace = pin.region_bytes(region)?;
+        reserve(workspace)?;
+        let identity = pin.file();
+        let mut pages = pin.into_region(region, opening, workspace)?;
+        let next = pages.walk_from(&from.as_ref().map(Vec::as_slice))?;
+        Ok(Keys { identity, pages, next, bounds: None, from, lower, head: None, capacity: 0 })
+    }
+
+    /// Walks to the next run with a version this source serves.
+    fn advance(&mut self, frame: &Frame<'_>) -> Result<(), StoreError> {
+        let (entry, block) = (frame.entry, frame.block);
+        let (prefix, to) = (frame.prefix, frame.to);
+        let lower = self.lower;
+        self.head = loop {
+            let Some(at) = self.next else { break None };
+            // reason: a run with no version this source serves is passed without loading it,
+            // unless its key ends the walk; the walk reaches only keys at or after the prefix, so
+            // every key after one past the bounds is past them too.
+            let Some(walked) = self.pages.pass(
+                at,
+                file::raw::paged::Window { lower, block },
+                |key: &[u8]| past_bounds(key, prefix, &to),
+                &mut self.bounds,
+                frame.active,
+            )?
+            else {
+                self.next = None;
+                break None;
+            };
+            self.next = walked.next();
+            let key = walked.key();
+            if match &self.from {
+                Bound::Included(from) => key < from.as_slice(),
+                Bound::Excluded(from) => key <= from.as_slice(),
+                Bound::Unbounded => false,
+            } {
+                continue;
+            }
+            if !matches!(self.from, Bound::Unbounded) {
+                self.from = Bound::Unbounded;
+            }
+            if past_bounds(key, prefix, &to) {
+                self.next = None;
+                break None;
+            }
+            if matches!(entry, Entry::Main(wanted) if *wanted != Entry::of(key)) {
+                continue;
+            }
+            if walked.chosen().is_some_and(|(version, _)| version >= lower) {
+                break Some(walked);
+            }
+        };
+        if self.head.is_some() {
+            examined();
+        }
+        Ok(())
+    }
+
+    fn head(&self) -> Option<(&[u8], u32)> {
+        let walked = self.head.as_ref()?;
+        // reason: a Keys source's head is a run that chose a version.
+        let (block, _) = walked.chosen().expect("a Keys head has a chosen version");
+        Some((walked.key(), block))
+    }
+
+    fn length(&self) -> Option<usize> {
+        let walked = self.head.as_ref()?;
+        // reason: a Keys source's head is a run that chose a version.
+        let (_, payload) = walked.chosen().expect("a Keys head has a chosen version");
+        Some(walked.key().len() + payload)
+    }
+
+    fn take<R: StorageRow>(
+        &mut self,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<R, StoreError> {
+        // reason: the merge takes only a source that has a head.
+        let walked = self.head.take().expect("a merge source holds a row");
+        // reason: a Keys source's head is a run that chose a version.
+        let (_, payload) = walked.chosen().expect("a Keys head has a chosen version");
+        let required = walked
+            .key()
+            .len()
+            .checked_mul(3)
+            .and_then(|bytes| bytes.checked_add(payload))
+            .ok_or(StoreError::SizeOverflow)?;
+        grow(&mut self.capacity, required, reserve)?;
+        valued();
+        self.pages.walked_row(&walked, required)
+    }
+}
+
+impl Fenced {
+    /// The source's first key, ordered before every version of that key.
+    fn head(&self) -> Option<(&[u8], u32)> {
+        let (_, region, _) = self.opening.as_ref()?;
+        // reason: a region is fenced only once its PageIndex is kept with a row.
+        let (first, _) = region
+            .index()
+            .get()
+            .and_then(file::raw::paged::PageIndex::fences)
+            .expect("a fenced region holds its fences");
+        Some((first, u32::MAX))
+    }
+
+    /// Opens the source's Keys walk from its first key.
+    fn open(
+        &mut self,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<Keys<'static>, StoreError> {
+        // reason: a fenced source holds its opening until it opens, once.
+        let (held, region, reads) = self.opening.take().expect("a fenced source's opening");
+        Keys::open(held, &region, reads, Bound::Unbounded, self.lower, reserve)
+    }
+}
+
+impl Flat {
+    /// Steps to the next row in the prefix. A deleted row is absence at the drained block, as no
+    /// row is. A row is decoded once here and once more only if its key wins. `applied` is the
+    /// block an applied row is written at.
+    fn advance<R: StorageRow>(
+        &mut self,
+        entry: &Entry,
+        prefix: &[u8],
+        provenance: Provenance,
+        applied: u32,
+    ) -> Result<(), StoreError> {
+        let child = self.child.as_deref();
+        self.head = loop {
+            let row = match &mut self.native {
+                Either::Left(rows) => rows.next().transpose()?.map(Either::Left),
+                Either::Right(rows) => match rows.next().transpose()? {
+                    Some((key, row)) if Some(key.value().0) == child => {
+                        Some(Either::Right((key, row)))
+                    }
+                    Some(_) | None => None,
+                },
+            };
+            let Some(row) = row else { break None };
+            let value = flat_value(&row);
+            let Some(stored) = value.value else { continue };
+            let key = flat_key(&row);
+            if !key.starts_with(prefix)
+                || matches!(entry, Entry::Main(wanted) if *wanted != Entry::of(key))
+            {
+                break None;
+            }
+            // reason: a value-only row orders at the applied block, below every later indexed or
+            // generation write or deletion; only a block projection reads its write.
+            let written = match provenance {
+                Provenance::Reported => self.snapshot.into_iter().fold(value.block, u32::max),
+                Provenance::Applied => applied,
+            };
+            let length = key.len() + R::payload_bytes(Some(stored));
+            break Some((row, written, length));
+        };
+        if self.head.is_some() {
+            examined();
+        }
+        Ok(())
+    }
+
+    fn head(&self) -> Option<(&[u8], u32)> {
+        self.head.as_ref().map(|(row, written, _)| (flat_key(row), *written))
+    }
+
+    fn length(&self) -> Option<usize> {
+        self.head.as_ref().map(|(_, _, length)| *length)
+    }
+
+    fn take<R: StorageRow>(
+        &mut self,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<R, StoreError> {
+        // reason: the merge takes only a source that has a head.
+        let (row, written, _) = self.head.take().expect("a merge source holds a row");
+        let key = flat_key(&row);
+        // reason: a flat head is a present row, so a key projection decodes no value.
+        let stored = if R::VALUES { flat_value(&row).value } else { Some(StorageBytes::default()) };
+        let value = stored;
+        let required = key
+            .len()
+            .checked_mul(3)
+            .and_then(|bytes| bytes.checked_add(R::payload_bytes(value)))
+            .ok_or(StoreError::SizeOverflow)?;
+        grow(&mut self.capacity, required, reserve)?;
+        valued();
+        R::storage(key, written, value, required)
+    }
+}
+
+impl Held {
+    /// Steps to the next key that a version this source serves names.
+    fn advance(&mut self, frame: &Frame<'_>) -> Result<(), StoreError> {
+        let (entry, block) = (frame.entry, frame.block);
+        let (prefix, to) = (frame.prefix, frame.to);
+        let (child, _) = storage(entry, &[]);
+        self.head = loop {
+            crate::import::require_active(frame.active)?;
+            let lower = match &self.after {
+                Some((changes, item)) => Bound::Excluded(held_key(changes, *item)),
+                None => match &self.from {
+                    Bound::Unbounded => Bound::Included(prefix),
+                    bound @ (Bound::Included(_) | Bound::Excluded(_)) => {
+                        bound.as_ref().map(Vec::as_slice)
+                    }
+                },
+            };
+            let Some(crate::state::HeldNext { version: (changes, item), visible }) = self
+                .source
+                .next_key(child, &lower, block, |key: &[u8]| !past_bounds(key, prefix, &to))
+            else {
+                break None;
+            };
+            let key = held_key(&changes, item);
+            let served = visible
+                && frame.boundary.is_none_or(|at| changes.number() > at)
+                && !matches!(entry, Entry::Main(wanted) if *wanted != Entry::of(key));
+            if served {
+                break Some((changes, item));
+            }
+            self.after = Some((changes, item));
+        };
+        if self.head.is_some() {
+            examined();
+        }
+        Ok(())
+    }
+
+    fn head(&self) -> Option<(&[u8], u32)> {
+        self.head.as_ref().map(|(changes, item)| (held_key(changes, *item), changes.number()))
+    }
+
+    fn length<R: StorageRow>(&self) -> Option<usize> {
+        self.head.as_ref().map(|(changes, item)| {
+            held_key(changes, *item).len()
+                + R::payload_bytes(crate::generation::value(changes, *item))
+        })
+    }
+
+    /// Drops the head, which lost the merge; the walk resumes after its key.
+    fn release(&mut self) {
+        if let Some(head) = self.head.take() {
+            self.after = Some(head);
+        }
+    }
+
+    fn take<R: StorageRow>(
+        &mut self,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<R, StoreError> {
+        // reason: the merge takes only a source that has a head.
+        let (changes, item) = self.head.take().expect("a merge source holds a row");
+        let key = held_key(&changes, item);
+        let value = crate::generation::value(&changes, item);
+        let required = key
+            .len()
+            .checked_mul(3)
+            .and_then(|bytes| bytes.checked_add(R::payload_bytes(value)))
+            .ok_or(StoreError::SizeOverflow)?;
+        grow(&mut self.capacity, required, reserve)?;
+        valued();
+        let row = R::storage(key, changes.number(), value, required)?;
+        self.after = Some((changes, item));
+        Ok(row)
+    }
+}
+
+impl Indexed {
+    /// Steps to the next key whose latest version at or before the block this source serves,
+    /// read from the segment its place names.
+    fn advance(
+        &mut self,
+        frame: &Frame<'_>,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let (entry, block) = (frame.entry, frame.block);
+        let (prefix, to) = (frame.prefix, frame.to);
+        let boundary = frame.boundary;
+        self.head = loop {
+            crate::import::require_active(frame.active)?;
+            let Some((key, places)) = self
+                .keys
+                .range::<[u8], _>((self.from.as_ref().map(Vec::as_slice), Bound::Unbounded))
+                .next()
+            else {
+                break None;
+            };
+            if !key.starts_with(prefix)
+                || match to {
+                    Bound::Included(to) => **key > *to,
+                    Bound::Excluded(to) => **key >= *to,
+                    Bound::Unbounded => false,
+                }
+            {
+                break None;
+            }
+            grow(&mut self.capacity, key.len(), reserve)?;
+            // reason: the walk's last key replaces the bound in its own buffer.
+            match &mut self.from {
+                Bound::Excluded(last) => {
+                    // reason: the bound grows exactly to the key admitted above, never by the
+                    // vector's doubling.
+                    last.clear();
+                    let Ok(()) = last.try_reserve_exact(key.len()) else {
+                        return Err(StoreError::OutOfMemory);
+                    };
+                    last.extend_from_slice(key);
+                }
+                Bound::Included(_) | Bound::Unbounded => {
+                    self.from = Bound::Excluded(Vec::from(&**key));
+                }
+            }
+            let Some(place) = crate::state::index::latest(places, block)
+                .filter(|place| boundary.is_none_or(|at| place.last > at))
+            else {
+                continue;
+            };
+            if self.reader.as_ref().is_none_or(|(held, _, _)| *held != place.segment) {
+                let segment = (Kind::Storage(Storage::Changes(entry.clone())), place.segment);
+                let found = frame.published.published.catalogue.get_key_value(&segment);
+                let Some(((kind, _), kept)) = found else {
+                    return Err(StoreError::MissingSegment { block: place.segment });
+                };
+                if let Some((_, file, pages)) = self.reader.take() {
+                    add(&mut self.reads, &file, pages.reads(), reserve)?;
+                }
+                // reason: the source outlives this call's borrow of the publication, so its
+                // reader keeps a clone of the segment's identity.
+                let pin = kept.held(&frame.core.chain.genesis_hash(), kind).owned();
+                let bytes = pin.read_bytes()?;
+                grow(&mut self.workspace, bytes, reserve)?;
+                let file = pin.file();
+                self.reader = Some((place.segment, file, pin.into_raw(bytes)?));
+            }
+            // reason: opened above for this place's segment.
+            let (_, _, pages) = self.reader.as_mut().expect("the place's segment reader");
+            let chosen = match place.array {
+                Some(array) => pages.select_array(array, block)?,
+                None => pages.select_at(place.at, block)?,
+            };
+            let Some(chosen) =
+                chosen.filter(|chosen| boundary.is_none_or(|at| chosen.block() > at))
+            else {
+                continue;
+            };
+            break Some(chosen);
+        };
+        if self.head.is_some() {
+            examined();
+        }
+        Ok(())
+    }
+
+    fn head(&self) -> Option<(&[u8], u32)> {
+        let (Bound::Excluded(key), Some(selected)) = (&self.from, &self.head) else { return None };
+        Some((key.as_slice(), selected.block()))
+    }
+
+    fn length(&self) -> Option<usize> {
+        let (Bound::Excluded(key), Some(selected)) = (&self.from, &self.head) else { return None };
+        Some(key.len() + selected.payload())
+    }
+
+    fn take<R: StorageRow>(
+        &mut self,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<R, StoreError> {
+        // reason: the merge takes only a source that has a head, whose key is the walk's last
+        // and whose version is in the reader's segment.
+        let (Bound::Excluded(key), Some(selected), Some((_, _, pages))) =
+            (&self.from, self.head.take(), self.reader.as_mut())
+        else {
+            unreachable!("a merge source holds a row")
+        };
+        let required = key
+            .len()
+            .checked_mul(3)
+            .and_then(|bytes| bytes.checked_add(selected.payload()))
+            .ok_or(StoreError::SizeOverflow)?;
+        grow(&mut self.capacity, required, reserve)?;
+        valued();
+        pages.row(key, &selected, required)
+    }
+}
+
+impl Input<'_> {
+    /// Advances through the captured source, observing cancellation between pages and keys.
+    fn advance<R: StorageRow>(
+        &mut self,
+        frame: &Frame<'_>,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        crate::import::require_active(frame.active)?;
+        match &mut self.source {
+            Source::Flat(flat) => flat.advance::<R>(
+                frame.entry,
+                frame.prefix,
+                frame.provenance,
+                frame.published.published.view.applied,
+            )?,
+            Source::Held(held) => held.advance(frame)?,
+            Source::Keys(keys) => keys.advance(frame)?,
+            Source::Fenced(fenced) => {
+                let mut keys = fenced.open(reserve)?;
+                keys.advance(frame)?;
+                self.source = Source::Keys(keys);
+            }
+            Source::Indexed(indexed) => indexed.advance(frame, reserve)?,
+        }
+        self.ended = self.head().is_none();
+        Ok(())
+    }
+
+    /// The bytes the head's row counts: its key and native payload.
+    fn length<R: StorageRow>(&self) -> Option<usize> {
+        match &self.source {
+            Source::Flat(flat) => flat.length(),
+            Source::Held(held) => held.length::<R>(),
+            Source::Keys(keys) => keys.length(),
+            Source::Indexed(indexed) => indexed.length(),
+            Source::Fenced(_) => None,
+        }
+    }
+
+    /// The least key this source holds and its version's block, whose value is read only if the
+    /// key wins.
+    fn head(&self) -> Option<(&[u8], u32)> {
+        match &self.source {
+            Source::Flat(flat) => flat.head(),
+            Source::Held(held) => held.head(),
+            Source::Keys(keys) => keys.head(),
+            Source::Fenced(fenced) => fenced.head(),
+            Source::Indexed(indexed) => indexed.head(),
+        }
+    }
+
+    /// Drops this source's head, which lost the merge: no value is read for it.
+    fn release(&mut self) {
+        match &mut self.source {
+            Source::Flat(flat) => flat.head = None,
+            Source::Held(held) => held.release(),
+            Source::Keys(keys) => keys.head = None,
+            Source::Indexed(indexed) => indexed.head = None,
+            Source::Fenced(_) => {}
+        }
+    }
+
+    /// The row of the key this source won the merge with, its value read now.
+    fn take<R: StorageRow>(
+        &mut self,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<R, StoreError> {
+        match &mut self.source {
+            Source::Flat(flat) => flat.take(reserve),
+            Source::Held(held) => held.take(reserve),
+            Source::Keys(keys) => keys.take(reserve),
+            Source::Indexed(indexed) => indexed.take(reserve),
+            // reason: the merge opens a fenced source before its first key can win.
+            Source::Fenced(_) => unreachable!("a merge takes an opened source"),
+        }
+    }
+}
+
+/// Admits the bytes a source's row needs beyond the `capacity` it already holds.
+fn grow(
+    capacity: &mut usize,
+    required: usize,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    if required > *capacity {
+        reserve(required - *capacity)?;
+        *capacity = required;
+    }
+    Ok(())
+}
+
+/// Whether `key` is outside the keys under `prefix` and up to `to`.
+fn past_bounds(key: &[u8], prefix: &[u8], to: &Bound<&[u8]>) -> bool {
+    !key.starts_with(prefix)
+        || match *to {
+            Bound::Included(to) => key > to,
+            Bound::Excluded(to) => key >= to,
+            Bound::Unbounded => false,
+        }
+}
+
+/// Adds a released reader's counters to `reads`, its file's row admitted once.
+fn add(
+    reads: &mut Reads,
+    file: &crate::File,
+    read: &file::Reads,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let row = match reads.iter().position(|row| row.file == *file) {
+        Some(row) => row,
+        None => {
+            reserve(3 * READ_ROW_BYTES)?;
+            reads.push(FileReads { file: *file, bytes: 0, payloads: 0, metadata: 0, cached: 0 });
+            reads.len() - 1
+        }
+    };
+    let FileReads { file: _, bytes, payloads, metadata: _, cached } =
+        reads.get_mut(row).expect("a counter row was found or pushed");
+    *bytes += read.requested_bytes;
+    *payloads += read.unit_decodes;
+    *cached += read.cache_hits;
+    Ok(())
+}
+
+fn bound_key(bound: &Bound<Vec<u8>>) -> Option<&[u8]> {
+    match bound {
+        Bound::Included(key) | Bound::Excluded(key) => Some(key),
+        Bound::Unbounded => None,
+    }
+}
+
+fn envelope<'point>(entry: &'point Entry, key: &'point [u8]) -> KeyRef<'point> {
+    let (child, key) = storage(entry, key);
+    KeyRef::Storage { child, key }
+}
+
+/// The key of a generation's storage row.
+fn held_key(changes: &crate::changes::Changes, item: u32) -> &[u8] {
+    match crate::generation::key(changes, item) {
+        KeyRef::Storage { child: _, key } => key,
+        // reason: the held index's storage walk yields storage rows only.
+        KeyRef::Merkle(_) => unreachable!("a generation's storage row"),
+    }
+}
+
+fn storage<'point>(
+    entry: &'point Entry,
+    key: &'point [u8],
+) -> (Option<&'point [u8]>, &'point [u8]) {
+    match entry {
+        Entry::Main(_) => (None, key),
+        Entry::Child(child) => (Some(child.as_ref()), key),
+        // reason: History::point_rows and point_row admit only main and child storage entries.
+        Entry::Extrinsics | Entry::Index(_) => {
+            unreachable!("point rows constructor accepts storage entries")
+        }
+    }
+}
+
+impl<R: StorageRow + handout::Handout<R>> Iterator for Rows<'_, R> {
+    type Item = (Result<Vec<R>, StoreError>, Reads);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_batch()
+    }
+}
+
+/// What a batch holds per key it returns, out of the module's scope so a row's own methods stay
+/// unambiguous.
+pub(crate) mod handout;
+
+/// A cursor's next batch and the reads it made, `None` once it ended.
+pub(crate) type Batch<T> = Option<(Result<Vec<T>, StoreError>, Reads)>;
+
+/// Per-file read counters: the file, bytes read, payload decodes and metadata frame decodes.
+pub(crate) type Reads = Vec<FileReads>;
+
+/// The bytes one counter row of [`Reads`] takes.
+const READ_ROW_BYTES: usize = size_of::<FileReads>();
+
+/// The source [`select`] chose for a key's version.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a selection is returned once and taken apart at once; boxing its reader would allocate on every file read"
+)]
+pub(crate) enum Selected<'catalogue, 'selection> {
+    /// A held file of the catalogue, the block of the version it serves and, for a changes file,
+    /// the reader that read the key's Keys entry there, with the version it chose.
+    File { source: Catalogued<'catalogue>, written: u32, keys: Option<Reader<'catalogue>> },
+    /// The key's flat row, whose value or deletion answers, and the block it reports.
+    Flat { row: FlatRow, written: u32 },
+    /// A file a reader's selection holds, the block of the version it serves and, for a changes
+    /// file, the version its open reader chose.
+    Held {
+        opened: &'selection mut crate::state::kept::Opened,
+        written: u32,
+        chosen: Option<file::raw::paged::Selected>,
+    },
+}
+
+/// A flat row a read got.
+pub(crate) type FlatRow = redb::AccessGuard<'static, crate::state::flat::Row<'static>>;
+
+/// A catalogue entry: a file's identity and its held file.
+#[derive(Clone, Copy)]
+pub(crate) struct Catalogued<'catalogue> {
+    /// The file's identity: its kind and first block.
+    pub key: &'catalogue (Kind, u32),
+    /// The held file.
+    pub held: &'catalogue crate::pin::Kept,
+}
+
+/// A changes file's reader and the version a key index chose in it.
+pub(crate) struct Reader<'file> {
+    /// The file's pages.
+    pub pages: file::raw::paged::Pages<'file>,
+    /// The version the key index chose, none where it holds no version of the key.
+    pub chosen: Option<file::raw::paged::Selected>,
+}
+
+/// The source serving `key`'s latest version at or before `block`: the greatest version the key
+/// indexes of `published`'s unapplied ranges hold, newest range first; else the key's flat row,
+/// whose value answers where its block is not after `block`, and whose ranges otherwise name the
+/// closed range whose changes files hold the version; unless the entry's snapshot at or before
+/// `block` is newer. A snapshot serves its own point as the version (SHUKUZO 3.7). `None` is
+/// absence. A version an index or a row names above the boundary whose file is not held refuses,
+/// since such a file is held until it drops. `admit` admits each Keys reader with its counter
+/// record, and its run, before either is allocated; `stats` receives the counters of each Keys
+/// reader selection drops as it drops it, and the returned reader keeps its own. The selected file
+/// borrows its record from `catalogue`, a publication's or a clone outliving it. A reader's
+/// `selection`, where it gives one, supplies the entry's sources and keeps the readers of the
+/// closed ranges' changes files it opens for the entry's later keys, which read each without
+/// opening it again; the selected file is then one it holds.
+pub(crate) fn select<'catalogue, 'selection, 'reads>(
+    lookup: &Lookup<'_, 'catalogue>,
+    point: &EntryKey<'_>,
+    block: u32,
+    absent: Option<u32>,
+    admit: &mut shukuzo_core::memory::Charge,
+    stats: impl Into<Option<&'reads mut Reads>>,
+    mut selection: Option<&'selection mut crate::state::kept::Selection>,
+) -> Result<Option<Selected<'catalogue, 'selection>>, StoreError> {
+    let Lookup { core, tables, catalogue, ranges, indexes, blocks_per_file } = *lookup;
+    let entry = point.entry;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the caller passes a reader's counters or none, and `Into` is the bound that accepts both"
+    )]
+    let mut stats = stats.into();
+    crate::finality::admission(admit, 2 * entry.encoded_size())?;
+    let (boundary, snapshot, catalogued) = match selection.as_deref() {
+        Some(selection) => (selection.boundary(), selection.snapshot(), None),
+        None => {
+            let sources =
+                crate::state::kept::source(&tables.published, catalogue, entry, block, absent);
+            let catalogued = sources.snapshot();
+            (sources.boundary(), catalogued.map(|catalogued| catalogued.key.1), catalogued)
+        }
+    };
+    let mut reading = Reading {
+        core,
+        tables,
+        catalogue,
+        ranges,
+        indexes,
+        point: *point,
+        block,
+        absent,
+        blocks_per_file,
+        admit,
+        boundary,
+        snapshot,
+        catalogued,
+    };
+    // A boundary at or after the block serves the point before any recorded version can.
+    if boundary.is_some_and(|at| at >= block) {
+        return Ok(reading.selected(selection));
+    }
+    let by_indexes = reading.by_indexes(&mut selection, &mut stats)?;
+    let below = match by_indexes {
+        ControlFlow::Break(answer) => return Ok(answer),
+        ControlFlow::Continue(below) => below,
+    };
+    let by_range = reading.by_closed_range(&mut selection, &mut stats, below)?;
+    let (last, before) = match by_range {
+        ControlFlow::Break(answer) => return Ok(answer),
+        ControlFlow::Continue(walked) => walked,
+    };
+    reading.by_flat(selection, &mut stats, below, last, before)
+}
+
+/// What a [`select`] looks a version up in: the store, a publication's tables, the catalogue,
+/// file ranges and key indexes it reads, and the blocks of one file range.
+#[derive(Clone, Copy)]
+pub(crate) struct Lookup<'lookup, 'catalogue> {
+    /// The store's core.
+    pub core: &'lookup Core,
+    /// The publication's tables.
+    pub tables: &'lookup Committed,
+    /// The catalogue the selected file borrows its record from.
+    pub catalogue: &'catalogue crate::store::Catalogue,
+    /// The changes files of each file range.
+    pub ranges: &'catalogue crate::store::Ranges,
+    /// The key indexes of the unapplied ranges.
+    pub indexes: &'lookup crate::state::index::Indexes,
+    /// The blocks of one file range.
+    pub blocks_per_file: u32,
+}
+
+/// A key of an entry, which a point read reads.
+#[derive(Clone, Copy)]
+pub(crate) struct EntryKey<'key> {
+    /// The entry holding the key.
+    pub entry: &'key Entry,
+    /// The key read.
+    pub key: &'key [u8],
+}
+
+/// A key and the block a point reads it at.
+#[derive(Clone, Copy)]
+struct KeyAt<'key> {
+    /// The key read.
+    key: &'key [u8],
+    /// The block read at.
+    block: u32,
+}
+
+/// What one [`select`] reads through: the point, the publication's tables and the entry's
+/// boundary, snapshot and snapshot file.
+struct Reading<'reading, 'catalogue> {
+    core: &'reading Core,
+    tables: &'reading Committed,
+    catalogue: &'catalogue crate::store::Catalogue,
+    ranges: &'catalogue crate::store::Ranges,
+    indexes: &'reading crate::state::index::Indexes,
+    point: EntryKey<'reading>,
+    block: u32,
+    absent: Option<u32>,
+    blocks_per_file: u32,
+    admit: &'reading mut shukuzo_core::memory::Charge,
+    boundary: Option<u32>,
+    snapshot: Option<u32>,
+    catalogued: Option<Catalogued<'catalogue>>,
+}
+
+/// How a step of the walk below the block ends: the version that answers, or the last range left
+/// and the block below it, where the walk goes on.
+type Continued<'catalogue, 'selection> =
+    ControlFlow<Option<Selected<'catalogue, 'selection>>, (Option<u32>, u32)>;
+
+impl<'catalogue> Reading<'_, 'catalogue> {
+    /// The snapshot, which serves the point where no recorded version after it does.
+    fn selected<'selection>(
+        &self,
+        reader: Option<&'selection mut crate::state::kept::Selection>,
+    ) -> Option<Selected<'catalogue, 'selection>> {
+        match reader {
+            Some(reader) => reader.snapshot_file().map(|(from, file)| Selected::Held {
+                opened: file,
+                written: from,
+                chosen: None,
+            }),
+            None => self.catalogued.map(|source| Selected::File {
+                source,
+                written: source.key.1,
+                keys: None,
+            }),
+        }
+    }
+
+    /// The version a held changes file holds, unless it is at or below the boundary, whose
+    /// snapshot then serves it.
+    fn held_version<'selection>(
+        &self,
+        current: Option<&'selection mut crate::state::kept::Selection>,
+        at: usize,
+        index: usize,
+        version: file::raw::paged::Selected,
+    ) -> Option<Selected<'catalogue, 'selection>> {
+        if self.boundary.is_some_and(|bound| version.block() <= bound) {
+            return self.selected(current);
+        }
+        current.map(|opened| Selected::Held {
+            opened: opened.file(at, index),
+            written: version.block(),
+            chosen: Some(version),
+        })
+    }
+
+    // reason: a selection keeps its changes files' readers open, so a later key reads each again
+    // without opening it, choosing the version as `ranged` does.
+    fn open_version(
+        &self,
+        opened_files: &mut crate::state::kept::Selection,
+        range: u32,
+        below: u32,
+        tally: &mut Option<&mut Reads>,
+    ) -> Result<Option<(usize, usize, file::raw::paged::Selected)>, StoreError> {
+        let EntryKey { entry, key } = self.point;
+        crate::state::kept::reads::record(|counts| counts.range_probes += 1);
+        let (at, files) = opened_files.files(self.ranges, entry, range)?;
+        let mut chosen: Option<(usize, file::raw::paged::Selected)> = None;
+        for (index, opened) in files.iter_mut().enumerate().rev() {
+            let ((_, from), kept) = opened.row();
+            if *from > below
+                || chosen.as_ref().is_some_and(|(_, version)| {
+                    *kept.record().range.blocks().end() <= version.block()
+                })
+            {
+                continue;
+            }
+            crate::state::kept::reads::record(|counts| counts.file_candidates += 1);
+            let file = kept.record().file;
+            let Some((_, reader)) = opened.open_if(self.core, |region, reads| {
+                reader_wanted(region, key, &file, reads, tally)
+            })?
+            else {
+                continue;
+            };
+            let found = reader.select(key, below);
+            counted(tally, &file, &mem::take(reader.reads_mut()))?;
+            if let Some(version) = found?
+                && chosen.as_ref().is_none_or(|(_, held)| version.block() > held.block())
+            {
+                chosen = Some((index, version));
+            }
+        }
+        Ok(chosen.map(|(index, version)| (at, index, version)))
+    }
+
+    /// The unapplied ranges' key indexes hold every version above the closed ranges: the newest
+    /// range with a place at or before the block holds the latest version. Where none answers,
+    /// the walk goes on below the block the indexes cover.
+    fn by_indexes<'selection>(
+        &mut self,
+        selection: &mut Option<&'selection mut crate::state::kept::Selection>,
+        stats: &mut Option<&mut Reads>,
+    ) -> Result<ControlFlow<Option<Selected<'catalogue, 'selection>>, u32>, StoreError> {
+        let EntryKey { entry, key } = self.point;
+        let (block, boundary, blocks_per_file) = (self.block, self.boundary, self.blocks_per_file);
+        let mut below = block;
+        // reason: an index is keyed by its file range's first block, so the ranges from the block's
+        // down to the first index's are found by number; a block before the first index has none.
+        let lowest = self.indexes.first().map(|(first, _)| *first);
+        let mut next = Some(block / blocks_per_file * blocks_per_file)
+            .filter(|first| lowest.is_some_and(|lowest| lowest <= *first));
+        while let Some(first) = next {
+            index_stepped();
+            next = first
+                .checked_sub(blocks_per_file)
+                .filter(|lower| lowest.is_some_and(|lowest| lowest <= *lower));
+            let Some(index) = self.indexes.get(&first) else {
+                // reason: a range between two indexes may hold none; the next lower index follows.
+                next = self.indexes.range(..first).next_back().map(|(first, _)| *first);
+                continue;
+            };
+            if boundary.is_some_and(|at| index.blocks().1 <= at) {
+                break;
+            }
+            let Some(place) = index.place(entry, key, block) else {
+                let Some(before) = first.checked_sub(1) else {
+                    return Ok(ControlFlow::Break(self.selected(selection.take())));
+                };
+                below = before;
+                continue;
+            };
+            if let Some(held) = selection.as_deref_mut() {
+                let (range, file, chosen) =
+                    self.held_place(held, first / blocks_per_file, place, stats)?;
+                if boundary.is_some_and(|at| chosen.block() <= at) {
+                    return Ok(ControlFlow::Break(self.selected(selection.take())));
+                }
+                return Ok(ControlFlow::Break(selection.take().map(|opened| Selected::Held {
+                    opened: opened.file(range, file),
+                    written: chosen.block(),
+                    chosen: Some(chosen),
+                })));
+            }
+            let (source, written, reader) =
+                indexed(self.core, self.catalogue, entry, block, place, self.admit)?;
+            if boundary.is_some_and(|at| written <= at) {
+                counted(stats, &source.held.record().file, reader.pages.reads())?;
+                return Ok(ControlFlow::Break(self.selected(selection.take())));
+            }
+            return Ok(ControlFlow::Break(Some(Selected::File {
+                source,
+                written,
+                keys: Some(reader),
+            })));
+        }
+        Ok(ControlFlow::Continue(below))
+    }
+
+    /// A closed range's Keys hold its versions, so the block's range is read before the row when
+    /// no index holds it: a version there at or before the block answers, and a miss leaves the
+    /// earlier ranges. A range before it is applied, so its row answers first. The walk of the
+    /// indexes leaves `below` at the block only where no index covers it: the greatest index at
+    /// or before the block either ends before it or moved `below` before its first block. Where
+    /// none answers, the walk goes on with the last range left and the block below it.
+    fn by_closed_range<'selection>(
+        &mut self,
+        selection: &mut Option<&'selection mut crate::state::kept::Selection>,
+        stats: &mut Option<&mut Reads>,
+        below: u32,
+    ) -> Result<Continued<'catalogue, 'selection>, StoreError> {
+        let range = below / self.blocks_per_file;
+        if below != self.block {
+            return Ok(ControlFlow::Continue((Some(range), below)));
+        }
+        let found = match selection.as_deref_mut() {
+            Some(selection) => self.open_version(selection, range, below, stats)?.map(Either::Left),
+            None => ranged(self.core, self.ranges, &self.point, range, below, self.admit, stats)?
+                .map(Either::Right),
+        };
+        match found {
+            Some(Either::Left((at, index, version))) => {
+                let held = self.held_version(selection.take(), at, index, version);
+                return Ok(ControlFlow::Break(held));
+            }
+            Some(Either::Right((source, written, reader))) => {
+                let fallback = self.selected(None);
+                return chosen(source, written, reader, self.boundary, fallback, stats)
+                    .map(ControlFlow::Break);
+            }
+            None => {}
+        }
+        let before = (range * self.blocks_per_file).saturating_sub(1);
+        Ok(ControlFlow::Continue((range.checked_sub(1), before)))
+    }
+
+    /// The version the flat row names: its own where it is not after the block, else the
+    /// greatest range at or before `last` that the key was written in, unless that range holds
+    /// only later ones, when the range before it does.
+    fn by_flat<'selection>(
+        &mut self,
+        mut selection: Option<&'selection mut crate::state::kept::Selection>,
+        stats: &mut Option<&mut Reads>,
+        unindexed: u32,
+        last: Option<u32>,
+        below: u32,
+    ) -> Result<Option<Selected<'catalogue, 'selection>>, StoreError> {
+        let EntryKey { entry, key } = self.point;
+        let (block, boundary, blocks_per_file) = (self.block, self.boundary, self.blocks_per_file);
+        let row = match selection.as_deref_mut() {
+            Some(selection) => selection.flat(self.tables, entry, key, self.admit)?,
+            None => flat(self.tables, &self.point, self.admit)?,
+        };
+        let Some(row) = row else {
+            // reason: the imported state and every kept block give the keys they hold a row; only a
+            // starting state below the blocks validation has not reached holds keys without one.
+            let starting = self
+                .tables
+                .published
+                .unvalidated
+                .as_ref()
+                .is_some_and(|unvalidated| unindexed < *unvalidated.start());
+            return Ok(self.selected(selection).filter(|_| starting));
+        };
+        let held = row.value();
+        if held.block <= block {
+            // reason: an inventory proving the entry empty after the row's write serves the point;
+            // a snapshot at or after a deletion holds the key's absence, which needs no read.
+            if self.absent.is_some_and(|at| at > held.block) {
+                return Ok(self.selected(selection));
+            }
+            if held.value.is_none() && boundary.is_some_and(|at| at >= held.block) {
+                return Ok(None);
+            }
+            let written = self.snapshot.into_iter().fold(held.block, u32::max);
+            return Ok(Some(Selected::Flat { row, written }));
+        }
+        let mut range = last.and_then(|last| held.latest(last));
+        while let Some(at) = range {
+            if boundary.is_some_and(|bound| bound / blocks_per_file > at) {
+                return Ok(self.selected(selection));
+            }
+            let found = match selection.as_deref_mut() {
+                Some(selection) => {
+                    self.open_version(selection, at, below, stats)?.map(Either::Left)
+                }
+                None => ranged(self.core, self.ranges, &self.point, at, below, self.admit, stats)?
+                    .map(Either::Right),
+            };
+            match found {
+                Some(Either::Left((opened, index, version))) => {
+                    return Ok(self.held_version(selection, opened, index, version));
+                }
+                Some(Either::Right((source, written, reader))) => {
+                    let fallback = self.selected(None);
+                    return chosen(source, written, reader, boundary, fallback, stats);
+                }
+                None => {}
+            }
+            if u64::from(at + 1) * u64::from(blocks_per_file) <= u64::from(below) + 1 {
+                // reason: a range whose every block is at or before `below` holds the version the
+                // row names it for; pruning drops a range's files below its snapshot, which the
+                // boundary names.
+                if boundary.is_some_and(|bound| bound >= at * blocks_per_file) {
+                    return Ok(self.selected(selection));
+                }
+                return Err(StoreError::MissingVersion { block: at });
+            }
+            range = at.checked_sub(1).and_then(|before| held.latest(before));
+        }
+        Ok(self.selected(selection))
+    }
+
+    /// The version a key index's `place` names, read through the reader `selection` holds open
+    /// for its segment in file range `range`: the file range, the file's position in it and the
+    /// version.
+    fn held_place(
+        &self,
+        selection: &mut crate::state::kept::Selection,
+        range: u32,
+        place: &crate::state::index::KeyLocation,
+        stats: &mut Option<&mut Reads>,
+    ) -> Result<(usize, usize, file::raw::paged::Selected), StoreError> {
+        let (range, files) = selection.files(self.ranges, self.point.entry, range)?;
+        let found = files.binary_search_by_key(&place.segment, |file| file.row().0.1);
+        let Ok(file) = found else {
+            return Err(StoreError::MissingSegment { block: place.segment });
+        };
+        crate::state::kept::reads::record(|counts| {
+            counts.file_candidates += 1;
+            counts.positioned += 1;
+        });
+        let opened = files.get_mut(file).expect("a searched segment is among the files");
+        let identity = opened.row().1.record().file;
+        let (_, reader) = opened.open(self.core)?;
+        let chosen = indexed_version(reader, place, self.block);
+        let recorded = counted(stats, &identity, &mem::take(reader.reads_mut()));
+        let chosen = chosen?;
+        recorded?;
+        Ok((range, file, chosen))
+    }
+}
+
+/// The version a changes file holds, unless it is at or below the boundary, whose snapshot then
+/// serves it, `selected`; the dropped reader's counters go to `stats`.
+fn chosen<'catalogue, 'selection>(
+    source: Catalogued<'catalogue>,
+    written: u32,
+    reader: Reader<'catalogue>,
+    boundary: Option<u32>,
+    selected: Option<Selected<'catalogue, 'selection>>,
+    stats: &mut Option<&mut Reads>,
+) -> Result<Option<Selected<'catalogue, 'selection>>, StoreError> {
+    if boundary.is_some_and(|bound| written <= bound) {
+        counted(stats, &source.held.record().file, reader.pages.reads())?;
+        return Ok(selected);
+    }
+    Ok(Some(Selected::File { source, written, keys: Some(reader) }))
+}
+
+/// The flat row of `key` in `entry`, admitting a child entry's prefixed storage key first.
+pub(crate) fn flat(
+    tables: &Committed,
+    point: &EntryKey<'_>,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<Option<FlatRow>, StoreError> {
+    let EntryKey { entry, key } = *point;
+    crate::state::kept::reads::record(|counts| counts.flat_probes += 1);
+    crate::history::point_got();
+    match entry {
+        Entry::Main(_) => Ok(tables.state()?.get(key)?),
+        Entry::Child(child) => {
+            crate::finality::admission(
+                admit,
+                child.len() + sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX.len(),
+            )?;
+            let child =
+                [sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, child.as_ref()]
+                    .concat();
+            Ok(tables.children()?.get((child.as_slice(), key))?)
+        }
+        // reason: History::point_row admits only main and child storage entries.
+        Entry::Extrinsics | Entry::Index(_) => {
+            unreachable!("point rows constructor accepts storage entries")
+        }
+    }
+}
+
+/// The changes files of `entry` starting in file range `range`, oldest first.
+pub(crate) fn sources<'ranges>(
+    ranges: &'ranges crate::store::Ranges,
+    entry: &Entry,
+    range: u32,
+) -> &'ranges [Arc<crate::pin::RangeFile>] {
+    // reason: a range holds a record only for the entries it holds a changes file of.
+    match ranges.get(&range).and_then(|entries| entries.get(entry)) {
+        Some(files) => files,
+        None => &[],
+    }
+}
+
+/// The greatest version of `key` at or before `block` that the changes files of `entry` starting
+/// in file range `range` hold, with its file and the Keys reader that chose it. Files overlap
+/// only within one range, so a file starting earlier is read only where its blocks pass the
+/// version a later one holds. A file whose kept fences place the key on no page is passed with
+/// no reader. `admit` admits each reader's workspace with its counter record; `stats` receives
+/// the counters of each reader dropped.
+fn ranged<'ranges>(
+    core: &Core,
+    ranges: &'ranges crate::store::Ranges,
+    point: &EntryKey<'_>,
+    range: u32,
+    block: u32,
+    admit: &mut shukuzo_core::memory::Charge,
+    stats: &mut Option<&mut Reads>,
+) -> Result<Option<(Catalogued<'ranges>, u32, Reader<'ranges>)>, StoreError> {
+    let EntryKey { entry, key } = *point;
+    crate::state::kept::reads::record(|counts| counts.range_probes += 1);
+    let mut chosen: Option<(Catalogued<'ranges>, u32, Reader<'ranges>)> = None;
+    for file in sources(ranges, entry, range).iter().rev() {
+        let (identity @ (kind, from), kept) = file.row();
+        let source = Catalogued { key: identity, held: kept };
+        if *from > block
+            || chosen
+                .as_ref()
+                .is_some_and(|(_, version, _)| *kept.record().range.blocks().end() <= *version)
+        {
+            continue;
+        }
+        crate::state::kept::reads::record(|counts| counts.file_candidates += 1);
+        let read = (|| {
+            let found;
+            let (region, opening) = match file.region() {
+                Some(region) => (&**region, file::raw::Reads::default()),
+                None => {
+                    found = file.find(&core.chain.genesis_hash())?;
+                    (&*found.0, found.1)
+                }
+            };
+            if region.excludes(key) {
+                crate::state::kept::reads::record(|counts| counts.fence_exclusions += 1);
+                return Ok(None);
+            }
+            let pin = kept.held(&core.chain.genesis_hash(), kind);
+            let bytes = pin.region_bytes(region)?;
+            let sum = bytes.checked_add(READ_ROW_BYTES);
+            let retained = sum.ok_or(StoreError::SizeOverflow)?;
+            crate::finality::admission(admit, retained)?;
+            let mut reader = pin.into_region(region, opening, bytes)?;
+            crate::state::kept::reads::record(|counts| counts.reader_opens += 1);
+            let selected = reader.select(key, block);
+            Ok::<_, StoreError>(Some((reader, selected)))
+        })();
+        let (reader, found) = match read {
+            Ok(Some(read)) => read,
+            Ok(None) => continue,
+            Err(error) => return Err(dropped(error, chosen, stats)),
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(error) => {
+                let error = failing(error, reader, &mut |closing| {
+                    counted(stats, &kept.record().file, closing.reads())
+                });
+                return Err(dropped(error, chosen, stats));
+            }
+        };
+        match found {
+            Some(version) if chosen.as_ref().is_none_or(|(_, held, _)| version.block() > *held) => {
+                let written = version.block();
+                let reader = Reader { pages: reader, chosen: Some(version) };
+                if let Some((Catalogued { key: _, held }, _, Reader { pages: reader, chosen: _ })) =
+                    chosen.replace((source, written, reader))
+                {
+                    counted(stats, &held.record().file, reader.reads())?;
+                }
+            }
+            _ => counted(stats, &kept.record().file, reader.reads())?,
+        }
+    }
+    Ok(chosen)
+}
+
+/// `error`, once `carried` is discarded.
+fn failing<R>(
+    error: StoreError,
+    carried: R,
+    discard: &mut impl FnMut(R) -> Result<(), StoreError>,
+) -> StoreError {
+    if let Err(refused) = discard(carried) {
+        // reason: the failure names the lookup's cause; a refused record of what it carried
+        // follows from it.
+        drop(refused);
+    }
+    error
+}
+
+/// `error` once the reader of the version `chosen` holds is dropped with its counters recorded.
+fn dropped(
+    error: StoreError,
+    chosen: Option<(Catalogued<'_>, u32, Reader<'_>)>,
+    stats: &mut Option<&mut Reads>,
+) -> StoreError {
+    match chosen {
+        Some((Catalogued { key: _, held }, _, Reader { pages: reader, chosen: _ })) => {
+            failing(error, reader, &mut |closing| {
+                counted(stats, &held.record().file, closing.reads())
+            })
+        }
+        None => error,
+    }
+}
+
+/// The version at or before `block` of `key` at a key index's `place`, read from its segment: an
+/// array's page alone, or the entry's Keys page. `admit` admits the reader's workspace with its
+/// counter record before either is allocated.
+fn indexed<'catalogue>(
+    core: &Core,
+    catalogue: &'catalogue crate::store::Catalogue,
+    entry: &Entry,
+    block: u32,
+    place: &crate::state::index::KeyLocation,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<(Catalogued<'catalogue>, u32, Reader<'catalogue>), StoreError> {
+    let segment = (Kind::Storage(Storage::Changes(entry.clone())), place.segment);
+    let found = catalogue.get_key_value(&segment);
+    let Some((identity @ (kind, _), kept)) = found else {
+        return Err(StoreError::MissingSegment { block: place.segment });
+    };
+    let source = Catalogued { key: identity, held: kept };
+    crate::state::kept::reads::record(|counts| {
+        counts.file_candidates += 1;
+        counts.positioned += 1;
+    });
+    let pin = kept.held(&core.chain.genesis_hash(), kind);
+    let bytes = pin.read_bytes()?;
+    let sum = bytes.checked_add(READ_ROW_BYTES);
+    let retained = sum.ok_or(StoreError::SizeOverflow)?;
+    crate::finality::admission(admit, retained)?;
+    let mut reader = pin.into_raw(bytes)?;
+    crate::state::kept::reads::record(|counts| counts.reader_opens += 1);
+    let chosen = indexed_version(&mut reader, place, block)?;
+    Ok((source, chosen.block(), Reader { pages: reader, chosen: Some(chosen) }))
+}
+
+/// Whether a reader opens for `key` in `region`, which it does not where the region's kept fences
+/// place the key on no page; the reads that found the region are then counted.
+fn reader_wanted(
+    region: &crate::pin::CheckedRegion,
+    key: &[u8],
+    file: &crate::File,
+    reads: &mut file::raw::Reads,
+    stats: &mut Option<&mut Reads>,
+) -> Result<bool, StoreError> {
+    if !region.excludes(key) {
+        return Ok(true);
+    }
+    crate::state::kept::reads::record(|counts| counts.fence_exclusions += 1);
+    counted(stats, file, &mem::take(reads))?;
+    Ok(false)
+}
+
+fn indexed_version(
+    reader: &mut file::raw::paged::Pages<'_>,
+    place: &crate::state::index::KeyLocation,
+    block: u32,
+) -> Result<file::raw::paged::Selected, StoreError> {
+    let chosen = match place.array {
+        Some(array) => reader.select_array(array, block)?,
+        None => reader.select_at(place.at, block)?,
+    };
+    let Some(chosen) = chosen else {
+        return Err(StoreError::MissingVersion { block: place.first });
+    };
+    Ok(chosen)
+}
+
+/// Records the counters of a reader a point read used, whose record the reader's own admission
+/// admitted.
+fn counted(
+    stats: &mut Option<&mut Reads>,
+    file: &crate::File,
+    reads: &file::Reads,
+) -> Result<(), StoreError> {
+    crate::state::kept::reads::record(|counts| {
+        counts.requested_bytes += reads.requested_bytes;
+        counts.unit_decodes += reads.unit_decodes;
+        counts.cache_hits += reads.cache_hits;
+    });
+    let Some(stats) = stats else {
+        native_read(reads);
+        return Ok(());
+    };
+    let Ok(()) = stats.try_reserve_exact(1) else { return Err(StoreError::OutOfMemory) };
+    stats.push(FileReads {
+        file: *file,
+        bytes: reads.requested_bytes,
+        payloads: reads.unit_decodes,
+        metadata: 0,
+        cached: reads.cache_hits,
+    });
+    Ok(())
+}
+
+/// `key`'s version `value`, a deletion as its tombstone, reported at `written`, admitted before
+/// it is copied.
+fn flat_row(
+    key: &[u8],
+    written: u32,
+    value: Option<&StorageBytes<&[u8]>>,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<file::Row, StoreError> {
+    let value = value.copied();
+    let bytes = file::raw::storage_bytes(key, value.as_ref())?;
+    let charged = bytes.checked_add(size_of::<file::Row>()).ok_or(StoreError::SizeOverflow)?;
+    crate::finality::admission(admit, charged)?;
+    file::raw::storage(key, written, value, bytes)
+}
+
+/// Whether the flat rows are the source of an entry's values at `block`: the flat state is
+/// available there and no inventory proves the entry empty after the applied block. The point
+/// read and the scan choose their source by this one rule, so they give one answer for each key
+/// at each block; above the applied block the open ranges' key indexes and the generations hold
+/// the later versions, and a snapshot below it never replaces the rows, which may hold changes
+/// no catalogued file does.
+fn flat_source(published: &Published, block: u32, absent: Option<u32>) -> bool {
+    crate::state::kept::flat_available(published, block)
+        && absent.is_none_or(|at| at <= published.view.applied)
+}
+
+/// Exact logical point in the supplied immutable source view.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one exact point borrows its capture, block, provenance and admission"
+)]
+pub(crate) fn exact_in(
+    core: &Arc<Core>,
+    published: Arc<Committed>,
+    chain: &H256,
+    entry: &Entry,
+    key: &[u8],
+    block: u32,
+    proof: Absent,
+    provenance: Provenance,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> (Result<Option<file::Row>, StoreError>, Reads) {
+    let mut stats = Vec::new();
+    let result = (|| {
+        let facts = &published.published;
+        let absent = proof.at(facts, entry, block);
+        let point = EntryKey { entry, key };
+        if let Some(row) = crate::state::kept::generation_write(
+            &published,
+            block,
+            &storage(entry, key),
+            absent,
+            |written, value| flat_row(key, written, value.as_ref(), admit),
+        )? {
+            return Ok(Some(row));
+        }
+        if crate::state::kept::flat_available(facts, block)
+            && absent.is_some_and(|at| at > facts.drained)
+        {
+            return Ok(None);
+        }
+        if flat_source(facts, block, absent)
+            && !crate::state::index::holds(&facts.indexes, entry, key, block)
+        {
+            return flat_answer(&published, &point, block, provenance, admit);
+        }
+        select_files(
+            core,
+            chain,
+            arc_swap::Guard::from_inner(published),
+            &point,
+            block,
+            absent,
+            proof,
+            admit,
+            &mut stats,
+            None,
+        )
+    })();
+    (result, stats)
+}
+
+/// The row the flat tables answer a point with, reported at the block that wrote it or, for a
+/// value-only read, at the applied block.
+fn flat_answer(
+    published: &Committed,
+    point: &EntryKey<'_>,
+    block: u32,
+    provenance: Provenance,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<Option<file::Row>, StoreError> {
+    let EntryKey { entry, key } = *point;
+    let Some(flat) = flat(published, point, admit)? else { return Ok(None) };
+    let flat = flat.value();
+    // reason: a snapshot after the applied range reports the key's version as a read at its own
+    // block does.
+    let snapshot = crate::state::kept::source(
+        &published.published,
+        &published.published.catalogue,
+        entry,
+        block,
+        None,
+    )
+    .snapshot()
+    .map(|catalogued| catalogued.key.1);
+    // reason: a snapshot at or after a deletion holds the key's absence.
+    if flat.value.is_none() && snapshot.is_some_and(|at| at >= flat.block) {
+        return Ok(None);
+    }
+    let reported = snapshot.into_iter().fold(flat.block, u32::max);
+    // reason: a value-only read never reads `block`, left at the flat state's applied block; a
+    // statement selecting `block` reads the row's write.
+    let written = match provenance {
+        Provenance::Reported => reported,
+        Provenance::Applied => published.published.view.applied,
+    };
+    flat_row(key, written, flat.value.as_ref(), admit).map(Some)
+}
+
+/// Counts a value read for the tests.
+fn valued() {
+    cfg_select! {
+        test => tests::VALUED.set(tests::VALUED.get() + 1),
+        _ => {}
+    }
+}
+
+/// Counts a row a merge source yielded for the tests.
+fn examined() {
+    cfg_select! {
+        test => tests::EXAMINED.set(tests::EXAMINED.get() + 1),
+        _ => {}
+    }
+}
+
+/// Counts `rows` rows a batch returned for the tests.
+fn merged(rows: usize) {
+    cfg_select! {
+        test => tests::MERGED.set(tests::MERGED.get() + rows),
+        _ => {
+            let _ = rows;
+        }
+    }
+}
+
+/// Counts a step down the key indexes for the tests.
+fn index_stepped() {
+    cfg_select! {
+        test => tests::INDEX_STEPS.set(tests::INDEX_STEPS.get() + 1),
+        _ => {}
+    }
+}
+
+/// Adds the bytes, decodes and hits of a read to the tests' tally of native reads.
+fn native_read(reads: &file::Reads) {
+    cfg_select! {
+        test => {
+            let previous = crate::state::kept::tests::NATIVE_READS.get();
+            crate::state::kept::tests::NATIVE_READS.set((
+                previous.0 + reads.requested_bytes,
+                previous.1 + reads.unit_decodes,
+                previous.2,
+                previous.3 + reads.cache_hits,
+            ));
+        }
+        _ => {
+            let _ = reads;
+        }
+    }
+}
+
+/// Runs the test's hook once a file is selected, after the publication is released and before
+/// the file is read.
+fn detach(selected: Option<&Selected<'_, '_>>) {
+    cfg_select! {
+        test => {
+            if matches!(selected, Some(Selected::File { source: _, written: _, keys: _ }))
+                && let Some(detached) = tests::DETACHED.with_borrow_mut(Option::take)
+            {
+                detached();
+            }
+        }
+        _ => {
+            let _ = selected;
+        }
+    }
+}
+
+/// The version of `key` at or before `at` that the files of `published` hold, read from its file,
+/// or `flat`'s bytes with that version's block where the flat tables hold the value at `block`.
+/// A State reads through the publication and selections it owns. A per-call reader keeps the
+/// catalogue and ranges only for its call, releasing the publication after selection. `stats`
+/// collects per-file counters where the caller returns them; a value read collects none.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one historical point borrows its block facts, absence proof, import and a reader's held selection"
+)]
+pub(crate) fn select_files<'reads>(
+    core: &Core,
+    chain: &H256,
+    loaded: arc_swap::Guard<Arc<Committed>>,
+    point: &EntryKey<'_>,
+    block: u32,
+    absent: Option<u32>,
+    proof: Absent,
+    admit: &mut shukuzo_core::memory::Charge,
+    stats: impl Into<Option<&'reads mut Reads>>,
+    selection: Option<&mut crate::state::kept::Selection>,
+) -> Result<Option<file::Row>, StoreError> {
+    let EntryKey { entry, key } = *point;
+    let blocks_per_file = core.chain.blocks_per_file();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the caller passes a reader's counters or none, and `Into` is the bound that accepts both"
+    )]
+    let mut stats = stats.into();
+    let published: &Committed = &loaded;
+    if let Some(selection) = selection {
+        let snapshot = selection.snapshot();
+        let lookup = Lookup {
+            core,
+            tables: published,
+            catalogue: &published.published.catalogue,
+            ranges: &published.published.ranges,
+            indexes: &published.published.indexes,
+            blocks_per_file,
+        };
+        let selected =
+            select(&lookup, point, block, absent, admit, stats.as_deref_mut(), Some(selection))?;
+        if selected.is_none() && matches!(proof, Absent::Baseline) {
+            let boundary = (if crate::state::kept::flat_available(&published.published, block) {
+                Some(published.published.view.applied)
+            } else {
+                None
+            })
+            .or(snapshot)
+            .into_iter()
+            .chain(absent)
+            .max();
+            require_boundary(boundary, block)?;
+        }
+        return selected_file(core, chain, &KeyAt { key, block }, selected, admit, &mut stats);
+    }
+    let (catalogue, ranges) =
+        (published.published.catalogue.clone(), published.published.ranges.clone());
+    let lookup = Lookup {
+        core,
+        tables: published,
+        catalogue: &catalogue,
+        ranges: &ranges,
+        indexes: &published.published.indexes,
+        blocks_per_file,
+    };
+    let selected = select(&lookup, point, block, absent, admit, stats.as_deref_mut(), None)?;
+    if selected.is_none() && matches!(proof, Absent::Baseline) {
+        require_boundary(source_boundary(&published.published, entry, block, absent).1, block)?;
+    }
+    // reason: the selected file borrows the catalogue or ranges this call keeps.
+    drop(loaded);
+    detach(selected.as_ref());
+    selected_file(core, chain, &KeyAt { key, block }, selected, admit, &mut stats)
+}
+
+/// The kind of file that answers a point read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answering {
+    /// A snapshot, whose missing key is absence.
+    Snapshot,
+    /// A changes file that history names.
+    Changes,
+}
+
+impl Answering {
+    /// How a file of `kind` answers a point read.
+    const fn of(kind: &Kind) -> Self {
+        if matches!(kind, Kind::Storage(Storage::Snapshot(_))) {
+            Self::Snapshot
+        } else {
+            Self::Changes
+        }
+    }
+}
+
+/// Reads the chosen version without acquiring another publication or selecting another file.
+fn selected_file(
+    core: &Core,
+    chain: &H256,
+    point: &KeyAt<'_>,
+    selected: Option<Selected<'_, '_>>,
+    admit: &mut shukuzo_core::memory::Charge,
+    stats: &mut Option<&mut Reads>,
+) -> Result<Option<file::Row>, StoreError> {
+    let key = point.key;
+    let length = key.len();
+    let (Catalogued { key: (kind, _), held: record }, written, keys) = match selected {
+        Some(Selected::File { source, written, keys }) => (source, written, keys),
+        Some(Selected::Flat { row, written }) => {
+            crate::state::kept::reads::record(|counts| counts.flat_answers += 1);
+            return flat_row(key, written, row.value().value.as_ref(), admit).map(Some);
+        }
+        Some(Selected::Held { opened, written, chosen }) => {
+            return read_held(core, opened, written, chosen, point, admit, stats);
+        }
+        None => {
+            crate::state::kept::reads::record(|counts| counts.absent_answers += 1);
+            return Ok(None);
+        }
+    };
+    let answering = Answering::of(kind);
+    crate::state::kept::reads::record(|counts| match answering {
+        Answering::Snapshot => counts.snapshot_answers += 1,
+        Answering::Changes => counts.changes_answers += 1,
+    });
+    let file = record.record().file;
+    // A recorded changes file's point continues on the reader that read its Keys run, whose
+    // workspace and counter record selection admitted. Each reader's admission includes its
+    // record, so every exit after it records what the point read.
+    let (mut reader, chosen) = match keys {
+        Some(Reader { pages: reader, chosen }) => match crate::finality::admission(admit, length) {
+            Ok(()) => (reader, chosen),
+            Err(error) => {
+                return Err(failing(error, reader, &mut |closing: file::raw::paged::Pages<'_>| {
+                    counted(stats, &file, closing.reads())
+                }));
+            }
+        },
+        None => {
+            let pin = record.held(chain, kind);
+            let found = pin.region()?;
+            let bytes = pin.region_bytes(&found.0)?;
+            let sum = bytes.checked_add(length).and_then(|bytes| bytes.checked_add(READ_ROW_BYTES));
+            let retained = sum.ok_or(StoreError::SizeOverflow)?;
+            crate::finality::admission(admit, retained)?;
+            let reader = pin.into_region(&found.0, found.1, bytes)?;
+            crate::state::kept::reads::record(|counts| counts.reader_opens += 1);
+            (reader, None)
+        }
+    };
+    let result = read_version(&mut reader, chosen, answering, written, point, admit);
+    let recorded = counted(stats, &file, reader.reads());
+    result.and_then(|row| recorded.map(|()| row))
+}
+
+/// Reads the version `chosen` in a file a selection holds, through the reader that file opens.
+fn read_held(
+    core: &Core,
+    opened: &mut crate::state::kept::Opened,
+    written: u32,
+    chosen: Option<file::raw::paged::Selected>,
+    point: &KeyAt<'_>,
+    admit: &mut shukuzo_core::memory::Charge,
+    stats: &mut Option<&mut Reads>,
+) -> Result<Option<file::Row>, StoreError> {
+    let ((kind, _), kept) = opened.row();
+    let (answering, file) = (Answering::of(kind), kept.record().file);
+    crate::state::kept::reads::record(|counts| match answering {
+        Answering::Snapshot => counts.snapshot_answers += 1,
+        Answering::Changes => counts.changes_answers += 1,
+    });
+    // reason: a snapshot's first read opens its reader here, admitting its workspace.
+    let (_, reader) = opened.open(core)?;
+    crate::finality::admission(admit, point.key.len())?;
+    let result = read_version(reader, chosen, answering, written, point, admit);
+    let recorded = counted(stats, &file, &mem::take(reader.reads_mut()));
+    result.and_then(|row| recorded.map(|()| row))
+}
+
+/// The row of `key` at `written` that `reader`, the file `answering` names, holds, admitted
+/// before it is read. A changes file that history names holds that version at or before the
+/// query; anything else is a disagreement between history and the file, never absence (a
+/// snapshot's missing key is absence).
+fn read_version(
+    reader: &mut file::raw::paged::Pages<'_>,
+    chosen: Option<file::raw::paged::Selected>,
+    answering: Answering,
+    written: u32,
+    point: &KeyAt<'_>,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<Option<file::Row>, StoreError> {
+    let KeyAt { key, block } = *point;
+    let found = match chosen {
+        Some(chosen) => Some(chosen),
+        None => reader.select(key, block)?,
+    };
+    let found_block = found.as_ref().map(file::raw::paged::Selected::block);
+    if answering == Answering::Changes && found_block != Some(written) {
+        return Err(StoreError::RecordMismatch);
+    }
+    let Some(selected) = found else { return Ok(None) };
+    let sum = key.len().checked_add(selected.payload());
+    let bytes = sum.ok_or(StoreError::SizeOverflow)?;
+    crate::finality::admission(admit, bytes)?;
+    reader.row(key, &selected, bytes).map(Some)
+}
+
+/// The same bounded point merge with a caller-borrowed admission owner for one synchronous batch,
+/// read through `publication`, the one its caller reads: an execution's own holds its waiting
+/// records, which no installed publication names.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the synchronous batch borrows its logical bounds and admission and returns separate read counters"
+)]
+pub(crate) fn read(
+    publication: Arc<crate::state::kept::Publication>,
+    chain: &H256,
+    entry: &Entry,
+    hold: crate::store::Hold,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: Limit,
+    absent: Absent,
+    provenance: Provenance,
+    admit: &mut shukuzo_core::memory::Charge,
+    seen: &mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send),
+    active: Option<&dyn Fn() -> bool>,
+) -> (Result<Option<Vec<file::Row>>, StoreError>, Reads) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an unpositioned synchronous read has no cursor key to keep"
+    )]
+    let after_bytes = after.map_or(0, <[u8]>::len);
+    let mut workspace = admit.split(0);
+    if let Err(error) = crate::finality::admission(
+        &mut workspace,
+        entry.encoded_size() + prefix.len() + after_bytes,
+    ) {
+        return (Err(error), Vec::new());
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an unpositioned synchronous read starts with an unbounded lower key"
+    )]
+    let from = after.map_or(Bound::Unbounded, |key| Bound::Excluded(Vec::from(key)));
+    let core = Arc::clone(publication.core());
+    let block = hold.block();
+    let mut rows = Rows {
+        core,
+        chain: *chain,
+        entry: entry.clone(),
+        block,
+        prefix: Vec::from(prefix),
+        from,
+        to: Bound::Unbounded,
+        limit,
+        rows: limit.rows,
+        absent,
+        provenance,
+        admit: workspace,
+        reserved: 0,
+        ended: false,
+        reads: Vec::new(),
+        seen: Some(seen),
+        publication: Some(publication),
+        captured: [const { None }; capture_signals()],
+        merge: None,
+        hold,
+        handed: core::marker::PhantomData,
+    };
+    let page = rows.read(active);
+    let mut charge = mem::take(&mut rows.admit);
+    let reads = mem::take(&mut rows.reads);
+    drop(rows);
+    let mut held = reads.capacity() * READ_ROW_BYTES;
+    if let Ok(Some(batch)) = &page {
+        held += batch.capacity() * size_of::<file::Row>();
+        held += batch.iter().map(file::Row::capacity).sum::<usize>();
+    }
+    if let Err(error) = charge.resize(held) {
+        return (Err(StoreError::from(error)), Vec::new());
+    }
+    admit.absorb(charge);
+    (page, reads)
+}
+
+/// Moves each source's read counters since the last batch into `output`, one row per file.
+fn measured(inputs: &mut [Input<'_>], output: &mut Reads) {
+    for input in inputs {
+        match &mut input.source {
+            Source::Indexed(indexed) => {
+                for FileReads { file, bytes, payloads, metadata, cached } in
+                    mem::take(&mut indexed.reads)
+                {
+                    count(output, &file, &[bytes, payloads, metadata, cached]);
+                }
+                if let Some((_, file, pages)) = &mut indexed.reader {
+                    count_taken(output, file, pages.reads_mut());
+                }
+            }
+            Source::Keys(keys) => count_taken(output, &keys.identity, keys.pages.reads_mut()),
+            Source::Flat(_) | Source::Held(_) | Source::Fenced(_) => {}
+        }
+    }
+}
+
+/// The counters a row of [`Reads`] holds beside its file: bytes, payload decodes, metadata
+/// decodes and cache hits.
+const COUNTERS: usize = 4;
+
+/// Adds `counters`, the bytes, payload decodes, metadata decodes and cache hits, to the row of
+/// `file` in `output`.
+fn count(output: &mut Reads, file: &crate::File, counters: &[u64; COUNTERS]) {
+    let &[bytes, payloads, metadata, cached] = counters;
+    match output.iter_mut().find(|row| row.file == *file) {
+        Some(row) => {
+            row.bytes += bytes;
+            row.payloads += payloads;
+            row.metadata += metadata;
+            row.cached += cached;
+        }
+        None => output.push(FileReads { file: *file, bytes, payloads, metadata, cached }),
+    }
+}
+
+/// Adds the counters `read` holds to the row of `file` in `output`, leaving `read` empty.
+fn count_taken(output: &mut Reads, file: &crate::File, read: &mut file::Reads) {
+    let read = mem::take(read);
+    count(output, file, &[read.requested_bytes, read.unit_decodes, 0, read.cache_hits]);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    /// Exact logical point: select the version from history, then decode only its payload. At the
+    /// flat state's block or later, the key's flat row answers with the block that wrote it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one synchronous point borrows its block facts, absence proof, provenance choice and import"
+    )]
+    pub(crate) fn exact(
+        core: &Arc<Core>,
+        chain: &H256,
+        entry: &Entry,
+        key: &[u8],
+        block: u32,
+        hold: &crate::store::Hold,
+        proof: Absent,
+        provenance: Provenance,
+        admit: &mut shukuzo_core::memory::Charge,
+    ) -> (Result<Option<file::Row>, StoreError>, Reads) {
+        let published = core.published.load_full();
+        if let Err(error) = hold.check(&published.published, block) {
+            return (Err(error), Vec::new());
+        }
+        exact_in(core, published, chain, entry, key, block, proof, provenance, admit)
+    }
+
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use frame_decode::storage;
+
+    use super::*;
+
+    impl<R: StorageRow> Rows<'_, R> {
+        pub(crate) fn with_capture(mut self, captured: std::sync::mpsc::SyncSender<()>) -> Self {
+            *self.captured.first_mut().unwrap() = Some(captured);
+            self
+        }
+    }
+
+    thread_local! {
+        /// Runs on a per-call reader once it has released its publication and kept the catalogue
+        /// its selected file borrows, so a test can install publications there.
+        #[expect(
+            clippy::disallowed_types,
+            reason = "a one-shot hook on the reading thread; no other thread reads it"
+        )]
+        pub(crate) static DETACHED: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { core::cell::RefCell::new(None) };
+        /// Rows the merge returned in batches on this thread.
+        #[expect(
+            clippy::disallowed_types,
+            reason = "a test counter on the reading thread; no other thread reads it"
+        )]
+        pub(crate) static MERGED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        /// File ranges the walk down the unapplied ranges' key indexes visited on this thread.
+        #[expect(
+            clippy::disallowed_types,
+            reason = "a test counter on the reading thread; no other thread reads it"
+        )]
+        pub(crate) static INDEX_STEPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        /// Rows the merge's sources yielded on this thread, each a key some source holds.
+        #[expect(
+            clippy::disallowed_types,
+            reason = "a test counter on the reading thread; no other thread reads it"
+        )]
+        pub(crate) static EXAMINED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        /// Values the merge read on this thread, whether or not their key won.
+        #[expect(
+            clippy::disallowed_types,
+            reason = "a test counter on the reading thread; no other thread reads it"
+        )]
+        pub(crate) static VALUED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    /// Commits the flat rows `write` holds to the state database and gives `published` its view.
+    fn commit_rows(store: &crate::Store, write: redb::WriteTransaction, published: &mut Published) {
+        crate::sync::commit(write, &store.core().state_writes).unwrap();
+        published.view = Arc::new(crate::store::view::View::new(&store.core().state).unwrap());
+    }
+
+    fn commit_files(store: &crate::Store, write: redb::WriteTransaction, published: Published) {
+        {
+            let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
+            files.retain(|_, _| false).unwrap();
+            for (key, record) in published.catalogue.iter() {
+                let _ = files.insert(key, record.record()).unwrap();
+            }
+        }
+        store.commit_flushed(write, published).unwrap();
+    }
+
+    #[test]
+    fn passing_irrelevant_pages_observes_cancellation_between_pages() {
+        use crate::file::raw::paged::tests::reader::PASS_PAGES;
+
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let prefix = [0x5E; 32];
+        let value = [7; 64];
+        let rows = (0..5_000_u32)
+            .map(|index| {
+                let key = [prefix.as_slice(), &index.to_be_bytes()].concat();
+                file::raw::storage(&key, 100, Some(StorageBytes::inline(&value)), 1024).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let (file, descriptor, _) =
+            file::raw::paged::tests::written(&rows, file::Domain { first: 100, last: 105 });
+        assert!(descriptor.counts.pages > 3);
+        let pages = file::raw::paged::tests::open(&file, &descriptor);
+        let identity = crate::File::import(&mut b"cancelled page walk".as_slice()).unwrap();
+        let mut input = Input {
+            source: Source::Keys(Keys {
+                identity,
+                pages,
+                next: Some(file::raw::paged::At { page: 0, run: 0 }),
+                bounds: None,
+                from: Bound::Unbounded,
+                lower: 105,
+                head: None,
+                capacity: 0,
+            }),
+            ended: false,
+        };
+        let entry = Entry::Main(Entry::of(&prefix).into_owned());
+        let published = store.core().published.load_full();
+        PASS_PAGES.set(0);
+        let active = || PASS_PAGES.get() < 2;
+        let frame = Frame {
+            provenance: Provenance::Applied,
+            published: &published,
+            entry: &entry,
+            block: 105,
+            prefix: &prefix,
+            from: &Bound::Unbounded,
+            to: Bound::Unbounded,
+            from_bytes: 0,
+            chain: H256::zero(),
+            blocks_per_file: 0,
+            boundary: None,
+            core: store.core(),
+            active: Some(&active),
+        };
+        let result = input.advance::<file::Row>(&frame, &mut |_| Ok(()));
+        assert!(
+            matches!(&result, Err(error) if error.kind() == crate::ErrorKind::Request),
+            "cancellation stops the sparse walk: {result:?}"
+        );
+        assert!(PASS_PAGES.get() <= 2, "cancellation bounds page inspections");
+    }
+
+    #[test]
+    fn upper_bound_excludes_flat_and_generation_payload_allocation() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let keys = [0, 1, 2, 3].map(|suffix| [&[7; 32][..], &[suffix]].concat());
+        let large = vec![3; 1 << 20];
+        crate::store::tests::stated(&store, |write| {
+            let mut table = write.open_table(crate::state::STATE).unwrap();
+            for (index, key) in keys.iter().enumerate().take(3) {
+                let small = [index as u8];
+                let value =
+                    StorageBytes::inline(if index == 2 { large.as_slice() } else { &small });
+                let _ = table
+                    .insert(key.as_slice(), crate::state::flat::Row::at(Some(value), 1))
+                    .unwrap();
+            }
+        });
+        let write = store.core().db.begin_write().unwrap();
+        let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (1, [1; 32])).unwrap();
+        write.commit().unwrap();
+        let generation = crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
+        generation
+            .append(&[Arc::new(
+                crate::changes::Changes::new(
+                    1,
+                    sp_storage::StateVersion::V1,
+                    vec![(keys[1].clone(), Some(vec![9])), (keys[3].clone(), Some(large))],
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap(),
+            )])
+            .unwrap();
+        let mut published = store.core().facts();
+        published.finalized = Some((1, H256([1; 32])));
+        published.generations =
+            Arc::new(vec![crate::store::LiveGeneration { ordinal: 0, blocks: 1..=1, generation }]);
+        store.core().install(store.core().opened(published).unwrap());
+        for inclusive in [false, true] {
+            let admit = crate::tests::observed_charge(|bytes| {
+                assert!(bytes < 128 << 10, "excluded payload must not be copied");
+                true
+            });
+            let mut rows = Rows::<file::Row>::new(
+                Arc::clone(store.core()),
+                &store.chain().genesis_hash(),
+                Request {
+                    entry: Entry::Main(Entry::of(&keys[0]).into_owned()),
+                    block: 1,
+                    prefix: vec![7; 32],
+                    limit: Limit { rows: 2048, bytes: 1 << 20 },
+                    absent: Absent::Captured(None),
+                    provenance: Provenance::Applied,
+                    admit,
+                },
+                crate::store::Hold::Work(store.core().lease(1)),
+            );
+            rows.seek(
+                &Bound::Included(&keys[0]),
+                &if inclusive { Bound::Included(&keys[1]) } else { Bound::Excluded(&keys[2]) },
+            )
+            .unwrap();
+            assert!(rows.seek(&Bound::Unbounded, &Bound::Included(&keys[1])).is_err());
+            let selected = rows.flat_map(|(rows, _)| rows.unwrap()).collect::<Vec<_>>();
+            assert_eq!(
+                selected.iter().map(|row| row.key()).collect::<Vec<_>>(),
+                vec![keys[0].as_slice(), keys[1].as_slice()]
+            );
+            assert_eq!(
+                file::storage(selected[0].payload()).unwrap(),
+                Some(StorageBytes::inline(&[0][..]))
+            );
+            assert_eq!(
+                file::storage(selected[1].payload()).unwrap(),
+                Some(StorageBytes::inline(&[9][..]))
+            );
+        }
+        for (from, to) in [
+            (Bound::Included(keys[2].as_slice()), Bound::Included(keys[1].as_slice())),
+            (Bound::Excluded(keys[1].as_slice()), Bound::Excluded(keys[1].as_slice())),
+            (Bound::Included(keys[1].as_slice()), Bound::Excluded(keys[1].as_slice())),
+            (Bound::Excluded(keys[1].as_slice()), Bound::Included(keys[1].as_slice())),
+            (Bound::Unbounded, Bound::Excluded(&[][..])),
+        ] {
+            let mut rows = Rows::<file::Row>::new(
+                Arc::clone(store.core()),
+                &store.chain().genesis_hash(),
+                Request {
+                    entry: Entry::Main(Entry::of(&keys[0]).into_owned()),
+                    block: 1,
+                    prefix: vec![7; 32],
+                    limit: Limit { rows: 2048, bytes: 1 << 20 },
+                    absent: Absent::Captured(None),
+                    provenance: Provenance::Applied,
+                    admit: shukuzo_core::memory::Charge::default(),
+                },
+                crate::store::Hold::Work(store.core().lease(1)),
+            );
+            rows.seek(&from, &to).unwrap();
+            assert!(rows.next().is_none());
+        }
+        let mut rows = Rows::<file::Row>::new(
+            Arc::clone(store.core()),
+            &store.chain().genesis_hash(),
+            Request {
+                entry: Entry::Main(Entry::of(&keys[0]).into_owned()),
+                block: 1,
+                prefix: vec![7; 32],
+                limit: Limit { rows: 2048, bytes: 1 << 20 },
+                absent: Absent::Captured(None),
+                provenance: Provenance::Applied,
+                admit: shukuzo_core::memory::Charge::default(),
+            },
+            crate::store::Hold::Work(store.core().lease(1)),
+        );
+        rows.seek(&Bound::Unbounded, &Bound::Excluded(&keys[2])).unwrap();
+        assert!(rows.seek(&Bound::Unbounded, &Bound::Excluded(&keys[2])).is_err());
+    }
+
+    #[test]
+    fn historical_points_share_their_read_transaction() {
+        use crate::tests::{allocated, calls};
+
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let keys = [0, 1, 2, 3].map(|suffix| [&[7; 32][..], &[suffix]].concat());
+        let lengths = [0, 64, 4096, 65536];
+        let values = lengths.map(|length| vec![9; length]);
+        let entry = Entry::Main(Entry::of(&keys[0]).into_owned());
+        let kind = Kind::Storage(Storage::Snapshot(entry.clone()));
+        let range = file::Range::Snapshot(1);
+        let rows: Vec<_> = keys
+            .iter()
+            .zip(&values)
+            .map(|(key, value)| {
+                file::raw::storage(key, 1, Some(StorageBytes::inline(value)), 1 << 20).unwrap()
+            })
+            .collect();
+        let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+        let claim =
+            crate::tests::write_file(output.as_file_mut(), (&store, &kind, &range), &rows, 8 << 20)
+                .unwrap();
+        let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+        let mut published = store.core().facts();
+        published.drained = 2;
+        published
+            .insert(
+                store.core(),
+                &(kind, 1),
+                &file::Record {
+                    file: claim.file,
+                    range,
+                    crc: claim.footer_crc,
+                    writes: file::LogicalWrites::default(),
+                },
+            )
+            .unwrap();
+        commit_files(&store, store.core().db.begin_write().unwrap(), published);
+        let mut observations = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            for present in [true, false] {
+                let missing = [key.as_slice(), &[128]].concat();
+                let key = if present { key.as_slice() } else { missing.as_slice() };
+                let point = || {
+                    exact(
+                        store.core(),
+                        &store.chain().genesis_hash(),
+                        &entry,
+                        key,
+                        1,
+                        &crate::store::Hold::Work(store.core().lease(1)),
+                        Absent::Baseline,
+                        Provenance::Applied,
+                        &mut shukuzo_core::memory::Charge::default(),
+                    )
+                    .0
+                    .unwrap()
+                };
+                let kept = |publication: &crate::state::kept::Publication| {
+                    crate::state::kept::value(
+                        publication,
+                        &store.chain().genesis_hash(),
+                        1,
+                        None,
+                        &crate::state::kept::Target { child: None, key },
+                        &mut shukuzo_core::memory::Charge::default(),
+                        &mut |value| {
+                            Ok(value.map(|StorageBytes { hashed, bytes: value }| StorageBytes {
+                                hashed,
+                                bytes: value.into_owned(),
+                            }))
+                        },
+                    )
+                    .unwrap()
+                };
+                // Both readers are warm before either counter starts.
+                drop(point());
+                drop(kept(&crate::state::kept::Publication::current(store.core())));
+                let (reference, _) = allocated(point);
+                let reference_allocations = calls();
+                // The first read owns its selection; later reads allocate only their returned
+                // value. The history reader also returns per-file counters.
+                let publication = crate::state::kept::Publication::current(store.core());
+                let (observed, _) = allocated(|| kept(&publication));
+                let first_allocations = calls();
+                let (held, _) = allocated(|| kept(&publication));
+                let held_allocations = calls();
+                let observed_allocations = first_allocations - 1;
+                let expected = if present {
+                    Some(StorageBytes::inline(values[index].as_slice()))
+                } else {
+                    None
+                };
+                let reference =
+                    reference.as_ref().and_then(|row| file::storage(row.payload()).unwrap());
+                let correct = reference == expected
+                    && [&observed, &held]
+                        .into_iter()
+                        .all(|answer| answer.as_ref().map(StorageBytes::as_slice) == expected);
+                println!(
+                    "point transaction matrix: bytes={} present={present} expected_allocations={reference_allocations} observed_allocations={observed_allocations} held_allocations={held_allocations} correct={correct}",
+                    lengths[index]
+                );
+                observations.push(
+                    correct
+                        && observed_allocations <= reference_allocations
+                        && held_allocations == usize::from(present),
+                );
+            }
+        }
+        assert!(
+            observations.into_iter().all(|qualified| qualified),
+            "historical points must allocate no more than the one-transaction reader and reuse their selection"
+        );
+    }
+
+    #[test]
+    fn exact_points_keep_versions_and_one_decode() {
+        use std::collections::BTreeSet;
+
+        let base = 8_867_840;
+        {
+            let directory = shukuzo_test_utils::directory::scratch();
+            let store = crate::store::tests::open(
+                directory.path(),
+                &[shukuzo_test_support::spec::small_genesis()],
+            );
+            let keys = [0, 1, 2, 3, 4].map(|suffix| [&[7; 32][..], &[suffix]].concat());
+            let entry = Entry::Main(Entry::of(&keys[0]).into_owned());
+            let mut published = store.core().facts();
+            let publish = |kind: Kind,
+                           from,
+                           range: file::Range,
+                           rows: &[file::Row],
+                           published: &mut Published| {
+                let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+                let claim = crate::tests::write_file(
+                    output.as_file_mut(),
+                    (&store, &kind, &range),
+                    rows,
+                    8 << 20,
+                )
+                .unwrap();
+                let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+                published
+                    .insert(
+                        store.core(),
+                        &(kind, from),
+                        &file::Record {
+                            file: claim.file,
+                            range,
+                            crc: claim.footer_crc,
+                            writes: file::LogicalWrites::default(),
+                        },
+                    )
+                    .unwrap();
+                claim.file
+            };
+            let snapshot_rows: Vec<_> = keys[1..4]
+                .iter()
+                .map(|key| {
+                    file::raw::storage(key, base + 1, Some(StorageBytes::inline(b"base")), 1024)
+                        .unwrap()
+                })
+                .collect();
+            let snapshot = publish(
+                Kind::Storage(Storage::Snapshot(entry.clone())),
+                base + 1,
+                file::Range::Snapshot(base + 1),
+                &snapshot_rows,
+                &mut published,
+            );
+            let versions = [
+                (0, base + 2, Some(b"anchor".as_slice())),
+                (2, base + 3, Some(b"older".as_slice())),
+                (2, base + 4, Some(b"new".as_slice())),
+                (3, base + 3, None),
+            ];
+            let changed_rows: Vec<_> = versions
+                .iter()
+                .map(|(key, block, value)| {
+                    let value = value.map(StorageBytes::inline);
+                    file::raw::storage(&keys[*key], *block, value, 1024).unwrap()
+                })
+                .collect();
+            let changed = publish(
+                Kind::Storage(Storage::Changes(entry.clone())),
+                base + 2,
+                file::Range::Changes(base + 2..=base + 4),
+                &changed_rows,
+                &mut published,
+            );
+            let write = store.core().state.begin_write().unwrap();
+            crate::close::tests::drained_rows(
+                &store,
+                &write,
+                &published,
+                &Storage::Snapshot(entry.clone()),
+                base + 1,
+            )
+            .unwrap();
+            crate::close::tests::drained_rows(
+                &store,
+                &write,
+                &published,
+                &Storage::Changes(entry.clone()),
+                base + 2,
+            )
+            .unwrap();
+            commit_rows(&store, write, &mut published);
+            commit_files(&store, store.core().db.begin_write().unwrap(), published);
+            for block in base + 1..=base + 4 {
+                for (key, wanted) in keys.iter().enumerate().skip(1) {
+                    for repeated in [false, true] {
+                        let mut admit = shukuzo_core::memory::Charge::default();
+                        crate::history::tests::POINT_GETS.set(0);
+                        if !repeated {
+                            store.core().cache.clear();
+                        }
+
+                        let (row, reads) = exact(
+                            store.core(),
+                            &store.chain().genesis_hash(),
+                            &entry,
+                            wanted,
+                            block,
+                            &crate::store::Hold::Work(store.core().lease(block)),
+                            Absent::Captured(None),
+                            Provenance::Reported,
+                            &mut admit,
+                        );
+                        let row = row.unwrap();
+                        let expected = match (key, block - base) {
+                            (4, _) => None,
+                            (2, 4) => Some((base + 4, Some(b"new".as_slice()))),
+                            (2, 3) => Some((base + 3, Some(b"older".as_slice()))),
+                            (3, 3..) => Some((base + 3, None)),
+                            _ => Some((base + 1, Some(b"base".as_slice()))),
+                        };
+                        assert_eq!(
+                            row.as_ref().map(|row| row.block),
+                            expected.map(|row| row.0),
+                            "{block}, {key}"
+                        );
+                        assert_eq!(
+                            row.as_ref().map(|row| file::storage(row.payload())
+                                .unwrap()
+                                .map(|value| value.bytes)),
+                            expected.map(|row| row.1),
+                            "{block}, {key}"
+                        );
+                        if let Some(row) = &row {
+                            assert_eq!(row.key(), wanted);
+                        }
+                        let sources: BTreeSet<_> = reads
+                            .iter()
+                            .map(|read| (read.file.hash(), read.file.bytes()))
+                            .collect();
+                        assert_eq!(sources.len(), reads.len(), "each point selects one file");
+                        assert!(sources.is_subset(&BTreeSet::from(
+                            [snapshot, changed].map(|file| (file.hash(), file.bytes()))
+                        )));
+                        // The block's range's changes file is read before the row: a version
+                        // there at or before the block answers without the row.
+                        assert_eq!(
+                            crate::history::tests::POINT_GETS.get(),
+                            u64::from(
+                                block > base + 1 && !matches!((key, block - base), (2 | 3, 3..))
+                            ),
+                            "the snapshot at its own block serves without a row"
+                        );
+                        // The snapshot at its own block reads its page; a later block reads the
+                        // changes file's page holding the key, which holds the version or, missing
+                        // it, leaves the row, and a row written after the block leaves the
+                        // snapshot's page. The absent key follows both files' last keys and has
+                        // no row, so it reads none.
+                        let pages = match (key, block - base) {
+                            (4, _) => 0,
+                            (_, 1) => 1,
+                            (2 | 3, 2) => 2,
+                            (1, _) | (2 | 3, 3..) => 1,
+                            _ => unreachable!("keys 1 to 4 at blocks 1 to 4 after the base"),
+                        };
+                        assert_eq!(
+                            (
+                                reads.iter().map(|read| read.payloads).sum::<u64>(),
+                                reads.iter().map(|read| read.cached).sum::<u64>(),
+                            ),
+                            match repeated {
+                                false => (pages, 0),
+                                true => (0, pages),
+                            },
+                            "{block}, {key}: pages decoded cold and then taken from the cache"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A block in a closed range reads the held changes files of its range, and none once the
+    /// catalogue no longer holds them.
+    #[test]
+    fn ranged_points_read_only_held_files() {
+        let base = 8_867_840;
+        {
+            let directory = shukuzo_test_utils::directory::scratch();
+            let store = crate::store::tests::open(
+                directory.path(),
+                &[shukuzo_test_support::spec::small_genesis()],
+            );
+            let keys = [0, 1, 2].map(|suffix| [&[9; 32][..], &[suffix]].concat());
+            let entry = Entry::Main(Entry::of(&keys[0]).into_owned());
+            let (kind, from) = (Kind::Storage(Storage::Changes(entry.clone())), base + 2);
+            let range = file::Range::Changes(base + 2..=base + 4);
+            let rows: Vec<_> = [(0, base + 3), (2, base + 2)]
+                .into_iter()
+                .map(|(key, block)| {
+                    let value = Some(StorageBytes::inline(b"held".as_slice()));
+                    file::raw::storage(&keys[key], block, value, 1024).unwrap()
+                })
+                .collect();
+            let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+            let claim = crate::tests::write_file(
+                output.as_file_mut(),
+                (&store, &kind, &range),
+                &rows,
+                8 << 20,
+            )
+            .unwrap();
+            let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+            let mut published = store.core().facts();
+            published
+                .insert(
+                    store.core(),
+                    &(kind.clone(), from),
+                    &file::Record {
+                        file: claim.file,
+                        range,
+                        crc: claim.footer_crc,
+                        writes: file::LogicalWrites::default(),
+                    },
+                )
+                .unwrap();
+            let write = store.core().state.begin_write().unwrap();
+            crate::close::tests::drained_rows(
+                &store,
+                &write,
+                &published,
+                &Storage::Changes(entry.clone()),
+                from,
+            )
+            .unwrap();
+            commit_rows(&store, write, &mut published);
+            commit_files(&store, store.core().db.begin_write().unwrap(), published.clone());
+            for (key, block) in [(0, base + 3), (2, base + 2)] {
+                let (row, reads) = exact(
+                    store.core(),
+                    &store.chain().genesis_hash(),
+                    &entry,
+                    &keys[key],
+                    base + 4,
+                    &crate::store::Hold::Work(store.core().lease(base + 4)),
+                    Absent::Captured(None),
+                    Provenance::Reported,
+                    &mut shukuzo_core::memory::Charge::default(),
+                );
+                assert_eq!(
+                    reads.iter().map(|read| read.file).collect::<Vec<_>>(),
+                    [claim.file],
+                    "key {key}: the block's range's file holds its version"
+                );
+                let row = row.unwrap().unwrap();
+                assert_eq!(row.block, block);
+                assert_eq!(row.key(), keys[key]);
+            }
+            let earlier = || {
+                exact(
+                    store.core(),
+                    &store.chain().genesis_hash(),
+                    &entry,
+                    &keys[0],
+                    base + 2,
+                    &crate::store::Hold::Work(store.core().lease(base + 2)),
+                    Absent::Captured(None),
+                    Provenance::Reported,
+                    &mut shukuzo_core::memory::Charge::default(),
+                )
+            };
+            let (row, reads) = earlier();
+            assert!(matches!(row, Ok(None)), "{row:?}");
+            assert_eq!(
+                reads.iter().map(|read| read.file).collect::<Vec<_>>(),
+                [claim.file],
+                "the held file's page holding the key has no version at the block"
+            );
+            published.remove(&(kind, from));
+            let write = store.core().db.begin_write().unwrap();
+            commit_files(&store, write, published);
+            let (row, reads) = earlier();
+            assert!(matches!(row, Ok(None)), "{row:?}");
+            assert_eq!(reads, []);
+        }
+    }
+
+    /// A row written after the block walks back from the block's range through its ranges,
+    /// reading each held changes file from the newest that may hold a version at the block.
+    #[test]
+    fn earlier_range_versions_select_with_one_row_get() {
+        const BLOCKS_PER_FILE: u32 = 32;
+
+        let base = 8_867_840;
+        let next = base + BLOCKS_PER_FILE;
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let key = [5; 33];
+        let entry = Entry::Main(Entry::of(&key).into_owned());
+        let kind = Kind::Storage(Storage::Changes(entry.clone()));
+        let mut published = store.core().facts();
+        let mut files = Vec::new();
+        for (from, written, value) in
+            [(base + 2, base + 3, b"older"), (next + 2, next + 3, b"newer")]
+        {
+            let range = file::Range::Changes(from..=from + 2);
+            let rows =
+                [file::raw::storage(&key, written, Some(StorageBytes::inline(value)), 1024)
+                    .unwrap()];
+            let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+            let claim = crate::tests::write_file(
+                output.as_file_mut(),
+                (&store, &kind, &range),
+                &rows,
+                8 << 20,
+            )
+            .unwrap();
+            let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+            published
+                .insert(
+                    store.core(),
+                    &(kind.clone(), from),
+                    &file::Record {
+                        file: claim.file,
+                        range,
+                        crc: claim.footer_crc,
+                        writes: file::LogicalWrites::default(),
+                    },
+                )
+                .unwrap();
+            files.push(claim.file);
+        }
+        let write = store.core().state.begin_write().unwrap();
+        for from in [base + 2, next + 2] {
+            crate::close::tests::drained_rows(
+                &store,
+                &write,
+                &published,
+                &Storage::Changes(entry.clone()),
+                from,
+            )
+            .unwrap();
+        }
+        commit_rows(&store, write, &mut published);
+        commit_files(&store, store.core().db.begin_write().unwrap(), published.clone());
+        // reason: the block's own range's Keys answer a version at or before it without the row;
+        // a miss there gets the row, which names the earlier range.
+        for (block, expected, read, gets) in [
+            (base + 2, None, vec![0], 1),
+            (base + 3, Some(base + 3), vec![0], 0),
+            (next + 2, Some(base + 3), vec![1, 0], 1),
+            (next + 3, Some(next + 3), vec![1], 0),
+            (next + BLOCKS_PER_FILE + 9, Some(next + 3), Vec::new(), 1),
+        ] {
+            crate::history::tests::POINT_GETS.set(0);
+
+            let (row, reads) = exact(
+                store.core(),
+                &store.chain().genesis_hash(),
+                &entry,
+                &key,
+                block,
+                &crate::store::Hold::Work(store.core().lease(block)),
+                Absent::Captured(None),
+                Provenance::Reported,
+                &mut shukuzo_core::memory::Charge::default(),
+            );
+            let row = row.unwrap();
+            assert_eq!(crate::history::tests::POINT_GETS.get(), gets, "{block}");
+            assert_eq!(row.as_ref().map(|row| row.block), expected, "{block}");
+            assert_eq!(
+                reads.iter().map(|read| read.file).collect::<Vec<_>>(),
+                read.into_iter().map(|file| files[file]).collect::<Vec<_>>(),
+                "{block}"
+            );
+        }
+        // A row naming a range whose files the catalogue no longer holds disagrees with the
+        // catalogue, which is never absence.
+        published.remove(&(kind, base + 2));
+        let write = store.core().db.begin_write().unwrap();
+        commit_files(&store, write, published);
+
+        let (row, _) = exact(
+            store.core(),
+            &store.chain().genesis_hash(),
+            &entry,
+            &key,
+            next + 2,
+            &crate::store::Hold::Work(store.core().lease(next + 2)),
+            Absent::Captured(None),
+            Provenance::Reported,
+            &mut shukuzo_core::memory::Charge::default(),
+        );
+        assert!(matches!(&row, Err(error) if error.kind() == crate::ErrorKind::Backend), "{row:?}");
+    }
+
+    /// Changes files overlapping in one range are read from the latest-starting: an earlier file
+    /// is read only where its blocks pass the version a later one chose, and a failing read of it
+    /// still reports the chosen file's reads.
+    #[test]
+    fn overlapping_files_read_only_where_they_pass_the_chosen_version() {
+        let base = 8_867_840;
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let key = [6; 33];
+        let entry = Entry::Main(Entry::of(&key).into_owned());
+        let kind = Kind::Storage(Storage::Changes(entry.clone()));
+        let mut published = store.core().facts();
+        let mut files = Vec::new();
+        // The outer file passes the latest file's version; the short file ends before it.
+        for (from, end, written) in [
+            (base + 1, base + 9, base + 2),
+            (base + 2, base + 4, base + 3),
+            (base + 5, base + 8, base + 6),
+        ] {
+            let range = file::Range::Changes(from..=end);
+            let rows =
+                [file::raw::storage(&key, written, Some(StorageBytes::inline(b"v")), 1024)
+                    .unwrap()];
+            let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+            let claim = crate::tests::write_file(
+                output.as_file_mut(),
+                (&store, &kind, &range),
+                &rows,
+                8 << 20,
+            )
+            .unwrap();
+            let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+            published
+                .insert(
+                    store.core(),
+                    &(kind.clone(), from),
+                    &file::Record {
+                        file: claim.file,
+                        range,
+                        crc: claim.footer_crc,
+                        writes: file::LogicalWrites::default(),
+                    },
+                )
+                .unwrap();
+            files.push(claim.file);
+        }
+        commit_files(&store, store.core().db.begin_write().unwrap(), published.clone());
+        let point = || {
+            exact(
+                store.core(),
+                &store.chain().genesis_hash(),
+                &entry,
+                &key,
+                base + 9,
+                &crate::store::Hold::Work(store.core().lease(base + 9)),
+                Absent::Captured(None),
+                Provenance::Reported,
+                &mut shukuzo_core::memory::Charge::default(),
+            )
+        };
+        let (row, reads) = point();
+        assert_eq!(row.unwrap().map(|row| row.block), Some(base + 6));
+        assert_eq!(
+            reads.iter().map(|read| read.file).collect::<Vec<_>>(),
+            [files[0], files[2]],
+            "the outer file loses to the latest; the short file is not read"
+        );
+        let unwritten = crate::File::import(&mut &b"unwritten outer file"[..]).unwrap();
+        published
+            .insert(
+                store.core(),
+                &(kind, base + 1),
+                &file::Record {
+                    file: unwritten,
+                    range: file::Range::Changes(base + 1..=base + 9),
+                    crc: 0,
+                    writes: file::LogicalWrites::default(),
+                },
+            )
+            .unwrap();
+        commit_files(&store, store.core().db.begin_write().unwrap(), published);
+        let (row, reads) = point();
+        assert_eq!(row.unwrap_err().kind(), crate::ErrorKind::Backend);
+        assert_eq!(
+            reads.iter().map(|read| read.file).collect::<Vec<_>>(),
+            [files[2]],
+            "the chosen file's reads outlive the outer file's failure"
+        );
+    }
+
+    /// A scan above a snapshot reads the entry's changes files that end after it, each from the
+    /// block after it, and the snapshot: a changes file ending at or before the snapshot, whose
+    /// versions the snapshot holds, is not read.
+    #[test]
+    fn scans_above_a_snapshot_read_only_changes_ending_after_it() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let entry = Entry::Main(Entry::of(&[0x13; 33]).into_owned());
+        let other = Entry::Main(Entry::of(&[0x14; 33]).into_owned());
+        let mut published = store.core().facts();
+        // The outer file ends after the snapshot, the file nested in it before the snapshot.
+        let records = [
+            (Storage::Snapshot(entry.clone()), file::Range::Snapshot(16)),
+            (Storage::Changes(entry.clone()), file::Range::Changes(1..=31)),
+            (Storage::Changes(entry.clone()), file::Range::Changes(10..=15)),
+            (Storage::Changes(entry.clone()), file::Range::Changes(17..=17)),
+            (Storage::Changes(entry.clone()), file::Range::Changes(23..=23)),
+            (Storage::Changes(other), file::Range::Changes(17..=17)),
+        ];
+        for (at, (storage, range)) in records.into_iter().enumerate() {
+            let held = crate::File::import(&mut &[at as u8][..]).unwrap();
+            let from = *range.blocks().start();
+            published
+                .insert(
+                    store.core(),
+                    &(Kind::Storage(storage), from),
+                    &file::Record {
+                        file: held,
+                        range,
+                        crc: 0,
+                        writes: file::LogicalWrites::default(),
+                    },
+                )
+                .unwrap();
+        }
+        let snapshot = published
+            .catalogue
+            .get_key_value(&(Kind::Storage(Storage::Snapshot(entry.clone())), 16))
+            .map(|(key, held)| Catalogued { key, held });
+        let mut sources = Vec::new();
+        files(
+            &published,
+            &entry,
+            22,
+            snapshot,
+            Some(16),
+            store.chain().blocks_per_file(),
+            |kind, from, _, lower, _| {
+                sources.push((kind.clone(), from, lower));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let changes = Kind::Storage(Storage::Changes(entry.clone()));
+        assert_eq!(
+            sources,
+            [
+                (changes.clone(), 1, 17),
+                (changes, 17, 17),
+                (Kind::Storage(Storage::Snapshot(entry)), 16, 16),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_native_point_source_is_a_backend_error() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let entry = Entry::Main(Entry::of(b"key").into_owned());
+        let file = crate::File::import(&mut &b"unopened catalogue source"[..]).unwrap();
+        let mut published = store.core().facts();
+        published
+            .insert(
+                store.core(),
+                &(Kind::Storage(Storage::Snapshot(entry.clone())), 1),
+                &file::Record {
+                    file,
+                    range: file::Range::Snapshot(1),
+                    crc: 0,
+                    writes: file::LogicalWrites::default(),
+                },
+            )
+            .unwrap();
+        store.core().install(store.core().opened(published).unwrap());
+
+        let (row, _) = exact(
+            store.core(),
+            &store.chain().genesis_hash(),
+            &entry,
+            b"key",
+            1,
+            &crate::store::Hold::Work(store.core().lease(1)),
+            Absent::Captured(None),
+            Provenance::Reported,
+            &mut shukuzo_core::memory::Charge::default(),
+        );
+        assert_eq!(row.unwrap_err().kind(), crate::ErrorKind::Backend);
+        assert!(!store.core().directory.join(file.name()).exists());
+    }
+
+    #[test]
+    fn native_batches_decode_each_page_once_and_release_admission() {
+        for (row_limit, byte_limit, overlap, child) in [
+            (1, 32 << 10, false, false),
+            (128, 32 << 10, false, false),
+            (73, 32 << 10, false, false),
+            (73, 32 << 10, true, false),
+            (73, 1000, true, false),
+            (73, 1000, true, true),
+        ] {
+            let directory = shukuzo_test_utils::directory::scratch();
+            let store = crate::Store::open(
+                directory.path(),
+                crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
+                Vec::new(),
+                None,
+                crate::Resources {
+                    pools: crate::store::tests::pools(),
+                    budgets: crate::Budgets {
+                        cache_bytes: 0,
+                        open_files: crate::store::tests::OPEN_FILES,
+                    },
+                },
+                None,
+                &crate::testing::RANDOMNESS,
+            )
+            .unwrap();
+            let prefix = vec![7; 32];
+            let entry = if child {
+                Entry::Child(b"child".to_vec().into())
+            } else {
+                Entry::Main(Entry::of(&prefix).into_owned())
+            };
+            let mut expected = std::collections::BTreeMap::new();
+            let mut published = store.core().facts();
+            let last = if overlap { 2 } else { 1 };
+            for block in 1..=last {
+                let (kind, range, first, value) = if block == 1 {
+                    (
+                        Kind::Storage(Storage::Snapshot(entry.clone())),
+                        file::Range::Snapshot(1),
+                        0,
+                        b"older",
+                    )
+                } else {
+                    (
+                        Kind::Storage(Storage::Changes(entry.clone())),
+                        file::Range::Changes(2..=2),
+                        128,
+                        b"newer",
+                    )
+                };
+                let rows = (first..first + 256_u16)
+                    .map(|index| {
+                        let key = [prefix.as_slice(), &index.to_be_bytes()].concat();
+                        let row = file::raw::storage(
+                            &key,
+                            block,
+                            Some(StorageBytes::inline(value)),
+                            1024,
+                        )
+                        .unwrap();
+                        let _ = expected.insert(key.clone(), row.clone());
+                        row
+                    })
+                    .collect::<Vec<_>>();
+                let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+                let claim = crate::tests::write_file(
+                    output.as_file_mut(),
+                    (&store, &kind, &range),
+                    &rows,
+                    8 << 20,
+                )
+                .unwrap();
+                let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+                published
+                    .insert(
+                        store.core(),
+                        &(kind, block),
+                        &file::Record {
+                            file: claim.file,
+                            range,
+                            crc: claim.footer_crc,
+                            writes: file::LogicalWrites::default(),
+                        },
+                    )
+                    .unwrap();
+            }
+            store.core().install(store.core().opened(published).unwrap());
+            if overlap {
+                let checks = core::cell::Cell::new(0_usize);
+                let active = || {
+                    let checked = checks.get();
+                    checks.set(checked + 1);
+                    checked < 2
+                };
+                let mut admit = shukuzo_core::memory::Charge::default();
+                let (result, reads) = read(
+                    Arc::new(crate::state::kept::Publication::current(store.core())),
+                    &store.chain().genesis_hash(),
+                    &entry,
+                    crate::store::Hold::Work(store.core().lease(last)),
+                    &prefix,
+                    None,
+                    Limit { rows: row_limit, bytes: byte_limit },
+                    Absent::Captured(None),
+                    Provenance::Applied,
+                    &mut admit,
+                    &mut |_| Ok(()),
+                    Some(&active),
+                );
+                assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::Request);
+                assert_eq!(
+                    reads.len(),
+                    1,
+                    "cancellation must stop before opening the second selected native source"
+                );
+                assert_eq!(reads.iter().map(|read| read.payloads).sum::<u64>(), 0);
+            }
+            let parent = crate::store::tests::budget();
+            let reserved = Arc::new(AtomicUsize::new(0));
+            let budget = parent.child_with_reservation({
+                let reserved = Arc::clone(&reserved);
+                move |bytes| {
+                    reserved.store(bytes, Ordering::Relaxed);
+                    Ok(())
+                }
+            });
+            let expected = expected.into_values().collect::<Vec<_>>();
+            let row_bytes = expected[0].key().len() + expected[0].payload().len();
+            let page_rows = row_limit.min(byte_limit / row_bytes);
+            for start in [None, Some([prefix.as_slice(), &3_u16.to_be_bytes()].concat())] {
+                let admit = budget.charge(0).unwrap();
+                let mut cursor = Rows::<file::Row>::new(
+                    Arc::clone(store.core()),
+                    &store.chain().genesis_hash(),
+                    Request {
+                        entry: entry.clone(),
+                        block: last,
+                        prefix: prefix.clone(),
+                        limit: Limit { rows: row_limit, bytes: byte_limit },
+                        absent: Absent::Captured(None),
+                        provenance: Provenance::Reported,
+                        admit,
+                    },
+                    crate::store::Hold::Work(store.core().lease(last)),
+                );
+                let wanted = match &start {
+                    Some(start) => {
+                        cursor.seek(&Bound::Excluded(start), &Bound::Unbounded).unwrap();
+                        &expected[expected.partition_point(|row| row.key() <= start.as_slice())..]
+                    }
+                    None => expected.as_slice(),
+                };
+                let mut after = start.clone();
+                let mut decodes = std::collections::BTreeMap::new();
+                let mut batches = 0_u64;
+                for wanted in wanted.chunks(page_rows).chain(core::iter::once(&[][..])) {
+                    let Some((rows, reads)) = cursor.next() else {
+                        assert!(wanted.is_empty(), "cursor ended before its expected keys");
+                        break;
+                    };
+                    let rows = rows.unwrap();
+                    batches += u64::from(!rows.is_empty());
+                    assert_eq!(rows, wanted, "native pages follow the finite expected key order");
+                    for row in &rows {
+                        assert!(
+                            after.as_ref().is_none_or(|after| row.key() > after.as_slice()),
+                            "saved-position resume repeated its excluded start"
+                        );
+                        after = Some(row.key().to_vec());
+                    }
+                    assert!(
+                        rows.iter().map(|row| row.key().len() + row.payload().len()).sum::<usize>()
+                            <= byte_limit
+                    );
+                    for FileReads { file, bytes: _, payloads, metadata: _, cached: _ } in reads {
+                        assert!(payloads <= 1, "one shared unit per source in a batch");
+                        *decodes.entry(file.hash()).or_insert(0) += payloads;
+                    }
+                }
+                assert!(cursor.next().is_none(), "cursor ended after its expected keys");
+                assert_eq!(decodes.len(), last as usize);
+                for decodes in decodes.values() {
+                    assert!(
+                        (1..=batches).contains(decodes),
+                        "one shared unit may reopen for a new run in each batch"
+                    );
+                }
+                assert!(reserved.load(Ordering::Relaxed) > 0);
+                drop(cursor);
+                assert_eq!(reserved.load(Ordering::Relaxed), 0);
+            }
+            // reason: the cursor's reads leave the same files' descriptors and checksum
+            // admissions kept by the store, which the selection below reuses.
+            let retained = parent.remaining_shared();
+            let admit = shukuzo_core::memory::Charge::default();
+            let cancelled = || false;
+            let mut sources = vec![latest::LatestSource {
+                kind: Storage::Snapshot(entry.clone()),
+                physical: 1..=1,
+                window: 1..=last,
+                absent: None,
+            }];
+            if overlap {
+                sources.push(latest::LatestSource {
+                    kind: Storage::Changes(entry.clone()),
+                    physical: 2..=last,
+                    window: 1..=last,
+                    absent: None,
+                });
+            }
+            let mut selected = latest::LatestRows::new(
+                Arc::clone(store.core()),
+                &store.chain().genesis_hash(),
+                entry,
+                crate::store::Hold::Work(store.core().lease(last)),
+                prefix,
+                Limit { rows: row_limit, bytes: byte_limit },
+                admit,
+                &cancelled,
+                &sources,
+                |_| None,
+            )
+            .unwrap();
+            let mut decoded = std::collections::BTreeMap::new();
+
+            let mut selected_batches = 0_u64;
+            let mut wanted = expected.iter();
+            for _ in 0..=expected.len() {
+                let Some((batch, reads)) = selected.next() else {
+                    break;
+                };
+                selected_batches += 1;
+                let batch = batch.unwrap();
+                assert!(batch.len() <= row_limit);
+                for row in &batch {
+                    assert_eq!(
+                        Some(row),
+                        wanted.next(),
+                        "selected pages follow the finite expected key order"
+                    );
+                }
+                assert!(
+                    batch.iter().map(|row| row.key().len() + row.payload().len()).sum::<usize>()
+                        <= byte_limit
+                );
+                for FileReads { file, bytes: _, payloads, metadata: _, cached: _ } in reads {
+                    assert!(payloads <= 1, "one shared unit per selected source in a batch");
+                    *decoded.entry(file.hash()).or_insert(0) += payloads;
+                }
+            }
+            assert!(wanted.next().is_none(), "selected cursor returned every expected key");
+            assert!(selected.next().is_none(), "selected cursor ended after its expected keys");
+            assert_eq!(decoded.len(), last as usize);
+
+            for decodes in decoded.values() {
+                assert!(
+                    (1..=selected_batches).contains(decodes),
+                    "one shared unit may reopen for a new selected run in each batch"
+                );
+            }
+            drop(selected);
+            assert_eq!(parent.remaining_shared(), retained);
+            drop(store);
+            assert_eq!(parent.remaining_shared(), parent.limit());
+        }
+    }
+
+    #[test]
+    fn growing_batches_merge_interleaved_sources_as_a_model_map() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::Store::open(
+            directory.path(),
+            crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
+            Vec::new(),
+            None,
+            crate::Resources {
+                pools: crate::store::tests::pools(),
+                budgets: crate::Budgets {
+                    cache_bytes: 0,
+                    open_files: crate::store::tests::OPEN_FILES,
+                },
+            },
+            None,
+            &crate::testing::RANDOMNESS,
+        )
+        .unwrap();
+        let prefix = vec![9; 32];
+        let entry = Entry::Main(Entry::of(&prefix).into_owned());
+        let last = 4_u32;
+        let mut written = Vec::new();
+        let mut published = store.core().facts();
+        for block in 1..=last {
+            let (kind, range) = if block == 1 {
+                (Kind::Storage(Storage::Snapshot(entry.clone())), file::Range::Snapshot(1))
+            } else {
+                (
+                    Kind::Storage(Storage::Changes(entry.clone())),
+                    file::Range::Changes(block..=block),
+                )
+            };
+            let value = block.to_be_bytes();
+            let rows = (0..600_u16)
+                .filter(|index| block == 1 || (u32::from(*index) * (block + 3)) % 7 < 3)
+                .map(|index| {
+                    let key = [prefix.as_slice(), &index.to_be_bytes()].concat();
+                    let present = block == 1 || (u32::from(index) + block) % 5 != 0;
+                    file::raw::storage(
+                        &key,
+                        block,
+                        if present { Some(StorageBytes::inline(&value[..])) } else { None },
+                        1024,
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            written.extend_from_slice(&rows);
+            let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+            let claim = crate::tests::write_file(
+                output.as_file_mut(),
+                (&store, &kind, &range),
+                &rows,
+                8 << 20,
+            )
+            .unwrap();
+            let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+            published
+                .insert(
+                    store.core(),
+                    &(kind, block),
+                    &file::Record {
+                        file: claim.file,
+                        range,
+                        crc: claim.footer_crc,
+                        writes: file::LogicalWrites::default(),
+                    },
+                )
+                .unwrap();
+        }
+        store.core().install(store.core().opened(published).unwrap());
+        let limit = Limit { rows: 128, bytes: 32 << 10 };
+        for (at, start) in (1..=last).flat_map(|at| [(at, false), (at, true)]) {
+            let mut model = std::collections::BTreeMap::new();
+            for row in written.iter().filter(|row| row.block <= at) {
+                let _ = model.insert(row.key().to_vec(), row.clone());
+            }
+            let expected = model.into_values().collect::<Vec<_>>();
+            let admit = shukuzo_core::memory::Charge::default();
+            let mut cursor = Rows::<file::Row>::new(
+                Arc::clone(store.core()),
+                &store.chain().genesis_hash(),
+                Request {
+                    entry: entry.clone(),
+                    block: at,
+                    prefix: prefix.clone(),
+                    limit,
+                    absent: Absent::Captured(None),
+                    provenance: Provenance::Reported,
+                    admit,
+                },
+                crate::store::Hold::Work(store.core().lease(at)),
+            )
+            .growing(1);
+            let wanted = if start {
+                cursor.seek(&Bound::Excluded(expected[77].key()), &Bound::Unbounded).unwrap();
+                &expected[78..]
+            } else {
+                expected.as_slice()
+            };
+            let mut merged = Vec::new();
+            let mut sizes = Vec::new();
+            for (rows, _) in cursor {
+                let rows = rows.unwrap();
+                sizes.push(rows.len());
+                merged.extend(rows);
+            }
+            assert_eq!(
+                merged, wanted,
+                "at block {at}, the merge returns each key's newest row, a deletion included, once"
+            );
+            let grown =
+                sizes.iter().take_while(|size| **size < limit.rows).copied().collect::<Vec<_>>();
+            assert_eq!(
+                grown,
+                [1, 2, 4, 8, 16, 32, 64],
+                "batches double from one row to the row limit"
+            );
+        }
+        // A State's one-row batches, which resume their kept sources, admit the workspace they
+        // hold, not one more bound each.
+        let admit = shukuzo_core::memory::Charge::default();
+        let mut cursor = Rows::<file::Row>::new(
+            Arc::clone(store.core()),
+            &store.chain().genesis_hash(),
+            Request {
+                entry: entry.clone(),
+                block: last,
+                prefix: prefix.clone(),
+                limit: Limit { rows: 1, bytes: 32 << 10 },
+                absent: Absent::Captured(None),
+                provenance: Provenance::Reported,
+                admit,
+            },
+            crate::store::Hold::Work(store.core().lease(last)),
+        )
+        .with_publication(Arc::new(crate::state::kept::Publication::current(store.core())));
+        let mut admitted = Vec::new();
+        while let Some((rows, _)) = cursor.next() {
+            assert!(rows.unwrap().len() <= 1);
+            admitted.push(cursor.reserved);
+        }
+        let key = written[0].key().len();
+        assert!(
+            admitted[admitted.len() - 1] - admitted[2] <= 4 * key,
+            "{} one-row batches grew the admitted workspace from {} to {}",
+            admitted.len(),
+            admitted[2],
+            admitted[admitted.len() - 1]
+        );
+    }
+
+    /// A Keys source copies the cursor's lower bound only after its admission accepts it: a
+    /// refused bound allocates no copy.
+    #[test]
+    fn a_keys_source_refused_its_bound_does_not_copy_it() {
+        const BOUND: usize = 100_003;
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let prefix = vec![7; 32];
+        let entry = Entry::Main(Entry::of(&prefix).into_owned());
+        let kind = Kind::Storage(Storage::Snapshot(entry.clone()));
+        let range = file::Range::Snapshot(1);
+        let rows = (0..4_u8)
+            .map(|index| {
+                let key = [prefix.as_slice(), &[index]].concat();
+                file::raw::storage(&key, 1, Some(StorageBytes::inline(b"value")), 1024).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+        let claim =
+            crate::tests::write_file(output.as_file_mut(), (&store, &kind, &range), &rows, 8 << 20)
+                .unwrap();
+        let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+        let mut published = store.core().facts();
+        published
+            .insert(
+                store.core(),
+                &(kind, 1),
+                &file::Record {
+                    file: claim.file,
+                    range,
+                    crc: claim.footer_crc,
+                    writes: file::LogicalWrites::default(),
+                },
+            )
+            .unwrap();
+        store.core().install(store.core().opened(published).unwrap());
+        let refuse = Arc::new(AtomicBool::new(false));
+        let refused_bound = Arc::new(AtomicBool::new(false));
+        let admit = crate::tests::observed_charge({
+            let (refuse, refused_bound) = (Arc::clone(&refuse), Arc::clone(&refused_bound));
+            move |bytes| match refuse.load(Ordering::SeqCst) && bytes == BOUND {
+                true => {
+                    refused_bound.store(true, Ordering::SeqCst);
+                    false
+                }
+                false => true,
+            }
+        });
+        let mut cursor = Rows::<file::Row>::new(
+            Arc::clone(store.core()),
+            &store.chain().genesis_hash(),
+            Request {
+                entry,
+                block: 1,
+                prefix: prefix.clone(),
+                limit: Limit { rows: 16, bytes: 32 << 10 },
+                absent: Absent::Captured(None),
+                provenance: Provenance::Applied,
+                admit,
+            },
+            crate::store::Hold::Work(store.core().lease(1)),
+        );
+        let from = [prefix.as_slice(), &vec![0; BOUND - prefix.len()]].concat();
+        cursor.seek(&Bound::Excluded(&from), &Bound::Unbounded).unwrap();
+        refuse.store(true, Ordering::SeqCst);
+        let (refused, copies) =
+            crate::tests::allocations_of(BOUND, || cursor.next().map(|(rows, _)| rows));
+        assert!(
+            matches!(refused, Some(Err(error)) if error.kind() == crate::ErrorKind::Exhausted)
+                && refused_bound.load(Ordering::SeqCst),
+            "the read stops at the bound's refusal"
+        );
+        assert_eq!(copies, 0, "a refused bound is not copied");
+    }
+
+    /// A batch admits the run a Keys source hands out before that source walks its next head, so
+    /// a run whose assembled header the admission refuses has no later head built beside it.
+    #[test]
+    fn a_handed_run_is_admitted_before_its_source_advances() {
+        // reason: each key's run header spans several pages, so each head assembles it.
+        const KEY: usize = 3 * file::raw::paged::PAGE;
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let prefix = vec![7; 32];
+        let entry = Entry::Main(Entry::of(&prefix).into_owned());
+        let kind = Kind::Storage(Storage::Snapshot(entry.clone()));
+        let range = file::Range::Snapshot(1);
+        let rows = (0..8_u8)
+            .map(|index| {
+                let key = [prefix.as_slice(), &[index], &vec![index; KEY]].concat();
+                file::raw::storage(&key, 1, Some(StorageBytes::inline(b"v")), 2 * key.len())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+        let claim = crate::tests::write_file(
+            output.as_file_mut(),
+            (&store, &kind, &range),
+            &rows,
+            64 << 20,
+        )
+        .unwrap();
+        let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+        let mut published = store.core().facts();
+        published
+            .insert(
+                store.core(),
+                &(kind, 1),
+                &file::Record {
+                    file: claim.file,
+                    range,
+                    crc: claim.footer_crc,
+                    writes: file::LogicalWrites::default(),
+                },
+            )
+            .unwrap();
+        store.core().install(store.core().opened(published).unwrap());
+        let refuse = Arc::new(AtomicBool::new(false));
+        let examined = Arc::new(AtomicUsize::new(usize::MAX));
+        let admit = crate::tests::observed_charge({
+            let (refuse, examined) = (Arc::clone(&refuse), Arc::clone(&examined));
+            move |bytes| match refuse.load(Ordering::SeqCst) && bytes > KEY {
+                true => {
+                    examined.store(EXAMINED.get(), Ordering::SeqCst);
+                    false
+                }
+                false => true,
+            }
+        });
+        let mut cursor = Rows::<file::Row>::new(
+            Arc::clone(store.core()),
+            &store.chain().genesis_hash(),
+            Request {
+                entry,
+                block: 1,
+                prefix,
+                limit: Limit { rows: 16, bytes: 64 << 20 },
+                absent: Absent::Captured(None),
+                provenance: Provenance::Applied,
+                admit,
+            },
+            crate::store::Hold::Work(store.core().lease(1)),
+        )
+        .with_publication(Arc::new(crate::state::kept::Publication::current(store.core())))
+        .growing(1);
+        EXAMINED.set(0);
+        let mut taken = 0;
+        for _ in 0..2 {
+            let (batch, _) = cursor.handed().unwrap();
+            taken += batch.unwrap().len();
+        }
+        refuse.store(true, Ordering::SeqCst);
+        let (refused, _) = cursor.handed().unwrap();
+        assert!(
+            matches!(refused, Err(error) if error.kind() == crate::ErrorKind::Exhausted),
+            "the third batch's third handed run is refused"
+        );
+        // reason: batches of one, two and four rows admit ahead in doubling steps, so the third
+        // batch grows past what the second reserved at its third run, which the merge has taken
+        // and which is not its last; its source has walked no head after it.
+        assert_eq!(
+            examined.load(Ordering::SeqCst),
+            taken + 3,
+            "no source walked past the refused run before its admission"
+        );
+    }
+
+    #[test]
+    fn native_tail_reselects_when_the_snapshot_boundary_advances() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let prefix = vec![7; 32];
+        let entry = Entry::Main(Entry::of(&prefix).into_owned());
+        let publish =
+            |kind: Kind, range: file::Range, rows: &[file::Row], published: &mut Published| {
+                let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+                let claim = crate::tests::write_file(
+                    output.as_file_mut(),
+                    (&store, &kind, &range),
+                    rows,
+                    8 << 20,
+                )
+                .unwrap();
+                let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+                published
+                    .insert(
+                        store.core(),
+                        &(kind, *range.blocks().start()),
+                        &file::Record {
+                            file: claim.file,
+                            range,
+                            crc: claim.footer_crc,
+                            writes: file::LogicalWrites::default(),
+                        },
+                    )
+                    .unwrap();
+                claim.file
+            };
+        let rows = (0..256_u16)
+            .map(|index| {
+                let key = [prefix.as_slice(), &index.to_be_bytes()].concat();
+                file::raw::storage(
+                    &key,
+                    if index == 255 { 4 } else { 2 },
+                    Some(StorageBytes::inline(b"value")),
+                    1024,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut published = store.core().facts();
+        let _ = publish(
+            Kind::Storage(Storage::Snapshot(entry.clone())),
+            file::Range::Snapshot(1),
+            &[],
+            &mut published,
+        );
+        let changes = Kind::Storage(Storage::Changes(entry.clone()));
+        let identity = publish(changes.clone(), file::Range::Changes(2..=4), &rows, &mut published);
+        store.core().install(store.core().opened(published).unwrap());
+        let admit = shukuzo_core::memory::Charge::default();
+        let mut cursor = Rows::<file::Row>::new(
+            Arc::clone(store.core()),
+            &store.chain().genesis_hash(),
+            Request {
+                entry: entry.clone(),
+                block: 4,
+                prefix,
+                limit: Limit { rows: 73, bytes: 32 << 10 },
+                absent: Absent::Captured(None),
+                provenance: Provenance::Reported,
+                admit,
+            },
+            crate::store::Hold::Work(store.core().lease(4)),
+        );
+        assert_eq!(cursor.next().unwrap().0.unwrap(), rows[..73]);
+        let mut published = store.core().facts();
+        let _ = publish(
+            Kind::Storage(Storage::Snapshot(entry)),
+            file::Range::Snapshot(3),
+            &[],
+            &mut published,
+        );
+        assert_eq!(published.catalogue[&(changes, 2)].record().file, identity);
+        store.core().install(store.core().opened(published).unwrap());
+        let mut actual = Vec::new();
+        let mut pages = (0, 0);
+        for (rows, reads) in cursor {
+            actual.extend(rows.unwrap());
+            pages.0 += reads.iter().map(|read| read.payloads).sum::<u64>();
+            pages.1 += reads.iter().map(|read| read.cached).sum::<u64>();
+        }
+        assert_eq!(actual, rows[255..]);
+        // reason: the first batch decoded the changes file's one page into the store's cache.
+        assert_eq!(pages, (0, 1));
+    }
+
+    /// A flat row reports the block its row names, and an admission refused before its copy
+    /// refuses the point.
+    #[test]
+    fn flat_rows_report_their_block_after_admission() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let prefix = [7; 32];
+        let keys = [0, 1].map(|suffix| [&prefix[..], &[suffix]].concat());
+        let entry = Entry::Main(Entry::of(&keys[0]).into_owned());
+        let merkle = crate::store::tests::stated(&store, |write| {
+            for key in &keys {
+                let _ = write
+                    .open_table(crate::state::STATE)
+                    .unwrap()
+                    .insert(
+                        key.as_slice(),
+                        crate::state::flat::Row::at(
+                            Some(StorageBytes::inline(b"value".as_slice())),
+                            1,
+                        ),
+                    )
+                    .unwrap();
+            }
+            crate::store::tests::applied(write, 1);
+            crate::state::tests::merkle(&write.open_table(crate::state::STATE).unwrap()).unwrap().0
+        });
+        let write = store.core().db.begin_write().unwrap();
+        let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (1, [0; 32])).unwrap();
+        store.commit_flushed(write, store.core().facts()).unwrap();
+        crate::store::tests::overlay(&store, merkle);
+        let mut published = store.core().facts();
+        published.drained = 1;
+        store.core().install(store.core().opened(published).unwrap());
+        let mut admit = shukuzo_core::memory::Charge::default();
+        let mut seen = |_| Ok(());
+        let (rows, _) = read(
+            Arc::new(crate::state::kept::Publication::current(store.core())),
+            &store.chain().genesis_hash(),
+            &entry,
+            crate::store::Hold::Work(store.core().lease(1)),
+            &prefix,
+            None,
+            Limit { rows: 1, bytes: 1024 },
+            Absent::Captured(None),
+            Provenance::Reported,
+            &mut admit,
+            &mut seen,
+            None,
+        );
+        assert_eq!(
+            rows.unwrap()
+                .unwrap()
+                .iter()
+                .map(|row| (row.key().to_vec(), row.block))
+                .collect::<Vec<_>>(),
+            [(keys[0].clone(), 1)]
+        );
+        let (row, _) = exact(
+            store.core(),
+            &store.chain().genesis_hash(),
+            &entry,
+            &keys[1],
+            1,
+            &crate::store::Hold::Work(store.core().lease(1)),
+            Absent::Captured(None),
+            Provenance::Reported,
+            &mut admit,
+        );
+        assert_eq!(row.unwrap().unwrap().block, 1);
+        let mut refuse = crate::tests::observed_charge(|_| false);
+        let (row, _) = exact(
+            store.core(),
+            &store.chain().genesis_hash(),
+            &entry,
+            &keys[1],
+            1,
+            &crate::store::Hold::Work(store.core().lease(1)),
+            Absent::Captured(None),
+            Provenance::Reported,
+            &mut refuse,
+        );
+        assert!(matches!(row, Err(error) if error.kind() == crate::ErrorKind::Exhausted));
+        let (rows, _) = read(
+            Arc::new(crate::state::kept::Publication::current(store.core())),
+            &store.chain().genesis_hash(),
+            &entry,
+            crate::store::Hold::Work(store.core().lease(1)),
+            &prefix,
+            None,
+            Limit { rows: 1, bytes: 1024 },
+            Absent::Captured(None),
+            Provenance::Reported,
+            &mut refuse,
+            &mut seen,
+            None,
+        );
+        assert!(matches!(rows, Err(error) if error.kind() == crate::ErrorKind::Exhausted));
+    }
+
+    /// A flat row reports the block of the latest snapshot through the drained block, as a read
+    /// at that snapshot's own block does, though the snapshot follows the applied range whose
+    /// state the rows hold.
+    #[test]
+    fn flat_rows_report_a_snapshot_after_the_applied_range() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let prefix = [7; 32];
+        let keys = [0, 1].map(|suffix| [&prefix[..], &[suffix]].concat());
+        let entry = Entry::Main(Entry::of(&keys[0]).into_owned());
+        let merkle = crate::store::tests::stated(&store, |write| {
+            for key in &keys {
+                let _ = write
+                    .open_table(crate::state::STATE)
+                    .unwrap()
+                    .insert(
+                        key.as_slice(),
+                        crate::state::flat::Row::at(
+                            Some(StorageBytes::inline(b"value".as_slice())),
+                            1,
+                        ),
+                    )
+                    .unwrap();
+            }
+            crate::store::tests::applied(write, 1);
+            crate::state::tests::merkle(&write.open_table(crate::state::STATE).unwrap()).unwrap().0
+        });
+        let (snapshot, drained) = (3, 4);
+        let write = store.core().db.begin_write().unwrap();
+        let _ =
+            write.open_table(crate::store::RESUME).unwrap().insert(0, (drained, [0; 32])).unwrap();
+        store.commit_flushed(write, store.core().facts()).unwrap();
+        crate::store::tests::overlay(&store, merkle);
+        let mut published = store.core().facts();
+        let kind = Kind::Storage(Storage::Snapshot(entry.clone()));
+        let range = file::Range::Snapshot(snapshot);
+        let rows: Vec<_> = keys
+            .iter()
+            .map(|key| {
+                file::raw::storage(
+                    key,
+                    snapshot,
+                    Some(StorageBytes::inline(b"value".as_slice())),
+                    1024,
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+        let claim =
+            crate::tests::write_file(output.as_file_mut(), (&store, &kind, &range), &rows, 8 << 20)
+                .unwrap();
+        let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+        published
+            .insert(
+                store.core(),
+                &(kind, snapshot),
+                &file::Record {
+                    file: claim.file,
+                    range,
+                    crc: claim.footer_crc,
+                    writes: file::LogicalWrites::default(),
+                },
+            )
+            .unwrap();
+        published.drained = drained;
+        commit_files(&store, store.core().db.begin_write().unwrap(), published);
+        assert_eq!(store.core().published.load().published.view.applied, 1);
+        let mut admit = shukuzo_core::memory::Charge::default();
+        let (row, _) = exact(
+            store.core(),
+            &store.chain().genesis_hash(),
+            &entry,
+            &keys[1],
+            drained,
+            &crate::store::Hold::Work(store.core().lease(drained)),
+            Absent::Captured(None),
+            Provenance::Reported,
+            &mut admit,
+        );
+        assert_eq!(row.unwrap().unwrap().block, snapshot);
+        let mut seen = |_| Ok(());
+        let (rows, _) = read(
+            Arc::new(crate::state::kept::Publication::current(store.core())),
+            &store.chain().genesis_hash(),
+            &entry,
+            crate::store::Hold::Work(store.core().lease(drained)),
+            &prefix,
+            None,
+            Limit { rows: 1, bytes: 1024 },
+            Absent::Captured(None),
+            Provenance::Reported,
+            &mut admit,
+            &mut seen,
+            None,
+        );
+        assert_eq!(
+            rows.unwrap()
+                .unwrap()
+                .iter()
+                .map(|row| (row.key().to_vec(), row.block))
+                .collect::<Vec<_>>(),
+            [(keys[0].clone(), snapshot)]
+        );
+    }
+
+    #[test]
+    fn flat_available_rows_keep_their_write_blocks() {
+        let code = crate::import::tests::kept::runtime(false);
+        let (_directory, store, _) =
+            crate::import::tests::kept::history([code.clone(), code.clone(), code.clone(), code]);
+        let head = store.core().published.load().published.finalized.unwrap().0;
+        assert!(crate::state::kept::flat_available(&store.core().published.load().published, head));
+        let prefix = storage::encode_storage_key_prefix("Kept", "Second");
+        let key = [prefix.as_slice(), &[9; 32]].concat();
+        let entry = Entry::Main(Entry::of(&key).into_owned());
+        let mut admit = shukuzo_core::memory::Charge::default();
+        let genesis = store.chain().genesis_hash();
+        let mut point = |block| {
+            exact(
+                store.core(),
+                &genesis,
+                &entry,
+                &key,
+                block,
+                &crate::store::Hold::Work(store.core().lease(block)),
+                Absent::Captured(None),
+                Provenance::Reported,
+                &mut admit,
+            )
+            .0
+            .unwrap()
+            .unwrap()
+        };
+        // reason: the key is written once, by the store's first snapshot point, so every later
+        // block reads that write.
+        let written = point(head - 1);
+        assert!(written.block <= 4092, "{}", written.block);
+        let at_head = point(head);
+        assert_eq!(at_head.block, written.block);
+        assert_eq!(at_head.payload(), written.payload());
+        let mut seen = |_| Ok(());
+        let (rows, _) = read(
+            Arc::new(crate::state::kept::Publication::current(store.core())),
+            &genesis,
+            &entry,
+            crate::store::Hold::Work(store.core().lease(head)),
+            &prefix,
+            None,
+            Limit { rows: 1024, bytes: 1 << 20 },
+            Absent::Captured(None),
+            Provenance::Reported,
+            &mut admit,
+            &mut seen,
+            None,
+        );
+        let rows = rows.unwrap().unwrap();
+        let row = rows.iter().find(|row| row.key() == key).unwrap();
+        assert_eq!(row.block, written.block);
+    }
+    /// A scan selecting `block` reports each row's write block as the exact point read of its key
+    /// does, at the head, at an open block and, after the close, at a closed one.
+    #[test]
+    fn scans_report_the_point_reads_write_blocks() {
+        let code = crate::import::tests::kept::runtime(false);
+        let (_directory, store, _) =
+            crate::import::tests::kept::history([code.clone(), code.clone(), code.clone(), code]);
+        let genesis = store.chain().genesis_hash();
+        let mut admit = shukuzo_core::memory::Charge::default();
+        let mut agree = |block: u32| {
+            for name in ["Written", "Second"] {
+                let prefix = storage::encode_storage_key_prefix("Kept", name);
+                let entry = Entry::Main(Entry::of(&prefix).into_owned());
+                let mut seen = |_| Ok(());
+                let (rows, _) = read(
+                    Arc::new(crate::state::kept::Publication::current(store.core())),
+                    &genesis,
+                    &entry,
+                    crate::store::Hold::Work(store.core().lease(block)),
+                    &prefix,
+                    None,
+                    Limit { rows: 1024, bytes: 1 << 20 },
+                    Absent::Captured(None),
+                    Provenance::Reported,
+                    &mut admit,
+                    &mut seen,
+                    None,
+                );
+                let rows = rows.unwrap().unwrap();
+                assert!(!rows.is_empty(), "{name} at {block}");
+                for row in rows {
+                    let point = exact(
+                        store.core(),
+                        &genesis,
+                        &entry,
+                        row.key(),
+                        block,
+                        &crate::store::Hold::Work(store.core().lease(block)),
+                        Absent::Captured(None),
+                        Provenance::Reported,
+                        &mut admit,
+                    )
+                    .0
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(
+                        (row.block, row.payload()),
+                        (point.block, point.payload()),
+                        "{name} at {block}"
+                    );
+                }
+            }
+        };
+        let head = store.core().published.load().published.finalized.unwrap().0;
+        agree(head);
+        agree(head - 1);
+        let _ = store.close().unwrap();
+        assert!(store.core().published.load().published.drained > head - 1);
+        agree(head - 1);
+        // reason: a store cut during native synchronization reopens with an entry whose snapshot
+        // is below the applied block and whose later changes the flat rows alone hold.
+        let written = Entry::Main(
+            Entry::of(&storage::encode_storage_key_prefix("Kept", "Written")).into_owned(),
+        );
+        let mut published = store.core().facts();
+        let cut: Vec<_> = published
+            .catalogue
+            .iter()
+            .filter(|((kind, from), _)| {
+                matches!(kind, Kind::Storage(Storage::Changes(entry)) if entry == &written)
+                    || matches!(kind, Kind::Storage(Storage::Snapshot(entry)) if entry == &written && *from > 4092)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        assert_ne!(cut, Vec::new());
+        for key in &cut {
+            published.remove(key);
+        }
+        assert_eq!(
+            crate::state::kept::source(&published, &published.catalogue, &written, head, None)
+                .boundary(),
+            Some(4092)
+        );
+        assert!(published.view.applied > 4092);
+        store.core().install(store.core().opened(published).unwrap());
+        agree(head);
+    }
+
+    #[test]
+    fn unrelated_catalogue_entries_do_not_add_point_range_work() {
+        for unrelated in [256_u32, 4096] {
+            let directory = shukuzo_test_utils::directory::scratch();
+            let store = crate::store::tests::open(
+                directory.path(),
+                &[shukuzo_test_support::spec::small_genesis()],
+            );
+            let prefix = [7_u8; 32];
+            let keys =
+                (0..8_u8).map(|suffix| [prefix.as_slice(), &[suffix]].concat()).collect::<Vec<_>>();
+            crate::store::tests::stated(&store, |write| {
+                let mut flat = write.open_table(crate::state::STATE).unwrap();
+                for key in &keys {
+                    let _ = flat
+                        .insert(
+                            key.as_slice(),
+                            crate::state::flat::Row::at(Some(StorageBytes::inline(&[1_u8][..])), 1),
+                        )
+                        .unwrap();
+                }
+                drop(flat);
+                crate::store::tests::applied(write, 1);
+            });
+            let write = store.core().db.begin_write().unwrap();
+            let _ =
+                write.open_table(crate::store::RESUME).unwrap().insert(0, (1, [1; 32])).unwrap();
+            write.commit().unwrap();
+            let empty = crate::File::import(&mut &[][..]).unwrap();
+            let mut published = store.core().facts();
+            published.finalized = Some((1, H256([1; 32])));
+            published.drained = 1;
+            for number in 0..unrelated {
+                let mut other = [0_u8; 32];
+                other[..4].copy_from_slice(&number.to_be_bytes());
+                let entry = Entry::Main(Entry::of(&other).into_owned());
+                for storage in [Storage::Changes(entry.clone()), Storage::Snapshot(entry)] {
+                    let range = match storage {
+                        Storage::Changes(_) => file::Range::Changes(1..=1),
+                        Storage::Snapshot(_) => file::Range::Snapshot(1),
+                    };
+                    published
+                        .insert(
+                            store.core(),
+                            &(Kind::Storage(storage), 1),
+                            &file::Record {
+                                file: empty,
+                                range,
+                                crc: 0,
+                                writes: file::LogicalWrites::default(),
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+            store.core().install(store.core().opened(published).unwrap());
+
+            let mut cursor = Rows::<file::Row>::new(
+                Arc::clone(store.core()),
+                &store.chain().genesis_hash(),
+                Request {
+                    entry: Entry::Main(Entry::of(&prefix).into_owned()),
+                    block: 1,
+                    prefix: prefix.to_vec(),
+                    limit: Limit { rows: 64, bytes: 64 << 10 },
+                    absent: Absent::Captured(None),
+                    provenance: Provenance::Applied,
+                    admit: shukuzo_core::memory::Charge::default(),
+                },
+                crate::store::Hold::Work(store.core().lease(1)),
+            );
+            let actual = cursor.by_ref().flat_map(|(rows, _)| rows.unwrap()).collect::<Vec<_>>();
+            assert_eq!(
+                actual.iter().map(|row| row.key()).collect::<Vec<_>>(),
+                keys.iter().map(Vec::as_slice).collect::<Vec<_>>()
+            );
+            assert!(actual.iter().all(|row| row.block == 1 && row.payload() == [1, 1, 0, 0, 0, 1]));
+        }
+    }
+}

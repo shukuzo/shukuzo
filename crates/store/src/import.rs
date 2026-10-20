@@ -1,0 +1,343 @@
+use core::fmt;
+use core::ops::RangeInclusive;
+use std::sync::Arc;
+
+use arrow::array::{BinaryBuilder, BooleanBuilder, RecordBatch, UInt32Builder};
+use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_core::merkle::{Entry, StorageBytes};
+
+use crate::pin::Pin;
+use crate::{Store, StoreError, file, schema};
+
+pub(crate) fn same(left: Option<&Arc<Budget>>, right: Option<&Arc<Budget>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+    }
+}
+
+pub(crate) fn charge(budget: Option<&Arc<Budget>>, bytes: usize) -> Result<Charge, StoreError> {
+    if let Some(budget) = budget {
+        return Ok(budget.charge(bytes)?);
+    }
+    let mut charge = Charge::default();
+    charge.grow(bytes)?;
+    Ok(charge)
+}
+
+pub(crate) mod blocks;
+/// Chronological change readers over the current catalogue.
+pub mod cursor;
+pub use crate::generation::Direction;
+pub use crate::import::blocks::{Blocks, HeaderSteps};
+pub(crate) mod history;
+pub(crate) mod index;
+pub use crate::import::history::point::Rows;
+pub use crate::import::history::point::latest::{LatestRows, LatestSource};
+pub use crate::import::history::{History, Requested};
+pub use crate::import::index::prepare::{Candidates, Files, Index};
+
+/// A storage row.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Row {
+    /// The storage key.
+    pub key: Vec<u8>,
+    /// The block that wrote the row.
+    pub block: u32,
+    /// The value, flagged when it is the value's hash, or `None` for a deletion.
+    pub value: Option<StorageBytes<Vec<u8>>>,
+}
+
+/// A batch's bytes beyond which it ends before reaching `DataFusion`'s row count.
+///
+/// Values reach megabytes, as `:code` and block bodies do, a decoded row of a wide enum holds
+/// every variant's slots, and each batch a query reads is charged to its pool.
+pub const BATCH_BYTES: usize = 8 << 20;
+
+/// The largest byte offset a signed 32-bit Arrow binary column holds.
+const MAX_OFFSET: usize = 2_147_483_647;
+const _: () = assert!(BATCH_BYTES <= MAX_OFFSET);
+
+/// A file whose complete point or range was checked against authenticated commitments.
+///
+pub struct Changes {
+    pin: Pin<'static>,
+}
+
+impl fmt::Debug for Changes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Changes")
+            .field("kind", self.kind())
+            .field("range", &self.range())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The additional allocation allowance for mapping these rows of `entry` while their payloads
+/// remain live.
+///
+/// It includes Arrow buffers, offsets, validity, and complete-key reconstruction; a body row
+/// maps to one Arrow row per extrinsic.
+pub fn batch_bytes(entry: &Entry, rows: &[file::Row]) -> Result<usize, StoreError> {
+    let mut total: usize = 512;
+    for row in rows {
+        let outputs = match entry {
+            Entry::Extrinsics => {
+                let left = file::extrinsics(row.key(), row.payload())?.left();
+                let Ok(left) = usize::try_from(left) else { return Err(StoreError::SizeOverflow) };
+                left
+            }
+            Entry::Main(_) | Entry::Child(_) | Entry::Index(_) => 1,
+        };
+        let doubled =
+            row.key().len().checked_add(row.payload().len()).and_then(|bytes| bytes.checked_mul(2));
+        let Some(mapped) = outputs.checked_mul(128) else { return Err(StoreError::SizeOverflow) };
+        let Some(bytes) = doubled
+            .and_then(|bytes| bytes.checked_add(mapped))
+            .and_then(|bytes| bytes.checked_add(total))
+        else {
+            return Err(StoreError::SizeOverflow);
+        };
+        total = bytes;
+    }
+    Ok(total)
+}
+
+/// Whether the empty body's marker row counts as a row of a body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Empty {
+    /// The marker row of an empty body counts.
+    Include,
+    /// The marker row of an empty body does not count.
+    Exclude,
+}
+
+/// Whether a batch's key column holds each key whole or without its entry prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keys {
+    /// The complete key, including the main-storage entry prefix.
+    Complete,
+    /// The key after the entry prefix.
+    Suffix,
+}
+
+/// The rows [`batch`] maps these rows of `entry` to, checked as [`batch`] checks them.
+///
+/// No Arrow columns are built. A body gives one row per extrinsic, and the empty body's marker
+/// row only with [`Empty::Include`]; a storage entry gives one row per storage row.
+pub fn count(entry: &Entry, rows: &[file::Row], empty: Empty) -> Result<usize, StoreError> {
+    let prefix = match entry {
+        Entry::Main(key) => key.bytes(),
+        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
+    };
+    let mut count: usize = 0;
+    for row in rows {
+        if !row.key().starts_with(prefix) {
+            return Err(StoreError::UnexpectedKey);
+        }
+        if matches!(entry, Entry::Extrinsics) {
+            for extrinsic in file::extrinsics(row.key(), row.payload())? {
+                let file::Extrinsic { ordinal: index, hashed: _, encoded: _ } = extrinsic?;
+                count += usize::from(index.is_some() || empty == Empty::Include);
+            }
+        } else {
+            let _ = file::storage(row.payload())?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Maps one admitted native read into canonical Arrow input columns.
+///
+/// Complete keys include the main-storage entry prefix; typed storage decoding consumes suffixes
+/// instead. A body's empty marker row is mapped only with [`Empty::Include`].
+pub fn batch(
+    entry: &Entry,
+    rows: &[file::Row],
+    keys: Keys,
+    empty: Empty,
+) -> Result<RecordBatch, StoreError> {
+    let prefix = match entry {
+        Entry::Main(key) => key.bytes(),
+        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
+    };
+    if rows.iter().any(|row| !row.key().starts_with(prefix)) {
+        return Err(StoreError::UnexpectedKey);
+    }
+    if matches!(entry, Entry::Extrinsics) {
+        return bodies(rows, empty);
+    }
+    let complete = keys == Keys::Complete;
+    let key_bytes = binary_length(rows.iter().map(|row| row.key().len()))?;
+    let value_bytes = binary_length(rows.iter().map(|row| row.payload().len()))?;
+    let mut key_column = BinaryBuilder::with_capacity(rows.len(), key_bytes);
+    let mut blocks = UInt32Builder::with_capacity(rows.len());
+    let mut hashed = BooleanBuilder::with_capacity(rows.len());
+    let mut values = BinaryBuilder::with_capacity(rows.len(), value_bytes);
+    for row in rows {
+        blocks.append_value(row.block);
+        let key = row.key();
+        key_column.append_value(if complete {
+            key
+        } else {
+            key.strip_prefix(prefix).expect("every key starts with its entry prefix")
+        });
+        match file::storage(row.payload())? {
+            Some(StorageBytes { hashed: hash, bytes: value }) => {
+                hashed.append_value(hash);
+                values.append_value(value);
+            }
+            None => {
+                hashed.append_null();
+                values.append_null();
+            }
+        }
+    }
+    Ok(RecordBatch::try_new(
+        schema::raw(if complete { "key" } else { "suffix" }, "value"),
+        vec![
+            Arc::new(key_column.finish()),
+            Arc::new(blocks.finish()),
+            Arc::new(hashed.finish()),
+            Arc::new(values.finish()),
+        ],
+    )?)
+}
+
+/// Maps body rows to Arrow columns, one row per extrinsic.
+fn bodies(rows: &[file::Row], empty: Empty) -> Result<RecordBatch, StoreError> {
+    let (mut outputs, mut value_bytes) = (0_usize, 0_usize);
+    for row in rows {
+        let left = file::extrinsics(row.key(), row.payload())?.left();
+        outputs = usize::try_from(left)
+            .ok()
+            .and_then(|left| outputs.checked_add(left))
+            .ok_or(StoreError::CountOverflow)?;
+        value_bytes = value_bytes
+            .checked_add(row.payload().len())
+            .filter(|total| *total <= MAX_OFFSET)
+            .ok_or(StoreError::ColumnTooLarge)?;
+    }
+    let mut indexes = UInt32Builder::with_capacity(outputs);
+    let mut blocks = UInt32Builder::with_capacity(outputs);
+    let mut hashed = BooleanBuilder::with_capacity(outputs);
+    let mut values = BinaryBuilder::with_capacity(outputs, value_bytes);
+    for row in rows {
+        for extrinsic in file::extrinsics(row.key(), row.payload())? {
+            let file::Extrinsic { ordinal: index, hashed: hash, encoded: value } = extrinsic?;
+            if index.is_none() && empty == Empty::Exclude {
+                continue;
+            }
+            blocks.append_value(row.block);
+            indexes.append_option(index);
+            hashed.append_value(hash);
+            match index {
+                Some(_) => values.append_value(value),
+                None => values.append_null(),
+            }
+        }
+    }
+    Ok(RecordBatch::try_new(
+        schema::bodies(None),
+        vec![
+            Arc::new(indexes.finish()),
+            Arc::new(blocks.finish()),
+            Arc::new(hashed.finish()),
+            Arc::new(values.finish()),
+        ],
+    )?)
+}
+
+fn binary_length(lengths: impl Iterator<Item = usize>) -> Result<usize, StoreError> {
+    let mut bytes: usize = 0;
+    for length in lengths {
+        let Some(total) = bytes.checked_add(length).filter(|total| *total <= MAX_OFFSET) else {
+            return Err(StoreError::ColumnTooLarge);
+        };
+        bytes = total;
+    }
+    Ok(bytes)
+}
+
+impl Changes {
+    pub(crate) fn open(pin: Pin<'static>) -> Result<Self, StoreError> {
+        if !matches!(pin.kind(), file::Kind::Storage(_)) {
+            return Err(StoreError::InvalidTag);
+        }
+        pin.validate_file()?;
+        Ok(Self { pin })
+    }
+
+    /// Reader metadata ownership admitted before cloning the bound entry or allocating its declaration.
+    pub fn read_bytes(&self) -> Result<usize, StoreError> {
+        self.pin.read_bytes()
+    }
+
+    /// Opens a bounded key-ordered cursor over this captured file.
+    pub fn scan_keys(
+        &self,
+        blocks: RangeInclusive<u32>,
+        prefix: Option<Vec<u8>>,
+        allowance: usize,
+    ) -> Result<file::raw::paged::rows::KeyRows<'_>, StoreError> {
+        self.pin.scan_keys(allowance, blocks, prefix)
+    }
+
+    /// Opens a bounded forward block-ordered cursor over this captured file.
+    pub fn scan_blocks(
+        &self,
+        blocks: RangeInclusive<u32>,
+        prefix: Option<Vec<u8>>,
+        allowance: usize,
+    ) -> Result<file::raw::paged::rows::BlockRows<'_>, StoreError> {
+        self.pin.scan_blocks(allowance, blocks, prefix, Direction::Forward)
+    }
+
+    /// The file's identity.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn file(&self) -> file::File {
+        self.pin.file()
+    }
+
+    /// ```compile_fail,E0308
+    /// use shukuzo_store::import::Changes;
+    /// use shukuzo_store::file::Chain;
+    /// fn chain_file(changes: &Changes) -> &Chain { changes.kind() }
+    /// ```
+    pub fn kind(&self) -> &file::Storage {
+        let file::Kind::Storage(kind) = self.pin.kind() else {
+            // reason: the only constructor accepts only storage files.
+            unreachable!("Changes::open accepts only storage files");
+        };
+        kind
+    }
+
+    /// The blocks the file holds history for.
+    pub fn range(&self) -> RangeInclusive<u32> {
+        self.pin.range()
+    }
+}
+
+/// Refuses work for a caller that has gone.
+pub(crate) fn require_active<Active: Fn() -> bool + ?Sized>(
+    active: Option<&Active>,
+) -> Result<(), StoreError> {
+    if active.is_some_and(|active| !active()) { Err(StoreError::QueryClosed) } else { Ok(()) }
+}
+
+/// Counts the stored file of `kind` at `from` against pruning; the caller holds the files lock.
+pub(crate) fn held(
+    store: &Arc<Store>,
+    kind: &file::Kind,
+    from: u32,
+) -> Result<Pin<'static>, StoreError> {
+    if !matches!(kind, file::Kind::Storage(_)) {
+        return Err(StoreError::InvalidTag);
+    }
+    crate::pin::open_with(store, kind, from, crate::store::FileAccess::Public)
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

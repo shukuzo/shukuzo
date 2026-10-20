@@ -1,0 +1,203 @@
+use crate::code::written::storage;
+use crate::code::{advance, file, history};
+use crate::support::executor;
+use shukuzo_test_utils::vectors::protected;
+
+use arrow::array::AsArray as _;
+use arrow::datatypes::{DataType, Field};
+use frame_decode::storage::{StorageTypeInfo as _, encode_storage_key_prefix};
+use frame_metadata::RuntimeMetadata;
+use parity_scale_codec::{Compact, Encode as _};
+use serde_json::json;
+use shukuzo_core::encode;
+use shukuzo_core::merkle::Entry;
+use shukuzo_core::schema::{Schema, SelectedStorage};
+use shukuzo_store::file::{Kind, Storage};
+use shukuzo_store::runtime::Code;
+use shukuzo_store::verify;
+use sp_storage::well_known_keys::CODE;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[test]
+fn events_are_the_system_changes() {
+    let (blob, metadata) = crate::support::finney_metadata();
+    let RuntimeMetadata::V16(portable) = &metadata.original().1 else {
+        panic!("kept metadata version")
+    };
+    let key = encode_storage_key_prefix("System", "Events");
+    let info = portable.storage_info("System", "Events").unwrap();
+    let SelectedStorage { schema, hashers, sequence } =
+        Schema::new(Arc::clone(metadata.original()), &metadata.identity(), &[])
+            .unwrap()
+            .storage(&info)
+            .unwrap();
+    assert_eq!(hashers, []);
+    assert_eq!(sequence, Some(0));
+    let field = Arc::new(schema.columns()[0].1.as_ref().clone().with_nullable(true));
+    let fields = Arc::new(arrow::datatypes::Schema::new(vec![
+        Arc::new(Field::new("index", DataType::UInt32, true)),
+        Arc::new(Field::new("block", DataType::UInt32, false)),
+        Arc::new(Field::new("hashed", DataType::Boolean, true)),
+        field,
+    ]));
+    // reason: one recorded block shows the receive path; the SQL test
+    // `kept_events_and_extrinsics_reencode_from_sql` and core's decode tests re-encode all three.
+    {
+        let number = 8_870_129;
+        let input = protected(format!("shapes/finney/{number}.json"));
+        let vector: serde_json::Value = serde_json::from_slice(&input).unwrap();
+        let bytes = vector["events"].as_str().unwrap();
+        let bytes = hex::decode(bytes).unwrap();
+        let before = BTreeMap::from([(CODE.to_vec(), blob.clone()), (key.to_vec(), vec![0])]);
+        let states = [
+            before.clone(),
+            before,
+            BTreeMap::from([(CODE.to_vec(), blob.clone()), (key.to_vec(), bytes.clone())]),
+        ];
+        // reason: bootstrapped at 4093, the store closes the changes from 4094 through the file
+        // range's last block, 4095, which writes the events.
+        let block = 4095;
+        let (_directory, source, headers, mut authority, _document) =
+            history(&states, block - 2, json!({}));
+        let code = file(
+            &source,
+            &Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned()))),
+            block - 2,
+        )
+        .unwrap();
+        let mut merkle =
+            vec![(headers[0].clone(), source.state().unwrap().merkle().unwrap().clone())];
+        advance(&source, &mut authority, &headers[1], &states[0], &states[1]);
+        let snapshot = file(
+            &source,
+            &Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(&key).into_owned()))),
+            block - 1,
+        )
+        .unwrap();
+        merkle.push((headers[1].clone(), source.state().unwrap().merkle().unwrap().clone()));
+        advance(&source, &mut authority, &headers[2], &states[1], &states[2]);
+        merkle.push((headers[2].clone(), source.state().unwrap().merkle().unwrap().clone()));
+        let proven = verify::merkle_values(
+            merkle,
+            authority.head().unwrap(),
+            crate::budget().charge(0).unwrap(),
+        )
+        .unwrap();
+        let changes = file(
+            &source,
+            &Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned()))),
+            block - 1,
+        )
+        .unwrap();
+        let _ = storage(&source, &source, &code, &proven).unwrap();
+        let _ = storage(&source, &source, &snapshot, &proven).unwrap();
+        let imported = storage(&source, &source, &changes, &proven).unwrap();
+        assert_eq!(imported.kind(), &Storage::Changes(Entry::Main(Entry::of(&key).into_owned())));
+        assert_eq!(imported.range(), block - 1..=block);
+        assert_eq!(
+            source.pin(&Kind::Storage(imported.kind().clone()), block - 1).unwrap().file(),
+            imported.file()
+        );
+        let rows = crate::code::typed_batches(&source, &imported).unwrap();
+        assert_eq!(rows[0].schema().fields(), fields.fields());
+        assert_eq!(rows.len(), 1);
+        let indices = rows[0].column(0).as_primitive::<arrow::datatypes::UInt32Type>();
+        let encode = encode::rows(&schema, 0, rows[0].column(3).as_ref()).unwrap();
+        // The vector index identifies each event independently of the decoder batch order.
+        let mut events: Vec<_> = (0..rows[0].num_rows())
+            .map(|row| (indices.value(row), encode.row(row).unwrap()))
+            .collect();
+        events.sort();
+        let mut actual = Compact(events.len() as u32).encode();
+        for (_, event) in events {
+            actual.extend(event);
+        }
+        assert_eq!(actual, bytes, "{number}");
+    }
+}
+
+#[test]
+fn event_entry_moves_with_runtime_metadata() {
+    let old = crate::code::storage_runtime(
+        1,
+        scale_info::meta_type::<u32>(),
+        scale_info::meta_type::<u32>(),
+        vec![frame_metadata::v14::StorageHasher::Identity],
+        scale_info::meta_type::<Vec<crate::code::EventRecord<u32>>>(),
+    );
+    let executor = executor();
+    let original = Code::new(&old, &executor).unwrap().metadata().unwrap();
+    let mut updated =
+        <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
+            &mut original.original().encode().as_slice(),
+        )
+        .unwrap();
+    let RuntimeMetadata::V14(portable) = &mut updated.1 else { unreachable!() };
+    portable.pallets[0].storage.as_mut().unwrap().prefix = "Moved".into();
+    let new = crate::code::metadata_code(2, 1, updated);
+    let current = Code::new(&new, &executor).unwrap().metadata().unwrap();
+    let old_key = encode_storage_key_prefix("Physical", "Stable");
+    let new_key = encode_storage_key_prefix("Moved", "Stable");
+    assert_eq!(original.events(), Some(&Entry::Main(Entry::of(&old_key).into_owned())));
+    assert_eq!(current.events(), Some(&Entry::Main(Entry::of(&new_key).into_owned())));
+    let states = [
+        BTreeMap::from([
+            (CODE.to_vec(), old),
+            (old_key.to_vec(), crate::code::event(crate::code::Phase::Initialization, 1_u32)),
+        ]),
+        BTreeMap::from([
+            (CODE.to_vec(), new.clone()),
+            (old_key.to_vec(), crate::code::event(crate::code::Phase::Finalization, 2_u32)),
+        ]),
+        BTreeMap::from([
+            (CODE.to_vec(), new.clone()),
+            (new_key.to_vec(), crate::code::event(crate::code::Phase::ApplyExtrinsic(0), 3_u32)),
+        ]),
+        BTreeMap::from([
+            (CODE.to_vec(), new),
+            (new_key.to_vec(), crate::code::event(crate::code::Phase::ApplyExtrinsic(1), 4_u32)),
+        ]),
+    ];
+    // reason: history begins after the bootstrap block, so 4091 bootstraps the state 4092
+    // keeps.
+    let all: Vec<_> = core::iter::once(states[0].clone()).chain(states.iter().cloned()).collect();
+    let (_directory, store, all_headers, mut authority, _document) = history(&all, 4091, json!({}));
+    let headers = &all_headers[1..];
+    advance(&store, &mut authority, &headers[0], &all[0], &states[0]);
+    assert_eq!(crate::code::close(&store).unwrap(), Some(4092..=4092));
+    crate::code::advance_through(&store, &mut authority, headers, &states);
+    assert_eq!(crate::code::close(&store).unwrap(), Some(4093..=4095));
+    for (key, block, identity) in
+        [(old_key, 4092, original.identity()), (new_key, 4094, current.identity())]
+    {
+        let changes = store
+            .changes(
+                &Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&key).into_owned()))),
+                4092,
+            )
+            .unwrap();
+        assert_eq!(crate::code::declaration(&store, block).unwrap().unwrap().identity(), identity);
+        let rows = crate::code::native_rows(&changes).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.block).collect::<Vec<_>>(),
+            if block == 4092 { vec![4093, 4094] } else { vec![4094, 4095] }
+        );
+        for row in &rows {
+            assert_eq!(
+                shukuzo_store::file::storage(row.payload())
+                    .unwrap()
+                    .map(|value| value.bytes.to_vec()),
+                states[(row.block - 4092) as usize].get(key.as_slice()).cloned()
+            );
+        }
+        assert_eq!(
+            crate::code::typed_batches(&store, &changes)
+                .unwrap()
+                .iter()
+                .map(arrow::array::RecordBatch::num_rows)
+                .sum::<usize>(),
+            2
+        );
+    }
+}

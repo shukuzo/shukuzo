@@ -1,0 +1,2273 @@
+use core::num::NonZeroU32;
+use shukuzo_core::merkle::StorageBytes;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use parity_scale_codec::Encode;
+use rayon::ThreadPoolBuilder;
+use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
+use sc_consensus_grandpa::AuthoritySetHardFork;
+use shukuzo_core::block::Header;
+use shukuzo_core::memory::Charge;
+use shukuzo_test_support::{generated, justification};
+use sp_blockchain::HeaderBackend as _;
+use sp_consensus_grandpa::{ConsensusLog, GRANDPA_ENGINE_ID, ScheduledChange};
+use sp_core::{H256, Pair as _};
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
+use sp_runtime::{Digest, DigestItem};
+use sp_storage::StateVersion;
+
+use crate::chain::tests::chain;
+use crate::finality::{AuthoritySet, Finalized, WarpSyncFragment, check_consensus_versions};
+use crate::pruning::Pruning;
+use crate::store::FILES;
+use crate::{ErrorKind, Store, StoreError, Unfinalized};
+
+/// The authority set for the SDK's hard forks, the type the test chain documents carry.
+pub(crate) fn authority_set(
+    forks: &[AuthoritySetHardFork<shukuzo_core::block::Block>],
+) -> Result<AuthoritySet, StoreError> {
+    authority_set_at(forks, None)
+}
+
+pub(crate) fn authority_set_at(
+    forks: &[AuthoritySetHardFork<shukuzo_core::block::Block>],
+    checkpoint: Option<(H256, u32)>,
+) -> Result<AuthoritySet, StoreError> {
+    let forks: Vec<_> = forks
+        .iter()
+        .map(|fork| crate::chain::AuthoritySetHardFork {
+            set_id: fork.set_id,
+            block: fork.block,
+            authorities: fork.authorities.clone(),
+            last_finalized: fork.last_finalized,
+        })
+        .collect();
+    AuthoritySet::with_checkpoint(&forks, checkpoint.as_ref())
+}
+
+thread_local! {
+    pub(crate) static READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    pub(crate) static VERIFICATIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    pub(crate) static HEADER_READS: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
+}
+
+#[test]
+fn warp_finality_retains_verified_bytes_without_decoding_justifications() {
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
+    let genesis = shukuzo_test_support::history::header(0, H256::zero(), H256::zero());
+    let header = shukuzo_test_support::history::child(&genesis, H256::zero());
+    let mut authorities = authority_set(&[AuthoritySetHardFork {
+        set_id: 0,
+        block: (genesis.hash(), 0),
+        authorities: vec![(key.public(), 1)],
+        last_finalized: None,
+    }])
+    .unwrap();
+    let _ = authorities.advance(core::slice::from_ref(&genesis), None).unwrap();
+    let proof = justification::justification(&header, &[key], 1, 0).encode();
+    let _ =
+        sc_consensus_grandpa::GrandpaJustification::<shukuzo_core::block::Block>::decode_and_verify_finalizes(
+            &proof,
+            (header.hash(), header.number),
+            0,
+            &authorities.voters.set,
+        )
+        .unwrap();
+    let mut opaque = (1_u64, header.hash(), header.number).encode();
+    opaque.extend(parity_scale_codec::Compact(u32::MAX).encode());
+    let _ = shukuzo_core::scale::decode_all::<
+        sc_consensus_grandpa::GrandpaJustification<shukuzo_core::block::Block>,
+    >(&opaque)
+    .unwrap_err();
+    let mut encoded = authorities.clone();
+    let (retained, peak) =
+        crate::tests::allocated(|| encoded.advance_warp(&header, &opaque, 0).unwrap().unwrap());
+    let bound = header.encoded_size()
+        + opaque.len()
+        + size_of::<crate::finality::FinalizedHeader>()
+        + 4 * size_of::<usize>()
+        + align_of::<usize>()
+        - 1;
+    assert!(peak <= bound, "retention peak {peak}, bound {bound}");
+    assert_eq!(retained.justification(), Some(opaque.as_slice()));
+    assert_eq!(retained.header(), &header);
+    let mut wrong_set = authorities.clone();
+    VERIFICATIONS.set(0);
+    assert_eq!(wrong_set.advance_warp(&header, &proof, 1).unwrap_err().kind(), ErrorKind::Source);
+    assert_eq!(wrong_set.head().unwrap().header(), &genesis);
+    let retained = authorities.advance_warp(&header, &proof, 0).unwrap().unwrap();
+    assert_eq!(retained.justification(), Some(proof.as_slice()));
+    assert_eq!(retained.header(), &header);
+    assert_eq!(VERIFICATIONS.get(), 0);
+}
+
+#[test]
+fn block_row_allocation_slope() {
+    let inputs: Vec<_> = (1..=32)
+        .map(|number| {
+            let header = Header {
+                parent_hash: H256::zero(),
+                number,
+                state_root: H256::repeat_byte(1),
+                extrinsics_root: H256::repeat_byte(2),
+                digest: Digest::default(),
+            };
+            (number, header.encode())
+        })
+        .collect();
+    crate::tests::allocation_slope(
+        "blocks",
+        |count| {
+            let mut charge = Charge::default();
+            let rows = inputs[..count]
+                .iter()
+                .map(|(number, encoded)| {
+                    crate::file::raw::block(*number, encoded, None, usize::MAX).unwrap()
+                })
+                .collect::<Vec<_>>();
+            let native_calls = crate::tests::calls();
+            let headers = rows
+                .into_iter()
+                .map(|row| {
+                    super::decoded_row_at(row.block, row.into_payload(), 0, &mut charge).unwrap()
+                })
+                .collect::<Vec<_>>();
+            (headers, native_calls)
+        },
+        |count, headers| {
+            assert_eq!(headers.len(), count);
+        },
+    );
+}
+
+#[test]
+fn selected_header_rows_keep_checks() {
+    const BYTES: usize = 32 << 20;
+    for (first, variant) in [(10, 0), (10, 1), (10, 2), (10, 3), (10, 4), (u32::MAX - 2, 0)] {
+        let end = first + 2;
+        let headers: Vec<_> = (first..=end)
+            .map(|number| Header {
+                parent_hash: H256::zero(),
+                number,
+                state_root: H256::repeat_byte(1),
+                extrinsics_root: H256::repeat_byte(2),
+                digest: Digest::default(),
+            })
+            .collect();
+        let rows: Vec<_> = headers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, header)| {
+                if variant == 1 && index == 1 || variant == 4 && index == 2 {
+                    return None;
+                }
+                let encoded = match (variant, index) {
+                    (2, 1) => {
+                        let mut header = header.clone();
+                        header.number = 99;
+                        header.encode()
+                    }
+                    (3, 1) => vec![255],
+                    _ => header.encode(),
+                };
+                let mut payload = (encoded.len() as u32).to_le_bytes().to_vec();
+                payload.extend(encoded);
+                payload.push(0);
+                Some(
+                    crate::file::Row::from_payload(
+                        &header.number.to_be_bytes(),
+                        header.number,
+                        payload,
+                        BYTES,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let kind = crate::file::Kind::Chain(crate::file::Chain::Block);
+        let range = crate::file::Range::Changes(first..=end);
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+        let claim = crate::file::testing::write_test_claim(
+            output.as_file_mut(),
+            directory.path(),
+            &crate::file::testing::Declared {
+                chain: H256::zero(),
+                kind: &kind,
+                range: &range,
+                blocks_per_file: store.chain().blocks_per_file(),
+            },
+            &rows,
+            BYTES,
+        )
+        .unwrap();
+        let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+        let pin = crate::pin::open_row(
+            store.core(),
+            &H256::zero(),
+            &kind,
+            first,
+            &crate::file::Record {
+                file: claim.file,
+                range,
+                crc: claim.footer_crc,
+                writes: Default::default(),
+            },
+        )
+        .unwrap();
+        let read = |selected: core::ops::RangeInclusive<u32>| {
+            let budget = Arc::new(shukuzo_core::memory::Budget::new(BYTES).unwrap());
+            let mut charge = budget.charge(crate::file::READ_BYTES).unwrap();
+            selected
+                .map(|number| {
+                    let (payload, _working) =
+                        super::pinned_header_payload(&pin, number, Some(&budget), None)?.unwrap();
+                    super::decoded_row_at(number, payload, 0, &mut charge)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let all = read(first..=end);
+        let selected = read(first + 1..=first + 1);
+        match variant {
+            0 => {
+                let all = all.unwrap();
+                assert_eq!(all.len(), 3);
+                assert_eq!(selected.unwrap(), vec![all[1].clone()]);
+            }
+            1 | 4 => {
+                assert!(matches!(all, Err(StoreError::InvalidHeaderPath)));
+                if variant == 1 {
+                    assert_eq!(selected.unwrap_err().kind(), ErrorKind::Source)
+                } else {
+                    assert_eq!(selected.unwrap()[0].header, headers[1]);
+                    assert_eq!(read(end..=end).unwrap_err().kind(), ErrorKind::Source)
+                }
+            }
+            2 => {
+                assert!(matches!(all, Err(StoreError::InvalidHeaderPath)));
+                assert_eq!(selected.unwrap_err().kind(), ErrorKind::Source);
+            }
+            3 => {
+                assert!(matches!(all, Err(StoreError::Decode(_))), "{all:?}");
+                assert_eq!(selected.unwrap_err().kind(), ErrorKind::Source);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(read(first..=first).unwrap()[0].header, headers[0]);
+    }
+}
+
+pub(crate) fn open(
+    path: &Path,
+    forks: &[AuthoritySetHardFork<shukuzo_core::block::Block>],
+) -> Arc<Store> {
+    Store::open(
+        path,
+        chain(forks),
+        Vec::new(),
+        Some(Pruning {
+            states: Some(NonZeroU32::new(1).unwrap()),
+            blocks: Some(NonZeroU32::new(1).unwrap()),
+        }),
+        crate::Resources {
+            pools: crate::Pools {
+                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                sync: crate::sync::testing::observed,
+            },
+            budgets: crate::Budgets {
+                cache_bytes: 64 << 20,
+                open_files: crate::store::tests::OPEN_FILES,
+            },
+        },
+        None,
+        &crate::testing::RANDOMNESS,
+    )
+    .unwrap()
+}
+
+pub(crate) fn history(
+    end: u32,
+) -> (Vec<AuthoritySetHardFork<shukuzo_core::block::Block>>, Vec<Finalized>) {
+    let keys: Vec<_> =
+        (1..=5).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
+    let change = |index: usize, delay| ScheduledChange {
+        next_authorities: vec![(keys[index].public(), index as u64 + 1)],
+        delay,
+    };
+    let state = state();
+    let mut headers = vec![Header {
+        number: 4072,
+        parent_hash: H256::zero(),
+        state_root: BlakeTwo256::trie_root(
+            state.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
+            StateVersion::V1,
+        ),
+        extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
+        digest: Digest::default(),
+    }];
+    for number in 4073..=end {
+        let mut header = headers.last().unwrap().clone();
+        header.parent_hash = header.hash();
+        header.number = number;
+        header.digest = Digest::default();
+        let log = match number {
+            4077 => Some(ConsensusLog::ScheduledChange(change(1, 5))),
+            4084 => Some(ConsensusLog::ForcedChange(4082, change(2, 4))),
+            4092 => Some(ConsensusLog::ScheduledChange(change(3, 2))),
+            8500 => Some(ConsensusLog::ScheduledChange(change(4, 500))),
+            _ => None,
+        };
+        if let Some(log) = log {
+            header.digest.push(DigestItem::Consensus(GRANDPA_ENGINE_ID, log.encode()));
+        }
+        headers.push(header);
+    }
+    let forks: Vec<_> = [(4072, 0, 0), (4088, 7, 2)]
+        .into_iter()
+        .map(|(number, set_id, key)| {
+            let header = &headers[(number - 4072) as usize];
+            AuthoritySetHardFork::<shukuzo_core::block::Block> {
+                set_id,
+                block: (header.hash(), number),
+                authorities: vec![(keys[key].public(), key as u64 + 1)],
+                last_finalized: None,
+            }
+        })
+        .collect();
+    let mut authorities = authority_set(&forks).unwrap();
+
+    let mut states = BTreeMap::new();
+    let mut first = 4072;
+    let mut checkpoints =
+        vec![(4072, None, 0), (4082, Some(0), 0), (4088, None, 7), (4094, Some(2), 7)];
+    checkpoints.extend(
+        [(5000, 3, 8), (9000, 3, 8), (13000, 4, 9)]
+            .into_iter()
+            .filter(|(last, _, _)| *last < end)
+            .map(|(last, key, set)| (last, Some(key), set)),
+    );
+    checkpoints.push(if end > 9000 { (end, Some(4), 9) } else { (end, Some(3), 8) });
+    for (last, key, set) in checkpoints {
+        let path = &headers[(first - 4072) as usize..=(last - 4072) as usize];
+        let proof = key.map(|key| {
+            justification::justification(
+                path.last().unwrap(),
+                core::slice::from_ref(&keys[key]),
+                1,
+                set,
+            )
+        });
+        let mut finalized = authorities
+            .advance(path, proof.as_ref().map(Encode::encode).as_deref())
+            .unwrap()
+            .unwrap();
+        let _ = states.insert(last, finalized.clone());
+        for header in path[..path.len() - 1].iter().rev() {
+            finalized = finalized.parent(header.clone()).unwrap();
+            let _ = states.insert(header.number, finalized.clone());
+        }
+        first = last + 1;
+    }
+    assert_eq!(authorities.set_id(), if end >= 9000 { 9 } else { 8 });
+    (forks, states.into_values().collect())
+}
+
+/// The chain of `headers` under one hard fork at its first block, whose one authority signs one
+/// justification of its last: the hard fork, and the finality of each header.
+pub(crate) fn signed(
+    headers: &[Header],
+) -> (Vec<AuthoritySetHardFork<shukuzo_core::block::Block>>, Vec<Finalized>) {
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
+    let (first, rest) = headers.split_first().unwrap();
+    let forks = vec![AuthoritySetHardFork {
+        set_id: 0,
+        block: (first.hash(), first.number),
+        authorities: vec![(key.public(), 1)],
+        last_finalized: None,
+    }];
+    let mut authorities = authority_set(&forks).unwrap();
+    let mut finalized = vec![authorities.advance(&headers[..1], None).unwrap().unwrap()];
+    if let Some((last, between)) = rest.split_last() {
+        let proof = justification::justification(last, core::slice::from_ref(&key), 1, 0).encode();
+        let mut state = authorities.advance(rest, Some(&proof)).unwrap().unwrap();
+        let mut states = vec![state.clone()];
+        for header in between.iter().rev() {
+            state = state.parent(header.clone()).unwrap();
+            states.push(state.clone());
+        }
+        finalized.extend(states.into_iter().rev());
+    }
+    (forks, finalized)
+}
+
+/// The state of every history header: a value and the test chain's runtime.
+fn state() -> BTreeMap<Vec<u8>, Vec<u8>> {
+    BTreeMap::from([
+        (
+            sp_storage::well_known_keys::CODE.to_vec(),
+            chain(&[shukuzo_test_support::spec::small_genesis()]).code().blob().to_vec(),
+        ),
+        (b"a".to_vec(), b"value".to_vec()),
+    ])
+}
+
+/// Bootstraps `states[index]`.
+pub(crate) fn bootstrap(store: &Store, states: &[Finalized], index: usize) {
+    let state = state();
+    let finalized = &states[index];
+    let _ = {
+        let _import = store.import_lock().write();
+        store.bootstrap(
+            state.iter().map(|(key, value)| {
+                Ok(crate::Row {
+                    child: None,
+                    key: key.clone(),
+                    value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+                })
+            }),
+            finalized,
+            None,
+        )
+    }
+    .unwrap();
+}
+
+pub(crate) fn append(store: &Store, states: &[Finalized]) {
+    for finalized in states {
+        let block =
+            Unfinalized::new(finalized.header().clone(), Vec::new(), Vec::new(), StateVersion::V1);
+        let _ = {
+            let _closing = store.import_lock().upgradable_read();
+            store.close()
+        }
+        .unwrap();
+        let _ = {
+            let _import = store.import_lock().write();
+            store.commit(
+                crate::Candidate {
+                    changes: block,
+                    body: Encode::encode(&parity_scale_codec::Compact(0_u32)),
+                    version: StateVersion::V1,
+                },
+                finalized,
+            )
+        }
+        .unwrap();
+    }
+}
+
+fn count(store: &Store) -> u64 {
+    store.core().db.begin_read().unwrap().open_table(FILES).unwrap().len().unwrap()
+}
+
+/// A chain file's range lies inside one file range; historical execution records a range that
+/// ends where its execution stopped, so the range need not reach the file range's end.
+#[test]
+fn chain_files_lie_inside_one_file_range() {
+    let (forks, _) = history(4095);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &forks);
+    let per_file = store.chain().blocks_per_file();
+    let boundary = 4095 / per_file * per_file;
+    let kind = crate::file::Kind::Chain(crate::file::Chain::Merkle);
+    let rows = [crate::file::Row::new(b"a", boundary - 2, &[1, 1, 0, 0, 0, 42], 32 << 20).unwrap()];
+    let read = |range: crate::file::Range| {
+        let mut file = tempfile::tempfile().unwrap();
+        let claim =
+            crate::tests::write_file(&mut file, (&store, &kind, &range), &rows, 32 << 20).unwrap();
+        std::io::Seek::rewind(&mut file).unwrap();
+        let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+        let mut charge = budget.charge(0).unwrap();
+        crate::file::testing::native(
+            file,
+            &claim.file,
+            &store.chain().genesis_hash(),
+            &mut charge,
+            per_file,
+        )
+        .map(|(_, (_, range, _))| range)
+    };
+    let partial = crate::file::Range::Changes(boundary - 1..=boundary - 1);
+    assert_eq!(read(partial.clone()).unwrap(), partial);
+    assert!(matches!(
+        read(crate::file::Range::Changes(boundary - 1..=boundary)),
+        Err(StoreError::BindingMismatch)
+    ));
+    assert_eq!(count(&store), 0);
+}
+
+#[test]
+fn authority_set_persists_across_open() {
+    let (forks, states) = history(4095);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let mut store = open(directory.path(), &forks);
+    bootstrap(&store, &states, 0);
+    let mut first = 1;
+    for end in [4077, 4082, 4085, 4088, 4092, 4093, 4094, 4095] {
+        let last = (end - 4072) as usize;
+        append(&store, &states[first..=last]);
+        let expected = store.authority_set();
+        assert_eq!(
+            expected.set_id(),
+            match end {
+                4077 => 0,
+                4082 | 4085 => 1,
+                4088 | 4092 | 4093 => 7,
+                _ => 8,
+            }
+        );
+        let pending = expected.pending.as_ref().map(|(at, ..)| *at);
+        assert_eq!(
+            pending,
+            match end {
+                4077 => Some(4082),
+                4092 | 4093 => Some(4094),
+                _ => None,
+            }
+        );
+        assert_eq!(expected.forced.as_ref().map(|(at, _)| *at), (end == 4085).then_some(4088));
+        if end == 4093 {
+            let next = &states[last + 1];
+            let write = store.core().db.begin_write().unwrap();
+            let mut candidate = expected.clone();
+            candidate.append(next).unwrap();
+            candidate.write(&write, crate::store::Recorder::Client).unwrap();
+            assert_eq!(candidate.set_id(), 8);
+            assert_ne!(candidate.pending, expected.pending);
+            drop(write);
+            assert_eq!(store.authority_set().head(), expected.head());
+            assert_eq!(store.authority_set().set_id(), 7);
+        }
+        drop(store);
+        store = open(directory.path(), &forks);
+        let actual = store.authority_set();
+        assert_eq!(actual.head(), expected.head());
+        assert_eq!(actual.next, expected.next);
+        assert_eq!(actual.set_id(), expected.set_id());
+        assert_eq!(actual.voters, expected.voters);
+        assert_eq!(actual.pending, expected.pending);
+        assert_eq!(actual.forced, expected.forced);
+        assert_eq!(actual.forks, expected.forks);
+        assert_eq!(store.head().unwrap().0, end);
+        assert_eq!(store.import_head().unwrap(), Some(end));
+        first = last + 1;
+    }
+    // reason: the archive import enacts the scheduled changes at 4082 and 4094; the configured
+    // hard fork at 4088 replaces the set, which ends no set the chain signalled.
+    assert_eq!(store.set_changes().unwrap(), [(0, 4082), (7, 4094)]);
+    let transaction = store.core().db.begin_write().unwrap();
+    let encoded = transaction
+        .open_table(crate::finality::AUTHORITY_SET)
+        .unwrap()
+        .get(())
+        .unwrap()
+        .unwrap()
+        .value()
+        .to_vec();
+    drop(transaction);
+    for changed in [
+        {
+            let mut bytes = encoded.clone();
+            bytes[0] = 2;
+            bytes
+        },
+        {
+            let mut bytes = encoded.clone();
+            bytes.push(0);
+            bytes
+        },
+    ] {
+        let write = store.core().db.begin_write().unwrap();
+        let _ = write
+            .open_table(crate::finality::AUTHORITY_SET)
+            .unwrap()
+            .insert((), changed.as_slice())
+            .unwrap();
+        write.commit().unwrap();
+        drop(store);
+        let result = Store::open(
+            directory.path(),
+            chain(&forks),
+            Vec::new(),
+            None,
+            crate::Resources {
+                pools: crate::Pools {
+                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                    sync: crate::sync::testing::observed,
+                },
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::OPEN_FILES,
+                },
+            },
+            None,
+            &crate::testing::RANDOMNESS,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(StoreError::InvalidScale(
+                    shukuzo_core::scale::ScaleError::Decode(_)
+                        | shukuzo_core::scale::ScaleError::UnexpectedBytes { count: 1 }
+                ))
+            ),
+            "{:?}",
+            result.as_ref().err()
+        );
+        let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
+        let write = db.begin_write().unwrap();
+        let _ = write
+            .open_table(crate::finality::AUTHORITY_SET)
+            .unwrap()
+            .insert((), encoded.as_slice())
+            .unwrap();
+        write.commit().unwrap();
+        drop(db);
+        store = open(directory.path(), &forks);
+    }
+}
+
+/// An earlier scheduled change requires its own justification before a later hard fork can
+/// replace the set, whether the signal is held or already finalized.
+#[test]
+fn hard_fork_waits_for_the_first_pending_enactment() {
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
+    let next = sp_consensus_grandpa::AuthorityPair::from_seed(&[2; 32]);
+    for delay in [0, 2] {
+        let mut headers =
+            vec![shukuzo_test_support::history::header(0, H256::zero(), H256::zero())];
+        for number in 1..=4 {
+            let mut header =
+                shukuzo_test_support::history::child(headers.last().unwrap(), H256::zero());
+            if number == 1 {
+                header.digest.push(DigestItem::Consensus(
+                    GRANDPA_ENGINE_ID,
+                    ConsensusLog::ScheduledChange(ScheduledChange {
+                        next_authorities: vec![(next.public(), 1)],
+                        delay,
+                    })
+                    .encode(),
+                ));
+            }
+            headers.push(header);
+        }
+        for (set_id, authority) in [(0, key.public()), (1, next.public()), (7, next.public())] {
+            let forks = [
+                AuthoritySetHardFork::<shukuzo_core::block::Block> {
+                    set_id: 0,
+                    block: (headers[0].hash(), 0),
+                    authorities: vec![(key.public(), 1)],
+                    last_finalized: None,
+                },
+                AuthoritySetHardFork::<shukuzo_core::block::Block> {
+                    set_id,
+                    block: (headers[4].hash(), 4),
+                    authorities: vec![(authority, 1)],
+                    last_finalized: None,
+                },
+            ];
+            let mut fold = authority_set(&forks).unwrap();
+            let _ = fold.advance(&headers[..1], None).unwrap().unwrap();
+            assert_eq!(fold.crossing(), Some((headers[4].hash(), 4)));
+            let before = fold.recorded().encode();
+            assert!(fold.advance(&headers[1..], None).unwrap().is_none());
+            assert!(matches!(
+                fold.advance_to(&headers[1..], None).unwrap(),
+                core::ops::ControlFlow::Break(at) if at == 1 + delay
+            ));
+            assert_eq!(fold.recorded().encode(), before);
+            assert_eq!(fold.head().unwrap().header().number, 0);
+
+            let at = 1 + delay as usize;
+            if delay != 0 {
+                let proof =
+                    justification::justification(&headers[1], core::slice::from_ref(&key), 1, 0)
+                        .encode();
+                let _ = fold.advance(&headers[1..2], Some(&proof)).unwrap().unwrap();
+                let before = fold.recorded().encode();
+                assert!(fold.advance(&headers[2..], None).unwrap().is_none());
+                assert!(matches!(
+                    fold.advance_to(&headers[2..], None).unwrap(),
+                    core::ops::ControlFlow::Break(3)
+                ));
+                assert_eq!(fold.recorded().encode(), before);
+                assert!(fold.advance(&headers[4..], None).unwrap().is_none());
+                assert_eq!(fold.recorded().encode(), before);
+            }
+            let from = fold.head().unwrap().header().number as usize + 1;
+            let before = fold.recorded().encode();
+            assert_eq!(
+                fold.advance(&headers[from..=at], Some(&[0])).unwrap_err().kind(),
+                ErrorKind::Source
+            );
+            assert_eq!(fold.recorded().encode(), before);
+            let proof =
+                justification::justification(&headers[at], core::slice::from_ref(&key), 1, 0)
+                    .encode();
+            let _ = fold.advance(&headers[from..=at], Some(&proof)).unwrap().unwrap();
+            assert_eq!(fold.set_id(), 1);
+            assert_eq!(fold.crossing(), Some((headers[4].hash(), 4)));
+            let crossed = fold.advance(&headers[at + 1..], None).unwrap().unwrap();
+            assert_eq!(crossed.header(), &headers[4]);
+            assert_eq!(fold.set_id(), set_id);
+        }
+    }
+}
+
+/// A hard fork names the set that finalized its block; a change that block schedules is enacted
+/// from it, at the first configured hard fork and at a later one alike, for any delay.
+#[test]
+fn hard_fork_block_schedules_change() {
+    let keys: Vec<_> =
+        (1..=3).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
+    let justify = |header: &Header, key: usize, set: u64| {
+        justification::justification(header, core::slice::from_ref(&keys[key]), 1, set).encode()
+    };
+    for delay in [0, 3] {
+        let mut headers = vec![Header {
+            number: 1,
+            parent_hash: H256::zero(),
+            state_root: H256::zero(),
+            extrinsics_root: H256::zero(),
+            digest: Digest::default(),
+        }];
+        for number in 2..=12 {
+            let mut header = headers.last().unwrap().clone();
+            header.parent_hash = header.hash();
+            header.number = number;
+            header.digest = Digest::default();
+            if number == 3 {
+                header.digest.push(DigestItem::Consensus(
+                    GRANDPA_ENGINE_ID,
+                    ConsensusLog::ScheduledChange(ScheduledChange {
+                        next_authorities: vec![(keys[1].public(), 1)],
+                        delay,
+                    })
+                    .encode(),
+                ));
+            }
+            headers.push(header);
+        }
+        let header = |number: u32| &headers[number as usize - 1];
+        let fork =
+            |number: u32, set_id, key: usize| AuthoritySetHardFork::<shukuzo_core::block::Block> {
+                set_id,
+                block: (header(number).hash(), number),
+                authorities: vec![(keys[key].public(), 1)],
+                last_finalized: None,
+            };
+        let first = [fork(3, 5, 0)];
+        let later = [fork(1, 0, 2), fork(3, 5, 0)];
+        for forks in [&first[..], &later[..]] {
+            let mut authorities = authority_set(forks).unwrap();
+            let mut kept = authorities.clone();
+            let mut finalized = Vec::new();
+            if forks.len() == 2 {
+                finalized.push(authorities.advance(&headers[..1], None).unwrap().unwrap());
+                assert_eq!(authorities.set_id(), 0);
+                assert!(authorities.advance(&headers[1..2], None).unwrap().is_none());
+                finalized.push(
+                    Finalized::retained(
+                        header(2),
+                        &header(2).hash(),
+                        None,
+                        Some(&crate::store::tests::budget()),
+                    )
+                    .unwrap(),
+                );
+            }
+            let start = if forks.len() == 2 { 1 } else { 2 };
+            let adopted = authorities.advance(&headers[start..3], None).unwrap().unwrap();
+            assert_eq!(adopted.header(), header(3));
+            finalized.push(adopted);
+            let enactment = 3 + delay;
+            if delay == 0 {
+                assert_eq!(authorities.set_id(), 6);
+                assert!(authorities.pending.is_none());
+            } else {
+                assert_eq!(authorities.set_id(), 5);
+                assert_eq!(authorities.pending.as_ref().map(|(at, ..)| *at), Some(enactment));
+                let path = &headers[3..enactment as usize];
+                assert_eq!(
+                    authorities
+                        .clone()
+                        .advance(path, Some(&justify(header(enactment), 1, 6)))
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::Source
+                );
+                let last = authorities
+                    .advance(path, Some(&justify(header(enactment), 0, 5)))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(authorities.set_id(), 6);
+                for header in &path[..path.len() - 1] {
+                    finalized.push(
+                        Finalized::retained(
+                            header,
+                            &header.hash(),
+                            None,
+                            Some(&crate::store::tests::budget()),
+                        )
+                        .unwrap(),
+                    );
+                }
+                finalized.push(last);
+            }
+            let next = header(enactment + 1);
+            assert_eq!(
+                authorities
+                    .clone()
+                    .advance(core::slice::from_ref(next), Some(&justify(next, 0, 5)))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Source
+            );
+            finalized.push(
+                authorities
+                    .advance(core::slice::from_ref(next), Some(&justify(next, 1, 6)))
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(authorities.set_id(), 6);
+            for head in &finalized {
+                kept.append(head).unwrap();
+            }
+            assert_eq!(kept.set_id(), 6);
+            assert_eq!(kept.head(), authorities.head());
+        }
+    }
+}
+
+/// A chain of `count` headers from block 1, the third scheduling `key`'s set with `delay`.
+fn chain_with_change(
+    count: u32,
+    key: &sp_consensus_grandpa::AuthorityPair,
+    delay: u32,
+) -> Vec<Header> {
+    let mut headers = vec![Header {
+        number: 1,
+        parent_hash: H256::zero(),
+        state_root: H256::zero(),
+        extrinsics_root: H256::zero(),
+        digest: Digest::default(),
+    }];
+    for number in 2..=count {
+        let mut header = headers.last().unwrap().clone();
+        header.parent_hash = header.hash();
+        header.number = number;
+        header.digest = Digest::default();
+        if number == 3 {
+            header.digest.push(DigestItem::Consensus(
+                GRANDPA_ENGINE_ID,
+                ConsensusLog::ScheduledChange(ScheduledChange {
+                    next_authorities: vec![(key.public(), 1)],
+                    delay,
+                })
+                .encode(),
+            ));
+        }
+        headers.push(header);
+    }
+    headers
+}
+
+/// A hard fork's own justification, received with its header, is verified by the set the fork
+/// names and kept, at the first configured hard fork and at a later one; a justification by any
+/// other set is refused.
+#[test]
+fn hard_fork_keeps_its_justification() {
+    let keys: Vec<_> =
+        (1..=3).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
+    let headers = chain_with_change(4, &keys[1], 0);
+    let fork = |number: u32, set_id, key: usize| AuthoritySetHardFork::<shukuzo_core::block::Block> {
+        set_id,
+        block: (headers[number as usize - 1].hash(), number),
+        authorities: vec![(keys[key].public(), 1)],
+        last_finalized: None,
+    };
+    let checkpoint = &headers[2];
+    let own =
+        justification::justification(checkpoint, core::slice::from_ref(&keys[0]), 1, 5).encode();
+    for (forks, path) in [
+        (vec![fork(3, 5, 0)], &headers[2..3]),
+        (vec![fork(1, 0, 2), fork(3, 5, 0)], &headers[1..3]),
+    ] {
+        let mut authorities = authority_set(&forks).unwrap();
+        if forks.len() == 2 {
+            let _ = authorities.advance(&headers[..1], None).unwrap().unwrap();
+        }
+        for refused in [
+            justification::justification(checkpoint, core::slice::from_ref(&keys[0]), 1, 6)
+                .encode(),
+            justification::justification(checkpoint, core::slice::from_ref(&keys[1]), 1, 5)
+                .encode(),
+        ] {
+            assert_eq!(
+                authorities.clone().advance(path, Some(&refused)).unwrap_err().kind(),
+                ErrorKind::Source
+            );
+        }
+        let adopted = authorities.advance(path, Some(&own)).unwrap().unwrap();
+        assert_eq!(adopted.header(), checkpoint);
+        assert_eq!(adopted.justification(), Some(own.as_slice()));
+        assert_eq!(authorities.head(), Some(&adopted));
+        assert_eq!(authorities.set_id(), 6);
+    }
+}
+
+/// The block of the configured hard fork the fold adopts next extends the head across a gap
+/// without a justification, its configured hash authenticating it as it authenticates the first
+/// hard fork's, and the fold takes the set the fork names, which then finalizes onward. A gap onto
+/// a block no hard fork configures awaits a justification, and one onto the configured number
+/// with another hash is refused.
+#[test]
+fn configured_hard_fork_extends_across_gap() {
+    let keys: Vec<_> =
+        (1..=2).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
+    let headers = chain_with_change(9, &keys[1], 0);
+    let header = |number: u32| &headers[number as usize - 1];
+    let fork = |number: u32, set_id, key: usize| AuthoritySetHardFork::<shukuzo_core::block::Block> {
+        set_id,
+        block: (header(number).hash(), number),
+        authorities: vec![(keys[key].public(), 1)],
+        last_finalized: None,
+    };
+    let mut authorities = authority_set(&[fork(1, 0, 0), fork(6, 1, 1)]).unwrap();
+    let root = authorities.advance(&headers[..1], None).unwrap().unwrap();
+    assert_eq!(authorities.clone().advance(core::slice::from_ref(header(5)), None).unwrap(), None);
+    let mut forged = header(6).clone();
+    forged.state_root = H256::repeat_byte(1);
+    assert!(matches!(authorities.clone().advance(core::slice::from_ref(&forged), None),
+            Err(StoreError::BlockHashMismatch { block: 6, found }) if found == forged.hash()));
+    assert_eq!(authorities.head(), Some(&root));
+    let adopted = authorities.advance(core::slice::from_ref(header(6)), None).unwrap().unwrap();
+    assert_eq!(adopted.header(), header(6));
+    assert_eq!(authorities.set_id(), 1);
+    let finalized = authorities
+        .advance(
+            &headers[6..9],
+            Some(
+                &justification::justification(header(9), core::slice::from_ref(&keys[1]), 1, 1)
+                    .encode(),
+            ),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(finalized.header(), header(9));
+}
+
+/// One justified header extends the head across a gap, as a warp proof's fragment does: from a
+/// finalized head and from the first hard fork's header, verified by the set the fold holds. A
+/// justification by another set, or a change the fold awaits within the gap, refuses it.
+#[test]
+fn justified_header_extends_across_gap() {
+    let keys: Vec<_> =
+        (1..=2).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
+    for delay in [0, 2] {
+        let headers = chain_with_change(9, &keys[1], delay);
+        let header = |number: u32| &headers[number as usize - 1];
+        let fork = AuthoritySetHardFork::<shukuzo_core::block::Block> {
+            set_id: 0,
+            block: (header(1).hash(), 1),
+            authorities: vec![(keys[0].public(), 1)],
+            last_finalized: None,
+        };
+        let initial = authority_set(&[fork]).unwrap();
+        let mut from_fork = initial.clone();
+        let across = from_fork
+            .advance(
+                &[header(1).clone(), header(3).clone()],
+                Some(
+                    &justification::justification(header(3), core::slice::from_ref(&keys[0]), 1, 0)
+                        .encode(),
+                ),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(across.header(), header(3));
+        let mut authorities = initial;
+        let _ = authorities.advance(&headers[..1], None).unwrap().unwrap();
+        assert_eq!(
+            authorities
+                .clone()
+                .advance(
+                    core::slice::from_ref(header(3)),
+                    Some(
+                        &justification::justification(
+                            header(3),
+                            core::slice::from_ref(&keys[1]),
+                            1,
+                            1
+                        )
+                        .encode()
+                    )
+                )
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Source
+        );
+        let finalized = authorities
+            .advance(
+                core::slice::from_ref(header(3)),
+                Some(
+                    &justification::justification(header(3), core::slice::from_ref(&keys[0]), 1, 0)
+                        .encode(),
+                ),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(finalized, across);
+        assert_eq!(authorities.head(), from_fork.head());
+        let next = header(9);
+        let gap = authorities.clone().advance(
+            core::slice::from_ref(next),
+            Some(
+                &justification::justification(next, core::slice::from_ref(&keys[1]), 1, 1).encode(),
+            ),
+        );
+        if delay == 0 {
+            assert_eq!(gap.unwrap().unwrap().header(), next);
+        } else {
+            assert!(matches!(gap, Err(StoreError::InvalidHeaderPath)));
+        }
+    }
+}
+
+mod fold;
+
+#[test]
+fn authority_head_has_one_kept_encoding() {
+    let (forks, states) = history(4095);
+    let mut base = authority_set(&forks).unwrap();
+    base.append(&states[0]).unwrap();
+    let header = states[1].header().clone();
+    let mut ordinary = base.clone();
+    let _ = ordinary.follow(&header, None, ordinary.set_id(), &ordinary.voters()).unwrap();
+    let mut padded = header;
+    padded.digest.push(DigestItem::Other(vec![7; 16 << 10]));
+    let mut padded_fold = base;
+    let _ = padded_fold
+        .follow(&padded, Some(&vec![8; 32 << 10]), padded_fold.set_id(), &padded_fold.voters())
+        .unwrap();
+    assert_eq!(ordinary.recorded(), padded_fold.recorded());
+}
+
+#[test]
+fn finality_keeps_the_configured_chain_row() {
+    let (forks, states) = history(4095);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &forks);
+    bootstrap(&store, &states, 0);
+    let input = || {
+        store
+            .core()
+            .db
+            .begin_read()
+            .unwrap()
+            .open_table(crate::store::CHAIN)
+            .unwrap()
+            .get(0)
+            .unwrap()
+            .unwrap()
+            .value()
+            .encode()
+    };
+    let configured = input();
+    append(&store, &states[1..]);
+    assert_eq!(input(), configured);
+}
+
+#[test]
+fn authority_resume_is_bound_to_its_header() {
+    let (forks, states) = history(4095);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &forks);
+    bootstrap(&store, &states, 0);
+    let write = store.core().db.begin_write().unwrap();
+    let _ = write
+        .open_table(crate::store::RESUME)
+        .unwrap()
+        .insert(0, (states[0].header().number, [99; 32]))
+        .unwrap();
+    write.commit().unwrap();
+    drop(store);
+    let result = Store::open(
+        directory.path(),
+        chain(&forks),
+        Vec::new(),
+        None,
+        crate::Resources {
+            pools: crate::Pools {
+                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                sync: crate::sync::testing::observed,
+            },
+            budgets: crate::Budgets {
+                cache_bytes: 64 << 20,
+                open_files: crate::store::tests::OPEN_FILES,
+            },
+        },
+        None,
+        &crate::testing::RANDOMNESS,
+    );
+    assert!(matches!(result, Err(StoreError::RecordMismatch)), "{:?}", result.err());
+}
+
+#[test]
+fn authority_head_restores_from_closed_rows() {
+    let (forks, states) = history(4095);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &forks);
+    bootstrap(&store, &states, 0);
+    append(&store, &states[1..]);
+    let expected = store.authority_set();
+    assert!(store.close().unwrap().is_some());
+    assert!(
+        store
+            .core()
+            .db
+            .begin_read()
+            .unwrap()
+            .open_table(crate::block::BLOCKS)
+            .unwrap()
+            .range(
+                crate::block::Key { number: 4095, hash: [0; 32] }..=crate::block::Key {
+                    number: 4095,
+                    hash: [u8::MAX; 32]
+                },
+            )
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    drop(store);
+    let store = open(directory.path(), &forks);
+    let actual = store.authority_set();
+    assert_eq!(actual.head(), expected.head());
+    assert_eq!(actual.voters, expected.voters);
+    assert_eq!(actual.pending, expected.pending);
+    assert_eq!(actual.forced, expected.forced);
+    assert_eq!(actual.forks, expected.forks);
+    assert_eq!(actual.next, expected.next);
+}
+
+#[test]
+fn captured_finalized_reads_keep_their_head_and_justification() {
+    let (forks, states) = history(4095);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &forks);
+    bootstrap(&store, &states, 0);
+    let captured = store.core().published.load_full();
+    let blocks = captured.read.open_table(crate::block::BLOCKS).unwrap();
+    let expected = captured.published.authorities.head().unwrap();
+    assert!(expected.justification().is_none());
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
+    let proof = justification::justification(expected.header(), &[key], 1, 0).encode();
+    store.append_justification(expected.hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
+    assert_eq!(store.authority_set().head().unwrap().justification(), Some(proof.as_slice()),);
+    let finalized = captured.published.finalized.map(|(number, _)| number);
+    for observed in [
+        super::committed(
+            &store,
+            crate::finality::HeaderTables { blocks: &blocks, published: &captured.published },
+            finalized,
+        )
+        .unwrap()
+        .unwrap(),
+        super::at(
+            &store,
+            crate::finality::HeaderTables { blocks: &blocks, published: &captured.published },
+            expected.header().number,
+            finalized,
+        )
+        .unwrap()
+        .unwrap(),
+    ] {
+        assert_eq!(observed, *expected, "the captured proof belongs to its publication");
+    }
+    append(&store, &states[1..=10]);
+    let observed = super::committed(
+        &store,
+        crate::finality::HeaderTables { blocks: &blocks, published: &captured.published },
+        finalized,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(observed, *expected);
+}
+
+/// Backfill resumes after a restart from the lowest block it kept: the gap rows are its only
+/// record, and no second authority fold is persisted beside them.
+#[test]
+fn backfill_restores_its_lowest_authenticated_row() {
+    let (forks, states) = history(4096);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let open = || {
+        Store::open(
+            directory.path(),
+            chain(&forks),
+            Vec::new(),
+            None,
+            crate::Resources {
+                pools: crate::Pools {
+                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                    sync: crate::sync::testing::observed,
+                },
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::OPEN_FILES,
+                },
+            },
+            None,
+            &crate::testing::RANDOMNESS,
+        )
+        .unwrap()
+    };
+    let store = open();
+    let mut authorities = store.chain().authority_set();
+    for state in &states {
+        authorities.append(state).unwrap();
+    }
+    let target = states.last().unwrap();
+    let rows = state().into_iter().map(|(key, value)| {
+        Ok(crate::Row {
+            child: None,
+            key,
+            value: StorageBytes { hashed: value.len() >= 33, bytes: value },
+        })
+    });
+    let _ = store
+        .import_state(
+            rows,
+            crate::store::StateImport {
+                finalized: target,
+                authorities,
+                recorder: crate::store::Recorder::Store,
+                kept: &[],
+                enacted: [],
+                aux: &[],
+                body: Some(&shukuzo_test_support::history::empty_body()),
+            },
+        )
+        .unwrap();
+    let block = |state: &Finalized| (state.header().clone(), Vec::new());
+    let proof = |state: &Finalized| {
+        (
+            state.header().hash(),
+            state
+                .justification()
+                .map(|proof| sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof.to_vec()))),
+        )
+    };
+    let _ =
+        crate::testing::record_ancestry(&store, states[2..24].iter().rev().map(block).collect())
+            .unwrap();
+    let proofs: Vec<_> = states[2..24].iter().rev().map(proof).collect();
+    assert!(matches!(
+        store
+            .settle_justifications(
+                states[2].header().number.max(store.justification_floor().unwrap().unwrap()),
+                &proofs,
+            )
+            .unwrap(),
+        crate::Settlement::Settled(_)
+    ));
+    let expected = store.info();
+    let head = store.authority_set().head().cloned();
+    assert_eq!(store.lowest_block().unwrap().unwrap(), *states[2].header());
+    drop(store);
+    let store = open();
+    assert_eq!(store.info(), expected);
+    assert_eq!(store.authority_set().head(), head.as_ref());
+    assert_eq!(store.lowest_block().unwrap().unwrap(), *states[2].header());
+    let _ = crate::testing::record_ancestry(&store, vec![block(&states[1])]).unwrap();
+    assert!(matches!(
+        store
+            .settle_justifications(
+                states[1].header().number.max(store.justification_floor().unwrap().unwrap()),
+                &[proof(&states[1])],
+            )
+            .unwrap(),
+        crate::Settlement::Settled(_)
+    ));
+    assert_eq!(store.lowest_block().unwrap().unwrap(), *states[1].header());
+    assert_eq!(store.authority_set().head(), head.as_ref());
+}
+
+#[test]
+fn unjustified_path_finalizes_nothing() {
+    let (forks, states) = history(4095);
+    let mut authorities = authority_set(&forks).unwrap();
+    let _ = authorities.advance(core::slice::from_ref(states[0].header()), None).unwrap().unwrap();
+    assert!(
+        authorities.advance(core::slice::from_ref(states[1].header()), None).unwrap().is_none()
+    );
+}
+
+#[test]
+fn authority_candidates_share_the_fork_schedule() {
+    let (forks, states) = history(4095);
+    let mut fold = authority_set(&forks).unwrap();
+    let schedule = Arc::clone(&fold.forks);
+    for state in &states {
+        let mut candidate = fold.clone();
+        assert!(Arc::ptr_eq(&candidate.forks, &schedule));
+        let previous = fold.next;
+        candidate.append(state).unwrap();
+        assert_eq!(fold.next, previous);
+        assert!(Arc::ptr_eq(&candidate.forks, &schedule));
+        fold = candidate;
+    }
+    assert_eq!(fold.next, 1);
+}
+
+#[test]
+fn finality_does_not_rewrite_or_hash_chain_inputs() {
+    let (forks, states) = history(4095);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &forks);
+    bootstrap(&store, &states, 0);
+    crate::chain::tests::WRITES.with(|count| count.set(0));
+    crate::chain::tests::IDENTITIES.with(|count| count.set(0));
+    crate::chain::tests::ENCODINGS.with(|count| count.set(0));
+    append(&store, &states[1..]);
+    crate::chain::tests::WRITES.with(|count| assert_eq!(count.get(), 0, "finality chain inserts"));
+    crate::chain::tests::IDENTITIES
+        .with(|count| assert_eq!(count.get(), 0, "finality public identities"));
+    crate::chain::tests::ENCODINGS
+        .with(|count| assert_eq!(count.get(), 0, "finality configured input encodings"));
+}
+
+#[test]
+fn configured_chain_inputs_are_written_only_when_changed() {
+    let (mut forks, _) = history(4095);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let row = |store: &Store| {
+        store
+            .core()
+            .db
+            .begin_read()
+            .unwrap()
+            .open_table(crate::store::CHAIN)
+            .unwrap()
+            .get(0)
+            .unwrap()
+            .unwrap()
+            .value()
+            .encode()
+    };
+    crate::chain::tests::WRITES.with(|count| count.set(0));
+    let store = open(directory.path(), &forks);
+    crate::chain::tests::WRITES.with(|count| assert_eq!(count.get(), 1, "creating chain insert"));
+    let configured = row(&store);
+    drop(store);
+    crate::chain::tests::WRITES.with(|count| count.set(0));
+    let store = open(directory.path(), &forks);
+    crate::chain::tests::WRITES
+        .with(|count| assert_eq!(count.get(), 0, "unchanged open chain inserts"));
+    assert_eq!(row(&store), configured);
+    drop(store);
+    forks[1].set_id += 1;
+    crate::chain::tests::WRITES.with(|count| count.set(0));
+    let store = open(directory.path(), &forks);
+    crate::chain::tests::WRITES
+        .with(|count| assert_eq!(count.get(), 1, "accepted future input chain insert"));
+    assert_ne!(row(&store), configured);
+    drop(store);
+    crate::chain::tests::WRITES.with(|count| count.set(0));
+    let store = open(directory.path(), &forks);
+    crate::chain::tests::WRITES
+        .with(|count| assert_eq!(count.get(), 0, "accepted input remains unchanged"));
+    assert_ne!(row(&store), configured);
+}
+
+#[test]
+fn publishing_finality_releases_the_proof_budget() {
+    let (forks, states) = history(4095);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &forks);
+    let budget = Arc::new(shukuzo_core::memory::Budget::new(512 << 20).unwrap());
+    let available = budget.remaining_shared();
+    let receive_budget = Arc::downgrade(&budget);
+    let mut authorities = authority_set(&forks).unwrap();
+    let proof = justification::justification(
+        states[0].header(),
+        &[sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32])],
+        1,
+        0,
+    )
+    .encode();
+    let verified = authorities
+        .advance(core::slice::from_ref(states[0].header()), Some(&proof))
+        .unwrap()
+        .unwrap();
+    let finalized = Finalized::retained(
+        verified.header(),
+        &verified.hash(),
+        verified.justification(),
+        Some(&budget),
+    )
+    .unwrap();
+    assert_eq!(finalized.justification(), Some(proof.as_slice()));
+    let remaining = budget.remaining_shared();
+    assert!(remaining < available);
+    let received = Arc::downgrade(&finalized.0);
+    let cloned = finalized.clone();
+    let cloned_set = authorities.clone();
+    assert_eq!(budget.remaining_shared(), remaining);
+    bootstrap(&store, core::slice::from_ref(&finalized), 0);
+    let published = store.authority_set();
+    assert!(published.head().unwrap().0.charge.budget().is_none());
+    drop((cloned, cloned_set, finalized, authorities));
+    assert!(received.upgrade().is_none());
+    assert_eq!(budget.remaining_shared(), available);
+    drop(budget);
+    assert!(receive_budget.upgrade().is_none());
+    assert_eq!(published.head().unwrap().header(), states[0].header());
+    assert_eq!(published.head().unwrap().justification(), Some(proof.as_slice()));
+    let selected = store
+        .finalized(Some(&sp_runtime::generic::BlockId::Number(states[0].header().number)))
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&selected.0, &published.head().unwrap().0));
+    let owner = Arc::downgrade(&selected.0);
+    let cloned = selected.clone();
+    drop(selected);
+    drop((published, store));
+    assert!(owner.upgrade().is_some());
+    drop(cloned);
+    assert!(owner.upgrade().is_none());
+}
+
+/// A short proof cannot allocate its claimed precommit vector, and refusal leaves the fold unchanged.
+#[test]
+fn truncated_justification_allocations_are_independent_of_claimed_count() {
+    let (forks, states) = history(4095);
+    let mut authorities = authority_set(&forks).unwrap();
+    let before = authorities.recorded();
+    let header = states[0].header();
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
+    let valid = justification::justification(header, core::slice::from_ref(&key), 1, 0).encode();
+    let mut valid_authorities = authorities.clone();
+    let finalized =
+        valid_authorities.advance(core::slice::from_ref(header), Some(&valid)).unwrap().unwrap();
+    assert_eq!(finalized.header(), header);
+    assert_eq!(finalized.justification(), Some(valid.as_slice()));
+
+    let peaks = [128, u32::MAX].map(|claimed| {
+        let mut proof = (1_u64, header.hash(), header.number).encode();
+        parity_scale_codec::Compact(claimed).encode_to(&mut proof);
+        let (result, peak) = crate::tests::allocated(|| {
+            authorities.advance(core::slice::from_ref(header), Some(&proof))
+        });
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                StoreError::CallClient(ref source)
+                    if matches!(**source, sp_blockchain::Error::JustificationDecode)
+            ),
+            "{error}"
+        );
+        assert_eq!(authorities.recorded(), before);
+        assert!(authorities.head().is_none());
+        peak
+    });
+    assert_eq!(peaks[0], peaks[1], "allocation must not grow with the claim");
+}
+
+#[test]
+fn header_bytes_have_one_owned_allocation() {
+    let (_, states) = history(4095);
+    let header = states[0].header();
+    assert_eq!(header.digest.logs, []);
+    let encoded = header.encode();
+    let budget = Arc::new(shukuzo_core::memory::Budget::new(encoded.len() - 1).unwrap());
+    let mut charge = budget.charge(0).unwrap();
+    assert_eq!(
+        crate::finality::decoded_header(&encoded, 0, None, &mut charge).unwrap_err().kind(),
+        ErrorKind::Exhausted,
+    );
+    assert_eq!(budget.remaining_shared(), budget.limit());
+    let budget = Arc::new(shukuzo_core::memory::Budget::new(encoded.len()).unwrap());
+    let mut charge = budget.charge(0).unwrap();
+    let row = crate::finality::decoded_header(&encoded, 0, None, &mut charge).unwrap();
+    assert_eq!(&row.header, header);
+    assert_eq!(row.encoded, encoded);
+    assert_eq!(budget.remaining_shared(), 0);
+    drop(row);
+    drop(charge);
+    assert_eq!(budget.remaining_shared(), budget.limit());
+}
+
+#[test]
+fn consensus_log_changes_match_the_sdk_complete_decoder() {
+    let forks = [shukuzo_test_support::spec::small_genesis()];
+    let directory = shukuzo_test_utils::directory::scratch();
+    let db = redb::Database::create(directory.path().join("signals.redb")).unwrap();
+    let pair = sp_consensus_grandpa::AuthorityPair::from_seed(&[7; 32]);
+    let change = |delay: u32| ScheduledChange { next_authorities: vec![(pair.public(), 1)], delay };
+    for forced in [false, true] {
+        let log = |delay| {
+            if forced {
+                ConsensusLog::ForcedChange(0, change(delay))
+            } else {
+                ConsensusLog::ScheduledChange(change(delay))
+            }
+        };
+        for (trailing, later) in [(false, false), (true, false), (true, true), (false, true)] {
+            let mut bytes = log(3).encode();
+            if trailing {
+                bytes.push(0);
+            }
+            let mut header = Header {
+                number: 10,
+                parent_hash: H256::zero(),
+                state_root: H256::zero(),
+                extrinsics_root: H256::zero(),
+                digest: Digest { logs: vec![DigestItem::Consensus(GRANDPA_ENGINE_ID, bytes)] },
+            };
+            if later {
+                header.digest.logs.push(DigestItem::Consensus(GRANDPA_ENGINE_ID, log(5).encode()));
+            }
+            let scheduled =
+                sc_consensus_grandpa::find_scheduled_change::<shukuzo_core::block::Block>(&header);
+            let expected_forced =
+                sc_consensus_grandpa::find_forced_change::<shukuzo_core::block::Block>(&header);
+            let write = db.begin_write().unwrap();
+            crate::finality::record_signals(&write, &header).unwrap();
+            let recorded = write
+                .open_table(crate::finality::SIGNALS)
+                .unwrap()
+                .get((header.number, header.hash().0))
+                .unwrap()
+                .map(|value| value.value().to_vec());
+            let signals: Vec<_> = scheduled
+                .clone()
+                .map(ConsensusLog::<u32>::ScheduledChange)
+                .into_iter()
+                .chain(
+                    expected_forced
+                        .clone()
+                        .map(|(median, change)| ConsensusLog::<u32>::ForcedChange(median, change)),
+                )
+                .collect();
+            assert_eq!(recorded, (!signals.is_empty()).then(|| signals.encode()));
+            write.abort().unwrap();
+            let mut fold = authority_set(&forks).unwrap();
+            let actual_forced = fold.schedule(&header, super::Tracking::Forced).unwrap();
+            assert_eq!(actual_forced, expected_forced);
+            assert_eq!(
+                fold.pending.as_ref().map(|(at, ..)| *at),
+                scheduled.as_ref().map(|change| header.number + change.delay)
+            );
+            if let Some((_, actual, _)) = fold.pending {
+                let voters: Vec<_> = actual
+                    .set
+                    .iter()
+                    .map(|(id, voter)| (id.clone(), voter.weight().get()))
+                    .collect();
+                assert_eq!(voters, scheduled.unwrap().next_authorities);
+            }
+        }
+    }
+}
+
+#[test]
+fn parent_retains_only_owned_header_bytes() {
+    let budget = crate::store::tests::budget();
+    let make_header = || {
+        let mut bytes = Vec::with_capacity(2048);
+        bytes.resize(1024, 3);
+        let payload = bytes.capacity();
+        let mut logs = Vec::with_capacity(3);
+        logs.push(DigestItem::Other(bytes));
+        let retained = payload + logs.capacity() * size_of::<DigestItem>();
+        (
+            Header {
+                number: 1,
+                parent_hash: H256::zero(),
+                state_root: H256::zero(),
+                extrinsics_root: H256::zero(),
+                digest: Digest { logs },
+            },
+            retained,
+        )
+    };
+    let (header, retained) = make_header();
+    let child = Header {
+        number: 2,
+        parent_hash: header.hash(),
+        digest: Digest::default(),
+        ..header.clone()
+    };
+    let finalized = Finalized::retained(&child, &child.hash(), None, Some(&budget)).unwrap();
+    let remaining = budget.remaining_shared();
+    let expected = retained + size_of::<super::FinalizedHeader>() + 2 * size_of::<usize>();
+    let peak = expected + header.encoded_size();
+    let held = budget.charge(remaining - (peak - 1)).unwrap();
+    let error = finalized.parent(header).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Exhausted);
+    assert_eq!(budget.remaining_shared(), peak - 1);
+    drop(held);
+    assert_eq!(budget.remaining_shared(), remaining);
+
+    let (header, _) = make_header();
+    let parent = finalized.parent(header).unwrap();
+    assert_eq!(remaining - budget.remaining_shared(), expected);
+    drop(parent);
+    assert_eq!(budget.remaining_shared(), remaining);
+    drop(finalized);
+    assert_eq!(budget.remaining_shared(), budget.limit());
+}
+
+fn closed_headers() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Vec<Finalized>) {
+    let (forks, states) = history(4095);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &forks);
+    bootstrap(&store, &states, 0);
+    append(&store, &states[1..]);
+    assert!(store.close().unwrap().is_some());
+    (directory, store, states)
+}
+
+#[test]
+fn closed_point_headers_read_their_payloads() {
+    let (_directory, store, states) = closed_headers();
+    let expected = states.iter().find(|state| state.header().number == 4090).unwrap();
+    let published = store.core().published.load_full();
+    let finalized = published.published.finalized.map(|(number, _)| number);
+    let super::Row { header, proof, encoded } = super::header_from_at(
+        &store.chain().genesis_hash(),
+        super::HeaderTables {
+            blocks: published.blocks().unwrap(),
+            published: &published.published,
+        },
+        4090,
+        u64::from(published.published.appended),
+        finalized,
+        None,
+        &mut Charge::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(&header, expected.header());
+    assert_eq!(header.hash(), expected.hash());
+    assert_eq!(proof.as_deref(), expected.justification());
+    assert_eq!(encoded, expected.header().encode());
+    assert_eq!(header.digest.logs, []);
+    assert!(proof.is_none());
+}
+
+#[test]
+fn closed_header_workspace_is_released_between_reads() {
+    let (_directory, store, states) = closed_headers();
+    let expected = states.last().unwrap();
+    let budget = Arc::new(shukuzo_core::memory::Budget::new(2 << 20).unwrap());
+    let mut charge = budget.charge(0).unwrap();
+    let published = store.core().published.load_full();
+    let finalized = published.published.finalized.map(|(number, _)| number);
+    let tables = super::HeaderTables {
+        blocks: published.blocks().unwrap(),
+        published: &published.published,
+    };
+    let appended = u64::from(published.published.appended);
+    let refused = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap());
+    assert_eq!(
+        super::header_from_at(
+            &store.chain().genesis_hash(),
+            tables,
+            expected.header().number,
+            appended,
+            finalized,
+            Some(&refused),
+            &mut charge,
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Exhausted,
+    );
+    assert_eq!(refused.remaining_shared(), refused.limit());
+    assert_eq!(charge.bytes(), 0);
+    charge.grow(512 * size_of::<super::Row>()).unwrap();
+    let mut rows = Vec::with_capacity(512);
+    assert!(expected.justification().is_some());
+    for _ in 0..512 {
+        let super::Row { header, proof, encoded } = super::header_from_at(
+            &store.chain().genesis_hash(),
+            tables,
+            expected.header().number,
+            appended,
+            finalized,
+            Some(&budget),
+            &mut charge,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(&header, expected.header());
+        assert_eq!(proof.as_deref(), expected.justification());
+        assert_eq!(encoded, expected.header().encode());
+        rows.push((header, proof, encoded));
+    }
+    assert_eq!(rows.len(), 512);
+    assert!(charge.bytes() > 512 * (size_of::<super::Row>() + expected.header().encoded_size()));
+    drop(rows);
+    drop(charge);
+    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(store.hash(expected.header().number).unwrap(), Some(expected.hash()));
+    assert_eq!(store.header(expected.hash()).unwrap().as_ref(), Some(expected.header()));
+}
+
+/// Whether a header schedules a change is the fold's own reading of its GRANDPA logs: a log that
+/// does not decode schedules nothing, as the SDK reads it.
+#[test]
+fn change_detection_reads_as_the_fold_does() {
+    let parent = shukuzo_test_support::history::chain(1, H256::zero(), [H256::zero()]).remove(0);
+    let with = |logs: Vec<Vec<u8>>| {
+        let mut header = shukuzo_test_support::history::child(&parent, parent.state_root);
+        for log in logs {
+            header.digest.push(DigestItem::Consensus(GRANDPA_ENGINE_ID, log));
+        }
+        header
+    };
+    let change = ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
+        next_authorities: vec![(
+            sp_consensus_grandpa::AuthorityPair::from_seed(&[3; 32]).public(),
+            1,
+        )],
+        delay: 0,
+    })
+    .encode();
+    // reason: the scheduled-change variant's index with a truncated body.
+    let truncated = change[..2].to_vec();
+    for (logs, expected) in [
+        (vec![change.clone()], true),
+        (Vec::new(), false),
+        (vec![truncated.clone()], false),
+        (vec![truncated, change], true),
+    ] {
+        let header = with(logs);
+        assert_eq!(crate::finality::schedules(&header), expected, "{:?}", header.digest);
+        assert_eq!(
+            sc_consensus_grandpa::find_scheduled_change::<shukuzo_core::block::Block>(&header)
+                .is_some(),
+            expected
+        );
+    }
+}
+
+/// A set change already recorded is recorded again unchanged, and a set recorded as ending at
+/// another block refuses the write, which then records nothing.
+#[test]
+fn recorded_set_changes_refuse_a_different_end() {
+    let (forks, _) = history(4095);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = open(directory.path(), &forks);
+    let record = |changes: &[(u64, u32)]| {
+        let write = store.core().db.begin_write().unwrap();
+        crate::finality::record_changes(&write, changes.iter().copied())?;
+        write.commit().unwrap();
+        Ok::<_, StoreError>(())
+    };
+    record(&[(0, 3), (1, 6)]).unwrap();
+    record(&[(1, 6), (2, 9)]).unwrap();
+    let error = record(&[(3, 12), (2, 10)]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Backend, "{error}");
+    assert_eq!(store.set_changes().unwrap(), [(0, 3), (1, 6), (2, 9)]);
+}
+
+fn checkpoint_refusal(full_sync: bool) {
+    let keys: Vec<_> =
+        (1..=3).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
+    let mut headers = chain_with_change(5, &keys[1], 0);
+    headers[4].digest.push(DigestItem::Consensus(
+        GRANDPA_ENGINE_ID,
+        ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
+            next_authorities: vec![(keys[2].public(), 1)],
+            delay: 0,
+        })
+        .encode(),
+    ));
+    let fork = |number: u32, key: usize, set_id| AuthoritySetHardFork::<shukuzo_core::block::Block> {
+        set_id,
+        block: (headers[number as usize - 1].hash(), number),
+        authorities: vec![(keys[key].public(), 1)],
+        last_finalized: None,
+    };
+    for altered in [0, 1, 2] {
+        let forks = [
+            fork(1, 0, 0),
+            fork(5, if altered == 1 { 0 } else { 1 }, if altered == 2 { 2 } else { 1 }),
+        ];
+        let mut authority = authority_set_at(&forks, Some(forks[1].block)).unwrap();
+        for header in &headers[..4] {
+            let key = usize::from(header.number > 3);
+            let set = u64::from(header.number > 3);
+            let proof =
+                justification::justification(header, core::slice::from_ref(&keys[key]), 1, set)
+                    .encode();
+            if full_sync {
+                let _ = authority
+                    .follow(header, Some(&proof), authority.set_id(), &authority.voters())
+                    .unwrap();
+            } else {
+                let _ = authority
+                    .advance(core::slice::from_ref(header), Some(&proof))
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+        let before = authority.clone();
+        let header = &headers[4];
+        let proof =
+            justification::justification(header, core::slice::from_ref(&keys[1]), 1, 1).encode();
+        let result = if full_sync {
+            authority
+                .follow(header, Some(&proof), authority.set_id(), &authority.voters())
+                .map(Some)
+        } else {
+            authority.advance(core::slice::from_ref(header), Some(&proof))
+        };
+        if altered != 0 {
+            let error = result.unwrap_err();
+            assert!(matches!(error, StoreError::AuthoritySetMismatch { block: 5 }), "{error:?}");
+            assert_eq!(authority.head(), before.head());
+            assert_eq!(authority.set_id(), before.set_id());
+            assert_eq!(authority.next, before.next);
+        } else {
+            assert_eq!(result.unwrap().unwrap().header(), header);
+            assert_eq!(authority.set_id(), 2);
+        }
+    }
+}
+
+#[test]
+fn archive_import_refuses_tampered_checkpoint() {
+    checkpoint_refusal(false);
+}
+
+#[test]
+fn full_sync_refuses_tampered_checkpoint() {
+    checkpoint_refusal(true);
+}
+
+/// The checkpoint's enactment signature discharges both obligations in one verification.
+#[test]
+fn sparse_checkpoint_verifies_each_enactment_once() {
+    let keys: Vec<_> =
+        (1..=3).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
+    let mut headers = chain_with_change(5, &keys[1], 0);
+    headers[4].digest.push(DigestItem::Consensus(
+        GRANDPA_ENGINE_ID,
+        ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
+            next_authorities: vec![(keys[2].public(), 1)],
+            delay: 0,
+        })
+        .encode(),
+    ));
+    let forks = [(1, 0, 0), (5, 1, 1)].map(|(number, key, set_id)| AuthoritySetHardFork::<
+        shukuzo_core::block::Block,
+    > {
+        set_id,
+        block: (headers[number - 1].hash(), number as u32),
+        authorities: vec![(keys[key].public(), 1)],
+        last_finalized: None,
+    });
+    let mut fold = authority_set_at(&forks, Some(forks[1].block)).unwrap();
+    VERIFICATIONS.with(|count| count.set(0));
+    for (number, key, set) in [(1, 0, 0), (3, 0, 0), (5, 1, 1)] {
+        let header = &headers[number - 1];
+        let proof = justification::justification(header, core::slice::from_ref(&keys[key]), 1, set)
+            .encode();
+        assert!(fold.settle(header, Some(&proof)).unwrap());
+    }
+    assert_eq!(VERIFICATIONS.with(core::cell::Cell::get), 2);
+    assert_eq!(fold.set_id(), 2);
+}
+
+/// A warp target before a configured checkpoint must keep that checkpoint's live check.
+#[test]
+fn warp_before_checkpoint_preserves_live_checkpoint_check() {
+    let keys = [
+        sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED),
+        sp_consensus_grandpa::AuthorityPair::from_seed(&[11; 32]),
+        sp_consensus_grandpa::AuthorityPair::from_seed(&[12; 32]),
+    ];
+    let mut headers = vec![generated::genesis()];
+    while headers.len() <= 4 {
+        let parent = headers.last().unwrap();
+        let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
+        if header.number == 2 || header.number == 4 {
+            header.digest.push(DigestItem::Consensus(
+                GRANDPA_ENGINE_ID,
+                ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
+                    next_authorities: vec![(
+                        keys[if header.number == 2 { 1 } else { 2 }].public(),
+                        1,
+                    )],
+                    delay: 0,
+                })
+                .encode(),
+            ));
+        }
+        headers.push(header);
+    }
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&generated::document(&[(headers[0].hash(), 0)])).unwrap();
+    document["grandpaWarpSyncCheckpoint"] = serde_json::json!({
+        "finalizedBlockHeader": format!("0x{}", hex::encode(headers[4].encode())),
+        "grandpaAuthoritySet": format!("0x{}", hex::encode((1_u64, vec![(keys[2].public(), 1_u64)]).encode())),
+    });
+    let (chain, storage) = crate::chain::Request::new(
+        &serde_json::to_vec(&document).unwrap(),
+        &crate::chain::tests::executor(),
+        NonZeroU32::new(32),
+    )
+    .unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = Store::open(
+        directory.path(),
+        chain,
+        Vec::new(),
+        None,
+        crate::Resources {
+            pools: crate::Pools {
+                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                sync: crate::sync::testing::observed,
+            },
+            budgets: crate::Budgets {
+                cache_bytes: 1 << 20,
+                open_files: crate::store::tests::OPEN_FILES,
+            },
+        },
+        None,
+        &crate::testing::RANDOMNESS,
+    )
+    .unwrap();
+    let fragment = |number: usize, key: usize, set| WarpSyncFragment {
+        header: headers[number].clone(),
+        justification: justification::justification(
+            &headers[number],
+            core::slice::from_ref(&keys[key]),
+            1,
+            set,
+        ),
+    };
+    store.warp(&[fragment(2, 0, 0), fragment(3, 1, 1)]).unwrap();
+    let mut operation = store.begin_operation().unwrap();
+    let _ = operation.reset_storage(storage, StateVersion::V1).unwrap();
+    operation
+        .insert_aux([(
+            crate::finality::record::GRANDPA_AUTHORITY_SET.to_vec(),
+            Some(
+                crate::finality::record::Record {
+                    current_authorities: vec![(keys[1].public(), 1)],
+                    set_id: 1,
+                    pending_standard_changes: crate::finality::record::ForkTree::default(),
+                    pending_forced_changes: Vec::new(),
+                    authority_set_changes: Vec::new(),
+                }
+                .encode(),
+            ),
+        )])
+        .unwrap();
+    operation
+        .set_block_data(headers[3].clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    assert_eq!(
+        store.settle_justifications(3, &[]).unwrap_err().kind(),
+        ErrorKind::Unavailable,
+        "the fragment headers do not supply their intervening ancestry"
+    );
+    let proof =
+        justification::justification(&headers[4], core::slice::from_ref(&keys[1]), 1, 1).encode();
+    let mut authority = store.authority_set();
+    let error = authority
+        .follow(&headers[4], Some(&proof), authority.set_id(), &authority.voters())
+        .unwrap_err();
+    assert!(matches!(error, StoreError::AuthoritySetMismatch { block: 4 }), "{error:?}");
+}
+
+/// A checked checkpoint takes the same forced-change path as any authenticated header.
+#[test]
+fn checkpoint_preserves_forced_change_refusals() {
+    let keys: Vec<_> =
+        (1..=3).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
+    let mut headers = chain_with_change(5, &keys[1], 0);
+    let change = ScheduledChange { next_authorities: vec![(keys[2].public(), 1)], delay: 0 };
+    for log in [
+        ConsensusLog::<u32>::ScheduledChange(change.clone()),
+        ConsensusLog::ForcedChange(0, change),
+    ] {
+        headers[4].digest.push(DigestItem::Consensus(GRANDPA_ENGINE_ID, log.encode()));
+    }
+    let forks = [(1, 0, 0), (5, 1, 1)].map(|(number, key, set_id)| AuthoritySetHardFork::<
+        shukuzo_core::block::Block,
+    > {
+        set_id,
+        block: (headers[number - 1].hash(), number as u32),
+        authorities: vec![(keys[key].public(), 1)],
+        last_finalized: None,
+    });
+    let mut fold = authority_set_at(&forks, Some(forks[1].block)).unwrap();
+    let proof =
+        justification::justification(&headers[2], core::slice::from_ref(&keys[0]), 1, 0).encode();
+    let _ = fold.advance(&headers[..3], Some(&proof)).unwrap().unwrap();
+    let head = fold.head().cloned();
+    let proof =
+        justification::justification(&headers[4], core::slice::from_ref(&keys[1]), 1, 1).encode();
+    let error = fold.advance(&headers[3..], Some(&proof)).unwrap_err();
+    assert!(matches!(error, StoreError::MissingHardFork { block: 5 }), "{error:?}");
+    assert_eq!(fold.head(), head.as_ref());
+    assert_eq!(fold.set_id(), 1);
+}
+
+/// A marked checkpoint without its proof waits after every preceding enactment.
+#[test]
+fn proofless_checkpoint_waits_after_six_enactments() {
+    let keys: Vec<_> =
+        (1..=7).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
+    let mut headers = vec![generated::genesis()];
+    for key in &keys[1..] {
+        let mut header =
+            shukuzo_test_support::history::child(headers.last().unwrap(), headers[0].state_root);
+        header.digest.push(DigestItem::Consensus(
+            GRANDPA_ENGINE_ID,
+            ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
+                next_authorities: vec![(key.public(), 1)],
+                delay: 0,
+            })
+            .encode(),
+        ));
+        headers.push(header);
+    }
+    let forks = [(0, 0), (6, 5)].map(|(number, set_id)| AuthoritySetHardFork::<
+        shukuzo_core::block::Block,
+    > {
+        set_id: set_id as u64,
+        block: (headers[number].hash(), number as u32),
+        authorities: vec![(keys[set_id].public(), 1)],
+        last_finalized: None,
+    });
+    let mut fold = authority_set_at(&forks, Some(forks[1].block)).unwrap();
+    let _ = fold.advance(&headers[..1], None).unwrap().unwrap();
+    for number in 1..6 {
+        let proof = justification::justification(
+            &headers[number],
+            core::slice::from_ref(&keys[number - 1]),
+            1,
+            (number - 1) as u64,
+        )
+        .encode();
+        let _ = fold.advance(&headers[number..=number], Some(&proof)).unwrap().unwrap();
+    }
+    let before = fold.head().cloned();
+    assert!(fold.advance(&headers[6..], None).unwrap().is_none());
+    assert_eq!(fold.head(), before.as_ref());
+    assert_eq!(fold.set_id(), 5);
+    assert_eq!(fold.verifying(6), 5);
+    assert!(!fold.adopts(6));
+}
+
+/// A one-header checkpoint path without a proof cannot adopt its declared set.
+#[test]
+fn proofless_checkpoint_does_not_adopt() {
+    let keys: Vec<_> =
+        (1..=2).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
+    let headers = chain_with_change(3, &keys[1], 0);
+    let forks =
+        [(1, 0), (3, 1)].map(|(number, key)| AuthoritySetHardFork::<shukuzo_core::block::Block> {
+            set_id: key as u64,
+            block: (headers[number - 1].hash(), number as u32),
+            authorities: vec![(keys[key].public(), 1)],
+            last_finalized: None,
+        });
+    let mut fold = authority_set_at(&forks, Some(forks[1].block)).unwrap();
+    let _ = fold.advance(&headers[..1], None).unwrap().unwrap();
+    assert!(fold.advance(&headers[2..], None).unwrap().is_none());
+    assert_eq!(fold.head().unwrap().header().number, 1);
+    assert_eq!(fold.verifying(3), 0);
+}
+
+#[test]
+fn checkpoint_hash_and_signature_are_refused_without_advancing() {
+    let keys = [
+        sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]),
+        sp_consensus_grandpa::AuthorityPair::from_seed(&[2; 32]),
+    ];
+    let headers = chain_with_change(3, &keys[1], 0);
+    for full_sync in [false, true] {
+        for altered in [0, 1, 2] {
+            let mut forks =
+                [0, 2].map(|index| AuthoritySetHardFork::<shukuzo_core::block::Block> {
+                    set_id: 0,
+                    block: (headers[index].hash(), headers[index].number),
+                    authorities: vec![(keys[0].public(), 1)],
+                    last_finalized: None,
+                });
+            if altered == 1 {
+                forks[1].block.0 = H256::repeat_byte(99);
+            }
+            let mut fold = authority_set_at(&forks, Some(forks[1].block)).unwrap();
+            for header in &headers[..2] {
+                let proof = justification::justification(header, &keys[..1], 1, 0).encode();
+                if full_sync {
+                    let _ =
+                        fold.follow(header, Some(&proof), fold.set_id(), &fold.voters()).unwrap();
+                } else {
+                    let _ =
+                        fold.advance(core::slice::from_ref(header), Some(&proof)).unwrap().unwrap();
+                }
+            }
+            let before = fold.clone();
+            let header = &headers[2];
+            let mut proof = justification::justification(header, &keys[..1], 1, 0);
+            if altered == 2 {
+                proof.commit.precommits[0].signature =
+                    sp_core::ed25519::Signature::from_raw([0; 64]).into();
+            }
+            let proof = proof.encode();
+            let result = if full_sync {
+                fold.follow(header, Some(&proof), fold.set_id(), &fold.voters()).map(Some)
+            } else {
+                fold.advance(core::slice::from_ref(header), Some(&proof))
+            };
+            if altered == 0 {
+                assert_eq!(result.unwrap().unwrap().header(), header);
+                assert_eq!(fold.set_id(), 1);
+                assert_eq!(fold.next, fold.forks.len());
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Source);
+                assert_eq!(error.file(), None);
+                if altered == 1 {
+                    assert!(matches!(error, StoreError::AuthoritySetMismatch { block: 3 }));
+                } else {
+                    assert!(matches!(
+                        error,
+                        StoreError::CallClient(ref source)
+                            if matches!(
+                                **source,
+                                sp_blockchain::Error::BadJustification(ref message)
+                                    if message == "invalid signature for precommit in grandpa justification"
+                            )
+                    ));
+                }
+                assert_eq!(fold.recorded(), before.recorded());
+                assert_eq!(fold.head(), before.head());
+                assert_eq!(fold.next, before.next);
+                assert_eq!(fold.checkpoint, before.checkpoint);
+            }
+        }
+    }
+}
+
+/// BABE's epochs derive only from a complete epoch as the runtime's epoch API encodes it: a
+/// response that ends after its slots, or runs past the epoch, is refused, so no record the SDK
+/// cannot decode is written.
+#[test]
+fn babe_epochs_refuse_an_incomplete_epoch() {
+    let epoch = |index: u64| {
+        (index, 100 * index, 100_u64, vec![([1_u8; 32], 1_u64)], [0_u8; 32], ((1_u64, 4_u64), 2_u8))
+            .encode()
+    };
+    let (parent, hash) = (H256::repeat_byte(1), H256::repeat_byte(2));
+    let _ = crate::finality::record::babe_epochs(&parent, &hash, 2, &epoch(1), &epoch(2)).unwrap();
+    let slots = (1_u64, 100_u64, 100_u64).encode();
+    let mut trailing = epoch(2);
+    trailing.push(0);
+    for (current, next) in [(&slots, &epoch(2)), (&epoch(1), &trailing)] {
+        assert_eq!(
+            crate::finality::record::babe_epochs(&parent, &hash, 2, current, next)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Source
+        );
+    }
+}
+
+#[test]
+fn consensus_admission_refuses_incompatible_sdk_aux_versions() {
+    use crate::error::VersionedArtifact;
+
+    let directory = shukuzo_test_utils::directory::scratch();
+    let db = redb::Database::create(directory.path().join("aux.redb")).unwrap();
+    let grandpa_key = b"grandpa_schema_version".as_slice();
+    let babe_key = b"babe_epoch_changes_version".as_slice();
+    let initial = db.begin_write().unwrap();
+    {
+        let mut aux = initial.open_table(crate::store::blockchain::AUX).unwrap();
+        let _ = aux.insert(b"grandpa_voters".as_slice(), b"voters".as_slice()).unwrap();
+        let _ = aux.insert(grandpa_key, [3, 0, 0, 0].as_slice()).unwrap();
+    }
+    initial.commit().unwrap();
+    check_consensus_versions(&db.begin_read().unwrap()).unwrap();
+
+    for key in [grandpa_key, babe_key] {
+        for (bytes, expected) in [
+            (None, Ok(None)),
+            (Some(&[1, 0, 0, 0][..]), Ok(Some(1))),
+            (Some(&[2, 0, 0, 0][..]), Ok(Some(2))),
+            (Some(&[4, 0, 0, 0][..]), Ok(Some(4))),
+            (Some(&[3, 0, 0, 0, 0][..]), Err(())),
+        ] {
+            let write = db.begin_write().unwrap();
+            {
+                let mut aux = write.open_table(crate::store::blockchain::AUX).unwrap();
+                if key == babe_key {
+                    let _ =
+                        aux.insert(b"babe_epoch_changes".as_slice(), b"epochs".as_slice()).unwrap();
+                }
+                match bytes {
+                    Some(bytes) => {
+                        let _ = aux.insert(key, bytes).unwrap();
+                    }
+                    None => {
+                        let _ = aux.remove(key).unwrap();
+                    }
+                }
+            }
+            write.commit().unwrap();
+            let read = db.begin_read().unwrap();
+            let error = check_consensus_versions(&read).unwrap_err();
+            match (expected, error) {
+                (
+                    Ok(expected),
+                    StoreError::UnsupportedArtifactVersion { artifact, found, expected: 3 },
+                ) => {
+                    assert_eq!(found, expected);
+                    assert!(matches!(
+                        (key, artifact),
+                        (b"grandpa_schema_version", VersionedArtifact::GrandpaAux)
+                            | (b"babe_epoch_changes_version", VersionedArtifact::BabeAux)
+                    ));
+                }
+                (Err(()), StoreError::Decode(_)) => {}
+                (expected, error) => panic!("{key:?}: {error:?}, expected {expected:?}"),
+            }
+            let aux = read.open_table(crate::store::blockchain::AUX).unwrap();
+            assert_eq!(aux.get(key).unwrap().as_ref().map(redb::AccessGuard::value), bytes);
+        }
+        let write = db.begin_write().unwrap();
+        let _ = write
+            .open_table(crate::store::blockchain::AUX)
+            .unwrap()
+            .insert(key, [3, 0, 0, 0].as_slice())
+            .unwrap();
+        write.commit().unwrap();
+        check_consensus_versions(&db.begin_read().unwrap()).unwrap();
+    }
+}

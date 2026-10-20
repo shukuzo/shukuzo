@@ -1,0 +1,5346 @@
+mod admission;
+pub use admission::Admission;
+pub(crate) use admission::Roots;
+pub(crate) mod counts;
+pub(crate) mod drain;
+pub(crate) mod view;
+use core::ops::{Bound, ControlFlow, RangeInclusive};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::{fmt, iter, slice};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, OpenOptions, TryLockError};
+use std::os::unix::fs::FileExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, Weak};
+
+use arc_swap::ArcSwap;
+use event_listener::Event;
+use parity_scale_codec::{DecodeAll as _, Encode as _};
+use parking_lot::{Mutex, MutexGuard, RwLock};
+use rayon::ThreadPool;
+use redb::{
+    Database, MultimapTableHandle as _, ReadOnlyTable, ReadTransaction, ReadableDatabase as _,
+    ReadableTable, ReadableTableMetadata as _, Table, TableDefinition, TableHandle as _,
+    WriteTransaction,
+};
+use rpds::RedBlackTreeMapSync;
+use rustix::fs::OFlags;
+use schnellru::{ByLength, LruMap};
+use shukuzo_core::block::Header;
+use shukuzo_core::merkle::{Element, Entry, MerkleValues, StorageBytes};
+use sp_blockchain::HeaderMetadataCache;
+use sp_core::H256;
+use sp_core::traits::{CallContext, CodeExecutor as _};
+use sp_state_machine::{StorageKey, StorageValue};
+use sp_storage::{ChildInfo, StateVersion};
+use substrate_prometheus_endpoint::prometheus::HistogramTimer;
+use substrate_prometheus_endpoint::{Histogram, Registry};
+
+use crate::chain::Chain;
+use crate::code::history::{Family as _, HeapPages};
+use crate::file::{Kind, Record};
+use crate::finality::{AuthoritySet, Finalized};
+use crate::import::Changes;
+use crate::metrics::Metrics;
+use crate::nodes::SharedCache;
+use crate::pruning::Pruning;
+use crate::state::{BlockTrie, CHILDREN, FlatStorage, STATE};
+use crate::unfinalized::{
+    Finality, FinalityDisposition, Imported, Materialized, Tree, Unfinalized,
+};
+use crate::verify::Proven;
+use crate::{
+    StoreError, availability, close, code, file, finality, import, pin, prune, pruning, runtime,
+    schema,
+};
+
+pub(crate) const METADATA: TableDefinition<'_, u8, u32> = TableDefinition::new("metadata");
+const STORE_ID_BYTES: usize = 32;
+const STORE_ID: TableDefinition<'_, (), [u8; STORE_ID_BYTES]> =
+    TableDefinition::new("store_identity");
+
+/// The finalized headers the store keeps decoded, as many as `sc-client-db` keeps.
+const CACHE_HEADERS: u32 = 8;
+
+/// The authority set folded through verified warp proofs, with the fragments it finalized, which
+/// the state import of their target keeps as authenticated blocks, the set changes they enacted.
+pub(crate) struct Warped {
+    /// The set the fold reached.
+    pub authorities: AuthoritySet,
+    /// The blocks and set changes the fold's fragments finalized and enacted.
+    pub history: WarpHistory,
+}
+/// The blocks a state import keeps below its target, each finalized with its justification, and
+/// the set changes its own verification enacted.
+#[derive(Debug, Default)]
+pub(crate) struct WarpHistory {
+    /// The blocks kept below the target.
+    pub blocks: Vec<Finalized>,
+    /// Each set id and the last block that set finalizes.
+    pub changes: Vec<(u64, u32)>,
+}
+/// `metadata` key of the files generation, which every write transaction changing the files table
+/// advances, so each snapshot names the closed history it reads.
+const GENERATION: u8 = 1;
+/// `metadata` key of the first file range whose open-row tables readers see. The transaction
+/// recording a closing advances it past the closed file range.
+pub(crate) const OPEN: u8 = 2;
+/// `metadata` key of the first history point, set by bootstrap or state import.
+pub(crate) const FIRST: u8 = 3;
+/// `metadata` key of the first block whose state the store keeps in full: genesis or the block
+/// whose state it imported, written in the transaction importing that state, and lowered when
+/// backfill has closed the warp target's file range to the first block from which the held files
+/// hold every entry the merkle values name through the target. Range publication alone supplies
+/// no committed starting state.
+pub(crate) const COMPLETE: u8 = 4;
+/// Contiguous authenticated ancestry below the warp target; only ancestry admission lowers it.
+pub(crate) const LOWEST: u8 = 5;
+/// Lowest block whose justification backfill has settled through the warp target.
+pub(crate) const JUSTIFIED: u8 = 6;
+/// The next local bootstrap snapshot point; only its recording transaction advances it.
+pub(crate) const SNAPSHOT: u8 = 7;
+/// `metadata` key of the store's import head: the finalized head its own import set last, the
+/// block whose state it imported or the last block an archive import committed. SDK finality
+/// moves the finalized head past it without moving it.
+pub(crate) const IMPORT_HEAD: u8 = 8;
+/// Lowest block whose justification backfill can settle from the authenticated warp fold.
+pub(crate) const JUSTIFICATION_FLOOR: u8 = 9;
+/// Starting state of the live head. Historical executions cannot make higher independent
+/// ranges visible until their executed prefix joins from the history start.
+pub(crate) const HISTORY_HEAD: u8 = 10;
+pub(crate) const VALIDATED: u8 = 11;
+/// `metadata` key of the count of commits that appended proofs to finalized blocks. Each such
+/// proof records the count its commit advanced to, and a capture selects the proofs at or below the
+/// count it captured; drains and closings never advance it, so a proof's record depends on the
+/// proofs appended before it and on nothing else.
+pub(crate) const APPENDED: u8 = 13;
+/// `metadata` key of the version of the flat rows' fields kept files derive: each row's `block`
+/// and `ranges`, and the deleted rows. A store holding another version, or none, derives them
+/// again from its kept files at open.
+pub(crate) const FLAT_ROWS: u8 = 14;
+/// `metadata` key recording the lower bound of kept states, [`Published::first_kept`]:
+/// `initialize` writes 0; pruning raises it before forgetting flat-row ranges, or with file
+/// reference removal where no rows need forgetting. An open changing the window records
+/// its first kept block in the same transaction as the new block count.
+pub(crate) const FIRST_KEPT: u8 = 15;
+const PRUNING: TableDefinition<'_, u8, &[u8]> = TableDefinition::new("pruning");
+/// The canonical configured genesis and interpretation inputs, including future hard forks.
+pub(crate) const CHAIN: TableDefinition<'_, u8, &[u8]> = TableDefinition::new("chain");
+pub(crate) const FILES: TableDefinition<'_, (Kind, u32), Record> = TableDefinition::new("files");
+/// Retired catalogue identities, held for the private predecessor or awaiting catalogue deletion.
+pub(crate) const REPLAY_FILES: TableDefinition<'_, (Kind, u32), [u8; HASH_LEN]> =
+    TableDefinition::new("replay_files");
+/// An execution's records below the warp target whose last block is above the validated prefix:
+/// their history is not yet continuous with the store's, so no publication names them. The transaction that advances
+/// the validated prefix through a record's last block moves it to [`FILES`].
+pub(crate) const PENDING: TableDefinition<'_, (Kind, u32), Record> =
+    TableDefinition::new("pending");
+pub(crate) const RESUME: TableDefinition<'_, u8, (u32, [u8; 32])> = TableDefinition::new("resume");
+/// The SDK's key-lookup index: every kept finalized header's hash to its number.
+pub(crate) const KEY_LOOKUP: TableDefinition<'_, [u8; 32], u32> =
+    TableDefinition::new("key_lookup");
+/// The block numbers one publication keeps from its `KEY_LOOKUP` reads: a point read names a block
+/// by hash on every call, and a redb lookup costs it about 3.5k instructions.
+const NUMBERS: usize = 1024;
+
+use crate::store::blockchain::HASH_LEN;
+
+pub use crate::store::backend::BlockImportOperation;
+
+/// One storage write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    /// The child trie written, or `None` for the main trie.
+    pub child: Option<ChildInfo>,
+    /// The storage key.
+    pub key: StorageKey,
+    /// The value, flagged when it is the value's hash.
+    pub value: StorageBytes<StorageValue>,
+}
+
+/// Auxiliary writes one step derives: each key with its value, or `None` to remove it.
+type Writes = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+
+/// A finalized block's materialization, whose handle owns its journal, its body to write with
+/// the state version of its extrinsics root, the state version of its changes row to write where
+/// the store holds no state for it, and its finality.
+pub(crate) struct Finalizing {
+    pub held: Arc<Materialized>,
+    #[expect(
+        clippy::rc_buffer,
+        reason = "the body is the allocation the block row already shares, handed over without a copy"
+    )]
+    pub body: Option<(Arc<Vec<u8>>, StateVersion)>,
+    pub blob: Option<StateVersion>,
+    pub finalized: Finalized,
+}
+
+const _: () = assert!(size_of::<Finalizing>() == 40, "a finalizing block is five words");
+
+/// The blocks one finality write finalizes, in order: `prefix`, then `last`.
+pub(crate) struct Finalization {
+    /// How finalizing `last` disposes of the tree's held block.
+    pub disposition: FinalityDisposition,
+    /// The last block finalized.
+    pub last: Finalizing,
+    /// The blocks finalized before `last`.
+    pub prefix: Vec<Finalizing>,
+}
+
+impl Finalization {
+    fn blocks(&self) -> impl Iterator<Item = &Finalizing> {
+        self.prefix.iter().chain(iter::once(&self.last))
+    }
+}
+
+/// The finality a write records: the authority set its fold reached, who verified it, and the
+/// set changes the fold enacted.
+pub(crate) struct AuthorityRecords<'recorded> {
+    /// The authority set after the last block.
+    pub authorities: AuthoritySet,
+    /// Who verified the blocks.
+    pub step: Step,
+    /// The set changes the fold enacted, each the previous set's id and the block enacting it.
+    pub recorded: &'recorded [(u64, u32)],
+}
+
+/// A finality transaction written and not yet committed.
+struct Written<'writing> {
+    /// The transaction.
+    write: WriteTransaction,
+    /// The writing guard, held through installation.
+    writing: MutexGuard<'writing, ()>,
+    /// The update of the held tree the transaction wrote.
+    update: crate::unfinalized::TreeUpdate,
+    /// The publication the commit installs.
+    next: Published,
+}
+
+struct Crossing {
+    authorities: AuthoritySet,
+    last: Finalizing,
+    prefix: Vec<Finalizing>,
+    enacted: Vec<(u64, u32)>,
+}
+
+/// Whether a commit reaches the disk before it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Durability {
+    /// The commit is synchronized to the disk.
+    Flushed,
+    /// The next flush includes the commit.
+    Unflushed,
+}
+
+/// Who verified a finalized step the store writes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Step {
+    /// The client's GRANDPA, which writes its own record; the SDK's verifiers own the live state.
+    Client,
+    /// The store's own archive import, which advances its import head and writes GRANDPA's and
+    /// BABE's live state at the head it finalizes.
+    Archive,
+    /// The store's crossing of a configured hard fork declaring another set, which writes that
+    /// set as GRANDPA's record; BABE's state at the fork stays the one its import wrote.
+    HardFork,
+}
+
+/// The verifier of a finalized step: the store, which then also writes GRANDPA's record of the
+/// set, or the client's GRANDPA, whose own operation writes its record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Recorder {
+    Store,
+    Client,
+}
+
+pub(crate) const CATALOGUE_REVISION: TableDefinition<'_, (), u64> =
+    TableDefinition::new("catalogue_revision");
+pub(crate) const DRAINED: TableDefinition<'_, (), (u32, u32)> = TableDefinition::new("drained");
+pub(crate) const MERKLE: TableDefinition<'_, &'static [u8], crate::state::MerkleBytes> =
+    TableDefinition::new("merkle");
+
+/// A live generation with its ordinal and the blocks it holds.
+#[derive(Clone)]
+pub(crate) struct LiveGeneration {
+    pub ordinal: u32,
+    pub blocks: RangeInclusive<u32>,
+    pub generation: Arc<crate::generation::Generation>,
+}
+
+const _: () = assert!(
+    size_of::<LiveGeneration>() == 24,
+    "a live generation is its ordinal, its block range and a pointer"
+);
+
+/// Each live generation, oldest first.
+pub(crate) type Generations = Vec<LiveGeneration>;
+
+/// One row of the changes table as its iterator yields it.
+type ChangesEntry<'guard> = Result<
+    (
+        redb::AccessGuard<'guard, crate::block::Key>,
+        redb::AccessGuard<'guard, Option<&'static [u8]>>,
+    ),
+    redb::StorageError,
+>;
+
+pub(crate) type IndexedRanges = Vec<(u32, RangeInclusive<u32>, Arc<crate::state::Lineage>)>;
+
+/// Each kept file's row by kind and first block.
+pub(crate) type Catalogue = RedBlackTreeMapSync<(Kind, u32), pin::Kept>;
+
+/// Which native rows a reader is allowed to use.
+#[derive(Clone, Copy)]
+pub(crate) enum FileAccess {
+    Public,
+    Physical,
+}
+
+/// The catalogue and the logical retirements in the same committed publication.
+pub(crate) struct FileCatalogue<'published> {
+    rows: &'published Catalogue,
+    retired: Option<ReadOnlyTable<(Kind, u32), [u8; HASH_LEN]>>,
+    floor: u32,
+}
+
+impl<'published> FileCatalogue<'published> {
+    /// The candidate rows in this publication. Check each identity with [`Self::permits`].
+    pub(crate) fn candidates(&self) -> &'published Catalogue {
+        self.rows
+    }
+
+    /// Whether a row's exact pin identity is visible to this reader.
+    pub(crate) fn permits(&self, key: &(Kind, u32), row: &pin::Kept) -> Result<bool, StoreError> {
+        let Some(retired) = &self.retired else { return Ok(true) };
+        Ok(retired.get(key)?.is_none_or(|marked| marked.value() != row.record().file.hash().0))
+    }
+
+    /// Looks up the row by its kind and first block, within this reader's publication.
+    pub(crate) fn row(&self, key: &(Kind, u32)) -> Result<&'published pin::Kept, StoreError> {
+        if let Some(row) = self.rows.get(key) {
+            let body = matches!(
+                key.0,
+                Kind::Storage(
+                    file::Storage::Changes(Entry::Extrinsics)
+                        | file::Storage::Snapshot(Entry::Extrinsics)
+                )
+            );
+            let reaches = body || *row.record().range.blocks().end() >= self.floor;
+            if reaches && self.permits(key, row)? {
+                return Ok(row);
+            }
+        }
+        Err(StoreError::MissingHistory { block: key.1 })
+    }
+
+    /// The latest visible snapshot at or below the requested point.
+    pub(crate) fn latest(
+        &self,
+        entry: &Entry,
+        point: u32,
+    ) -> Result<Option<import::history::point::Catalogued<'published>>, StoreError> {
+        let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
+        let mut candidates = self.rows.range((kind.clone(), 0)..=(kind, point));
+        while let Some((key, held)) = candidates.next_back() {
+            if self.permits(key, held)? {
+                return Ok(Some(import::history::point::Catalogued { key, held }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The catalogue's changes files by file range and entry: each entry's files starting in the
+/// range, oldest first.
+pub(crate) type Ranges =
+    RedBlackTreeMapSync<u32, RedBlackTreeMapSync<Entry, Vec<Arc<pin::RangeFile>>>>;
+
+/// The finalized block's merkle values with the block and root they were checked against.
+pub(crate) struct Reconstructed {
+    pub number: u32,
+    pub root: H256,
+    pub values: MerkleValues,
+}
+
+#[derive(Clone)]
+pub(crate) struct Published {
+    pub generations: Arc<Generations>,
+    pub authorities: Arc<AuthoritySet>,
+    pub finalized: Option<(u32, H256)>,
+    pub merkle: MerkleValues,
+    pub drained: u32,
+    pub revision: u64,
+    /// The [`APPENDED`] count of this commit: the proofs this publication's reads select.
+    pub appended: u32,
+    pub catalogue: Catalogue,
+    /// `catalogue`'s changes files, found by file range number: a point read's files in its
+    /// block's range.
+    pub ranges: Ranges,
+    /// The key indexes of the file ranges whose kept segments `catalogue` holds, those after
+    /// `view.applied`.
+    pub indexes: crate::state::index::Indexes,
+    /// The node indexes of the drained generations after `view.applied`, by file range.
+    pub nodes: crate::nodes::file::NodeRanges,
+    /// The state database's snapshot after its last applied range, which only a close's record
+    /// replaces.
+    pub view: Arc<view::View>,
+    /// The last block of the contiguous validated execution prefix.
+    pub validated: Option<u32>,
+    /// The blocks below the history head that validation has not reached.
+    pub unvalidated: Option<RangeInclusive<u32>>,
+    /// The first block whose state the store keeps in full.
+    pub complete: Option<u32>,
+    /// The lowest authenticated block recorded by this commit.
+    pub lowest: Option<u32>,
+    /// The pruning window through the committed head, before the SDK client's pins lower it.
+    pub window: Option<RangeInclusive<u32>>,
+    /// The first block the requested window reaches, before pins or [`Self::first_kept`] bound it.
+    pub requested_first: Option<u32>,
+    /// The recorded lower bound of [`Self::states`], the commit's metadata row [`FIRST_KEPT`].
+    /// A removal or an open narrowing the window raises it, so reopening never restores history
+    /// below it. The recorded components of [`Self::states`] decide which blocks are kept;
+    /// pins and leases affect removal, without changing this publication's readable blocks.
+    pub first_kept: u32,
+}
+
+/// The first block of `blocks` that none of `kept`, ascending and disjoint, holds.
+pub(crate) fn unkept_in(kept: &[RangeInclusive<u32>], blocks: &RangeInclusive<u32>) -> Option<u32> {
+    if blocks.is_empty()
+        || kept.iter().any(|kept| kept.start() <= blocks.start() && blocks.end() <= kept.end())
+    {
+        return None;
+    }
+    Some(match kept.iter().find(|kept| kept.contains(blocks.start())) {
+        Some(kept) => *kept.end() + 1,
+        None => *blocks.start(),
+    })
+}
+
+/// Refuses `blocks` unless one of `kept`, ascending and disjoint, holds every one of them, naming
+/// the first block none holds.
+pub(crate) fn require_kept(
+    kept: &[RangeInclusive<u32>],
+    blocks: &RangeInclusive<u32>,
+) -> Result<(), StoreError> {
+    match unkept_in(kept, blocks) {
+        Some(block) => Err(StoreError::MissingHistory { block }),
+        None => Ok(()),
+    }
+}
+
+impl Published {
+    fn empty(
+        read: &ReadTransaction,
+        chain: &Chain,
+        view: Arc<view::View>,
+    ) -> Result<Self, StoreError> {
+        let revision = catalogue_revision(&read.open_table(CATALOGUE_REVISION)?)?;
+        // reason: recovery restores the finalized head and its proof before `opened` reads the
+        // store's facts, so it selects proofs at the durable count.
+        let appended = metadata(&read.open_table(METADATA)?, APPENDED)?;
+        Ok(Self {
+            generations: Arc::default(),
+            authorities: Arc::new(chain.authority_set()),
+            finalized: None,
+            merkle: MerkleValues::new(Vec::new())?,
+            drained: 0,
+            revision,
+            appended,
+            catalogue: RedBlackTreeMapSync::new_sync(),
+            ranges: RedBlackTreeMapSync::new_sync(),
+            indexes: RedBlackTreeMapSync::new_sync(),
+            nodes: RedBlackTreeMapSync::new_sync(),
+            view,
+            validated: None,
+            unvalidated: None,
+            complete: None,
+            lowest: None,
+            window: None,
+            requested_first: None,
+            first_kept: 0,
+        })
+    }
+
+    /// Refuses `block`, the block a client's read serves, below [`Self::first_kept`].
+    pub(crate) fn kept_from(&self, block: u32) -> Result<(), StoreError> {
+        if block < self.first_kept {
+            return Err(StoreError::MissingHistory { block });
+        }
+        Ok(())
+    }
+
+    /// The complete-state interval and the validated component, bounded below by
+    /// [`Self::first_kept`] and above by `head`, ascending and disjoint. Every storage entry is kept
+    /// at each of them; one holding no value there is absent.
+    pub(crate) fn states(&self, head: u32) -> Vec<RangeInclusive<u32>> {
+        let validated = self
+            .validated
+            .and_then(|end| crate::state::kept::start(self, end).map(|start| start..=end));
+        let complete = self.complete.map(|start| start..=head);
+        let mut kept: Vec<_> = [validated, complete]
+            .into_iter()
+            .flatten()
+            .map(|range| (*range.start()).max(self.first_kept)..=(*range.end()).min(head))
+            .filter(|range| !range.is_empty())
+            .collect();
+        kept.sort_unstable_by_key(|range| *range.start());
+        kept.dedup_by(merge_adjacent);
+        kept
+    }
+
+    /// Refuses `blocks` unless [`Self::states`] through `head` holds every one of them.
+    pub(crate) fn require_states(
+        &self,
+        blocks: &RangeInclusive<u32>,
+        head: u32,
+    ) -> Result<(), StoreError> {
+        require_kept(&self.states(head), blocks)
+    }
+
+    /// Records `record` at `key` with its identity; the caller holds the files lock.
+    pub(crate) fn insert(
+        &mut self,
+        core: &Arc<Core>,
+        key: &(Kind, u32),
+        record: &Record,
+    ) -> Result<(), StoreError> {
+        let kept = pin::Kept::new(core, key, record.clone())?;
+        if let Kind::Storage(file::Storage::Changes(entry)) = &key.0 {
+            let file = Arc::new(pin::RangeFile::new(key.clone(), kept.clone()));
+            self.range_files(entry, kept.range(key.1), |files| {
+                files.retain(|held| held.row().0.1 != key.1);
+                files.push(file);
+                files.sort_unstable_by_key(|held| held.row().0.1);
+            });
+        }
+        self.catalogue.insert_mut(key.clone(), kept);
+        Ok(())
+    }
+
+    /// Removes `key`'s record, and the places its range's key index names in it: the record
+    /// replacing it names its own.
+    pub(crate) fn remove(&mut self, key: &(Kind, u32)) {
+        if let Kind::Storage(file::Storage::Changes(entry)) = &key.0 {
+            crate::state::index::forget(&mut self.indexes, entry, key.1);
+            if let Some(kept) = self.catalogue.get(key) {
+                self.range_files(entry, kept.range(key.1), |files| {
+                    files.retain(|held| held.row().0.1 != key.1);
+                });
+            }
+        }
+        let _ = self.catalogue.remove_mut(key);
+    }
+
+    /// Applies `change` to `entry`'s changes files in file range `range`; an entry left with
+    /// none leaves the range, and a range left with no entry leaves `ranges`.
+    fn range_files(
+        &mut self,
+        entry: &Entry,
+        range: u32,
+        change: impl FnOnce(&mut Vec<Arc<pin::RangeFile>>),
+    ) {
+        // reason: a range and an entry with no changes file have no record yet.
+        let mut entries = match self.ranges.get(&range) {
+            Some(entries) => entries.clone(),
+            None => RedBlackTreeMapSync::new_sync(),
+        };
+        let mut files = match entries.get(entry) {
+            Some(files) => files.clone(),
+            None => Vec::new(),
+        };
+        change(&mut files);
+        if files.is_empty() {
+            let _ = entries.remove_mut(entry);
+        } else {
+            entries.insert_mut(entry.clone(), files);
+        }
+        if entries.is_empty() {
+            let _ = self.ranges.remove_mut(&range);
+        } else {
+            self.ranges.insert_mut(range, entries);
+        }
+    }
+}
+
+/// Folds `next` into `previous` and answers true when the two touch or overlap.
+pub(crate) fn merge_adjacent(
+    next: &mut RangeInclusive<u32>,
+    previous: &mut RangeInclusive<u32>,
+) -> bool {
+    if u64::from(*next.start()) <= u64::from(*previous.end()) + 1 {
+        *previous = *previous.start()..=(*previous.end()).max(*next.end());
+        true
+    } else {
+        false
+    }
+}
+
+/// The authenticated identity of the code at a publication's finalized head.
+#[derive(Clone, Copy)]
+pub(crate) enum HeadCode {
+    /// No finalized state or recorded identity.
+    Unrecorded,
+    /// The finalized state recorded the identity, including a deletion.
+    Recorded(Option<H256>),
+}
+
+/// A publication: the catalogue and facts one commit produced, with the read transaction of
+/// exactly that commit. Only `Core::commit` and `Core::opened` make one, so a catalogue never
+/// pairs with another commit's tables.
+#[clippy::has_significant_drop]
+#[expect(
+    clippy::disallowed_types,
+    reason = "each table opens on the first read that needs it, and every publication counts itself in the store's live total"
+)]
+pub(crate) struct Committed {
+    pub published: Published,
+    pub sources: IndexedRanges,
+    pub read: Arc<ReadTransaction>,
+    /// The tables block reads open from `read`, each opened by the first read that needs it.
+    pub blocks: OnceLock<Arc<ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>>>,
+    pub bodies: OnceLock<Arc<ReadOnlyTable<crate::block::Key, &'static [u8]>>>,
+    pub key_lookup: OnceLock<ReadOnlyTable<[u8; HASH_LEN], u32>>,
+    /// The finalized blocks' numbers `key_lookup` gave this snapshot's reads, at most `NUMBERS`:
+    /// the snapshot never changes, so each stays its number for the publication's life.
+    pub numbers: Mutex<std::collections::HashMap<[u8; HASH_LEN], u32>>,
+    pub metadata: OnceLock<ReadOnlyTable<u8, u32>>,
+    pub identities: OnceLock<ReadOnlyTable<u32, Option<[u8; HASH_LEN]>>>,
+    /// The opening boundary derived from this publication's metadata and files.
+    pub history_start: OnceLock<Option<close::HistoryStart>>,
+    pub code: HeadCode,
+    /// Never reused: each attempted commit consumes one, as does each opened publication.
+    pub commit: u64,
+    /// A scoped history's file and index owners keep their admission across its cursors.
+    pub source_charge: Option<Box<shukuzo_core::memory::Charge>>,
+    /// The store's live publications, which count this one until it drops.
+    pub publications: Arc<AtomicU64>,
+    /// After `read` and its tables: redb's database drop closes the memory they use.
+    pub db: Arc<Database>,
+}
+
+impl Drop for Committed {
+    fn drop(&mut self) {
+        // reason: the count is a statistic; no other memory is published through it.
+        let _ = self.publications.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Committed {
+    /// The one constructor, so every publication counts itself among `publications` until it
+    /// drops.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the constructor creates the tables' once-cells and takes the store's live total of publications"
+    )]
+    fn new(
+        published: Published,
+        read: ReadTransaction,
+        commit: u64,
+        db: &Arc<Database>,
+        publications: &Arc<AtomicU64>,
+    ) -> Result<Self, StoreError> {
+        let sources = published
+            .generations
+            .iter()
+            .map(|LiveGeneration { ordinal, blocks: range, generation }| {
+                (
+                    *ordinal,
+                    range.clone(),
+                    // reason: publication construction precedes the drain's release of the
+                    // writer's undrained roots.
+                    generation.source().expect("a commit owns its undrained sources"),
+                )
+            })
+            .collect();
+        let code = match published.finalized {
+            Some((number, _)) => match read.open_table(code::history::IDENTITIES) {
+                Ok(identities) => {
+                    identity_read();
+                    code::history::before::<code::history::CodeHash>(&identities, number)?
+                }
+                // reason: opening can precede reconstruction of authenticated code history.
+                Err(redb::TableError::TableDoesNotExist(_)) => None,
+                Err(error) => return Err(StoreError::from(error)),
+            },
+            None => None,
+        };
+        let latest = match code {
+            Some(identity) => HeadCode::Recorded(identity),
+            None => HeadCode::Unrecorded,
+        };
+        Ok(Self::with_sources(
+            published,
+            sources,
+            Arc::new(read),
+            &latest,
+            commit,
+            db,
+            publications,
+        ))
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the constructor creates the tables' once-cells and takes the store's live total of publications"
+    )]
+    fn with_sources(
+        published: Published,
+        sources: IndexedRanges,
+        read: Arc<ReadTransaction>,
+        code: &HeadCode,
+        commit: u64,
+        db: &Arc<Database>,
+        publications: &Arc<AtomicU64>,
+    ) -> Self {
+        // reason: the count is a statistic; no other memory is published through it.
+        let _ = publications.fetch_add(1, Ordering::Relaxed);
+        Self {
+            published,
+            sources,
+            read,
+            blocks: OnceLock::new(),
+            bodies: OnceLock::new(),
+            key_lookup: OnceLock::new(),
+            numbers: Mutex::default(),
+            metadata: OnceLock::new(),
+            identities: OnceLock::new(),
+            history_start: OnceLock::new(),
+            code: *code,
+            commit,
+            source_charge: None,
+            publications: Arc::clone(publications),
+            db: Arc::clone(db),
+        }
+    }
+
+    /// Opens the file catalogue for a reader of this publication.
+    pub(crate) fn file_catalogue(
+        &self,
+        access: FileAccess,
+    ) -> Result<FileCatalogue<'_>, StoreError> {
+        let retired = match access {
+            FileAccess::Public if self.published.first_kept != 0 => {
+                let table = self.read.open_table(REPLAY_FILES)?;
+                if table.is_empty()? { None } else { Some(table) }
+            }
+            FileAccess::Public | FileAccess::Physical => None,
+        };
+        let floor = match access {
+            FileAccess::Public => self.published.first_kept,
+            FileAccess::Physical => 0,
+        };
+        Ok(FileCatalogue { rows: &self.published.catalogue, retired, floor })
+    }
+
+    /// Scope a history statement to the rows and native file identities its inputs can name.
+    pub(crate) fn history(
+        &self,
+        entries: Option<&[Entry]>,
+        blocks: &RangeInclusive<u32>,
+        blocks_per_file: u32,
+        budget: Option<&Arc<shukuzo_core::memory::Budget>>,
+        catalogue: &FileCatalogue<'_>,
+    ) -> Result<Self, StoreError> {
+        let mut charge = import::charge(budget, 0)?;
+        let mut facts = self.published.clone();
+        facts.merkle = MerkleValues::new(Vec::new())?;
+        facts.nodes = crate::nodes::file::NodeRanges::new_sync();
+        // An all-entry capture can share the immutable maps when it selects every file.
+        if entries.is_some()
+            || catalogue.retired.is_some()
+            || self
+                .published
+                .catalogue
+                .iter()
+                .any(|((kind, _), record)| !Self::history_overlaps(kind, record, blocks))
+        {
+            self.history_files(&mut facts, entries, blocks, &mut charge, catalogue)?;
+        }
+        let kept = self.sources.partition_point(|(_, range, _)| range.start() <= blocks.end());
+        let mut sources = Vec::new();
+        charge.reserve(&mut sources, kept)?;
+        sources.extend(self.sources.iter().take(kept).cloned());
+        // reason: the publication captures one lineage for each generation. Share its generation
+        // list whenever every lineage is kept.
+        if kept < facts.generations.len() {
+            let mut generations = Vec::new();
+            charge.reserve(&mut generations, kept)?;
+            generations.extend(facts.generations.iter().take(kept).cloned());
+            facts.generations = Arc::new(generations);
+        }
+        let first_range = *blocks.start() / blocks_per_file * blocks_per_file;
+        facts.indexes = crate::state::index::Indexes::new_sync();
+        for (first, index) in self.published.indexes.range(first_range..=*blocks.end()) {
+            charge.grow(availability::tree_bytes::<(u32, crate::state::index::Index)>(1)?)?;
+            facts.indexes.insert_mut(*first, index.clone());
+        }
+        charge.grow(
+            size_of::<Self>() + size_of::<shukuzo_core::memory::Charge>() + 2 * size_of::<usize>(),
+        )?;
+        let mut captured = Self::with_sources(
+            facts,
+            sources,
+            Arc::clone(&self.read),
+            &self.code,
+            self.commit,
+            &self.db,
+            &self.publications,
+        );
+        if budget.is_some() {
+            captured.source_charge = Some(Box::new(charge));
+        }
+        Ok(captured)
+    }
+
+    /// Binds the files of a capture that covers a proper subset of the catalogue.
+    fn history_files(
+        &self,
+        facts: &mut Published,
+        entries: Option<&[Entry]>,
+        blocks: &RangeInclusive<u32>,
+        charge: &mut shukuzo_core::memory::Charge,
+        catalogue: &FileCatalogue<'_>,
+    ) -> Result<(), StoreError> {
+        facts.catalogue = Catalogue::new_sync();
+        facts.ranges = Ranges::new_sync();
+        if let Some(entries) = entries
+            .filter(|entries| availability::selection::seek(&self.published.catalogue, entries))
+        {
+            for entry in entries {
+                self.capture_entry(facts, entry, blocks, charge, catalogue)?;
+            }
+            let merkle = Kind::Chain(file::Chain::Merkle);
+            // reason: a native commitment includes its predecessor before the file's row.
+            let end = blocks.end().saturating_add(1);
+            for (key, record) in self.published.catalogue.range((merkle.clone(), 0)..=(merkle, end))
+            {
+                self.capture_file(facts, key, record, blocks, charge, catalogue)?;
+            }
+        } else {
+            for (key, record) in self.published.catalogue.iter() {
+                let selected = match &key.0 {
+                    Kind::Storage(
+                        file::Storage::Snapshot(entry) | file::Storage::Changes(entry),
+                    ) => entries.is_none_or(|entries| entries.binary_search(entry).is_ok()),
+                    Kind::Chain(file::Chain::Merkle) => true,
+                    Kind::Chain(file::Chain::Block) => entries.is_none(),
+                };
+                if selected {
+                    self.capture_file(facts, key, record, blocks, charge, catalogue)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn capture_file(
+        &self,
+        facts: &mut Published,
+        key: &(Kind, u32),
+        record: &pin::Kept,
+        blocks: &RangeInclusive<u32>,
+        charge: &mut shukuzo_core::memory::Charge,
+        catalogue: &FileCatalogue<'_>,
+    ) -> Result<(), StoreError> {
+        if !Self::history_overlaps(&key.0, record, blocks) || !catalogue.permits(key, record)? {
+            return Ok(());
+        }
+        let item = availability::tree_bytes::<((Kind, u32), pin::Kept)>(1)?;
+        let owned = match &key.0 {
+            Kind::Chain(_) => 0,
+            Kind::Storage(file::Storage::Changes(entry) | file::Storage::Snapshot(entry)) => {
+                availability::entry_bytes(entry)?
+            }
+        };
+        charge.grow(item.checked_add(owned).ok_or(StoreError::SizeOverflow)?)?;
+        facts.catalogue.insert_mut(key.clone(), record.clone());
+        if let Kind::Storage(file::Storage::Changes(entry)) = &key.0 {
+            let range = record.range(key.1);
+            let held = import::history::point::sources(&self.published.ranges, entry, range);
+            let selected = held.iter().find(|file| file.row().0 == key);
+            if let Some(file) = selected {
+                charge.grow(
+                    availability::tree_bytes::<(Entry, Vec<Arc<pin::RangeFile>>)>(1)?
+                        + size_of::<Arc<pin::RangeFile>>()
+                        + owned,
+                )?;
+                facts.range_files(entry, range, |selected_files| {
+                    selected_files.push(Arc::clone(file))
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn history_overlaps(kind: &Kind, record: &pin::Kept, blocks: &RangeInclusive<u32>) -> bool {
+        let domain = file::domain(kind, &record.record().range);
+        domain.first <= *blocks.end() && *blocks.start() <= domain.last
+    }
+
+    fn capture_entry(
+        &self,
+        facts: &mut Published,
+        entry: &Entry,
+        blocks: &RangeInclusive<u32>,
+        charge: &mut shukuzo_core::memory::Charge,
+        catalogue: &FileCatalogue<'_>,
+    ) -> Result<(), StoreError> {
+        for kind in [
+            Kind::Storage(file::Storage::Snapshot(entry.clone())),
+            Kind::Storage(file::Storage::Changes(entry.clone())),
+        ] {
+            for (key, record) in
+                self.published.catalogue.range((kind.clone(), 0)..=(kind, *blocks.end()))
+            {
+                self.capture_file(facts, key, record, blocks, charge, catalogue)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lineage(
+        &self,
+        generation: &Arc<crate::generation::Generation>,
+    ) -> &Arc<crate::state::Lineage> {
+        // reason: publication construction captures one lineage for each generation.
+        let (_, (_, _, lineage)) = self
+            .published
+            .generations
+            .iter()
+            .zip(&self.sources)
+            .find(|(live, _)| Arc::ptr_eq(&live.generation, generation))
+            .expect("a selected generation belongs to the committed publication");
+        lineage
+    }
+
+    pub(crate) fn holding(&self, block: u32) -> crate::state::kept::Holding<'_> {
+        crate::state::kept::Holding { committed: self, block }
+    }
+
+    pub(crate) fn branches(&self) -> Result<&view::BranchTable, StoreError> {
+        self.published.view.branches()
+    }
+
+    pub(crate) fn state(&self) -> Result<&view::StateTable, StoreError> {
+        self.published.view.state()
+    }
+
+    pub(crate) fn children(&self) -> Result<&view::ChildTable, StoreError> {
+        self.published.view.children()
+    }
+
+    pub(crate) fn blocks(
+        &self,
+    ) -> Result<&ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>, StoreError> {
+        self.block_rows().map(Arc::as_ref)
+    }
+
+    pub(crate) fn block_rows(
+        &self,
+    ) -> Result<&Arc<ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>>, StoreError>
+    {
+        opened(&self.blocks, || Ok(Arc::new(self.read.open_table(crate::block::BLOCKS)?)))
+    }
+
+    pub(crate) fn bodies(
+        &self,
+    ) -> Result<&ReadOnlyTable<crate::block::Key, &'static [u8]>, StoreError> {
+        self.body_rows().map(Arc::as_ref)
+    }
+
+    pub(crate) fn body_rows(
+        &self,
+    ) -> Result<&Arc<ReadOnlyTable<crate::block::Key, &'static [u8]>>, StoreError> {
+        opened(&self.bodies, || Ok(Arc::new(self.read.open_table(crate::block::BODIES)?)))
+    }
+
+    /// The closing frontier this publication's immutable metadata and files describe.
+    pub(crate) fn history_start(
+        &self,
+        blocks_per_file: u32,
+    ) -> Result<Option<close::HistoryStart>, StoreError> {
+        opened(&self.history_start, || {
+            close::start_at(
+                &self.read,
+                self.published.finalized.map(|(number, _)| number),
+                self.metadata()?,
+                blocks_per_file,
+            )
+        })
+        .copied()
+    }
+
+    pub(crate) fn key_lookup(&self) -> Result<&ReadOnlyTable<[u8; HASH_LEN], u32>, StoreError> {
+        opened(&self.key_lookup, || Ok(self.read.open_table(KEY_LOOKUP)?))
+    }
+
+    /// The number `KEY_LOOKUP` gives the finalized block `hash` in this snapshot, read once per
+    /// publication for the first `NUMBERS` blocks its reads name.
+    pub(crate) fn finalized_number(&self, hash: &H256) -> Result<Option<u32>, StoreError> {
+        if let Some(number) = self.numbers.lock().get(&hash.0) {
+            return Ok(Some(*number));
+        }
+        let Some(number) = self.key_lookup()?.get(hash.0)?.map(|number| number.value()) else {
+            return Ok(None);
+        };
+        let mut numbers = self.numbers.lock();
+        if numbers.len() < NUMBERS {
+            let _ = numbers.insert(hash.0, number);
+        }
+        Ok(Some(number))
+    }
+
+    pub(crate) fn metadata(&self) -> Result<&ReadOnlyTable<u8, u32>, StoreError> {
+        opened(&self.metadata, || Ok(self.read.open_table(METADATA)?))
+    }
+
+    pub(crate) fn identities(
+        &self,
+    ) -> Result<&ReadOnlyTable<u32, Option<[u8; HASH_LEN]>>, StoreError> {
+        opened(&self.identities, || Ok(self.read.open_table(code::history::IDENTITIES)?))
+    }
+
+    /// The authenticated code identity at `block`, shared by every State of this head.
+    pub(crate) fn code_hash(&self, block: u32) -> Result<Option<H256>, StoreError> {
+        let code = if self.published.finalized.map(|(number, _)| number) == Some(block) {
+            match self.code {
+                HeadCode::Recorded(identity) => Some(identity),
+                HeadCode::Unrecorded => None,
+            }
+        } else {
+            code::history::at(self, block)?
+        };
+        let Some(code) = code else { return Err(StoreError::MissingRecord) };
+        Ok(code)
+    }
+}
+
+/// Each leased block's count, the blocks a removal claim excludes leases from, and the
+/// acquisitions waiting for that claim.
+#[derive(Default)]
+pub(crate) struct Leased {
+    counts: BTreeMap<u32, usize>,
+    /// The first block a claim leaves leasable: every lease below it waits.
+    claimed: Option<u32>,
+    waiting: usize,
+}
+
+/// The lease counts under one leaf mutex, with the condition a claim's release signals.
+#[derive(Default)]
+pub(crate) struct Leases {
+    held: Mutex<Leased>,
+    released: parking_lot::Condvar,
+}
+
+impl Leases {
+    fn lease(self: &Arc<Self>, number: u32) -> Lease {
+        let mut held = self.held.lock();
+        while held.claimed.is_some_and(|below| number < below) {
+            held.waiting += 1;
+            self.released.wait(&mut held);
+            held.waiting -= 1;
+        }
+        let count = held.counts.entry(number).or_insert(0);
+        *count = count.checked_add(1).expect("block leases fit addressable memory");
+        Lease { number, leases: Arc::clone(self) }
+    }
+}
+
+#[clippy::has_significant_drop]
+pub(crate) struct Lease {
+    number: u32,
+    leases: Arc<Leases>,
+}
+
+impl Lease {
+    pub(crate) fn number(&self) -> u32 {
+        self.number
+    }
+}
+
+/// What keeps a multi-call reader's blocks between its calls. Its lease names the first block
+/// the reader serves; what a call reads below it are that block's prerequisites, which the
+/// publication the call holds keeps by rule.
+pub(crate) enum Hold {
+    /// The node's own bounded work: its lease keeps the blocks' history below the window.
+    Work(Lease),
+    /// A client's read: each call refuses a block the publication it reads no longer holds.
+    Read(Lease),
+    /// A reader that has captured every source it can use.
+    Captured(u32),
+}
+
+impl Hold {
+    /// A hold of the same owner at `block`.
+    pub(crate) fn at(&self, block: u32) -> Self {
+        match self {
+            Self::Work(lease) => Self::Work(lease.leases.lease(block)),
+            Self::Read(lease) => Self::Read(lease.leases.lease(block)),
+            Self::Captured(_) => Self::Captured(block),
+        }
+    }
+
+    /// Releases a client's selection lease once it owns its committed sources.
+    pub(crate) fn captured(self) -> Self {
+        match self {
+            Self::Read(lease) => Self::Captured(lease.number),
+            Self::Work(_) | Self::Captured(_) => self,
+        }
+    }
+
+    /// The first block this reader serves.
+    pub(crate) fn block(&self) -> u32 {
+        match self {
+            Self::Work(lease) | Self::Read(lease) => lease.number,
+            Self::Captured(block) => *block,
+        }
+    }
+
+    /// Refuses `block`, the lowest block this reader's call reaches, where `published`, the
+    /// publication the call reads files from, no longer holds the block it serves there: `block`,
+    /// or the hold's own where `block` is one of its prerequisites.
+    pub(crate) fn check(&self, published: &Published, block: u32) -> Result<(), StoreError> {
+        match self {
+            Self::Work(_) => Ok(()),
+            Self::Read(lease) => published.kept_from(block.max(lease.number)),
+            Self::Captured(first) => published.kept_from(block.max(*first)),
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut held = self.leases.held.lock();
+        let count = held.counts.get_mut(&self.number).expect("captured block lease exists");
+        *count -= 1;
+        if *count == 0 {
+            let _ = held.counts.remove(&self.number);
+        }
+    }
+}
+
+/// The exclusive right to commit one removal of reconstructible history: no lease of a block whose
+/// history it removes exists while it lives, and a fresh lease of such a block waits for its drop,
+/// after the removal installs or fails.
+#[clippy::has_significant_drop]
+pub(crate) struct Claim {
+    leases: Arc<Leases>,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.leases.held.lock().claimed = None;
+        let _ = self.leases.released.notify_all();
+    }
+}
+
+/// Each live kept-file identity by content hash; an identity removes its own entry as it drops.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the entry must not keep its identity alive, or the identity could never drop and remove it"
+)]
+pub(crate) type Pins = BTreeMap<H256, Weak<pin::Identity>>;
+
+/// Each index entry's candidate entries and their key positions.
+type Candidates = BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>;
+
+/// The finalized number and hash a `resume` row holds.
+fn finalized_position(row: &redb::AccessGuard<'_, (u32, [u8; HASH_LEN])>) -> (u32, H256) {
+    let (number, hash) = row.value();
+    (number, H256::from(hash))
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the table opens on the first read that needs it and stays open for the publication's life"
+)]
+fn opened<T>(
+    table: &OnceLock<T>,
+    open: impl FnOnce() -> Result<T, StoreError>,
+) -> Result<&T, StoreError> {
+    if let Some(table) = table.get() {
+        return Ok(table);
+    }
+    table_opened();
+    let opened = open()?;
+    Ok(table.get_or_init(|| opened))
+}
+
+/// Counts one table open, for the tests that measure how many a read makes.
+fn table_opened() {
+    cfg_select! {
+        test => tests::TABLE_OPENS.set(tests::TABLE_OPENS.get() + 1),
+        _ => {}
+    }
+}
+
+/// Counts one read of the code history by a publication.
+fn identity_read() {
+    cfg_select! {
+        test => code::history::tests::IDENTITY_READS
+            .set(code::history::tests::IDENTITY_READS.get() + 1),
+        _ => {}
+    }
+}
+
+/// The length of a count that only the tests read: one counter in a test or test-helper build,
+/// none in production.
+pub(crate) const fn test_counters() -> usize {
+    cfg_select! {
+        any(test, feature = "testing") => 1,
+        _ => 0,
+    }
+}
+
+/// Store and Core field comments own the lock order. Acquire a named predecessor first only
+/// when both guards are needed; independent branches have no relative order. A leaf guard takes
+/// no further Store/Core lock; internal resource-account locks are outside this classification.
+#[clippy::has_significant_drop]
+pub(crate) struct Core {
+    pub chain: Arc<Chain>,
+    /// After files when nested. Serializes the first computation of an availability slot's
+    /// timeline, which a reader waiting for it can cancel.
+    pub db: Arc<Database>,
+    /// The state database, whose snapshots publications hold as their views; under the closing
+    /// slot, which every writer of it but the state import and open takes.
+    pub state: Arc<Database>,
+    /// The counts of the state database's writes, labelled by its name.
+    pub state_writes: crate::metrics::Writes,
+    /// The live publications, each counted from its construction to its drop.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "every publication adds itself on construction and removes itself on drop, from any thread"
+    )]
+    pub publications: Arc<AtomicU64>,
+    /// The counts of the store's writes, which `db`'s backend shares.
+    pub writes: crate::metrics::Writes,
+    /// Leaf block-cache shards; their guards never span I/O or admission callbacks.
+    pub cache: Arc<crate::cache::Cache>,
+    /// Leaf storage-value shards, by block hash, child trie and key; their guards never span I/O
+    /// or a callback.
+    pub values: crate::cache::Values,
+    /// The finalized block's merkle values a State last reconstructed, with the block and root
+    /// they were checked against, so the next State of that block, such as each page of a
+    /// paged read, takes them instead of rebuilding them. A leaf guard held only to compare and
+    /// share the slot.
+    pub reconstructed: Mutex<Option<Reconstructed>>,
+    /// Leaf descriptor shards; guards span neither I/O, admission nor descriptor destruction.
+    pub readers: Arc<file::Descriptors>,
+    pub directory: PathBuf,
+    /// After Store.closing and before Core.writing. Shared while capturing readers' facts and
+    /// leases and while a drain mints its file's identity; exclusive while
+    /// closing, pruning or execution recording record or remove files. States and per-call
+    /// readers never take it: their publications own the identities they read.
+    pub files: RwLock<()>,
+    /// The last installed publication. A failed commit installs nothing, so reads go through the
+    /// last one: errors its reads meet propagate, `PreviousIo` where a read opens a table after a
+    /// failed write, which also refuses further writes, while tables it already opened may still
+    /// answer from its snapshot; a poisoned transaction rolls back and leaves redb usable.
+    pub published: ArcSwap<Committed>,
+    /// After files and before tree and overlay; held through commit and publication installation.
+    pub writing: Mutex<()>,
+    /// Only writing changes this; the next flush includes preceding unflushed commits.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the writer sets the flag under writing, and the flush and close paths read it"
+    )]
+    pub unflushed: AtomicBool,
+    /// The last commit identifier handed out.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "every commit and opened publication takes the next identifier from any thread"
+    )]
+    pub commits: AtomicU64,
+    /// The store's configured pruning, which bounds every publication's window.
+    pub pruning: Pruning,
+    /// Every held block's versions, the tree's and the generations' alike.
+    pub held: Arc<crate::state::NonCanonicalOverlay>,
+    /// Before retired; identity creation and unlink rechecks may nest that queue guard.
+    pub pins: Arc<Mutex<Pins>>,
+    /// Before GRANDPA's authority set and the SDK import lock. Held through one prepared import.
+    pub preparing: Mutex<()>,
+    /// Leaf; a publication guard clears this before preparing is released.
+    pub prepared: Mutex<Option<(H256, crate::prepare::Handoff)>>,
+    /// The checked results the store's importers hold, which the tests read; none outside them.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "preparation scopes on any thread add to the count that the test reads"
+    )]
+    pub prepared_root_results: [Arc<AtomicUsize>; test_counters()],
+    /// The store's active preparation scopes, which the tests read; none outside them.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "preparation scopes on any thread add to the count that the test reads"
+    )]
+    pub active_preparations: [Arc<AtomicUsize>; test_counters()],
+    /// The composite checked updates of the store, which the tests read; none outside them.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "root updates on any thread add to the count that the test reads"
+    )]
+    pub root_updates: [AtomicU64; test_counters()],
+    /// The lookups of `runtimes/2` this store made, which the tests read; none outside them.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "lookups on any thread add to the count that the test reads"
+    )]
+    pub runtime_lookups: [AtomicUsize; test_counters()],
+    /// The faults armed by `Store::inject`, each run once at its site; none outside the tests.
+    pub faults: [Mutex<Faults>; test_counters()],
+    /// Leaf: content identities whose bytes or checksums this process admitted.
+    pub checked: Arc<Mutex<pin::Checked>>,
+    /// Leaf, after pins when nested. Pop releases this guard before an identity lookup or unlink.
+    pub retired: Arc<Mutex<pin::Retired>>,
+    /// Leaf: applied generation journals waiting out older publications.
+    pub retired_nodes: Mutex<crate::nodes::file::Retired>,
+    /// Leaf, taken before any other guard except `preparing`: the blocks reads lease, and the
+    /// removal claim a fresh lease waits out. A claim is taken under `files` written and
+    /// `writing`, so a lease taken under either never waits.
+    pub leases: Arc<Leases>,
+    pub lock_guard: Arc<Lock>,
+    /// Last, so it drops after `db` and the directory lock: its signal follows redb's close.
+    pub closed: Closing,
+}
+
+/// The guards a commit admitted by `Store::admit` holds: closing and the files lock where a
+/// finalized reimport prepared, and the writer.
+struct WriteGuards<'store> {
+    closing: Option<MutexGuard<'store, Option<(u32, H256)>>>,
+    files: Option<parking_lot::RwLockWriteGuard<'store, ()>>,
+    writing: MutexGuard<'store, ()>,
+}
+
+/// The consistent head a closed database holds, or why it could not be read, shared by every
+/// waiter.
+type Head = Result<Option<(u32, H256)>, Arc<StoreError>>;
+
+/// The store's database close, which waiters observe.
+///
+/// It is set once the last owner of the store's core, the `Store` or any capture of it, has
+/// dropped redb, whose drop closes the database. Every transaction is begun and ended under a
+/// borrow of that core, so none outlives it, and every commit is made through a `Store`, which
+/// owns the core: the head read as the core drops is the last one committed.
+#[derive(Clone)]
+pub struct Closed {
+    signal: Arc<(Mutex<Option<Head>>, parking_lot::Condvar)>,
+    progress: Arc<progress::Progress>,
+}
+
+impl fmt::Debug for Closed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Closed").finish_non_exhaustive()
+    }
+}
+
+impl Closed {
+    /// Whether the database has closed, waiting at most `timeout` for it.
+    pub fn wait(&self, timeout: core::time::Duration) -> bool {
+        let mut closed = self.signal.0.lock();
+        if closed.is_none() {
+            let _ = self.signal.1.wait_for(&mut closed, timeout);
+        }
+        closed.is_some()
+    }
+
+    /// The consistent head the database closed at, once it has closed.
+    pub fn head(&self) -> Option<Head> {
+        self.signal.0.lock().clone()
+    }
+
+    /// The end of the store's progress, read after its database closed too: a failure of the
+    /// store's own during an orderly stop is recorded until the last owner drops.
+    pub fn end(&self) -> Option<End> {
+        self.progress.ended()
+    }
+}
+
+/// The close signal and the head the core read as it dropped, published once redb has closed.
+#[clippy::has_significant_drop]
+pub(crate) struct Closing {
+    signal: Closed,
+    head: Option<Head>,
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        let flushed = {
+            let _writing_guard = self.writing.lock();
+            self.flush()
+        };
+        self.closed.head = Some(flushed.and_then(|()| self.head()).map_err(Arc::new));
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        // reason: `Core::drop` reads the head before any field drops.
+        *self.signal.signal.0.lock() = Some(self.head.take().expect("the core read its head"));
+        let _ = self.signal.signal.1.notify_all();
+    }
+}
+
+impl Core {
+    /// Return allocator-free blocks of the chain and state databases to the filesystem.
+    fn release_unused(&self) -> Result<(), StoreError> {
+        for (name, db) in [("state", &self.state), ("chain", &self.db)] {
+            match db.release_unused_space()? {
+                redb::StorageRelease::Inactive | redb::StorageRelease::Released => {}
+                redb::StorageRelease::Unsupported => {
+                    log::warn!("{name} database filesystem cannot release unused blocks");
+                }
+                redb::StorageRelease::Failed(error) => {
+                    log::error!("could not release unused {name} database blocks: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the fault armed at `site`, outside the faults guard, and answers whether one was.
+    // claim(recursion-budget): `fault` calls the closure it removes from the map, not itself.
+    pub(crate) fn fault(&self, site: Site) -> bool {
+        let mut armed = false;
+        for faults in &self.faults {
+            let fault = faults.lock().remove(&site);
+            if let Some(fault) = fault {
+                armed = true;
+                fault();
+            }
+        }
+        armed
+    }
+
+    /// The finalized position committed with the committed open rows.
+    fn head(&self) -> Result<Option<(u32, H256)>, StoreError> {
+        let read = self.db.begin_read()?;
+        let resume = read.open_table(RESUME)?;
+        Ok(resume.get(0)?.map(|row| finalized_position(&row)))
+    }
+
+    /// Leases `number`, waiting out a claimed removal until it installs or fails; the caller then
+    /// checks a publication loaded after this returns, which serves `number` or refuses it.
+    pub(crate) fn lease(&self, number: u32) -> Lease {
+        self.leases.lease(number)
+    }
+
+    pub(crate) fn leased(&self) -> Option<u32> {
+        self.leases.held.lock().counts.first_key_value().map(|(&number, _)| number)
+    }
+
+    /// The claim of a removal that leaves the history of the blocks below `start` only: a lease
+    /// at or above `start` reads none of what it removes, so it neither blocks the claim nor
+    /// waits for it.
+    /// A remover, which the closing slot serializes, takes it at its final check under `files`
+    /// written and `writing` and holds it through its install; none while another exists or an
+    /// acquisition waits.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the range's lower bound is unbounded, so it never exceeds the upper bound"
+    )]
+    pub(crate) fn claim_below(&self, start: u32) -> Option<Claim> {
+        let mut held = self.leases.held.lock();
+        if held.waiting != 0 || held.counts.range(..start).next().is_some() {
+            return None;
+        }
+        held.claimed = Some(start);
+        Some(Claim { leases: Arc::clone(&self.leases) })
+    }
+
+    /// The next commit identifier, consumed whether or not the commit it names succeeds.
+    fn identifier(&self) -> Result<u64, StoreError> {
+        // reason: identifiers are handed out in one total order, and no other memory depends on them.
+        let last =
+            self.commits.try_update(Ordering::SeqCst, Ordering::SeqCst, |last| last.checked_add(1));
+        let Ok(last) = last else { return Err(StoreError::OrdinalOverflow) };
+        Ok(last + 1)
+    }
+
+    /// The writer holds writing until install. A failed commit installs nothing. A poisoned
+    /// transaction rolls back and leaves redb writable; any other redb error may follow an applied
+    /// commit, after which redb refuses writes until reopen.
+    pub(crate) fn commit(
+        &self,
+        write: WriteTransaction,
+        next: Published,
+        durability: Durability,
+    ) -> Result<Committed, StoreError> {
+        let next = self.next_facts(next, &write)?;
+        let commit = self.identifier()?;
+        let flushed = match durability {
+            Durability::Flushed => {
+                crate::sync::commit(write, &self.writes)?;
+                true
+            }
+            Durability::Unflushed => {
+                crate::sync::commit_unflushed(write, &self.writes)?;
+                false
+            }
+        };
+        // reason: only the holder of writing stores the flag, and the flush that reads it holds writing too.
+        self.unflushed.store(!flushed, Ordering::SeqCst);
+        self.publication(next, commit, self.db.begin_read()?)
+    }
+
+    /// The caller holds writing. No write transaction is opened without unflushed commits.
+    fn flush(&self) -> Result<(), StoreError> {
+        // reason: the caller holds writing, which orders this load after the store of the flag.
+        if self.unflushed.load(Ordering::SeqCst) {
+            self.publish(self.db.begin_write()?, self.facts(), Durability::Flushed)?;
+        }
+        Ok(())
+    }
+
+    fn restore_facts(
+        &self,
+        published: &mut Published,
+        read: &ReadTransaction,
+    ) -> Result<(), StoreError> {
+        self.read_facts(published, &read.open_table(METADATA)?)
+    }
+
+    /// The writer excludes every other commit from its commit through `read`, so `read` is
+    /// exactly the snapshot `published` was prepared from.
+    fn publication(
+        &self,
+        published: Published,
+        commit: u64,
+        read: ReadTransaction,
+    ) -> Result<Committed, StoreError> {
+        Committed::new(published, read, commit, &self.db, &self.publications)
+    }
+
+    /// Commits `write`, whose final mutation the caller applied, with `next`'s facts, and
+    /// installs the publication.
+    pub(crate) fn publish(
+        &self,
+        write: WriteTransaction,
+        next: Published,
+        durability: Durability,
+    ) -> Result<(), StoreError> {
+        self.install(self.commit(write, next, durability)?);
+        Ok(())
+    }
+
+    /// The installed publication's facts, for the next commit to change.
+    pub(crate) fn facts(&self) -> Published {
+        self.published.load().published.clone()
+    }
+
+    /// The scalar publication facts of `write`, after its final mutation.
+    fn next_facts(
+        &self,
+        mut published: Published,
+        write: &WriteTransaction,
+    ) -> Result<Published, StoreError> {
+        let resume = write.open_table(RESUME)?;
+        published.revision = catalogue_revision(&write.open_table(CATALOGUE_REVISION)?)?;
+        published.finalized = resume.get(0)?.map(|row| finalized_position(&row));
+        let metadata = write.open_table(METADATA)?;
+        self.read_facts(&mut published, &metadata)?;
+        Ok(published)
+    }
+
+    /// Derives the facts reads decide by from a commit's `metadata`, at the head `published`
+    /// names, or the authority set's head before the first finalized one.
+    fn read_facts(
+        &self,
+        published: &mut Published,
+        metadata: &impl ReadableTable<u8, u32>,
+    ) -> Result<(), StoreError> {
+        published.appended = self::metadata(metadata, APPENDED)?;
+        published.validated = metadata.get(VALIDATED)?.map(|row| row.value());
+        published.unvalidated = unvalidated(metadata, published.validated)?;
+        published.complete = metadata_row(metadata, COMPLETE)?;
+        published.lowest = metadata.get(LOWEST)?.map(|row| row.value());
+        let head = published
+            .finalized
+            .map(|(number, _)| number)
+            .or_else(|| published.authorities.head().map(|head| head.header().number));
+        published.requested_first = head.map(|head| prune::first(head, self.pruning.states, 0));
+        published.first_kept = self::metadata(metadata, FIRST_KEPT)?;
+        published.window = prune::committed(published, self.pruning.states);
+        Ok(())
+    }
+
+    pub(crate) fn install(&self, committed: Committed) {
+        self.published.store(Arc::new(committed));
+    }
+
+    /// `published` with an execution's own pending records, which only that execution reads:
+    /// its index derivation reads its parent state, which those records hold, through it. It is
+    /// never installed, and drops with the recording that made it. The caller holds the files
+    /// lock, so a fresh read of the chain database holds `published`'s catalogue.
+    pub(crate) fn executing(&self, published: Published) -> Result<Arc<Committed>, StoreError> {
+        let commit = self.identifier()?;
+        Ok(Arc::new(self.publication(published, commit, self.db.begin_read()?)?))
+    }
+
+    /// `published` read through `view`, a publication only the close holds until its record
+    /// installs that view. The closing slot excludes every change of the catalogue, so a fresh
+    /// read of the chain database holds `published`'s.
+    pub(crate) fn viewing(
+        &self,
+        published: &Published,
+        view: Arc<view::View>,
+    ) -> Result<Arc<Committed>, StoreError> {
+        let mut viewed = published.clone();
+        viewed.view = view;
+        let commit = self.identifier()?;
+        Ok(Arc::new(self.publication(viewed, commit, self.db.begin_read()?)?))
+    }
+}
+
+/// The history store over one directory: flat state, history files, finality and the SDK backend.
+pub struct Store {
+    core: Arc<Core>,
+    /// Before closing. The SDK client's import lock, which serializes block imports, as `sc-client-db`'s does; no
+    /// reader, closing or other writer of files takes it, so a commit holding it may wait for a
+    /// closing.
+    import_lock: RwLock<()>,
+    /// After `import_lock` and before Core.files. One closing at a time; every other writer of
+    /// files takes this slot before the files lock, because a closing reads kept files and names its own before it references
+    /// them. Commit never takes it, so import continues while a file range closes.
+    /// The value is the last finalized head whose drain work was probed.
+    closing: Mutex<Option<(u32, H256)>>,
+    /// Leaf, under writing. The writer's generation builder; readers use Core.published.
+    overlay: RwLock<GenerationQueue>,
+    /// Leaf SDK header-metadata cache, as `sc-client-db` keeps it.
+    header_metadata: HeaderMetadataCache<shukuzo_core::block::Block>,
+    /// Leaf. Finalized blocks' decoded headers by hash, with the proofs their rows keep,
+    /// `sc-client-db`'s `CACHE_HEADERS` of them (`substrate/client/db/src/lib.rs:104`). A header
+    /// enters only once this store's `KEY_LOOKUP` names its hash, as it names every block a block
+    /// file holds, and `KEY_LOOKUP` never removes a row, so an entry's header never changes; a
+    /// proof appended later advances the appended count past the entry's, whose read replaces it.
+    headers: Mutex<LruMap<H256, Arc<blockchain::Decoded>>>,
+    /// After writing. Blocks imported above the finalized head and the
+    /// pins the SDK client counts, whose rows
+    /// every change commits before it changes the tree; publication changes under this guard,
+    /// only under `writing` or for pins. Finality calls the SDK's
+    /// `displaced_leaves_after_finalizing` under writing before this tree mutation.
+    tree: RwLock<Tree>,
+    /// Each commit and the store's end. Its guard follows tree and takes no other.
+    progress: Arc<progress::Progress>,
+    /// The held imports that waited for the drain.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "import threads add to the count while the reporting thread reads it"
+    )]
+    import_waits: AtomicU64,
+    chain: Arc<Chain>,
+    pool: Arc<ThreadPool>,
+    closing_pool: Arc<ThreadPool>,
+    /// Leaf node-cache shards; their guards never span I/O or callbacks.
+    nodes: Arc<SharedCache>,
+    /// Leaf runtime-cache maps, keyed by content. Their guards end before preparation or I/O.
+    runtimes: Arc<runtime::Cache>,
+    /// Leaf. The authority set folded through the warp proofs the
+    /// SDK verified, whose head the state import of the proofs' target finalizes, with each
+    /// fragment it finalized and each set change it enacted, which that import keeps.
+    warp: Mutex<Option<Warped>>,
+    /// Leaf: GRANDPA sets derived over the authenticated ancestry, once per extent.
+    sets: arc_swap::ArcSwapOption<gap::Sets>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the tree lowers the pin and the store reads it, on different threads"
+    )]
+    lowest_pin: Arc<AtomicU64>,
+    validation: arc_swap::ArcSwapOption<crate::execution::validation::Check>,
+    /// The histograms of the registry the store opened with, none without one.
+    metrics: Option<Metrics>,
+    /// Leaf: the SDK `state_at` calls each block's hash received, which tests compare with the
+    /// SDK's own count; none outside them.
+    states: [Mutex<BTreeMap<H256, usize>>; test_counters()],
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store").field("chain", &self.chain).finish_non_exhaustive()
+    }
+}
+
+/// The faults a test armed, each with the site where it runs once.
+type Faults = BTreeMap<Site, Box<dyn FnOnce() + Send>>;
+
+/// A point in store work where a test runs its fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Site {
+    /// Closing's attempt to take the closing slot, before it waits for the slot.
+    Slot,
+    /// The start of each closing pass on the closing pool, under the closing slot.
+    Close,
+    /// Retirement, after it finds a file has no owner and before it unlinks it.
+    Unlink,
+    /// A file range's close, after it applies the range to the state database and before it
+    /// writes the range's files.
+    Applied,
+    /// A closing, after it writes and synchronizes its files and before the transaction that
+    /// records them.
+    Written,
+    /// A file range's close, after its record installs and before it deletes the range's node
+    /// files.
+    Recorded,
+    /// A state iteration's next row, which an armed fault fails as a failed read.
+    Read,
+}
+
+/// The store directory's exclusive lock, released when it drops. A child process spawned while
+/// the lock is held refers to its open file until the child executes, so closing alone would
+/// leave the directory locked after the store drops.
+#[clippy::has_significant_drop]
+pub(crate) struct Lock(fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            log::debug!("store directory cannot be unlocked: {error}");
+        }
+    }
+}
+
+/// The database file of the store at `directory`.
+fn database(directory: &Path) -> PathBuf {
+    directory.join("store.redb")
+}
+
+// The state database's layouts, shared by creation and validation.
+macro_rules! state_tables {
+    ($transaction:ident, $required:ident) => {
+        $required($transaction, view::METADATA)?;
+        $required($transaction, STORE_ID)?;
+        $required($transaction, view::APPLIED)?;
+        $required($transaction, STATE)?;
+        $required($transaction, CHILDREN)?;
+        $required($transaction, crate::nodes::branches::BRANCHES)?;
+        $required($transaction, counts::LIVE)?;
+    };
+}
+
+// The chain database's layouts, shared by creation and validation.
+macro_rules! chain_tables {
+    ($transaction:ident, $required:ident) => {
+        $required($transaction, METADATA)?;
+        $required($transaction, STORE_ID)?;
+        $required($transaction, PRUNING)?;
+        $required($transaction, CHAIN)?;
+        $required($transaction, CATALOGUE_REVISION)?;
+        $required($transaction, crate::execution::EXECUTED)?;
+        $required($transaction, DRAINED)?;
+        $required($transaction, MERKLE)?;
+        $required($transaction, FILES)?;
+        $required($transaction, REPLAY_FILES)?;
+        $required($transaction, PENDING)?;
+        $required($transaction, RESUME)?;
+        $required($transaction, KEY_LOOKUP)?;
+        $required($transaction, crate::ethereum::OCCURRENCES)?;
+        $required($transaction, finality::SIGNALS)?;
+        $required($transaction, finality::AUTHORITY_SET)?;
+        $required($transaction, finality::AUTHORITY_SET_CHANGES)?;
+        $required($transaction, crate::store::blockchain::AUX)?;
+        $required($transaction, crate::block::BLOCKS)?;
+        $required($transaction, crate::block::BODIES)?;
+        $required($transaction, crate::changes::CHANGES)?;
+        $required($transaction, crate::changes::ORDER)?;
+        $required($transaction, crate::unfinalized::DISPLACED)?;
+        $required($transaction, crate::unfinalized::BEST)?;
+        $required($transaction, crate::unfinalized::STAGED)?;
+        $required($transaction, crate::unfinalized::LEAVES)?;
+        $required($transaction, crate::code::history::IDENTITIES)?;
+        $required(
+            $transaction,
+            <crate::code::history::HeapPages as crate::code::history::Family>::TABLE,
+        )?;
+        $required($transaction, crate::runtime::PREPARED)?;
+        $required($transaction, crate::runtime::METADATA_IDENTITIES)?;
+    };
+}
+
+/// A database being checked against its format: its read transaction, and the names of the
+/// tables the format declares, gathered as each is opened.
+struct Inventory<'read> {
+    read: &'read ReadTransaction,
+    names: BTreeSet<String>,
+}
+
+/// Opens `table` in the inventory's database and records it as declared, refusing a store that
+/// lacks it.
+fn open_required<K: redb::Key + 'static, V: redb::Value + 'static>(
+    inventory: &mut Inventory<'_>,
+    table: TableDefinition<'_, K, V>,
+) -> Result<(), StoreError> {
+    let _ = inventory.names.insert(String::from(table.name()));
+    // reason: each database's version table was opened, typed, when its version was read.
+    if table.name() == METADATA.name() || table.name() == view::METADATA.name() {
+        return Ok(());
+    }
+    inventory.read.open_table(table).map(drop).map_err(|error| required(table.name(), error))
+}
+
+/// The refusal of a database in which the table `name` its format names does not open with
+/// `error`: one that lacks it, or holds a multimap at its name.
+fn required(name: &str, error: redb::TableError) -> StoreError {
+    if matches!(error, redb::TableError::TableDoesNotExist(_)) {
+        return StoreError::MissingEntry { name: String::from(name) };
+    }
+    if matches!(error, redb::TableError::TableIsMultimap(_)) {
+        return StoreError::MistypedEntry { name: String::from(name) };
+    }
+    StoreError::from(error)
+}
+
+/// The store version the version table `table` of `read` records, read before any other
+/// declaration.
+fn stored_version(
+    read: &ReadTransaction,
+    table: TableDefinition<'_, u8, u32>,
+) -> Result<Option<u32>, StoreError> {
+    let rows = read.open_table(table).map_err(|error| required(table.name(), error))?;
+    Ok(rows.get(0)?.map(|row| row.value()))
+}
+
+/// Refuses what `read` holds beyond `declared`, the tables its format declares: any multimap,
+/// and any other table, which is another version of one of `families`, the derived families of
+/// this database, only where it names one with a numeric version.
+fn undeclared(
+    read: &ReadTransaction,
+    declared: &BTreeSet<String>,
+    families: &[&str],
+) -> Result<(), StoreError> {
+    if let Some(table) = read.list_multimap_tables()?.next() {
+        return Err(StoreError::UnexpectedEntry { name: String::from(table.name()) });
+    }
+    for table in read.list_tables()? {
+        let name = table.name();
+        if declared.contains(name) {
+            continue;
+        }
+        let versioned = name.split_once('/').is_some_and(|(stem, version)| {
+            numbered(version)
+                && families
+                    .iter()
+                    .any(|family| family.split_once('/').is_some_and(|(held, _)| held == stem))
+        });
+        let name = String::from(name);
+        return Err(if versioned {
+            StoreError::UnsupportedDerivedTable { name }
+        } else {
+            StoreError::UnexpectedEntry { name }
+        });
+    }
+    Ok(())
+}
+
+/// Whether `version` is a family version as a writer spells it: a number without a leading zero.
+fn numbered(version: &str) -> bool {
+    let digits = !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit());
+    digits && (version == "0" || !version.starts_with('0'))
+}
+
+/// Creates `table` in `write`.
+fn create<K: redb::Key + 'static, V: redb::Value + 'static>(
+    write: &WriteTransaction,
+    table: TableDefinition<'_, K, V>,
+) -> Result<(), StoreError> {
+    let _ = write.open_table(table)?;
+    Ok(())
+}
+
+/// Validates an admitted store against the requested chain inputs and pruning.
+/// Returns the chain, the pruning and, for a changed pruning window, its first-kept bound, which
+/// the caller records after validating the state database. A count of states and every state
+/// never become each other; the count of bodies changes freely, since a body is kept wherever a
+/// source holds it.
+fn open_chain(
+    read: &ReadTransaction,
+    request: crate::chain::Request,
+    requested: pruning::Request,
+    pruning: Pruning,
+    identity: crate::chain::Persisted,
+) -> Result<(Arc<Chain>, Pruning, Option<u32>), StoreError> {
+    let (blocks_per_file, pruning, changed) = {
+        let head = resume(read)?;
+        #[expect(clippy::disallowed_methods, reason = "an empty store binds its inputs at genesis")]
+        let at = head.map_or(0, |(number, _)| number);
+        let (blocks_per_file, checkpoint_changed) = request.check(identity, at)?;
+        // reason: KEY_LOOKUP keeps every authenticated finalized header's hash, so a changed
+        // checkpoint at or below the head names the kept canonical block only when it maps its
+        // hash to its number.
+        if checkpoint_changed
+            && let Some((hash, number)) = request.checkpoint()
+            && head.is_some_and(|(head, _)| number <= head)
+            && read.open_table(KEY_LOOKUP)?.get(hash.0)?.map(|row| row.value()) != Some(number)
+        {
+            return Err(StoreError::CheckpointMismatch);
+        }
+        let requested = requested.admit(&pruning)?;
+        if requested == pruning {
+            (blocks_per_file, pruning, None)
+        } else {
+            let first_kept = metadata(&read.open_table(METADATA)?, FIRST_KEPT)?;
+            let first_kept = prune::first(at, requested.states, first_kept);
+            (blocks_per_file, requested, Some(first_kept))
+        }
+    };
+    Ok((Arc::new(request.with_blocks_per_file(blocks_per_file)), pruning, changed))
+}
+
+/// Refuses a chain database that is not a store this binary opens: one with no version or
+/// another one, or one whose tables are not exactly those its format declares.
+fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
+    let version = stored_version(read, METADATA)?;
+    if version != Some(crate::format::STORE) {
+        return Err(StoreError::UnsupportedVersion { found: version });
+    }
+    let mut inventory = Inventory { read, names: BTreeSet::new() };
+    let held = &mut inventory;
+    chain_tables!(held, open_required);
+    undeclared(
+        read,
+        &inventory.names,
+        &[
+            code::history::IDENTITIES.name(),
+            HeapPages::TABLE.name(),
+            runtime::PREPARED.name(),
+            runtime::METADATA_IDENTITIES.name(),
+            crate::ethereum::OCCURRENCES.name(),
+        ],
+    )
+}
+
+/// Creates the state database's tables in `write`.
+fn create_state_tables(write: &WriteTransaction) -> Result<(), StoreError> {
+    let created = write;
+    state_tables!(created, create);
+    Ok(())
+}
+
+/// Commits a new store's first transaction: every table, each derived family at the version this
+/// binary writes, its version, `pruning` and `chain`'s initial authority state.
+fn initialize(
+    db: &Database,
+    chain: &Chain,
+    pruning: &Pruning,
+    identity: &[u8; STORE_ID_BYTES],
+    writes: &crate::metrics::Writes,
+) -> Result<(), StoreError> {
+    let write = db.begin_write()?;
+    let created = &write;
+    chain_tables!(created, create);
+    let _ = write.open_table(STORE_ID)?.insert((), *identity)?;
+    let _ = write.open_table(CATALOGUE_REVISION)?.insert((), 0)?;
+    crate::unfinalized::write_leaves(&write, &mut crate::unfinalized::Leaves::new())?;
+    let _ = chain.write(&write)?;
+    chain.authority_set().write(&write, Recorder::Store)?;
+    let mut metadata = write.open_table(METADATA)?;
+    let _ = metadata.insert(0, crate::format::STORE)?;
+    let _ = metadata.insert(GENERATION, 0)?;
+    let _ = metadata.insert(OPEN, 0)?;
+    let _ = metadata.insert(APPENDED, 0)?;
+    let _ = metadata.insert(FLAT_ROWS, crate::state::flat::VERSION)?;
+    let _ = metadata.insert(FIRST_KEPT, 0)?;
+    drop(metadata);
+    let _ = write.open_table(PRUNING)?.insert(0, pruning.encode().as_slice())?;
+    crate::sync::commit(write, writes)
+}
+
+/// redb's `FileBackend` without its file lock, which the store directory's lock replaces, and
+/// whose synchronization is the owner's, `crate::sync`. It counts redb's writes and
+/// synchronizations of the database.
+#[derive(Debug)]
+pub(crate) struct FileBackend {
+    pub file: fs::File,
+    pub path: PathBuf,
+    pub writes: crate::metrics::Writes,
+}
+
+impl FileBackend {
+    /// `error` of `operation` on the database file, naming both.
+    // reason: redb's `StorageError::Io` displays its io error and exposes no source, so the path
+    // reaches the operator only inside the io error's own message; its kind is kept.
+    fn failed(&self, operation: &str) -> impl FnOnce(std::io::Error) -> std::io::Error {
+        move |error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("{operation} {}: {error}", self.path.display()),
+            )
+        }
+    }
+}
+
+impl redb::StorageBackend for FileBackend {
+    fn len(&self) -> std::io::Result<u64> {
+        Ok(self.file.metadata().map_err(self.failed("read the length of"))?.len())
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        self.file.read_exact_at(out, offset).map_err(self.failed("read"))?;
+        self.writes
+            .database_reads
+            .inc_by(u64::try_from(out.len()).expect("a slice length fits in 64 bits"));
+        Ok(())
+    }
+
+    // claim(accessor-prefix): redb's `StorageBackend` names this method.
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.file.set_len(len).map_err(self.failed("resize"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn release_unused(&self, offset: u64, len: u64) -> std::io::Result<bool> {
+        match rustix::fs::fallocate(
+            &self.file,
+            rustix::fs::FallocateFlags::PUNCH_HOLE | rustix::fs::FallocateFlags::KEEP_SIZE,
+            offset,
+            len,
+        ) {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => Ok(false),
+            Err(err) => Err(self.failed("release unused pages of")(std::io::Error::from(err))),
+        }
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        crate::sync::data(self.writes.sync, &self.file, &self.path);
+        self.writes.database_syncs.inc();
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.file.write_all_at(data, offset).map_err(self.failed("write"))?;
+        self.writes
+            .database_bytes
+            .inc_by(u64::try_from(data.len()).expect("a slice length fits in 64 bits"));
+        Ok(())
+    }
+}
+
+/// A borrowed local encoding, decoded only after the caller admits its allocation or version.
+#[derive(Debug)]
+pub(crate) struct Stored<T>(core::marker::PhantomData<T>);
+
+impl<T: redb::Value + 'static> redb::Value for Stored<T> {
+    type SelfType<'bytes> = &'bytes [u8];
+    type AsBytes<'bytes> = &'bytes [u8];
+
+    fn fixed_width() -> Option<usize> {
+        T::fixed_width()
+    }
+
+    fn from_bytes<'bytes>(data: &'bytes [u8]) -> &'bytes [u8]
+    where
+        Self: 'bytes,
+    {
+        data
+    }
+
+    fn as_bytes<'bytes, 'source: 'bytes>(value: &'bytes &'source [u8]) -> &'bytes [u8] {
+        value
+    }
+
+    fn type_name() -> redb::TypeName {
+        T::type_name()
+    }
+}
+
+impl<T: redb::Key + 'static> redb::Key for Stored<T> {
+    fn compare(data1: &[u8], data2: &[u8]) -> core::cmp::Ordering {
+        T::compare(data1, data2)
+    }
+}
+
+/// A files-table record whose logical writes stay undecoded.
+type StoredRecord = file::RecordOf<Stored<file::LogicalWrites>>;
+
+const STORED_FILES: TableDefinition<'_, (Stored<Kind>, u32), StoredRecord> =
+    TableDefinition::new("files");
+
+/// The catalogue tuple with its variable SCALE fields still in their stored representation.
+type RawRecord = Stored<StoredRecord>;
+type RawCatalogue = TableDefinition<'static, (Stored<Kind>, u32), RawRecord>;
+
+const RAW_FILES: RawCatalogue = TableDefinition::new("files");
+const RAW_PENDING: RawCatalogue = TableDefinition::new("pending");
+/// [`REPLAY_FILES`] with its kinds in their stored representation.
+const RAW_REPLAY_FILES: TableDefinition<'_, (Stored<Kind>, u32), [u8; HASH_LEN]> =
+    TableDefinition::new("replay_files");
+
+/// Borrows writes from the redb tuple and decodes its SCALE range without trusting a typed guard.
+fn catalogue_record(mut bytes: &[u8]) -> Result<file::RecordOf<&[u8]>, StoreError> {
+    use file::raw::{field, u32le};
+
+    let Some((&length, body)) = bytes.split_first() else {
+        return Err(StoreError::MalformedRecord);
+    };
+    // redb uses one byte for the length of a current range, which occupies at most nine bytes.
+    bytes = body;
+    let width = <file::File as redb::Value>::fixed_width()
+        .expect("a file record holds a fixed hash and length");
+    let file = <file::File as redb::Value>::from_bytes(field(&mut bytes, width)?);
+    let range = file::Range::decode_all(&mut field(&mut bytes, usize::from(length))?)?;
+    let crc = u32le(&mut bytes)?;
+    Ok(file::RecordOf { file, range, crc, writes: bytes })
+}
+
+/// Refuses a state database that is not one this binary opens, as [`require_tables`] refuses a
+/// chain database.
+fn open_state_tables(read: &ReadTransaction) -> Result<(), StoreError> {
+    let version = stored_version(read, view::METADATA)?;
+    if version != Some(crate::format::STORE) {
+        return Err(StoreError::UnsupportedVersion { found: version });
+    }
+    let mut inventory = Inventory { read, names: BTreeSet::new() };
+    let held = &mut inventory;
+    state_tables!(held, open_required);
+    undeclared(read, &inventory.names, &[crate::nodes::branches::BRANCHES.name()])
+}
+
+/// Opens the store whose database file is `store_file`, checking it against `chain` and the
+/// requested `pruning`, and records a changed pruning window. `database` builds the chain
+/// database and `state_cache` is the cache bytes of the state database.
+fn open_database(
+    directory: &Path,
+    admitted: Admitted,
+    database: &redb::Builder,
+    state_cache: u64,
+    chain: crate::chain::Request,
+    pruning: pruning::Request,
+    writes: &crate::metrics::Writes,
+) -> Result<Opened, StoreError> {
+    let staged = matches!(admitted, Admitted::Staged(_));
+    let (Admitted::Published(admitted) | Admitted::Staged(admitted)) = admitted;
+    let admission::Existing { read, chain: identity, pruning: stored, generations } = *admitted;
+    let (chain, pruning, changed) = open_chain(&read, chain, pruning, stored, identity)?;
+    drop(read);
+    let pending = directory.join("pending");
+    // reason: a creation that published its state is finished only once the pair and the request
+    // are known good, and its state's name is durable before the main is named beside it.
+    if staged {
+        crate::sync::directory(writes.sync, directory);
+        writes.directory_syncs.inc();
+        fs::hard_link(self::database(&pending), self::database(directory))
+            .map_err(StoreError::Create)?;
+    }
+    // reason: a creation that named its main and stopped can leave the name unsynchronized beside
+    // the staged proof in `pending`; the name is made durable before this open writes the pair,
+    // makes the node directory or removes the proof.
+    if admission::present(&pending.join(admission::CREATING))?
+        || admission::present(&self::database(&pending))?
+    {
+        crate::sync::directory(writes.sync, directory);
+        writes.directory_syncs.inc();
+    }
+    let db = existing(self::database(directory), database, writes.clone())?;
+    let state = view::open(directory, &builder(state_cache), writes)?;
+    if let Some(first_kept) = changed {
+        let write = db.begin_write()?;
+        let _ = write.open_table(PRUNING)?.insert(0, pruning.encode().as_slice())?;
+        let _ = write.open_table(METADATA)?.insert(FIRST_KEPT, first_kept)?;
+        crate::sync::commit(write, writes)?;
+    }
+    Ok(Opened { db, state, chain, pruning, generations })
+}
+
+/// The name a refusal gives the entry at `path`, a text only shown to the operator.
+pub(crate) fn named(path: &Path) -> String {
+    format!("{}", path.display())
+}
+
+/// What an open builds the store's databases with: the chain database's builder, the state
+/// database's cache bytes and the write counters.
+struct Databases<'open> {
+    builder: &'open redb::Builder,
+    state_cache: u64,
+    writes: &'open crate::metrics::Writes,
+}
+
+/// The databases `source` names in `directory`, with the lock the admission took: those of an
+/// existing store, created ones for a creating open holding `randomness`, and for a creating open
+/// those of a creation it finishes.
+fn open_source(
+    directory: &Path,
+    source: admission::Source,
+    randomness: Option<&Randomness>,
+    databases: &Databases<'_>,
+    request: crate::chain::Request,
+    requested: pruning::Request,
+) -> Result<(Lock, Opened), StoreError> {
+    let &Databases { builder, state_cache, writes } = databases;
+    match source {
+        admission::Source::Existing { lock, admitted } => {
+            let admitted = Admitted::Published(admitted);
+            let opened = open_database(
+                directory,
+                admitted,
+                builder,
+                state_cache,
+                request,
+                requested,
+                writes,
+            )?;
+            Ok((lock, opened))
+        }
+        admission::Source::Fresh(lock) => {
+            let Some(randomness) = randomness else { return Err(StoreError::MissingStore) };
+            let opened = create_database(
+                directory,
+                builder,
+                state_cache,
+                request,
+                requested,
+                randomness,
+                writes,
+            )?;
+            Ok((lock, opened))
+        }
+        // reason: only a creating open finishes a creation; another finds no store.
+        admission::Source::Unnamed { lock, admitted } if randomness.is_some() => {
+            let admitted = Admitted::Staged(admitted);
+            let opened = open_database(
+                directory,
+                admitted,
+                builder,
+                state_cache,
+                request,
+                requested,
+                writes,
+            )?;
+            Ok((lock, opened))
+        }
+        admission::Source::Absent | admission::Source::Unnamed { lock: _, admitted: _ } => {
+            Err(StoreError::MissingStore)
+        }
+    }
+}
+
+/// An admitted pair, with where its main database is named.
+enum Admitted {
+    /// The main database is named.
+    Published(Box<admission::Existing>),
+    /// The main database is a creation's staged one, named once the open is known to succeed.
+    Staged(Box<admission::Existing>),
+}
+
+/// Creates the store in `directory`, with the pruning asked for and the identity `randomness`
+/// holds. The other arguments are those of `open_database`.
+fn create_database(
+    directory: &Path,
+    database: &redb::Builder,
+    state_cache: u64,
+    chain: crate::chain::Request,
+    pruning: pruning::Request,
+    randomness: &Randomness,
+    writes: &crate::metrics::Writes,
+) -> Result<Opened, StoreError> {
+    // reason: a store is named only after its first transaction is synchronized, so power
+    // lost while creating it leaves no store, and the next open creates it again. Admission
+    // left here only an unfinished creation that published no state, whose staged databases are
+    // its own and go.
+    let pending = directory.join("pending");
+    // reason: a staged main proves a published state for as long as it is named, so a state an
+    // earlier binary unlinked without synchronizing is durably absent before the staged main goes.
+    let staged_main = pending.join("store.redb");
+    if staged_main.try_exists().map_err(StoreError::Inspect)? {
+        crate::sync::directory(writes.sync, directory);
+        writes.directory_syncs.inc();
+    }
+    let mut staged = false;
+    for name in ["store.redb", view::FILE] {
+        staged |= discarded(&pending.join(name))?;
+    }
+    if staged {
+        crate::sync::directory(writes.sync, &pending);
+        writes.directory_syncs.inc();
+    }
+    fs::create_dir_all(pending.join(admission::CREATING)).map_err(StoreError::Create)?;
+    // reason: a staged database can only be discarded when its creation intent is durable.
+    for path in [&pending, directory] {
+        crate::sync::directory(writes.sync, path);
+        writes.directory_syncs.inc();
+    }
+    let creating = pending.join("store.redb");
+    let store_file = self::database(directory);
+    let db = created(&creating, store_file.clone(), database, writes.clone())?;
+    let chain = Arc::new(chain.create());
+    // reason: a store created without a requested count keeps every block for it; the node
+    // requests both counts of every store it creates.
+    let pruning = pruning.over(&Pruning::default());
+    initialize(&db, &chain, &pruning, &randomness.identity, writes)?;
+    // reason: the staged main name must be recoverable before the companion can be published.
+    crate::sync::directory(writes.sync, &pending);
+    writes.directory_syncs.inc();
+    let state = view::create(directory, &builder(state_cache), &randomness.identity, writes)?;
+    // reason: keep the staged name until the published name is durable. The next open can
+    // identify the synchronized companion even if the published main name was interrupted.
+    fs::hard_link(&creating, &store_file).map_err(StoreError::Create)?;
+    crate::sync::directory(writes.sync, directory);
+    writes.directory_syncs.inc();
+    Ok(Opened { db, state, chain, pruning, generations: BTreeSet::new() })
+}
+
+/// Removes the file at `path`, reporting whether there was one.
+fn discarded(path: &Path) -> Result<bool, StoreError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(StoreError::Remove(error)),
+    }
+}
+
+/// The database in the existing file `path`, over a backend counting `writes`.
+pub(crate) fn existing(
+    path: PathBuf,
+    builder: &redb::Builder,
+    writes: crate::metrics::Writes,
+) -> Result<Database, StoreError> {
+    let Some((file, metadata)) = regular(&path, OFlags::RDWR)? else {
+        return Err(StoreError::MistypedEntry { name: named(&path) });
+    };
+    // reason: `create_with_backend` initializes an empty file, and a named database is
+    // never empty, since creation names it only after its first transaction.
+    if metadata.len() == 0 {
+        return Err(StoreError::StoreEmpty);
+    }
+    Ok(builder.create_with_backend(FileBackend { file, path, writes })?)
+}
+
+/// The regular file at the name `path` in a store directory, with its metadata, or `None` where
+/// the name is anything else. The open itself refuses a link, so the name cannot become one
+/// between a check and the open, and a FIFO or device at the name does not block it.
+pub(crate) fn regular(
+    path: &Path,
+    access: OFlags,
+) -> Result<Option<(fs::File, fs::Metadata)>, StoreError> {
+    let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match rustix::fs::open(path, flags, rustix::fs::Mode::empty()) {
+        Ok(descriptor) => fs::File::from(descriptor),
+        Err(rustix::io::Errno::LOOP) => return Ok(None),
+        Err(error) => return Err(StoreError::Open(std::io::Error::from(error))),
+    };
+    let metadata = file.metadata().map_err(StoreError::Inspect)?;
+    Ok(if metadata.is_file() { Some((file, metadata)) } else { None })
+}
+
+/// A new database in the new file `creating`, which its creator publishes at `path` once its
+/// first transaction is synchronized.
+pub(crate) fn created(
+    creating: &Path,
+    path: PathBuf,
+    builder: &redb::Builder,
+    writes: crate::metrics::Writes,
+) -> Result<Database, StoreError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(creating)
+        .map_err(StoreError::Create)?;
+    Ok(builder.create_with_backend(FileBackend { file, path, writes })?)
+}
+
+/// Exclusive ownership of an existing store directory.
+fn lock(path: &Path) -> Result<(PathBuf, Lock), StoreError> {
+    let directory = match fs::canonicalize(path) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StoreError::MissingStore);
+        }
+        Err(error) => return Err(StoreError::Inspect(error)),
+    };
+
+    // reason: a directory-only open refuses any other kind of file at the open itself, which
+    // for a FIFO would otherwise wait for a writer.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let lock = match rustix::fs::open(&directory, flags, rustix::fs::Mode::empty()) {
+        Ok(descriptor) => fs::File::from(descriptor),
+        Err(error) => return Err(StoreError::Open(std::io::Error::from(error))),
+    };
+    // reason: the lock is the directory's advisory lock, which records no holder.
+    lock.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => StoreError::StoreBusy,
+        TryLockError::Error(error) => StoreError::Lock(error),
+    })?;
+    let lock = Lock(lock);
+    Ok((directory, lock))
+}
+
+// reason: redb's default page cache is 1 GiB; the caller's budget bounds it.
+fn builder(cache_bytes: u64) -> redb::Builder {
+    let mut builder = Database::builder();
+    let _ = builder.set_cache_size(usize::try_from(cache_bytes).unwrap_or(usize::MAX));
+    builder
+}
+
+/// The `metadata` row `key` of `table`, which `initialize` writes.
+pub(crate) fn metadata(table: &impl ReadableTable<u8, u32>, key: u8) -> Result<u32, StoreError> {
+    let Some(row) = table.get(key)? else { return Err(StoreError::MissingRecord) };
+    Ok(row.value())
+}
+
+/// Advances the catalogue watermarks once for the transaction's file mutations.
+pub(crate) fn files_changed(
+    table_metadata: &mut Table<'_, u8, u32>,
+    revisions: &mut Table<'_, (), u64>,
+) -> Result<(), StoreError> {
+    let generation = metadata(table_metadata, GENERATION)?;
+    // reason: a publication compares its files generation only for equality with its
+    // predecessor's, and 2^32 files-table writes separate two equal values.
+    let _ = table_metadata.insert(GENERATION, generation.wrapping_add(1))?;
+    catalogue_changed(revisions)
+}
+
+pub(crate) fn catalogue_changed(revisions: &mut Table<'_, (), u64>) -> Result<(), StoreError> {
+    let Some(next) = catalogue_revision(revisions)?.checked_add(1) else {
+        return Err(StoreError::OrdinalOverflow);
+    };
+    let _ = revisions.insert((), next)?;
+    Ok(())
+}
+
+/// The catalogue revision `revisions` records, which `initialize` writes.
+pub(crate) fn catalogue_revision(
+    revisions: &impl ReadableTable<(), u64>,
+) -> Result<u64, StoreError> {
+    let Some(revision) = revisions.get(())? else { return Err(StoreError::MissingRecord) };
+    Ok(revision.value())
+}
+
+/// The committed head `(number, hash)` in `read`, or none before the store's first state.
+pub(crate) fn resume(read: &ReadTransaction) -> Result<Option<(u32, [u8; HASH_LEN])>, StoreError> {
+    Ok(read.open_table(RESUME)?.get(0)?.map(|row| row.value()))
+}
+
+/// The `metadata` row `key` of `table`, none while it is absent.
+pub(crate) fn metadata_row(
+    table: &impl ReadableTable<u8, u32>,
+    key: u8,
+) -> Result<Option<u32>, StoreError> {
+    Ok(table.get(key)?.map(|row| row.value()))
+}
+
+/// Sets the `metadata` row `key` of `table` to `value`, or removes it for none.
+pub(crate) fn write_metadata(
+    table: &mut Table<'_, u8, u32>,
+    key: u8,
+    value: Option<u32>,
+) -> Result<(), StoreError> {
+    let _ = match value {
+        Some(value) => table.insert(key, value)?,
+        None => table.remove(key)?,
+    };
+    Ok(())
+}
+
+/// The blocks below the history head in `table` after the validated prefix ending at `validated`.
+fn unvalidated(
+    table: &impl ReadableTable<u8, u32>,
+    validated: Option<u32>,
+) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+    let head = match table.get(HISTORY_HEAD)?.map(|row| row.value()) {
+        Some(head) => head,
+        None if table.get(COMPLETE)?.is_none() => return Ok(None),
+        None => return Err(StoreError::MissingRecord),
+    };
+    let after = match validated {
+        Some(validated) => validated.checked_add(1),
+        None => Some(0),
+    };
+    Ok(after.filter(|after| *after < head).map(|after| after..=head - 1))
+}
+
+/// Records the history, complete-state, ancestry and justification points of a state import.
+pub(crate) fn begin(
+    metadata: &mut Table<'_, u8, u32>,
+    number: u32,
+    floor: Option<u32>,
+) -> Result<(), StoreError> {
+    let first = if number == 0 { 0 } else { number + 1 };
+    let _ = metadata.insert(FIRST, first)?;
+    let _ = metadata.insert(COMPLETE, number)?;
+    let _ = metadata.insert(HISTORY_HEAD, number)?;
+    let _ = metadata.remove(VALIDATED)?;
+    let _ = metadata.insert(LOWEST, number)?;
+    let _ = metadata.insert(SNAPSHOT, number)?;
+    write_metadata(metadata, JUSTIFICATION_FLOOR, floor)
+}
+
+pub(crate) fn lowered(
+    metadata: &mut Table<'_, u8, u32>,
+    number: u32,
+    floor: Option<u32>,
+) -> Result<(), StoreError> {
+    let _ = metadata.insert(LOWEST, number)?;
+    write_metadata(metadata, JUSTIFICATION_FLOOR, floor)
+}
+
+/// The blocks of one generation and one segment, the only cut besides a file range's end.
+///
+/// 32 is the largest power of two dividing the product file range length whose generations on
+/// recorded Finney blocks are no larger than those the former 64 MiB byte cut froze (45,191,907
+/// against 67,105,873 bytes).
+pub const SEGMENT_BLOCKS: u32 = 32;
+
+/// The finalized blocks the drain has not applied plus the held blocks at which a held import
+/// waits for the drain: the held limit and two segments, the most finality's admission leaves
+/// undrained.
+#[expect(
+    clippy::as_conversions,
+    reason = "const fn: From is not callable in a constant, and 32 fits every usize"
+)]
+pub const BACKLOG_BLOCKS: usize =
+    crate::unfinalized::UNFINALIZED_BLOCKS + 2 * SEGMENT_BLOCKS as usize;
+
+pub(crate) struct GenerationQueue {
+    pub generations: VecDeque<LiveGeneration>,
+    pub blocks_per_file: u32,
+    pub active: Option<u32>,
+    pub next: u32,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the overlay watches a drained generation's writer token without keeping it alive, so it can tell when the last reader drops"
+    )]
+    pub borrowed: Vec<Weak<crate::generation::WriterToken>>,
+    pub released: Arc<Event>,
+}
+
+/// The active generation a preparation extended, and the candidate that replaces it once the
+/// commit installs.
+pub(crate) struct Replacement {
+    /// The active generation, still serving readers until the install.
+    pub generation: Arc<crate::generation::Generation>,
+    /// Its successor holding the prepared batch.
+    pub candidate: Arc<crate::generation::Generation>,
+}
+
+impl GenerationQueue {
+    pub(crate) fn new(released: Arc<Event>, blocks_per_file: u32) -> Self {
+        Self {
+            generations: VecDeque::new(),
+            blocks_per_file,
+            active: None,
+            next: 0,
+            borrowed: Vec::new(),
+            released,
+        }
+    }
+
+    /// The finalized blocks the drain has not applied, and whether a generation awaits it.
+    pub(crate) fn undrained(&self) -> (usize, bool) {
+        let blocks = self
+            .generations
+            .iter()
+            .map(|LiveGeneration { ordinal: _, blocks, generation: _ }| blocks.clone().count())
+            .sum();
+        let (_, frozen, _) = self.statuses();
+        (blocks, frozen > 0)
+    }
+
+    pub(crate) fn admitted(&self, blocks: usize) -> Result<bool, StoreError> {
+        let Ok(blocks) = u32::try_from(blocks) else { return Err(StoreError::TooManyBlocks) };
+        let Some(_) = self.next.checked_add(blocks) else {
+            return Err(StoreError::OrdinalOverflow);
+        };
+        let (_, frozen, borrowed) = self.statuses();
+        Ok(frozen + borrowed <= 1)
+    }
+
+    /// The generations by status: the active one taking finalized blocks, the frozen ones awaiting
+    /// their drain, and the drained ones a live root still borrows; commits wait on the last two.
+    pub(crate) fn statuses(&self) -> (usize, usize, usize) {
+        let active = usize::from(self.active.is_some());
+        let borrowed = self.borrowed.iter().filter(|roots| roots.strong_count() != 0).count();
+        (active, self.generations.len() - active, borrowed)
+    }
+
+    /// A copy of this overlay with room for `blocks` more generations, and for each of them to
+    /// retire, so queuing and draining them allocates nothing after the commit.
+    fn reserved(&self, blocks: usize) -> Result<Self, StoreError> {
+        let Some(capacity) = self.generations.len().checked_add(blocks) else {
+            return Err(StoreError::SizeOverflow);
+        };
+        // reason: each queued generation can retire once before another preparation reserves
+        // its successor slot, so a drain after the commit pushes without allocating.
+        let Some(borrowed_capacity) = self
+            .borrowed
+            .iter()
+            .filter(|roots| roots.strong_count() != 0)
+            .count()
+            .checked_add(capacity)
+        else {
+            return Err(StoreError::SizeOverflow);
+        };
+        let mut generations = VecDeque::new();
+        let Ok(()) = generations.try_reserve_exact(capacity) else {
+            return Err(StoreError::OutOfMemory);
+        };
+        generations.extend(self.generations.iter().cloned());
+        let mut borrowed = Vec::new();
+        let Ok(()) = borrowed.try_reserve_exact(borrowed_capacity) else {
+            return Err(StoreError::OutOfMemory);
+        };
+        borrowed.extend(self.borrowed.iter().filter(|roots| roots.strong_count() != 0).cloned());
+        Ok(Self {
+            generations,
+            blocks_per_file: self.blocks_per_file,
+            active: self.active,
+            next: self.next,
+            borrowed,
+            released: Arc::clone(&self.released),
+        })
+    }
+
+    /// Prepares every generation's complete batch without changing a live root, range or ordinal.
+    pub(crate) fn prepare(
+        &self,
+        blocks: &[crate::state::BlockOverlay],
+    ) -> Result<(Self, Option<Replacement>), StoreError> {
+        let mut next = self.reserved(blocks.len())?;
+        let mut replacement = None;
+        let mut rest = blocks;
+        while let Some(changes) = rest.first() {
+            if let Some(LiveGeneration { ordinal, blocks: range, generation: _ }) =
+                next.generations.back()
+                && next.active == Some(*ordinal)
+                && range.end() / self.blocks_per_file != changes.number() / self.blocks_per_file
+            {
+                next.active = None;
+            }
+            let existing = next.active.is_some();
+            let generation = if existing {
+                // reason: the active ordinal names the last queued generation.
+                Arc::clone(
+                    &next
+                        .generations
+                        .back()
+                        .expect("the active ordinal names a queued generation")
+                        .generation,
+                )
+            } else {
+                crate::generation::Generation::new(Arc::clone(&self.released))
+            };
+            // reason: the second side is the first shifted by one, so each pair is two neighbours.
+            let boundary =
+                rest.iter().zip(rest.iter().skip(1)).position(|(previous, following)| {
+                    previous.number() % SEGMENT_BLOCKS == SEGMENT_BLOCKS - 1
+                        || previous.number() / self.blocks_per_file
+                            != following.number() / self.blocks_per_file
+                });
+            let end = match boundary {
+                Some(at) => at + 1,
+                None => rest.len(),
+            };
+            let Some((batch, tail)) = rest.split_at_checked(end) else {
+                unreachable!("a batch ends within the blocks")
+            };
+            let [.., last] = batch else { unreachable!("a batch holds a block") };
+            let candidate = generation.prepare(batch);
+            if existing {
+                // reason: an existing active map is prepared only in the batch's first segment.
+                let LiveGeneration { ordinal: _, blocks: range, generation: _ } = next
+                    .generations
+                    .back_mut()
+                    .expect("the active ordinal names a queued generation");
+                *range = *range.start()..=last.number();
+                replacement = Some(Replacement { generation, candidate });
+            } else {
+                let ordinal = next.next;
+                let Some(following) = next.next.checked_add(1) else {
+                    return Err(StoreError::OrdinalOverflow);
+                };
+                next.next = following;
+                next.generations.push_back(LiveGeneration {
+                    ordinal,
+                    blocks: changes.number()..=last.number(),
+                    generation: candidate,
+                });
+                next.active = Some(ordinal);
+            }
+            if last.number() % SEGMENT_BLOCKS == SEGMENT_BLOCKS - 1 || !tail.is_empty() {
+                next.active = None;
+            }
+            rest = tail;
+        }
+        Ok((next, replacement))
+    }
+
+    /// Only infallible owner installation remains after the transaction commits.
+    pub(crate) fn install(&mut self, next: Self, replacement: Option<Replacement>) {
+        if let Some(Replacement { generation, candidate }) = replacement {
+            generation.install(&candidate);
+        }
+        *self = next;
+        self.released.notify(usize::MAX);
+    }
+
+    pub(crate) fn frozen(&self) -> Option<LiveGeneration> {
+        self.generations
+            .front()
+            .filter(|LiveGeneration { ordinal, blocks: _, generation: _ }| {
+                self.active != Some(*ordinal)
+            })
+            .cloned()
+    }
+
+    /// The caller has installed the matching current catalogue before retiring its map.
+    pub(crate) fn drained(&mut self, ordinal: u32) {
+        // reason: only the closing owner drains, in frozen generation order.
+        let LiveGeneration { ordinal: first, blocks: _, generation } =
+            self.generations.pop_front().expect("a drain follows a frozen generation");
+        assert_eq!(first, ordinal, "drain order");
+        // reason: the last preparation reserved a slot for each generation it queued, and each
+        // drain since popped one of them, so this push allocates nothing after the commit.
+        self.borrowed.push(generation.clear());
+        self.released.notify(usize::MAX);
+    }
+}
+
+/// Whether a map range refuses `start..end`: a start after the end, or one excluded point.
+pub(crate) fn inverted(start: &Bound<&[u8]>, end: &Bound<&[u8]>) -> bool {
+    match (*start, *end) {
+        (Bound::Excluded(start), Bound::Excluded(end)) => start >= end,
+        (
+            Bound::Included(start) | Bound::Excluded(start),
+            Bound::Included(end) | Bound::Excluded(end),
+        ) => start > end,
+        (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
+    }
+}
+
+/// An authenticated archive block whose state and body were checked before it entered the held tree.
+/// Finalization consumes only the same held block, so a later SDK import cannot substitute its body.
+#[derive(Debug)]
+pub struct Staged {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a staged block must not keep the held block alive, or a dropped import could never release its tree slot"
+    )]
+    block: Weak<Imported>,
+    finalized: Finalized,
+}
+
+impl Staged {
+    /// The finalized block this staged block holds.
+    pub fn finalized(&self) -> &Finalized {
+        &self.finalized
+    }
+}
+
+/// The finalizing step of `staged`, whose authority change `authorities` folds in and `enacted`
+/// collects.
+fn fold_staged(
+    tree: &Tree,
+    staged: &Staged,
+    authorities: &mut AuthoritySet,
+    enacted: &mut Vec<(u64, u32)>,
+) -> Result<Finalizing, StoreError> {
+    let finalized = &staged.finalized;
+    let Some(block) = tree
+        .unfinalized(&finalized.hash())
+        .filter(|block| core::ptr::eq(Arc::as_ptr(block), staged.block.as_ptr()))
+    else {
+        return Err(StoreError::InvalidBlock { hash: finalized.hash() });
+    };
+    // reason: only stage constructs Staged after checking and holding its state and body.
+    let held = block.state.as_ref().expect("staged block has checked state");
+    let ((), change) = finality::enacted(authorities, finalized.header().number, |authorities| {
+        authorities.append(finalized)
+    })?;
+    enacted.extend(change);
+    Ok(Finalizing {
+        held: Arc::clone(&held.0),
+        body: None,
+        blob: None,
+        finalized: finalized.clone(),
+    })
+}
+
+/// The finalizing step of the held `block` at `finalized`, which the store keeps with its state
+/// and body.
+fn finalizing(block: &Imported, finalized: Finalized) -> Result<Finalizing, StoreError> {
+    let (Some((held, _)), Some(_)) = (&block.state, &block.body) else {
+        return Err(StoreError::InvalidBlock { hash: block.hash });
+    };
+    Ok(Finalizing { held: Arc::clone(held), body: None, blob: None, finalized })
+}
+
+/// The header and proof bytes of one fragment of an encoded warp proof.
+fn decode_fragment<'proof>(
+    fragment: Result<(&[u8], &'proof [u8]), parity_scale_codec::Error>,
+) -> Result<(Header, &'proof [u8]), StoreError> {
+    let (header, proof) = fragment?;
+    Ok((shukuzo_core::scale::decode_all(header)?, proof))
+}
+
+/// Writes `rows` into the state tables of a state import, each value as of block `imported`: the
+/// main rows, the child rows and the counts of the live entries.
+fn import_rows(
+    rows: impl Iterator<Item = Result<Row, StoreError>>,
+    imported: u32,
+    state: &mut Table<'_, &'static [u8], crate::state::flat::Row<'static>>,
+    children: &mut Table<'_, (&'static [u8], &'static [u8]), crate::state::flat::Row<'static>>,
+    live: &mut Table<'_, &'static [u8], u64>,
+) -> Result<(), StoreError> {
+    // reason: the imported state supplies each value at its own block; no kept file
+    // holds an earlier version.
+    for row in rows {
+        let Row { child, key, value } = row?;
+        // reason: LayoutV1 inlines a value below the threshold whatever its claimed form,
+        // so the root cannot refuse a short value claimed hashed.
+        if value.hashed && !crate::state::hashed(StateVersion::V1, value.bytes.len()) {
+            return Err(StoreError::NonCanonicalValue);
+        }
+        match child {
+            Some(child) => {
+                let child_key = child.prefixed_storage_key();
+                let before = children.get((child_key.as_slice(), key.as_slice()))?.is_some();
+                counts::changed(
+                    live,
+                    &Entry::Child(Box::from(child.storage_key())),
+                    counts::Presence::from(before),
+                    counts::Presence::from(true),
+                )?;
+                let _ = children.insert(
+                    (child_key.as_slice(), key.as_slice()),
+                    crate::state::flat::Row::at(Some(value.as_slice()), imported),
+                )?;
+            }
+            None => {
+                let before = state.get(key.as_slice())?.is_some();
+                counts::changed(
+                    live,
+                    &Entry::Main(Entry::of(&key).into_owned()),
+                    counts::Presence::from(before),
+                    counts::Presence::from(true),
+                )?;
+                let _ = state.insert(
+                    key.as_slice(),
+                    crate::state::flat::Row::at(Some(value.as_slice()), imported),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of a read at `at`, block `number`, whose header the store does not hold.
+fn missing(
+    at: Option<&sp_runtime::generic::BlockId<shukuzo_core::block::Block>>,
+    number: u32,
+) -> StoreError {
+    match at {
+        Some(sp_runtime::generic::BlockId::Hash(hash)) => StoreError::UnknownBlock { hash: *hash },
+        Some(sp_runtime::generic::BlockId::Number(_)) | None => {
+            StoreError::MissingHeader { block: number }
+        }
+    }
+}
+
+fn unread_row<Error>(unread: &mut Option<Error>, error: Error) -> StoreError {
+    *unread = Some(error);
+    StoreError::InvalidSource
+}
+
+/// The transaction's four native write tables, which a state import fills together.
+struct StateTables<'tables, 'write> {
+    blocks: &'tables mut Table<'write, crate::block::Key, crate::block::Row<'static>>,
+    bodies: &'tables mut Table<'write, crate::block::Key, &'static [u8]>,
+    resume: &'tables mut Table<'write, u8, (u32, [u8; HASH_LEN])>,
+    metadata: &'tables mut Table<'write, u8, u32>,
+}
+
+/// The publication recovery settled on, with the read snapshot and tables it read it from.
+struct Reopened {
+    published: Published,
+    read: ReadTransaction,
+    block_rows: ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
+    body_rows: ReadOnlyTable<crate::block::Key, &'static [u8]>,
+    change_rows: ReadOnlyTable<crate::block::Key, Option<&'static [u8]>>,
+}
+
+/// An archive block prepared over its parent's state, which [`Store::stage`] and [`Store::commit`]
+/// check against its finality.
+pub struct Candidate {
+    /// The block's changes to its parent's state.
+    pub changes: Unfinalized,
+    /// The block's body as the network encodes it.
+    pub body: Vec<u8>,
+    /// The state version of the block's extrinsics root, which authenticates `body`.
+    pub version: StateVersion,
+}
+
+impl fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Candidate")
+            .field("number", &self.changes.header.number)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A state import: the block it finalizes, the finality that verified it, and what it writes
+/// beside the state.
+pub(crate) struct StateImport<'import, Enacted> {
+    /// The imported block, which `authorities` holds as its head.
+    pub finalized: &'import Finalized,
+    /// The authority set after `finalized`.
+    pub authorities: AuthoritySet,
+    /// Who records the set: the store, or the client's GRANDPA.
+    pub recorder: Recorder,
+    /// The authenticated blocks below `finalized` that its warp proof finalized.
+    pub kept: &'import [Finalized],
+    /// The set changes the verification of `finalized` enacted.
+    pub enacted: Enacted,
+    /// The auxiliary writes of the SDK client operation importing the state.
+    pub aux: &'import [(Vec<u8>, Option<Vec<u8>>)],
+    /// The block's body as the network encodes it.
+    pub body: Option<&'import [u8]>,
+}
+
+/// What a store runs on: the two thread pools of its work, which must be distinct, and the
+/// synchronization of its files.
+#[derive(Debug, Clone)]
+pub struct Pools {
+    /// Runs received state; States hold it.
+    pub state: Arc<ThreadPool>,
+    /// Runs closing; post-finish Index files use it.
+    pub closing: Arc<ThreadPool>,
+    /// Makes the store's files durable: `sync::issue`, or a test's function that models stable
+    /// storage.
+    pub sync: crate::sync::Synchronize,
+}
+
+/// The random values an open takes from its caller: the identity a store created by this open
+/// records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Randomness {
+    /// The identity a store created by this open records in both its databases.
+    pub identity: [u8; STORE_ID_BYTES],
+}
+
+/// The threads a store runs on and the memory and descriptors it may hold.
+#[derive(Debug, Clone)]
+pub struct Resources {
+    /// The store's thread pools.
+    pub pools: Pools,
+    /// The store's memory and descriptor budgets.
+    pub budgets: Budgets,
+}
+
+/// The memory and descriptors a store may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budgets {
+    /// Bytes shared by redb, decoded nodes and native files.
+    pub cache_bytes: u64,
+    /// Managed kept descriptors, including active evicted handles; at least the threads of the
+    /// two pools, each of which reads through one at a time.
+    pub open_files: u32,
+}
+
+/// Whether opening may create a store and record an explicit pruning policy.
+enum OpenMode<'caller> {
+    Create {
+        pruning: pruning::Request,
+        registry: Option<&'caller Registry>,
+        randomness: &'caller Randomness,
+    },
+    Existing,
+}
+
+/// An admitted store whose open accepted its inputs; [`Accepted::open`] opens it once the caller
+/// has made what it keeps around the store's directory.
+pub struct Accepted<'open> {
+    admission: Admission,
+    request: crate::chain::Request,
+    overrides: BTreeMap<u32, Arc<runtime::Code>>,
+    requested: pruning::Request,
+    registry: Option<&'open Registry>,
+    randomness: Option<&'open Randomness>,
+    pools: Pools,
+    cache_bytes: u64,
+    open_files: file::Capacity,
+    writes: crate::metrics::Writes,
+}
+
+impl Accepted<'_> {
+    /// Opens the store, taking over its admission lock until it closes; a creating open makes the
+    /// store's own directory, in a parent its caller made.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of the stored inputs, and the failures of creation, open and recovery.
+    pub fn open(self) -> Result<Arc<Store>, StoreError> {
+        let Self {
+            admission,
+            request,
+            overrides,
+            requested,
+            registry,
+            randomness,
+            pools,
+            cache_bytes,
+            open_files,
+            writes,
+        } = self;
+        let (directory, source) = if randomness.is_some() {
+            admission.create_directory(cache_bytes, &writes)?
+        } else {
+            admission
+        }
+        .into_parts();
+        let cache = crate::cache::split(cache_bytes);
+        let builder = builder(cache.redb / 2);
+        let databases = Databases {
+            builder: &builder,
+            state_cache: cache.redb - cache.redb / 2,
+            writes: &writes,
+        };
+        let (lock, opened) =
+            open_source(&directory, source, randomness, &databases, request, requested)?;
+        let Opened { db, state, chain, pruning, generations } = opened;
+        let nodes = directory.join(crate::nodes::file::DIRECTORY);
+        if !nodes.try_exists().map_err(StoreError::Inspect)? {
+            fs::create_dir_all(&nodes).map_err(StoreError::Create)?;
+            crate::sync::directory(writes.sync, &directory);
+            writes.directory_syncs.inc();
+        }
+        // reason: scratch is derived data a crashed process may leave; it goes before load derives
+        // the held journals, which may spill there.
+        let pending = directory.join("pending");
+        if pending.try_exists().map_err(StoreError::Inspect)? {
+            fs::remove_dir_all(pending).map_err(StoreError::Remove)?;
+        }
+        Store::load(
+            CoreParts { directory, lock, db, state, writes, pruning, cache, open_files },
+            chain,
+            overrides,
+            pools,
+            registry,
+            &generations,
+        )
+    }
+}
+
+impl fmt::Debug for Accepted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Accepted").field("admission", &self.admission).finish_non_exhaustive()
+    }
+}
+
+/// What `Store::open_core` builds the store's core from.
+struct CoreParts {
+    /// The canonical store directory.
+    directory: PathBuf,
+    /// The exclusive lock on `directory`.
+    lock: Lock,
+    /// The chain database.
+    db: Database,
+    /// The state database.
+    state: Database,
+    /// The counts of both databases' writes.
+    writes: crate::metrics::Writes,
+    /// The pruning the open settled on.
+    pruning: Pruning,
+    /// The cache budget shared by redb, nodes, files and values.
+    cache: crate::cache::Shares,
+    /// The descriptors readers may keep open.
+    open_files: file::Capacity,
+}
+
+/// What `Store::open_core` builds: the core, its node cache and its commit progress.
+struct OpenedCore {
+    /// The store's shared state.
+    core: Arc<Core>,
+    /// The node cache.
+    nodes: Arc<SharedCache>,
+    /// Each commit and the store's end.
+    progress: Arc<progress::Progress>,
+}
+
+/// The databases and the chain and pruning an open settled on.
+struct Opened {
+    db: Database,
+    state: Database,
+    chain: Arc<Chain>,
+    pruning: Pruning,
+    /// The recorded generations whose node files recovery loads.
+    generations: BTreeSet<u32>,
+}
+
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "the store's methods are split by concern into the modules of the store, each with its own impl"
+)]
+impl Store {
+    /// Check redb's page checksums offline under the store's exclusive directory lock, with a
+    /// repair synchronized through `sync`.
+    /// Returns false when redb repaired damage, true when the database passed unchanged.
+    pub fn check(
+        path: &Path,
+        cache_bytes: u64,
+        sync: crate::sync::Synchronize,
+    ) -> Result<bool, StoreError> {
+        let (directory, source) =
+            Admission::inspect(path, cache_bytes / 2, Roots::Verified)?.into_parts();
+        let admission::Source::Existing { lock: _lock, admitted } = source else {
+            return Err(StoreError::MissingStore);
+        };
+        drop(admitted);
+        let mut intact = true;
+        for name in ["store.redb", view::FILE] {
+            let mut db = existing(
+                directory.join(name),
+                &builder(cache_bytes),
+                crate::metrics::Writes::build(sync)?,
+            )?;
+            intact &= db.check_integrity()?;
+        }
+        Ok(intact)
+    }
+
+    /// Opens exclusive storage. The budgets of `resources` bound its cache and its open files;
+    /// its pools are distinct.
+    /// With `registry`, the store times each operation, its open phases included, and once open
+    /// registers those times, its writes since it began, its drained block and its occupancy.
+    pub fn open<Source: Into<crate::chain::Request>>(
+        path: &Path,
+        chain: Source,
+        overrides: Vec<Vec<u8>>,
+        pruning: Option<Pruning>,
+        resources: Resources,
+        registry: Option<&Registry>,
+        randomness: &Randomness,
+    ) -> Result<Arc<Self>, StoreError> {
+        let pruning = match pruning {
+            Some(pruning) => pruning::Request::from(&pruning),
+            None => pruning::Request::default(),
+        };
+        Self::open_at(
+            path,
+            chain,
+            overrides,
+            resources,
+            &OpenMode::Create { pruning, registry, randomness },
+        )
+    }
+
+    /// [`Self::open`] for a command that states each count of the pruning or leaves it out.
+    pub fn open_requesting(
+        path: &Path,
+        chain: crate::chain::Request,
+        overrides: Vec<Vec<u8>>,
+        pruning: pruning::Request,
+        resources: Resources,
+        registry: Option<&Registry>,
+        randomness: &Randomness,
+    ) -> Result<Arc<Self>, StoreError> {
+        Self::open_at(
+            path,
+            chain,
+            overrides,
+            resources,
+            &OpenMode::Create { pruning, registry, randomness },
+        )
+    }
+
+    /// Opens a store that already exists; readers never create one. Opening still recovers an
+    /// interrupted close, so the database is writable.
+    pub fn open_existing<Source: Into<crate::chain::Request>>(
+        path: &Path,
+        chain: Source,
+        overrides: Vec<Vec<u8>>,
+        pools: Pools,
+        budgets: Budgets,
+    ) -> Result<Arc<Self>, StoreError> {
+        Self::open_at(path, chain, overrides, Resources { pools, budgets }, &OpenMode::Existing)
+    }
+
+    /// [`Self::admit_directory`] for an open that may create the store at `path`, which refuses a
+    /// path naming something other than a directory as one its creation finds taken.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`Self::admit_directory`], with that one reported as the creation's.
+    pub fn admit_to_create(path: &Path, cache_bytes: u64) -> Result<Admission, StoreError> {
+        Self::admit_directory(path, cache_bytes).map_err(|error| admission::creating(path, error))
+    }
+
+    /// Inspect a store without opening its databases for writing.
+    ///
+    /// Admission decides the format of a directory at rest under its lock: a change to the
+    /// directory by anything other than the lock's holder is outside what it decides, and damage
+    /// inside a supported store is diagnosed where it is read.
+    pub fn admit_directory(path: &Path, cache_bytes: u64) -> Result<Admission, StoreError> {
+        Admission::inspect(path, crate::cache::split(cache_bytes).redb / 2, Roots::Opening)
+    }
+
+    fn open_at<Source: Into<crate::chain::Request>>(
+        path: &Path,
+        chain: Source,
+        overrides: Vec<Vec<u8>>,
+        resources: Resources,
+        mode: &OpenMode<'_>,
+    ) -> Result<Arc<Self>, StoreError> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "callers hand over a chain or its request through the public parameter bound"
+        )]
+        let chain = chain.into();
+        let admission =
+            if matches!(mode, OpenMode::Create { pruning: _, registry: _, randomness: _ }) {
+                Self::admit_to_create(path, resources.budgets.cache_bytes)?
+            } else {
+                Self::admit_directory(path, resources.budgets.cache_bytes)?
+            };
+        Self::accepted(admission, chain, overrides, resources, mode)?.open()
+    }
+
+    fn accepted<'open>(
+        admission: Admission,
+        request: crate::chain::Request,
+        overrides: Vec<Vec<u8>>,
+        resources: Resources,
+        mode: &OpenMode<'open>,
+    ) -> Result<Accepted<'open>, StoreError> {
+        let overrides = runtime::overrides(overrides, request.executor())?;
+        let (requested, registry, randomness) = match *mode {
+            OpenMode::Create { pruning, registry, randomness } => {
+                (pruning, registry, Some(randomness))
+            }
+            OpenMode::Existing => (pruning::Request::default(), None, None),
+        };
+        let Resources { pools, budgets: Budgets { cache_bytes, open_files } } = resources;
+        if Arc::ptr_eq(&pools.state, &pools.closing) {
+            return Err(StoreError::DuplicatePool);
+        }
+        let open_files = file::Capacity::new(open_files, [&pools.state, &pools.closing])?;
+        let writes = crate::metrics::Writes::build(pools.sync)?;
+        Ok(Accepted {
+            admission,
+            request,
+            overrides,
+            requested,
+            registry,
+            randomness,
+            pools,
+            cache_bytes,
+            open_files,
+            writes,
+        })
+    }
+
+    fn load(
+        parts: CoreParts,
+        chain: Arc<Chain>,
+        overrides: BTreeMap<u32, Arc<runtime::Code>>,
+        pools: Pools,
+        registry: Option<&Registry>,
+        generations: &BTreeSet<u32>,
+    ) -> Result<Arc<Self>, StoreError> {
+        if cfg!(target_os = "linux") {
+            parts.db.track_storage_releases();
+            parts.state.track_storage_releases();
+        }
+        let histograms = match registry {
+            Some(_) => Some(Metrics::build()?),
+            None => None,
+        };
+        let recovery = histograms.as_ref().map(|metrics| metrics.recovery.start_timer());
+        // reason: one snapshot validates, recovers and loads the store.
+        let read = parts.db.begin_read()?;
+        let OpenedCore { core, nodes, progress } = Self::open_core(&read, &chain, parts)?;
+        let store = Self::assemble(core, nodes, progress, chain, overrides, histograms, pools);
+        let published = store.catalogued(&read)?;
+        store.recover(published, read, generations)?;
+        drop(recovery);
+        store.settle(registry)?;
+        Ok(store)
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the loader creates the store's counters, which threads of every role add to or read"
+    )]
+    fn open_core(
+        read: &ReadTransaction,
+        chain: &Arc<Chain>,
+        parts: CoreParts,
+    ) -> Result<OpenedCore, StoreError> {
+        let CoreParts { directory, lock, db, state, writes, pruning, cache, open_files } = parts;
+        let progress = progress::Progress::start();
+        let nodes = Arc::new(SharedCache::new(cache.nodes));
+        let held = Arc::new(crate::state::NonCanonicalOverlay::new(
+            directory.join("pending"),
+            Arc::clone(&nodes),
+        ));
+        let lock = Arc::new(lock);
+        let readers = file::Descriptors::new(open_files, Arc::clone(&lock));
+        let db = Arc::new(db);
+        let state = Arc::new(state);
+        let view = Arc::new(view::View::new(&state)?);
+        let publications = Arc::new(AtomicU64::new(0));
+        let opened = Committed::new(
+            Published::empty(read, chain, view)?,
+            db.begin_read()?,
+            0,
+            &db,
+            &publications,
+        )?;
+        let core = Arc::new(Core {
+            chain: Arc::clone(chain),
+            db: Arc::clone(&db),
+            state,
+            state_writes: writes.database("state"),
+            publications,
+            writes,
+            cache: Arc::new(crate::cache::Cache::new(cache.native)),
+            values: crate::cache::Values::new(cache.values),
+            reconstructed: Mutex::new(None),
+            readers,
+            directory,
+            files: RwLock::new(()),
+            published: ArcSwap::from_pointee(opened),
+            writing: Mutex::new(()),
+            unflushed: AtomicBool::new(false),
+            commits: AtomicU64::new(0),
+            pruning,
+            held,
+            pins: Arc::new(Mutex::new(BTreeMap::new())),
+            preparing: Mutex::new(()),
+            prepared: Mutex::new(None),
+            prepared_root_results: core::array::from_fn(|_| Arc::new(AtomicUsize::new(0))),
+            active_preparations: core::array::from_fn(|_| Arc::new(AtomicUsize::new(0))),
+            root_updates: core::array::from_fn(|_| AtomicU64::new(0)),
+            runtime_lookups: core::array::from_fn(|_| AtomicUsize::new(0)),
+            faults: core::array::from_fn(|_| Mutex::new(BTreeMap::new())),
+            checked: Arc::new(Mutex::new(pin::Checked::default())),
+            retired: Arc::new(Mutex::new(pin::Retired::default())),
+            retired_nodes: Mutex::default(),
+            leases: Arc::default(),
+            lock_guard: lock,
+            closed: Closing {
+                signal: Closed { signal: Arc::default(), progress: Arc::clone(&progress) },
+                head: None,
+            },
+        });
+        Ok(OpenedCore { core, nodes, progress })
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the loader creates the store's counters, which threads of every role add to or read"
+    )]
+    fn assemble(
+        core: Arc<Core>,
+        nodes: Arc<SharedCache>,
+        progress: Arc<progress::Progress>,
+        chain: Arc<Chain>,
+        overrides: BTreeMap<u32, Arc<runtime::Code>>,
+        histograms: Option<Metrics>,
+        pools: Pools,
+    ) -> Arc<Self> {
+        let overlay =
+            GenerationQueue::new(Arc::clone(progress.committed()), chain.blocks_per_file());
+        let tree = Tree::new(crate::unfinalized::Leaves::new(), None);
+        let lowest_pin = Arc::clone(tree.lowest_bound());
+        Arc::new_cyclic(|this| {
+            let runtimes =
+                Arc::new(runtime::Cache::new(&chain, Weak::<Self>::clone(this), overrides));
+            Self {
+                core,
+                import_lock: RwLock::new(()),
+                closing: Mutex::new(None),
+                overlay: RwLock::new(overlay),
+                header_metadata: HeaderMetadataCache::default(),
+                headers: Mutex::new(LruMap::new(ByLength::new(CACHE_HEADERS))),
+                tree: RwLock::new(tree),
+                progress,
+                import_waits: AtomicU64::new(0),
+                chain,
+                pool: pools.state,
+                closing_pool: pools.closing,
+                nodes,
+                runtimes,
+                warp: Mutex::new(None),
+                sets: arc_swap::ArcSwapOption::empty(),
+                lowest_pin,
+                validation: arc_swap::ArcSwapOption::empty(),
+                metrics: histograms,
+                states: core::array::from_fn(|_| Mutex::new(BTreeMap::new())),
+            }
+        })
+    }
+
+    fn catalogued(self: &Arc<Self>, read: &ReadTransaction) -> Result<Published, StoreError> {
+        let files = read.open_table(STORED_FILES)?;
+        let mut published = self.core.facts();
+        // reason: no other owner of the core exists yet, so the files lock this minting requires
+        // is uncontended.
+        {
+            let _files_guard = self.core.files.write();
+            let recorded_rows = files.iter()?;
+            for row in recorded_rows {
+                let (key, record) = row?;
+                let (mut kind, from) = key.value();
+                let file::RecordOf { file, range, crc, writes: mut counts } = record.value();
+                published.insert(
+                    &self.core,
+                    &(Kind::decode_all(&mut kind)?, from),
+                    &Record {
+                        file,
+                        range,
+                        crc,
+                        writes: file::LogicalWrites::decode_all(&mut counts)?,
+                    },
+                )?;
+            }
+        }
+        drop(files);
+        Ok(published)
+    }
+
+    fn recover(
+        self: &Arc<Self>,
+        published: Published,
+        read: ReadTransaction,
+        generations: &BTreeSet<u32>,
+    ) -> Result<(), StoreError> {
+        // reason: the key index rebuild reads only the catalogue and the applied block, and the
+        // steps beside it read headers, trie nodes and the applied flat rows, never the key index;
+        // the join precedes the install of the first publication that holds the drained state's
+        // storage reads, and no other owner of the store exists before it returns, so no reader
+        // sees a publication without the index. A failed rebuild fails the open.
+        let (catalogue, applied) = (published.catalogue.clone(), published.view.applied);
+        let (indexes, joined) = self.pool.join(
+            || {
+                crate::state::index::rebuild(
+                    &catalogue,
+                    &self.chain().genesis_hash(),
+                    self.chain().blocks_per_file(),
+                    applied,
+                )
+            },
+            || self.reopen(published, read, generations),
+        );
+        drop(catalogue);
+        let Reopened {
+            published: mut recovered,
+            read: snapshot,
+            block_rows,
+            body_rows,
+            change_rows,
+        } = joined?;
+        recovered.indexes = indexes?;
+        // reason: reopen settled the catalogue and metadata before deriving the journals and
+        // key indexes. Those derived values change neither the catalogue nor its persisted facts.
+        let commit = self.core.identifier()?;
+        let committed = self.core.publication(recovered, commit, self.core.db.begin_read()?)?;
+        self.core.install(committed);
+        self.reload(&snapshot, &block_rows, &body_rows, &change_rows)?;
+        Ok(())
+    }
+
+    fn reopen(
+        self: &Arc<Self>,
+        mut published: Published,
+        read: ReadTransaction,
+        generations: &BTreeSet<u32>,
+    ) -> Result<Reopened, StoreError> {
+        let block_rows = read.open_table(crate::block::BLOCKS)?;
+        let body_rows = read.open_table(crate::block::BODIES)?;
+        let change_rows = read.open_table(crate::changes::CHANGES)?;
+        let resume_rows = read.open_table(RESUME)?;
+        let finalized = resume_rows.get(0)?.map(|row| finalized_position(&row));
+        let authorities = Self::restored_authorities(
+            self,
+            &read,
+            finality::HeaderTables { blocks: &block_rows, published: &published },
+            finalized.as_ref(),
+        )?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an absent DRAINED is an empty store's watermark (0, 0): write_state records DRAINED with the first state"
+        )]
+        let (drained, ordinal) =
+            read.open_table(DRAINED)?.get(())?.map(|row| row.value()).unwrap_or_default();
+        if (finalized.is_none() && drained > 0)
+            || finalized.is_some_and(|(number, _)| drained > number)
+        {
+            return Err(StoreError::RecordMismatch);
+        }
+        published.nodes = crate::nodes::file::load(
+            &self.core.directory,
+            &self.core.readers,
+            generations,
+            self.chain().blocks_per_file(),
+        )?;
+        let merkle = Self::merkle_values(&read)?;
+        published.authorities = authorities;
+        published.finalized = finalized;
+        published.merkle = merkle;
+        published.drained = drained;
+        self.core.restore_facts(&mut published, &read)?;
+        let (derived_overlay, derived_merkle) =
+            self.derived(&published, ordinal, &block_rows, &change_rows)?;
+        if let Some((number, hash)) = finalized {
+            let Some(finality::Row { header, proof: _, encoded: _ }) = finality::header(
+                self,
+                finality::HeaderTables { blocks: &block_rows, published: &published },
+                number,
+                Some(number),
+            )?
+            .filter(|row| row.header.hash() == hash) else {
+                return Err(StoreError::MissingRecord);
+            };
+            if derived_merkle.root() != header.state_root {
+                return Err(StoreError::RecordMismatch);
+            }
+        }
+        published.merkle = derived_merkle;
+        published.generations = Arc::new(derived_overlay.generations.iter().cloned().collect());
+        *self.overlay.write() = derived_overlay;
+        Ok(Reopened { published, read, block_rows, body_rows, change_rows })
+    }
+
+    fn restored_authorities(
+        store: &Self,
+        read: &ReadTransaction,
+        source: finality::HeaderTables<'_>,
+        finalized: Option<&(u32, H256)>,
+    ) -> Result<Arc<AuthoritySet>, StoreError> {
+        let head = finality::committed(store, source, finalized.map(|&(number, _)| number))?;
+        if head.as_ref().map(|head| head.hash().to_fixed_bytes())
+            != finalized.map(|(_, hash)| hash.0)
+        {
+            return Err(StoreError::RecordMismatch);
+        }
+        let authority_rows = read.open_table(finality::AUTHORITY_SET)?;
+        let Some(recorded) = authority_rows.get(())? else {
+            return Err(StoreError::MissingRecord);
+        };
+        let mut restored = store.authority_set();
+        restored.restore(recorded.value(), head)?;
+        Ok(Arc::new(restored))
+    }
+
+    fn merkle_values(read: &ReadTransaction) -> Result<MerkleValues, StoreError> {
+        let table = read.open_table(MERKLE)?;
+        let merkle_rows = table.iter()?;
+        let mut elements = Vec::new();
+        for row in merkle_rows {
+            let (key, stored) = row?;
+            let StorageBytes { hashed, bytes: value } = stored.value();
+            let element = Element::new(
+                Entry::of(key.value()).into_owned(),
+                StorageBytes { hashed, bytes: Vec::from(value) },
+            )?;
+            elements.push(element);
+        }
+        drop(table);
+        Ok(MerkleValues::from_elements(elements)?)
+    }
+
+    fn settle(self: &Arc<Self>, registry: Option<&Registry>) -> Result<(), StoreError> {
+        // reason: a close interrupted after the state database applied its range leaves the
+        // range open in the chain database; it finishes before the store serves, so no view a
+        // reader holds names a range still open.
+        if close::unclosed(&self.core.db.begin_read()?, self.chain().blocks_per_file())?
+            .is_some_and(|range| *range.end() <= self.core.published.load().published.view.applied)
+        {
+            let _ = self.close()?;
+        }
+        // reason: an execution's ranges join the validated prefix one transaction each, so a
+        // crash between two of them leaves records waiting whose prefix the executed ranges
+        // already reach; they join before the store serves. A changed window can change the
+        // validated prefix even with no records waiting. With no executed ranges or waiting
+        // records there is no execution prefix to validate.
+        let validating = {
+            let pending_read = self.core.db.begin_read()?;
+            !pending_read.open_table(PENDING)?.is_empty()?
+                || !pending_read.open_table(crate::execution::EXECUTED)?.is_empty()?
+        };
+        if validating {
+            let _closing_guard = self.closing.lock();
+            while close::validate(self, None)? {}
+        }
+        let _pruning_guard = self.timer(|metrics| &metrics.prune);
+        prune::unreferenced(self)?;
+        let write = self.core.db.begin_write()?;
+        if self.chain().write(&write)? {
+            self.commit_flushed(write, self.core.facts())?;
+        }
+        // reason: an open refused before this point leaves its registry as it found it, so a
+        // retry can register.
+        if let Some(registry) = registry {
+            if let Some(metrics) = &self.metrics {
+                metrics.register(registry)?;
+            }
+            self.core.writes.register(registry)?;
+            crate::metrics::descriptors(registry, &self.core.readers)?;
+            crate::metrics::occupancy(registry, self)?;
+        }
+        Ok(())
+    }
+
+    /// The caller holds `import_lock().write()` while establishing the initial state. Point n
+    /// is typed by `:code` at n - 1, so above genesis history begins at the bootstrap block's
+    /// successor, typed by the bootstrap state's `:code`, which its closing keeps. `body`, the
+    /// block's body as the network encodes it, is kept once its header's extrinsics root
+    /// authenticates it; the block's justification is the one `finalized` holds.
+    pub fn bootstrap<Stream: Iterator<Item = Result<Row, StoreError>>>(
+        &self,
+        rows: Stream,
+        finalized: &Finalized,
+        body: Option<&[u8]>,
+    ) -> Result<Proven, StoreError> {
+        self.bootstrap_reading(rows, finalized, body)
+    }
+
+    /// [`Self::bootstrap`] from rows whose source fails with the caller's error: the first such
+    /// error stops the import and is returned in place of the store's.
+    pub fn bootstrap_reading<
+        Error: From<StoreError>,
+        Stream: Iterator<Item = Result<Row, Error>>,
+    >(
+        &self,
+        rows: Stream,
+        finalized: &Finalized,
+        body: Option<&[u8]>,
+    ) -> Result<Proven, Error> {
+        let mut authorities = self.authority_set();
+        let ((), change) =
+            finality::enacted(&mut authorities, finalized.header().number, |authorities| {
+                authorities.append(finalized)
+            })?;
+        let mut unread = None;
+        let rows = rows.map(|row| row.map_err(|error| unread_row(&mut unread, error)));
+        let imported = self.import_state(
+            rows,
+            StateImport {
+                finalized,
+                authorities,
+                recorder: Recorder::Store,
+                kept: &[],
+                enacted: change,
+                aux: &[],
+                body,
+            },
+        );
+        match unread {
+            Some(error) => Err(error),
+            None => imported.map_err(Error::from),
+        }
+    }
+
+    /// `bootstrap` with the auxiliary writes of the SDK client operation importing the state,
+    /// displacing every unfinalized block that does not descend from the imported block, as finality
+    /// displaces them; `authorities` holds `finalized` as its head. The imported block's header,
+    /// supplied body and justification are kept. `kept`, the authenticated blocks below it its warp
+    /// proof finalized, are kept with their justifications as backfill keeps them, and `enacted`, the
+    /// set changes the store's verification of `finalized` enacted, are recorded.
+    pub(crate) fn import_state(
+        &self,
+        rows: impl Iterator<Item = Result<Row, StoreError>>,
+        import: StateImport<'_, impl IntoIterator<Item = (u64, u32)>>,
+    ) -> Result<Proven, StoreError> {
+        let finalized = import.finalized;
+        let writing = self.core.writing.lock();
+        let hash = finalized.hash();
+        let body = import
+            .body
+            .map(|body| {
+                gap::opaque_version(finalized.header(), body, StateVersion::V0)
+                    .map(|version| (version, body))
+            })
+            .transpose()?;
+        let mut update = self.tree.read().update(
+            None,
+            Finality::Head { finalized: &[hash], header: finalized.header() },
+            Some(&hash),
+            None,
+        )?;
+        if import.recorder == Recorder::Store {
+            self.alone_above(&update, &hash)?;
+        }
+        let number = finalized.header().number;
+        let mut next = self.core.facts();
+        let floor = Some(if number == 0 { 1 } else { number })
+            .filter(|floor| prune::first(number, self.pruning().states, next.first_kept) <= *floor);
+        let write = self.core.db.begin_write()?;
+        let (proven, authorities, recorder) =
+            self.write_imported(&write, &mut update, rows, import, floor, body.as_ref())?;
+        // reason: write_state verifies exactly one header and keeps its merkle values.
+        next.merkle = proven.first().0.clone();
+        next.drained = finalized.header().number;
+        next.view = Arc::new(view::View::new(&self.core.state)?);
+        next.generations = Arc::default();
+        // reason: the state database already holds the imported state, so the block's BABE
+        // epochs derive from it before the chain database records the block.
+        let produced =
+            self.produced(finalized.header(), || self.imported_state(&next, finalized, &proven))?;
+        blockchain::aux(&write, &produced)?;
+        let overlay = GenerationQueue::new(
+            Arc::clone(self.progress.committed()),
+            self.chain.blocks_per_file(),
+        );
+        let committed =
+            self.commit_transaction(write, authorities, &[finalized], recorder, next)?;
+        *self.overlay.write() = overlay;
+        self.install_tree(update, committed);
+        self.progress.notify();
+        drop(writing);
+        Ok(proven)
+    }
+
+    fn imported_state(
+        &self,
+        next: &Published,
+        finalized: &Finalized,
+        proven: &Proven,
+    ) -> Result<BlockTrie<FlatStorage>, StoreError> {
+        let number = finalized.header().number;
+        let hash = finalized.hash();
+        let mut head = next.clone();
+        head.finalized = Some((number, hash));
+        BlockTrie::new(
+            crate::state::FinalizedView {
+                core: Arc::clone(&self.core),
+                published: self.core.executing(head)?,
+                hold: None,
+                at: Some(crate::block::Key { number, hash: hash.0 }),
+                root: finalized.header().state_root,
+                merkle: Some(next.merkle.clone()),
+                code: Some(proven.code_hash(number)?),
+            },
+            Arc::clone(&self.chain),
+            Arc::clone(&self.nodes),
+            Arc::clone(&self.runtimes),
+            self.reads(|metrics| &metrics.head),
+        )
+    }
+
+    fn write_imported(
+        &self,
+        write: &WriteTransaction,
+        update: &mut crate::unfinalized::TreeUpdate,
+        rows: impl Iterator<Item = Result<Row, StoreError>>,
+        imported: StateImport<'_, impl IntoIterator<Item = (u64, u32)>>,
+        floor: Option<u32>,
+        body: Option<&(StateVersion, &[u8])>,
+    ) -> Result<(Proven, AuthoritySet, Recorder), StoreError> {
+        let StateImport { finalized, authorities, recorder, kept, enacted, aux, body: _ } =
+            imported;
+        let mut blocks = write.open_table(crate::block::BLOCKS)?;
+        let mut bodies = write.open_table(crate::block::BODIES)?;
+        let mut changes = write.open_table(crate::changes::CHANGES)?;
+        let mut resume = write.open_table(RESUME)?;
+        let mut metadata = write.open_table(METADATA)?;
+        let written = self.write_state(
+            write,
+            StateTables {
+                blocks: &mut blocks,
+                bodies: &mut bodies,
+                resume: &mut resume,
+                metadata: &mut metadata,
+            },
+            rows,
+            finalized,
+            floor,
+        )?;
+        blockchain::aux(write, aux)?;
+        update.write(write, &mut blocks, &mut bodies, &mut changes)?;
+        // reason: a state import refuses a store that already holds a state, so no capture
+        // holds a block it keeps.
+        crate::block::insert(
+            &mut blocks,
+            &mut bodies,
+            &finalized.hash(),
+            finalized.header(),
+            body,
+            finalized.justification().map(|proof| (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
+            crate::block::FINALIZED,
+        )?;
+        write_metadata(&mut metadata, JUSTIFIED, Some(finalized.header().number))?;
+        {
+            let mut numbers = write.open_table(KEY_LOOKUP)?;
+            let mut occurrences = write.open_table(crate::ethereum::OCCURRENCES)?;
+            for block in kept {
+                crate::ethereum::record(&mut occurrences, block.header(), None)?;
+                crate::block::insert(
+                    &mut blocks,
+                    &mut bodies,
+                    &block.hash(),
+                    block.header(),
+                    None,
+                    block
+                        .justification()
+                        .map(|proof| (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
+                    crate::block::FINALIZED,
+                )?;
+                let _ = numbers.insert(block.hash().0, block.header().number)?;
+            }
+        }
+        finality::record_changes(write, enacted)?;
+        write_metadata(&mut metadata, IMPORT_HEAD, Some(finalized.header().number))?;
+        Ok((written, authorities, recorder))
+    }
+
+    /// The caller holds `import_lock().write()` from parent selection through this commit.
+    /// `finalized` is the
+    /// archive caller's, so its changes' root and its body are verified here, once.
+    pub fn commit(&self, staged: Candidate, finalized: &Finalized) -> Result<Proven, StoreError> {
+        let Candidate { changes, body, version } = staged;
+        let _commit_guard = self.timer(|metrics| &metrics.commit);
+        self.successors(iter::once(&changes.header))?;
+        let state = self.state()?;
+        let held = Self::check_changes(changes, &state, finalized)?;
+        let merkle = crate::state::successor(state.merkle()?, held.changes.merkle_delta())?;
+        let proven = crate::verify::roots(crate::verify::linked(
+            vec![(held.header.clone(), merkle)],
+            finalized,
+        )?)?;
+        crate::verify::body(&body, finalized, version)?;
+        let mut authorities = self.authority_set();
+        let ((), change) =
+            finality::enacted(&mut authorities, finalized.header().number, |authorities| {
+                authorities.append(finalized)
+            })?;
+        let tree = self.tree.read();
+        let previous = tree.unfinalized(&finalized.hash());
+        let disposition = match previous {
+            Some(_) => FinalityDisposition::Held,
+            None => FinalityDisposition::Head,
+        };
+        let body = if previous.is_none_or(|prior| prior.body.as_deref() != Some(&body)) {
+            Some((Arc::new(body), version))
+        } else {
+            None
+        };
+        let blob =
+            if previous.is_none_or(|prior| prior.state.is_none()) { Some(version) } else { None };
+        drop(tree);
+        self.write_store_finality(
+            &Finalization {
+                disposition,
+                last: Finalizing { held, body, blob, finalized: finalized.clone() },
+                prefix: Vec::new(),
+            },
+            AuthorityRecords { authorities, step: Step::Archive, recorded: change.as_slice() },
+        )?;
+        Ok(proven)
+    }
+
+    /// Checks and holds one archive block over its actual parent without advancing finality.
+    /// Its state root is checked as its trie update computes it, so no merkle values of a held
+    /// block are derived and staging costs the same at any depth of its batch.
+    /// The caller holds the import write guard from parent selection through staging.
+    pub fn stage(&self, checked: Candidate, finalized: &Finalized) -> Result<Staged, StoreError> {
+        let Candidate { changes, body, version } = checked;
+        self.held_admission()?;
+        let _commit_guard = self.timer(|metrics| &metrics.commit);
+        let Some(state) = self.state_of(&changes.header.parent_hash)? else {
+            return Err(StoreError::MissingParentState { block: changes.header.number });
+        };
+        let held = Self::check_changes(changes, &state, finalized)?;
+        crate::verify::body(&body, finalized, version)?;
+        let hash = finalized.hash();
+        let imported = Imported {
+            header: finalized.header().clone(),
+            hash,
+            body: Some(Arc::new(body)),
+            justifications: None,
+            state: Some((held, version)),
+            order: 0,
+        };
+        self.write_held(&[], None, |tree, head| {
+            // reason: a block the live node already holds has the consensus state an SDK
+            // verifier wrote for it, so staging its state and body leaves it the live node's.
+            let staged = tree.unfinalized(&hash).is_none();
+            let mut update = tree.update(
+                Some(imported),
+                Finality::None,
+                Some(&hash),
+                head.as_ref().map(|(_, head_hash)| head_hash),
+            )?;
+            if staged {
+                update.mark_staged();
+            }
+            Ok(update)
+        })?;
+        let tree = self.tree.read();
+        // reason: write_held installed this checked block; the caller holds the import write guard.
+        let block = tree.unfinalized(&hash).expect("staged block is held");
+        Ok(Staged { block: Arc::downgrade(block), finalized: finalized.clone() })
+    }
+
+    /// Finalizes an authenticated archive batch whose changes and bodies were checked at staging.
+    /// The caller holds the import write guard through this operation.
+    pub fn finalize(&self, blocks: &[Staged]) -> Result<(), StoreError> {
+        let Some((last, prefix)) = blocks.split_last() else { return Ok(()) };
+        let _finality_guard = self.timer(|metrics| &metrics.finality);
+        self.successors(blocks.iter().map(|staged| staged.finalized.header()))?;
+        let mut authorities = self.authority_set();
+        let mut enacted = Vec::new();
+        let tree = self.tree.read();
+        let mut folded = Vec::with_capacity(prefix.len());
+        for staged in prefix {
+            folded.push(fold_staged(&tree, staged, &mut authorities, &mut enacted)?);
+        }
+        let last = fold_staged(&tree, last, &mut authorities, &mut enacted)?;
+        drop(tree);
+        self.write_store_finality(
+            &Finalization { disposition: FinalityDisposition::Held, last, prefix: folded },
+            AuthorityRecords { authorities, step: Step::Archive, recorded: &enacted },
+        )
+    }
+
+    /// The next held hard fork: Break names the earlier enactment still awaiting finality;
+    /// Continue names the set and block ready to record. Nothing is written.
+    #[expect(
+        clippy::type_complexity,
+        reason = "A held fork yields the earlier enactment height or the ready set and block."
+    )]
+    pub fn crossing(&self) -> Result<Option<ControlFlow<u32, (u64, u32)>>, StoreError> {
+        let _import_guard = self.import_lock.read();
+        Ok(self.prepare_crossing()?.map(|crossing| {
+            crossing.map_continue(|crossing| {
+                (crossing.authorities.set_id(), crossing.last.finalized.header().number)
+            })
+        }))
+    }
+
+    /// Records the held hard fork's finalized path and declared GRANDPA set. The caller holds
+    /// the import write guard before live consensus starts or after its importers and voter
+    /// have been dropped. An earlier authority enactment leaves the crossing pending.
+    pub fn cross(&self) -> Result<(), StoreError> {
+        let Some(ControlFlow::Continue(Crossing { authorities, last, prefix, enacted })) =
+            self.prepare_crossing()?
+        else {
+            return Ok(());
+        };
+        self.write_store_finality(
+            &Finalization { disposition: FinalityDisposition::Held, last, prefix },
+            AuthorityRecords { authorities, step: Step::HardFork, recorded: &enacted },
+        )
+    }
+
+    fn prepare_crossing(&self) -> Result<Option<ControlFlow<u32, Crossing>>, StoreError> {
+        let published = self.core.published.load_full();
+        let Some((hash, number)) = published.published.authorities.crossing() else {
+            return Ok(None);
+        };
+        let tree = self.tree.read();
+        let Some(fork) = tree.unfinalized(&hash).filter(|fork| fork.state.is_some()) else {
+            return Ok(None);
+        };
+        let mut authorities = (*published.published.authorities).clone();
+        drop(published);
+        let fork = Arc::clone(fork);
+        let head = authorities.head().map(Finalized::hash);
+        let mut below = Vec::new();
+        let mut parent = fork.header.parent_hash;
+        while Some(parent) != head {
+            let Some(block) = tree.unfinalized(&parent) else {
+                return Err(StoreError::ParentMismatch { block: number });
+            };
+            parent = block.header.parent_hash;
+            below.push(Arc::clone(block));
+        }
+        drop(tree);
+        below.reverse();
+        let headers: Vec<_> =
+            below.iter().chain(iter::once(&fork)).map(|block| block.header.clone()).collect();
+        let declared = (authorities.verifying(number), authorities.verifying_voters(number));
+        let (target, change) = finality::enacted(&mut authorities, number, |authorities| {
+            authorities.advance_to(&headers, None)
+        })?;
+        let mut finalized = match target {
+            ControlFlow::Break(at) => return Ok(Some(ControlFlow::Break(at))),
+            ControlFlow::Continue(finalized) => finalized,
+        };
+        if declared == self.grandpa_set()? {
+            return Ok(None);
+        }
+        let last = finalizing(&fork, finalized.clone())?;
+        let mut prefix = Vec::with_capacity(below.len());
+        for block in below.iter().rev() {
+            finalized = finalized.parent(block.header.clone())?;
+            prefix.push(finalizing(block, finalized.clone())?);
+        }
+        prefix.reverse();
+        Ok(Some(ControlFlow::Continue(Crossing {
+            authorities,
+            last,
+            prefix,
+            enacted: change.into_iter().collect(),
+        })))
+    }
+
+    fn grandpa_set(
+        &self,
+    ) -> Result<
+        (u64, finality_grandpa::voter_set::VoterSet<sp_consensus_grandpa::AuthorityId>),
+        StoreError,
+    > {
+        let Some(bytes) = sc_client_api::backend::AuxStore::get_aux(
+            self,
+            finality::record::GRANDPA_AUTHORITY_SET,
+        )?
+        else {
+            return Err(StoreError::InvalidAuthorities);
+        };
+        let (set_id, authorities) = finality::record::grandpa_set(&bytes)?;
+        let Some(voters) = finality_grandpa::voter_set::VoterSet::new(authorities) else {
+            return Err(StoreError::InvalidAuthorities);
+        };
+        Ok((set_id, voters))
+    }
+
+    /// `changes` materialized over `state`, its parent, refusing a header other than
+    /// `finalized`'s and a state root other than its header's; only the block's merkle delta is
+    /// derived, never its merkle values.
+    fn check_changes(
+        mut changes: Unfinalized,
+        state: &BlockTrie<FlatStorage>,
+        finalized: &Finalized,
+    ) -> Result<Arc<Materialized>, StoreError> {
+        if &changes.header != finalized.header() {
+            return Err(StoreError::ChangesMismatch);
+        }
+        let update = changes.materialize(state)?;
+        Ok(Arc::new(Materialized::build(
+            state,
+            changes.header,
+            &finalized.hash(),
+            changes.version,
+            update,
+        )?))
+    }
+
+    /// Records finality from archive import or a hard fork, without SDK operation writes.
+    fn write_store_finality(
+        &self,
+        blocks: &Finalization,
+        records: AuthorityRecords<'_>,
+    ) -> Result<(), StoreError> {
+        self.write_blocks(blocks, &[], None, None, records, None)
+    }
+
+    /// Commits `blocks`, a chain extending the head that `records` folds, in one
+    /// transaction with the operation's auxiliary writes, its imported block and its best block,
+    /// deleting the rows of the unfinalized blocks it finalizes and keeping only the headers of those it
+    /// displaces. Every finality batch flushes before installation. `records` holds every set
+    /// change the fold enacted. Only the store's own archive import advances its import head.
+    fn write_blocks(
+        &self,
+        blocks: &Finalization,
+        aux: &[(Vec<u8>, Option<Vec<u8>>)],
+        imported: Option<Imported>,
+        best: Option<&H256>,
+        records: AuthorityRecords<'_>,
+        mut recording: Option<backend::FinalizedReimport<'_>>,
+    ) -> Result<(), StoreError> {
+        let last = &blocks.last;
+        let step = records.step;
+        let hashes: Vec<_> = blocks.blocks().map(|block| block.finalized.hash()).collect();
+        // reason: a step the client verified is its BABE's to record; the store records its own.
+        let produced = match step {
+            Step::Archive => self.produced(last.finalized.header(), || {
+                let published = self.core.published.load_full();
+                self.head_state(&published, Hold::Work(self.head_lease()))?
+                    .above(&blocks.blocks().map(|block| &*block.held).collect::<Vec<_>>())
+            })?,
+            Step::Client | Step::HardFork => Vec::new(),
+        };
+        let WriteGuards { closing: _closing_guard, files: _files_guard, writing } =
+            self.admit(blocks.prefix.len() + 1, &mut recording)?;
+        let finality = match blocks.disposition {
+            FinalityDisposition::Held => Finality::Held {
+                finalized: &hashes,
+                displaced: sp_blockchain::Backend::displaced_leaves_after_finalizing(
+                    &blockchain::Read::owned(self),
+                    last.finalized.hash(),
+                    last.finalized.header().number,
+                )?,
+            },
+            FinalityDisposition::Head => {
+                Finality::Head { finalized: &hashes, header: last.finalized.header() }
+            }
+        };
+        let head = records.authorities.head().map(Finalized::hash);
+        let live = imported
+            .as_ref()
+            .filter(|_| step == Step::Client)
+            .map(|block| (block.header.number, block.hash.0));
+        let mut update = self.tree.read().update(imported, finality, best, head.as_ref())?;
+        if let Some(live) = &live {
+            update.clear_staged_of(live);
+        }
+        if step != Step::Client {
+            self.alone_above(&update, &last.finalized.hash())?;
+        }
+        let write = self.core.db.begin_write()?;
+        let mut next = self.core.facts();
+        if let Some(recording) = &mut recording {
+            recording.write(self, &write, &mut next)?;
+        }
+        self.write_finalized(
+            &write,
+            &mut update,
+            blocks,
+            &records,
+            aux.iter().chain(&produced),
+            next.first_kept,
+        )?;
+        self.publish_written(
+            Written { write, writing, update, next },
+            blocks,
+            records.authorities,
+            step,
+            recording,
+        )
+    }
+
+    fn write_finalized<'aux>(
+        &self,
+        write: &WriteTransaction,
+        update: &mut crate::unfinalized::TreeUpdate,
+        blocks: &Finalization,
+        records: &AuthorityRecords<'_>,
+        aux: impl Iterator<Item = &'aux (Vec<u8>, Option<Vec<u8>>)>,
+        first_kept: u32,
+    ) -> Result<(), StoreError> {
+        let mut rows = write.open_table(crate::block::BLOCKS)?;
+        let mut bodies = write.open_table(crate::block::BODIES)?;
+        let mut changes = write.open_table(crate::changes::CHANGES)?;
+        let mut resume = write.open_table(RESUME)?;
+        for Finalizing { held, body, blob, finalized } in blocks.blocks() {
+            let changed = code::history::changed(&held.changes)?;
+            if let Some(hash) = changed {
+                code::history::record::<code::history::CodeHash>(
+                    &mut write.open_table(code::history::IDENTITIES)?,
+                    held.header.number,
+                    hash,
+                )?;
+            }
+            if let Some(heap_pages) = code::history::heap_pages_changed(&held.changes) {
+                code::history::record::<HeapPages>(
+                    &mut write.open_table(HeapPages::TABLE)?,
+                    held.header.number,
+                    heap_pages,
+                )?;
+            }
+            let body = body.as_ref().map(|(body, version)| (*version, body.as_slice()));
+            // reason: chain readers share the body, not its mutable row revision.
+            crate::block::insert(
+                &mut rows,
+                &mut bodies,
+                &finalized.hash(),
+                finalized.header(),
+                body.as_ref(),
+                finalized
+                    .justification()
+                    .map(|proof| (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
+                crate::block::FINALIZED,
+            )?;
+            if let Some(version) = blob {
+                let key =
+                    crate::block::Key { number: held.header.number, hash: finalized.hash().0 };
+                crate::changes::insert(&mut changes, &key, Some((*version, &held.changes)))?;
+            }
+            let _ = resume.insert(0, (held.header.number, finalized.hash().0))?;
+        }
+        blockchain::aux(write, aux)?;
+        update.write(write, &mut rows, &mut bodies, &mut changes)?;
+        finality::record_changes(write, records.recorded.iter().copied())?;
+        let mut metadata = write.open_table(METADATA)?;
+        let previous = metadata.get(JUSTIFICATION_FLOOR)?.map(|value| value.value());
+        let lowest = metadata.get(LOWEST)?.map(|value| value.value());
+        let last_number = blocks.last.finalized.header().number;
+        let start = prune::first(last_number, self.pruning().states, first_kept);
+        let start = match self.pin_floor() {
+            Some(pin) => start.min(pin),
+            None => start,
+        };
+        let floor = gap::advanced_justification_floor(self, previous, lowest, start, last_number);
+        write_metadata(&mut metadata, JUSTIFICATION_FLOOR, floor)?;
+        if records.step == Step::Archive {
+            write_metadata(&mut metadata, IMPORT_HEAD, Some(last_number))?;
+        }
+        Ok(())
+    }
+
+    fn publish_written(
+        &self,
+        written: Written<'_>,
+        blocks: &Finalization,
+        authorities: AuthoritySet,
+        step: Step,
+        recording: Option<backend::FinalizedReimport<'_>>,
+    ) -> Result<(), StoreError> {
+        let Written { write, writing, update, mut next } = written;
+        let finalized: Vec<_> = blocks.blocks().map(|block| &block.finalized).collect();
+        let held: Vec<_> = blocks.blocks().map(|block| block.held.overlay.clone()).collect();
+        let mut merkle = self.core.published.load().published.merkle.clone();
+        // reason: each delta is the Merkle delta of the trie update whose root the block's
+        // import compared with its header's state root (`Unfinalized::checked` for a client's
+        // block, `Store::check_changes` for an archive's) and is held in the block's changes
+        // unchanged since, so the values the replay leaves are those of the last header's root
+        // and no root is computed here again.
+        for block in blocks.blocks() {
+            merkle = crate::state::successor(&merkle, block.held.changes.merkle_delta())?;
+        }
+        let (overlay, replacement) = self.overlay.read().prepare(&held)?;
+        next.generations = Arc::new(overlay.generations.iter().cloned().collect());
+        next.merkle = merkle;
+        let recorder = match step {
+            Step::Archive | Step::HardFork => Recorder::Store,
+            Step::Client => Recorder::Client,
+        };
+        let mut committed =
+            self.commit_transaction(write, authorities, &finalized, recorder, next)?;
+        if let Some(Replacement { generation, candidate }) = &replacement {
+            // reason: the active writer's slot still holds its preceding root until install;
+            // this commit reads the prepared successor, captured before that slot changes.
+            let index = committed
+                .published
+                .generations
+                .iter()
+                .position(|LiveGeneration { ordinal: _, blocks: _, generation: current }| {
+                    Arc::ptr_eq(current, generation)
+                })
+                .expect("the replaced active generation belongs to the commit");
+            // reason: preparation owns the candidate until the writer installs it below.
+            committed.sources.get_mut(index).expect("a source follows each generation").2 =
+                candidate.source().expect("a prepared generation owns its sources");
+        }
+        self.overlay.write().install(overlay, replacement);
+        self.install_tree(update, committed);
+        if let Some(recording) = recording {
+            recording.retire();
+        }
+        self.progress.notify();
+        drop(writing);
+        Ok(())
+    }
+
+    /// Refuses the store's own finality where `update` keeps a block above `head` that the live
+    /// node imported, on the path from any leaf down to `head`: the store writes GRANDPA's and BABE's live state at `head` only where no SDK
+    /// verifier holds state above it, and every block it staged is dropped at a live start.
+    fn alone_above(
+        &self,
+        update: &crate::unfinalized::TreeUpdate,
+        head: &H256,
+    ) -> Result<(), StoreError> {
+        let tree = self.tree.read();
+        let staged = self.core.db.begin_read()?.open_table(crate::unfinalized::STAGED)?;
+        for leaf in update.leaves().hashes() {
+            let mut block = leaf;
+            while block != *head {
+                let Some(held) = tree.unfinalized(&block) else {
+                    return Err(StoreError::InvalidBlock { hash: block });
+                };
+                if staged.get((held.header.number, block.0))?.is_none() {
+                    return Err(StoreError::InvalidBlock { hash: block });
+                }
+                block = held.header.parent_hash;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits while the finalized blocks the drain has not applied and the held blocks together
+    /// reach `BACKLOG_BLOCKS` with a generation frozen: the drain lowers them, and a commit
+    /// notifies the listener finality's admission waits on too. With nothing frozen nothing
+    /// drains, and the held limit refuses the import as before. A held import waits here holding
+    /// only the import lock, which closing never takes.
+    pub(crate) fn held_admission(&self) -> Result<(), StoreError> {
+        self.until_closing(|| {
+            let (finalized, frozen) = self.overlay.read().undrained();
+            let admitted = !frozen || finalized + self.tree.read().len() < BACKLOG_BLOCKS;
+            if !admitted {
+                // reason: the count is a statistic; no other memory is published through it.
+                let _ = self.import_waits.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(admitted)
+        })
+    }
+
+    /// Waits until `done` holds, rechecking it after each commit, or returns the store's end: a
+    /// failure at once, an orderly stop only when `done` does not hold. Every wait on what
+    /// closing makes possible ends with the worker that would make it. The listener is registered before each check, so no commit or failure
+    /// between the check and the wait is missed.
+    pub(crate) fn until_closing(
+        &self,
+        mut done: impl FnMut() -> Result<bool, StoreError>,
+    ) -> Result<(), StoreError> {
+        loop {
+            let changed = match self.progress.changed() {
+                Ok(changed) => Ok(changed),
+                // reason: an orderly stop refuses only work that would wait; what is admissible
+                // now completes.
+                Err(stopped) if stopped.kind() == crate::ErrorKind::Ended => Err(stopped),
+                Err(failed) => return Err(failed),
+            };
+            if done()? {
+                return Ok(());
+            }
+            changed?.wait()?;
+        }
+    }
+
+    /// The held imports that waited for the drain.
+    pub fn import_waits(&self) -> u64 {
+        // reason: the count is a statistic; no other memory is published through it.
+        self.import_waits.load(Ordering::Relaxed)
+    }
+
+    /// Waits until the overlay has room for `blocks`, then holds the guards their commit takes. A
+    /// finalized reimport prepares under closing, which stays held through the commit, so the
+    /// sources and the catalogue revision it prepared from are the ones that commit advances.
+    fn admit<'store>(
+        &'store self,
+        blocks: usize,
+        recording: &mut Option<backend::FinalizedReimport<'_>>,
+    ) -> Result<WriteGuards<'store>, StoreError> {
+        loop {
+            self.until_closing(|| self.overlay.read().admitted(blocks))?;
+            let closing = recording.as_ref().map(|_| self.closing.lock());
+            if let Some(recording) = recording {
+                recording.prepare(self)?;
+            }
+            let files = closing.as_ref().map(|_| self.core.files.write());
+            let writing = self.core.writing.lock();
+            if self.overlay.read().admitted(blocks)? {
+                return Ok(WriteGuards { closing, files, writing });
+            }
+            // Drain needs closing, so a capacity wait releases every publication lock, and the
+            // next attempt waits and prepares again.
+            drop((writing, files, closing));
+        }
+    }
+
+    /// Refuses `headers` unless the first extends the finalized head and each the one before it,
+    /// and unless none ends a file range while the one before it awaits closing.
+    fn successors<'header>(
+        &self,
+        headers: impl IntoIterator<Item = &'header Header>,
+    ) -> Result<(), StoreError> {
+        let published = self.core.published.load();
+        let Some(mut head) = published.published.finalized else {
+            return Err(StoreError::MissingHead);
+        };
+        let unclosed = close::unclosed(&published.read, self.chain.blocks_per_file())?;
+        for header in headers {
+            if head.0.checked_add(1) != Some(header.number) || head.1 != header.parent_hash {
+                return Err(StoreError::ParentMismatch { block: header.number });
+            }
+            if self.chain.is_file_range_end(header.number) && unclosed.is_some() {
+                return Err(StoreError::InvalidBlock { hash: header.hash() });
+            }
+            head = (header.number, header.hash());
+        }
+        Ok(())
+    }
+
+    /// Prepares catalogue facts, flushes, and installs the matching catalogue.
+    pub(crate) fn commit_flushed(
+        &self,
+        write: WriteTransaction,
+        next: Published,
+    ) -> Result<(), StoreError> {
+        self.core.publish(write, next, Durability::Flushed)
+    }
+
+    /// BABE's epochs and chain weight at `header`, as BABE's own state import resets them
+    /// (`babe/src/lib.rs:1384-1426`), derived from its verified state, which `state` reads, to
+    /// be written in the transaction that records `header` as the finalized head, with the
+    /// weight of the head before it removed. Nothing at a block BABE did not author or whose
+    /// post-state runtime does not declare `BabeApi`.
+    fn produced(
+        &self,
+        header: &Header,
+        state: impl FnOnce() -> Result<BlockTrie<FlatStorage>, StoreError>,
+    ) -> Result<Writes, StoreError> {
+        let babe = header.digest.logs().iter().any(|item| {
+            matches!(item, sp_runtime::DigestItem::PreRuntime(engine, _) if *engine == finality::record::BABE_ENGINE)
+        });
+        if !babe {
+            return Ok(Vec::new());
+        }
+        let previous = self.core.published.load().published.finalized.map(|(_, hash)| hash);
+        let state = state()?;
+        let selected = state.code(CallContext::Onchain)?;
+        let code = selected.code();
+        let babe_api = sp_crypto_hashing::blake2_64(b"BabeApi");
+        if !code.version().apis.iter().any(|(id, _)| *id == babe_api) {
+            return Ok(Vec::new());
+        }
+        // reason: the SDK's runtime API runs the selected code under the state's `:heappages`
+        // (`state-machine/src/backend.rs:434-439`, `client/service/src/client/call_executor.rs`).
+        let heap_pages = code::heap_pages(
+            state
+                .flat()
+                .get(None, sp_storage::well_known_keys::HEAP_PAGES)?
+                .as_ref()
+                .map(|value| value.bytes.as_slice()),
+        );
+        let hash = header.hash();
+        let epochs = finality::record::babe_epochs(
+            &header.parent_hash,
+            &hash,
+            header.number,
+            &self.call_babe(&state, code, heap_pages, "BabeApi_current_epoch")?,
+            &self.call_babe(&state, code, heap_pages, "BabeApi_next_epoch")?,
+        )?;
+        let mut writes = vec![
+            (
+                Vec::from(finality::record::BABE_EPOCH_CHANGES_VERSION),
+                Some(finality::record::BABE_EPOCH_CHANGES_CURRENT_VERSION.encode()),
+            ),
+            (Vec::from(finality::record::BABE_EPOCH_CHANGES), Some(epochs)),
+            (finality::record::babe_block_weight_key(&hash), Some(0_u32.encode())),
+        ];
+        writes.extend(
+            previous
+                .filter(|previous| *previous != hash)
+                .map(|previous| (finality::record::babe_block_weight_key(&previous), None)),
+        );
+        Ok(writes)
+    }
+
+    /// `method` of the runtime `code` run over `state`, under the heap `heap_pages` names.
+    fn call_babe(
+        &self,
+        state: &BlockTrie<FlatStorage>,
+        code: &runtime::Code,
+        heap_pages: Option<u64>,
+        method: &str,
+    ) -> Result<Vec<u8>, StoreError> {
+        let mut overlay = sp_state_machine::OverlayedChanges::default();
+        let mut ext = sp_state_machine::Ext::new(&mut overlay, state, None);
+        Ok(self
+            .chain()
+            .executor()
+            .call(
+                &mut ext,
+                &sp_core::traits::RuntimeCode {
+                    code_fetcher: &sp_core::traits::WrappedRuntimeCode(std::borrow::Cow::from(
+                        code.blob(),
+                    )),
+                    hash: Vec::from(code.hash()),
+                    heap_pages,
+                },
+                method,
+                &[],
+                CallContext::Onchain,
+            )
+            .0?)
+    }
+
+    fn commit_transaction(
+        &self,
+        write: WriteTransaction,
+        authorities: AuthoritySet,
+        finalized: &[&Finalized],
+        recorder: Recorder,
+        mut next: Published,
+    ) -> Result<Committed, StoreError> {
+        {
+            let mut numbers = write.open_table(KEY_LOOKUP)?;
+            let mut occurrences = write.open_table(crate::ethereum::OCCURRENCES)?;
+            for block in finalized {
+                crate::ethereum::record(&mut occurrences, block.header(), None)?;
+                let _ = numbers.insert(block.hash().0, block.header().number)?;
+                finality::record_signals(&write, block.header())?;
+            }
+        }
+        authorities.write(&write, recorder)?;
+        next.authorities = Arc::new(authorities);
+        self.core.commit(write, next, Durability::Flushed)
+    }
+
+    /// Captures the current native best head and registers for subsequent committed changes
+    /// under the same guard. The receiver reports lag if more than 16 updates are pending.
+    pub fn subscribe_best_heads(
+        &self,
+    ) -> ((u32, H256), tokio::sync::broadcast::Receiver<(u32, H256)>) {
+        let read = self.tree.read();
+        if let Some(sender) = read.best_head_sender() {
+            return (self.best_in(&read, &self.core.published.load()), sender.subscribe());
+        }
+        drop(read);
+        let mut tree = self.tree.write();
+        let head = self.best_in(&tree, &self.core.published.load());
+        (head, tree.subscribe_best_heads())
+    }
+
+    /// Installs a committed tree and publication together, while the caller holds writing.
+    fn install_tree(&self, update: crate::unfinalized::TreeUpdate, committed: Committed) {
+        let mut tree = self.tree.write();
+        let before = tree
+            .best_head_sender()
+            .filter(|sender| sender.receiver_count() != 0)
+            .map(|_| self.best_in(&tree, &self.core.published.load()));
+        let left = tree.apply(update);
+        let after = before.map(|_| self.best_in(&tree, &committed));
+        self.core.install(committed);
+        if let Some(after) = after
+            && before != Some(after)
+            && let Some(sender) = tree.best_head_sender()
+        {
+            // The last receiver can leave between the count check and the send.
+            let _ = sender.send(after).unwrap_or(0);
+        }
+        drop(tree);
+        crate::unfinalized::retire(left);
+    }
+
+    /// The next commit, or the closing worker's failure once it has failed: a waiter's loop
+    /// registers with this before it checks what it waits for, and returns the failure from either.
+    pub fn changed(&self) -> Result<Changed, StoreError> {
+        self.progress.changed()
+    }
+
+    /// Finishes a multi-block SDK input, including its successful prefix when a later block failed.
+    /// `count` is the original input length; singleton inputs add no completion flush.
+    /// The writer's existing unflushed flag makes this a no-op after finality or another flush.
+    /// May block on database I/O; a failure ends store progress with that same error.
+    pub fn finish_import_batch(&self, count: usize) -> Result<(), StoreError> {
+        if count <= 1 {
+            return Ok(());
+        }
+        let _writing_guard = self.core.writing.lock();
+        self.core.flush().map_err(|error| self.progress.fail(error))
+    }
+
+    fn write_state(
+        &self,
+        write: &WriteTransaction,
+        tables: StateTables<'_, '_>,
+        rows: impl Iterator<Item = Result<Row, StoreError>>,
+        finalized: &Finalized,
+        floor: Option<u32>,
+    ) -> Result<Proven, StoreError> {
+        let StateTables { blocks, bodies, resume, metadata } = tables;
+        if !resume.is_empty()? {
+            return Err(StoreError::UnexpectedState);
+        }
+        // reason: the state database is written first; a chain database holding no state names
+        // none of it, so whatever it holds is an interrupted import's, which this one replaces.
+        let stated = self.core.state.begin_write()?;
+        let _ = stated.delete_table(STATE)?;
+        let _ = stated.delete_table(CHILDREN)?;
+        let _ = stated.delete_table(counts::LIVE)?;
+        let _ = stated.delete_table(crate::nodes::branches::BRANCHES)?;
+        let result = {
+            let mut state = stated.open_table(STATE)?;
+            let mut children = stated.open_table(CHILDREN)?;
+            let mut live = stated.open_table(counts::LIVE)?;
+            import_rows(rows, finalized.header().number, &mut state, &mut children, &mut live)?;
+            let merkle = crate::nodes::bootstrap::write(&stated, &state, &children)?;
+            let header = finalized.header();
+            let _ = stated
+                .open_table(view::APPLIED)?
+                .insert((), (header.number, finalized.hash().0))?;
+            let _ = write.open_table(DRAINED)?.insert((), (header.number, 0))?;
+            {
+                let mut merkle_table = write.open_table(MERKLE)?;
+                for element in merkle.elements() {
+                    let _ = merkle_table.insert(element.key(), element.value())?;
+                }
+            }
+            let proven = crate::verify::roots(vec![(merkle, finalized.clone())])?;
+            code::history::record::<code::history::CodeHash>(
+                &mut write.open_table(code::history::IDENTITIES)?,
+                header.number,
+                proven.code_hash(header.number)?,
+            )?;
+            {
+                let heap_row = state.get(sp_storage::well_known_keys::HEAP_PAGES)?;
+                let heap_pages = match heap_row {
+                    Some(row) => {
+                        row.value().value.and_then(|stored| HeapPages::identity(stored.bytes))
+                    }
+                    None => None,
+                };
+                code::history::record::<HeapPages>(
+                    &mut write.open_table(HeapPages::TABLE)?,
+                    header.number,
+                    heap_pages,
+                )?;
+            }
+            crate::block::insert(
+                blocks,
+                bodies,
+                &finalized.hash(),
+                header,
+                None,
+                finalized
+                    .justification()
+                    .map(|proof| (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
+                crate::block::FINALIZED,
+            )?;
+            let _ = resume.insert(0, (header.number, finalized.hash().to_fixed_bytes()))?;
+            write.open_table(crate::execution::EXECUTED)?.retain(|_, _| false)?;
+            begin(metadata, header.number, floor)?;
+            proven
+        };
+        crate::sync::commit(stated, &self.core.state_writes)?;
+        Ok(result)
+    }
+
+    /// One observation of `operation`'s histogram, from now to the timer's drop, where the store
+    /// opened with a registry.
+    pub(crate) fn timer(&self, operation: fn(&Metrics) -> &Histogram) -> Option<HistogramTimer> {
+        self.metrics.as_ref().map(|metrics| operation(metrics).start_timer())
+    }
+
+    /// The histogram a state's reads observe, where the store opened with a registry.
+    pub(crate) fn reads(&self, block: fn(&Metrics) -> &Histogram) -> Option<Histogram> {
+        self.metrics.as_ref().map(|metrics| block(metrics).clone())
+    }
+
+    /// The finalized position of the publication readers read, so a reader can read its point. A
+    /// commit is in the database before its publication installs, and the database's head would
+    /// name a point no reader can read until then.
+    pub fn head(&self) -> Option<(u32, H256)> {
+        self.core.published.load().published.finalized
+    }
+
+    /// The selected authenticated header, or the current committed or received head.
+    pub fn finalized(
+        self: &Arc<Self>,
+        at: Option<&sp_runtime::generic::BlockId<shukuzo_core::block::Block>>,
+    ) -> Result<Option<Finalized>, StoreError> {
+        let files = self.core.files.read();
+        let published = self.core.published.load_full();
+        let finalized = published.published.finalized.map(|(number, _)| number);
+        let authorities = Arc::clone(&published.published.authorities);
+        let head = finalized.or_else(|| authorities.head().map(|head| head.header().number));
+        // reason: KEY_LOOKUP keeps every authenticated header, including closed blocks.
+        let number = match at {
+            None => head,
+            Some(sp_runtime::generic::BlockId::Number(number)) => Some(*number),
+            Some(sp_runtime::generic::BlockId::Hash(hash)) => {
+                let numbers = published.key_lookup()?;
+                let found = numbers.get(hash.0)?;
+                match found {
+                    Some(number) => Some(number.value()),
+                    None if numbers.is_empty()? => return Ok(None),
+                    None => return Err(StoreError::UnknownBlock { hash: *hash }),
+                }
+            }
+        };
+        let (Some(number), Some(head)) = (number, head) else { return Ok(None) };
+        availability::requested(&(number..=number), head)?;
+        if number == 0 {
+            return Finalized::retained(
+                self.chain().genesis(),
+                &self.chain().genesis_hash(),
+                None,
+                None,
+            )
+            .map(Some);
+        }
+        if let Some(header) = authorities.head().filter(|header| header.header().number == number) {
+            return Ok(Some(header.clone()));
+        }
+        // reason: the source borrows its identity from the catalogue, which outlives the
+        // publication released after this lookup.
+        let (catalogue, appended) =
+            (published.published.catalogue.clone(), published.published.appended);
+        let source = finality::capture(
+            &self.chain().genesis_hash(),
+            published.blocks()?,
+            &catalogue,
+            number,
+            finalized,
+        )?;
+        drop((published, files));
+        let header = source.map(|source| source.finalized(number, u64::from(appended))).transpose()?
+            .filter(|header| !matches!(at, Some(sp_runtime::generic::BlockId::Hash(hash)) if header.hash() != *hash));
+        let Some(header) = header else { return Err(missing(at, number)) };
+        Ok(Some(header))
+    }
+
+    /// The state at the current finalized head, for the node's own work.
+    pub fn state(&self) -> Result<BlockTrie<FlatStorage>, StoreError> {
+        let hold = Hold::Work(self.head_lease());
+        self.head_state(&self.core.published.load_full(), hold)
+    }
+
+    /// A lease at the current head's block, or at genesis before the first, below every block a
+    /// later head names, taken before any other guard; the caller loads the publication it reads
+    /// after this returns, whichever head that publication carries.
+    pub(crate) fn head_lease(&self) -> Lease {
+        let finalized = self.core.published.load().published.finalized;
+        let number = match finalized {
+            Some((number, _)) => number,
+            None => 0,
+        };
+        self.core.lease(number)
+    }
+
+    /// Recomputes each finalized transition after DRAINED and checks its header root before
+    /// installing its journal for the next transition to read. Recorded Merkle rows are unused.
+    fn derived(
+        &self,
+        published: &Published,
+        ordinal: u32,
+        blocks: &ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
+        changes: &ReadOnlyTable<crate::block::Key, Option<&'static [u8]>>,
+    ) -> Result<(GenerationQueue, MerkleValues), StoreError> {
+        let mut overlay = GenerationQueue::new(
+            Arc::clone(self.progress.committed()),
+            self.chain().blocks_per_file(),
+        );
+        overlay.next = ordinal;
+        let drained = published.drained;
+        let mut merkle = published.merkle.clone();
+        let Some((finalized, _)) = published.finalized else { return Ok((overlay, merkle)) };
+        let rows = changes
+            .range((
+                Bound::Excluded(crate::block::Key { number: drained, hash: [u8::MAX; HASH_LEN] }),
+                Bound::Included(crate::block::Key { number: finalized, hash: [u8::MAX; HASH_LEN] }),
+            ))?
+            .map(|row| self.changed_row(blocks, published, finalized, row));
+        let mut rows = rows.filter_map(Result::transpose);
+        let Some(first) = rows.next().transpose()? else { return Ok((overlay, merkle)) };
+        let parent = first.0.parent_hash;
+        let mut state = {
+            let mut base = published.clone();
+            base.finalized = Some((drained, parent));
+            base.generations = Arc::default();
+            // reason: the base reads the drained state the recovered publication's facts
+            // describe, so it derives none of them again.
+            let base = self.core.executing(base)?;
+            // reason: deriving roots runs no call, so recovery selects no code.
+            BlockTrie::new(
+                crate::state::FinalizedView {
+                    core: Arc::clone(&self.core),
+                    published: Arc::clone(&base),
+                    hold: None,
+                    at: Some(crate::block::Key { number: drained, hash: parent.0 }),
+                    root: merkle.root(),
+                    merkle: Some(merkle.clone()),
+                    code: None,
+                },
+                Arc::clone(&self.chain),
+                Arc::clone(&self.nodes),
+                Arc::clone(&self.runtimes),
+                self.reads(|metrics| &metrics.head),
+            )?
+        };
+        for row in iter::once(Ok(first)).chain(rows) {
+            let (header, row_changes) = row?;
+            let block = Materialized::reloaded(&state, header, &row_changes)?;
+            state = state.above(&[&block])?;
+            let next = merkle.apply(block.changes.merkle_delta(), |key, _| key.len() * 2)?;
+            let _ = overlay.admitted(1)?;
+            let (next_overlay, replacement) = overlay.prepare(&[block.overlay])?;
+            overlay.install(next_overlay, replacement);
+            merkle = next;
+        }
+        Ok((overlay, merkle))
+    }
+
+    /// The header and changes of one row of the changes table that the drain has not applied, or
+    /// none for a row that keeps no changes.
+    fn changed_row(
+        &self,
+        blocks: &ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
+        published: &Published,
+        finalized: u32,
+        row: ChangesEntry<'_>,
+    ) -> Result<Option<(Header, crate::changes::Changes)>, StoreError> {
+        let (key, stored) = row?;
+        let key = key.value();
+        let Some(bytes) = stored.value() else { return Ok(None) };
+        let (_, changes) = crate::changes::Changes::read(bytes)?;
+        // reason: an undrained finalized header is in its row or its closed block file.
+        let Some(finality::Row { header, proof: _, encoded: _ }) = finality::header(
+            self,
+            finality::HeaderTables { blocks, published },
+            key.number,
+            Some(finalized),
+        )?
+        .filter(|found| found.header.hash().0 == key.hash) else {
+            return Err(StoreError::MissingRecord);
+        };
+        Ok(Some((header, changes)))
+    }
+
+    /// The head state of `published`, under `hold`, which was taken before `published` loaded.
+    pub(crate) fn head_state(
+        &self,
+        published: &Arc<Committed>,
+        hold: Hold,
+    ) -> Result<BlockTrie<FlatStorage>, StoreError> {
+        let root = match published.published.finalized {
+            Some(at) => {
+                let Some(header) =
+                    blockchain::Read::owned(self).finalized_header(published, at.0, &at.1)?
+                else {
+                    return Err(StoreError::MissingRecord);
+                };
+                header.state_root
+            }
+            None => shukuzo_core::merkle::EMPTY_TRIE_ROOT,
+        };
+        BlockTrie::new(
+            crate::state::FinalizedView {
+                core: Arc::clone(&self.core),
+                published: Arc::clone(published),
+                hold: Some(hold),
+                at: published
+                    .published
+                    .finalized
+                    .map(|(number, hash)| crate::block::Key { number, hash: hash.0 }),
+                root,
+                merkle: Some(published.published.merkle.clone()),
+                code: None,
+            },
+            Arc::clone(&self.chain),
+            Arc::clone(&self.nodes),
+            Arc::clone(&self.runtimes),
+            self.reads(|metrics| &metrics.head),
+        )
+    }
+
+    /// Opens the state at an already captured finalized header through the same publication.
+    pub(crate) fn state_with_header(
+        &self,
+        published: &Arc<Committed>,
+        header: &Header,
+        hold: Hold,
+        reads: fn(&Metrics) -> &Histogram,
+    ) -> Result<BlockTrie<FlatStorage>, StoreError> {
+        self.state_with_hash(published, header, &header.hash(), hold, reads)
+    }
+
+    pub(crate) fn state_with_hash(
+        &self,
+        published: &Arc<Committed>,
+        header: &Header,
+        hash: &H256,
+        hold: Hold,
+        reads: fn(&Metrics) -> &Histogram,
+    ) -> Result<BlockTrie<FlatStorage>, StoreError> {
+        let merkle = if published.published.finalized == Some((header.number, *hash)) {
+            Some(published.published.merkle.clone())
+        } else {
+            None
+        };
+        BlockTrie::new(
+            crate::state::FinalizedView {
+                core: Arc::clone(&self.core),
+                published: Arc::clone(published),
+                hold: Some(hold),
+                at: Some(crate::block::Key { number: header.number, hash: hash.0 }),
+                root: header.state_root,
+                merkle,
+                code: None,
+            },
+            Arc::clone(&self.chain),
+            Arc::clone(&self.nodes),
+            Arc::clone(&self.runtimes),
+            self.reads(reads),
+        )
+    }
+
+    /// What `metadata` declares independent of any state, derived once per metadata identity;
+    /// `None` without a portable registry.
+    pub fn facts(
+        &self,
+        metadata: &runtime::Metadata,
+    ) -> Result<Option<Arc<runtime::Facts>>, StoreError> {
+        self.runtimes.facts(&metadata.identity(), || Ok(Some(metadata.clone())))
+    }
+
+    /// The extrinsic table `metadata` declares, derived once per metadata identity; `None`
+    /// without portable metadata, before V14.
+    pub fn extrinsic_table(
+        &self,
+        metadata: &runtime::Metadata,
+    ) -> Result<Option<Arc<shukuzo_core::extrinsic::table::Table>>, StoreError> {
+        self.runtimes.table(&metadata.identity(), || Ok(Some(metadata.clone())))
+    }
+
+    /// The schema `metadata` declares for `entry`, derived once per metadata identity; `None`
+    /// where the entry is undeclared.
+    pub fn storage(
+        &self,
+        metadata: &runtime::Metadata,
+        entry: &Entry,
+    ) -> Result<Option<Arc<schema::Storage>>, StoreError> {
+        self.runtimes.storage(&metadata.identity(), entry, || Ok(Some(metadata.clone())))
+    }
+
+    /// The index candidates `metadata` declares under this chain's index aliases, restricted
+    /// to `selected` when supplied. The returned charge follows the kept candidates.
+    pub fn indices(
+        &self,
+        metadata: &runtime::Metadata,
+        selected: Option<&BTreeSet<Entry>>,
+        query: Option<&Arc<shukuzo_core::memory::Budget>>,
+    ) -> Result<(Candidates, shukuzo_core::memory::Charge), StoreError> {
+        let mut charge = import::charge(query, 0)?;
+        let candidates = pruning::candidates(
+            &self.runtimes,
+            metadata,
+            self.chain().extension(),
+            selected,
+            &mut charge,
+        )?;
+        Ok((candidates, charge))
+    }
+
+    /// Import callers hold the write side; commit, bootstrap and closing never take it, as the
+    /// SDK Backend contract requires, and neither do readers and the other writers of files.
+    pub fn import_lock(&self) -> &RwLock<()> {
+        &self.import_lock
+    }
+
+    /// The configured pruning of state and history.
+    pub fn pruning(&self) -> &Pruning {
+        &self.core.pruning
+    }
+
+    /// How the store makes its files durable, as it was opened with; the node's own files
+    /// beside it synchronize through it too.
+    pub fn sync(&self) -> crate::sync::Synchronize {
+        self.core.writes.sync
+    }
+
+    /// The chain inputs the store was opened with.
+    pub fn chain(&self) -> &Arc<Chain> {
+        &self.chain
+    }
+
+    /// The state the store's readers and writers share.
+    pub(crate) const fn core(&self) -> &Arc<Core> {
+        &self.core
+    }
+
+    /// The closing slot, holding the last finalized head whose drain work was probed.
+    pub(crate) const fn closing(&self) -> &Mutex<Option<(u32, H256)>> {
+        &self.closing
+    }
+
+    /// The writer's generation builder.
+    pub(crate) const fn overlay(&self) -> &RwLock<GenerationQueue> {
+        &self.overlay
+    }
+
+    /// The blocks imported above the finalized head and the pins the SDK client counts.
+    pub(crate) const fn tree(&self) -> &RwLock<Tree> {
+        &self.tree
+    }
+
+    /// Each commit and the store's end.
+    pub(crate) const fn progress(&self) -> &Arc<progress::Progress> {
+        &self.progress
+    }
+
+    /// The pool closings write their files on.
+    pub(crate) const fn closing_pool(&self) -> &Arc<ThreadPool> {
+        &self.closing_pool
+    }
+
+    /// The node cache.
+    pub(crate) const fn nodes(&self) -> &Arc<SharedCache> {
+        &self.nodes
+    }
+
+    /// The runtime cache.
+    pub(crate) const fn runtimes(&self) -> &Arc<runtime::Cache> {
+        &self.runtimes
+    }
+
+    /// The lowest block a pin holds.
+    pub(crate) fn lowest_pin(&self) -> u64 {
+        // reason: the pin floor is stored with Release when the SDK pin moves, so this load sees
+        // the pin that was published with it.
+        self.lowest_pin.load(Ordering::Acquire)
+    }
+
+    /// The check that validates executed ranges, where one is set.
+    pub(crate) const fn validation(
+        &self,
+    ) -> &arc_swap::ArcSwapOption<crate::execution::validation::Check> {
+        &self.validation
+    }
+
+    /// A scratch directory under the store's `pending` directory, which the process holding the
+    /// store's lock empties at open, so one a killed process leaves goes with the next open.
+    pub fn pending(&self) -> Result<tempfile::TempDir, StoreError> {
+        let pending = self.core.directory.join("pending");
+        fs::create_dir_all(&pending).map_err(StoreError::Create)?;
+        tempfile::tempdir_in(pending).map_err(StoreError::Create)
+    }
+
+    /// Captures kept block sources without reading file payloads.
+    pub fn blocks(
+        self: &Arc<Self>,
+        head: &Finalized,
+        blocks: RangeInclusive<u32>,
+        query: Option<&Arc<shukuzo_core::memory::Budget>>,
+    ) -> Result<import::Blocks, StoreError> {
+        availability::requested(&blocks, head.header().number)?;
+        let lease = Hold::Read(self.core.lease(*blocks.start()));
+        let files = self.core.files.read();
+        let published = self.core.published.load_full();
+        let mut captured =
+            import::blocks::capture_view(self, head, blocks, &published, lease, query)?;
+        drop(files);
+        captured.prepare_bodies()?;
+        captured.head(published.blocks()?, &published)?;
+        Ok(captured)
+    }
+
+    /// Captures authenticated code-history facts without compiling code.
+    pub fn code_history(
+        self: &Arc<Self>,
+        head: &Finalized,
+        states: RangeInclusive<u32>,
+        context: CallContext,
+        query: Option<&Arc<shukuzo_core::memory::Budget>>,
+    ) -> Result<code::Capture, StoreError> {
+        code::capture(self, head, states, context, query)?.check(self)
+    }
+
+    /// Captures availability and reconstruction files for the requested inputs.
+    /// Explicit entry inputs keep their union and dependencies; other entry reads refuse availability.
+    /// All-entry inputs keep every entry. Named Index inputs also keep their runtime inputs.
+    pub fn history(
+        self: &Arc<Self>,
+        head: &Finalized,
+        inputs: &[import::Requested],
+        query: Option<&Arc<shukuzo_core::memory::Budget>>,
+    ) -> Result<import::History, StoreError> {
+        import::history::capture(self, head, inputs, query)
+    }
+
+    /// The proof a point read of `entry` at `block` takes, refused where the store keeps no
+    /// state at `block` through `head`.
+    pub fn require_point(
+        &self,
+        head: &Finalized,
+        entry: &Entry,
+        block: u32,
+    ) -> Result<availability::Sources, StoreError> {
+        availability::sources(self, entry, block, head.header().number)
+    }
+
+    /// The store's import head (`IMPORT_HEAD`): the finalized head its own import set last, the
+    /// block whose state it imported or the last block an archive import committed; none before
+    /// either. SDK finality moves the finalized head past it.
+    pub fn import_head(&self) -> Result<Option<u32>, StoreError> {
+        metadata_row(self.core.published.load().metadata()?, IMPORT_HEAD)
+    }
+
+    /// Drops the held blocks the archive import staged, leaf by leaf back to the finalized head,
+    /// and returns how many it dropped: no SDK verifier imported them, so no SDK consensus state
+    /// covers them, and the live node continues the chain without them, fetching them again from
+    /// peers. Blocks the live node imported stay, with the consensus state the SDK wrote for them,
+    /// and a held hard fork declaring another set is crossed.
+    pub fn continue_live(&self) -> Result<u32, StoreError> {
+        let _import_guard = self.import_lock.write();
+        let mut dropped = 0;
+        loop {
+            let read = self.core.db.begin_read()?;
+            let staged_rows = read.open_table(crate::unfinalized::STAGED)?;
+            let mut staged = Vec::new();
+            for row in staged_rows.iter()? {
+                staged.push(H256::from(row?.0.value().1));
+            }
+            if staged.is_empty() {
+                break;
+            }
+            let mut removed = false;
+            for hash in staged {
+                let Some(update) = self.tree.read().remove_staged(&hash) else { continue };
+                self.write_held(&[], None, |_, _| Ok(update))?;
+                dropped += 1;
+                removed = true;
+            }
+            if !removed {
+                return Err(StoreError::RecordMismatch);
+            }
+        }
+        // reason: a stop between a hard fork's import and its crossing leaves it held; GRANDPA
+        // reads the declared set only once the store has crossed it.
+        self.cross()?;
+        Ok(dropped)
+    }
+
+    /// The GRANDPA authority set at the current finalized head.
+    pub fn authority_set(&self) -> AuthoritySet {
+        (*self.core.published.load().published.authorities).clone()
+    }
+
+    /// Folds the encoded fragments the SDK verified, retaining their justification bytes.
+    /// `set_id` is the trusted starting set supplied to that verification. Each fragment's
+    /// authenticated signing set must also be the set the store's finality fold requires.
+    /// A refused proof leaves the fold of earlier proofs unchanged.
+    pub fn warp_encoded(
+        &self,
+        fragments: finality::WarpSyncProof<'_>,
+        mut set_id: u64,
+    ) -> Result<(), StoreError> {
+        self.warp_with(fragments.map(decode_fragment), |authorities, header, proof| {
+            let hash = header.hash();
+            if let Some(fork) = self
+                .chain()
+                .extension()
+                .hard_forks()
+                .iter()
+                .find(|fork| fork.block == (hash, header.number))
+            {
+                set_id = fork.set_id;
+            }
+            let finalized = authorities.advance_warp(header, proof, set_id)?;
+            if finality::schedules(header) {
+                let Some(following) = set_id.checked_add(1) else {
+                    return Err(StoreError::AuthoritySetOverflow);
+                };
+                set_id = following;
+            }
+            Ok(finalized)
+        })
+    }
+
+    fn warp_with<Proof: AsRef<[u8]>>(
+        &self,
+        mut fragments: impl Iterator<Item = Result<(Header, Proof), StoreError>>,
+        mut advance: impl FnMut(
+            &mut AuthoritySet,
+            &Header,
+            &[u8],
+        ) -> Result<Option<Finalized>, StoreError>,
+    ) -> Result<(), StoreError> {
+        let Some(first) = fragments.next().transpose()? else { return Ok(()) };
+        let mut warp = self.warp.lock();
+        let mut authorities = match &*warp {
+            Some(warped) => warped.authorities.clone(),
+            None => {
+                let forks = self.chain().extension().hard_forks();
+                match forks.iter().position(|fork| fork.block == (first.0.hash(), first.0.number)) {
+                    Some(at) => AuthoritySet::new(
+                        forks.get(at..).expect("a found fork lies within the forks"),
+                    )?,
+                    None if self.chain().first_hard_fork().1 == 0 => {
+                        // SDK proofs without a later checkpoint begin with the first enactment,
+                        // or the target, rather than repeating the genesis request's root.
+                        let mut authorities = AuthoritySet::new(forks)?;
+                        let _ =
+                            authorities.advance(slice::from_ref(self.chain().genesis()), None)?;
+                        authorities
+                    }
+                    None => {
+                        return Err(StoreError::InvalidProof);
+                    }
+                }
+            }
+        };
+        let (mut blocks, mut changes) = (Vec::new(), Vec::new());
+        for fragment in iter::once(Ok(first)).chain(fragments) {
+            let (header, proof) = fragment?;
+            let (finalized, change) =
+                finality::enacted(&mut authorities, header.number, |authorities| {
+                    advance(authorities, &header, proof.as_ref())
+                })?;
+            // reason: genesis is the chain input's, which backfill keeps once it reaches block 1.
+            blocks.extend(finalized.filter(|finalized| finalized.header().number != 0));
+            changes.extend(change);
+        }
+        match &mut *warp {
+            Some(held) => {
+                held.history.blocks.append(&mut blocks);
+                held.history.changes.append(&mut changes);
+                held.authorities = authorities;
+            }
+            None => *warp = Some(Warped { authorities, history: WarpHistory { blocks, changes } }),
+        }
+        Ok(())
+    }
+
+    /// Ends this store's progress: `End::Failed` when a worker the node cannot run without
+    /// stopped with its error (closing, which this store's commits wait on, and each task whose
+    /// end stops the node, the informant and Flight SQL among them), `End::Stopping` before an
+    /// orderly stop cancels them. Every wait on this store then returns the end, and the node's
+    /// stop names the same value. Returns the end in effect: `End`'s transitions keep a first
+    /// failure, and keep an orderly stop against another worker's failure, which is its fallout.
+    pub fn end(&self, end: End) -> End {
+        self.progress.end(end)
+    }
+
+    /// The end `end` set, once set.
+    pub fn ended(&self) -> Option<End> {
+        self.progress.ended()
+    }
+
+    /// Closes bootstrap snapshots before draining, then drains through the end of the complete
+    /// history range awaiting closing and records it. The caller takes the closing slot and the
+    /// work runs on the closing pool, whose width bounds it and whose threads name it.
+    pub fn close(&self) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+        let _ = self.core.fault(Site::Slot);
+        let mut closing = self.closing.lock();
+        // reason: every other user of the closing pool takes the slot before it enters the pool,
+        // so no pool thread waits for the slot held here while this work waits for a pool thread.
+        let closed = self
+            .closing_pool
+            .install(|| -> Result<_, StoreError> {
+                let _ = self.core.fault(Site::Close);
+                let head = self.core.published.load().published.finalized;
+                let bootstrap = matches!(
+                    close::boundary(&self.core.db.begin_read()?, self.chain.blocks_per_file())?,
+                    Some(file::Range::Snapshot(_))
+                );
+                if !bootstrap && *closing != head {
+                    // reason: a state below the drained state reconstructs each item from a snapshot,
+                    // which an item first written within the range awaiting closing has only once its
+                    // closing writes it from the range's last block; generations end at file range
+                    // ends, so the drain stops there until that range closes.
+                    let end =
+                        close::unclosed(&self.core.db.begin_read()?, self.chain.blocks_per_file())?
+                            .map(|range| *range.end())
+                            .or_else(|| head.map(|(number, _)| number));
+                    while self.drain(&closing, end)? {}
+                    *closing = head;
+                }
+                let closed = close::close(self, &self.closing_pool)?;
+                if closed.is_some() && self.overlay.read().frozen().is_some() {
+                    *closing = None;
+                }
+                if let Some(file::Range::Changes(blocks)) = &closed {
+                    let end = *blocks.end();
+                    let first = self
+                        .window()
+                        .floor()
+                        .max(end / self.chain.blocks_per_file() * self.chain.blocks_per_file());
+                    if first <= end && close::gap::blocks(self, first..=end)? {
+                        close::gap::bodies(self, first..=end)?;
+                    }
+                }
+                if closed.is_some() {
+                    self.core.release_unused()?;
+                }
+                let files = self.core.files.write();
+                prune::retired(self, &files)?;
+                Ok(closed)
+            })
+            // reason: commits wait on closing, so its failure is the store's own end, also during
+            // an orderly stop.
+            .map_err(|error| self.progress.fail(error))?;
+        drop(closing);
+        if closed.is_some() {
+            self.progress.notify();
+        }
+        Ok(closed.map(|range| range.blocks()))
+    }
+
+    /// The first block whose state the store keeps in full, where it keeps one.
+    pub fn first_complete_block(&self) -> Option<u32> {
+        self.core.published.load().published.complete
+    }
+
+    /// The close of this store's database, after its last owner, this store or a capture of it,
+    /// drops.
+    pub fn closed(&self) -> Closed {
+        self.core.closed.signal.clone()
+    }
+
+    /// The complete file range awaiting closing; the commit of the block ending the next file
+    /// range waits for it to close.
+    pub fn unclosed(&self) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+        close::unclosed(&self.core.db.begin_read()?, self.chain.blocks_per_file())
+    }
+
+    /// Bytes held by the database and its referenced immutable files.
+    pub fn bytes(&self) -> Result<u64, StoreError> {
+        let published = self.core.published.load_full();
+        let mut counted = BTreeSet::new();
+        let mut bytes = fs::metadata(self.core.directory.join("store.redb"))
+            .map_err(StoreError::Inspect)?
+            .len();
+        for (_, record) in &published.published.catalogue {
+            if !counted.insert(record.record().file.hash()) {
+                continue;
+            }
+            let Some(total) = bytes.checked_add(record.record().file.bytes()) else {
+                return Err(StoreError::SizeOverflow);
+            };
+            bytes = total;
+        }
+        Ok(bytes)
+    }
+
+    /// The current publication's catalogue revision, which every change to the files or the
+    /// history they record advances; a non-blocking load.
+    pub fn revision(&self) -> u64 {
+        self.core.published.load().published.revision
+    }
+
+    /// The first history point recorded by bootstrap or state import.
+    /// No code this store keeps types an earlier post-state.
+    pub fn first_history_point(&self) -> Result<u32, StoreError> {
+        let published = self.core.published.load();
+        metadata_row(published.metadata()?, FIRST)?.ok_or(StoreError::MissingHead)
+    }
+
+    /// Recovers a pinned changes proof from the imported files.
+    pub fn changes(self: &Arc<Self>, kind: &Kind, from: u32) -> Result<Changes, StoreError> {
+        let held = {
+            let _files_guard = self.core.files.read();
+            import::held(self, kind, from)?
+        };
+        Changes::open(held)
+    }
+
+    /// Ensures complete local Index sources for this query before returning a lookup input.
+    pub fn prepare_index(
+        self: &Arc<Self>,
+        history: Arc<import::History>,
+        entry: Entry,
+        blocks: RangeInclusive<u32>,
+        budget: &Arc<shukuzo_core::memory::Budget>,
+        active: &dyn Fn() -> bool,
+    ) -> Result<import::Index, StoreError> {
+        import::index::prepare::prepare(self, history, entry, blocks, budget, active)
+    }
+
+    /// Removes unpinned files outside pruning, committing each reference before unlinking, and
+    /// returns the pruning window's first block. A catalogue changing during both selections
+    /// returns `None`, pruning nothing and releasing closing; the next closing prunes again.
+    pub fn prune(&self) -> Result<Option<u32>, StoreError> {
+        let _closing_guard = self.closing.lock();
+        let Some(start) = prune::prune(self)? else { return Ok(None) };
+        close::gap::prune(self, start).map(|()| Some(start))
+    }
+
+    /// Closes every committed snapshot and complete file range awaiting closing. Calls `begin`
+    /// before each attempt and `closed` after a successful closing, before pruning. Closing takes
+    /// no import lock, so commits and readers can continue through its file I/O.
+    pub fn close_each<Begun, Begin: FnMut() -> Begun, Report: FnMut(Begun, RangeInclusive<u32>)>(
+        &self,
+        mut begin: Begin,
+        mut closed: Report,
+    ) -> Result<(), StoreError> {
+        loop {
+            let begun = begin();
+            let Some(blocks) = self.close()? else { return Ok(()) };
+            closed(begun, blocks);
+            let _ = self.prune()?;
+        }
+    }
+}
+
+pub(crate) mod backend;
+pub(crate) mod blockchain;
+pub(crate) mod gap;
+mod progress;
+pub use progress::{Cause, Changed, End};
+
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod testing;
+#[cfg(test)]
+pub(crate) mod tests;

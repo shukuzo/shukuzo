@@ -1,0 +1,100 @@
+use crate::block::BLOCKS;
+use crate::close::extrinsics::rows;
+use parity_scale_codec::Encode as _;
+use redb::ReadableDatabase as _;
+use sp_runtime::OpaqueExtrinsic;
+use sp_storage::StateVersion;
+
+#[test]
+fn raw_bodies_copy_each_body_row_with_its_version_tag() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let database = redb::Database::create(directory.path().join("body.redb")).unwrap();
+    let body = [vec![7_u8], vec![9_u8; 64]]
+        .map(|bytes| OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap());
+    let transaction = database.begin_write().unwrap();
+    {
+        let mut table = transaction.open_table(BLOCKS).unwrap();
+        for (number, version, body) in [
+            (1, StateVersion::V0, body.as_slice()),
+            (2, StateVersion::V1, body.as_slice()),
+            (3, StateVersion::V1, &[]),
+        ] {
+            let header = shukuzo_core::block::Header {
+                number,
+                parent_hash: Default::default(),
+                state_root: Default::default(),
+                extrinsics_root: Default::default(),
+                digest: Default::default(),
+            };
+            crate::block::insert(
+                &mut table,
+                &mut transaction.open_table(crate::block::BODIES).unwrap(),
+                &sp_core::H256::zero(),
+                &header,
+                Some(&(version, body.encode().as_slice())),
+                [],
+                0,
+            )
+            .unwrap();
+        }
+    }
+    transaction.commit().unwrap();
+    let read = database.begin_read().unwrap();
+    let blocks = read.open_table(BLOCKS).unwrap();
+    let bodies = read.open_table(crate::block::BODIES).unwrap();
+    let first: Vec<_> =
+        rows(&blocks, &bodies, 1..=3, 3, &[], 1024).unwrap().collect::<Result<_, _>>().unwrap();
+    let replay: Vec<_> =
+        rows(&blocks, &bodies, 1..=3, 3, &[], 1024).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(first, replay);
+    let written: Vec<_> =
+        first.iter().map(|row| (row.key().to_vec(), row.block, row.payload().to_vec())).collect();
+    let encoded = body.to_vec().encode();
+    assert_eq!(
+        written,
+        [
+            (1_u32, 1_u8, encoded.clone()),
+            (2, 2, encoded),
+            (3, 2, Vec::<OpaqueExtrinsic>::new().encode()),
+        ]
+        .map(|(number, tag, body)| {
+            (number.to_be_bytes().to_vec(), number, [vec![tag], body].concat())
+        })
+    );
+    let error = rows(&blocks, &bodies, 2..=2, 3, &[], 1).unwrap().next().unwrap().unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
+}
+
+/// A header-only row's body comes from a closed body file; with none, the closing is refused.
+#[test]
+fn header_only_rows_need_a_closed_body_source() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let database = redb::Database::create(directory.path().join("body.redb")).unwrap();
+    let transaction = database.begin_write().unwrap();
+    {
+        let mut table = transaction.open_table(BLOCKS).unwrap();
+        let header = shukuzo_core::block::Header {
+            number: 1,
+            parent_hash: Default::default(),
+            state_root: Default::default(),
+            extrinsics_root: Default::default(),
+            digest: Default::default(),
+        };
+        crate::block::insert(
+            &mut table,
+            &mut transaction.open_table(crate::block::BODIES).unwrap(),
+            &sp_core::H256::zero(),
+            &header,
+            None,
+            [],
+            0,
+        )
+        .unwrap();
+    }
+    transaction.commit().unwrap();
+    let read = database.begin_read().unwrap();
+    let blocks = read.open_table(BLOCKS).unwrap();
+    let bodies = read.open_table(crate::block::BODIES).unwrap();
+    let error = rows(&blocks, &bodies, 1..=1, 1, &[], 1024).unwrap().next().unwrap().unwrap_err();
+    assert!(matches!(error, crate::StoreError::MissingRecord), "{error:?}");
+}

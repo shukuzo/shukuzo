@@ -1,0 +1,222 @@
+use std::io;
+
+use sp_core::H256;
+
+use crate::{ErrorKind, StoreError};
+
+#[test]
+fn core_trie_cause_survives_store_conversion() {
+    let key = vec![0, 128, 255];
+    let key_pointer = key.as_ptr();
+    let core = shukuzo_core::merkle::MerkleError::from(sp_trie::Error::<H256>::InvalidRecording(
+        key, true,
+    ));
+    let error = StoreError::from(core);
+    assert_eq!(error.kind(), ErrorKind::Source);
+    assert!(error.file().is_none());
+    assert!(core::error::Error::source(&error).unwrap().is::<shukuzo_core::merkle::MerkleError>());
+    let StoreError::InvalidMerkle(shukuzo_core::merkle::MerkleError::Decode(
+        sp_trie::Error::InvalidRecording(key, true),
+    )) = &error
+    else {
+        panic!("store changed native cause: {error:?}");
+    };
+    assert_eq!(key.as_ptr(), key_pointer);
+    assert_eq!(key, &[0, 128, 255]);
+}
+
+/// The SDK's blockchain backend errors, its database's among them, are the store's own backend
+/// failures, so a caller sees a storage fault as one and not as bad input from a peer; every
+/// other SDK blockchain error, a bad justification among them, stays a source failure.
+#[test]
+fn sdk_backend_errors_are_backend_failures() {
+    for backend in [
+        sp_blockchain::Error::Backend("backend".into()),
+        sp_blockchain::Error::DatabaseError(sp_database::error::DatabaseError(Box::new(
+            io::Error::other("database"),
+        ))),
+        sp_blockchain::Error::StateDatabase("state database".into()),
+    ] {
+        let shown = backend.to_string();
+        assert_eq!(StoreError::from(backend).kind(), ErrorKind::Backend, "{shown}");
+    }
+    let justification = sp_blockchain::Error::BadJustification("justification".into());
+    assert_eq!(StoreError::from(justification).kind(), ErrorKind::Source);
+}
+
+fn kept_file() -> crate::File {
+    crate::File::import(&mut b"kept".as_slice()).unwrap()
+}
+
+/// Every variant fits 48 bytes, the one naming a kept file and those naming a block hash among
+/// them.
+#[test]
+fn store_error_stays_within_48_bytes() {
+    assert!(size_of::<StoreError>() <= 48, "StoreError takes {} bytes", size_of::<StoreError>());
+}
+
+/// The foreign errors the enum boxes are the ones over 48 bytes, and it holds the others by
+/// value.
+#[test]
+fn only_foreign_errors_over_48_bytes_are_boxed() {
+    for (name, size) in [
+        ("redb::Error", size_of::<redb::Error>()),
+        ("redb::TableError", size_of::<redb::TableError>()),
+        ("sp_blockchain::Error", size_of::<sp_blockchain::Error>()),
+        ("sc_executor::error::Error", size_of::<sc_executor::error::Error>()),
+        ("StorageInfoError", size_of::<frame_decode::storage::StorageInfoError<'static>>()),
+    ] {
+        assert!(size > 48, "{name} takes {size} bytes and is boxed");
+    }
+    for (name, size) in [
+        ("redb::StorageError", size_of::<redb::StorageError>()),
+        ("redb::TransactionError", size_of::<redb::TransactionError>()),
+        ("redb::CommitError", size_of::<redb::CommitError>()),
+        ("redb::DatabaseError", size_of::<redb::DatabaseError>()),
+        ("ArrowError", size_of::<arrow::error::ArrowError>()),
+        ("WasmError", size_of::<sc_executor::error::WasmError>()),
+        ("sp_maybe_compressed_blob::Error", size_of::<sp_maybe_compressed_blob::Error>()),
+        ("PrometheusError", size_of::<substrate_prometheus_endpoint::PrometheusError>()),
+        ("parity_scale_codec::Error", size_of::<parity_scale_codec::Error>()),
+        ("serde_json::Error", size_of::<serde_json::Error>()),
+        ("io::Error", size_of::<io::Error>()),
+    ] {
+        assert!(size <= 48, "{name} takes {size} bytes and is held by value");
+    }
+}
+
+/// A message is a clause built from the payload, and never repeats the wrapped error's text,
+/// which the report adds once from `source()`.
+#[test]
+fn messages_name_the_payload_and_not_the_cause() {
+    assert_eq!(
+        StoreError::MissingHistory { block: 7 }.to_string(),
+        "no history is kept at block 7"
+    );
+    let found = H256::repeat_byte(1);
+    assert_eq!(
+        StoreError::StateRootMismatch { block: 3, found }.to_string(),
+        format!("state root at block 3 is {found:?}, another than its header's")
+    );
+    assert_eq!(
+        StoreError::UnsupportedVersion { found: None }.to_string(),
+        "the database records no store version; keep it and sync or import into a new base path"
+    );
+    assert_eq!(
+        StoreError::MistypedEntry { name: String::from("aux") }.to_string(),
+        "the store holds aux with another type than its format declares; keep it and sync or import into a new base path"
+    );
+    assert_eq!(
+        StoreError::UnexpectedEntry { name: String::from("rebuild") }.to_string(),
+        "the store holds rebuild, which its format does not declare; keep it and sync or import into a new base path"
+    );
+    assert_eq!(
+        StoreError::UnsupportedDerivedTable { name: String::from("code/0") }.to_string(),
+        "derived table code/0 is another version than the one this binary keeps; keep it and sync or import into a new base path"
+    );
+    assert_eq!(
+        StoreError::UnsupportedFlatRevision { found: Some(0) }.to_string(),
+        "flat row derivation version 0 is unsupported; keep it and sync or import into a new base path"
+    );
+    assert_eq!(
+        StoreError::UnsupportedVersion { found: Some(crate::format::STORE + 1) }.to_string(),
+        format!(
+            "store version {} is newer than version {}, the only one this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it",
+            crate::format::STORE + 1,
+            crate::format::STORE
+        )
+    );
+    assert_eq!(
+        StoreError::UnsupportedVersion { found: Some(0) }.to_string(),
+        format!(
+            "store version 0 is older than version {}, the only one this binary opens; keep it and sync or import into a new base path",
+            crate::format::STORE
+        )
+    );
+    assert_eq!(
+        StoreError::StoreClosed { cause: crate::Cause::Interrupt }.to_string(),
+        "the node is stopping: interrupt"
+    );
+    let read = StoreError::Read(io::Error::other("disk"));
+    assert_eq!(read.to_string(), "file read failed");
+    assert_eq!(shukuzo_core::error::report(&read), "file read failed: disk");
+}
+
+/// Each class callers act on: the store's own variants by their condition, and the wrapping
+/// variants by their inner error.
+#[test]
+fn kind_classifies_each_failure() {
+    for (error, kind) in [
+        (StoreError::MissingHeader { block: 1 }, ErrorKind::Unavailable),
+        (StoreError::QueryClosed, ErrorKind::Request),
+        (StoreError::InvalidProof, ErrorKind::Source),
+        (StoreError::OutOfMemory, ErrorKind::Exhausted),
+        (StoreError::MalformedFile { file: kept_file() }, ErrorKind::Backend),
+        (StoreError::StoreClosed { cause: crate::Cause::Terminate }, ErrorKind::Ended),
+        (StoreError::AuthoritySetExpired { block: 2, set: 7 }, ErrorKind::Ended),
+        (
+            StoreError::from(shukuzo_core::decode::DecodeError::InsufficientMemory {
+                requested: 8,
+            }),
+            ErrorKind::Exhausted,
+        ),
+        (
+            StoreError::from(arrow::error::ArrowError::MemoryError("arrays".into())),
+            ErrorKind::Exhausted,
+        ),
+        (
+            StoreError::from(arrow::error::ArrowError::ComputeError("arrays".into())),
+            ErrorKind::Source,
+        ),
+        (StoreError::from(sp_blockchain::Error::Backend("backend".into())), ErrorKind::Backend),
+        (
+            StoreError::from(sp_blockchain::Error::BadJustification("justification".into())),
+            ErrorKind::Source,
+        ),
+    ] {
+        let shown = error.to_string();
+        assert_eq!(error.kind(), kind, "{shown}");
+    }
+}
+
+/// Only the variants that name a kept file return it.
+#[test]
+fn file_names_the_kept_file_of_its_variants() {
+    let file = kept_file();
+    assert_eq!(StoreError::MalformedFile { file }.file(), Some(file));
+    assert_eq!(StoreError::MissingFile { file }.file(), Some(file));
+    assert_eq!(StoreError::FileLengthMismatch { file }.file(), Some(file));
+    assert_eq!(StoreError::MissingHistory { block: 1 }.file(), None);
+}
+
+/// A wrapping variant returns its inner error as its source, and a variant of the store's own
+/// condition returns none.
+#[test]
+fn source_returns_the_wrapped_error() {
+    let read = StoreError::Read(io::Error::other("disk"));
+    assert!(core::error::Error::source(&read).unwrap().is::<io::Error>());
+    let merkle = StoreError::from(shukuzo_core::merkle::MerkleError::DuplicateKey);
+    assert!(core::error::Error::source(&merkle).unwrap().is::<shukuzo_core::merkle::MerkleError>());
+    assert!(core::error::Error::source(&StoreError::InvalidRange).is_none());
+}
+
+/// A store failure reaches the SDK as a backend error that renders its cause chain.
+#[test]
+fn sdk_errors_render_the_store_failure() {
+    let sdk = sp_blockchain::Error::from(StoreError::Read(io::Error::other("disk")));
+    let sp_blockchain::Error::Backend(message) = sdk else {
+        panic!("a store failure reaches the SDK as a backend error");
+    };
+    assert_eq!(message, "file read failed: disk");
+}
+
+/// A blockchain error the store holds reaches the SDK as it was raised, its variant and its text.
+#[test]
+fn sdk_errors_the_store_holds_return_unchanged() {
+    let unknown = sp_blockchain::Error::UnknownBlock(String::from("State already discarded"));
+    let sdk = sp_blockchain::Error::from(StoreError::from(unknown));
+    let sp_blockchain::Error::UnknownBlock(message) = sdk else {
+        panic!("a held blockchain error keeps its variant");
+    };
+    assert_eq!(message, "State already discarded");
+}

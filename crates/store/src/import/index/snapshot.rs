@@ -1,0 +1,1720 @@
+use core::cmp::Ordering;
+use core::fmt::Write as _;
+use core::iter;
+use core::num::NonZero;
+use core::ops::RangeInclusive;
+use std::collections::{BTreeSet, BinaryHeap};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write as _};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use either::Either;
+use parity_scale_codec::{Compact, Decode as _};
+use shukuzo_core::merkle::Entry;
+
+use crate::file::raw;
+use crate::{Store, StoreError};
+use shukuzo_core::memory::{Budget, Charge};
+
+const IO_BUFFER: usize = 8 << 10;
+/// Bytes that open a run term: the key length, the block and the presence flag.
+const TERM_HEADER_BYTES: usize = 2 * size_of::<u32>() + size_of::<u8>();
+const RUN_NAME_BYTES: usize = "terms-".len() + decimal_digits(usize::MAX) + ".run".len();
+
+const DECIMAL_BASE: usize = 10;
+
+const fn decimal_digits(mut value: usize) -> usize {
+    let mut digits = 1;
+    while value >= DECIMAL_BASE {
+        value /= DECIMAL_BASE;
+        digits += 1;
+    }
+    digits
+}
+
+pub(crate) struct Run {
+    path: PathBuf,
+    level: usize,
+    _charge: Charge,
+}
+
+const _: () = assert!(
+    size_of::<Run>() == size_of::<PathBuf>() + size_of::<usize>() + size_of::<Charge>(),
+    "a run is its path, level and charge, with no padding",
+);
+
+pub(crate) struct Cursor {
+    pin: crate::pin::Pin<'static>,
+    blocks: RangeInclusive<u32>,
+    allowance: usize,
+    _charge: Charge,
+}
+
+impl Cursor {
+    pub(crate) fn new(
+        pin: crate::pin::Pin<'static>,
+        blocks: RangeInclusive<u32>,
+        budget: Option<&Arc<Budget>>,
+    ) -> Result<(Self, usize), StoreError> {
+        let charge = crate::import::charge(budget, size_of::<Self>())?;
+        let (allowance, maximum) = Self::allowance(&pin, budget)?;
+        Ok((Self { pin, blocks, allowance, _charge: charge }, maximum))
+    }
+
+    /// The page allowance of a cursor over `pin` and the file's largest row. A key-order page
+    /// holds the file's key workspace beside its rows, which a file of long keys makes larger
+    /// than the reader's own allowance.
+    pub(crate) fn allowance(
+        pin: &crate::pin::Pin<'_>,
+        budget: Option<&Arc<Budget>>,
+    ) -> Result<(usize, usize), StoreError> {
+        let bounds = pin.row_bounds(budget)?;
+        Ok((bounds.page.max(bounds.maximum).max(pin.read_bytes()?), bounds.maximum))
+    }
+}
+
+/// One snapshot-merge input: a kept file's cursor and whether it holds changes, or the finished
+/// run source of an Index changes file this closing wrote, whose runs replay as changes within
+/// the blocks after the previous snapshot.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the merge holds its inputs in one vector, and a boxed cursor would add an allocation and an indirection per file it reads"
+)]
+pub(crate) enum Input {
+    File { cursor: Cursor, change: bool },
+    Runs { source: Arc<Runs>, blocks: RangeInclusive<u32> },
+}
+
+const _: () = assert!(
+    size_of::<Input>() <= size_of::<Cursor>() + size_of::<usize>(),
+    "a merge input is at most its cursor and one word of role",
+);
+
+/// One merge input as `file_terms` reads it: a cursor and its role, or one run of a source.
+#[derive(Clone, Copy)]
+enum Part<'source> {
+    File { cursor: &'source Cursor, change: bool },
+    Run { run: &'source Run, blocks: &'source RangeInclusive<u32> },
+}
+
+/// The merge inputs of `inputs` in order, each run of a run source counting as one.
+fn parts(inputs: &[Input]) -> impl Iterator<Item = Part<'_>> {
+    inputs.iter().flat_map(|input| match input {
+        Input::File { cursor, change } => {
+            Either::Left(iter::once(Part::File { cursor, change: *change }))
+        }
+        Input::Runs { source, blocks } => {
+            Either::Right(source.source.iter().map(move |run| Part::Run { run, blocks }))
+        }
+    })
+}
+
+pub(crate) enum Source {
+    Runs(Vec<Run>),
+    Files { inputs: Vec<Input>, excluded: Arc<(BTreeSet<Entry>, Charge)> },
+    MergedRuns(Vec<Run>),
+}
+
+pub(crate) struct Held<S> {
+    source: S,
+    _directory: tempfile::TempDir,
+    charge: Charge,
+    _lease: Arc<crate::store::Lease>,
+    point: u32,
+    maximum: usize,
+}
+
+pub(crate) type Snapshot = Held<Source>;
+pub(crate) type Runs = Held<Vec<Run>>;
+
+impl<S> Held<S> {
+    pub(crate) fn maximum(&self) -> usize {
+        self.maximum
+    }
+}
+
+struct Term {
+    key: Vec<u8>,
+    block: u32,
+    present: bool,
+    source: usize,
+    ordinal: usize,
+    _key: Charge,
+}
+
+impl Term {
+    fn new(
+        key: &[u8],
+        block: u32,
+        source: usize,
+        ordinal: usize,
+        budget: Option<&Arc<Budget>>,
+    ) -> Result<Self, StoreError> {
+        let mut charge = crate::import::charge(budget, 0)?;
+        let mut owned = Vec::new();
+        charge.reserve(&mut owned, key.len())?;
+        owned.extend_from_slice(key);
+        Ok(Self { key: owned, block, present: false, source, ordinal, _key: charge })
+    }
+}
+
+impl PartialEq for Term {
+    fn eq(&self, other: &Self) -> bool {
+        let same_row = self.key == other.key && self.block == other.block;
+        let same_origin = self.source == other.source && self.ordinal == other.ordinal;
+        same_row && same_origin && self.present == other.present
+    }
+}
+
+impl Eq for Term {}
+
+impl Ord for Term {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .key
+            .cmp(&self.key)
+            .then_with(|| other.block.cmp(&self.block))
+            .then_with(|| self.source.cmp(&other.source))
+            .then_with(|| other.ordinal.cmp(&self.ordinal))
+    }
+}
+
+impl PartialOrd for Term {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub(crate) struct IndexedRow {
+    pub row: raw::Row,
+    pub membership: bool,
+}
+
+/// Whether the rows of a snapshot include the keys that are removed at its point.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Removals {
+    Dropped,
+    Included,
+}
+
+fn read_whole(input: &mut impl Read, output: &mut [u8]) -> Result<(), StoreError> {
+    input.read_exact(output).map_err(StoreError::Read)?;
+    Ok(())
+}
+
+fn write_run(
+    directory: &std::path::Path,
+    ordinal: usize,
+    level: usize,
+    rows: impl Iterator<Item = Result<Term, StoreError>>,
+    budget: Option<&Arc<Budget>>,
+) -> Result<Run, StoreError> {
+    let path_bytes = directory
+        .as_os_str()
+        .len()
+        .checked_add(1 + RUN_NAME_BYTES)
+        .ok_or(StoreError::SizeOverflow)?;
+    let mut charge = crate::import::charge(budget, RUN_NAME_BYTES + path_bytes)?;
+    let mut name = String::with_capacity(RUN_NAME_BYTES);
+    // reason: formatting into String cannot return fmt::Error; its complete capacity is charged above.
+    write!(&mut name, "terms-{ordinal}.run").expect("formatting into a String cannot fail");
+    let mut path = PathBuf::with_capacity(path_bytes);
+    path.extend([directory, std::path::Path::new(&name)]);
+    drop(name);
+    charge.shrink(RUN_NAME_BYTES);
+    let _buffer_guard = crate::import::charge(budget, IO_BUFFER)?;
+    let mut output = BufWriter::with_capacity(
+        IO_BUFFER,
+        std::fs::File::create_new(&path).map_err(StoreError::Create)?,
+    );
+    for row in rows {
+        let row = row?;
+        let Ok(key) = u32::try_from(row.key.len()) else { return Err(StoreError::KeyTooLong) };
+        output.write_all(&key.to_le_bytes()).map_err(StoreError::Write)?;
+        output.write_all(&row.block.to_le_bytes()).map_err(StoreError::Write)?;
+        output.write_all(&[u8::from(row.present)]).map_err(StoreError::Write)?;
+        output.write_all(&row.key).map_err(StoreError::Write)?;
+        written(TERM_HEADER_BYTES + row.key.len());
+    }
+    output.flush().map_err(StoreError::Write)?;
+    Ok(Run { path, level, _charge: charge })
+}
+
+/// Counts the bytes of one written term, for the test that bounds what the merge rewrites.
+fn written(bytes: usize) {
+    cfg_select! {
+        test => tests::WRITTEN_BYTES.set(tests::WRITTEN_BYTES.get() + bytes),
+        _ => {
+            let _ = bytes;
+        }
+    }
+}
+
+fn read_run(path: &std::path::Path) -> Result<BufReader<std::fs::File>, StoreError> {
+    Ok(BufReader::with_capacity(IO_BUFFER, std::fs::File::open(path).map_err(StoreError::Open)?))
+}
+
+fn next_run(
+    input: &mut impl BufRead,
+    source: usize,
+    budget: Option<&Arc<Budget>>,
+) -> Result<Option<Term>, StoreError> {
+    let mut header = [0; TERM_HEADER_BYTES];
+    let first = input.read(&mut header[..1]).map_err(StoreError::Read)?;
+    match first {
+        0 => return Ok(None),
+        1 => read_whole(input, &mut header[1..])?,
+        // reason: Read cannot return more than the one-byte slice supplied above.
+        _ => unreachable!("one byte was requested"),
+    }
+    let [length0, length1, length2, length3, block0, block1, block2, block3, present] = header;
+    let Ok(length) = usize::try_from(u32::from_le_bytes([length0, length1, length2, length3]))
+    else {
+        return Err(StoreError::KeyTooLong);
+    };
+    let block = u32::from_le_bytes([block0, block1, block2, block3]);
+    let mut charge = crate::import::charge(budget, 0)?;
+    let mut key = Vec::new();
+    charge.reserve(&mut key, length)?;
+    key.resize(length, 0);
+    read_whole(input, &mut key)?;
+    Ok(Some(Term { key, block, present: present != 0, source, ordinal: 0, _key: charge }))
+}
+
+fn merged_runs<'runs>(
+    runs: &'runs [Run],
+    budget: Option<&'runs Arc<Budget>>,
+) -> Result<impl Iterator<Item = Result<Term, StoreError>>, StoreError> {
+    let mut charge = crate::import::charge(budget, 0)?;
+    let mut inputs = Vec::new();
+    charge.reserve(&mut inputs, runs.len())?;
+    for run in runs {
+        charge.grow(IO_BUFFER)?;
+        inputs.push(read_run(&run.path)?);
+    }
+    merge(inputs, charge, next_run)
+}
+
+fn merge<T>(
+    mut inputs: Vec<T>,
+    mut charge: Charge,
+    mut next: impl FnMut(&mut T, usize, Option<&Arc<Budget>>) -> Result<Option<Term>, StoreError>,
+) -> Result<impl Iterator<Item = Result<Term, StoreError>>, StoreError> {
+    let mut heap = BinaryHeap::new();
+    charge.grow(inputs.len() * size_of::<Term>())?;
+    heap.reserve(inputs.len());
+    for (source, input) in inputs.iter_mut().enumerate() {
+        let first = next(input, source, charge.budget())?;
+        if let Some(row) = first {
+            heap.push(row);
+        }
+    }
+    Ok(iter::from_fn(move || {
+        let row = heap.pop()?;
+        let source = row.source;
+        let input = inputs.get_mut(source).expect("a heap term's source indexes an input");
+        match next(input, source, charge.budget()) {
+            Ok(Some(term)) => heap.push(term),
+            Ok(None) => {}
+            Err(error) => return Some(Err(error)),
+        }
+        while heap.peek().is_some_and(|peeked| peeked.key == row.key && peeked.block == row.block) {
+            // reason: the heap predicate above establishes that this duplicate exists.
+            let duplicate = heap.pop().expect("the peeked duplicate is still in the heap");
+            let duplicate_input =
+                inputs.get_mut(duplicate.source).expect("a heap term's source indexes an input");
+            match next(duplicate_input, duplicate.source, charge.budget()) {
+                Ok(Some(term)) => heap.push(term),
+                Ok(None) => {}
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        Some(Ok(row))
+    }))
+}
+
+/// The term of a changes row: its key, block and whether it stores a value.
+fn row_term(row: &crate::file::Row) -> Result<(&[u8], u32, bool), StoreError> {
+    Ok((row.key(), row.block, crate::file::storage(row.payload())?.is_some()))
+}
+
+/// Folds `later` into `earlier` when both are one key at one block: the later presence wins.
+fn supersede(later: &mut Term, earlier: &mut Term) -> bool {
+    if later.key == earlier.key && later.block == earlier.block {
+        earlier.present = later.present;
+        true
+    } else {
+        false
+    }
+}
+
+fn merge_level(
+    runs: &mut Vec<Run>,
+    level: usize,
+    fan_in: usize,
+    directory: &std::path::Path,
+    next_run: &mut usize,
+    budget: Option<&Arc<Budget>>,
+) -> Result<bool, StoreError> {
+    let Some(first) = runs.iter().position(|run| run.level == level) else { return Ok(false) };
+    let count =
+        runs.iter().skip(first).take_while(|run| run.level == level).take(fan_in + 1).count();
+    if count <= fan_in {
+        return Ok(false);
+    }
+    let next_level = level + usize::from(fan_in > 1);
+    let group = runs.get(first..first + count).expect("the counted runs lie within the list");
+    // A scratch merge needs one output descriptor; native emission reserves two.
+    let replacement =
+        write_run(directory, *next_run, next_level, merged_runs(group, budget)?, budget)?;
+    *next_run += 1;
+    for run in group {
+        std::fs::remove_file(&run.path).map_err(StoreError::Remove)?;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the get above proved that first..first + count lies within the runs"
+    )]
+    drop(runs.splice(first..first + count, Some(replacement)));
+    Ok(true)
+}
+
+fn finish_runs(
+    mut runs: Vec<Run>,
+    fan_in: usize,
+    directory: &std::path::Path,
+    next_run: &mut usize,
+    charge: &mut Charge,
+    budget: Option<&Arc<Budget>>,
+) -> Result<Vec<Run>, StoreError> {
+    let width = NonZero::<usize>::MIN.saturating_add(fan_in);
+    while runs.len() > fan_in {
+        let mut next = Vec::new();
+        charge.reserve(&mut next, runs.len().div_ceil(width.get()))?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the width is a NonZero, so chunks cannot panic"
+        )]
+        for group in runs.chunks(width.get()) {
+            let level =
+                group.iter().fold(0, |level, run| level.max(run.level)) + usize::from(fan_in > 1);
+            // A scratch merge needs one output descriptor; native emission reserves two.
+            next.push(write_run(directory, *next_run, level, merged_runs(group, budget)?, budget)?);
+            *next_run += 1;
+            for run in group {
+                std::fs::remove_file(&run.path).map_err(StoreError::Remove)?;
+            }
+        }
+        let previous = runs.capacity() * size_of::<Run>();
+        runs = next;
+        charge.shrink(previous);
+    }
+    Ok(runs)
+}
+
+/// A scratch directory runs spill to, and how many runs one merge reads at once.
+pub(crate) struct Scratch {
+    /// The directory the run files are written in.
+    pub directory: tempfile::TempDir,
+    /// The most runs one merge pass reads.
+    pub fan_in: usize,
+}
+
+impl Snapshot {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Scratch resources, point, budget, file lease, inputs, row bound, exclusions and existing admission are independent owners."
+    )]
+    pub(crate) fn merged(
+        scratch: Scratch,
+        point: u32,
+        budget: Option<&Arc<Budget>>,
+        lease: Arc<crate::store::Lease>,
+        inputs: Vec<Input>,
+        maximum: usize,
+        excluded: Arc<(BTreeSet<Entry>, Charge)>,
+        admitted: Charge,
+    ) -> Result<Self, StoreError> {
+        let Scratch { directory, fan_in } = scratch;
+        let mut charge = crate::import::charge(budget, 0)?;
+        charge.absorb(admitted);
+        let mut next_run = 0;
+        let count = parts(&inputs).count();
+        let source = if count <= fan_in {
+            Source::Files { inputs, excluded }
+        } else {
+            let mut runs = Vec::new();
+            for first in (0..count).step_by(fan_in) {
+                charge.reserve(&mut runs, 1)?;
+                runs.push(write_run(
+                    directory.path(),
+                    next_run,
+                    0,
+                    file_terms(
+                        parts(&inputs).skip(first).take(fan_in),
+                        fan_in.min(count - first),
+                        &excluded.0,
+                        budget,
+                        None,
+                    )?,
+                    budget,
+                )?);
+                next_run += 1;
+            }
+            Source::MergedRuns(finish_runs(
+                runs,
+                fan_in,
+                directory.path(),
+                &mut next_run,
+                &mut charge,
+                budget,
+            )?)
+        };
+        Ok(Self { source, _directory: directory, charge, _lease: lease, point, maximum })
+    }
+
+    pub(crate) fn indexed_rows<'snapshot>(
+        &'snapshot self,
+        allowance: usize,
+        active: Option<&'snapshot dyn Fn() -> bool>,
+        removals: Removals,
+    ) -> Result<Box<dyn Iterator<Item = Result<IndexedRow, StoreError>> + 'snapshot>, StoreError>
+    {
+        let merged = !matches!(self.source, Source::Runs(_));
+        let rows: Box<dyn Iterator<Item = Result<Term, StoreError>> + 'snapshot> =
+            match &self.source {
+                Source::Runs(runs) | Source::MergedRuns(runs) => {
+                    Box::new(merged_runs(runs, self.charge.budget())?)
+                }
+                Source::Files { inputs, excluded } => Box::new(file_terms(
+                    parts(inputs),
+                    parts(inputs).count(),
+                    &excluded.0,
+                    self.charge.budget(),
+                    active,
+                )?),
+            };
+        Ok(terms_to_rows(
+            rows,
+            if merged { Some(self.point) } else { None },
+            allowance,
+            active,
+            removals,
+        ))
+    }
+}
+
+pub(crate) struct RunBuilder {
+    runs: Vec<Run>,
+    directory: tempfile::TempDir,
+    charge: Charge,
+    lease: Arc<crate::store::Lease>,
+    point: u32,
+    maximum: usize,
+    fan_in: usize,
+    next_run: usize,
+}
+
+impl RunBuilder {
+    pub(crate) fn new(
+        store: &Store,
+        point: u32,
+        budget: Option<&Arc<Budget>>,
+        lease: Arc<crate::store::Lease>,
+    ) -> Result<Self, StoreError> {
+        let scratch =
+            Scratch { directory: store.pending()?, fan_in: store.core().readers.scratch_fan_in() };
+        Self::new_in(scratch, point, budget, lease)
+    }
+
+    pub(crate) fn new_in(
+        scratch: Scratch,
+        point: u32,
+        budget: Option<&Arc<Budget>>,
+        lease: Arc<crate::store::Lease>,
+    ) -> Result<Self, StoreError> {
+        let Scratch { directory, fan_in } = scratch;
+        let charge = crate::import::charge(budget, 0)?;
+        Ok(Self {
+            runs: Vec::new(),
+            directory,
+            charge,
+            lease,
+            point,
+            maximum: 0,
+            fan_in,
+            next_run: 0,
+        })
+    }
+
+    pub(crate) fn finish(mut self) -> Result<Runs, StoreError> {
+        let budget = self.charge.budget().cloned();
+        let runs = finish_runs(
+            self.runs,
+            self.fan_in,
+            self.directory.path(),
+            &mut self.next_run,
+            &mut self.charge,
+            budget.as_ref(),
+        )?;
+        Ok(Held {
+            source: runs,
+            _directory: self.directory,
+            charge: self.charge,
+            _lease: self.lease,
+            point: self.point,
+            maximum: self.maximum,
+        })
+    }
+
+    pub(crate) fn insert(&mut self, keys: &[Vec<u8>]) -> Result<(), StoreError> {
+        let point = self.point;
+        self.insert_terms(keys.len(), keys.iter().map(move |key| Ok((key.as_slice(), point, true))))
+    }
+
+    pub(crate) fn insert_rows(&mut self, rows: &[crate::file::Row]) -> Result<(), StoreError> {
+        self.insert_terms(rows.len(), rows.iter().map(row_term))
+    }
+
+    /// Sorts and writes one run of the `count` terms of `rows`, reserving their slots once.
+    fn insert_terms<'rows>(
+        &mut self,
+        count: usize,
+        rows: impl Iterator<Item = Result<(&'rows [u8], u32, bool), StoreError>>,
+    ) -> Result<(), StoreError> {
+        let budget = self.charge.budget().cloned();
+        let budget = budget.as_ref();
+        let mut working = crate::import::charge(budget, 0)?;
+        let mut owned = Vec::new();
+        working.reserve(&mut owned, count)?;
+        for (ordinal, row) in rows.enumerate() {
+            let (key, block, present) = row?;
+            let size = key.len().checked_add(16).ok_or(StoreError::SizeOverflow)?;
+            self.maximum = self.maximum.max(size);
+            let mut term = Term::new(key, block, 0, ordinal, budget)?;
+            term.present = present;
+            owned.push(term);
+        }
+        if owned.is_empty() {
+            return Ok(());
+        }
+        owned.sort_unstable_by(|left, right| {
+            left.key
+                .cmp(&right.key)
+                .then_with(|| left.block.cmp(&right.block))
+                .then_with(|| left.ordinal.cmp(&right.ordinal))
+        });
+        owned.dedup_by(supersede);
+        self.charge.reserve(&mut self.runs, 1)?;
+        let run =
+            write_run(self.directory.path(), self.next_run, 0, owned.into_iter().map(Ok), budget)?;
+        self.next_run += 1;
+        self.runs.push(run);
+        let mut level = 0;
+        while merge_level(
+            &mut self.runs,
+            level,
+            self.fan_in,
+            self.directory.path(),
+            &mut self.next_run,
+            budget,
+        )? {
+            level += 1;
+        }
+        Ok(())
+    }
+}
+
+impl Runs {
+    pub(crate) fn indexed_rows<'runs>(
+        &'runs self,
+        allowance: usize,
+        active: Option<&'runs dyn Fn() -> bool>,
+    ) -> Result<Box<dyn Iterator<Item = Result<IndexedRow, StoreError>> + 'runs>, StoreError> {
+        Ok(terms_to_rows(
+            Box::new(merged_runs(&self.source, self.charge.budget())?),
+            None,
+            allowance,
+            active,
+            Removals::Included,
+        ))
+    }
+}
+
+impl From<Runs> for Snapshot {
+    fn from(runs: Runs) -> Self {
+        let Held { source, _directory: directory, charge, _lease: lease, point, maximum } = runs;
+        Self {
+            source: Source::Runs(source),
+            _directory: directory,
+            charge,
+            _lease: lease,
+            point,
+            maximum,
+        }
+    }
+}
+
+fn terms_to_rows<'rows>(
+    rows: Box<dyn Iterator<Item = Result<Term, StoreError>> + 'rows>,
+    point: Option<u32>,
+    allowance: usize,
+    active: Option<&'rows dyn Fn() -> bool>,
+    removals: Removals,
+) -> Box<dyn Iterator<Item = Result<IndexedRow, StoreError>> + 'rows> {
+    let mut rows = rows.peekable();
+    Box::new(iter::from_fn(move || {
+        loop {
+            if active.is_some_and(|active| !active()) {
+                return Some(Err(StoreError::QueryClosed));
+            }
+            let next = rows.next()?;
+            let row = match next {
+                Ok(row) => row,
+                Err(error) => return Some(Err(error)),
+            };
+            let row = match point {
+                Some(point) => match settled(&mut rows, row, point, removals) {
+                    Ok(Some(row)) => row,
+                    Ok(None) => continue,
+                    Err(error) => return Some(Err(error)),
+                },
+                None => row,
+            };
+            return Some(
+                raw::storage(
+                    &row.key,
+                    row.block,
+                    if row.present {
+                        Some(shukuzo_core::merkle::StorageBytes::inline(&[]))
+                    } else {
+                        None
+                    },
+                    allowance,
+                )
+                .map(|native| IndexedRow { row: native, membership: row.present }),
+            );
+        }
+    }))
+}
+
+/// The last term of `row`'s key moved to `point`, or `None` for a removal that is not wanted.
+fn settled<I: Iterator<Item = Result<Term, StoreError>>>(
+    rows: &mut iter::Peekable<I>,
+    mut row: Term,
+    point: u32,
+    removals: Removals,
+) -> Result<Option<Term>, StoreError> {
+    while let Some(next) = rows.next_if(|next| next.as_ref().is_ok_and(|next| next.key == row.key))
+    {
+        row = next?;
+    }
+    if !row.present && removals == Removals::Dropped {
+        return Ok(None);
+    }
+    row.block = point;
+    Ok(Some(row))
+}
+
+/// Whether a change of a merge input is kept: it is dropped when its entry is the extrinsics or
+/// excluded.
+fn change_kept(
+    row: &Term,
+    excluded: &BTreeSet<Entry>,
+    budget: Option<&Arc<Budget>>,
+) -> Result<bool, StoreError> {
+    let (entry, _entry_guard) = entry(&row.key, budget)?;
+    Ok(entry != Entry::Extrinsics && !excluded.contains(&entry))
+}
+
+fn file_terms<'call, 'parts>(
+    parts: impl Iterator<Item = Part<'parts>>,
+    count: usize,
+    excluded: &'call BTreeSet<Entry>,
+    budget: Option<&Arc<Budget>>,
+    active: Option<&'call dyn Fn() -> bool>,
+) -> Result<impl Iterator<Item = Result<Term, StoreError>>, StoreError> {
+    let mut charge = crate::import::charge(budget, 0)?;
+    let mut inputs = Vec::new();
+    let mut changes = Vec::new();
+    charge.reserve(&mut inputs, count)?;
+    charge.reserve(&mut changes, count)?;
+    for part in parts {
+        match part {
+            Part::File { cursor, change } => {
+                charge.grow(cursor.allowance)?;
+                inputs.push(Leaf::File {
+                    rows: cursor.pin.scan_keys(cursor.allowance, cursor.blocks.clone(), None)?,
+                    allowance: cursor.allowance,
+                    page: Vec::new().into_iter(),
+                });
+                changes.push(change);
+            }
+            Part::Run { run, blocks } => {
+                charge.grow(IO_BUFFER)?;
+                inputs.push(Leaf::Run { input: read_run(&run.path)?, blocks: blocks.clone() });
+                changes.push(true);
+            }
+        }
+    }
+    let mut rows = merge(inputs, charge, Leaf::next)?;
+    let budget = budget.cloned();
+    Ok(iter::from_fn(move || {
+        loop {
+            if active.is_some_and(|active| !active()) {
+                return Some(Err(StoreError::QueryClosed));
+            }
+            let next = rows.next()?;
+            let row = match next {
+                Ok(row) => row,
+                Err(error) => return Some(Err(error)),
+            };
+            let changed = *changes.get(row.source).expect("a term's source indexes a part");
+            let kept =
+                if changed { change_kept(&row, excluded, budget.as_ref()) } else { Ok(true) };
+            match kept {
+                Ok(true) => return Some(Ok(row)),
+                Ok(false) => {}
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    }))
+}
+
+fn entry(mut input: &[u8], budget: Option<&Arc<Budget>>) -> Result<(Entry, Charge), StoreError> {
+    fn bytes(input: &mut &[u8]) -> Result<(), StoreError> {
+        let Ok(length) = usize::try_from(Compact::<u32>::decode(input)?.0) else {
+            return Err(StoreError::KeyTooLong);
+        };
+        let Some(rest) = input.get(length..) else {
+            return Err(StoreError::from(parity_scale_codec::Error::from(
+                "not enough index key bytes",
+            )));
+        };
+        *input = rest;
+        Ok(())
+    }
+
+    bytes(&mut input)?;
+    let mut charge = crate::import::charge(budget, 0)?;
+    let entry = shukuzo_core::scale::decode_prefix_with(
+        &mut input,
+        |bytes| charge.grow(bytes).map_err(StoreError::from),
+        crate::error::scale,
+    )?;
+    bytes(&mut input)?;
+    if !input.is_empty() {
+        return Err(StoreError::from(parity_scale_codec::Error::from("trailing index key bytes")));
+    }
+    Ok((entry, charge))
+}
+
+/// One merge input's reader: a kept file's rows with its current page, or one run of a
+/// source with the blocks it contributes.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a merge holds at most the fan-in of inputs inline; boxing adds an allocation per kept-file input"
+)]
+enum Leaf<'file> {
+    File {
+        rows: raw::paged::rows::KeyRows<'file>,
+        allowance: usize,
+        page: std::vec::IntoIter<raw::Row>,
+    },
+    Run {
+        input: BufReader<std::fs::File>,
+        blocks: RangeInclusive<u32>,
+    },
+}
+
+impl Leaf<'_> {
+    fn next(
+        &mut self,
+        source: usize,
+        budget: Option<&Arc<Budget>>,
+    ) -> Result<Option<Term>, StoreError> {
+        Ok(match self {
+            Leaf::File { rows, allowance, page } => {
+                if page.len() == 0 {
+                    *page = Vec::new().into_iter();
+                    let read = rows.read(*allowance)?;
+                    if let Some(read) = read {
+                        *page = read.into_iter();
+                    }
+                }
+                match page.next() {
+                    Some(row) => {
+                        let present = crate::file::storage(row.payload())?.is_some();
+                        let mut term = Term::new(row.key(), row.block, source, 0, budget)?;
+                        term.present = present;
+                        Some(term)
+                    }
+                    None => None,
+                }
+            }
+            Leaf::Run { input, blocks } => loop {
+                let next = next_run(input, source, budget)?;
+                match next {
+                    Some(term) if !blocks.contains(&term.block) => {}
+                    term => break term,
+                }
+            },
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Rows<'rows> {
+    #[cfg(test)]
+    Slice(&'rows [crate::import::Row]),
+    Snapshot {
+        snapshot: &'rows Snapshot,
+        active: Option<&'rows dyn Fn() -> bool>,
+    },
+    Runs {
+        runs: &'rows Runs,
+        active: Option<&'rows dyn Fn() -> bool>,
+    },
+}
+
+impl<'rows> Rows<'rows> {
+    pub(crate) fn native(
+        self,
+        allowance: usize,
+    ) -> Result<Box<dyn Iterator<Item = Result<raw::Row, StoreError>> + 'rows>, StoreError> {
+        match self {
+            #[cfg(test)]
+            Self::Slice(rows) => {
+                Ok(Box::new(rows.iter().map(move |crate::import::Row { key, block, value }| {
+                    raw::storage(
+                        key,
+                        *block,
+                        value.as_ref().map(shukuzo_core::merkle::StorageBytes::as_slice),
+                        allowance,
+                    )
+                })))
+            }
+            Self::Snapshot { snapshot, active } => {
+                let rows = snapshot.indexed_rows(allowance, active, Removals::Dropped)?;
+                Ok(Box::new(rows.map(|row| row.map(|row| row.row))))
+            }
+            Self::Runs { runs, active } => {
+                let rows = runs.indexed_rows(allowance, active)?;
+                Ok(Box::new(rows.map(|row| row.map(|row| row.row))))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use crate::import::Row;
+    use shukuzo_core::merkle;
+    /// The allocation sizes the Index tests count.
+    pub(crate) mod sizes {
+        use crate::import::index::snapshot;
+
+        pub(crate) const IO_BUFFER: usize = snapshot::IO_BUFFER;
+        pub(crate) const RUN: usize = size_of::<snapshot::Run>();
+    }
+
+    use core::cell::Cell;
+    use core::sync::atomic;
+
+    use scale_info::TypeInfo as _;
+
+    use super::*;
+
+    // claim(imports): only the tests call `encode`; the file's own declaration of this crate has no use for the trait.
+    use parity_scale_codec::Encode as _;
+    // claim(imports): only the tests read the batch size; the file's own declaration of this module has no use for it.
+    use crate::import::BATCH_BYTES;
+
+    impl<S> Held<S> {
+        pub(crate) fn charge(&self) -> &Charge {
+            &self.charge
+        }
+
+        pub(crate) fn directory(&self) -> &tempfile::TempDir {
+            &self._directory
+        }
+    }
+
+    impl Snapshot {
+        pub(crate) fn from_rows(
+            store: &Store,
+            point: u32,
+            rows: &[Row],
+            budget: &Arc<Budget>,
+        ) -> Result<Self, StoreError> {
+            let lease = {
+                let _files_guard = store.core().files.read();
+                store.core().lease(point)
+            };
+            let mut ordered = RunBuilder::new(store, point, Some(budget), Arc::new(lease))?;
+            let keys: Vec<_> = rows.iter().map(|row| row.key.clone()).collect();
+            ordered.insert(&keys)?;
+            ordered.finish().map(Self::from)
+        }
+    }
+
+    thread_local! {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "a counter of one thread's written bytes, read back on that thread"
+        )]
+        pub(crate) static WRITTEN_BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn merged_files(store: &Store, budget: &Arc<Budget>, files: u8) -> Snapshot {
+        let entry = Entry::Index(scale_info::Path { segments: vec!["generated".into()] });
+        let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
+        let mut inputs = Vec::new();
+        let mut admitted = budget.charge(0).unwrap();
+        let mut maximum = 0;
+        for number in 0..files {
+            let term = |member| {
+                (vec![member], Entry::Main(Entry::of(&[7; 32]).into_owned()), vec![0_u8]).encode()
+            };
+            let mut rows = vec![
+                raw::storage(
+                    &term(1),
+                    1,
+                    (number % 2 == 0).then_some(merkle::StorageBytes::inline(&[])),
+                    BATCH_BYTES,
+                )
+                .unwrap(),
+                raw::storage(
+                    &term(number + 10),
+                    1,
+                    Some(merkle::StorageBytes::inline(&[])),
+                    BATCH_BYTES,
+                )
+                .unwrap(),
+                raw::storage(
+                    &term(2),
+                    if number == 0 { 3 } else { 2 },
+                    (number == 0).then_some(merkle::StorageBytes::inline(&[])),
+                    BATCH_BYTES,
+                )
+                .unwrap(),
+                raw::storage(
+                    &term(3),
+                    1,
+                    (number % 2 == 1).then_some(merkle::StorageBytes::inline(&[])),
+                    BATCH_BYTES,
+                )
+                .unwrap(),
+                raw::storage(
+                    &(vec![number], Entry::Extrinsics, vec![0_u8]).encode(),
+                    1,
+                    Some(merkle::StorageBytes::inline(&[])),
+                    BATCH_BYTES,
+                )
+                .unwrap(),
+            ];
+            rows.sort_by(|left, right| {
+                left.key().cmp(right.key()).then_with(|| left.block.cmp(&right.block))
+            });
+            let record = crate::close::tests::native_record(
+                store,
+                &kind,
+                crate::file::Range::Changes(1..=3),
+                rows,
+            );
+            store.core().checked.lock().insert(&record.file.hash(), None);
+            let pin = crate::pin::open_row(
+                store.core(),
+                &store.chain().genesis_hash(),
+                &kind,
+                1,
+                &record,
+            )
+            .unwrap();
+            let (cursor, bytes) = Cursor::new(pin, 1..=3, Some(budget)).unwrap();
+            maximum = maximum.max(bytes);
+            admitted.reserve(&mut inputs, 1).unwrap();
+            inputs.push(Input::File { cursor, change: true });
+        }
+        let lease = Arc::new({
+            let _files = store.core().files.read();
+            store.core().lease(1)
+        });
+        Snapshot::merged(
+            Scratch {
+                directory: store.pending().unwrap(),
+                fan_in: store.core().readers.scratch_fan_in(),
+            },
+            9,
+            Some(budget),
+            lease,
+            inputs,
+            maximum,
+            crate::import::index::occurrence_exclusions(&[], 9, Some(budget)).unwrap(),
+            admitted,
+        )
+        .unwrap()
+    }
+
+    fn expected_merged_files(files: u8) -> Vec<raw::Row> {
+        let last = files - 1;
+        let mut expected = [1_u8, 2, 3]
+            .into_iter()
+            .chain(10..10 + files)
+            .map(|member| {
+                let key = (vec![member], Entry::Main(Entry::of(&[7; 32]).into_owned()), vec![0_u8])
+                    .encode();
+                let present = match member {
+                    1 => last.is_multiple_of(2),
+                    3 => !last.is_multiple_of(2),
+                    _ => true,
+                };
+                raw::storage(
+                    &key,
+                    9,
+                    if present { Some(merkle::StorageBytes::inline(&[])) } else { None },
+                    BATCH_BYTES,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        expected.sort_by(|left, right| left.key().cmp(right.key()));
+        expected
+    }
+
+    #[test]
+    fn file_snapshot_sizes_its_cursor_from_native_rows() {
+        // The suffix's final allocation differs from the larger member's growth steps.
+        const SUFFIX_BYTES: usize = 31 << 10;
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let entry = Entry::Index(scale_info::Path { segments: vec!["generated".into()] });
+        let kind = crate::file::Kind::Storage(crate::file::Storage::Snapshot(entry));
+        let key = (
+            vec![7_u8; crate::file::READ_BYTES],
+            Entry::Main(Entry::of(&[7; 32]).into_owned()),
+            vec![0_u8; SUFFIX_BYTES],
+        )
+            .encode();
+        let expected =
+            raw::storage(&key, 1, Some(merkle::StorageBytes::inline(&[])), BATCH_BYTES).unwrap();
+        let record = crate::close::tests::native_record(
+            &store,
+            &kind,
+            crate::file::Range::Snapshot(1),
+            vec![expected],
+        );
+        store.core().checked.lock().insert(&record.file.hash(), None);
+        let pin =
+            crate::pin::open_row(store.core(), &store.chain().genesis_hash(), &kind, 1, &record)
+                .unwrap();
+        let (cursor, _) = Cursor::new(pin, 1..=1, None).unwrap();
+        let excluded = Default::default();
+        for changes in [false, true] {
+            let mut rows = file_terms(
+                iter::once(Part::File { cursor: &cursor, change: changes }),
+                1,
+                &excluded,
+                None,
+                None,
+            )
+            .unwrap();
+            let (actual, allocated) =
+                crate::tests::allocations_of_each([crate::file::READ_BYTES, SUFFIX_BYTES], || {
+                    rows.next().unwrap().unwrap()
+                });
+            assert_eq!(allocated, [0, 0]);
+            assert_eq!(actual.key, key);
+            assert!(actual.present);
+            assert!(rows.next().is_none());
+        }
+    }
+
+    #[test]
+    fn finished_run_input_owns_its_sources() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let budget = Arc::new(Budget::new(1 << 20).unwrap());
+        let key = (vec![1_u8], Entry::Main(Entry::of(&[7; 32]).into_owned()), vec![2_u8]).encode();
+        let mut builder =
+            RunBuilder::new(&store, 1, Some(&budget), Arc::new(store.core().lease(1))).unwrap();
+        builder
+            .insert_rows(&[
+                raw::storage(&key, 1, None, BATCH_BYTES).unwrap(),
+                raw::storage(&key, 2, Some(merkle::StorageBytes::inline(&[])), BATCH_BYTES)
+                    .unwrap(),
+            ])
+            .unwrap();
+        let source: Arc<Runs> = Arc::new(builder.finish().unwrap());
+        let weak = Arc::downgrade(&source);
+        let path = source._directory.path().to_path_buf();
+        let inputs = [Input::Runs { source: Arc::clone(&source), blocks: 1..=2 }];
+        drop(source);
+        assert!(weak.upgrade().is_some());
+        assert!(path.exists());
+        assert!(budget.remaining_shared() < budget.limit());
+        let excluded = Default::default();
+        let rows = file_terms(parts(&inputs), 1, &excluded, Some(&budget), None)
+            .unwrap()
+            .map(|term| {
+                let term = term.unwrap();
+                (term.key, term.block, term.present)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [(key.clone(), 1, false), (key, 2, true)]);
+        drop(inputs);
+        assert!(weak.upgrade().is_none());
+        assert!(!path.exists());
+        assert_eq!(budget.remaining_shared(), budget.limit());
+    }
+
+    #[test]
+    fn merged_membership_refuses_malformed_term_keys() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let member = vec![7_u8; 3];
+        let suffix = vec![9_u8; 5];
+        let key = (&member, Entry::Main(Entry::of(&[7; 32]).into_owned()), &suffix).encode();
+        let mut invalid_entry = key.clone();
+        invalid_entry[member.encoded_size()] = 6;
+        let trailing = [key.as_slice(), &[0]].concat();
+        for (key, valid) in [
+            (key.clone(), true),
+            (Compact(1000_u32).encode(), false),
+            (invalid_entry, false),
+            (key[..member.encoded_size() + 5].to_vec(), false),
+            (key[..key.len() - suffix.encoded_size()].to_vec(), false),
+            (key[..key.len() - 1].to_vec(), false),
+            (trailing, false),
+        ] {
+            let mut ordered =
+                RunBuilder::new(&store, 1, None, Arc::new(store.core().lease(1))).unwrap();
+            ordered
+                .insert_rows(&[raw::storage(
+                    &key,
+                    1,
+                    Some(merkle::StorageBytes::inline(&[])),
+                    BATCH_BYTES,
+                )
+                .unwrap()])
+                .unwrap();
+            let ordered = ordered.finish().unwrap();
+            let input = [Input::Runs { source: Arc::new(ordered), blocks: 1..=1 }];
+            let excluded = Default::default();
+            let mut rows = file_terms(parts(&input), 1, &excluded, None, None).unwrap();
+            match rows.next().unwrap() {
+                Ok(term) => {
+                    assert!(valid);
+                    assert_eq!(term.key, key);
+                    assert!(rows.next().is_none());
+                }
+                Err(error) => {
+                    assert!(!valid);
+                    assert_eq!(error.kind(), crate::ErrorKind::Source);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decoded_term_entry_keeps_its_allocation_charge() {
+        const BYTES: usize = 31 << 10;
+        let expected = Entry::Child(vec![7; BYTES].into());
+        let key = (b"member".as_slice(), &expected, b"suffix".as_slice()).encode();
+        let budget = Arc::new(Budget::new(BYTES).unwrap());
+        let (decoded, charge) = entry(&key, Some(&budget)).unwrap();
+        assert_eq!(decoded, expected);
+        assert_eq!(charge.bytes(), BYTES);
+        assert_eq!(budget.remaining_shared(), 0);
+        drop((decoded, charge));
+        assert_eq!(budget.remaining_shared(), BYTES);
+
+        let refused = Arc::new(Budget::new(1).unwrap());
+        let (result, copies) = crate::tests::allocations_of(BYTES, || entry(&key, Some(&refused)));
+        assert!(matches!(result, Err(error) if error.kind() == crate::ErrorKind::Exhausted));
+        assert_eq!(copies, 0);
+        assert_eq!(refused.remaining_shared(), 1);
+
+        let result = entry(&key[..key.len() - 1], Some(&budget));
+        assert!(matches!(result, Err(error) if error.kind() == crate::ErrorKind::Source));
+        assert_eq!(budget.remaining_shared(), BYTES);
+    }
+
+    #[test]
+    fn merged_files_repartition_above_fan_in() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = Store::open(
+            directory.path(),
+            crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
+            Vec::new(),
+            Some(crate::pruning::Pruning::default()),
+            crate::Resources {
+                pools: crate::store::tests::pools(),
+                budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: 4 },
+            },
+            None,
+            &crate::testing::RANDOMNESS,
+        )
+        .unwrap();
+        assert_eq!(store.core().readers.scratch_fan_in(), 2);
+        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let snapshot = merged_files(&store, &budget, 9);
+        let actual = snapshot
+            .indexed_rows(BATCH_BYTES, None, Removals::Included)
+            .unwrap()
+            .map(|row| row.map(|row| row.row))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(actual, expected_merged_files(9));
+        assert_eq!(crate::close::snapshot::live_members(&snapshot).unwrap(), 11);
+    }
+
+    #[test]
+    fn merged_files_finish_bounds_replay() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = Store::open(
+            directory.path(),
+            crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
+            Vec::new(),
+            Some(crate::pruning::Pruning::default()),
+            crate::Resources {
+                pools: crate::store::tests::pools(),
+                budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: 4 },
+            },
+            None,
+            &crate::testing::RANDOMNESS,
+        )
+        .unwrap();
+        assert_eq!(store.core().readers.scratch_fan_in(), 2);
+        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let snapshot = merged_files(&store, &budget, 26);
+        assert!(matches!(
+            &snapshot.source,
+            Source::MergedRuns(runs) if runs.len() <= 2
+        ));
+        let actual = snapshot
+            .indexed_rows(BATCH_BYTES, None, Removals::Included)
+            .unwrap()
+            .map(|row| row.map(|row| row.row))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(actual, expected_merged_files(26));
+    }
+
+    #[test]
+    fn changes_ordering_preserves_each_block_and_presence() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let lease = {
+            let _files = store.core().files.read();
+            store.core().lease(0)
+        };
+        let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        ordered.fan_in = 1;
+        let term = |value: u8| (vec![value], Entry::Extrinsics, vec![0_u8]).encode();
+        let row = |value, block, present: bool| {
+            raw::storage(
+                &term(value),
+                block,
+                if present { Some(merkle::StorageBytes::inline(&[])) } else { None },
+                BATCH_BYTES,
+            )
+            .unwrap()
+        };
+        let expected =
+            vec![row(1, 11, false), row(1, 12, true), row(2, 11, true), row(2, 13, false)];
+        ordered.insert_rows(&[expected[3].clone(), expected[1].clone()]).unwrap();
+        ordered
+            .insert_rows(&[expected[2].clone(), expected[0].clone(), expected[1].clone()])
+            .unwrap();
+        assert!(ordered.runs.len() <= 1);
+        let ordered = ordered.finish().unwrap();
+        let actual = ordered
+            .indexed_rows(BATCH_BYTES, None)
+            .unwrap()
+            .map(|row| row.map(|row| row.row))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(actual, expected);
+        let active = Cell::new(true);
+        let requested = || active.get();
+        let mut rows =
+            Rows::Runs { runs: &ordered, active: Some(&requested) }.native(BATCH_BYTES).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap(), expected[0]);
+        active.set(false);
+        let error = rows
+            .next()
+            .unwrap()
+            .expect_err("cancelled Index output must refuse before another row is copied");
+        assert_eq!(error.kind(), crate::ErrorKind::Request);
+    }
+
+    #[test]
+    fn snapshot_scratch_has_no_database_or_sync() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let lease = {
+            let _files = store.core().files.read();
+            store.core().lease(0)
+        };
+        let syncs = Arc::new(atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&syncs);
+        let observing = crate::sync::testing::observe(
+            directory.path(),
+            Arc::new(move |_, path, _| {
+                if path.ends_with("terms.redb")
+                    || path.extension() == Some(std::ffi::OsStr::new("run"))
+                {
+                    let _ = observed.fetch_add(1, atomic::Ordering::Relaxed);
+                }
+            }),
+        );
+        let mut snapshot = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        snapshot.insert(&[vec![1]]).unwrap();
+        let snapshot = snapshot.finish().unwrap();
+        drop(observing);
+        assert_eq!(syncs.load(atomic::Ordering::Relaxed), 0);
+        assert!(!snapshot._directory.path().join("terms.redb").exists());
+    }
+
+    #[test]
+    fn run_builder_rewrites_rows_logarithmically() {
+        const BATCHES: usize = 64;
+        const KEY_BYTES: usize = size_of::<u8>();
+        const TERM_BYTES: usize = 2 * size_of::<u32>() + size_of::<bool>() + KEY_BYTES;
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let lease = {
+            let _files = store.core().files.read();
+            store.core().lease(0)
+        };
+        let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        ordered.fan_in = 2;
+        assert_eq!(ordered.charge.bytes(), 0);
+        WRITTEN_BYTES.set(0);
+        for batch in 0..BATCHES as u8 {
+            ordered.insert(&[vec![batch]]).unwrap();
+            assert_eq!(ordered.charge.bytes(), ordered.runs.capacity() * size_of::<Run>());
+        }
+        let ordered = ordered.finish().unwrap();
+        assert!(ordered.source.len() <= 2);
+        assert_eq!(ordered.charge.bytes(), ordered.source.capacity() * size_of::<Run>());
+        let actual = ordered
+            .indexed_rows(BATCH_BYTES, None)
+            .unwrap()
+            .map(|row| row.map(|row| row.row))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let expected = (0..BATCHES as u8)
+            .map(|batch| {
+                raw::storage(&[batch], 11, Some(merkle::StorageBytes::inline(&[])), BATCH_BYTES)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        let written = WRITTEN_BYTES.get();
+        let bound = BATCHES * TERM_BYTES * (BATCHES.ilog2() as usize + 1);
+        assert!(
+            written <= bound,
+            "64 one-row runs wrote {written} bytes, above the O(n log n) bound of {bound}"
+        );
+    }
+
+    #[test]
+    fn same_batch_last_insertion_wins() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        let lease = {
+            let _files = store.core().files.read();
+            store.core().lease(0)
+        };
+        let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        let row = |present: bool| {
+            raw::storage(
+                b"term",
+                11,
+                if present { Some(merkle::StorageBytes::inline(&[])) } else { None },
+                BATCH_BYTES,
+            )
+            .unwrap()
+        };
+        ordered.insert_rows(&[row(true), row(false)]).unwrap();
+        let actual = ordered
+            .finish()
+            .unwrap()
+            .indexed_rows(BATCH_BYTES, None)
+            .unwrap()
+            .map(|row| row.map(|row| row.row))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(actual, [row(false)]);
+    }
+
+    #[test]
+    fn cross_batch_last_insertion_wins_through_repartitioning() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let budget = Arc::new(Budget::new(64 << 20).unwrap());
+        for fan_in in [1, 2] {
+            let lease = {
+                let _files = store.core().files.read();
+                store.core().lease(0)
+            };
+            let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+            ordered.fan_in = fan_in;
+            for (batch, present) in [true, false, true, false].into_iter().enumerate() {
+                let expected = raw::storage(
+                    b"term",
+                    11,
+                    if present { Some(merkle::StorageBytes::inline(&[])) } else { None },
+                    BATCH_BYTES,
+                )
+                .unwrap();
+                ordered.insert_rows(core::slice::from_ref(&expected)).unwrap();
+                let actual = merged_runs(&ordered.runs, Some(&budget))
+                    .unwrap()
+                    .map(|term| {
+                        let term = term.unwrap();
+                        (term.key, term.block, term.present)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    actual,
+                    [(expected.key().to_vec(), expected.block, present)],
+                    "fan_in={fan_in}, batch={batch}, present={present}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_refusal_precedes_allocation() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let parent = Arc::new(Budget::new(32 << 20).unwrap());
+        let ceiling = Arc::new(atomic::AtomicUsize::new(usize::MAX));
+        let admitted = Arc::clone(&ceiling);
+        let usage = Arc::new(atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&usage);
+        let budget = parent.child_with_reservation(move |used| {
+            if used > admitted.load(atomic::Ordering::Relaxed) {
+                return Err(shukuzo_core::memory::MemoryError::Exhausted);
+            }
+            observed.store(used, atomic::Ordering::Relaxed);
+            Ok(())
+        });
+        let lease = {
+            let _files = store.core().files.read();
+            store.core().lease(0)
+        };
+        let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        ceiling.store(ordered.charge.bytes(), atomic::Ordering::Relaxed);
+        assert!(ordered.insert(&[vec![1]]).is_err());
+
+        let refusing = Arc::new(
+            Budget::with_reservation(32 << 20, |_| {
+                Err(shukuzo_core::memory::MemoryError::Exhausted)
+            })
+            .unwrap(),
+        );
+        let (_, boundary_bytes) = crate::tests::allocated_bytes(|| refusing.charge(0));
+        let (result, refused_bytes) = crate::tests::allocated_bytes(|| {
+            write_run(
+                directory.path(),
+                usize::MAX,
+                0,
+                iter::empty::<Result<Term, StoreError>>(),
+                Some(&refusing),
+            )
+        });
+        assert!(result.is_err());
+        assert_eq!(refused_bytes, boundary_bytes, "run name/path allocated before admission");
+
+        let normal = Arc::new(Budget::new(32 << 20).unwrap());
+        let lease = {
+            let _files = store.core().files.read();
+            store.core().lease(0)
+        };
+        let mut ordered = RunBuilder::new(&store, 11, Some(&normal), Arc::new(lease)).unwrap();
+        ordered.insert(&[vec![1]]).unwrap();
+        let buffer = normal.child_with_reservation(|used| {
+            if used > size_of::<BufReader<std::fs::File>>() {
+                return Err(shukuzo_core::memory::MemoryError::Exhausted);
+            }
+            Ok(())
+        });
+        assert!(merged_runs(&ordered.runs, Some(&buffer)).is_err());
+
+        ceiling.store(usize::MAX, atomic::Ordering::Relaxed);
+        let merged = merged_files(&store, &budget, 9);
+        assert_eq!(crate::close::snapshot::live_members(&merged).unwrap(), 11);
+        let base = usage.load(atomic::Ordering::Relaxed);
+        let Source::Files { inputs, .. } = &merged.source else { panic!("file inputs") };
+        let metadata =
+            inputs.len() * (size_of::<Leaf<'static>>() + size_of::<bool>() + size_of::<Term>());
+        let allowances = inputs
+            .iter()
+            .map(|input| match input {
+                Input::File { cursor, .. } => cursor.allowance,
+                Input::Runs { .. } => panic!("kept file inputs"),
+            })
+            .collect::<Vec<_>>();
+        for bytes in [metadata + allowances[0] - 1, metadata + allowances.iter().sum::<usize>()] {
+            ceiling.store(base + bytes, atomic::Ordering::Relaxed);
+            let error = crate::close::snapshot::live_members(&merged).unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
+        }
+
+        ceiling.store(usize::MAX, atomic::Ordering::Relaxed);
+        let subject = Entry::Index(crate::import::index::tests::path(
+            sp_core::crypto::AccountId32::type_info(),
+        ));
+        let sources = crate::import::index::tests::schema(
+            &crate::import::index::tests::metadata(false),
+            &crate::import::index::tests::extension(false),
+            &subject,
+        )
+        .unwrap()
+        .unwrap();
+        let storage = Arc::clone(&sources.values().next().unwrap().0);
+        let text = "excluded".repeat(129);
+        let payload_bytes = text.len();
+        let excluded = Entry::Index(scale_info::Path { segments: vec![text] });
+        let declarations = [(
+            0..=9,
+            Some(std::collections::BTreeMap::from([(excluded.clone(), (storage, Vec::new()))])),
+        )];
+        let base = usage.load(atomic::Ordering::Relaxed);
+        let shared = size_of::<(BTreeSet<Entry>, Charge)>() + 2 * size_of::<usize>();
+        let node = crate::availability::tree_bytes::<Entry>(1).unwrap();
+        let entry_bytes = crate::availability::entry_bytes(&excluded).unwrap();
+        for bytes in [shared - 1, shared + node + entry_bytes - 1] {
+            ceiling.store(base + bytes, atomic::Ordering::Relaxed);
+            let (result, copies) = crate::tests::allocations_of(payload_bytes, || {
+                crate::import::index::occurrence_exclusions(&declarations, 9, Some(&budget))
+            });
+            assert!(matches!(result, Err(error) if error.kind() == crate::ErrorKind::Exhausted));
+            assert_eq!(copies, 0, "exclusion payload cloned before admission");
+        }
+        ceiling.store(usize::MAX, atomic::Ordering::Relaxed);
+        assert!(
+            crate::import::index::occurrence_exclusions(&declarations, 9, Some(&budget))
+                .unwrap()
+                .0
+                .contains(&excluded)
+        );
+
+        let entry = Entry::Index(scale_info::Path { segments: vec!["generated".into()] });
+        let snapshot_kind =
+            crate::file::Kind::Storage(crate::file::Storage::Snapshot(entry.clone()));
+        let previous = crate::close::tests::native_record(
+            &store,
+            &snapshot_kind,
+            crate::file::Range::Snapshot(0),
+            Vec::new(),
+        );
+        let changes = crate::file::Kind::Storage(crate::file::Storage::Changes(entry.clone()));
+        let mut record = crate::close::tests::native_record(
+            &store,
+            &changes,
+            crate::file::Range::Changes(1..=1),
+            Vec::new(),
+        );
+        let counts_payload = vec![42; 1021];
+        let payload_bytes = counts_payload.len();
+        record.writes =
+            crate::file::LogicalWrites::new(vec![(Entry::Child(counts_payload.into()), 1)])
+                .unwrap();
+        for record in [&previous, &record] {
+            store.core().checked.lock().insert(&record.file.hash(), None);
+        }
+        let current = std::collections::BTreeMap::from([(
+            (changes, 1),
+            crate::close::snapshot::Current {
+                range: record.range,
+                blocks: crate::close::snapshot::Counts::new(),
+                runs: Some(Arc::new(
+                    RunBuilder::new(&store, 1, Some(&normal), {
+                        let _files = store.core().files.read();
+                        Arc::new(store.core().lease(1))
+                    })
+                    .unwrap()
+                    .finish()
+                    .unwrap(),
+                )),
+            },
+        )]);
+        let excluded = crate::import::index::occurrence_exclusions(&[], 1, Some(&normal)).unwrap();
+        let previous = {
+            let _files = store.core().files.read();
+            crate::pin::Kept::new(store.core(), &(snapshot_kind, 0), previous).unwrap()
+        };
+        let writing = crate::close::Writing::new(&store).unwrap();
+        let lease = Arc::new(store.core().lease(0));
+        let (merged, copies) = crate::tests::allocations_of(payload_bytes, || {
+            crate::close::snapshot::merged(
+                &crate::close::snapshot::Merging {
+                    writing: &writing,
+                    files: &store.core().published.load().published.catalogue,
+                    lease: &lease,
+                },
+                &entry,
+                crate::close::snapshot::Previous { block: 0, kept: &previous },
+                1,
+                &current,
+                excluded,
+                Some(&normal),
+            )
+        });
+        let _ = merged.unwrap();
+        assert_eq!(copies, 0, "merged inputs cloned unused LogicalWrites payload");
+    }
+
+    #[test]
+    fn run_refusal_precedes_insertion() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let parent = Arc::new(Budget::new(32 << 20).unwrap());
+        let budget =
+            parent.child_with_reservation(|_| Err(shukuzo_core::memory::MemoryError::Exhausted));
+        let lease = {
+            let _files = store.core().files.read();
+            store.core().lease(0)
+        };
+        assert!(RunBuilder::new(&store, 0, Some(&budget), Arc::new(lease)).is_err());
+    }
+}
