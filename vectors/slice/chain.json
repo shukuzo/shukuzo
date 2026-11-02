@@ -1,0 +1,22 @@
+{
+  "shukuzo": {
+    "hardForks": [
+      {
+        "setId": 0,
+        "block": [
+          "0x441d47f470c38bde5801225da29f560e7205ee6534a3569966927607ef83e53b",
+          8870575
+        ],
+        "authorities": [
+          [
+            "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+            1
+          ]
+        ],
+        "lastFinalized": null
+      }
+    ],
+    "timestamp": null,
+    "indexAliases": []
+  }
+}

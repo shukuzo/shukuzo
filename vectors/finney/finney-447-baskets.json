@@ -1,0 +1,29 @@
+{
+  "chain": "Finney",
+  "block_number": 8867449,
+  "block_hash": "0xa0f8402e1a259259e203ad0a2c2c4113337e018e7e0613cf07da8f7591cdf63a",
+  "spec_version": 447,
+  "calls": [
+    {
+      "method": "betaBasket_getValidatorSummary",
+      "params": [
+        "5HbScNssaEfioJHXjcXdpyqo1AKnYjymidGF8opcF9rTFZdT",
+        "0xa0f8402e1a259259e203ad0a2c2c4113337e018e7e0613cf07da8f7591cdf63a"
+      ],
+      "runtime_api": "BetaBasketRuntimeApi_get_validator_basket_summary",
+      "scale_input": "0xf49e736c28d28ffd1a72809332be7e46b9b02c50b4c55ffd06b0a62c2902c643",
+      "result_bytes": 3403,
+      "result_sha256": "b100dd575cb1a4aa978d11bef2c3f4b736a9f6181dcac36e03a84062f052c3ab"
+    },
+    {
+      "method": "betaBasket_getAllBaskets",
+      "params": [
+        "0xa0f8402e1a259259e203ad0a2c2c4113337e018e7e0613cf07da8f7591cdf63a"
+      ],
+      "runtime_api": "BetaBasketRuntimeApi_get_all_validator_baskets",
+      "scale_input": "0x",
+      "result_bytes": 199463,
+      "result_sha256": "f77f3dcf075679711fe435a7d96a554678edc58ab7379c98f411530e5622a063"
+    }
+  ]
+}

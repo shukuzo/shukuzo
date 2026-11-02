@@ -1,0 +1,17 @@
+[[chain]]
+name = "finney"
+repository = "https://github.com/RaoFoundation/subtensor.git"
+revision = "14cde6410fe8ec81a940e290c56f94a632a0988d"
+path = "chainspecs/raw_spec_finney.json"
+
+[[chain]]
+name = "asset-hub"
+repository = "https://github.com/paritytech/polkadot-sdk.git"
+revision = "1dce1e4c9029215c6f2c1c082d02cb42f80e39d3"
+path = "cumulus/parachains/chain-specs/asset-hub-polkadot.json"
+
+[[chain]]
+name = "polkadot"
+repository = "https://github.com/paritytech/polkadot-sdk.git"
+revision = "1dce1e4c9029215c6f2c1c082d02cb42f80e39d3"
+path = "polkadot/node/service/chain-specs/polkadot.json"

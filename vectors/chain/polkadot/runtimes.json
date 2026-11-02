@@ -1,0 +1,16 @@
+[
+  {
+    "kind": "genesis",
+    "location": "0x3a636f6465",
+    "code_hash": "e93ca5a470e38164262c423d5d5338c09bc63d8d0f495e874f4ba0eeeca5fb3b",
+    "bytes": 1848626,
+    "sha256": "aec31f3f36c98c3a9e145534d24759317b93fe3cd05c61d709104a2cafe05d7d"
+  },
+  {
+    "kind": "substitute",
+    "location": "5203203",
+    "code_hash": "37a9655b95082a5bf9e7edcbdb0c4d2972bae0b5cc58bdebdc7c41b64fca20fe",
+    "bytes": 2030359,
+    "sha256": "3ac7cf7f85433baa54065c4e9f4a4180fa94a14760d1e814dedf3df5770943d1"
+  }
+]

@@ -1,0 +1,105 @@
+{
+  "format_version": 1,
+  "repository": "https://github.com/RaoFoundation/subtensor",
+  "commit": "d1718c99c34cf96abbf2bf09c0e9e48b945c76f5",
+  "comment": "The Finney node RPC assembly registers EthApi, EthFilterApi, EthPubSubApi, NetApi, Web3Api and DebugApi. These are chain client declarations, not recorded execution answers or a historical runtime activation claim. Re-read https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/node/src/ethereum.rs#L407. The vendored Frontier declarations are part of this same repository commit.",
+  "declarations": [
+    {
+      "rpc_trait": "EthApi",
+      "path": "vendor/frontier/client/rpc-core/src/eth.rs",
+      "methods": [
+        "eth_protocolVersion",
+        "eth_syncing",
+        "eth_coinbase",
+        "eth_accounts",
+        "eth_blockNumber",
+        "eth_chainId",
+        "eth_getBlockByHash",
+        "eth_getBlockByNumber",
+        "eth_getBlockTransactionCountByHash",
+        "eth_getBlockTransactionCountByNumber",
+        "eth_getBlockReceipts",
+        "eth_getUncleCountByBlockHash",
+        "eth_getUncleCountByBlockNumber",
+        "eth_getUncleByBlockHashAndIndex",
+        "eth_getUncleByBlockNumberAndIndex",
+        "eth_getTransactionByHash",
+        "eth_getTransactionByBlockHashAndIndex",
+        "eth_getTransactionByBlockNumberAndIndex",
+        "eth_getTransactionReceipt",
+        "eth_getBalance",
+        "eth_getStorageAt",
+        "eth_getTransactionCount",
+        "eth_getCode",
+        "eth_call",
+        "eth_estimateGas",
+        "eth_pendingTransactions",
+        "eth_gasPrice",
+        "eth_feeHistory",
+        "eth_maxPriorityFeePerGas",
+        "eth_mining",
+        "eth_hashrate",
+        "eth_getWork",
+        "eth_submitHashrate",
+        "eth_submitWork",
+        "eth_sendTransaction",
+        "eth_sendRawTransaction"
+      ],
+      "comment": "Subtensor registers EthApi through create_eth; https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/node/src/ethereum.rs#L407 and https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc-core/src/eth.rs declare these request names. eth_subscription is a notification, not another request."
+    },
+    {
+      "rpc_trait": "EthFilterApi",
+      "path": "vendor/frontier/client/rpc-core/src/eth.rs",
+      "methods": [
+        "eth_newFilter",
+        "eth_newBlockFilter",
+        "eth_newPendingTransactionFilter",
+        "eth_getFilterChanges",
+        "eth_getFilterLogs",
+        "eth_uninstallFilter",
+        "eth_getLogs"
+      ],
+      "comment": "Subtensor registers EthFilterApi through create_eth; https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/node/src/ethereum.rs#L407 and https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc-core/src/eth.rs declare these request names. eth_subscription is a notification, not another request."
+    },
+    {
+      "rpc_trait": "EthPubSubApi",
+      "path": "vendor/frontier/client/rpc-core/src/eth_pubsub.rs",
+      "methods": [
+        "eth_subscribe",
+        "eth_unsubscribe"
+      ],
+      "comment": "Subtensor registers EthPubSubApi through create_eth; https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/node/src/ethereum.rs#L407 and https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc-core/src/eth_pubsub.rs declare these request names. eth_subscription is a notification, not another request."
+    },
+    {
+      "rpc_trait": "NetApi",
+      "path": "vendor/frontier/client/rpc-core/src/net.rs",
+      "methods": [
+        "net_version",
+        "net_peerCount",
+        "net_listening"
+      ],
+      "comment": "Subtensor registers NetApi through create_eth; https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/node/src/ethereum.rs#L407 and https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc-core/src/net.rs declare these request names. eth_subscription is a notification, not another request."
+    },
+    {
+      "rpc_trait": "Web3Api",
+      "path": "vendor/frontier/client/rpc-core/src/web3.rs",
+      "methods": [
+        "web3_clientVersion",
+        "web3_sha3"
+      ],
+      "comment": "Subtensor registers Web3Api through create_eth; https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/node/src/ethereum.rs#L407 and https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc-core/src/web3.rs declare these request names. eth_subscription is a notification, not another request."
+    },
+    {
+      "rpc_trait": "DebugApi",
+      "path": "vendor/frontier/client/rpc-core/src/debug.rs",
+      "methods": [
+        "debug_getRawHeader",
+        "debug_getRawBlock",
+        "debug_getRawTransaction",
+        "debug_getRawReceipts",
+        "debug_getBadBlocks"
+      ],
+      "comment": "Subtensor registers DebugApi through create_eth; https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/node/src/ethereum.rs#L407 and https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc-core/src/debug.rs declare these request names. eth_subscription is a notification, not another request."
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+Load a node key from a file or stdin and print the corresponding peer-id
+
+Usage: node-subtensor-d1718c99c key inspect-node-key [OPTIONS]
+
+Options:
+      --file <FILE>        Name of file to read the secret key from. If not given, the secret key is
+                           read from stdin (up to EOF)
+      --bin                The input is in raw binary format. If not given, the input is read as an
+                           hex encoded string
+  -n, --network <NETWORK>  This argument is deprecated and has no effect for this command
+  -h, --help               Print help

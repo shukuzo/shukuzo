@@ -1,0 +1,12 @@
+{
+  "revision": "d1718c99c",
+  "sha256": "76ff150cb73fd976b53e31d69d22a6b8435a1e04357e5bd64fe2624a08578244",
+  "version": {
+    "argv": [
+      "--version"
+    ],
+    "status": 2,
+    "stdout": "",
+    "stderr": "error: unexpected argument '--version' found\n\n  tip: a similar argument exists: '--reserved-only'\n\nUsage: node-subtensor-d1718c99c --reserved-only\n\nFor more information, try '--help'.\n"
+  }
+}

@@ -1,0 +1,101 @@
+{
+  "format_version": 1,
+  "scope": "Recorded RPC-derived input for representation qualification; no finality or state-root qualification is claimed by these samples.",
+  "origin": "Finney blocks 8870129, 8870204 and 8874603 (hashes below), recorded on 2026-09-07 and 2026-09-08 from wss://archive.chain.opentensor.ai:443: each header and body as chain_getBlock returns them at the block's hash, and the System.Events and Timestamp.Now values state_getStorage returns there.",
+  "code_hash": "2cd343bec81ad88125ebc68a76e176fb566da800dabc0c2421a10bd6ff90f189",
+  "metadata_version": 16,
+  "spec_version": 447,
+  "metadata": {
+    "origin": "The metadata inside the state_call Metadata_metadata_at_version(16) answer at Finney block 8867449 (0xa0f8402e1a259259e203ad0a2c2c4113337e018e7e0613cf07da8f7591cdf63a), after its Option tag and length prefix.",
+    "bytes": 367071,
+    "blake2_256": "f606ffa18a8255a267acc5b1c5c5d7dcced8c74d35844fb8814400257a9ba6ae"
+  },
+  "blocks": [
+    {
+      "file": "8870129.json",
+      "number": 8870129,
+      "hash": "9cfba529fc20a355f065e8bd298bf89e8ccbec7672c1cd9373722a7108719214",
+      "sha256": "ff19384c1c179cff35845a2b26492b07a7aba630f4a6cf1bb9cff55446f3af7c",
+      "bytes": 32531,
+      "purpose": "Utility.batch",
+      "extrinsic_index": 17
+    },
+    {
+      "file": "8870204.json",
+      "number": 8870204,
+      "hash": "b5a1b7701f61917371e3e48616144fdb1c2ff54383c4413a9bf80fc8027e40e2",
+      "sha256": "f60b6c1011ddd1dd1d07dc548c93cdfdc1beaa9d0713c111e95204da6a5e218a",
+      "bytes": 30344,
+      "purpose": "Commitments.set_commitment",
+      "extrinsic_index": 11
+    },
+    {
+      "file": "8874603.json",
+      "number": 8874603,
+      "hash": "6cf1a299019f9e35365d1e0ecc07c575577fc4d559fe7a08f98bc882f9b506f9",
+      "sha256": "fbf398b4699a05608b01f06ea336e9c1956da5b6fd23f19aaf0fd2116668c075",
+      "bytes": 14673,
+      "purpose": "events",
+      "extrinsic_index": null
+    }
+  ],
+  "runtime": {
+    "file": "runtime.code",
+    "origin": "The :code value state_getStorage(0x3a636f6465) returns at Finney block 8867449 (0xa0f8402e1a259259e203ad0a2c2c4113337e018e7e0613cf07da8f7591cdf63a).",
+    "bytes": 2466593,
+    "blake2_256": "2cd343bec81ad88125ebc68a76e176fb566da800dabc0c2421a10bd6ff90f189",
+    "sha256": "dbc3047f8cf287c9a97a7208d395603ed2380041d5f6e0fe7ec78ae7379ced67",
+    "scope": "Exact recorded :code chain-state blob; input data, not copied dependency implementation source."
+  },
+  "closing": {
+    "file": "closing.json",
+    "number": 8867449,
+    "origin": "Finney block 8867449 (0xa0f8402e1a259259e203ad0a2c2c4113337e018e7e0613cf07da8f7591cdf63a): for each entry, the last value the block's storage changes wrote in the main trie under the entry's prefix; state_getStorage returns each at the block's hash.",
+    "selection": "Last main-trie value for each upstream twox128(pallet)||twox128(entry) prefix, matching typed_rows_follow_arrow_shape.",
+    "entries": [
+      "MevShield.AuthorKeys",
+      "System.Events"
+    ],
+    "bytes": 17915,
+    "sha256": "fc0fee57fc0caeaa2a472763fbb92262794e6b22841e0373b92f5f5c975386e4",
+    "code_hash": "2cd343bec81ad88125ebc68a76e176fb566da800dabc0c2421a10bd6ff90f189",
+    "metadata_blake2_256": "f606ffa18a8255a267acc5b1c5c5d7dcced8c74d35844fb8814400257a9ba6ae",
+    "scope": "Recorded representation inputs; no finality or state-root qualification.",
+    "block_hash": "0xa0f8402e1a259259e203ad0a2c2c4113337e018e7e0613cf07da8f7591cdf63a"
+  },
+  "entries": {
+    "file": "entries.json",
+    "bytes": 230178,
+    "sha256": "811d5116d5ab14d9a1be2c698e99fe9062202d58908ad3bbb7a502c1c56d08b6",
+    "collector_sha256": "4658be1af70a2c658cdc8b572e6ae9aadb5a81fb776ea5fecf1711899298949c",
+    "original_collector_sha256": "326b10b200b92f8d5d8882e1a355f0fbf55561748c5e07afdf4541a37921b833",
+    "selection": "Original bootstrap-first main-entry sample, then first present change only for unseen entry; metadata declaration order selects269 entries. One-based source row/line is kept in each sample.",
+    "extraction": {
+      "bootstrap_main_rows": 3538198,
+      "bootstrap_identities": 308,
+      "change_rows": 15153374,
+      "undeclared_leftovers": 41,
+      "declared_entries": 374,
+      "decoded_entries": 269
+    },
+    "sources": [
+      {
+        "file": "changes/8867459.jsonl.gz",
+        "bytes": 81642,
+        "sha256": "21981f30248dd74d337d9cc406b360101809114f905cebf8e9a0e0f8313e3250"
+      },
+      {
+        "file": "changes/8867471.jsonl.gz",
+        "bytes": 90418,
+        "sha256": "52575c4518772c717539de047f975245f77252c8ed127778d98116cb307960ff"
+      },
+      {
+        "file": "prototype-bootstrap/bootstrap.parquet",
+        "bytes": 196049470,
+        "sha256": "8defcf6b8ab2a6b0a7cdcac351f09ad6f0afee7d3bced46f5b77a38e1054d965"
+      }
+    ],
+    "metadata_blake2_256": "f606ffa18a8255a267acc5b1c5c5d7dcced8c74d35844fb8814400257a9ba6ae",
+    "scope": "Recorded representation inputs; native collector decoded and reconstructed all269 entries. No finality or state-root qualification is claimed by samples."
+  }
+}

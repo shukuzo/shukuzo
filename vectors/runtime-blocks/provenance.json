@@ -1,0 +1,19 @@
+{
+  "format_version": 1,
+  "chain": "Bittensor Finney (chain spec id \"bittensor\"), genesis 0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03",
+  "recorded": "2026-10-25 from a Finney archive node over public JSON-RPC; block hashes confirmed against https://archive.chain.opentensor.ai on 2026-11-13",
+  "scope": "Four Finney runtimes, each at the last block it executed: the first runtime, the runtime the chain spec's code substitute replaces, one from the middle of the chain's history and the latest at recording. For each, the block, its parent's header and the storage the block's execution and the runtime's version and metadata calls read from the parent's state.",
+  "blocks": [
+    { "spec": 101, "number": 560, "hash": "0x10cb5010bec82e7797708c5640ce57de43b4d6512aab195abd11791c346aca45", "parent": "0x8a14c3e716a69f1b80d01854f3d9430b31aee0746f88dbcf6f697435c029548e" },
+    { "spec": 143, "number": 2587196, "hash": "0x8a6830ac1e9034363035f1e45e49be046223fd8769baa9ff19da7c43e9aa8c43", "parent": "0xcd42beca215dd0ec68b7649d5ef5a0a6e758bce43bda95828abea0ef7946925b" },
+    { "spec": 202, "number": 4209445, "hash": "0xb01416ccfd2f9c910d70cef7a3df75d02324fe3f82e83ed5c9903f327a759714", "parent": "0x83a8537200e78c7abb024d665fcae335fe7ed124e5f9eba18ce25070800fc12f" },
+    { "spec": 481, "number": 9330688, "hash": "0x8689584c4f0fb5c6d23bc38c46364f2817509d5c10323996203eeb6f96aca83c", "parent": "0x83c9931123bf8540702c815bc8165155a81e09e859c51ec2750663b4f2f8d324" }
+  ],
+  "files": {
+    "{spec}.scale": "SCALE (Vec<OpaqueExtrinsic>, StorageProof): the block's extrinsics, as chain_getBlock(hash) returns them, and the trie nodes of the parent's state that Core_version, Metadata_metadata and Core_execute_block read, each obtainable with state_getReadProof(keys, parent)",
+    "headers/{first:010}.scale.zst": "zstd of SCALE (H256 parent hash of block first, Vec<(state root, extrinsics root, digest)>) of the 512 headers from block first on, as chain_getHeader returns them, ending before block 9330688",
+    "target.scale": "SCALE (Header, Vec<u8>) of block 9330688, as chain_getHeader returns it",
+    "code-substitutes.json": "the codeSubstitutes object of Finney's raw chain spec: the code that replaces spec 143 from block 2585476 (hash 0x3a90d54a99796808d80760919f959866a9ca4d5aeff33b4e6caeedfce98aa05e) on"
+  },
+  "checks": "Each block's header hashes to its hash above and names its parent's; its extrinsics' ordered trie root is its header's extrinsics root; every proof node is read under its parent header's state root; and the block's execution yields its header's state root."
+}

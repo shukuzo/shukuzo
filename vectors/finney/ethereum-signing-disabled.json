@@ -1,0 +1,26 @@
+{
+  "method": "eth_sendTransaction",
+  "chainId": "0x3c4",
+  "params": [
+    {
+      "from": "0x1212121212121212121212121212121212121212",
+      "nonce": "0x0",
+      "gas": "0x5208",
+      "chainId": "0x1"
+    }
+  ],
+  "stock": {
+    "revision": "d1718c99c34cf96abbf2bf09c0e9e48b945c76f5",
+    "binarySha256": "76ff150cb73fd976b53e31d69d22a6b8435a1e04357e5bd64fe2624a08578244",
+    "error": {
+      "code": -32603,
+      "message": "chain id is mismatch"
+    }
+  },
+  "shukuzo": {
+    "error": {
+      "code": -32603,
+      "message": "no signer available"
+    }
+  }
+}

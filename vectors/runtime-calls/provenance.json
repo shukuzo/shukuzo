@@ -1,0 +1,195 @@
+{
+  "format_version": 1,
+  "scope": "Answers of state_call recorded once from the public Finney archive node the vectors were fetched from, at the vectors' blocks 8867449, 8870972 and 8874496 and, for TransactionPaymentApi_query_info and TaggedTransactionQueue_validate_transaction, their parents; each block header equalled the vectors' header. Metadata_metadata_at_version answers keep their length and SHA-256 instead of their bytes.",
+  "recorded": {
+    "endpoint": "wss://archive.chain.opentensor.ai:443",
+    "method": "state_call",
+    "utc_date": "2026-10-12T14:05:50+00:00",
+    "system_name": "Subtensor Node",
+    "system_version": "4.0.0-dev-4b19dc31fc2",
+    "system_chain": "Bittensor",
+    "genesis_hash": "0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03",
+    "runtime_versions": {
+      "8867449": {
+        "specName": "node-subtensor",
+        "specVersion": 447,
+        "implVersion": 1,
+        "transactionVersion": 1
+      },
+      "8870972": {
+        "specName": "node-subtensor",
+        "specVersion": 447,
+        "implVersion": 1,
+        "transactionVersion": 1
+      },
+      "8874496": {
+        "specName": "node-subtensor",
+        "specVersion": 447,
+        "implVersion": 1,
+        "transactionVersion": 1
+      }
+    },
+    "blocks": {
+      "8867449": {
+        "block_hash": "0xa0f8402e1a259259e203ad0a2c2c4113337e018e7e0613cf07da8f7591cdf63a",
+        "header_equals_recorded": true,
+        "signer": "0xf49e736c28d28ffd1a72809332be7e46b9b02c50b4c55ffd06b0a62c2902c643",
+        "extrinsic_index": 17,
+        "extrinsic_len": 416,
+        "declared_apis": [
+          "AccountNonceApi",
+          "AuraApi",
+          "BabeApi",
+          "BetaBasketRuntimeApi",
+          "BlockBuilder",
+          "ContractsApi",
+          "ConvertTransactionRuntimeApi",
+          "Core",
+          "DelegateInfoRuntimeApi",
+          "EthereumRuntimeRPCApi",
+          "GenesisBuilder",
+          "GrandpaApi",
+          "Metadata",
+          "NeuronInfoRuntimeApi",
+          "OffchainWorkerApi",
+          "ProxyFilterRuntimeApi",
+          "SessionKeys",
+          "ShieldApi",
+          "StakeInfoRuntimeApi",
+          "SubnetInfoRuntimeApi",
+          "SubnetRegistrationRuntimeApi",
+          "SwapRuntimeApi",
+          "TaggedTransactionQueue",
+          "TransactionPaymentApi",
+          "TransactionPaymentCallApi"
+        ],
+        "subtensor_methods": [
+          "ContractsApi_get_storage",
+          "DelegateInfoRuntimeApi_get_delegate",
+          "NeuronInfoRuntimeApi_get_neuron_lite",
+          "SubnetInfoRuntimeApi_get_dynamic_info",
+          "StakeInfoRuntimeApi_get_stake_info_for_coldkey",
+          "SubnetRegistrationRuntimeApi_get_network_registration_cost",
+          "BetaBasketRuntimeApi_get_root_basket_total_nav",
+          "ProxyFilterRuntimeApi_get_proxy_types",
+          "SwapRuntimeApi_current_alpha_price",
+          "ShieldApi_is_shielded_using_current_key"
+        ],
+        "view_functions": [
+          "Proxy.check_permissions",
+          "Proxy.is_superset"
+        ],
+        "babe_declared": true
+      },
+      "8870972": {
+        "block_hash": "0x07408e4213f26e9d816bbd814cc1134b19313f22f79dbf6bcef0dec486b7a739",
+        "header_equals_recorded": true,
+        "signer": "0xf678cafcb66e72edbee6a71b505fc65d4b2cc9ed6f744da755033e7dc3072278",
+        "extrinsic_index": 12,
+        "extrinsic_len": 160,
+        "declared_apis": [
+          "AccountNonceApi",
+          "AuraApi",
+          "BabeApi",
+          "BetaBasketRuntimeApi",
+          "BlockBuilder",
+          "ContractsApi",
+          "ConvertTransactionRuntimeApi",
+          "Core",
+          "DelegateInfoRuntimeApi",
+          "EthereumRuntimeRPCApi",
+          "GenesisBuilder",
+          "GrandpaApi",
+          "Metadata",
+          "NeuronInfoRuntimeApi",
+          "OffchainWorkerApi",
+          "ProxyFilterRuntimeApi",
+          "SessionKeys",
+          "ShieldApi",
+          "StakeInfoRuntimeApi",
+          "SubnetInfoRuntimeApi",
+          "SubnetRegistrationRuntimeApi",
+          "SwapRuntimeApi",
+          "TaggedTransactionQueue",
+          "TransactionPaymentApi",
+          "TransactionPaymentCallApi"
+        ],
+        "subtensor_methods": [
+          "ContractsApi_get_storage",
+          "DelegateInfoRuntimeApi_get_delegate",
+          "NeuronInfoRuntimeApi_get_neuron_lite",
+          "SubnetInfoRuntimeApi_get_dynamic_info",
+          "StakeInfoRuntimeApi_get_stake_info_for_coldkey",
+          "SubnetRegistrationRuntimeApi_get_network_registration_cost",
+          "BetaBasketRuntimeApi_get_root_basket_total_nav",
+          "ProxyFilterRuntimeApi_get_proxy_types",
+          "SwapRuntimeApi_current_alpha_price",
+          "ShieldApi_is_shielded_using_current_key"
+        ],
+        "view_functions": [
+          "Proxy.check_permissions",
+          "Proxy.is_superset"
+        ],
+        "babe_declared": true
+      },
+      "8874496": {
+        "block_hash": "0x69e08164e5370c6d8698a6d171a9c320e5b4f6b2bb18656d70fd62b3eca65640",
+        "header_equals_recorded": true,
+        "signer": "0xf098da38f50643261b46ef52c5651d3ef55ff71d51277449bbf323f6fd89d10b",
+        "extrinsic_index": 3,
+        "extrinsic_len": 126,
+        "declared_apis": [
+          "AccountNonceApi",
+          "AuraApi",
+          "BabeApi",
+          "BetaBasketRuntimeApi",
+          "BlockBuilder",
+          "ContractsApi",
+          "ConvertTransactionRuntimeApi",
+          "Core",
+          "DelegateInfoRuntimeApi",
+          "EthereumRuntimeRPCApi",
+          "GenesisBuilder",
+          "GrandpaApi",
+          "Metadata",
+          "NeuronInfoRuntimeApi",
+          "OffchainWorkerApi",
+          "ProxyFilterRuntimeApi",
+          "SessionKeys",
+          "ShieldApi",
+          "StakeInfoRuntimeApi",
+          "SubnetInfoRuntimeApi",
+          "SubnetRegistrationRuntimeApi",
+          "SwapRuntimeApi",
+          "TaggedTransactionQueue",
+          "TransactionPaymentApi",
+          "TransactionPaymentCallApi"
+        ],
+        "subtensor_methods": [
+          "ContractsApi_get_storage",
+          "DelegateInfoRuntimeApi_get_delegate",
+          "NeuronInfoRuntimeApi_get_neuron_lite",
+          "SubnetInfoRuntimeApi_get_dynamic_info",
+          "StakeInfoRuntimeApi_get_stake_info_for_coldkey",
+          "SubnetRegistrationRuntimeApi_get_network_registration_cost",
+          "BetaBasketRuntimeApi_get_root_basket_total_nav",
+          "ProxyFilterRuntimeApi_get_proxy_types",
+          "SwapRuntimeApi_current_alpha_price",
+          "ShieldApi_is_shielded_using_current_key"
+        ],
+        "view_functions": [
+          "Proxy.check_permissions",
+          "Proxy.is_superset"
+        ],
+        "babe_declared": true
+      }
+    },
+    "refused": []
+  },
+  "files": {
+    "calls.json": {
+      "bytes": 72225,
+      "sha256": "a6e369b23938d1bf70fb105191dda475e8166feeb9bba38e2dbe6448d7187e47"
+    }
+  }
+}

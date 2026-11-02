@@ -1,0 +1,128 @@
+{
+  "format_version": 1,
+  "records": [
+    {
+      "bytes": 139779,
+      "calls": [
+        {
+          "ext_allocator_free_version_1": 6,
+          "ext_allocator_malloc_version_1": 7,
+          "ext_logging_max_level_version_1": 1
+        },
+        {
+          "ext_allocator_free_version_1": 5109,
+          "ext_allocator_malloc_version_1": 5110,
+          "ext_logging_max_level_version_1": 1
+        }
+      ],
+      "code_hash": "1465b45cc42bd7347a5d792092abfff3fbea88d0624679534a0dc3abe8c37175",
+      "fuel": [
+        24386,
+        22102177
+      ],
+      "hash": "3ffde123b076882c216adb524bc2853cea682b0fda69f001de97f27c66ea07b5",
+      "metadata_version": 14,
+      "spec_name": "statemint",
+      "spec_version": 601,
+      "system_version": 0
+    },
+    {
+      "bytes": 156942,
+      "calls": [
+        {
+          "ext_allocator_free_version_1": 6,
+          "ext_allocator_malloc_version_1": 7
+        },
+        {
+          "ext_allocator_free_version_1": 287,
+          "ext_allocator_malloc_version_1": 288
+        }
+      ],
+      "code_hash": "37a9655b95082a5bf9e7edcbdb0c4d2972bae0b5cc58bdebdc7c41b64fca20fe",
+      "fuel": [
+        28090,
+        12991733
+      ],
+      "hash": "93b9065e4a6b8327ca1ce90e9ac3d7d967a660dcc5cda408e2595aa3e5c1ab46",
+      "metadata_version": 12,
+      "spec_name": "polkadot",
+      "spec_version": 30,
+      "system_version": 0
+    },
+    {
+      "bytes": 44515,
+      "calls": [
+        {
+          "ext_allocator_free_version_1": 6,
+          "ext_allocator_malloc_version_1": 7,
+          "ext_logging_max_level_version_1": 1
+        },
+        {
+          "ext_allocator_free_version_1": 2519,
+          "ext_allocator_malloc_version_1": 2520,
+          "ext_logging_max_level_version_1": 1
+        }
+      ],
+      "code_hash": "47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f",
+      "fuel": [
+        28000,
+        8596073
+      ],
+      "hash": "cea2015712810cd83393b6294368cedb0ea9b55d10e101e7c2f44c40dc8b3aaa",
+      "metadata_version": 14,
+      "spec_name": "node-subtensor",
+      "spec_version": 101,
+      "system_version": 1
+    },
+    {
+      "bytes": 88251,
+      "calls": [
+        {
+          "ext_allocator_free_version_1": 3,
+          "ext_allocator_malloc_version_1": 4,
+          "ext_logging_max_level_version_1": 1
+        },
+        {
+          "ext_allocator_free_version_1": 4422,
+          "ext_allocator_malloc_version_1": 4423,
+          "ext_logging_max_level_version_1": 1
+        }
+      ],
+      "code_hash": "739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77",
+      "fuel": [
+        27133,
+        15332684
+      ],
+      "hash": "c66a9edc4119dd4e352a699f585a0dfc9113444a8c178d639f72f1464f0fb654",
+      "metadata_version": 14,
+      "spec_name": "node-subtensor",
+      "spec_version": 143,
+      "system_version": 1
+    },
+    {
+      "bytes": 148733,
+      "calls": [
+        {
+          "ext_allocator_free_version_1": 6,
+          "ext_allocator_malloc_version_1": 7
+        },
+        {
+          "ext_allocator_free_version_1": 281,
+          "ext_allocator_malloc_version_1": 282
+        }
+      ],
+      "code_hash": "e93ca5a470e38164262c423d5d5338c09bc63d8d0f495e874f4ba0eeeca5fb3b",
+      "fuel": [
+        32206,
+        12197639
+      ],
+      "hash": "519149663ff5c0720db508aa3e74c5157517c579c05a06b84f54b8b6eedb3ae7",
+      "metadata_version": 11,
+      "spec_name": "polkadot",
+      "spec_version": 0,
+      "system_version": 0
+    }
+  ],
+  "sdk": "1dce1e4c9029215c6f2c1c082d02cb42f80e39d3",
+  "wasmi": "2.0.0"
+}

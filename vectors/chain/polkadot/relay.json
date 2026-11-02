@@ -1,0 +1,20 @@
+{
+  "capture_sha256": "fb4018f982cde261520c857959b4d211c631d1371e469133ae6037e9eb523fe6",
+  "code_hash": "2c8fd5d9578ce2b2f1010e341236ae9f2d08414501d359a15bd72044717ac84e",
+  "header": {
+    "digest": {
+      "logs": [
+        "0x0642414245b50103760000003885a31000000000ea2157f7f0f41410ccb80ebcf2c80dbea94fad628bdb7594c14b1f76618fc254dbf22451d45c8b2c71c1f59d5b4f2e25493ed9b8f8b9c6d20360f0648fe10606263eb0d67ddc0eb4f81399f4c8b0465654a8d8c2f2ef2003267c19e55b1ea10b",
+        "0x05424142450101e0b91fdb7996856c00346e1ebdc5e705e1f99dce14e82aa8ed101c234035461a2dac4a08f41d846b8ca4c4d24b909ba621eae18d6048da4f36c9a8351a84aa84"
+      ]
+    },
+    "extrinsicsRoot": "0x407bbd68058d6a54a3bea62d224dd64d5f0be4ebbcb9c19c4085970263c800c9",
+    "number": "0xd59f80",
+    "parentHash": "0x23f3db6b5e14fa7f69294383144cd86f1b0c199191c0b779057bf61836cc4919",
+    "stateRoot": "0xc69fdd6835b41fbec1a0241600d10ccc8035eda541b1bbbcb03f4e6ddfc1817d"
+  },
+  "metadata_hash": "f3f87b4170c86593d71427e87a747669dc4f048494bb49452957b7bd135e629e",
+  "metadata_version": 14,
+  "scope": "Code proven relative to the captured header; header finality is not established.",
+  "spec_version": 9340
+}

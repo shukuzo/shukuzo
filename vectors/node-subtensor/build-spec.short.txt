@@ -1,0 +1,39 @@
+The `build-spec` command used to build a specification
+
+Usage: node-subtensor-d1718c99c build-spec [OPTIONS]
+
+Options:
+      --raw
+          Force raw genesis storage output
+      --disable-default-bootnode
+          Disable adding the default bootnode to the specification. By default the
+          `/ip4/127.0.0.1/tcp/30333/p2p/NODE_PEER_ID` bootnode is added to the specification when no
+          bootnode exists
+      --chain <CHAIN_SPEC>
+          Specify the chain specification
+      --dev
+          Specify the development chain
+  -d, --base-path <PATH>
+          Specify custom base path
+  -l, --log <LOG_PATTERN>...
+          Sets a custom logging filter (syntax: `<target>=<level>`)
+      --detailed-log-output
+          Enable detailed log output
+      --disable-log-color
+          Disable log color output
+      --enable-log-reloading
+          Enable feature to dynamically update and reload the log filter
+      --tracing-targets <TARGETS>
+          Sets a custom profiling filter
+      --tracing-receiver <RECEIVER>
+          Receiver to process tracing messages [default: log] [possible values: log]
+      --node-key <KEY>
+          Secret key to use for p2p networking
+      --node-key-type <TYPE>
+          Crypto primitive to use for p2p networking [default: ed25519] [possible values: ed25519]
+      --node-key-file <FILE>
+          File from which to read the node's secret key to use for p2p networking
+      --unsafe-force-node-key-generation
+          Forces key generation if node-key-file file does not exist
+  -h, --help
+          Print help (see more with '--help')

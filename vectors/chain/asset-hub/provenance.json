@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/paritytech/polkadot-sdk.git",
+  "revision": "1dce1e4c9029215c6f2c1c082d02cb42f80e39d3",
+  "path": "cumulus/parachains/chain-specs/asset-hub-polkadot.json",
+  "bytes": 696457,
+  "sha256": "e613ad881902be61c410fd67fce0b4cad626ae9d1f8177ca74ea689785e24ddb",
+  "blake2_256": "abeeda98590b022f6f15988b1e8fd156541d502df8ec6965e230d3753bdb9b6d"
+}

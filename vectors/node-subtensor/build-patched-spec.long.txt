@@ -1,0 +1,84 @@
+Build a patched clone chainspec by syncing state, exporting raw state, and applying test patch
+
+Usage: node-subtensor-d1718c99c build-patched-spec [OPTIONS] --chain <CHAIN> --base-path <PATH> --output <FILE>
+
+Options:
+      --chain <CHAIN>
+          Chain spec identifier or path (same semantics as `--chain`)
+
+      --base-path <PATH>
+          Base path used for syncing and state export
+
+      --output <FILE>
+          Output file path for the final patched chainspec JSON
+
+      --sync <SYNC>
+          Sync mode for the temporary sync node
+
+          Possible values:
+          - full:        Full sync. Download and verify all blocks
+          - fast:        Download blocks without executing them. Download latest state with proofs
+          - fast-unsafe: Download blocks without executing them. Download latest state without
+            proofs
+          - warp:        Prove finality and download the latest state
+          
+          [default: warp]
+
+      --database <DATABASE>
+          Database backend for the temporary sync/export node
+
+          Possible values:
+          - rocksdb:               Facebooks RocksDB
+          - paritydb:              ParityDb. <https://github.com/paritytech/parity-db/>
+          - auto:                  Detect whether there is an existing database. Use it, if there
+            is, if not, create new instance of ParityDb
+          - paritydb-experimental: ParityDb. <https://github.com/paritytech/parity-db/>
+          
+          [default: paritydb]
+
+      --rpc-port <RPC_PORT>
+          RPC port used by the temporary sync node
+          
+          [default: 9966]
+
+      --port <PORT>
+          P2P port used by the temporary sync node
+          
+          [default: 30466]
+
+      --out-peers <OUT_PEERS>
+          Maximum outbound peers for the temporary sync node. Clone jobs run behind NAT and receive
+          no inbound connections, so every peer is one this node dials; warp proofs come only from
+          peers on a compatible release, and more outbound slots raise the chance of reaching one
+          
+          [default: 150]
+
+      --sync-timeout-sec <SYNC_TIMEOUT_SEC>
+          Maximum time to wait for sync completion
+          
+          [default: 7200]
+
+      --sync-lag-blocks <SYNC_LAG_BLOCKS>
+          Accept sync completion when current is within this many blocks of highest
+          
+          [default: 8]
+
+      --bootnodes <BOOTNODE>
+          Optional bootnodes for the sync step. Repeatable
+
+      --alice
+          Include Alice in patched validator authorities (default if no validator flags are passed;
+          Sudo is assigned to the first selected validator in Alice->Bob->Charlie order)
+
+      --bob
+          Include Bob in patched validator authorities (if any validator flag is set, only selected
+          validators are used; Sudo is assigned to the first selected validator in
+          Alice->Bob->Charlie order)
+
+      --charlie
+          Include Charlie in patched validator authorities (if any validator flag is set, only
+          selected validators are used; Sudo is assigned to the first selected validator in
+          Alice->Bob->Charlie order)
+
+  -h, --help
+          Print help (see a summary with '-h')

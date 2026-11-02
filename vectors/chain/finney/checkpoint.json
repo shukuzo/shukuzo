@@ -1,0 +1,9 @@
+{
+  "number": 8867448,
+  "hash": "511948e96e1d479d0a92d89bb976638780f2c65a93a5d5be710f22ee15c60200",
+  "signing_set_id": 5,
+  "signing_authorities": 20,
+  "delay": 0,
+  "next_authorities": 20,
+  "source": "node/src/service/warp_sync_checkpoint.rs:118-141"
+}

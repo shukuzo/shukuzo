@@ -1,0 +1,25 @@
+The `export-state` command used to export the state of a given block into a chain spec
+
+Usage: node-subtensor-d1718c99c export-state [OPTIONS] [HASH or NUMBER]
+
+Arguments:
+  [HASH or NUMBER]  Block hash or number
+
+Options:
+      --chain <CHAIN_SPEC>             Specify the chain specification
+      --dev                            Specify the development chain
+  -d, --base-path <PATH>               Specify custom base path
+  -l, --log <LOG_PATTERN>...           Sets a custom logging filter (syntax: `<target>=<level>`)
+      --detailed-log-output            Enable detailed log output
+      --disable-log-color              Disable log color output
+      --enable-log-reloading           Enable feature to dynamically update and reload the log
+                                       filter
+      --tracing-targets <TARGETS>      Sets a custom profiling filter
+      --tracing-receiver <RECEIVER>    Receiver to process tracing messages [default: log] [possible
+                                       values: log]
+      --state-pruning <PRUNING_MODE>   Specify the state pruning mode
+      --blocks-pruning <PRUNING_MODE>  Specify the blocks pruning mode [default: archive-canonical]
+      --database <DB>                  Select database backend to use [possible values: rocksdb,
+                                       paritydb, auto, paritydb-experimental]
+      --db-cache <MiB>                 Limit the memory the database cache can use
+  -h, --help                           Print help (see more with '--help')

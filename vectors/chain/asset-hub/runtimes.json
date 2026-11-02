@@ -1,0 +1,9 @@
+[
+  {
+    "kind": "genesis",
+    "location": "0x3a636f6465",
+    "code_hash": "62631e64fcf53d18e4064adea71a556aeff18519d8c8a5d71711e1e1b3ab2fcc",
+    "bytes": 347071,
+    "sha256": "4955ea25cabbed755ccf5388a4c895af2046293477917e21a163a2fd9e6de6b1"
+  }
+]

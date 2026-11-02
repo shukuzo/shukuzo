@@ -1,0 +1,83 @@
+{
+  "scope": "Recorded checkpoint, its immediate parent and 5000 authenticated successors through 8872448; end 0x29897144682e08ec5f577bd4fc92a8b564cad082bc4322d904eb69a0b796d06a, authority set 6. No later authority-transition or state/body/history qualification.",
+  "records": {
+    "finality-initial.json": {
+      "bytes": 739968,
+      "sha256": "fd9d28b40ac3ab8d40dcb5f11ad9c44b443b1a54b7d72727f83361ae34dc9335",
+      "acquired": "2026-09-07"
+    },
+    "finality-8868352.json": {
+      "bytes": 203173,
+      "sha256": "58a6df02265e974baec4cfa32ada23caa2c1ba44c880e96b2e4d12a13c45136e",
+      "acquired": "2026-09-07"
+    },
+    "finality-headers-8867449-8868352.json": {
+      "bytes": 1613148,
+      "sha256": "710ac048a67ed82d61c1bd610437198e67de4ec84489689dc523010dfca532c5",
+      "acquired": "2026-09-07"
+    },
+    "finality-headers-8867447-8867447.json": {
+      "bytes": 2195,
+      "sha256": "6b112d7753b04ea1f20de219edd7a5a1c721fb10c0c6ce4b72fb5863f26cdccb",
+      "acquired": "2026-09-07T19:02:48.885Z"
+    },
+    "finality-headers-8868353-8870401.json": {
+      "bytes": 2441864,
+      "sha256": "8231b082b962255909e94fa1e1f5f09541c894c37cb678ec9b3b1792db5b94d9",
+      "acquired": "2026-09-07T19:26:03.749Z",
+      "scope": "One source transport failure retained; missing every-third heights are in the separate continuation recording."
+    },
+    "finality-headers-8868381-8870400.json": {
+      "bytes": 1198603,
+      "sha256": "f4b7316c926d346bb172c0263bef9c0366d1c7056b80d724e106ca47b8391136",
+      "acquired": "2026-09-07T19:33:34.169Z"
+    },
+    "finality-8870400-8870401.json": {
+      "bytes": 264242,
+      "sha256": "cd9a59f835669cb3f111c94fe7bd509cd27c256a3e4c697f272cf2b33656df28",
+      "acquired": "2026-09-07T19:38:41.587Z"
+    },
+    "finality-headers-8870401-8872448.json": {
+      "bytes": 2487929,
+      "sha256": "267852f6f890928a3465829899b17562e16cce7f1919f5d51693fdb3f95f3d76",
+      "acquired": "2026-09-08",
+      "scope": "2048 additional headers authenticated independently by three recorded GRANDPA justifications through 8872448, set 6; no authority transition or state/body/history claim."
+    },
+    "finality-8872448.json": {
+      "bytes": 72627,
+      "sha256": "094f73e24f6d771048f6b83e83f8c25114c9528b084ffc6d3304f0a939f21c65",
+      "acquired": "2026-09-08",
+      "scope": "2048 additional headers authenticated independently by three recorded GRANDPA justifications through 8872448, set 6; no authority transition or state/body/history claim."
+    },
+    "finality-job-8870401-8872448.json": {
+      "bytes": 1278,
+      "sha256": "030e159b9f8c1461f14d1d08292915767c7abfe47a5b34c14f344378039e38c6",
+      "acquired": "2026-09-08",
+      "scope": "2048 additional headers authenticated independently by three recorded GRANDPA justifications through 8872448, set 6; no authority transition or state/body/history claim."
+    },
+    "finality-verification-8872448.json": {
+      "bytes": 3192,
+      "sha256": "1063f94547294426ae60a14de7f6a5904dba72500ce819860c74d72b74e6ae12",
+      "acquired": "2026-09-08",
+      "scope": "2048 additional headers authenticated independently by three recorded GRANDPA justifications through 8872448, set 6; no authority transition or state/body/history claim."
+    },
+    "finality-verification-8872448.txt": {
+      "bytes": 2497,
+      "sha256": "987ddf422df51bbe2acd25c85d72caada58f053e6fc3c74be967f5c9d8827d52",
+      "acquired": "2026-09-08",
+      "scope": "2048 additional headers authenticated independently by three recorded GRANDPA justifications through 8872448, set 6; no authority transition or state/body/history claim."
+    },
+    "finality-8867448.json": {
+      "bytes": 67530,
+      "sha256": "11a57016a35eb25556da1a6f4a84adf50d88398235313fafe13c758a5c86f5f0",
+      "acquired": "2026-10-12T21:22:21Z",
+      "scope": "The chain spec's trusted checkpoint 8867448 (0x511948e96e1d479d0a92d89bb976638780f2c65a93a5d5be710f22ee15c60200) with its GRANDPA justification by set 5, as chain_getBlockHash and chain_getBlock return them, recorded once from wss://archive.chain.opentensor.ai:443 (Subtensor Node 4.0.0-dev-4b19dc31fc2); header equal to the chain spec's, 14 of 20 precommit weight verified."
+    },
+    "finality-forward-5614592-8867349.json": {
+      "bytes": 570665,
+      "sha256": "59df4f1a0f98bb02401c3e3dbb5834c518fbed8cacfd60afdcc037cc65652aca",
+      "acquired": "2026-10-21T23:40:00Z",
+      "scope": "Finney headers 5614592..=5614891 and blocks 5615167, 8867015 and 8867349 as https://archive.chain.opentensor.ai answered over HTTPS JSON-RPC, with the GRANDPA justifications at 5614592, 5614872, 5614891 and 5615167 as Finney peers answered SDK block requests (justifications.scale SHA-256 32f855350669543bfc22050c87c738f17cc16a1031291857691802903526c958); the store's fold authenticates every header and verifies every justification forward from genesis set 0."
+    }
+  }
+}

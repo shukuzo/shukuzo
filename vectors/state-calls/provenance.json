@@ -1,0 +1,19 @@
+{
+  "format_version": 1,
+  "chain": "Bittensor Finney (chain spec id \"bittensor\"), genesis 0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03",
+  "recorded": "2026-11-13, by executing each call with the Finney runtime of spec 447 (shapes/finney/runtime.code) over Finney's state at its block, whose trie root equals the block header's state root, and keeping the trie nodes the call read",
+  "scope": "The 25 state_call answers of runtime-calls/calls.json at blocks 8867449 and 8867448: Core, Metadata, AuraApi, BabeApi, GrandpaApi, AccountNonceApi, TransactionPaymentApi and TaggedTransactionQueue (at 8867448), SessionKeys, ContractsApi and Subtensor's own runtime APIs (DelegateInfo, NeuronInfo, SubnetInfo, StakeInfo, SubnetRegistration, BetaBasket, ProxyFilter, Swap, Shield)",
+  "blocks": [
+    { "number": 8867448, "hash": "0x511948e96e1d479d0a92d89bb976638780f2c65a93a5d5be710f22ee15c60200", "parent": "0xc03558186a0676467b1b2e4880c4f1dbde6acbd1e8399e48b408242b732f59ee" },
+    { "number": 8867449, "hash": "0xa0f8402e1a259259e203ad0a2c2c4113337e018e7e0613cf07da8f7591cdf63a", "parent": "0x511948e96e1d479d0a92d89bb976638780f2c65a93a5d5be710f22ee15c60200" }
+  ],
+  "files": {
+    "headers.scale": "SCALE Vec<Header> of blocks 8867448 and 8867449, as chain_getHeader returns them",
+    "calls.scale": "SCALE Vec<(u32 block number, String method, Vec<u8> parameters, StorageProof)>, one per call of runtime-calls/calls.json at these blocks: each proof holds the trie nodes the call reads under its block's state root, the nodes state_getReadProof returns for the keys it reads, and the path to :code"
+  },
+  "sha256": {
+    "headers.scale": "fcdecfd35f7dac6101c600dde60724e2a009fef341744b1d9cc0c9bb6d090634",
+    "calls.scale": "57bd9725500fbf1bce5f431e73517de15058f3a3eec15d21ef5ead8caf85b2ea"
+  },
+  "checks": "Block 8867449 names 8867448 as its parent; each proof is read only under its header's state root, holds the hash of the runtime's code at :code, and the call executed over it by the SDK's executor and by Shukuzo's answers what runtime-calls/calls.json recorded from a Finney archive node through state_call"
+}

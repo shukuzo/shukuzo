@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/RaoFoundation/subtensor.git",
+  "revision": "14cde6410fe8ec81a940e290c56f94a632a0988d",
+  "path": "chainspecs/raw_spec_finney.json",
+  "bytes": 12144055,
+  "sha256": "f280b687a838ad73bf4e825a03f2807ee4363c3d13a5cb55a1f7f5c876b7f105",
+  "blake2_256": "13f75c70e8f2ffd2ca3b49f45bd54c215480957bd8cbd81806abca74d8a58ebd"
+}

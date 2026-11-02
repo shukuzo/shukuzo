@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/paritytech/polkadot-sdk.git",
+  "revision": "1dce1e4c9029215c6f2c1c082d02cb42f80e39d3",
+  "path": "polkadot/node/service/chain-specs/polkadot.json",
+  "bytes": 9630349,
+  "sha256": "ed7abc228bdfed8ca044bf452fc2be60f9258149995808de930afd23dad00f5f",
+  "blake2_256": "ba61d50f4e69d62c28c3f8c0d6bd9db8617dda7069d9839c51c5a48abfc05bd0"
+}

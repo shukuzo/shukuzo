@@ -1,0 +1,28 @@
+{
+  "extension_bytes": 9630813,
+  "extension_hash": "0x0a920680b8cd701ca5902579e77def07481c7a9a78846f7ad316441094362052",
+  "finality_head": {
+    "digest": {
+      "logs": []
+    },
+    "extrinsicsRoot": "0x03170a2e7597b7b7e3d84c05391d139a62b157e78786d8c082f29dcf4c111314",
+    "number": "0x0",
+    "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "stateRoot": "0x29d0d972cd27cbc511e9589fcb7a4506d5eb6a9e8df205f00472e5ab354a4e17"
+  },
+  "genesis": {
+    "digest": {
+      "logs": []
+    },
+    "extrinsicsRoot": "0x03170a2e7597b7b7e3d84c05391d139a62b157e78786d8c082f29dcf4c111314",
+    "number": "0x0",
+    "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "stateRoot": "0xc1ef26b567de07159e4ecd415fbbb0340c56a09c4d72c82516d0f3bc2b782c80"
+  },
+  "genesis_hash": "0x68d56f15f85d3136970ec16946040bc1752654e906147f7e43e9d539d7c3de2f",
+  "raw_hash": "0x00b0e2451b7a6a16dfec9eca9b28c7b93615569de1bb679176a2671c1383ac39",
+  "raw_sha256": "b48f63e8c24a5a1119870df92dd302416d721bf2b8c7305bdf38fc41dae14a4d",
+  "scope": "Read-only chain input; node execution and real-history admission require their own qualification.",
+  "set_id": 0,
+  "source_sha256": "e613ad881902be61c410fd67fce0b4cad626ae9d1f8177ca74ea689785e24ddb"
+}

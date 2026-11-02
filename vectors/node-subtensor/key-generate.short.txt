@@ -1,0 +1,17 @@
+Generate a random account
+
+Usage: node-subtensor-d1718c99c key generate [OPTIONS]
+
+Options:
+  -w, --words <WORDS>             The number of words in the phrase to generate. One of 12
+                                  (default), 15, 18, 21 and 24
+      --keystore-path <PATH>      Specify custom keystore path
+      --password-interactive      Use interactive shell for entering the password used by the
+                                  keystore
+      --password <PASSWORD>       Password used by the keystore
+      --password-filename <PATH>  File that contains the password used by the keystore
+  -n, --network <NETWORK>         network address format
+      --output-type <FORMAT>      output format [default: text] [possible values: json, text]
+      --scheme <SCHEME>           cryptography scheme [default: sr25519] [possible values: ed25519,
+                                  sr25519, ecdsa]
+  -h, --help                      Print help (see more with '--help')

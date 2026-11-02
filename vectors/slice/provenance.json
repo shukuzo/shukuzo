@@ -1,0 +1,75 @@
+{
+  "format_version": 1,
+  "scope": "A slice of the recorded Finney window for per-change tests. Every storage key and value, every body and every header digest is recorded Finney data: the values at the first block are the recorded checkpoint state's with the recorded changes up to it applied, and each later block's changes are its recorded changes. Only header state roots, parent hashes, block hashes and finality are regenerated: the state roots are the SDK's over the slice's state, the extrinsics roots the SDK computes over the recorded bodies equal the recorded ones, and the justifications are signed by the test authority set the slice's chain document declares as its first hard fork. The chain document is the protected chain/finney/source.json without its grandpaWarpSyncCheckpoint, with chain.json's Shukuzo declaration. The recorded headers are authenticated by Finney's GRANDPA from the protected checkpoint through the first recorded justification at or above the last block; the recorded changes are authenticated by the recorded world's root checks over the whole state. Real execution, runtime answers, archive import and real-size state transfer are not provable over a slice.",
+  "window": {
+    "first": 8870575,
+    "last": 8870703,
+    "signed": "blocks ending a 32-block range, the first and the last",
+    "sample": "the first 2 keys of each 32-byte storage prefix the window does not write"
+  },
+  "authority": {
+    "keyring": "sp_keyring::Ed25519Keyring::Alice",
+    "seed": "//Alice",
+    "public": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+    "set_id": 0
+  },
+  "inputs": {
+    "chain": "13f75c70e8f2ffd2ca3b49f45bd54c215480957bd8cbd81806abca74d8a58ebd",
+    "checkpoint": "15861dd35e5190b48cc0b556d551489529b0c4c7eab098a47658b8638fdc21c4",
+    "bootstrap": "e6a58c72ef9dadd4799d56b14d9c427b386c878af4a7f8ccfa9f225a8375d621",
+    "blocks": {
+      "files": 3464,
+      "blake2_256_of_names_and_contents": "897066e49bf3c56b692b94b9cb55490a2b075d0fc46bd10a185a7c686c99b99f"
+    },
+    "changes": {
+      "files": 3464,
+      "blake2_256_of_names_and_contents": "b2b470dd6f2f54b722ec425ae0d4bef89fdc971829251774581f06419166f992"
+    },
+    "hash": "BLAKE2b-256 of each file; a range's digest is the BLAKE2-256 of the JSON list of its [role, content] pairs"
+  },
+  "counts": {
+    "blocks": 128,
+    "child_changes": 8,
+    "child_keys": 7161,
+    "child_tries": 3,
+    "extrinsics": 2544,
+    "justifications": 6,
+    "main_changes": 242205,
+    "main_keys": 8393,
+    "sampled_keys": 455,
+    "written_keys": 9075,
+    "written_keys_present_at_first": 7940
+  },
+  "files": {
+    "blocks.scale.zst": {
+      "bytes": 825512,
+      "blake2_256": "bdb7779032b3ff93cd660a5ccdb0843d4f4a09dcae2d98515e7feefc2bf26a32"
+    },
+    "changes.scale.zst": {
+      "bytes": 1909577,
+      "blake2_256": "ab96fb3ae2c85f10c779ad4310b1031f70dbaac5ae007fd09d4e19dac8508d9e"
+    },
+    "entries.json": {
+      "bytes": 9279,
+      "blake2_256": "2a85c66c25ac6e0857216753d4c6af03966aad96e356ba2a463ac90cd13b9a6d"
+    },
+    "first.scale.zst": {
+      "bytes": 480,
+      "blake2_256": "06b6b1d7fd1c4943669f4142c8a0a5cb1137a87c410b47388199dbd42f80176e"
+    },
+    "state.scale.zst": {
+      "bytes": 3193466,
+      "blake2_256": "b1d23ae1a949d9ac3e79afa835b04dc112a469218ca68bc39a700d2f08692a01"
+    }
+  },
+  "generator": {
+    "source": "43c26f377ca871cbc2abbf7ebabd718ab80ed684"
+  },
+  "entries": {
+    "block": [
+      "0x078d23a0675a3f7b5f1161798f178921543ffa552669dbc33805a88f3ebdeeee",
+      8870575
+    ],
+    "scope": "The number of main-trie keys under each 32-byte storage prefix that blocks 8870576 to 8870703 write, in the state of block 8870575. state_getKeysPaged(prefix, 1000, start, hash) at that block's hash, paged until a page returns fewer than 1000 keys, returns the same keys."
+  }
+}
