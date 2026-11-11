@@ -1,0 +1,552 @@
+use crate::session::planning::{self, Planning, Shape};
+use crate::session::{Head, Relations, Session};
+use crate::tables;
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::sync::atomic::{self, AtomicUsize};
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
+use datafusion::common::{DFSchemaRef, DataFusionError, ParamValues, Result};
+use datafusion::execution::SessionState;
+use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::logical_expr::logical_plan::{Extension, InvariantLevel};
+use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion::optimizer::analyzer::Analyzer;
+use datafusion::optimizer::optimizer::Optimizer;
+use datafusion::sql::sqlparser::dialect::GenericDialect;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+use std::fmt;
+use std::sync::Arc;
+
+pub(crate) fn lock_declarations(head: &Head) -> impl Drop + '_ {
+    head.runtimes.lock()
+}
+
+impl Head {
+    pub(crate) fn template_mut(&mut self) -> &mut SessionStateBuilder {
+        self.idle_state = Arc::default();
+        &mut self.template
+    }
+}
+
+impl Session {
+    pub(crate) fn tables(&self) -> &Arc<tables::Tables> {
+        &self.tables
+    }
+
+    pub(crate) const fn state(&self) -> &SessionState {
+        &self.state
+    }
+
+    pub(crate) fn state_mut(&mut self) -> &mut SessionState {
+        self.reuse = None;
+        &mut self.state
+    }
+
+    #[expect(
+        closure_returning_async_block,
+        reason = "planning runs the future on a worker and needs it Send"
+    )]
+    pub(crate) async fn prepare(
+        &self,
+        sql: &str,
+        parameters: ParamValues,
+        declarations: bool,
+    ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
+        Self {
+            state: self.state.clone(),
+            information_schema: false,
+            tables: Arc::clone(&self.tables),
+            executor: self.executor.clone(),
+            work: self.work.clone(),
+            reuse: None,
+        }
+        .planning(sql, parameters, move |mut session, sql, parameters| async move {
+            let relations = if declarations { Relations::Declared } else { Relations::Named };
+            session.prepare_inner(&sql, parameters, relations).await
+        })
+        .await
+    }
+}
+
+#[derive(Debug)]
+struct InvariantVisits {
+    input: LogicalPlan,
+    visits: Arc<AtomicUsize>,
+}
+
+impl PartialEq for InvariantVisits {
+    fn eq(&self, other: &Self) -> bool {
+        self.input == other.input
+    }
+}
+
+impl Eq for InvariantVisits {}
+
+impl PartialOrd for InvariantVisits {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.input.partial_cmp(&other.input)
+    }
+}
+
+impl Hash for InvariantVisits {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.input.hash(state);
+    }
+}
+
+impl UserDefinedLogicalNodeCore for InvariantVisits {
+    fn name(&self) -> &str {
+        "InvariantVisits"
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        vec![&self.input]
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        self.input.schema()
+    }
+
+    fn check_invariants(&self, _check: InvariantLevel) -> Result<()> {
+        let _ = self.visits.fetch_add(1, atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn expressions(&self) -> Vec<Expr> {
+        Vec::new()
+    }
+
+    fn fmt_for_explain(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+
+    fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
+        assert_eq!(exprs, []);
+        assert_eq!(inputs.len(), 1);
+        Ok(Self { input: inputs.into_iter().next().unwrap(), visits: Arc::clone(&self.visits) })
+    }
+}
+
+#[tokio::test]
+async fn native_scalar_subquery_invariants_repeat_descendants() {
+    let state = SessionStateBuilder::new().build();
+    for depth in [4, 8, 12, 16] {
+        let sql = format!("{}SELECT 0{}", "SELECT (".repeat(depth), ")".repeat(depth));
+        let tokens = Tokenizer::new(&GenericDialect {}, &sql)
+            .tokenize()
+            .unwrap()
+            .into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .count();
+        assert_eq!(tokens, 3 * depth + 2);
+        let visits = Arc::new(AtomicUsize::new(0));
+        let mut inserted = 0;
+        let plan = state
+            .create_logical_plan(&sql)
+            .await
+            .unwrap()
+            .transform_up_with_subqueries(|plan| {
+                if matches!(&plan, LogicalPlan::Projection(projection)
+                    if matches!(projection.expr.as_slice(), [Expr::Literal(..)]))
+                {
+                    inserted += 1;
+                    Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+                        node: Arc::new(InvariantVisits {
+                            input: plan,
+                            visits: Arc::clone(&visits),
+                        }),
+                    })))
+                } else {
+                    Ok(Transformed::no(plan))
+                }
+            })
+            .unwrap()
+            .data;
+        assert_eq!(inserted, 1);
+        let mut nodes = 0;
+        let _ = plan
+            .apply_with_subqueries(|_| {
+                nodes += 1;
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(nodes, 3 * depth + 3);
+        let expected = 2_usize << depth;
+        plan.check_invariants(InvariantLevel::Executable).unwrap();
+        assert_eq!(visits.swap(0, atomic::Ordering::Relaxed), expected);
+        let mut rules = 0;
+        let analyzed = Analyzer::new()
+            .execute_and_check(plan, state.config_options(), |_, _| {
+                rules += 1;
+                assert_eq!(visits.load(atomic::Ordering::Relaxed), 0);
+            })
+            .unwrap();
+        assert_eq!(rules, 2);
+        assert_eq!(visits.swap(0, atomic::Ordering::Relaxed), expected);
+        let optimized = Optimizer::with_rules(Vec::new())
+            .optimize(analyzed, &state, |_, _| panic!("no optimizer rule installed"))
+            .unwrap();
+        assert_eq!(
+            visits.load(atomic::Ordering::Relaxed),
+            2 * expected,
+            "optimizer input and output validation at depth {depth}"
+        );
+        assert_eq!(optimized.schema().fields().len(), 1);
+    }
+}
+
+fn validation_callbacks(plan: &LogicalPlan) -> usize {
+    let visits = Arc::new(AtomicUsize::new(0));
+    let counted = plan
+        .clone()
+        .transform_up_with_subqueries(|plan| {
+            if plan.inputs().is_empty() {
+                Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+                    node: Arc::new(InvariantVisits { input: plan, visits: Arc::clone(&visits) }),
+                })))
+            } else {
+                Ok(Transformed::no(plan))
+            }
+        })
+        .unwrap()
+        .data;
+    counted.check_invariants(InvariantLevel::Executable).unwrap();
+    visits.load(atomic::Ordering::Relaxed)
+}
+
+#[tokio::test]
+async fn public_reader_statements_keep_small_shapes() {
+    let context = datafusion::prelude::SessionContext::new();
+    let numbers: arrow::array::ArrayRef = Arc::new(arrow::array::UInt32Array::from(vec![0]));
+    let _ = context
+        .register_batch(
+            "blocks",
+            arrow::record_batch::RecordBatch::try_from_iter([("number", numbers)]).unwrap(),
+        )
+        .unwrap();
+    let state = context.state();
+    for sql in [
+        "SELECT max(number) FROM blocks",
+        "SELECT 1 AS value",
+        "SELECT $1 AS amount",
+        "SELECT CAST(7000000000 AS BIGINT UNSIGNED) / 1000000000 AS value",
+        "SELECT CAST(7500000000 AS BIGINT UNSIGNED) / 1e9 AS value",
+        "SELECT CAST(5 AS BIGINT) / 1e9 AS value",
+        "SELECT number FROM blocks",
+        "SELECT number FROM blocks UNION ALL SELECT number FROM blocks",
+        "SELECT value FROM range(0, 4000000) UNION ALL SELECT value FROM range(0, 4000000)",
+    ] {
+        let parameters = if sql.contains("$1") {
+            vec![datafusion::common::ScalarValue::UInt64(Some(1)).into()]
+        } else {
+            Vec::new()
+        };
+        let plan = state
+            .create_logical_plan(sql)
+            .await
+            .unwrap()
+            .replace_params_with_values(&ParamValues::List(parameters))
+            .unwrap();
+        assert!(Shape::plan(&plan).unwrap().work() <= planning::MAX_WORK);
+        assert!(validation_callbacks(&plan) <= 2 * planning::MAX_WORK);
+        let optimized = state.optimize(&plan).unwrap();
+        assert!(Shape::plan(&optimized).unwrap().work() <= planning::MAX_WORK);
+        assert!(validation_callbacks(&optimized) <= 2 * planning::MAX_WORK);
+    }
+}
+
+#[tokio::test]
+async fn excessive_subquery_work_is_refused_before_provider_preparation() {
+    let (_directory, store, _, _) = crate::history::tests::store(1, None);
+    let head = store.authority_set().head().unwrap().clone();
+    let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
+    let zeros = core::iter::repeat_n("0", 476).collect::<Vec<_>>().join("+");
+    let mut scalar = format!("SELECT +{zeros} FROM missing_relation");
+    for _ in 0..23 {
+        scalar = format!("SELECT ({scalar})");
+    }
+    assert_eq!(
+        Tokenizer::new(&GenericDialect {}, &scalar)
+            .tokenize()
+            .unwrap()
+            .into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .count(),
+        1024
+    );
+    let mut cases = vec![scalar];
+    for form in ["EXISTS", "0 IN", "0 = ANY", "0 = ALL"] {
+        let mut sql = "SELECT 0 FROM missing_relation".to_owned();
+        for _ in 0..8 {
+            sql = format!("SELECT {form} ({sql})");
+        }
+        cases.push(sql);
+    }
+    let mut ctes = vec!["c0 AS (SELECT 0 AS v FROM missing_relation)".to_owned()];
+    for index in 1..=23 {
+        ctes.push(format!("c{index} AS (SELECT (SELECT v FROM c{}) AS v)", index - 1));
+    }
+    cases.push(format!("WITH {} SELECT v FROM c23", ctes.join(",")));
+    let mut ctes = vec!["c0 AS (SELECT 0 AS v FROM missing_relation)".to_owned()];
+    for index in 1..=16 {
+        let previous = index - 1;
+        ctes.push(format!(
+            "c{index} AS (SELECT v FROM c{previous} UNION ALL SELECT v FROM c{previous})"
+        ));
+    }
+    cases.push(format!("WITH {} SELECT v FROM c16", ctes.join(",")));
+    let explained: Vec<_> = cases.iter().skip(1).map(|sql| format!("EXPLAIN {sql}")).collect();
+    cases.extend(explained);
+    for sql in cases {
+        let _ = crate::session::statement(&session.state, &sql).unwrap();
+        for declarations in [false, true] {
+            let result = session
+                .prepare(&sql, ParamValues::List(Vec::new()), declarations)
+                .await
+                .map(|(plan, _)| plan);
+            assert!(
+                matches!(result, Err(DataFusionError::ResourcesExhausted(_))),
+                "excessive work reached provider preparation: {result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_last_admitted_shape_bounds_native_validation() {
+    let state = SessionStateBuilder::new().build();
+    let mut sql = "SELECT 0".to_owned();
+    for _ in 0..4 {
+        sql = format!("SELECT ({sql})");
+    }
+    let columns = planning::MAX_WORK / 16 - 25;
+    for value in 1..=columns {
+        sql.push_str(&format!(", {value}"));
+    }
+    let statement =
+        state.sql_to_statement(&sql, &state.config_options().sql_parser.dialect).unwrap();
+    let control = Planning::statement(&statement, true).unwrap();
+    assert_eq!(control.work(), planning::MAX_WORK);
+    assert!(
+        Tokenizer::new(&GenericDialect {}, &sql)
+            .tokenize()
+            .unwrap()
+            .into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .count()
+            <= crate::session::MAX_STATEMENT_TOKENS
+    );
+    let plan = state.create_logical_plan(&sql).await.unwrap();
+    assert!(Shape::plan(&plan).unwrap().work() <= planning::MAX_WORK);
+    let optimized = state.optimize(&plan).unwrap();
+    assert!(Shape::plan(&optimized).unwrap().work() <= planning::MAX_WORK);
+    assert!(validation_callbacks(&optimized) <= 2 * planning::MAX_WORK);
+    assert_eq!(validation_callbacks(&plan), 62);
+    assert!(validation_callbacks(&plan) <= 2 * planning::MAX_WORK);
+    sql.push_str(&format!(", {}", columns + 1));
+    let statement =
+        state.sql_to_statement(&sql, &state.config_options().sql_parser.dialect).unwrap();
+    assert!(matches!(
+        Planning::statement(&statement, true),
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+}
+
+#[tokio::test]
+async fn token_bound_statements_fit_the_work_budget() {
+    fn tokens(sql: &str) -> usize {
+        Tokenizer::new(&GenericDialect {}, sql)
+            .tokenize()
+            .unwrap()
+            .into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .count()
+    }
+
+    let bound = crate::session::MAX_STATEMENT_TOKENS;
+    let at_bound = |head: &str, step: &str, tail: &str, filler: &str| {
+        let steps = (bound - tokens(&format!("{head}{tail}"))) / tokens(step);
+        let mut sql = format!("{head}{}{tail}", step.repeat(steps));
+        if tokens(&sql) + 1 == bound {
+            sql.push_str(filler);
+        }
+        assert_eq!(tokens(&sql), bound);
+        sql
+    };
+    let (_directory, store, _, _) = crate::history::tests::store(4, None);
+    let head = store.authority_set().head().unwrap().clone();
+    let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
+    let mut statements = vec![
+        at_bound("SELECT 0", "+0", "", " v"),
+        at_bound("SELECT number FROM blocks WHERE number=1", " OR number=0", "", ""),
+        at_bound("SELECT number FROM blocks ORDER BY number", "+number", "", " DESC"),
+        at_bound(
+            "SELECT number FROM blocks WHERE number IN (SELECT number FROM blocks ORDER BY number",
+            "+number",
+            ")",
+            "",
+        ),
+        at_bound("SELECT key FROM storage_diff(4094", "+0", ",4095) d", ""),
+    ];
+    for (opening, closing) in [("- ", ""), ("(", ")")] {
+        let nested = |depth: usize| {
+            at_bound(
+                &format!("SELECT {}0", opening.repeat(depth)),
+                "+0",
+                &closing.repeat(depth),
+                " v",
+            )
+        };
+        let depth = (0..)
+            .find(|depth| match crate::session::statement(&session.state, &nested(depth + 1)) {
+                Ok(_) => false,
+                Err(DataFusionError::SQL(error, _))
+                    if matches!(
+                        *error,
+                        datafusion::sql::sqlparser::parser::ParserError::RecursionLimitExceeded
+                    ) =>
+                {
+                    true
+                }
+                Err(error) => panic!("{error}"),
+            })
+            .unwrap();
+        statements.push(nested(depth));
+    }
+    statements.push(format!("{}\n-- {}", statements[0], "0+".repeat(bound)));
+    for sql in statements {
+        let (plan, statement) =
+            session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap();
+        assert!(statement.control.work() <= planning::MAX_WORK);
+        assert!(validation_callbacks(&plan) <= 2 * planning::MAX_WORK);
+        let physical =
+            super::physical_plan(&session.state, &plan, &statement.control).await.unwrap();
+        assert!(!physical.schema().fields().is_empty());
+    }
+}
+
+#[derive(Debug)]
+struct PlanningThreads {
+    caller: std::thread::ThreadId,
+    calls: Arc<AtomicUsize>,
+    inline: Arc<AtomicUsize>,
+}
+
+impl datafusion::optimizer::analyzer::AnalyzerRule for PlanningThreads {
+    fn name(&self) -> &str {
+        "planning_threads"
+    }
+
+    fn analyze(
+        &self,
+        plan: LogicalPlan,
+        _config: &datafusion::common::config::ConfigOptions,
+    ) -> Result<LogicalPlan> {
+        let _ = self.calls.fetch_add(1, atomic::Ordering::Relaxed);
+        if std::thread::current().id() == self.caller {
+            let _ = self.inline.fetch_add(1, atomic::Ordering::Relaxed);
+        }
+        Ok(plan)
+    }
+}
+
+#[tokio::test]
+async fn planning_phases_leave_the_async_caller() {
+    let (_directory, store, _, _) = crate::history::tests::store(0, None);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let inline = Arc::new(AtomicUsize::new(0));
+    let mut head = Head::new(store);
+    head.template.analyzer().get_or_insert_with(Analyzer::new).rules.push(Arc::new(
+        PlanningThreads {
+            caller: std::thread::current().id(),
+            calls: Arc::clone(&calls),
+            inline: Arc::clone(&inline),
+        },
+    ));
+    for schema in [false, true] {
+        for sql in ["SELECT number FROM blocks", "EXPLAIN SELECT number FROM blocks"] {
+            let session = head.session(None, 64 << 20).await.unwrap().unwrap();
+            let before = calls.load(atomic::Ordering::Relaxed);
+            let parameters = ParamValues::List(Vec::new());
+            if schema {
+                let _ = session.schema(sql, parameters).await.unwrap();
+            } else {
+                drop(session.stream(sql, parameters).await.unwrap());
+            }
+            assert!(calls.load(atomic::Ordering::Relaxed) > before, "{sql}");
+            assert_eq!(
+                inline.load(atomic::Ordering::Relaxed),
+                0,
+                "planning ran on the async caller: schema={schema}, {sql}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn admitted_subqueries_answer_like_copied_rows() {
+    use futures::TryStreamExt as _;
+
+    let (_directory, store, _, _) = crate::history::tests::store(16, None);
+    let head = store.authority_set().head().unwrap().clone();
+    let owner = Head::new(Arc::clone(&store));
+    let session = Session::new(&owner, head.clone(), 64 << 20).await.unwrap();
+    let stream =
+        session.stream("SELECT number FROM blocks", ParamValues::List(Vec::new())).await.unwrap();
+    let schema = stream.schema();
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    let table = datafusion::catalog::MemTable::try_new(schema, vec![batches]).unwrap();
+    let reference = datafusion::prelude::SessionContext::new();
+    let _ = reference.register_table("blocks", Arc::new(table)).unwrap();
+    let expression = core::iter::repeat_n("number", 256).collect::<Vec<_>>().join("+");
+    let analytic =
+        format!("SELECT (SELECT (SELECT (SELECT max({expression}) FROM blocks))) AS total");
+    for sql in [
+        "SELECT number, (SELECT max(number) FROM blocks) AS latest FROM blocks ORDER BY number",
+        "SELECT number FROM blocks b WHERE EXISTS (SELECT 1 FROM blocks c WHERE c.number=b.number) ORDER BY number",
+        "SELECT number FROM blocks WHERE number IN (SELECT number FROM blocks) ORDER BY number",
+        "SELECT number FROM blocks WHERE number = ANY (SELECT number FROM blocks) ORDER BY number",
+        "SELECT number FROM blocks WHERE number >= ALL (SELECT number FROM blocks) ORDER BY number",
+        "WITH a AS (SELECT number FROM blocks), b AS (SELECT (SELECT max(number) FROM a) AS number) SELECT number FROM b",
+        "WITH a AS (SELECT number FROM blocks), b AS (SELECT number FROM a UNION ALL SELECT number FROM a) SELECT number FROM b ORDER BY number",
+        "WITH \"KeepCase\" AS (SELECT number FROM blocks) SELECT number FROM \"KeepCase\" ORDER BY number",
+        "SELECT (SELECT NULLIF(number, number) FROM blocks WHERE false) AS absent",
+    ]
+    .into_iter()
+    .chain(core::iter::once(analytic.as_str()))
+    {
+        let stream = Session::new(&owner, head.clone(), 64 << 20)
+            .await
+            .unwrap()
+            .stream(sql, ParamValues::List(Vec::new()))
+            .await
+            .unwrap();
+        let schema = stream.schema();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let actual = arrow::compute::concat_batches(&schema, &batches).unwrap();
+        let frame = reference.sql(sql).await.unwrap();
+        let expected_schema = Arc::new(frame.schema().as_arrow().clone());
+        let expected_batches = frame.collect().await.unwrap();
+        let expected = arrow::compute::concat_batches(&expected_schema, &expected_batches).unwrap();
+        assert_eq!(
+            actual.schema().fields(),
+            expected.schema().fields(),
+            "{sql}"
+        );
+        assert_eq!(actual.num_rows(), expected.num_rows(), "{sql}");
+        assert_eq!(actual.columns(), expected.columns(), "{sql}");
+    }
+    let sql = "SELECT (SELECT number FROM blocks WHERE false) AS absent";
+    let expected = reference.sql(sql).await.unwrap().collect().await.unwrap_err();
+    let actual = Session::new(&owner, head, 64 << 20)
+        .await
+        .unwrap()
+        .stream(sql, ParamValues::List(Vec::new()))
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert_eq!(actual.find_root().to_string(), expected.find_root().to_string());
+    assert!(expected.to_string().contains("declared as non-nullable"));
+}

@@ -1,0 +1,303 @@
+use crate::support::chain;
+use arrow::array::RecordBatchReader as _;
+use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
+use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
+use shukuzo_core::block::Header;
+use shukuzo_core::merkle::StorageBytes;
+use shukuzo_test_support::spec;
+
+use shukuzo_sql::session::{Head, Session};
+use shukuzo_store::pruning::Pruning;
+use shukuzo_store::{Store, Unfinalized};
+use sp_storage::StateVersion;
+use std::path::Path;
+use std::sync::Arc;
+
+/// The generated chain's genesis storage, which also serves as the bootstrap's parent post-state.
+fn top() -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+    let input = chain(&[spec::small_genesis()]);
+    shukuzo_store::chain::Request::new(
+        &spec::small(&[spec::small_genesis()]),
+        input.executor(),
+        core::num::NonZeroU32::new(32),
+    )
+    .unwrap()
+    .1
+    .top
+}
+
+fn store(path: &Path) -> (Arc<Store>, [Header; 2]) {
+    let input = chain(&[spec::small_genesis()]);
+    let first = Header {
+        number: 100,
+        parent_hash: sp_core::H256::zero(),
+        state_root: input.genesis().state_root,
+        extrinsics_root: input.genesis().extrinsics_root,
+        digest: Default::default(),
+    };
+    let second = Header { number: 101, parent_hash: first.hash(), ..first.clone() };
+    let forks: Vec<_> = [&first, &second]
+        .into_iter()
+        .enumerate()
+        .map(|(set_id, header)| spec::fork(set_id as u64, (header.hash(), header.number)))
+        .collect();
+    let store = Store::open(
+        path,
+        chain(&forks),
+        Vec::new(),
+        Some(Pruning::default()),
+        shukuzo_store::Resources {
+            pools: crate::support::pools(),
+            budgets: shukuzo_store::Budgets {
+                cache_bytes: 64 << 20,
+                open_files: crate::OPEN_FILES,
+            },
+        },
+        None,
+        &crate::RANDOMNESS,
+    )
+    .unwrap();
+    (store, [first, second])
+}
+
+fn bootstrap(store: &Store, head: &shukuzo_store::finality::Finalized) {
+    let top = top();
+    let rows = top.iter().map(|(key, value)| {
+        Ok(shukuzo_store::Row {
+            child: None,
+            key: key.clone(),
+            value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+        })
+    });
+    let _import = store.import_lock().write();
+    let _ = store.bootstrap(rows, head, None).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_pins_one_head() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, [first, second]) = store(directory.path());
+    let mut authorities = store.authority_set();
+    let first = authorities.advance(&[first], None).unwrap().unwrap();
+    bootstrap(&store, &first);
+    let session = Session::new(&Head::new(Arc::clone(&store)), first, 64 << 20).await.unwrap();
+    let second = authorities.advance(&[second], None).unwrap().unwrap();
+    {
+        let _closing = store.import_lock().upgradable_read();
+        store.close().map(|closed| assert_eq!(closed, Some(100..=100)))
+    }
+    .unwrap();
+    let _ = {
+        let _import = store.import_lock().write();
+        store.commit(
+            shukuzo_store::Candidate {
+                changes: Unfinalized::new(
+                    second.header().clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    StateVersion::V1,
+                ),
+                body: shukuzo_test_support::history::empty_body(),
+                version: StateVersion::V1,
+            },
+            &second,
+        )
+    }
+    .unwrap();
+    assert_eq!(store.head(), Some((101, second.header().hash())));
+    let reader = session
+        .execute("SELECT max(number) FROM blocks", ParamValues::List(Vec::new()))
+        .await
+        .unwrap();
+    let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+        ScalarValue::UInt32(Some(100))
+    );
+}
+
+#[tokio::test]
+async fn session_planning_is_read_only() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, [first, _]) = store(directory.path());
+    let finalized = store.authority_set().advance(&[first], None).unwrap().unwrap();
+    bootstrap(&store, &finalized);
+    let session = async || {
+        Session::new(&Head::new(Arc::clone(&store)), finalized.clone(), 64 << 20).await.unwrap()
+    };
+    for sql in [
+        "CREATE TABLE example AS SELECT 1",
+        "SET datafusion.execution.target_partitions = 200",
+        "COPY (SELECT 1) TO '/not-opened-by-planning' STORED AS CSV",
+        "COPY (SELECT * FROM storage_diff(0, 1)) TO '/not-opened-by-planning' STORED AS CSV",
+        "CREATE EXTERNAL TABLE example STORED AS CSV LOCATION '/not-opened-by-planning'",
+        "RESET datafusion.execution.target_partitions",
+    ] {
+        let refused = session().await.execute(sql, ParamValues::List(Vec::new())).await;
+        assert!(matches!(refused, Err(DataFusionError::Plan(_))), "{sql}");
+    }
+    assert!(session().await.execute("SELECT FROM", ParamValues::List(Vec::new())).await.is_err());
+    let _ =
+        session().await.execute("SELECT 1 AS value", ParamValues::List(Vec::new())).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_returns_status_with_native_fields() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, [first, _]) = store(directory.path());
+    let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
+    bootstrap(&store, &head);
+    let hash = format!("{:x}", head.header().hash());
+    let session = Session::new(&Head::new(store), head, 64 << 20).await.unwrap();
+    let reader = {
+        let sql = String::from("SELECT $1 AS amount");
+        let parameter = ScalarAndMetadata::new(
+            ScalarValue::UInt64(Some(7)),
+            Some(FieldMetadata::from(std::collections::BTreeMap::from([(
+                "scale_type".into(),
+                "u64".into(),
+            )]))),
+        );
+        session.execute(&sql, ParamValues::List(vec![parameter])).await.unwrap()
+    };
+    let schema = reader.schema();
+    assert_eq!(schema.field(0).metadata().get("scale_type").unwrap(), "u64");
+    let status: serde_json::Value =
+        serde_json::from_str(schema.metadata().get("shukuzo.status").unwrap()).unwrap();
+    assert_eq!(status["head"]["hash"], hash);
+    assert_eq!(status["inputs"], serde_json::json!([]));
+    let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].schema(), schema);
+    assert_eq!(
+        ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+        ScalarValue::UInt64(Some(7))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decimal_division_streams() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, [first, _]) = store(directory.path());
+    let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
+    bootstrap(&store, &head);
+    for (sql, expected) in [
+        ("SELECT CAST(7000000000 AS BIGINT UNSIGNED) / 1000000000 AS value", "7.0000"),
+        ("SELECT CAST(7500000000 AS BIGINT UNSIGNED) / 1e9 AS value", "7.5000"),
+        ("SELECT CAST(5 AS BIGINT) / 1e9 AS value", "0.0000"),
+    ] {
+        let session =
+            Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).await.unwrap();
+        let reader = session.execute(sql, ParamValues::List(Vec::new())).await.unwrap();
+        let schema = reader.schema();
+        let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+            .await
+            .unwrap()
+            .map_err(|error| format!("{sql}: {error}"))
+            .unwrap();
+        assert_eq!(batches[0].schema(), schema, "{sql}");
+        let value = ScalarValue::try_from_array(batches[0].column(0), 0).unwrap();
+        assert_eq!(value.to_string(), expected, "{sql}");
+    }
+}
+
+#[test]
+fn reader_completes_outside_an_entered_runtime() {
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, [first, _]) = store(directory.path());
+    let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
+    bootstrap(&store, &head);
+    let readers = runtime.block_on(async {
+        let mut readers = Vec::new();
+        for (sql, count) in [
+            ("SELECT number FROM blocks", 1),
+            ("SELECT number FROM blocks UNION ALL SELECT number FROM blocks", 2),
+        ] {
+            let reader = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20)
+                .await
+                .unwrap()
+                .execute(sql, ParamValues::List(Vec::new()))
+                .await
+                .unwrap();
+            readers.push((reader, count));
+        }
+        readers
+    });
+    let (sent, received) = std::sync::mpsc::sync_channel(1);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the blocking reader's contract permits consumption on a plain thread"
+    )]
+    let worker = std::thread::spawn(move || {
+        let _ = tokio::runtime::Handle::try_current().unwrap_err();
+        for (reader, count) in readers {
+            let schema = reader.schema();
+            let mut values = Vec::new();
+            for batch in reader {
+                let _ = tokio::runtime::Handle::try_current().unwrap_err();
+                let batch = batch.unwrap();
+                assert_eq!(batch.schema(), schema);
+                values.extend(
+                    (0..batch.num_rows())
+                        .map(|row| ScalarValue::try_from_array(batch.column(0), row).unwrap()),
+                );
+            }
+            assert_eq!(values.len(), 2 * count);
+            for number in [0, 100] {
+                let expected = ScalarValue::UInt32(Some(number));
+                assert_eq!(values.iter().filter(|value| *value == &expected).count(), count);
+            }
+            let _ = tokio::runtime::Handle::try_current().unwrap_err();
+        }
+        sent.send(()).unwrap();
+    });
+    let completed = received.recv_timeout(core::time::Duration::from_secs(3));
+    // reason: a stalled reader must not make the timeout wait for runtime shutdown.
+    runtime.shutdown_background();
+    completed.expect("the blocking reader did not complete on a plain thread");
+    worker.join().unwrap();
+}
+
+/// A reader consumed where a Tokio runtime is entered, as a test body or `Handle::block_on`
+/// consumes it, is never polled forever: Tokio's cooperative budget, spent by the plan's channel
+/// and task reads and reset only when a task yields to the runtime, would otherwise make every
+/// later read return at once with a wake, so the blocking reader would spin without end. The
+/// query crosses more batches than the budget's 128 units through `CoalescePartitionsExec`.
+#[test]
+fn reader_completes_inside_an_entered_runtime() {
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let handle = runtime.handle().clone();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, [first, _]) = store(directory.path());
+    let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
+    bootstrap(&store, &head);
+    let rows = runtime.block_on(async move {
+        let reader = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20)
+            .await
+            .unwrap()
+            .execute(
+                "SELECT value FROM range(0, 4000000) UNION ALL SELECT value FROM range(0, 4000000)",
+                ParamValues::List(Vec::new()),
+            )
+            .await
+            .unwrap();
+        let consumed = tokio::task::spawn_blocking(move || {
+            handle.block_on(
+                async move { reader.map(|batch| batch.unwrap().num_rows()).sum::<usize>() },
+            )
+        });
+        tokio::time::timeout(core::time::Duration::from_secs(60), consumed).await
+    });
+    // reason: a spinning reader's thread is left behind, so the runtime is not waited for.
+    runtime.shutdown_background();
+    assert_eq!(rows.expect("the reader spun").unwrap(), 8_000_000);
+}

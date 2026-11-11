@@ -1,0 +1,951 @@
+use crate::call::Executor;
+use crate::session::control::{PlanningWorker, StatementControl};
+use crate::session::requirements::EnsureRequirements;
+use crate::tables::Tables;
+use crate::{arguments, history, ss58, status, table, tables};
+use arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
+use arrow::datatypes::SchemaRef;
+use arrow::error::ArrowError;
+use datafusion::catalog::MemoryCatalogProvider;
+use datafusion::common::config::Dialect;
+use datafusion::common::runtime::SpawnedTask;
+use datafusion::common::{DataFusionError, ParamValues};
+use datafusion::execution::context::{SQLOptions, SessionConfig};
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::{
+    GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
+};
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::execution::{FunctionRegistry as _, SessionState, TaskContext};
+use datafusion::logical_expr::{LogicalPlan, ScalarUDF};
+use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
+use datafusion::sql::parser::{DFParserBuilder, Statement};
+use datafusion::sql::sqlparser::ast::{self, DescribeAlias};
+use datafusion::sql::sqlparser::dialect::dialect_from_str;
+use datafusion::sql::sqlparser::parser::ParserError;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+use futures::StreamExt as _;
+use futures::future::Either;
+
+use shukuzo_core::block::Block;
+use shukuzo_store::Store;
+use shukuzo_store::finality::Finalized;
+use sp_runtime::generic::BlockId;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, Weak};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub mod control;
+mod execution;
+pub(crate) mod planner;
+pub(crate) mod planning;
+mod requirements;
+mod state;
+#[cfg(test)]
+pub(crate) mod tests;
+
+/// One authenticated declaration head and the `DataFusion` runtime whose pool bounds its query.
+///
+pub struct Session {
+    state: SessionState,
+    information_schema: bool,
+    tables: Arc<Tables>,
+    executor: Option<Arc<Executor>>,
+    work: Vec<Arc<OwnedSemaphorePermit>>,
+    reuse: Option<state::Reuse>,
+}
+
+/// The latest finalized head that sessions plan over.
+///
+/// It holds what is derived once for a head and once for a runtime metadata identity. Every
+/// session starts from a `Head`; Flight, the command line and RPC each hold one, so nothing it
+/// holds is derived again per statement.
+pub struct Head {
+    store: Arc<Store>,
+    template: SessionStateBuilder,
+    idle_state: Arc<state::Idle>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "all sessions over a head share its runtime services and use their own pools"
+    )]
+    runtime: OnceLock<Result<Arc<RuntimeEnv>, Arc<DataFusionError>>>,
+    /// The default schema the template names, which declarations register.
+    naming: String,
+    executor: Option<Arc<Executor>>,
+    planning: Option<Arc<PlanningWorker>>,
+    native_reads: Arc<Semaphore>,
+    /// The latest finalized head served. It only moves forward, so it holds no older head's.
+    latest: parking_lot::Mutex<Option<Arc<Declaration>>>,
+    /// The declarations of each metadata identity a head or session holds, shared by every head
+    /// under it; an identity none holds is declared again when next used.
+    runtimes: Arc<Runtimes>,
+}
+
+impl core::fmt::Debug for Head {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Head").field("naming", &self.naming).finish_non_exhaustive()
+    }
+}
+
+/// Each metadata identity's declarations, held while a head or session holds them.
+#[expect(
+    clippy::disallowed_types,
+    reason = "declarations are dropped with their last holder, which a head or session holds at its own time"
+)]
+type Runtimes =
+    parking_lot::Mutex<HashMap<Option<[u8; METADATA_HASH_LEN]>, Weak<MemoryCatalogProvider>>>;
+
+/// The length of a runtime metadata identity, in bytes.
+pub(crate) const METADATA_HASH_LEN: usize = 32;
+
+/// A finalized head's tables and the declarations of its metadata.
+pub(crate) struct Declaration {
+    pub tables: Arc<Tables>,
+    pub catalog: Arc<MemoryCatalogProvider>,
+    /// The store's catalogue revision before the tables were read: the history and code they
+    /// select change only with it.
+    pub revision: u64,
+}
+
+impl Head {
+    pub(crate) const fn template(&self) -> &SessionStateBuilder {
+        &self.template
+    }
+
+    /// The owner of what sessions over `store` derive per head and per metadata identity.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "all sessions over a head share its runtime services and use their own pools"
+    )]
+    pub fn new(store: Arc<Store>) -> Self {
+        let mut template = template(&store);
+        // reason: DataFusion supplies SessionConfig::default for an absent builder configuration.
+        let options = template.config().get_or_insert_default().options();
+        let naming = options.catalog.default_schema.clone();
+        let native_reads = Arc::new(Semaphore::new(options.execution.target_partitions.max(1)));
+        Self {
+            store,
+            template,
+            idle_state: Arc::default(),
+            runtime: OnceLock::default(),
+            naming,
+            executor: None,
+            planning: None,
+            native_reads,
+            latest: parking_lot::Mutex::default(),
+            runtimes: Arc::default(),
+        }
+    }
+
+    /// Every session declares `runtime_call` and `view_function`, executing through `executor`,
+    /// as [`Session::with_executor`] does.
+    pub fn with_executor(mut self, executor: Arc<Executor>) -> Self {
+        self.executor = Some(executor);
+        self
+    }
+
+    /// Dispatches planning to the process's bounded pool and configured planning stack.
+    pub fn with_planning_worker(mut self, worker: PlanningWorker) -> Self {
+        self.planning = Some(Arc::new(worker));
+        self
+    }
+
+    /// A session at the finalized block `at`, the latest when `None`, whose query alone holds a
+    /// pool of `bytes`; `None` when the store has no committed finalized head.
+    pub async fn session(
+        &self,
+        at: Option<&BlockId<Block>>,
+        bytes: usize,
+    ) -> Result<Option<Session>, DataFusionError> {
+        let Some(declared) = self.declared(at, Vec::new()).await? else { return Ok(None) };
+        self.served(&declared, Arc::new(GreedyMemoryPool::new(bytes)), Vec::new()).map(Some)
+    }
+
+    /// A session over `declared` using `pool`, holding `work` until it drops.
+    pub(crate) fn served(
+        &self,
+        declared: &Declaration,
+        pool: Arc<dyn MemoryPool>,
+        work: Vec<Arc<OwnedSemaphorePermit>>,
+    ) -> Result<Session, DataFusionError> {
+        let id = format!("{:x}", declared.tables.head.hash());
+        let idle = Arc::strong_count(&pool) == 1
+            && Arc::weak_count(&pool) == 0
+            && pool.is::<GreedyMemoryPool>();
+        let ready = if idle { self.idle_state.take(&id, &pool.memory_limit()) } else { None };
+        let mut state = match ready {
+            Some(ready) => ready,
+            None => self.build_state(id, pool)?,
+        };
+        let original = state.config().clone();
+        let mut config = original
+            .clone()
+            .with_extension(StatementControl::new(None))
+            .with_extension(Arc::clone(&self.native_reads));
+        if let Some(worker) = &self.planning {
+            config = config.with_extension(Arc::clone(worker));
+        }
+        *state.config_mut() = config;
+        let catalog = Arc::clone(&declared.catalog);
+        let _ = state
+            .catalog_list()
+            .register_catalog(state.config_options().catalog.default_catalog.clone(), catalog);
+        let _ = state.register_udf(variant(&declared.tables, &state.runtime_env().memory_pool))?;
+        let session = Session {
+            state,
+            information_schema: false,
+            tables: Arc::clone(&declared.tables),
+            executor: None,
+            work,
+            reuse: if idle { Some(state::Reuse::new(&self.idle_state, original)) } else { None },
+        };
+        Ok(match &self.executor {
+            Some(executor) => session.with_executor(Arc::clone(executor)),
+            None => session,
+        })
+    }
+
+    fn build_state(
+        &self,
+        id: String,
+        pool: Arc<dyn MemoryPool>,
+    ) -> Result<SessionState, DataFusionError> {
+        let services = self.runtime.get_or_init(|| {
+            let builder = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(0)))
+                .with_disk_manager_builder(
+                    DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+                )
+                .with_metadata_cache_limit(0);
+            builder
+                .with_object_list_cache_limit(0)
+                .with_file_statistics_cache_limit(0)
+                .build_arc()
+                .map_err(Arc::new)
+        });
+        let services = services.as_ref().map_err(DataFusionError::from)?;
+        let runtime = Arc::new(RuntimeEnv {
+            memory_pool: pool,
+            disk_manager: Arc::clone(&services.disk_manager),
+            cache_manager: Arc::clone(&services.cache_manager),
+            object_store_registry: Arc::clone(&services.object_store_registry),
+        });
+        Ok(self.template.clone().with_session_id(id).with_runtime_env(runtime).build())
+    }
+
+    /// The tables and declarations at the finalized block `at`, the latest when `None`. A call
+    /// naming the held head, the latest by a non-blocking load of the store's published head,
+    /// shares the ones held for it; another head reads them on a blocking thread holding `work`.
+    /// `None` when the store has no committed finalized head.
+    pub(crate) async fn declared(
+        &self,
+        at: Option<&BlockId<Block>>,
+        work: Vec<Arc<OwnedSemaphorePermit>>,
+    ) -> Result<Option<Arc<Declaration>>, DataFusionError> {
+        let held = match at {
+            None => {
+                let published = self.store.head();
+                match published {
+                    Some((_, hash)) => self.held(|head| head.hash() == hash),
+                    None => None,
+                }
+            }
+            Some(&BlockId::Hash(hash)) => self.held(|head| head.hash() == hash),
+            Some(&BlockId::Number(number)) => self.held(|head| head.header().number == number),
+        };
+        let at = at.copied();
+        if let Some(held) = held {
+            return Ok(Some(held));
+        }
+        let store = Arc::clone(&self.store);
+        let runtimes = Arc::clone(&self.runtimes);
+        let naming = self.naming.clone();
+        let declared = SpawnedTask::spawn_blocking(move || {
+            let _work_guard = work;
+            let Some(head) =
+                store.finalized(at.as_ref()).map_err(crate::error::external("finalized head"))?
+            else {
+                return Ok(None);
+            };
+            declare(store, &runtimes, &naming, head).map(Some)
+        })
+        .join_unwind()
+        .await
+        .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))??;
+        if let Some(declared) = &declared {
+            self.hold(declared);
+        }
+        Ok(declared)
+    }
+
+    /// The tables and declarations at `head`: the ones held when `head` is the held head, else
+    /// read on a blocking thread.
+    async fn declared_at(&self, head: Finalized) -> Result<Arc<Declaration>, DataFusionError> {
+        if let Some(held) = self.held(|held| held.hash() == head.hash()) {
+            return Ok(held);
+        }
+        let store = Arc::clone(&self.store);
+        let runtimes = Arc::clone(&self.runtimes);
+        let naming = self.naming.clone();
+        let declared =
+            SpawnedTask::spawn_blocking(move || declare(store, &runtimes, &naming, head))
+                .join_unwind()
+                .await
+                .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))??;
+        self.hold(&declared);
+        Ok(declared)
+    }
+
+    /// The held head's tables and declarations when `names` selects its head and the store's
+    /// catalogue has not changed since they were read.
+    fn held(&self, names: impl FnOnce(&Finalized) -> bool) -> Option<Arc<Declaration>> {
+        let revision = self.store.revision();
+        self.latest
+            .lock()
+            .as_ref()
+            .filter(|declared| declared.revision == revision && names(&declared.tables.head))
+            .map(Arc::clone)
+    }
+
+    /// Holds `declared` when it reads the store's published head, however the caller named that
+    /// head, in place of one read at an older catalogue revision or head.
+    fn hold(&self, declared: &Arc<Declaration>) {
+        let published = self.store.head();
+        if published.is_none_or(|(_, hash)| hash != declared.tables.head.hash()) {
+            return;
+        }
+        let mut held = self.latest.lock();
+        if held.as_ref().is_none_or(|current| position(current) < position(declared)) {
+            *held = Some(Arc::clone(declared));
+        }
+    }
+}
+
+/// How far a head has advanced: its catalogue revision, then its block number.
+fn position(declared: &Declaration) -> (u64, u32) {
+    (declared.revision, declared.tables.head.header().number)
+}
+
+/// The tables at `head` and the declarations of its metadata identity: the ones a head or session
+/// holds, else declared once and shared from here.
+fn declare(
+    store: Arc<Store>,
+    runtimes: &Runtimes,
+    naming: &str,
+    head: Finalized,
+) -> Result<Arc<Declaration>, DataFusionError> {
+    let revision = store.revision();
+    let tables = Arc::new(Tables::new(store, head)?);
+    let metadata = tables.code.as_ref().map(|code| code.metadata.identity());
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the entry for a metadata identity expires with the last head or session holding it"
+    )]
+    let held = runtimes.lock().get(&metadata).and_then(Weak::upgrade);
+    let catalog = match held {
+        Some(catalog) => catalog,
+        None => {
+            let catalog = Arc::new(tables::declare(naming, &tables)?);
+            let mut runtimes = runtimes.lock();
+            runtimes.retain(|_, weak| weak.strong_count() > 0);
+            let _ = runtimes.insert(metadata, Arc::downgrade(&catalog));
+            catalog
+        }
+    };
+    Ok(Arc::new(Declaration { tables, catalog, revision }))
+}
+
+impl core::fmt::Debug for Session {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Session").field("head", &self.tables.head).finish_non_exhaustive()
+    }
+}
+
+/// The configuration and built-in and `ss58` functions every session over `store` starts from.
+pub(crate) fn template(store: &Store) -> SessionStateBuilder {
+    let mut config = SessionConfig::new()
+        .with_repartition_file_scans(false)
+        .with_information_schema(false)
+        .with_create_default_catalog_and_schema(false);
+    config.options_mut().optimizer.prefer_existing_sort = true;
+    // reason: in-place sorting keeps the complete sort kernel within the statement's execution slot.
+    config.options_mut().execution.sort_in_place_threshold_bytes = usize::MAX;
+    // reason: a round-robin repartition coalesces its input to `batch_size` rows whatever
+    // their bytes, so rows of a wide type, each batch bounded by `BATCH_BYTES`, join into one
+    // batch beyond the pool.
+    config.options_mut().optimizer.enable_round_robin_repartition = false;
+    // reason: a history scan produces one partition; hashing its rows out to every core of the
+    // host adds repartitions and per-partition joins whose cost grows with the core count, not
+    // with the rows.
+    let optimizer = &mut config.options_mut().optimizer;
+    optimizer.repartition_joins = false;
+    optimizer.repartition_aggregations = false;
+    optimizer.repartition_windows = false;
+    optimizer.repartition_sorts = false;
+    config.options_mut().sql_parser.parse_float_as_decimal = true;
+    let mut state = SessionStateBuilder::new_with_default_features()
+        .with_config(config)
+        .with_optimizer_rule(Arc::new(history::ValuePaths));
+    for rule in &mut state.physical_optimizers().get_or_insert_default().rules {
+        if rule.name() == EnsureRequirements.name() {
+            *rule = Arc::new(EnsureRequirements);
+        }
+    }
+    let scalars = state.scalar_functions().get_or_insert_default();
+    scalars.retain(|function| SCALARS.contains(&function.name()));
+    scalars.extend([Arc::new(ss58::encode(store.chain().ss58_format())), Arc::new(ss58::decode())]);
+    state
+}
+
+/// `DataFusion`'s scalar functions a statement may call: each one's result is bounded by its
+/// arguments, so the query's pool bounds what it builds. A function whose result a number or a
+/// repeated argument sizes (`repeat`, `lpad`, `rpad`, `replace`, `regexp_replace`, `concat_ws`,
+/// `array_repeat`, `array_resize`, `array_replace*`, `array_to_string`, scalar `range` and
+/// `generate_series`), or a written type (`arrow_cast`, `arrow_try_cast`), would build it before
+/// the optimizer or the pool sees it, so it is not registered. The table functions `range` and
+/// `generate_series` stream their rows and stay.
+pub(crate) const SCALARS: [&str; 160] = [
+    "abs",
+    "acos",
+    "acosh",
+    "arrow_field",
+    "arrow_metadata",
+    "arrow_typeof",
+    "ascii",
+    "asin",
+    "asinh",
+    "atan",
+    "atan2",
+    "atanh",
+    "bit_length",
+    "btrim",
+    "cast_to_type",
+    "cbrt",
+    "ceil",
+    "character_length",
+    "chr",
+    "coalesce",
+    "concat",
+    "contains",
+    "cos",
+    "cosh",
+    "cot",
+    "current_date",
+    "current_time",
+    "date_bin",
+    "date_part",
+    "date_trunc",
+    "decode",
+    "degrees",
+    "encode",
+    "ends_with",
+    "exp",
+    "factorial",
+    "file_row_index",
+    "find_in_set",
+    "floor",
+    "from_unixtime",
+    "gcd",
+    "get_field",
+    "greatest",
+    "initcap",
+    "input_file_name",
+    "isnan",
+    "iszero",
+    "lcm",
+    "least",
+    "left",
+    "levenshtein",
+    "ln",
+    "log",
+    "log10",
+    "log2",
+    "lower",
+    "ltrim",
+    "make_date",
+    "make_time",
+    "named_struct",
+    "nanvl",
+    "now",
+    "nullif",
+    "nvl",
+    "nvl2",
+    "octet_length",
+    "overlay",
+    "pi",
+    "power",
+    "radians",
+    "random",
+    "regexp_count",
+    "regexp_instr",
+    "regexp_like",
+    "regexp_match",
+    "reverse",
+    "right",
+    "round",
+    "rtrim",
+    "signum",
+    "sin",
+    "sinh",
+    "split_part",
+    "sqrt",
+    "starts_with",
+    "strpos",
+    "struct",
+    "substr",
+    "substr_index",
+    "tan",
+    "tanh",
+    "to_char",
+    "to_date",
+    "to_hex",
+    "to_local_time",
+    "to_time",
+    "to_timestamp",
+    "to_timestamp_micros",
+    "to_timestamp_millis",
+    "to_timestamp_nanos",
+    "to_timestamp_seconds",
+    "to_unixtime",
+    "translate",
+    "trunc",
+    "try_cast_to_type",
+    "union_extract",
+    "union_tag",
+    "upper",
+    "uuid",
+    "version",
+    "with_metadata",
+    "array_add",
+    "array_any_value",
+    "array_append",
+    "array_avg",
+    "array_compact",
+    "array_concat",
+    "array_dims",
+    "array_distance",
+    "array_distinct",
+    "array_element",
+    "array_except",
+    "array_has",
+    "array_has_all",
+    "array_has_any",
+    "array_intersect",
+    "array_length",
+    "array_max",
+    "array_min",
+    "array_ndims",
+    "array_normalize",
+    "array_pop_back",
+    "array_pop_front",
+    "array_position",
+    "array_positions",
+    "array_prepend",
+    "array_product",
+    "array_remove",
+    "array_remove_all",
+    "array_remove_n",
+    "array_reverse",
+    "array_scale",
+    "array_slice",
+    "array_sort",
+    "array_subtract",
+    "array_sum",
+    "array_union",
+    "arrays_zip",
+    "cardinality",
+    "cosine_distance",
+    "empty",
+    "flatten",
+    "inner_product",
+    "make_array",
+    "map",
+    "map_entries",
+    "map_extract",
+    "map_keys",
+    "map_values",
+    "string_to_array",
+];
+
+/// The relations a statement is prepared over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Relations {
+    /// The relations the statement names.
+    Named,
+    /// None: the statement is planned over the metadata's declarations alone.
+    Declared,
+}
+
+impl Session {
+    /// Uses the caller's cancellation and serving limits for this statement.
+    pub fn with_control(mut self, control: Arc<StatementControl>) -> Self {
+        *self.state.config_mut() = self.state.config().clone().with_extension(control);
+        self
+    }
+
+    /// Uses Flight's SQL string format and retains its memory capacity in execution tasks.
+    pub(crate) fn with_flight_options(mut self, capacity: [Arc<OwnedSemaphorePermit>; 2]) -> Self {
+        let mut config = self.state.config().clone().with_extension(Arc::new(capacity));
+        config.options_mut().sql_parser.map_string_types_to_utf8view = false;
+        *self.state.config_mut() = config;
+        self
+    }
+
+    fn control(&self) -> Arc<StatementControl> {
+        self.state
+            .config()
+            .get_extension::<StatementControl>()
+            .expect("every session carries a statement control")
+    }
+
+    async fn planning<
+        T: Send + 'static,
+        F: FnOnce(Self, String, ParamValues) -> R + Send + 'static,
+        R: Future<Output = Result<T, DataFusionError>> + Send + 'static,
+    >(
+        self,
+        sql: &str,
+        parameters: ParamValues,
+        operation: F,
+    ) -> Result<T, DataFusionError> {
+        let control = self.control();
+        control.check()?;
+        let memory =
+            MemoryConsumer::new("SQL planning").register(&self.state.runtime_env().memory_pool);
+        let sql = String::from(sql);
+        if control::on_worker() {
+            return operation(self, sql, parameters).await;
+        }
+        let worker = self.state.config().get_extension::<PlanningWorker>();
+        let work = self.work.clone();
+        let runtime = tokio::runtime::Handle::current();
+        control::run(worker, control, work, memory, move || {
+            runtime.block_on(operation(self, sql, parameters))
+        })
+        .await
+    }
+
+    /// A session at the finalized block `at` whose query alone holds a pool of `bytes`, without
+    /// spilling. It shares `head`'s tables when `at` is the head `head` holds, and the
+    /// declarations of its metadata identity with every head and session that holds them.
+    pub async fn new(head: &Head, at: Finalized, bytes: usize) -> Result<Self, DataFusionError> {
+        let declared = head.declared_at(at).await?;
+        head.served(&declared, Arc::new(GreedyMemoryPool::new(bytes)), Vec::new())
+    }
+
+    /// Declares `runtime_call` and `view_function`, which execute through `executor`, the executing
+    /// node's client executor, at every block whose state that client holds in full.
+    pub fn with_executor(mut self, executor: Arc<Executor>) -> Self {
+        self.executor = Some(executor);
+        self
+    }
+
+    pub(crate) fn head(&self) -> &Finalized {
+        &self.tables.head
+    }
+
+    pub(crate) fn task_context(&self) -> Arc<TaskContext> {
+        if self.information_schema {
+            return self.state.task_ctx();
+        }
+        // reason: planned expressions hold their UDFs. Only information_schema reads registry maps.
+        Arc::new(TaskContext::new(
+            None,
+            String::from(self.state.session_id()),
+            self.state.config().clone(),
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            Arc::clone(self.state.runtime_env()),
+        ))
+    }
+
+    /// The reader's schema states `shukuzo.status` once as JSON metadata, and its batches share
+    /// it. Consume this blocking reader on a blocking thread while its Tokio runtime runs. Results
+    /// are complete only at successful end.
+    pub async fn execute(
+        self,
+        sql: &str,
+        parameters: ParamValues,
+    ) -> Result<Box<dyn RecordBatchReader + Send>, DataFusionError> {
+        let mut stream = self.stream(sql, parameters).await?;
+        let schema = stream.schema();
+        let runtime = tokio::runtime::Handle::current();
+        // reason: Tokio's cooperative budget resets only when a task yields to the runtime, which
+        // a blocking read inside an entered runtime never does; spent, it would make every later
+        // poll return at once with a wake, and the read would spin without end.
+        let batches = core::iter::from_fn(move || {
+            let _entered_guard = runtime.enter();
+            futures::executor::block_on(tokio::task::unconstrained(stream.next()))
+        })
+        .map(|batch| batch.map_err(|error| ArrowError::ExternalError(Box::new(error))));
+        Ok(Box::new(RecordBatchIterator::new(batches, schema)))
+    }
+
+    #[expect(
+        closure_returning_async_block,
+        reason = "`planning` runs the future on a worker and needs it `Send`, which an `AsyncFnOnce` bound cannot state"
+    )]
+    pub(crate) async fn stream(
+        self,
+        sql: &str,
+        parameters: ParamValues,
+    ) -> Result<SendableRecordBatchStream, DataFusionError> {
+        self.planning(sql, parameters, |session, sql, parameters| async move {
+            session.stream_inner(&sql, parameters).await
+        })
+        .await
+    }
+
+    async fn stream_inner(
+        mut self,
+        sql: &str,
+        parameters: ParamValues,
+    ) -> Result<SendableRecordBatchStream, DataFusionError> {
+        let (plan, statement) = self.prepare_inner(sql, parameters, Relations::Named).await?;
+        let planning = Arc::clone(&statement.control);
+        let inputs = status::read(&statement, &plan).await?;
+        // reason: providers hold what they read; status was the statement's last reader.
+        drop(statement);
+        let context = self.task_context();
+        let physical = physical_plan(&self.state, &plan, &planning).await?;
+        self.work.clear();
+        // reason: native information-schema sources do not reserve their output batches.
+        let output = MemoryConsumer::new("SQL output").register(context.memory_pool());
+        let status = status::value(&self.tables, self.head(), &inputs);
+        let schema = status::attach(&physical.schema(), &status);
+        // reason: CoalescePartitionsExec starts its partition tasks when execute creates the stream.
+        let control = self.control();
+        let cancellation = control::Cancellation::new(Arc::clone(&control));
+        let stream = execution::stream(physical, context, control);
+        let fields = Arc::clone(&schema);
+        let rows = stream.map(move |batch| attach(batch, &output, &fields));
+        let rows =
+            if self.state.config().get_extension::<[Arc<OwnedSemaphorePermit>; 2]>().is_some() {
+                let views = MemoryConsumer::new("Flight views")
+                    .register(&self.state.runtime_env().memory_pool);
+                Either::Left(crate::flight::compact(rows, views))
+            } else {
+                Either::Right(rows)
+            };
+        // reason: every output reservation ends before the session can be returned.
+        let rows = table::holding(rows, (plan, cancellation, state::Return(Some(self))));
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
+    }
+
+    #[expect(
+        closure_returning_async_block,
+        reason = "`planning` runs the future on a worker and needs it `Send`, which an `AsyncFnOnce` bound cannot state"
+    )]
+    pub(crate) async fn schema(
+        self,
+        sql: &str,
+        parameters: ParamValues,
+    ) -> Result<SchemaRef, DataFusionError> {
+        let (schema, session) = self
+            .planning(sql, parameters, |mut session, sql, parameters| async move {
+                let (plan, statement) =
+                    session.prepare_inner(&sql, parameters, Relations::Declared).await?;
+                let schema =
+                    physical_plan(&session.state, &plan, &statement.control).await?.schema();
+                Ok((schema, session))
+            })
+            .await?;
+        drop(state::Return(Some(session)));
+        Ok(schema)
+    }
+
+    async fn prepare_inner(
+        &mut self,
+        sql: &str,
+        parameters: ParamValues,
+        relations: Relations,
+    ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
+        self.control().check()?;
+        let statement = statement(&self.state, sql)?;
+        let normalization = if self.state.config_options().sql_parser.enable_ident_normalization {
+            planning::Normalization::Applied
+        } else {
+            planning::Normalization::Preserved
+        };
+        let declarations = relations == Relations::Declared || describes(&statement);
+        let executor = self.executor.as_ref();
+        let (control, calls) = planning::Planning::controlled_statement(
+            &statement,
+            normalization,
+            self.control(),
+            Some(arguments::Arguments::new(&self.state, executor)),
+        )?;
+        let references = self.state.resolve_table_references(&statement)?;
+        let catalog = &self.state.config_options().catalog;
+        self.information_schema = references.iter().any(|name| {
+            name.schema() == Some("information_schema")
+                && name.catalog().is_none_or(|name| name == catalog.default_catalog)
+        });
+        let references = if declarations { Vec::new() } else { references };
+        let tables = Arc::clone(&self.tables);
+        // reason: a statement naming no relation or call prepares nothing and reads no store.
+        let (prepared, providers) = tables::Statement::new(
+            tables,
+            executor,
+            &self.state,
+            references,
+            calls,
+            Arc::clone(&control),
+        )?;
+        let configured = self.state.config().information_schema();
+        if configured != self.information_schema {
+            self.state.config_mut().options_mut().catalog.information_schema =
+                self.information_schema;
+        }
+        let plan = planner::statement(&mut self.state, statement, providers, executor).await;
+        if configured != self.information_schema {
+            self.state.config_mut().options_mut().catalog.information_schema = configured;
+        }
+        let plan = plan?;
+        control.check(&plan)?;
+        SQLOptions::new()
+            .with_allow_ddl(false)
+            .with_allow_dml(false)
+            .with_allow_statements(false)
+            .verify_plan(&plan)?;
+        let plan = plan.replace_params_with_values(&parameters)?;
+        control.check(&plan)?;
+        Ok((plan, Arc::new(prepared)))
+    }
+}
+
+/// Checks the logical shape at the optimization and physical planning boundaries.
+async fn physical_plan(
+    state: &SessionState,
+    plan: &LogicalPlan,
+    control: &planning::Planning,
+) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+    control.check(plan)?;
+    let optimized = state.optimize(plan)?;
+    control.check(&optimized)?;
+    let physical = state.query_planner().create_physical_plan(&optimized, state).await?;
+    control.authority().check()?;
+    Ok(physical)
+}
+
+fn variant(tables: &Tables, pool: &Arc<dyn MemoryPool>) -> Arc<ScalarUDF> {
+    // reason: a running stream holds the session state, and must not keep the store open.
+    let store = Arc::downgrade(&tables.store);
+    let types = tables.code.as_ref().map(|code| code.facts.types().clone());
+    Arc::new(ScalarUDF::new_from_impl(crate::variant::Variant::new(
+        types,
+        Arc::new(move |identity| {
+            let Some(store) = store.upgrade() else {
+                return Err(DataFusionError::Execution(String::from(
+                    "variant: the store is closed",
+                )));
+            };
+            Ok(store
+                .recorded_facts(&identity)
+                .map_err(crate::error::external("variant"))?
+                .types()
+                .clone())
+        }),
+        Arc::clone(pool),
+    )))
+}
+
+/// Whether `statement` is `DESCRIBE` or `DESC` of a table or of a statement.
+fn describes(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Statement(statement) if matches!(statement.as_ref(),
+            ast::Statement::ExplainTable { describe_alias: DescribeAlias::Describe | DescribeAlias::Desc, hive_format: _, has_table_keyword: _, table_name: _ }
+            | ast::Statement::Explain { describe_alias: DescribeAlias::Describe | DescribeAlias::Desc, analyze: _, verbose: _, query_plan: _, estimate: _, statement: _, format: _, options: _ }
+        )
+    )
+}
+
+/// `batch` with its result schema, charged to `output`.
+fn attach(
+    batch: Result<RecordBatch, DataFusionError>,
+    output: &MemoryReservation,
+    fields: &SchemaRef,
+) -> Result<RecordBatch, DataFusionError> {
+    let batch = batch?;
+    output.try_resize(batch.get_array_memory_size())?;
+    batch.with_schema(Arc::clone(fields)).map_err(DataFusionError::from)
+}
+
+/// The tokens a statement holds, whitespace and comments aside. The parser's recursion limit
+/// bounds what it nests, but a chain of binary operators builds a left-associated tree as deep as
+/// the chain is long without one recursive call, and planning, optimizing and dropping that tree
+/// recurse once per level; this bound keeps every such tree within a serving thread's stack.
+pub(crate) const MAX_STATEMENT_TOKENS: usize = 1024;
+
+/// Deepest nesting a recursive walk over a statement's tree follows: twice the tokens a statement
+/// may hold.
+const MAX_NESTING: usize = 2048;
+
+/// Remaining nesting budget of a recursive walk over a statement's tree.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Depth {
+    remaining: usize,
+}
+
+impl Depth {
+    /// The budget of a walk that has not descended yet.
+    pub(crate) const ROOT: Self = Self::new(MAX_NESTING);
+
+    pub(crate) const fn new(remaining: usize) -> Self {
+        Self { remaining }
+    }
+
+    /// Spends one level, or `None` when the budget is used up.
+    pub(crate) const fn descend(self) -> Option<Self> {
+        match self.remaining.checked_sub(1) {
+            Some(remaining) => Some(Self { remaining }),
+            None => None,
+        }
+    }
+}
+
+/// Parses `sql` as `DataFusion`'s `SessionState::sql_to_statement` does, from tokens it counts
+/// first, so a statement with more than [`MAX_STATEMENT_TOKENS`] is refused before any of its
+/// tree exists.
+pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, DataFusionError> {
+    let options = &state.config_options().sql_parser;
+    let Some(dialect) = dialect_from_str(options.dialect) else {
+        return Err(DataFusionError::Plan(format!(
+            "Unsupported SQL dialect: {}. Available dialects: {}.",
+            options.dialect,
+            Dialect::available()
+        )));
+    };
+    let tokens = Tokenizer::new(dialect.as_ref(), sql)
+        .tokenize_with_location()
+        .map_err(ParserError::from)?;
+    if tokens.iter().filter(|token| !matches!(token.token, Token::Whitespace(_))).count()
+        > MAX_STATEMENT_TOKENS
+    {
+        return Err(DataFusionError::ResourcesExhausted(format!(
+            "statement is too long: more than {MAX_STATEMENT_TOKENS} tokens"
+        )));
+    }
+    let mut statements = DFParserBuilder::new(tokens)
+        .with_dialect(dialect.as_ref())
+        .with_recursion_limit(options.recursion_limit.get())
+        .build()?
+        .parse_statements()?;
+    if statements.len() > 1 {
+        return Err(DataFusionError::NotImplemented(String::from(
+            "The context currently only supports a single SQL statement",
+        )));
+    }
+    let Some(statement) = statements.pop_front() else {
+        return Err(DataFusionError::Plan(String::from(
+            "No SQL statements were provided in the query string",
+        )));
+    };
+    Ok(statement)
+}

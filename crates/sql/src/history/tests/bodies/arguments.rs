@@ -1,0 +1,157 @@
+use crate::arguments;
+use crate::history::tests;
+use crate::history::tests::{bodies, closed};
+use arrow::array::AsArray as _;
+use datafusion::common::ScalarValue;
+use frame_decode::storage::encode_storage_key_prefix;
+use frame_metadata::v15;
+use parity_scale_codec::Encode;
+use scale_info::{TypeInfo, meta_type};
+use shukuzo_test_support::runtime::metadata_code;
+
+use shukuzo_core::schema::Schema;
+use sp_runtime::{MultiAddress, OpaqueExtrinsic};
+use sp_storage::well_known_keys::CODE;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[derive(Encode, TypeInfo)]
+struct Key(u32);
+
+#[derive(Encode, TypeInfo)]
+struct Account(Box<MultiAddress<Self, u32>>);
+
+fn account(value: u32) -> Account {
+    Account(Box::new(MultiAddress::Index(value)))
+}
+
+#[tokio::test]
+async fn query_arguments_reencode_exactly() {
+    for recursive in [true, false] {
+        let encoded = |value| {
+            if recursive { account(value).encode() } else { Key(value).encode() }
+        };
+        let path = if recursive { Account::type_info().path } else { Key::type_info().path };
+        let mut metadata = bodies::metadata(
+            if recursive {
+                meta_type::<MultiAddress<Account, u32>>()
+            } else {
+                meta_type::<MultiAddress<Key, u32>>()
+            },
+            ["Keys", "OtherKeys"]
+                .into_iter()
+                .map(|name| v15::StorageEntryMetadata {
+                    name,
+                    modifier: v15::StorageEntryModifier::Optional,
+                    ty: v15::StorageEntryType::Map {
+                        hashers: vec![v15::StorageHasher::Identity],
+                        key: if recursive { meta_type::<Account>() } else { meta_type::<Key>() },
+                        value: meta_type::<u32>(),
+                    },
+                    default: Vec::new(),
+                    docs: Vec::new(),
+                })
+                .collect(),
+        );
+        if recursive {
+            metadata.extrinsic.signature_ty = metadata.extrinsic.address_ty;
+        }
+        let registry = metadata.types.clone();
+        let id = registry
+            .types
+            .iter()
+            .find(|ty| {
+                ty.ty.path.segments.iter().map(String::as_str).eq(path.segments.iter().copied())
+            })
+            .unwrap()
+            .id;
+        let code = metadata_code(1, 1, metadata.into());
+        // reason: a recursive key is opaque and names the metadata it was read under.
+        let identity = shukuzo_store::runtime::Code::new(&code, &tests::executor())
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .identity();
+        let index_types = Schema::new(
+            Arc::new(shukuzo_test_support::runtime::registry_metadata(registry)),
+            &identity,
+            &[("value", id)],
+        )
+        .unwrap();
+        let prefix = encode_storage_key_prefix("Storage", "Keys").to_vec();
+        let mut state = BTreeMap::from([(CODE.to_vec(), code)]);
+        for value in [3, 5] {
+            let _ = state.insert([prefix.clone(), encoded(value)].concat(), value.encode());
+        }
+        let _ = state.insert(
+            [encode_storage_key_prefix("Storage", "OtherKeys").to_vec(), encoded(9)].concat(),
+            9_u32.encode(),
+        );
+        let body = |value| {
+            let mut bytes = vec![0x84, 0];
+            bytes.extend(encoded(value));
+            if recursive {
+                bytes.extend(MultiAddress::<Account, u32>::Id(account(value + 100)).encode());
+            } else {
+                bytes.extend([9; 64]);
+            }
+            bytes.extend(bodies::Call::Ledger(bodies::Ledger::Empty).encode());
+            OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
+        };
+        let (_directory, store, _, _document) = closed(
+            vec![state.clone(), state.clone(), state],
+            [Vec::new(), vec![body(3), body(5)], Vec::new()],
+            None,
+            true,
+            &[],
+            &[],
+        );
+        let mut session = tests::session(&store, 64 << 20).await;
+        let path = path.segments.join("::");
+        {
+            let aliased = if !recursive {
+                let sql = "SELECT key_0 AS value, NULL, value AS expected FROM \"Ledger\".\"Keys\" ORDER BY expected";
+                Some(tests::rows(&mut session, sql).await)
+            } else {
+                None
+            };
+            let query = "SELECT * FROM \"Ledger\".\"Keys\" ORDER BY value";
+            let values = tests::rows(&mut session, query).await;
+            assert_eq!(values.num_rows(), 2);
+            let value = values.column_by_name("key_0").unwrap();
+            if let Some(aliased) = aliased {
+                let name = "key_0";
+                assert_eq!(
+                    aliased.schema().field(0).metadata(),
+                    values.schema().field_with_name(name).unwrap().metadata()
+                );
+                for row in 0..2 {
+                    assert_eq!(
+                        ScalarValue::try_from_array(aliased.column(0), row).unwrap(),
+                        ScalarValue::try_from_array(value, row).unwrap()
+                    );
+                }
+            }
+            assert_ne!(
+                ScalarValue::try_from_array(value, 0).unwrap(),
+                ScalarValue::try_from_array(value, 1).unwrap()
+            );
+            for row in 0..2 {
+                let parameter = ScalarValue::try_from_array(value, row).unwrap();
+                let query = format!(
+                    "SELECT value FROM index('{path}', {}, 4093, 4093)",
+                    tests::constant(&parameter)
+                );
+                let result = tests::rows(&mut session, &query).await;
+                assert_eq!(result.num_rows(), 1, "index");
+                assert_eq!(result.column(0).as_binary::<i32>().value(0), encoded([3, 5][row]));
+                let field = &index_types.columns()[0].1;
+                let array = arguments::array(&parameter, field).unwrap();
+                let bytes = shukuzo_core::encode::rows(&index_types, 0, array.as_ref())
+                    .and_then(|encode| encode.row(0))
+                    .unwrap();
+                assert_eq!(bytes, encoded([3, 5][row]), "index");
+            }
+        }
+    }
+}
