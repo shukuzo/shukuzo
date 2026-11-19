@@ -1,0 +1,705 @@
+//! Shukuzo's JSON-RPC server over the SDK's method table: one acceptor per listener hands each
+//! connection to the serving thread with the fewest, where one task reads, answers and writes it.
+//! It answers as `sc-rpc-server`'s `start_server` does.
+
+use crate::listener::{self, Presence};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
+use forwarded_header_value::ForwardedStanza;
+use jsonrpsee::core::BoxError;
+use jsonrpsee::core::traits::IdProvider;
+use jsonrpsee::{Methods, RpcModule};
+use sc_rpc_api::DenyUnsafe;
+use sc_rpc_server::{IpNetwork, RpcEndpoint, SubscriptionIdProvider};
+use sc_service::config::{RpcBatchRequestConfig, RpcConfiguration};
+use shukuzo_core::memory::Budget;
+use shukuzo_store::StoreError;
+use std::sync::{Arc, Weak};
+use substrate_prometheus_endpoint::Registry;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc, watch};
+
+mod call;
+mod connection;
+mod envelope;
+mod framing;
+mod idle;
+mod input;
+mod metrics;
+pub(crate) mod prometheus;
+mod websocket;
+
+const MEGABYTE: u32 = 1024 * 1024;
+const ID_LENGTH: usize = size_of::<u128>();
+/// One node's JSON-RPC input allowance for transport and request-local Ethereum overrides.
+const INPUT_BYTES: usize = 512 << 20;
+/// One node's JSON-RPC answer allowance, independent of request input and socket counts.
+const ANSWER_BYTES: usize = 1 << 30;
+
+/// An ordinary SDK metagraph request overlaps one runtime call and two commitment pages.
+const MIN_CONNECTION_CALLS: usize = 3;
+
+pub(crate) fn input() -> Result<Arc<Budget>, StoreError> {
+    Budget::new(INPUT_BYTES).map(Arc::new).map_err(StoreError::from)
+}
+
+fn answers() -> Result<Arc<Budget>, StoreError> {
+    Budget::new(ANSWER_BYTES).map(Arc::new).map_err(StoreError::from)
+}
+
+/// What the connections of one listener answer from, fixed at start.
+pub(crate) struct Endpoint {
+    /// The bound port, which the host filter admits.
+    port: u16,
+    /// The SDK filters hosts only where CORS lists origins.
+    hosts: bool,
+    cors: Cors,
+    deny_unsafe: DenyUnsafe,
+    max_body: usize,
+    max_response: usize,
+    batch: RpcBatchRequestConfig,
+    max_subscriptions: u32,
+    message_buffer: usize,
+    /// The listener's sockets: `--rpc-max-connections` open, each holding its place from accept
+    /// to close. An address's share is the whole limit, as the SDK has none and a reverse proxy
+    /// puts every client at one address; a socket that sends nothing closes at its deadline.
+    sockets: crate::sockets::Sockets,
+    idle: idle::Idle,
+    rate_limit: Option<NonZeroU32>,
+    trust_proxy_headers: bool,
+    whitelist: Vec<IpNetwork>,
+}
+
+/// tower-http's CORS policy: the listed origins, or every origin (`--rpc-cors all`).
+pub(crate) enum Cors {
+    Listed(Vec<http::HeaderValue>),
+    Any,
+}
+
+/// Which CORS headers an answer carries.
+#[derive(Clone, Copy)]
+enum CorsHeaders {
+    /// A preflight's own answer.
+    Preflight,
+    /// The headers appended to an answer that passed through the layer.
+    Appended,
+}
+
+/// The proxy header whose first address `first_address` reads.
+#[derive(Clone, Copy)]
+enum ProxyHeader {
+    Forwarded,
+    ForwardedFor,
+}
+
+/// What every listener's connections share.
+pub(crate) struct Shared {
+    pool: Arc<Semaphore>,
+    /// Retained for the server's lifetime; transport allocation attaches to this same root.
+    input: Arc<Budget>,
+    answers: Arc<Budget>,
+    answer_slots: Arc<Semaphore>,
+    call_slots: usize,
+    registrations: Arc<crate::rpc::answer::RegisteredMethods>,
+    ids: Arc<dyn IdProvider>,
+    node: tokio::runtime::Handle,
+    /// The next `ConnectionId`.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "every serving thread draws its connection ids from the one counter"
+    )]
+    connections: AtomicUsize,
+    metrics: Option<Arc<metrics::Metrics>>,
+    entries: Arc<Entries>,
+}
+
+/// Gives a socket test access to a connection's accounting and a read boundary.
+fn observe_subscription(calls: &call::Calls) {
+    cfg_select! {
+        test => tests::observe_subscription(calls),
+        _ => {
+            let _ = calls;
+        }
+    }
+}
+
+/// A point entry: a method answered below the method table, which parses its params and writes
+/// its JSON result to the output, or refuses the call with an error.
+pub(crate) type Entry = Box<
+    dyn Fn(jsonrpsee::types::Params<'_>, &mut Vec<u8>) -> Result<(), crate::rpc::RpcError>
+        + Send
+        + Sync,
+>;
+/// The point entries by method name, consulted before the method table.
+pub(crate) type Entries = Vec<(&'static str, Entry)>;
+
+impl Endpoint {
+    /// Whether the SDK's host list (`utils.rs:194-208`) holds `authority`.
+    fn allows(&self, authority: &connection::Authority) -> bool {
+        ["localhost", "127.0.0.1", "[::1]"].contains(&authority.host.as_str())
+            && authority.port == connection::Port::Fixed(self.port)
+    }
+
+    /// Whether a WebSocket handshake stating `head`'s origin may upgrade: every origin where
+    /// CORS allows all, else a listed one or none. CORS headers bind only a browser's reading of
+    /// an HTTP answer, never a WebSocket, so the SDK's server, whose CORS layer only adds headers,
+    /// lets any page a browser shows open a session; a native client states no origin.
+    fn upgrades(&self, head: &framing::Head) -> bool {
+        match &self.cors {
+            Cors::Any => true,
+            Cors::Listed(origins) => {
+                head.origin.as_ref().is_none_or(|origin| origins.contains(origin))
+            }
+        }
+    }
+
+    /// The headers tower-http's CORS layer adds (0.5.2 `cors/mod.rs`): a preflight's own answer,
+    /// or the ones appended to an answer that passed through it.
+    fn cors(&self, head: &framing::Head, out: &mut Vec<u8>, headers: CorsHeaders) {
+        let origin = match &self.cors {
+            Cors::Any => Some(&b"*"[..]),
+            Cors::Listed(origins) => head
+                .origin
+                .as_ref()
+                .filter(|origin| origins.contains(origin))
+                .map(http::HeaderValue::as_bytes),
+        };
+        let any = matches!(self.cors, Cors::Any);
+        match headers {
+            CorsHeaders::Preflight => {
+                if let Some(origin) = origin {
+                    framing::header(out, "access-control-allow-origin", origin);
+                }
+                out.extend_from_slice(connection::VARY);
+                if any {
+                    out.extend_from_slice(
+                        b"access-control-allow-methods: *\r\naccess-control-allow-headers: *\r\n",
+                    );
+                }
+            }
+            CorsHeaders::Appended => {
+                out.extend_from_slice(connection::VARY);
+                if let Some(origin) = origin {
+                    framing::header(out, "access-control-allow-origin", origin);
+                }
+                if any {
+                    out.extend_from_slice(b"access-control-expose-headers: *\r\n");
+                }
+            }
+        }
+    }
+
+    /// At the limit, an arrival waits for a place only after claiming a connection to close.
+    /// Only the listener takes places, so the first place freed admits the arrival.
+    async fn replace(
+        &self,
+        address: &IpAddr,
+        stopping: &mut watch::Receiver<bool>,
+    ) -> Option<crate::sockets::Socket> {
+        // reason: RPC share equals limit, so an address at its share replaces one of its own.
+        if !self.idle.close_oldest(&address.to_canonical()) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stopped| *stopped) => None,
+            () = self.sockets.freed() => self.sockets.admit(address),
+        }
+    }
+
+    fn input_limit(&self) -> usize {
+        self.max_body + framing::HEAD_BYTES
+    }
+
+    /// The SDK's rate limiter of a request or session from `peer`, unless its address, or the
+    /// trusted proxy headers' address, is whitelisted (`sc-rpc-server` `lib.rs:205-242`).
+    fn limiter(&self, head: &framing::Head, peer: &SocketAddr) -> Option<metrics::Limiter> {
+        let limit = self.rate_limit?;
+        let proxy = if self.trust_proxy_headers { proxy_address(head) } else { None };
+        let address = match proxy {
+            Some(address) => address,
+            None => peer.ip(),
+        };
+        if self.whitelist.iter().any(|network| network.contains(address)) {
+            return None;
+        }
+        Some(metrics::Limiter::per_minute(limit))
+    }
+}
+
+/// `sc-rpc-server`'s `get_proxy_ip`: `Forwarded`, then `X-Forwarded-For`, then `X-Real-Ip`.
+fn proxy_address(head: &framing::Head) -> Option<IpAddr> {
+    if let Some(address) = first_address(head.forwarded.as_ref(), ProxyHeader::Forwarded) {
+        return Some(address);
+    }
+    if let Some(address) = first_address(head.forwarded_for.as_ref(), ProxyHeader::ForwardedFor) {
+        return Some(address);
+    }
+    head.real_ip.as_ref()?.to_str().ok()?.parse::<IpAddr>().ok()
+}
+
+/// The first address a `Forwarded` or `X-Forwarded-For` header lists; a header with a stanza
+/// that does not parse has none.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "sc-rpc-server's get_proxy_ip treats a header that is not text as an absent proxy address"
+)]
+fn first_address(value: Option<&http::HeaderValue>, header: ProxyHeader) -> Option<IpAddr> {
+    let text = value?.to_str().ok()?;
+    let mut first = None;
+    for stanza in text.trim().split(',').map(str::trim).filter(|stanza| !stanza.is_empty()) {
+        let address = match header {
+            ProxyHeader::Forwarded => match stanza.parse::<ForwardedStanza>() {
+                Ok(parsed) => parsed.forwarded_for_ip(),
+                Err(_) => return None,
+            },
+            ProxyHeader::ForwardedFor => match stanza.parse::<IpAddr>() {
+                Ok(address) => Some(address),
+                Err(_) => return None,
+            },
+        };
+        if first.is_none() {
+            first = address;
+        }
+    }
+    first
+}
+
+/// The running server: its addresses, stopped when dropped.
+#[clippy::has_significant_drop]
+pub(crate) struct Server {
+    addresses: Vec<SocketAddr>,
+    stop: Stopped,
+}
+
+/// Waits for a stopped server's acceptors, serving threads and connections to end.
+#[derive(Clone)]
+pub(crate) struct Stopped(Arc<watch::Sender<bool>>);
+
+impl Server {
+    pub(crate) fn listen_addrs(&self) -> &[SocketAddr] {
+        &self.addresses
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.stop.0.send_replace(true);
+    }
+}
+
+/// A connection the acceptor hands to a serving thread.
+struct Accepted {
+    stream: TcpStream,
+    peer: SocketAddr,
+    socket: crate::sockets::Socket,
+    endpoint: Arc<Endpoint>,
+    methods: Arc<Methods>,
+    open: connection::Open,
+}
+
+/// One serving thread: where its connections arrive and how many it has open.
+struct Thread {
+    sender: mpsc::Sender<Accepted>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the acceptor and the serving thread both move the thread's open count"
+    )]
+    open: Arc<AtomicUsize>,
+}
+
+/// The node's bound RPC endpoints and the one input allowance they share with the method table.
+pub(crate) struct Bound {
+    endpoints: Vec<EndpointListener>,
+    input: Arc<Budget>,
+}
+
+impl Bound {
+    pub(crate) fn input(&self) -> &Arc<Budget> {
+        &self.input
+    }
+}
+
+/// One JSON-RPC endpoint and the listener bound at its address.
+struct EndpointListener {
+    endpoint: RpcEndpoint,
+    listener: std::net::TcpListener,
+    address: SocketAddr,
+}
+
+const _: () = assert!(
+    size_of::<EndpointListener>()
+        == (size_of::<RpcEndpoint>()
+            + size_of::<std::net::TcpListener>()
+            + size_of::<SocketAddr>())
+        .next_multiple_of(align_of::<EndpointListener>())
+);
+
+/// Binds `config`'s endpoints, or sc-rpc-server's localhost pair at its port where it states none,
+/// as sc-rpc-server binds them (`lib.rs:130-140`, `utils.rs:134-145`), each through
+/// `listener::listen`: an optional endpoint whose address the host has no interface for is left
+/// out, and any other refusal names the listener and its address. An endpoint retries on a random
+/// port only where `--experimental-rpc-endpoint` asks it to; `cli::Run::rpc_addr` binds
+/// `--rpc-port`'s endpoints without the retry sc-cli gives them.
+pub(crate) fn bind(
+    config: &RpcConfiguration,
+    runtime: &tokio::runtime::Handle,
+) -> Result<Bound, BoxError> {
+    let endpoints = match &config.addr {
+        Some(endpoints) => endpoints.clone(),
+        None => [(IpAddr::V4(Ipv4Addr::LOCALHOST), false), (IpAddr::V6(Ipv6Addr::LOCALHOST), true)]
+            .into_iter()
+            .map(|(ip, is_optional)| RpcEndpoint {
+                listen_addr: SocketAddr::new(ip, config.port),
+                is_optional,
+                retry_random_port: false,
+                batch_config: config.batch_config,
+                max_connections: config.max_connections,
+                max_payload_in_mb: config.max_request_size,
+                max_payload_out_mb: config.max_response_size,
+                max_subscriptions_per_connection: config.max_subs_per_conn,
+                max_buffer_capacity_per_connection: config.message_buffer_capacity,
+                rate_limit: config.rate_limit,
+                rate_limit_trust_proxy_headers: config.rate_limit_trust_proxy_headers,
+                rate_limit_whitelisted_ips: config.rate_limit_whitelisted_ips.clone(),
+                cors: config.cors.clone(),
+                rpc_methods: config.methods,
+            })
+            .collect(),
+    };
+    let _runtime_guard = runtime.enter();
+    let mut bound = Vec::new();
+    for endpoint in endpoints {
+        let presence = if endpoint.is_optional { Presence::Optional } else { Presence::Required };
+        let listener = match listener::listen("JSON-RPC", &endpoint.listen_addr, presence) {
+            Err(_) if endpoint.retry_random_port => {
+                let mut retry = endpoint.listen_addr;
+                retry.set_port(0);
+                listener::listen("JSON-RPC", &retry, presence)?
+            }
+            listener => listener?,
+        };
+        let Some(listener) = listener else {
+            tracing::debug!(target: "rpc", "Optional RPC address {} unavailable", endpoint.listen_addr);
+            continue;
+        };
+        let address = listener.local_addr()?;
+        bound.push(EndpointListener { endpoint, listener: listener.into_std()?, address });
+    }
+    if bound.is_empty() {
+        return Err(BoxError::from(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "No listen address was successfully bound",
+        )));
+    }
+    Ok(Bound { endpoints: bound, input: input()? })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the bound endpoints, the node's runtime and module, and the serving pool"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the supervised endpoints must not keep the store alive past its owner"
+)]
+pub(crate) fn start(
+    store: &Weak<shukuzo_store::Store>,
+    bound: Bound,
+    registry: Option<&Registry>,
+    runtime: &tokio::runtime::Handle,
+    mut module: RpcModule<()>,
+    entries: Entries,
+    id_provider: Option<Box<dyn SubscriptionIdProvider>>,
+    serving: Arc<Semaphore>,
+    parallelism: usize,
+    first_request: Duration,
+) -> Result<(Server, Arc<Methods>), BoxError> {
+    let Bound { endpoints, input } = bound;
+    for listener in &endpoints {
+        let maximum =
+            widen(listener.endpoint.max_payload_in_mb) * widen(MEGABYTE) + framing::HEAD_BYTES;
+        if input::websocket_completion(maximum) > INPUT_BYTES {
+            return Err(BoxError::from(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "RPC request completion allowance for WebSocket input exceeds the node's 536870912-byte input ceiling",
+            )));
+        }
+    }
+    let registrations = module.extensions_mut().remove::<crate::rpc::answer::Registrations>();
+    let methods = Arc::new(Methods::from(module));
+    let registrations = match registrations {
+        Some(registered) => registered.by_name(&methods),
+        None => crate::rpc::answer::RegisteredMethods::default(),
+    };
+    let metrics = match registry {
+        Some(registry) => Some(Arc::new(metrics::Metrics::new(registry, methods.method_names())?)),
+        None => None,
+    };
+    let ids: Arc<dyn IdProvider> = match id_provider {
+        Some(provider) => Arc::new(Provided(provider)),
+        None => Arc::new(EthereumIds),
+    };
+    let (call_slots, requests) = request_slots(&endpoints, parallelism);
+    #[expect(clippy::disallowed_types, reason = "the counter that `Shared::connections` declares")]
+    let connections = AtomicUsize::new(0);
+    let shared = Arc::new(Shared {
+        pool: serving,
+        input,
+        answers: answers()?,
+        answer_slots: Arc::new(Semaphore::new(requests)),
+        call_slots,
+        registrations: Arc::new(registrations),
+        ids,
+        node: runtime.clone(),
+        connections,
+        metrics,
+        entries: Arc::new(entries),
+    });
+    let (stop, stopping) = watch::channel(false);
+    let threads = spawn_threads(&endpoints, parallelism, &shared, &stopping)?;
+    let mut addresses = Vec::with_capacity(endpoints.len());
+    for item in endpoints {
+        addresses.push(item.address);
+        serve_endpoint(store, runtime, &methods, &threads, &stopping, item, first_request)?;
+    }
+    let separator = if addresses.len() == 1 { "," } else { "" };
+    tracing::info!(target: "rpc", "Running JSON-RPC server: addr={}{separator}", addresses.iter().map(|address| format!("{address}")).collect::<Vec<_>>().join(","));
+    Ok((Server { addresses, stop: Stopped(Arc::new(stop)) }, methods))
+}
+
+/// The calls each connection can admit, and the requests the shared answer allowance covers.
+fn request_slots(bound: &[EndpointListener], parallelism: usize) -> (usize, usize) {
+    let call_slots = (parallelism / 2).max(MIN_CONNECTION_CALLS);
+    let sockets = bound.iter().map(|bound| widen(bound.endpoint.max_connections)).sum::<usize>();
+    let requests =
+        sockets.checked_mul(call_slots).expect("JSON-RPC request count fits usize").max(1);
+    let completion = bound
+        .iter()
+        .map(|bound| {
+            crate::rpc::answer::Request::allowance(
+                widen(bound.endpoint.max_payload_out_mb) * widen(MEGABYTE),
+                widen(bound.endpoint.max_payload_in_mb) * widen(MEGABYTE),
+                crate::rpc::answer::Rendering::Sdk,
+            )
+        })
+        .max()
+        .expect("at least one bound JSON-RPC endpoint");
+    assert!(
+        requests
+            .checked_mul(crate::rpc::answer::SMALL_BYTES)
+            .and_then(|small| small.checked_add(completion))
+            .is_some_and(|required| required <= ANSWER_BYTES),
+        "JSON-RPC answer memory: --rpc-max-connections, serving parallelism, --rpc-max-request-size and --rpc-max-response-size exceed the shared answer allowance"
+    );
+    (call_slots, requests)
+}
+
+/// Starts the serving threads, each with the connections it is handed over a channel.
+fn spawn_threads(
+    bound: &[EndpointListener],
+    parallelism: usize,
+    shared: &Arc<Shared>,
+    stopping: &watch::Receiver<bool>,
+) -> Result<Arc<[Thread]>, BoxError> {
+    let mut threads = Vec::with_capacity(parallelism);
+    let backlog =
+        bound.iter().map(|bound| widen(bound.endpoint.max_connections)).sum::<usize>().max(1);
+    for index in 0..parallelism.max(1) {
+        let (sender, receiver) = mpsc::channel(backlog);
+        #[expect(clippy::disallowed_types, reason = "the count that `Thread::open` declares")]
+        let open = Arc::new(AtomicUsize::new(0));
+        threads.push(Thread { sender, open: Arc::clone(&open) });
+        let worker = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let shared = Arc::clone(shared);
+        let stopping = stopping.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "each serving thread polls its assigned connections and their deadlines"
+        )]
+        let _ = std::thread::Builder::new()
+            .name(format!("shukuzo-rpc-{index}"))
+            .spawn(move || serve(&worker, receiver, &shared, &stopping))?;
+    }
+    Ok(Arc::<[Thread]>::from(threads))
+}
+
+/// Spawns the supervised acceptor of one bound endpoint.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the supervised endpoints must not keep the store alive past its owner"
+)]
+fn serve_endpoint(
+    store: &Weak<shukuzo_store::Store>,
+    runtime: &tokio::runtime::Handle,
+    methods: &Arc<Methods>,
+    threads: &Arc<[Thread]>,
+    stopping: &watch::Receiver<bool>,
+    item: EndpointListener,
+    first_request: Duration,
+) -> Result<(), BoxError> {
+    let EndpointListener { endpoint, listener, address } = item;
+    let cors = match endpoint.cors {
+        Some(origins) => Cors::Listed(
+            origins.into_iter().map(http::HeaderValue::try_from).collect::<Result<Vec<_>, _>>()?,
+        ),
+        None => Cors::Any,
+    };
+    let endpoint = Arc::new(Endpoint {
+        port: address.port(),
+        hosts: matches!(cors, Cors::Listed(_)),
+        cors,
+        deny_unsafe: sc_rpc_server::utils::deny_unsafe(&address, &endpoint.rpc_methods),
+        max_body: widen(endpoint.max_payload_in_mb.saturating_mul(MEGABYTE)),
+        max_response: widen(endpoint.max_payload_out_mb.saturating_mul(MEGABYTE)),
+        batch: endpoint.batch_config,
+        max_subscriptions: endpoint.max_subscriptions_per_connection,
+        message_buffer: widen(endpoint.max_buffer_capacity_per_connection),
+        sockets: crate::sockets::Sockets::new(
+            widen(endpoint.max_connections),
+            widen(endpoint.max_connections),
+            first_request,
+        ),
+        idle: idle::Idle::default(),
+        rate_limit: endpoint.rate_limit,
+        trust_proxy_headers: endpoint.rate_limit_trust_proxy_headers,
+        whitelist: endpoint.rate_limit_whitelisted_ips,
+    });
+    tracing::info!(target: "rpc", "HTTP pipelining at {address}: queued input is limited to {} bytes; exceeding it closes the connection and cancels its pending call; read replies before sending more requests", endpoint.input_limit());
+    // reason: an endpoint the node serves on is a task it cannot run without; its failure
+    // ends the node instead of the endpoint going silently.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the supervised endpoints must not keep the store alive past its owner"
+    )]
+    drop(runtime.spawn(crate::service::supervised(
+        Weak::clone(store),
+        "json-rpc",
+        accept(listener, endpoint, Arc::downgrade(methods), Arc::clone(threads), stopping.clone()),
+    )));
+    Ok(())
+}
+
+fn widen(value: u32) -> usize {
+    usize::try_from(value).expect("a usize holds thirty-two bits")
+}
+
+/// Frontier's identifier format for every subscription on the server.
+#[derive(Debug)]
+struct EthereumIds;
+
+impl IdProvider for EthereumIds {
+    fn next_id(&self) -> jsonrpsee::types::SubscriptionId<'static> {
+        let bytes = rand::random::<u128>().to_le_bytes();
+        jsonrpsee::types::SubscriptionId::from(format!(
+            "0x{:0width$x}",
+            u128::from_be_bytes(bytes),
+            width = 2 * ID_LENGTH,
+        ))
+    }
+}
+
+/// The SDK's boxed provider as the `IdProvider` subscriptions take.
+#[derive(Debug)]
+struct Provided(Box<dyn SubscriptionIdProvider>);
+
+impl IdProvider for Provided {
+    fn next_id(&self) -> jsonrpsee::types::SubscriptionId<'static> {
+        self.0.next_id()
+    }
+}
+
+/// Accepts connections until the server stops or its methods are dropped, each handed to the
+/// serving thread with the fewest open.
+#[expect(
+    clippy::disallowed_types,
+    reason = "an endpoint that outlives the method table must not keep the table alive"
+)]
+async fn accept(
+    listener: std::net::TcpListener,
+    endpoint: Arc<Endpoint>,
+    methods: Weak<Methods>,
+    threads: Arc<[Thread]>,
+    mut stopping: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let listener = TcpListener::from_std(listener)?;
+    loop {
+        let (stream, peer) = tokio::select! {
+            _ = stopping.wait_for(|stopped| *stopped) => break,
+            accepted = listener::accept(&listener) => accepted,
+        };
+        let Some(methods) = methods.upgrade() else { break };
+        let socket = match endpoint.sockets.admit(&peer.ip()) {
+            Some(socket) => socket,
+            None => match endpoint.replace(&peer.ip(), &mut stopping).await {
+                Some(socket) => socket,
+                None => continue,
+            },
+        };
+        // reason: `start` spawns at least one serving thread; the open counts only balance load,
+        // so no other memory depends on them.
+        let thread = threads
+            .iter()
+            .min_by_key(|thread| thread.open.load(Ordering::Relaxed))
+            .expect("start spawns at least one serving thread");
+        let accepted = Accepted {
+            stream,
+            peer,
+            socket,
+            endpoint: Arc::clone(&endpoint),
+            methods,
+            open: connection::Open::new(&thread.open),
+        };
+        if thread.sender.send(accepted).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Polls the thread's connections and timers. The sockets stay registered with the node runtime.
+fn serve(
+    runtime: &tokio::runtime::Runtime,
+    mut receiver: mpsc::Receiver<Accepted>,
+    shared: &Arc<Shared>,
+    stopping: &watch::Receiver<bool>,
+) {
+    let local = tokio::task::LocalSet::new();
+    local.block_on(runtime, async {
+        let mut stop = stopping.clone();
+        loop {
+            let accepted = tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => break,
+                accepted = receiver.recv() => match accepted {
+                    Some(accepted) => accepted,
+                    None => break,
+                },
+            };
+            // reason: a socket that refuses no-delay still serves, as jsonrpsee serves it.
+            accepted.stream.set_nodelay(true).unwrap_or(());
+            drop(tokio::task::spawn_local(
+                connection::Connection {
+                    stream: accepted.stream,
+                    read: input::Buffer::default(),
+                    out: connection::Output::default(),
+                    endpoint: accepted.endpoint,
+                    shared: Arc::clone(shared),
+                    methods: accepted.methods,
+                    peer: accepted.peer,
+                    stop: stopping.clone(),
+                    last: framing::Last::default(),
+                    parking: idle::Parking::default(),
+                    socket: accepted.socket,
+                    _open: accepted.open,
+                }
+                .serve(),
+            ));
+        }
+    });
+    runtime.block_on(local);
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

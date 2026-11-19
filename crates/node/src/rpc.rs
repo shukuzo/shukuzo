@@ -1,0 +1,2281 @@
+//! The node's JSON-RPC: the SDK's `spawn_tasks` (`substrate/client/service/src/builder.rs:467-659`)
+//! serving the module `gen_rpc_module` builds over the store, with `state_queryStorage` and
+//! `state_queryStorageAt` answered by `QueryStorage`, the point reads by `PointReads`,
+//! `archive_v1_storageDiff` by `StorageDiff` and `state_getMetadata` by `RuntimeCalls` under the
+//! same names. The pinned `spawn_tasks` generates and serves its module itself, taking only extra
+//! methods, and `RpcModule::merge` refuses a method the module holds, so the module is generated
+//! and its methods replaced here. Public jsonrpsee serving carries native session close into
+//! ordinary range workers under the SDK endpoint policy.
+
+pub(crate) mod answer;
+pub(crate) mod concurrency;
+mod eth;
+pub(crate) mod keys;
+pub(crate) mod keystore;
+pub(crate) mod local;
+pub(crate) mod memo;
+mod payment;
+pub(crate) mod point;
+pub(crate) mod server;
+mod subtensor;
+
+use crate::service::{Client, TransactionPool};
+use core::borrow::Borrow;
+use core::hash::BuildHasherDefault;
+use core::ops::ControlFlow;
+use futures::FutureExt as _;
+use jsonrpsee::core::server::{DisconnectError, MethodCallback};
+use jsonrpsee::core::{BoxError, RegisterMethodError};
+use jsonrpsee::types::{ErrorCode, ErrorObject, ErrorObjectOwned, Params, ParamsSequence};
+use jsonrpsee::{Extensions, PendingSubscriptionSink, RpcModule, SubscriptionCloseResponse};
+use sc_client_api::{CallExecutor as _, ExecutorProvider as _, HeaderBackend as _};
+use sc_network::multiaddr::Protocol;
+use sc_rpc::utils::Subscription;
+use sc_rpc_api::DenyUnsafe;
+use sc_rpc_api::chain::{self, ChainApiServer};
+use sc_rpc_api::state::{Error, StateApiServer};
+use sc_rpc_spec_v2::archive;
+use sc_service::config::{Multiaddr, PrometheusConfig};
+use sc_service::{RpcHandlers, SpawnTaskHandle, SpawnTasksParams};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use shukuzo_core::block::{Block, Header};
+use shukuzo_core::memory::MemoryError;
+use shukuzo_executor::Executor;
+use shukuzo_store::code::Selection;
+use shukuzo_store::runtime::HostFunctions;
+use shukuzo_store::{BlockTrie, FlatStorage, Store};
+use sp_blockchain::{CachedHeaderMetadata, HeaderMetadata as _};
+use sp_core::H256;
+use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
+use sp_core::traits::{CallContext, RuntimeCode, SpawnNamed, WrappedRuntimeCode};
+use sp_rpc::list::ListOrValue;
+use sp_rpc::number::NumberOrHex;
+use sp_runtime::traits::BlakeTwo256;
+use sp_state_machine::{Backend as _, IterArgs, OverlayedChanges, StateMachine};
+use sp_storage::ChildInfo;
+use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::DefaultHasher;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::{mpsc, oneshot};
+
+/// Reasons a JSON-RPC call of the node's own fails. Each answers the client once, as the error
+/// object that [`ErrorObjectOwned::from`] renders with the SDK's code and message.
+#[derive(Debug)]
+pub(crate) enum RpcError {
+    /// `babe_epochAuthorship` failed; the inner error says why.
+    Babe(keystore::babe::BabeError),
+    /// The serving pool or the connection holds no room for the call.
+    Busy,
+    /// A memoized runtime call failed.
+    Call(memo::Failure),
+    /// A chain method's failure, rendered as the SDK's chain API renders it.
+    Chain(chain::error::Error),
+    /// The answer's workspace could not be charged to the serving budget.
+    ChargeAnswer(MemoryError),
+    /// A value of the answer does not serialize to JSON.
+    Encode(serde_json::Error),
+    /// An Ethereum method failed; the inner error says why.
+    Eth(eth::EthError),
+    /// The answer is longer than the response limit `maximum`.
+    Exceeded {
+        /// The response limit, in bytes.
+        maximum: usize,
+    },
+    /// A batch's answer is longer than the response limit `maximum`.
+    ExceededBatch {
+        /// The response limit, in bytes.
+        maximum: usize,
+    },
+    /// A local offchain storage method failed; the inner error says why.
+    Local(local::LocalError),
+    /// A value's JSON length could not be measured.
+    Measure(serde_json::Error),
+    /// An unsubscription is called on a connection without subscriptions.
+    NoSubscriptions,
+    /// A payment query failed; the inner error says why.
+    Payment(payment::PaymentError),
+    /// The connection's call rate is over the SDK's limit.
+    RateLimited,
+    /// The SDK's own refusal, rendered as the SDK rendered it.
+    Refuse(Box<ErrorObjectOwned>),
+    /// A state method's failure, rendered as the SDK's state API renders it.
+    State(Box<Error>),
+    /// A Subtensor method failed; the inner error says why.
+    Subtensor(subtensor::SubtensorError),
+    /// The blocking task that answers the call failed.
+    Task(tokio::task::JoinError),
+    /// An unsafe method is called where the policy denies it.
+    Unsafe(sc_rpc_api::UnsafeRpcError),
+}
+
+impl From<RpcError> for ErrorObjectOwned {
+    fn from(failure: RpcError) -> Self {
+        match failure {
+            RpcError::Babe(source) => Self::from(source),
+            RpcError::Busy => Self::from(ErrorCode::ServerIsBusy),
+            RpcError::Call(source) => call_object(source),
+            RpcError::Chain(source) => Self::from(source),
+            RpcError::ChargeAnswer(source) => {
+                let source = shukuzo_store::StoreError::from(source);
+                Self::owned(-32603, format!("{source}"), None::<()>)
+            }
+            RpcError::Encode(source) => {
+                // reason: the SDK answers a value that does not serialize with the bare internal error.
+                drop(source);
+                Self::from(ErrorCode::InternalError)
+            }
+            RpcError::Eth(source) => Self::from(source),
+            RpcError::Exceeded { maximum } => Self::owned(
+                jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE,
+                jsonrpsee::types::error::OVERSIZED_RESPONSE_MSG,
+                Some(format!("{}{maximum}", answer::EXCEEDED_DATA_PREFIX)),
+            ),
+            RpcError::ExceededBatch { maximum } => {
+                jsonrpsee::types::error::reject_too_big_batch_response(maximum)
+            }
+            RpcError::Local(source) => Self::from(source),
+            RpcError::Measure(source) => Self::owned(-32603, format!("{source}"), None::<()>),
+            RpcError::NoSubscriptions => Self::from(ErrorCode::InternalError),
+            RpcError::Payment(source) => Self::from(source),
+            RpcError::RateLimited => Self::owned(-32999, "RPC rate limit exceeded", None::<()>),
+            RpcError::Refuse(object) => *object,
+            RpcError::State(source) => Self::from(*source),
+            RpcError::Subtensor(source) => Self::from(source),
+            RpcError::Task(source) => Self::owned(-32603, format!("{source}"), None::<()>),
+            RpcError::Unsafe(source) => Self::from(source),
+        }
+    }
+}
+
+/// A memoized call's failure as the SDK's `state_call` answers it.
+fn call_object(failure: memo::Failure) -> ErrorObjectOwned {
+    match failure {
+        memo::Failure::Execution(source) => ErrorObjectOwned::from(Error::Client(Box::new(source))),
+        memo::Failure::Busy => ErrorObjectOwned::from(RpcError::Busy),
+        memo::Failure::Exceeded { maximum } => {
+            ErrorObjectOwned::from(RpcError::Exceeded { maximum })
+        }
+        memo::Failure::Join(source) => {
+            ErrorObjectOwned::owned(-32603, format!("{source}"), None::<()>)
+        }
+    }
+}
+
+impl From<MemoryError> for RpcError {
+    fn from(source: MemoryError) -> Self {
+        Self::ChargeAnswer(source)
+    }
+}
+
+impl From<keystore::babe::BabeError> for RpcError {
+    fn from(source: keystore::babe::BabeError) -> Self {
+        Self::Babe(source)
+    }
+}
+
+impl From<memo::Failure> for RpcError {
+    fn from(source: memo::Failure) -> Self {
+        Self::Call(source)
+    }
+}
+
+impl From<chain::error::Error> for RpcError {
+    fn from(source: chain::error::Error) -> Self {
+        Self::Chain(source)
+    }
+}
+
+impl From<eth::EthError> for RpcError {
+    fn from(source: eth::EthError) -> Self {
+        Self::Eth(source)
+    }
+}
+
+impl From<local::LocalError> for RpcError {
+    fn from(source: local::LocalError) -> Self {
+        Self::Local(source)
+    }
+}
+
+impl From<payment::PaymentError> for RpcError {
+    fn from(source: payment::PaymentError) -> Self {
+        Self::Payment(source)
+    }
+}
+
+impl From<subtensor::SubtensorError> for RpcError {
+    fn from(source: subtensor::SubtensorError) -> Self {
+        Self::Subtensor(source)
+    }
+}
+
+impl From<sc_rpc_api::UnsafeRpcError> for RpcError {
+    fn from(source: sc_rpc_api::UnsafeRpcError) -> Self {
+        Self::Unsafe(source)
+    }
+}
+
+impl From<tokio::task::JoinError> for RpcError {
+    fn from(source: tokio::task::JoinError) -> Self {
+        Self::Task(source)
+    }
+}
+
+impl From<Box<ErrorObjectOwned>> for RpcError {
+    fn from(source: Box<ErrorObjectOwned>) -> Self {
+        Self::Refuse(source)
+    }
+}
+
+impl From<Box<Error>> for RpcError {
+    fn from(source: Box<Error>) -> Self {
+        Self::State(source)
+    }
+}
+
+/// The service command's JSON-RPC listeners and Prometheus endpoint, bound before its store opens,
+/// so an address in use is refused before the long open, naming the listener and its address.
+pub struct Listeners {
+    rpc: server::Bound,
+    prometheus: Option<server::prometheus::Bound>,
+    clock: fn() -> Instant,
+    filter_seed: [u64; 2],
+}
+
+/// Binds the JSON-RPC endpoints and the Prometheus endpoint `config` states before serving starts.
+pub fn listen(
+    config: &sc_service::Configuration,
+    clock: fn() -> Instant,
+    filter_seed: [u64; 2],
+) -> Result<Listeners, BoxError> {
+    let rpc = server::bind(&config.rpc, &config.tokio_handle)?;
+    let prometheus = match config.prometheus_config.clone() {
+        Some(PrometheusConfig { port, registry }) => {
+            let _runtime_guard = config.tokio_handle.enter();
+            Some(server::prometheus::bind(&port, registry)?)
+        }
+        None => None,
+    };
+    Ok(Listeners { rpc, prometheus, clock, filter_seed })
+}
+
+/// `sc_service::spawn_tasks` serving the SDK's module with `replaced`'s methods; the SDK's info
+/// lines naming the best block and the host's sysinfo are not written and sc-informant is not
+/// started, as no SDK info line is under the node's filter and Shukuzo's informant reads
+/// sc-informant's sources. Telemetry is not started: `new_full` passes no telemetry, so nothing
+/// gathers the host's sysinfo or connects to the endpoints a chain spec lists.
+/// No session keys are generated: the SDK generates them only from a development seed
+/// (`sp-session` `lib.rs:120-122`), which no Shukuzo command line states.
+#[expect(
+    clippy::result_large_err,
+    reason = "the SDK's own `sc_service::Error`, which `spawn_tasks` returns"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the SDK's `SpawnTasksParams` carries the transaction handler's controller, whose crate the node does not depend on, so its fields are taken apart and spawned from in this one scope"
+)]
+pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
+    params: SpawnTasksParams<'_, Block, Client, TransactionPool, TRpc, Store>,
+    listeners: Listeners,
+    serving: Arc<tokio::sync::Semaphore>,
+    status: &tokio::sync::watch::Receiver<Option<Arc<crate::informant::Status>>>,
+    consensus: &tokio::sync::watch::Receiver<Arc<crate::service::ConsensusMode>>,
+    sync_transitions: Arc<crate::warp::syncing::Syncing>,
+) -> Result<RpcHandlers, sc_service::Error> {
+    let SpawnTasksParams {
+        mut config,
+        task_manager,
+        client,
+        backend,
+        keystore,
+        transaction_pool,
+        rpc_builder,
+        network,
+        system_rpc_tx,
+        tx_handler_controller,
+        sync_service,
+        telemetry: _,
+    } = params;
+    let spawn_handle: &dyn SpawnNamed = &task_manager.spawn_handle();
+    spawn_handle.spawn(
+        "on-transaction-imported",
+        Some("transaction-pool"),
+        sc_service::propagate_transaction_notifications(
+            Arc::clone(&transaction_pool),
+            tx_handler_controller,
+            None,
+        )
+        .boxed(),
+    );
+    if let Some(PrometheusConfig { registry, port: _ }) = &config.prometheus_config {
+        crate::informant::metrics::register(
+            registry,
+            status.clone(),
+            config.role,
+            &config.network.node_name,
+            &config.impl_version,
+        )?;
+    }
+    if let Some(endpoint) = listeners.prometheus {
+        spawn_handle.spawn(
+            "prometheus-endpoint",
+            None,
+            crate::service::supervised(
+                Arc::downgrade(&backend),
+                "prometheus-endpoint",
+                endpoint.serve(crate::sockets::FIRST_REQUEST, Arc::clone(&serving)),
+            )
+            .boxed(),
+        );
+    }
+    let id_provider = config.rpc.id_provider.take();
+    // reason: the transaction methods' metrics register once, before the servers start, for both
+    // the served and the in-memory module.
+    let transaction_metrics = config
+        .prometheus_registry()
+        .map(sc_rpc_spec_v2::transaction::TransactionMetrics::new)
+        .transpose()?;
+    let memo = Arc::new(memo::Memo::new(memo::CALL_MEMO_BYTES, Arc::clone(&serving)));
+    if let Some(registry) = config.prometheus_registry() {
+        memo::occupancy(registry, &memo)?;
+    }
+    // reason: the store's pruning, not the command line's, is what it keeps, so an existing store
+    // started without pruning flags selects the SDK's JSON-RPC set by its own.
+    let (state_pruning, blocks_pruning) = crate::cli::pruning::sdk(backend.pruning());
+    let state_pruning = Some(state_pruning);
+    let local = local::module(&config.data_path, backend.sync()).map_err(application)?;
+    let babe = keystore::babe::module(
+        Arc::clone(&client),
+        Arc::clone(&backend),
+        Arc::clone(&keystore),
+        consensus.clone(),
+    );
+    let mut module = replaced(
+        sc_service::gen_rpc_module(
+            task_manager.spawn_handle(),
+            Arc::clone(&client),
+            Arc::clone(&transaction_pool),
+            Arc::<dyn sp_keystore::Keystore>::clone(&keystore),
+            system_rpc_tx.clone(),
+            config.impl_name.clone(),
+            config.impl_version.clone(),
+            config.chain_spec.as_ref(),
+            &state_pruning,
+            blocks_pruning,
+            Arc::clone(&backend),
+            &*rpc_builder,
+            transaction_metrics.clone(),
+        )?,
+        &client,
+        &backend,
+        task_manager.spawn_handle(),
+        Arc::clone(&memo),
+    )?;
+    module
+        .merge(crate::informant::rpc::module(status.clone()).map_err(application)?)
+        .map_err(application)?;
+    let calls = RuntimeCalls {
+        client: Arc::clone(&client),
+        memo: Arc::clone(&memo),
+        store: Arc::clone(&backend),
+    };
+    module
+        .merge(
+            eth::submit::module(calls.clone(), Arc::clone(&transaction_pool))
+                .map_err(application)?,
+        )
+        .map_err(application)?;
+    let internal_filters = eth::filters::Owner {
+        maximum: usize::try_from(config.rpc.max_subs_per_conn)
+            .expect("the node subscription limit fits usize"),
+        budget: server::input().map_err(application)?,
+    };
+    let subscriptions = eth::subscriptions::module(
+        calls.clone(),
+        Arc::clone(&transaction_pool),
+        Arc::new(task_manager.spawn_handle()),
+        Arc::clone(&sync_service),
+        sync_transitions,
+        internal_filters.clone(),
+        listeners.clock,
+    )
+    .map_err(application)?;
+    replace(&mut module, subscriptions).map_err(application)?;
+    let filters = eth::filters::module(
+        calls.clone(),
+        Arc::clone(&transaction_pool),
+        Arc::new(task_manager.spawn_handle()),
+        internal_filters.clone(),
+        listeners.clock,
+        listeners.filter_seed,
+    )
+    .map_err(application)?;
+    replace(&mut module, filters).map_err(application)?;
+    let ethereum = eth::module(
+        &Arc::new(eth::simulation::Simulation {
+            calls,
+            pool: Arc::clone(&transaction_pool),
+            serving: Arc::clone(&serving),
+            input: Arc::clone(listeners.rpc.input()),
+            timestamp: || {
+                sp_timestamp::InherentDataProvider::from_system_time().timestamp().as_millis()
+            },
+        }),
+        Arc::clone(&network),
+        Arc::clone(&sync_service),
+        format!("{}/{}", config.impl_name, config.impl_version),
+        listeners.clock,
+    )
+    .map_err(application)?;
+    replace(&mut module, ethereum).map_err(application)?;
+    module.merge(local).map_err(application)?;
+    module.merge(babe).map_err(application)?;
+    discovery(&mut module, consensus.clone()).map_err(application)?;
+    let spawner: sc_rpc::SubscriptionTaskExecutor = Arc::new(task_manager.spawn_handle());
+    let entries = point::entries(
+        Arc::new(sc_rpc::chain::new_full(Arc::clone(&client), spawner)),
+        Arc::clone(&client),
+        Arc::clone(&backend),
+    );
+    let (server, methods) = server::start(
+        &Arc::downgrade(&backend),
+        listeners.rpc,
+        config.prometheus_registry(),
+        &config.tokio_handle,
+        module.clone(),
+        entries,
+        id_provider,
+        serving,
+        crate::service::P()?.get(),
+        crate::sockets::FIRST_REQUEST,
+    )
+    .map_err(sc_service::Error::Application)?;
+    let listen_addresses = server.listen_addrs().iter().map(listen_address).collect();
+    // reason: the in-memory module shares the served one's method table; only its unsafe
+    // policy differs.
+    let mut in_memory = module;
+    let _ = in_memory.extensions_mut().remove::<answer::Registrations>();
+    let _ = in_memory.extensions_mut().insert(internal_filters);
+    let _ = in_memory.extensions_mut().insert(DenyUnsafe::No);
+    let handlers = RpcHandlers::new(Arc::new(in_memory), listen_addresses);
+    task_manager.keep_alive((config.base_path, server, methods));
+    Ok(handlers)
+}
+
+/// The multiaddress of a socket address a server listens on.
+fn listen_address(address: &core::net::SocketAddr) -> Multiaddr {
+    let mut multiaddr = Multiaddr::from(address.ip());
+    multiaddr.push(Protocol::Tcp(address.port()));
+    multiaddr
+}
+
+/// `cause` as the SDK's application error.
+fn application<Cause: core::error::Error + Send + Sync + 'static>(
+    cause: Cause,
+) -> sc_service::Error {
+    sc_service::Error::Application(Box::new(cause))
+}
+
+fn discovery(
+    module: &mut RpcModule<()>,
+    consensus: tokio::sync::watch::Receiver<Arc<crate::service::ConsensusMode>>,
+) -> Result<(), RegisterMethodError> {
+    let mut names: Vec<_> = module.method_names().collect();
+    names.push("rpc_methods");
+    names.sort_unstable();
+    let _ = module.register_method("rpc_methods", move |_, _, _| {
+        let selected = Arc::clone(&*consensus.borrow());
+        let babe = matches!(selected.as_ref(), crate::service::ConsensusMode::Babe(_));
+        let methods: Vec<_> =
+            names.iter().copied().filter(|name| *name != "babe_epochAuthorship" || babe).collect();
+        serde_json::json!({"methods": methods})
+    })?;
+    Ok(())
+}
+
+/// The SDK's `module` with `state_queryStorage` and `state_queryStorageAt` answered by
+/// `QueryStorage` over `client`, `chain_getHeader`, `chain_getBlockHash` and `state_getStorage`
+/// by `PointReads`, `state_getMetadata` and `state_call` by `RuntimeCalls`, the key-enumeration
+/// methods of `state` and `childstate` by `Keys`.
+/// The SDK's `archive_v1` methods stay mounted, their `archive_v1_storageDiff` answered by
+/// `StorageDiff`, whose subscriptions `executor` runs. Each operation reads the history the
+/// store holds. Each replaced method takes its SDK aliases with it (`replace`).
+#[expect(
+    clippy::result_large_err,
+    reason = "the SDK's own `sc_service::Error`, which `gen_rpc_module` returns"
+)]
+fn replaced(
+    mut module: RpcModule<()>,
+    client: &Arc<Client>,
+    store: &Arc<Store>,
+    executor: SpawnTaskHandle,
+    memo: Arc<memo::Memo>,
+) -> Result<RpcModule<()>, sc_service::Error> {
+    let spawner: sc_rpc::SubscriptionTaskExecutor = Arc::new(executor.clone());
+    let bodies = BlockReads { client: Arc::clone(client), store: Arc::clone(store) };
+    let calls = RuntimeCalls { client: Arc::clone(client), memo, store: Arc::clone(store) };
+    let replacements = [
+        query_storage_module(QueryStorage { client: Arc::clone(client), store: Arc::clone(store) })
+            .map_err(application)?,
+        point_read_module(PointReads {
+            chain: Arc::new(sc_rpc::chain::new_full(Arc::clone(client), Arc::clone(&spawner))),
+            state: sc_rpc::state::new_full(Arc::clone(client), spawner).0,
+        })
+        .map_err(application)?,
+        keys::Keys::new(Arc::clone(client)).into_rpc(),
+        kept_block_module(bodies.clone()).map_err(application)?,
+        answer::memo(state_metadata_module(calls.clone()).map_err(application)?, &["state_call"]),
+        answer::memo(
+            payment::register(calls.clone()).map_err(application)?,
+            &["payment_queryInfo", "payment_queryFeeDetails"],
+        ),
+        answer::memo(
+            subtensor::register(calls.clone()).map_err(application)?,
+            &subtensor::names().collect::<Vec<_>>(),
+        ),
+    ];
+    for served in replacements {
+        replace(&mut module, served).map_err(application)?;
+    }
+    if module.method("archive_v1_storageDiff").is_none() {
+        return Ok(module);
+    }
+    let archive_replacements = [
+        archive_body_module(bodies).map_err(application)?,
+        answer::memo(archive_call_module(calls).map_err(application)?, &["archive_v1_call"]),
+        storage_diff_module(StorageDiff { client: Arc::clone(client), executor })
+            .map_err(application)?,
+    ];
+    for served in archive_replacements {
+        replace(&mut module, served).map_err(application)?;
+    }
+    Ok(module)
+}
+
+/// Takes from `module` every name `replacement` names, together with every other name the SDK
+/// registered for the same handler, and answers them by `replacement`: an alias, such as
+/// `state_callAt` for `state_call`, reaches the product's method under its own name, so no
+/// alias the SDK declares is left on the SDK's handler.
+pub(crate) fn replace(
+    module: &mut RpcModule<()>,
+    mut replacement: RpcModule<()>,
+) -> Result<(), RegisterMethodError> {
+    let names: Vec<_> = replacement.method_names().collect();
+    for name in names {
+        let Some(replaced) = module.method(name).map(handler) else { continue };
+        if let Some(registrations) = module.extensions_mut().get_mut::<answer::Registrations>() {
+            registrations.0.retain(|registered| handler(&registered.sdk) != replaced);
+        }
+        let aliases: Vec<_> = module
+            .method_names()
+            .filter(|alias| module.method(alias).map(handler) == Some(replaced))
+            .collect();
+        for alias in aliases {
+            let _ = module.remove_method(alias);
+            if replacement.method(alias).is_none() {
+                replacement.register_alias(alias, name)?;
+            }
+        }
+    }
+    let registrations = replacement.extensions_mut().remove::<answer::Registrations>();
+    module.merge(replacement)?;
+    if let Some(registrations) = registrations {
+        module
+            .extensions_mut()
+            .get_or_insert_default::<answer::Registrations>()
+            .0
+            .extend(registrations.0);
+    }
+    Ok(())
+}
+
+/// The address of the handler a method name reaches: names registered as aliases of one
+/// method share it.
+pub(crate) fn handler(callback: &MethodCallback) -> *const () {
+    match callback {
+        MethodCallback::Sync(handler) => Arc::as_ptr(handler).cast(),
+        MethodCallback::Async(handler) => Arc::as_ptr(handler).cast(),
+        MethodCallback::Subscription(handler) => Arc::as_ptr(handler).cast(),
+        MethodCallback::Unsubscription(handler) => Arc::as_ptr(handler).cast(),
+    }
+}
+
+/// `params` read as the server code that jsonrpsee's `rpc` attribute generates reads them, which
+/// is how the SDK's methods read theirs: an object into `Named` by the parameters' names,
+/// anything else in order by `positional`, each trailing `Option` parameter optional.
+fn parameters<'params, Named: Deserialize<'params>>(
+    params: &'params Params<'params>,
+    positional: impl FnOnce(&mut ParamsSequence<'params>) -> Result<Named, Box<ErrorObjectOwned>>,
+) -> Result<Named, Box<ErrorObjectOwned>> {
+    if params.is_object() {
+        return params.parse().map_err(Box::new);
+    }
+    positional(&mut params.sequence())
+}
+
+/// The SDK's chain and state methods over the client.
+struct PointReads {
+    chain: Arc<sc_rpc::chain::Chain<Block, Client>>,
+    state: sc_rpc::state::State<Block, Client>,
+}
+
+#[derive(Deserialize)]
+struct HashParams {
+    hash: Option<H256>,
+}
+
+#[derive(Deserialize)]
+struct BlockHashParams {
+    hash: Option<ListOrValue<NumberOrHex>>,
+}
+
+#[derive(Deserialize)]
+struct StorageParams {
+    key: StorageKey,
+    hash: Option<H256>,
+}
+
+/// `ChainApi::header`, `ChainApi::block_hash` and `StateApi::storage`
+/// (`substrate/client/rpc-api/src/chain/mod.rs:29-44`, `state/mod.rs:70-72`), answered by the
+/// SDK's own implementations, but registered without `blocking`: a point read answers on the
+/// worker that receives the call, where the SDK's registration moves it to a `spawn_blocking`
+/// thread and back. A list of numbers, one lookup per element and bounded only by the request
+/// size, runs on the blocking pool as the SDK's registration runs it.
+fn point_read_module(context: PointReads) -> Result<RpcModule<()>, RegisterMethodError> {
+    let mut module = RpcModule::new(context);
+    let _ = module.register_method("chain_getHeader", |params, reads, _| {
+        let hash = parameters(&params, |sequence| {
+            Ok(HashParams { hash: sequence.optional_next().map_err(Box::new)? })
+        })?
+        .hash;
+        ChainApiServer::header(&*reads.chain, hash).map_err(RpcError::Chain)
+    })?;
+    let _ = module.register_async_method("chain_getBlockHash", async |params, reads, ext| {
+        let hash = parameters(&params, |sequence| {
+            Ok(BlockHashParams { hash: sequence.optional_next().map_err(Box::new)? })
+        })?
+        .hash;
+        reads.block_hash(&ext, hash).await
+    })?;
+    let _ = module.register_method("state_getStorage", |params, reads, _| {
+        let named = parameters(&params, |sequence| {
+            Ok(StorageParams {
+                key: sequence.next().map_err(Box::new)?,
+                hash: sequence.optional_next().map_err(Box::new)?,
+            })
+        })?;
+        StateApiServer::storage(&reads.state, named.key, named.hash).map_err(state_error)
+    })?;
+    module.register_alias("chain_getHead", "chain_getBlockHash")?;
+    module.register_alias("state_getStorageAt", "state_getStorage")?;
+    Ok(module.remove_context())
+}
+
+impl PointReads {
+    async fn block_hash(
+        &self,
+        ext: &Extensions,
+        hash: Option<ListOrValue<NumberOrHex>>,
+    ) -> Result<ListOrValue<Option<H256>>, RpcError> {
+        let Some(ListOrValue::List(list)) = hash else {
+            return ChainApiServer::block_hash(&*self.chain, hash).map_err(RpcError::Chain);
+        };
+        let chain = Arc::clone(&self.chain);
+        // reason: the blocking work holds the call's permits to its end, as the SDK's blocking
+        // registration moves the call's extensions into its closure, whoever drops the call.
+        let permits = ext.get::<concurrency::Permits>().cloned();
+        // reason: the SDK's blocking registration answers a failed join with an internal error.
+        let joined = tokio::task::spawn_blocking(move || {
+            let _permits_guard = permits;
+            ChainApiServer::block_hash(&*chain, Some(ListOrValue::List(list)))
+        })
+        .await;
+        let Ok(answer) = joined else {
+            return Err(RpcError::Refuse(Box::new(ErrorObject::from(ErrorCode::InternalError))));
+        };
+        answer.map_err(RpcError::Chain)
+    }
+}
+
+/// A block as `sp_runtime::generic::SignedBlock` serializes it, its extrinsics written as hex of
+/// their encodings, which are slices of the body the store keeps as the network encodes it: no
+/// extrinsic is decoded or encoded again to answer.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SignedBlock {
+    block: KeptBlock,
+    justifications: Option<sp_runtime::Justifications>,
+}
+
+/// `sp_runtime::generic::Block`'s serialization.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KeptBlock {
+    header: Header,
+    extrinsics: Vec<String>,
+}
+
+/// The block methods answered from the kept body.
+#[derive(Clone)]
+struct BlockReads {
+    client: Arc<Client>,
+    store: Arc<Store>,
+}
+
+impl BlockReads {
+    /// The block `hash` as the SDK client's `BlockBackend::block` reads it
+    /// (`substrate/client/service/src/client/client.rs:1953-1959`): header, body and
+    /// justifications, each read, and a block only where header and body are kept.
+    fn read(&self, hash: &H256) -> Result<Option<SignedBlock>, RpcError> {
+        let header = self.client.header(*hash).map_err(read_block)?;
+        let extrinsics = self
+            .store
+            .extrinsics(hash, |extrinsic| sp_core::bytes::to_hex(extrinsic, false))
+            .map_err(|error| read_block(sp_blockchain::Error::from(error)))?;
+        let justifications = sc_client_api::BlockBackend::justifications(&*self.client, *hash)
+            .map_err(read_block)?;
+        // reason: `Option::zip` keeps the block only where header and body are both kept.
+        Ok(header.zip(extrinsics).map(|(header, extrinsics)| SignedBlock {
+            block: KeptBlock { header, extrinsics },
+            justifications,
+        }))
+    }
+}
+
+/// `ChainApi::block` (`substrate/client/rpc-api/src/chain/mod.rs:33-35`).
+fn kept_block_module(context: BlockReads) -> Result<RpcModule<()>, RegisterMethodError> {
+    let mut module = RpcModule::new(context);
+    let _ = module.register_blocking_method("chain_getBlock", |params, bodies, _| {
+        let hash = parameters(&params, |sequence| {
+            Ok(HashParams { hash: sequence.optional_next().map_err(Box::new)? })
+        })?
+        .hash;
+        // reason: the SDK's full chain reads the best block where the call names none
+        // (`substrate/client/rpc/src/chain/chain_full.rs:69-71`) and renders a client error as
+        // its own (`substrate/client/rpc/src/chain/mod.rs`, `client_err`).
+        let hash = match hash {
+            Some(hash) => hash,
+            None => bodies.client.info().best_hash,
+        };
+        bodies.read(&hash)
+    })?;
+    Ok(module.remove_context())
+}
+
+/// A failed read of `chain_getBlock`, as the SDK's chain API reports it.
+fn read_block(error: sp_blockchain::Error) -> RpcError {
+    RpcError::Chain(chain::error::Error::Client(Box::new(error)))
+}
+
+#[derive(Deserialize)]
+struct ArchiveBodyParams {
+    hash: H256,
+}
+
+/// `ArchiveApi::archive_v1_body` (`substrate/client/rpc-spec-v2/src/archive/api.rs:42-43`).
+fn archive_body_module(context: BlockReads) -> Result<RpcModule<()>, RegisterMethodError> {
+    let mut module = RpcModule::new(context);
+    let _ = module.register_method(
+        "archive_v1_body",
+        |params, bodies, _| -> Result<Option<Vec<String>>, RpcError> {
+            let hash = parameters(&params, |sequence| {
+                Ok(ArchiveBodyParams { hash: sequence.next().map_err(Box::new)? })
+            })?
+            .hash;
+            // reason: the SDK's archive reads the whole block, justifications included, and
+            // answers null for an absent block and for any failed read alike
+            // (`substrate/client/rpc-spec-v2/src/archive/archive.rs:120-131`).
+            let Ok(Some(block)) = bodies.read(&hash) else { return Ok(None) };
+            Ok(Some(block.block.extrinsics))
+        },
+    )?;
+    Ok(module.remove_context())
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct ArchiveCallSuccess {
+    success: bool,
+    value: memo::Answer,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ArchiveCallResult {
+    Ok(ArchiveCallSuccess),
+    Err(archive::MethodResult),
+}
+
+#[derive(Deserialize)]
+struct ArchiveCallParams {
+    hash: H256,
+    function: String,
+    #[serde(alias = "callParameters")]
+    call_parameters: String,
+}
+
+fn archive_call_module(context: RuntimeCalls) -> Result<RpcModule<()>, RegisterMethodError> {
+    let mut module = RpcModule::new(context);
+    let _ = module.register_async_method("archive_v1_call", async |params, calls, ext| {
+        let named = parameters(&params, |sequence| {
+            Ok(ArchiveCallParams {
+                hash: sequence.next().map_err(Box::new)?,
+                function: sequence.next().map_err(Box::new)?,
+                call_parameters: sequence.next().map_err(Box::new)?,
+            })
+        })?;
+        calls.archive_call(ext, named).await
+    })?;
+    Ok(module.remove_context())
+}
+
+/// `state_getMetadata` over the client's states.
+#[derive(Clone)]
+struct RuntimeCalls {
+    client: Arc<Client>,
+    memo: Arc<memo::Memo>,
+    /// The native history and executor shared by this client's reads.
+    store: Arc<Store>,
+}
+
+/// A block's state captured once for a request of several runtime calls, so that each answers
+/// from the same state while finality, a revert or a drain moves the store on.
+struct Captured {
+    block: H256,
+    state: Arc<BlockTrie<FlatStorage>>,
+}
+
+impl RuntimeCalls {
+    async fn archive_call(
+        &self,
+        mut ext: Extensions,
+        named: ArchiveCallParams,
+    ) -> Result<ArchiveCallResult, RpcError> {
+        let ArchiveCallParams { hash, function, call_parameters } = named;
+        let input = if call_parameters.is_empty() {
+            sp_core::Bytes(Vec::new())
+        } else {
+            let Ok(decoded) = array_bytes::hex2bytes(&call_parameters) else {
+                return Err(RpcError::Refuse(Box::new(ErrorObjectOwned::from(
+                    archive::error::Error::InvalidParam(call_parameters),
+                ))));
+            };
+            sp_core::Bytes(decoded)
+        };
+        let state = match self.capture(Some(&hash)) {
+            Ok((_, state)) => state,
+            Err(memo::Failure::Execution(error)) => {
+                return Ok(ArchiveCallResult::Err(archive::MethodResult::err(format!("{error}"))));
+            }
+            Err(error) => return Err(RpcError::Call(error)),
+        };
+        let mut state = Some(state);
+        if let Some(response) = ext.get::<answer::Response>() {
+            let empty = ArchiveCallSuccess {
+                success: true,
+                value: memo::Answer::Bytes(bytes::Bytes::new()),
+            };
+            let response = response.nested(answer::length(&empty)? - b"\"0x\"".len());
+            let _ = ext.insert(response);
+        }
+        match self
+            .execute_bytes(
+                ext.get::<answer::Response>().map(memo::Output::Json),
+                function,
+                input,
+                &hash,
+                || state.take().expect("an elected call moves its state once"),
+            )
+            .await
+        {
+            Ok(value) => Ok(ArchiveCallResult::Ok(ArchiveCallSuccess { success: true, value })),
+            Err(memo::Failure::Execution(error)) => {
+                Ok(ArchiveCallResult::Err(archive::MethodResult::err(format!("{error}"))))
+            }
+            Err(error) => Err(RpcError::Call(error)),
+        }
+    }
+
+    async fn execute(
+        &self,
+        ext: &Extensions,
+        method: String,
+        input: sp_core::Bytes,
+        hash: Option<&H256>,
+    ) -> Result<memo::Answer, memo::Failure> {
+        let (block, state) = self.capture(hash)?;
+        let mut state = Some(state);
+        self.execute_bytes(
+            ext.get::<answer::Response>().map(memo::Output::Scale),
+            method,
+            input,
+            &block,
+            || state.take().expect("an elected call moves its state once"),
+        )
+        .await
+    }
+
+    /// `method` answered from `captured`, the state its request holds for all of its calls.
+    async fn execute_at(
+        &self,
+        ext: &Extensions,
+        method: String,
+        input: sp_core::Bytes,
+        captured: &Captured,
+    ) -> Result<memo::Answer, memo::Failure> {
+        if let Some(resume) = before_block_memo(ext, &method) {
+            resume.notified().await;
+        }
+        let output = match ext.get::<Arc<concurrency::Subscription>>() {
+            Some(subscription) => Some(memo::Output::Subscription(subscription)),
+            None => ext.get::<answer::Response>().map(memo::Output::Scale),
+        };
+        self.execute_bytes(output, method, input, &captured.block, || Arc::clone(&captured.state))
+            .await
+    }
+
+    /// The state of block `hash`, or of the best block, held for a request's several calls.
+    fn captured(&self, hash: Option<&H256>) -> Result<Captured, memo::Failure> {
+        let (block, state) = self.capture(hash)?;
+        Ok(Captured { block, state: Arc::new(state) })
+    }
+
+    /// The state of block `hash`, or of the best block. The memo answers by block hash, so a
+    /// block whose state a removal, a revert or a finality on another branch released refuses
+    /// here as a fresh call does, its number resolved first as the SDK's call executor resolves
+    /// it (`call_executor.rs` `call`).
+    fn capture(
+        &self,
+        hash: Option<&H256>,
+    ) -> Result<(H256, BlockTrie<FlatStorage>), memo::Failure> {
+        let block = match hash {
+            Some(hash) => *hash,
+            None => self.client.info().best_hash,
+        };
+        match self.client.state_at(block) {
+            Ok(state) => Ok((block, state)),
+            Err(error) => {
+                let refused = match self
+                    .client
+                    .expect_block_number_from_id(&sp_runtime::generic::BlockId::Hash(block))
+                {
+                    Ok(_) => error,
+                    Err(unknown) => unknown,
+                };
+                Err(memo::Failure::Execution(Arc::new(refused)))
+            }
+        }
+    }
+
+    /// A kept answer leaves its request's state in place. The elected producer takes that
+    /// state into the blocking execution only after it has its permits.
+    async fn execute_bytes<State: Borrow<BlockTrie<FlatStorage>> + Send + 'static>(
+        &self,
+        response: Option<memo::Output<'_>>,
+        method: String,
+        input: sp_core::Bytes,
+        at: &H256,
+        state: impl FnOnce() -> State + Send,
+    ) -> Result<memo::Answer, memo::Failure> {
+        let block = *at;
+        self.memo
+            .answer(memo::Key { block, method, arguments: input.0 }, response, || {
+                let state = state();
+                let client = Arc::clone(&self.client);
+                let executor = self.store.chain().executor().clone();
+                move |key: &memo::Key| answer(&client, &executor, state.borrow(), &block, key)
+            })
+            .await
+    }
+
+    /// The SDK's `FullState::metadata` (`substrate/client/rpc/src/state/state_full.rs:315-323`) at
+    /// `hash`, or the best block: the store's serialized result for the code it selects at that
+    /// state, as the SDK's call executor selects it. A state without `:code` answers the SDK's
+    /// error; every other fault of the store is the call's error.
+    fn metadata(&self, hash: Option<&H256>) -> Result<Arc<RawValue>, RpcError> {
+        let block = match hash {
+            Some(hash) => *hash,
+            None => self.client.info().best_hash,
+        };
+        let state = self.client.state_at(block).map_err(client_error)?;
+        let selected = state
+            .execution_code(CallContext::Offchain)
+            .and_then(|selection| selection.code().serialized_metadata());
+        match selected {
+            Ok(serialized) => Ok(serialized),
+            Err(fault) => {
+                if let shukuzo_store::StoreError::CallRuntime(error) = &fault {
+                    return Err(client_error(sp_blockchain::Error::VersionInvalid(format!(
+                        "{error}"
+                    ))));
+                }
+                // reason: the SDK's call executor reads the `:code` hash first and answers a
+                // state without one with this error.
+                let code_hash = state
+                    .storage_hash(CODE)
+                    .map_err(|error| state_error(Error::Client(Box::new(error))))?;
+                Err(match code_hash {
+                    None => {
+                        client_error(sp_blockchain::Error::RuntimeCode("`:code` hash not found"))
+                    }
+                    Some(_) => state_error(Error::Client(Box::<
+                        dyn core::error::Error + Send + Sync,
+                    >::from(
+                        shukuzo_core::error::report(&fault)
+                    ))),
+                })
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CallParams {
+    name: String,
+    bytes: sp_core::Bytes,
+    hash: Option<H256>,
+}
+
+/// `key`'s call at block `block` over `state`: a code-only fact from the code the store selects,
+/// any other call executed over `state` with that code.
+fn answer(
+    client: &Client,
+    executor: &Executor<HostFunctions>,
+    state: &BlockTrie<FlatStorage>,
+    block: &H256,
+    key: &memo::Key,
+) -> Result<memo::Answer, Box<sp_blockchain::Error>> {
+    let call = shukuzo_store::runtime::Call::parse(&key.method, &key.arguments);
+    let selection = match state.execution_code(CallContext::Offchain) {
+        Ok(selection) => selection,
+        // reason: the SDK's code provider owns missing-code and invalid-version errors, so a call
+        // the store does not answer is the SDK's own call.
+        Err(_) if call.is_none() => {
+            return client
+                .executor()
+                .call(*block, &key.method, &key.arguments, CallContext::Offchain)
+                .map(|bytes| memo::Answer::Bytes(bytes::Bytes::from(bytes.into_boxed_slice())))
+                .map_err(Box::new);
+        }
+        Err(fault) => {
+            // reason: the SDK's successful selection cannot replace a failed store preparation.
+            let _ = client.code_at(*block)?;
+            return Err(Box::new(sp_blockchain::Error::from(fault)));
+        }
+    };
+    if let Some(call) = call {
+        return selection
+            .code()
+            .serialized_call(call)
+            .map(|value| memo::Answer::Rendered(memo::Rendered::from(value)))
+            .map_err(|error| Box::new(sp_blockchain::Error::from(error)));
+    }
+    call_at(
+        client,
+        executor,
+        state,
+        block,
+        &selection,
+        &(&key.method, &key.arguments),
+        &mut OverlayedChanges::default(),
+    )
+    .map(|bytes| memo::Answer::Bytes(bytes::Bytes::from(bytes.into_boxed_slice())))
+}
+
+/// A call over `state`, block `block`'s, as the SDK's call executor executes it
+/// (`substrate/client/service/src/client/call_executor.rs:95-128`) with the code `selection` holds
+/// in place of its code provider's, which the store selects as that provider does.
+fn call_at(
+    client: &Client,
+    executor: &Executor<HostFunctions>,
+    state: &BlockTrie<FlatStorage>,
+    block: &H256,
+    selection: &Selection,
+    call: &(&str, &[u8]),
+    changes: &mut OverlayedChanges<BlakeTwo256>,
+) -> Result<Vec<u8>, Box<sp_blockchain::Error>> {
+    let &(method, input) = call;
+    let number = client.expect_block_number_from_id(&sp_runtime::generic::BlockId::Hash(*block))?;
+    let code = selection.code();
+    // reason: the SDK's `BackendRuntimeCode` reads `:heappages` this way, ignoring its faults.
+    let heap_pages = state
+        .storage(HEAP_PAGES)
+        .ok()
+        .flatten()
+        .and_then(|value| <u64 as parity_scale_codec::Decode>::decode(&mut &value[..]).ok());
+    let runtime_code = RuntimeCode {
+        code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(code.blob())),
+        hash: Vec::from(code.hash()),
+        heap_pages,
+    };
+    let mut extensions = client.execution_extensions().extensions(*block, number);
+    StateMachine::new(
+        state,
+        changes,
+        executor,
+        method,
+        input,
+        &mut extensions,
+        &runtime_code,
+        CallContext::Offchain,
+    )
+    .set_parent_hash(*block)
+    .execute()
+    .map_err(|error| Box::new(sp_blockchain::Error::from(error)))
+}
+
+/// Gives a test control at the boundary between state capture and a shared block lookup.
+fn before_block_memo<'extensions>(
+    extensions: &'extensions Extensions,
+    method: &str,
+) -> Option<&'extensions tokio::sync::Notify> {
+    cfg_select! {
+        test => tests::before_block_memo(extensions, method),
+        _ => {
+            let _ = (extensions, method);
+            None
+        }
+    }
+}
+
+/// The SDK's metadata, runtime-version and runtime-call parameters and errors.
+fn state_metadata_module(context: RuntimeCalls) -> Result<RpcModule<()>, RegisterMethodError> {
+    let mut module = RpcModule::new(context);
+    let _ = module.register_blocking_method("state_getMetadata", |params, calls, _| {
+        let hash = parameters(&params, |sequence| {
+            Ok(HashParams { hash: sequence.optional_next().map_err(Box::new)? })
+        })?
+        .hash;
+        calls.metadata(hash.as_ref())
+    })?;
+    let _ = module.register_method("state_getRuntimeVersion", |params, calls, _| {
+        let hash = parameters(&params, |sequence| {
+            Ok(HashParams { hash: sequence.optional_next().map_err(Box::new)? })
+        })?
+        .hash;
+        point::code(&calls.client, hash.as_ref())
+            .map(|selection| selection.code().version().clone())
+    })?;
+    let _ = module.register_async_method("state_call", async |params, calls, ext| {
+        let named = parameters(&params, |sequence| {
+            Ok(CallParams {
+                name: sequence.next().map_err(Box::new)?,
+                bytes: sequence.next().map_err(Box::new)?,
+                hash: sequence.optional_next().map_err(Box::new)?,
+            })
+        })?;
+        let (block, state) = calls.capture(named.hash.as_ref()).map_err(RpcError::Call)?;
+        let mut state = Some(state);
+        calls
+            .execute_bytes(
+                ext.get::<answer::Response>().map(memo::Output::Json),
+                named.name,
+                named.bytes,
+                &block,
+                || state.take().expect("an elected call moves its state once"),
+            )
+            .await
+            .map_err(RpcError::Call)
+    })?;
+    module.register_alias("chain_getRuntimeVersion", "state_getRuntimeVersion")?;
+    Ok(module.remove_context())
+}
+
+/// The SDK's `Error::Client` over `error` as the runtime API's call reports it
+/// (`substrate/primitives/blockchain/src/error.rs:194-202`).
+fn client_error(error: sp_blockchain::Error) -> RpcError {
+    state_error(Error::Client(Box::new(sp_api::ApiError::from(error))))
+}
+
+/// A state method's `error`, answered as the SDK's state API renders it.
+fn state_error(error: Error) -> RpcError {
+    RpcError::State(Box::new(error))
+}
+
+/// `state_queryStorage` and `state_queryStorageAt` over the client's states.
+struct QueryStorage {
+    client: Arc<Client>,
+    store: Arc<Store>,
+}
+
+#[derive(Deserialize)]
+struct QueryStorageParams {
+    keys: Vec<StorageKey>,
+    block: H256,
+    hash: Option<H256>,
+}
+
+#[derive(Deserialize)]
+struct QueryStorageAtParams {
+    keys: Vec<StorageKey>,
+    at: Option<H256>,
+}
+
+/// `StateApi::query_storage` and `StateApi::query_storage_at`
+/// (`substrate/client/rpc-api/src/state/mod.rs:98-114`), answered asynchronously: the SDK's
+/// blocking registration runs to its end whatever happens to the call. `state_queryStorageAt` is
+/// the SDK's `FullState::query_storage_at` (`substrate/client/rpc/src/state/state_full.rs:350-357`),
+/// a safe method (`substrate/client/rpc/src/state/mod.rs:293-299`): `query_storage` from `at`, or
+/// the best block, to itself, which reads every key from one state.
+fn query_storage_module(context: QueryStorage) -> Result<RpcModule<()>, RegisterMethodError> {
+    let mut module = RpcModule::new(context);
+    let _ = module.register_async_method("state_queryStorage", async |params, storage, ext| {
+        let named = parameters(&params, |sequence| {
+            Ok(QueryStorageParams {
+                keys: sequence.next().map_err(Box::new)?,
+                block: sequence.next().map_err(Box::new)?,
+                hash: sequence.optional_next().map_err(Box::new)?,
+            })
+        })?;
+        sc_rpc_api::check_if_safe(&ext).map_err(|error| state_error(Error::from(error)))?;
+        storage.changes(&ext, named.keys, named.block, named.hash).await
+    })?;
+    let _ =
+        module.register_async_method("state_queryStorageAt", async |params, storage, ext| {
+            let named = parameters(&params, |sequence| {
+                Ok(QueryStorageAtParams {
+                    keys: sequence.next().map_err(Box::new)?,
+                    at: sequence.optional_next().map_err(Box::new)?,
+                })
+            })?;
+            let at = match named.at {
+                Some(at) => at,
+                None => storage.client.info().best_hash,
+            };
+            storage.changes(&ext, named.keys, at, Some(at)).await
+        })?;
+    Ok(module.remove_context())
+}
+
+impl QueryStorage {
+    /// `query_storage` on a blocking worker. The serving connection owns this call's future:
+    /// its close or the server's stop drops the future and with it `alive`, whose closing stops
+    /// the worker.
+    #[expect(
+        clippy::large_types_passed_by_value,
+        reason = "the blocking worker owns both hashes for its whole run, so a borrow could not move into it"
+    )]
+    async fn changes(
+        &self,
+        ext: &Extensions,
+        keys: Vec<StorageKey>,
+        from: H256,
+        to: Option<H256>,
+    ) -> Result<Vec<StorageChangeSet<H256>>, RpcError> {
+        let client = Arc::clone(&self.client);
+        let store = Arc::clone(&self.store);
+        let (stopped, alive) = oneshot::channel::<()>();
+        let permits = ext.get::<concurrency::Permits>().cloned();
+        let changes = crate::blocking::run(move || {
+            let _permits_guard = permits;
+            query_storage(&client, &store, &stopped, &from, to.as_ref(), &keys)
+        })
+        .await;
+        drop(alive);
+        changes.map_err(|error| state_error(Error::Client(Box::new(error))))?
+    }
+}
+
+/// The SDK's `FullState::query_storage` (`substrate/client/rpc/src/state/state_full.rs:91-168`):
+/// the header walk from `to`, or the best block, back to `from`, then each block's value of every
+/// key, a block's changes being the keys whose value differs from the previous block's, the first
+/// block reporting every key. State availability is checked in block order before each key's
+/// bounded transition stream is consumed; byte-equal writes are dropped immediately. Unknown
+/// transition knowledge uses the SDK value walk. Cancellation discards the pending answer.
+fn query_storage(
+    client: &Client,
+    store: &Store,
+    stopped: &oneshot::Sender<()>,
+    from: &H256,
+    to: Option<&H256>,
+    keys: &[StorageKey],
+) -> Result<Vec<StorageChangeSet<H256>>, RpcError> {
+    let Some(Walk { from: from_meta, to: to_meta, hashes }) =
+        block_walk(client, stopped, from, to)?
+    else {
+        return Ok(Vec::new());
+    };
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(Endpoints { first, last: last_state }) = endpoint_states(store, stopped, &hashes)?
+    else {
+        return Ok(Vec::new());
+    };
+    let last_state = match &last_state {
+        Some(state) => state,
+        None => &first,
+    };
+    let mut changes = BTreeMap::<u32, StorageChangeSet<H256>>::new();
+    let mut seen: HashSet<_, BuildHasherDefault<DefaultHasher>> =
+        HashSet::with_hasher(BuildHasherDefault::new());
+    for key in keys {
+        if cancelled(stopped) {
+            return Ok(Vec::new());
+        }
+        if !seen.insert(key) {
+            continue;
+        }
+        let mut previous = first.storage(&key.0).map_err(store_state_error)?.map(StorageData);
+        record_change(&mut changes, from_meta.number, from, key, previous.clone());
+        if from_meta.number == to_meta.number {
+            continue;
+        }
+        let versions = match last_state
+            .storage_changes(None, &key.0, from_meta.number + 1..=to_meta.number, || {
+                cancelled(stopped)
+            })
+            .map_err(store_state_error)?
+        {
+            ControlFlow::Break(_) => {
+                return query_storage_values(store, stopped, &hashes, keys);
+            }
+            ControlFlow::Continue(None) => return Ok(Vec::new()),
+            ControlFlow::Continue(Some(versions)) => versions,
+        };
+        for version in versions {
+            let (number, value) = version.map_err(store_state_error)?;
+            if cancelled(stopped) {
+                return Ok(Vec::new());
+            }
+            if value.as_deref() != previous.as_ref().map(|data| data.0.as_slice()) {
+                let value = value.as_ref().map(|bytes| StorageData(bytes.clone()));
+                let offset = usize::try_from(number - from_meta.number)
+                    .expect("a block offset of the walk fits in usize");
+                let block = *hashes.get(offset).expect("a version lies inside the walked blocks");
+                record_change(&mut changes, number, &block, key, value.clone());
+                previous = value;
+            }
+        }
+    }
+    if cancelled(stopped) {
+        return Ok(Vec::new());
+    }
+    Ok(changes.into_values().collect())
+}
+
+/// The metadata of the two ends of a walk and the hashes of the blocks between them.
+struct Walk {
+    from: CachedHeaderMetadata<Block>,
+    to: CachedHeaderMetadata<Block>,
+    hashes: Vec<H256>,
+}
+
+/// The metadata of `from` and `to`, or the best block, and the hashes of the blocks between them,
+/// oldest first; `None` once `stopped` closes.
+fn block_walk(
+    client: &Client,
+    stopped: &oneshot::Sender<()>,
+    from: &H256,
+    to: Option<&H256>,
+) -> Result<Option<Walk>, RpcError> {
+    let to = match to {
+        Some(to) => *to,
+        None => client.info().best_hash,
+    };
+    let from_meta =
+        client.header_metadata(*from).map_err(|error| invalid_block(from, &to, &error))?;
+    let to_meta = client.header_metadata(to).map_err(|error| invalid_block(from, &to, &error))?;
+    if from_meta.number > to_meta.number {
+        return Err(invalid_block_range(
+            &from_meta,
+            &to_meta,
+            String::from("from number > to number"),
+        ));
+    }
+    let mut hashes = vec![to_meta.hash];
+    let mut last = to_meta.clone();
+    while last.number > from_meta.number {
+        if cancelled(stopped) {
+            return Ok(None);
+        }
+        let header = client
+            .header_metadata(last.parent)
+            .map_err(|error| invalid_block_range(&last, &to_meta, format!("{error}")))?;
+        hashes.push(header.hash);
+        last = header;
+    }
+    if last.hash != from_meta.hash {
+        return Err(invalid_block_range(
+            &from_meta,
+            &to_meta,
+            String::from("from and to are on different forks"),
+        ));
+    }
+    hashes.reverse();
+    Ok(Some(Walk { from: from_meta, to: to_meta, hashes }))
+}
+
+/// The states of the first and, when there is more than one block, the last block of a walk.
+struct Endpoints {
+    first: BlockTrie<FlatStorage>,
+    last: Option<BlockTrie<FlatStorage>>,
+}
+
+/// The state of the first of `hashes` and, when there is more than one, of the last; `None` once
+/// `stopped` closes. Every block's state is opened in walk order, as the SDK's `query_storage`
+/// opens each, so the first unavailable state is the one refused; only the two ends are kept.
+fn endpoint_states(
+    store: &Store,
+    stopped: &oneshot::Sender<()>,
+    hashes: &[H256],
+) -> Result<Option<Endpoints>, RpcError> {
+    // reason: the walk's consecutive closed blocks share one header reader, dropped with the call.
+    let mut headers = store.headers();
+    let mut first = None;
+    let mut last_state = None;
+    for &hash in hashes {
+        if cancelled(stopped) {
+            return Ok(None);
+        }
+        let state =
+            headers.state(&hash).map_err(|error| store_error(sp_blockchain::Error::from(error)))?;
+        if first.is_none() {
+            first = Some(state);
+        } else {
+            last_state = Some(state);
+        }
+    }
+    // reason: a validated inclusive header walk contains its first block.
+    let first = first.expect("the header walk is nonempty");
+    Ok(Some(Endpoints { first, last: last_state }))
+}
+
+/// Notes in `changes`, under the block `number`, that `key` holds `value` there.
+fn record_change(
+    changes: &mut BTreeMap<u32, StorageChangeSet<H256>>,
+    number: u32,
+    block: &H256,
+    key: &StorageKey,
+    value: Option<StorageData>,
+) {
+    changes
+        .entry(number)
+        .or_insert(StorageChangeSet { block: *block, changes: Vec::new() })
+        .changes
+        .push((key.clone(), value));
+}
+
+/// Whether the call's future was dropped and its worker must stop.
+fn cancelled(stopped: &oneshot::Sender<()>) -> bool {
+    stopped.is_closed()
+}
+
+/// The SDK's `Error::Client` over `error` as the store reports it.
+fn store_error(error: sp_blockchain::Error) -> RpcError {
+    state_error(Error::Client(Box::new(error)))
+}
+
+/// The SDK's `Error::Client` over a state read's `error`.
+fn store_state_error(error: shukuzo_store::StoreError) -> RpcError {
+    store_error(sp_blockchain::Error::from_state(Box::new(error)))
+}
+
+/// The SDK's `Error::InvalidBlockRange` for a header of `from` or `to` that `error` refuses.
+fn invalid_block(from: &H256, to: &H256, error: &sp_blockchain::Error) -> RpcError {
+    state_error(Error::InvalidBlockRange {
+        from: format!("{from:?}"),
+        to: format!("{:?}", Some(to)),
+        details: format!("{error}"),
+    })
+}
+
+/// The SDK value walk when authenticated transition sources do not cover the range.
+fn query_storage_values(
+    store: &Store,
+    stopped: &oneshot::Sender<()>,
+    hashes: &[H256],
+    keys: &[StorageKey],
+) -> Result<Vec<StorageChangeSet<H256>>, RpcError> {
+    let mut changes = Vec::new();
+    let mut last_values: HashMap<_, _, BuildHasherDefault<DefaultHasher>> =
+        HashMap::with_hasher(BuildHasherDefault::new());
+    let mut headers = store.headers();
+    for &hash in hashes {
+        let state =
+            headers.state(&hash).map_err(|error| store_error(sp_blockchain::Error::from(error)))?;
+        let mut block_changes = StorageChangeSet { block: hash, changes: Vec::new() };
+        for key in keys {
+            if cancelled(stopped) {
+                return Ok(Vec::new());
+            }
+            let data = state.storage(&key.0).map_err(store_state_error)?.map(StorageData);
+            let changed = match last_values.get(key) {
+                Some(previous) => data != *previous,
+                None => true,
+            };
+            if changed {
+                block_changes.changes.push((key.clone(), data.clone()));
+            }
+            let _ = last_values.insert(key.clone(), data);
+        }
+        if !block_changes.changes.is_empty() {
+            changes.push(block_changes);
+        }
+    }
+    if cancelled(stopped) {
+        return Ok(Vec::new());
+    }
+    Ok(changes)
+}
+
+/// The SDK's `invalid_block_range` (`state_full.rs:637-645`).
+fn invalid_block_range(
+    from: &CachedHeaderMetadata<Block>,
+    to: &CachedHeaderMetadata<Block>,
+    details: String,
+) -> RpcError {
+    state_error(Error::InvalidBlockRange { from: block_label(from), to: block_label(to), details })
+}
+
+/// A block's number and hash, as the SDK writes them in a range error.
+fn block_label(header: &CachedHeaderMetadata<Block>) -> String {
+    format!("{} ({:?})", header.number, header.hash)
+}
+
+/// `archive_v1_storageDiff` over the client's two endpoint states, each taken once before any
+/// key is compared.
+struct StorageDiff {
+    client: Arc<Client>,
+    executor: SpawnTaskHandle,
+}
+
+#[derive(Deserialize)]
+struct StorageDiffParams {
+    hash: H256,
+    items: Vec<ArchiveStorageDiffItem>,
+    #[serde(alias = "previousHash")]
+    previous_hash: Option<H256>,
+}
+
+/// The SDK's `archive_v1_storageDiff` declaration
+/// (`substrate/client/rpc-spec-v2/src/archive/api.rs:115-132`).
+fn storage_diff_module(context: StorageDiff) -> Result<RpcModule<()>, RegisterMethodError> {
+    let mut module = RpcModule::new(context);
+    let _ = module.register_subscription_raw(
+        "archive_v1_storageDiff",
+        "archive_v1_storageDiffEvent",
+        "archive_v1_storageDiff_stopStorageDiff",
+        |params, pending, diff, ext| {
+            let parsed = parameters(&params, |sequence| {
+                Ok(StorageDiffParams {
+                    hash: sequence.next().map_err(Box::new)?,
+                    items: sequence.next().map_err(Box::new)?,
+                    previous_hash: sequence.optional_next().map_err(Box::new)?,
+                })
+            });
+            match parsed {
+                Ok(named) => diff.subscribe(pending, ext, named),
+                // reason: the refusal is sent from a task of its own, as jsonrpsee's subscription
+                // registration sends it, since this registration answers synchronously.
+                Err(error) => drop(tokio::spawn(pending.reject(*error))),
+            }
+            SubscriptionCloseResponse::None
+        },
+    )?;
+    Ok(module.remove_context())
+}
+
+impl StorageDiff {
+    fn subscribe(
+        &self,
+        subscription_sink: PendingSubscriptionSink,
+        ext: &Extensions,
+        named: StorageDiffParams,
+    ) {
+        let StorageDiffParams { hash, items, previous_hash } = named;
+        let client = Arc::clone(&self.client);
+        let permits = ext.get::<concurrency::Permits>().cloned();
+        let connection = ext.get::<concurrency::Connection>().cloned();
+        let diff = async move {
+            let Ok(sink) = subscription_sink.accept().await.map(Subscription::from) else { return };
+            let previous_hash = match previous_hash {
+                Some(previous_hash) => previous_hash,
+                None => match client.header(hash) {
+                    Ok(Some(header)) => header.parent_hash,
+                    Ok(None) | Err(_) => {
+                        drop(permits);
+                        let message = format!("Block header is not present: {hash}");
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a closed subscription receives no event, as the SDK's sends none"
+                        )]
+                        let _: Result<(), DisconnectError> =
+                            sink.send(&ArchiveStorageDiffEvent::err(message)).await;
+                        return;
+                    }
+                },
+            };
+            let (tx, rx) = mpsc::channel(STORAGE_QUERY_BUF);
+            let worker = crate::blocking::run(move || {
+                // reason: `Option::zip` serves the call only while its connection and its permits are both held.
+                storage_diff(&client, &hash, &previous_hash, items, &tx, connection.zip(permits));
+            });
+            let forward = storage_diff_forward(sink, rx);
+            let (joined, ()) = futures::future::join(worker, forward).await;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "only runtime shutdown fails the join, and the subscription is gone with it"
+            )]
+            let _: Result<(), tokio::task::JoinError> = joined;
+        };
+        self.executor.spawn("substrate-rpc-subscription", Some("rpc"), diff.boxed());
+    }
+}
+
+/// Forwards the worker's events until the subscription or the worker ends; returning drops `rx`,
+/// whose closing stops the worker.
+async fn storage_diff_forward(sink: Subscription, mut rx: mpsc::Receiver<ArchiveStorageDiffEvent>) {
+    loop {
+        tokio::select! {
+            () = sink.closed() => return,
+            event = rx.recv() => {
+                let Some(event) = event else { return };
+                if sink.send(&event).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The SDK's `STORAGE_QUERY_BUF` (`archive.rs:64`).
+const STORAGE_QUERY_BUF: usize = 16;
+
+/// The SDK's `ArchiveStorageDiff::handle_trie_queries` (`archive_storage.rs:202-347`) over the
+/// states of `hash` and `previous_hash`, taken first, which return the SDK's error for an unknown
+/// or pruned block. Each trie's keys are merged from both states' ordered iteration of only the
+/// requested keys' prefixes, which the SDK merges from their whole tries and then filters, so the
+/// keys and their order are the SDK's. The scan returns at its first key after `tx` closes, or at
+/// its first failed send.
+fn storage_diff(
+    client: &Client,
+    hash: &H256,
+    previous_hash: &H256,
+    items: Vec<ArchiveStorageDiffItem>,
+    tx: &mpsc::Sender<ArchiveStorageDiffEvent>,
+    serving: Option<(concurrency::Connection, concurrency::Permits)>,
+) {
+    let (connection, permits) = match serving {
+        Some((connection, permits)) => (Some(connection), Some(permits)),
+        None => (None, None),
+    };
+    let mut events = Events { tx, connection, permits };
+    let mut tries = match deduplicate_storage_diff_items(items) {
+        Ok(tries) => tries,
+        Err(error) => {
+            let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
+            return;
+        }
+    };
+    if tries.is_empty() {
+        tries.push(Vec::new());
+    }
+    let state = match client.state_at(*hash) {
+        Ok(state) => state,
+        Err(error) => {
+            let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
+            return;
+        }
+    };
+    let previous = match client.state_at(*previous_hash) {
+        Ok(previous) => previous,
+        Err(error) => {
+            let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
+            return;
+        }
+    };
+    let common = match common_ancestor(client, hash, previous_hash, &|| tx.is_closed()) {
+        Ok(ControlFlow::Continue(common)) => common,
+        Ok(ControlFlow::Break(())) => return,
+        Err(error) => {
+            let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
+            return;
+        }
+    };
+    let candidates = match common {
+        Some(common) => match state.transition_keys(&previous, common, &|| tx.is_closed()) {
+            Ok(ControlFlow::Continue(candidates)) => candidates,
+            Ok(ControlFlow::Break(())) => return,
+            Err(error) => {
+                if !tx.is_closed() {
+                    let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
+                }
+                return;
+            }
+        },
+        None => None,
+    };
+    for trie in tries {
+        match trie_diff(&state, &previous, candidates.as_ref(), &trie, &mut events) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                if !tx.is_closed() {
+                    let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
+                }
+                return;
+            }
+        }
+    }
+    if !tx.is_closed() {
+        let _ = events.send(ArchiveStorageDiffEvent::StorageDiffDone);
+    }
+}
+
+/// Where a diff's events go. The call's permits are held while the worker computes, and not while
+/// it waits for room in the channel.
+struct Events<'diff> {
+    tx: &'diff mpsc::Sender<ArchiveStorageDiffEvent>,
+    connection: Option<concurrency::Connection>,
+    permits: Option<concurrency::Permits>,
+}
+
+impl Events<'_> {
+    /// Sends `event` and waits for the connection to resume; `false` once the call is stopped or
+    /// the connection is gone.
+    fn send(&mut self, event: ArchiveStorageDiffEvent) -> bool {
+        drop(self.permits.take());
+        if self.tx.blocking_send(event).is_err() || self.tx.is_closed() {
+            return false;
+        }
+        if let Some(connection) = &self.connection {
+            let resumed = tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    result = connection.resume() => Some(result),
+                    () = self.tx.closed() => None,
+                }
+            });
+            match resumed {
+                Some(Ok(work)) => self.permits = Some(work),
+                Some(Err(_)) | None => return false,
+            }
+        }
+        true
+    }
+}
+
+/// Finds the common parent through the client's public headers without keeping path history.
+fn common_ancestor(
+    client: &Client,
+    hash: &H256,
+    previous: &H256,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ControlFlow<(), Option<u32>>, DiffError> {
+    if cancelled() {
+        return Ok(ControlFlow::Break(()));
+    }
+    let mut current = match client.header_metadata(*hash) {
+        Ok(header) => header,
+        Err(sp_blockchain::Error::UnknownBlock(_)) => return Ok(ControlFlow::Continue(None)),
+        Err(error) => return Err(DiffError::State(Box::new(error))),
+    };
+    if cancelled() {
+        return Ok(ControlFlow::Break(()));
+    }
+    let mut earlier = match client.header_metadata(*previous) {
+        Ok(header) => header,
+        Err(sp_blockchain::Error::UnknownBlock(_)) => return Ok(ControlFlow::Continue(None)),
+        Err(error) => return Err(DiffError::State(Box::new(error))),
+    };
+    while current.hash != earlier.hash {
+        if cancelled() {
+            return Ok(ControlFlow::Break(()));
+        }
+        let header = if current.number >= earlier.number { &mut current } else { &mut earlier };
+        *header = match client.header_metadata(header.parent) {
+            Ok(parent) => parent,
+            Err(sp_blockchain::Error::UnknownBlock(_)) => {
+                return Ok(ControlFlow::Continue(None));
+            }
+            Err(error) => return Err(DiffError::State(Box::new(error))),
+        };
+    }
+    Ok(ControlFlow::Continue(Some(current.number)))
+}
+
+struct PrefixSelection<'items> {
+    items: &'items [DiffDetails],
+    next: Option<&'items [u8]>,
+}
+
+impl<'items> PrefixSelection<'items> {
+    fn new(items: &'items [DiffDetails]) -> Self {
+        let next = if items.is_empty() {
+            Some(&[][..])
+        } else {
+            items.iter().map(|item| item.key.0.as_slice()).min()
+        };
+        Self { items, next }
+    }
+}
+
+impl<'items> Iterator for PrefixSelection<'items> {
+    type Item = &'items [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let current = self.next?;
+        self.next = self
+            .items
+            .iter()
+            .map(|item| item.key.0.as_slice())
+            .filter(|key| *key > current && !key.starts_with(current))
+            .min();
+        Some(current)
+    }
+}
+
+/// The SDK's `handle_trie_queries_inner` (`archive_storage.rs:202-288`) for one trie's `items`;
+/// `false` once the call is stopped or a send fails.
+fn trie_diff(
+    state: &BlockTrie<FlatStorage>,
+    previous: &BlockTrie<FlatStorage>,
+    candidates: Option<&shukuzo_store::TransitionKeys<'_>>,
+    items: &[DiffDetails],
+    events: &mut Events<'_>,
+) -> Result<bool, DiffError> {
+    let mut diff = TrieDiff {
+        state,
+        previous,
+        items,
+        tx: events.tx,
+        events,
+        child: items.first().and_then(|item| item.child_trie_key.clone()),
+        child_string: items.first().and_then(|item| item.child_trie_key_string.clone()),
+    };
+    for prefix in PrefixSelection::new(items) {
+        let completed = match candidates {
+            Some(candidates) => diff.walk_candidates(candidates, prefix)?,
+            None => diff.merged(prefix)?,
+        };
+        if !completed {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Reasons a trie's diff stops with an error event.
+#[derive(Debug)]
+enum DiffError {
+    /// A state read failed, rendered as the SDK renders it.
+    State(Box<sp_blockchain::Error>),
+    /// The candidate keys of the transitions could not be read.
+    Candidates(shukuzo_store::StoreError),
+}
+
+impl core::fmt::Display for DiffError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::State(error) => core::fmt::Display::fmt(error, f),
+            Self::Candidates(error) => core::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+/// The error of a state read, as the SDK renders it.
+fn failed(error: shukuzo_store::StoreError) -> DiffError {
+    DiffError::State(Box::new(sp_blockchain::Error::from_state(Box::new(error))))
+}
+
+/// One trie's two states and the query that selects its keys.
+struct TrieDiff<'diff, 'events> {
+    state: &'diff BlockTrie<FlatStorage>,
+    previous: &'diff BlockTrie<FlatStorage>,
+    items: &'diff [DiffDetails],
+    /// The diff's channel, whose closing stops the scan.
+    tx: &'diff mpsc::Sender<ArchiveStorageDiffEvent>,
+    events: &'diff mut Events<'events>,
+    child: Option<ChildInfo>,
+    child_string: Option<String>,
+}
+
+impl TrieDiff<'_, '_> {
+    /// The keys `candidates` names under `prefix`; `false` once the channel closes or a send fails.
+    fn walk_candidates(
+        &mut self,
+        candidates: &shukuzo_store::TransitionKeys<'_>,
+        prefix: &[u8],
+    ) -> Result<bool, DiffError> {
+        let mut after = None;
+        loop {
+            let next = candidates
+                .next(self.child.as_ref(), prefix, after.as_deref(), &|| self.tx.is_closed())
+                .map_err(DiffError::Candidates)?;
+            let key = match next {
+                ControlFlow::Break(()) => return Ok(false),
+                ControlFlow::Continue(Some(key)) => key,
+                ControlFlow::Continue(None) => return Ok(true),
+            };
+            if let Some(fetch) = belongs_to_query(&key, self.items)
+                && !self.candidate(&key, fetch)?
+            {
+                return Ok(false);
+            }
+            after = Some(key);
+        }
+    }
+
+    /// Sends the change of one candidate key; `false` once the channel closes or a send fails.
+    fn candidate(&mut self, key: &[u8], fetch: FetchStorageType) -> Result<bool, DiffError> {
+        let value = fetch_storage(self.state, key, self.child.as_ref(), fetch)?;
+        if self.tx.is_closed() {
+            return Ok(false);
+        }
+        let earlier = fetch_storage(self.previous, key, self.child.as_ref(), fetch)?;
+        let (operation, results) = match (value, earlier) {
+            (Some(value), None) => (ArchiveStorageDiffOperationType::Added, Some(value)),
+            (None, Some(earlier)) => (ArchiveStorageDiffOperationType::Deleted, Some(earlier)),
+            (Some(value), Some(earlier)) => (
+                ArchiveStorageDiffOperationType::Modified,
+                if value != earlier { Some(value) } else { None },
+            ),
+            (None, None) => (ArchiveStorageDiffOperationType::Modified, None),
+        };
+        for result in results.into_iter().flatten() {
+            let event = self.event(key, operation, result);
+            if self.tx.is_closed() || !self.events.send(event) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn event(
+        &self,
+        key: &[u8],
+        operation: ArchiveStorageDiffOperationType,
+        result: StorageResultType,
+    ) -> ArchiveStorageDiffEvent {
+        ArchiveStorageDiffEvent::StorageDiff(ArchiveStorageDiffResult {
+            key: sc_rpc_spec_v2::hex_string(&key),
+            result,
+            operation_type: operation,
+            child_trie_key: self.child_string.clone(),
+        })
+    }
+
+    /// The keys under `prefix` merged from both states; `false` once the channel closes or a send
+    /// fails.
+    fn merged(&mut self, prefix: &[u8]) -> Result<bool, DiffError> {
+        let (mut current, mut earlier) = (
+            keys(self.state, prefix, self.child.clone()).map_err(failed)?,
+            keys(self.previous, prefix, self.child.clone()).map_err(failed)?,
+        );
+        let (mut current_key, mut earlier_key) = (
+            current.next().transpose().map_err(failed)?,
+            earlier.next().transpose().map_err(failed)?,
+        );
+        loop {
+            if self.tx.is_closed() {
+                return Ok(false);
+            }
+            let (operation, key) = match (current_key.take(), earlier_key.take()) {
+                (Some(added), Some(deleted)) if added < deleted => {
+                    earlier_key = Some(deleted);
+                    current_key = current.next().transpose().map_err(failed)?;
+                    (ArchiveStorageDiffOperationType::Added, added)
+                }
+                (Some(added), Some(deleted)) if added > deleted => {
+                    current_key = Some(added);
+                    earlier_key = earlier.next().transpose().map_err(failed)?;
+                    (ArchiveStorageDiffOperationType::Deleted, deleted)
+                }
+                (Some(key), Some(_)) => {
+                    current_key = current.next().transpose().map_err(failed)?;
+                    earlier_key = earlier.next().transpose().map_err(failed)?;
+                    (ArchiveStorageDiffOperationType::Modified, key)
+                }
+                (Some(added), None) => {
+                    current_key = current.next().transpose().map_err(failed)?;
+                    (ArchiveStorageDiffOperationType::Added, added)
+                }
+                (None, Some(deleted)) => {
+                    earlier_key = earlier.next().transpose().map_err(failed)?;
+                    (ArchiveStorageDiffOperationType::Deleted, deleted)
+                }
+                (None, None) => return Ok(true),
+            };
+            let Some(fetch) = belongs_to_query(&key, self.items) else { continue };
+            let results = self.results(&key, operation, fetch)?;
+            for result in results.into_iter().flatten() {
+                let event = self.event(&key, operation, result);
+                if !self.events.send(event) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    /// What a merged key sends for `operation`; `None` where the key did not change.
+    fn results(
+        &self,
+        key: &[u8],
+        operation: ArchiveStorageDiffOperationType,
+        fetch: FetchStorageType,
+    ) -> Result<Option<Vec<StorageResultType>>, DiffError> {
+        let child = self.child.as_ref();
+        match operation {
+            ArchiveStorageDiffOperationType::Added => fetch_storage(self.state, key, child, fetch),
+            ArchiveStorageDiffOperationType::Deleted => {
+                fetch_storage(self.previous, key, child, fetch)
+            }
+            ArchiveStorageDiffOperationType::Modified => {
+                let stored = fetch_storage(self.state, key, child, fetch)?;
+                let Some(value) = stored else { return Ok(None) };
+                let stored_earlier = fetch_storage(self.previous, key, child, fetch)?;
+                let Some(earlier) = stored_earlier else { return Ok(None) };
+                Ok(if value != earlier { Some(value) } else { None })
+            }
+        }
+    }
+}
+
+/// The keys of `state` under `prefix` in `child`, or the main trie, in key order.
+fn keys(
+    state: &BlockTrie<FlatStorage>,
+    prefix: &[u8],
+    child: Option<ChildInfo>,
+) -> Result<
+    impl Iterator<Item = Result<Vec<u8>, shukuzo_store::StoreError>>,
+    shukuzo_store::StoreError,
+> {
+    let mut args = IterArgs::default();
+    args.prefix = Some(prefix);
+    args.child_info = child;
+    state.keys(args)
+}
+
+/// The SDK's `FetchStorageType` (`archive_storage.rs:48-56`).
+#[derive(Clone, Copy)]
+enum FetchStorageType {
+    Value,
+    Hash,
+    Both,
+}
+
+/// The SDK's `belongs_to_query` (`archive_storage.rs:117-147`).
+fn belongs_to_query(key: &[u8], items: &[DiffDetails]) -> Option<FetchStorageType> {
+    if items.is_empty() {
+        return Some(FetchStorageType::Value);
+    }
+    let (mut value, mut hash) = (false, false);
+    for item in items {
+        if key.starts_with(&item.key.0) {
+            match item.return_type {
+                ArchiveStorageDiffType::Value => value = true,
+                ArchiveStorageDiffType::Hash => hash = true,
+            }
+        }
+    }
+    match (value, hash) {
+        (true, true) => Some(FetchStorageType::Both),
+        (true, false) => Some(FetchStorageType::Value),
+        (false, true) => Some(FetchStorageType::Hash),
+        (false, false) => None,
+    }
+}
+
+/// The SDK's `fetch_storage` (`archive_storage.rs:76-113`) at `state`: the value, its hash or both,
+/// in that order, or `None` where the key holds none.
+fn fetch_storage(
+    state: &BlockTrie<FlatStorage>,
+    key: &[u8],
+    child: Option<&ChildInfo>,
+    fetch: FetchStorageType,
+) -> Result<Option<Vec<StorageResultType>>, DiffError> {
+    Ok(match fetch {
+        FetchStorageType::Value => stored_value(state, key, child)?.map(|value| vec![value]),
+        FetchStorageType::Hash => stored_hash(state, key, child)?.map(|hash| vec![hash]),
+        FetchStorageType::Both => {
+            let Some(value) = stored_value(state, key, child)? else { return Ok(None) };
+            let Some(hash) = stored_hash(state, key, child)? else { return Ok(None) };
+            Some(vec![value, hash])
+        }
+    })
+}
+
+/// The value of `key` at `state`, as the SDK renders it, or `None` where the key holds none.
+fn stored_value(
+    state: &BlockTrie<FlatStorage>,
+    key: &[u8],
+    child: Option<&ChildInfo>,
+) -> Result<Option<StorageResultType>, DiffError> {
+    let read = match child {
+        Some(child) => state.child_storage(child, key),
+        None => state.storage(key),
+    };
+    Ok(read
+        .map_err(failed)?
+        .map(|value| StorageResultType::Value(sc_rpc_spec_v2::hex_string(&value))))
+}
+
+/// The hash of the value of `key` at `state`, as the SDK renders it, or `None` where the key holds
+/// none.
+fn stored_hash(
+    state: &BlockTrie<FlatStorage>,
+    key: &[u8],
+    child: Option<&ChildInfo>,
+) -> Result<Option<StorageResultType>, DiffError> {
+    let read = match child {
+        Some(child) => state.child_storage_hash(child, key),
+        None => state.storage_hash(key),
+    };
+    Ok(read
+        .map_err(failed)?
+        .map(|hash| StorageResultType::Hash(sc_rpc_spec_v2::hex_string(&hash.as_ref()))))
+}
+
+/// The SDK's `DiffDetails` (`archive_storage.rs:39-46`).
+#[derive(Clone, PartialEq)]
+struct DiffDetails {
+    key: StorageKey,
+    return_type: ArchiveStorageDiffType,
+    child_trie_key: Option<ChildInfo>,
+    child_trie_key_string: Option<String>,
+}
+
+/// The SDK's `parse_hex_param` (`archive_storage.rs:30-37`).
+fn parse_hex_param(param: String) -> Result<Vec<u8>, archive::error::Error> {
+    if param.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Ok(bytes) = array_bytes::hex2bytes(&param) else {
+        return Err(archive::error::Error::InvalidParam(param));
+    };
+    Ok(bytes)
+}
+
+/// The SDK's `deduplicate_storage_diff_items` (`archive_storage.rs:398-466`): each trie's items,
+/// the main trie first and then the child tries in `ChildInfo` order.
+fn deduplicate_storage_diff_items(
+    items: Vec<ArchiveStorageDiffItem>,
+) -> Result<Vec<Vec<DiffDetails>>, archive::error::Error> {
+    let mut deduplicated: BTreeMap<Option<ChildInfo>, Vec<DiffDetails>> = BTreeMap::new();
+    for item in items {
+        let key = StorageKey(parse_hex_param(item.key)?);
+        let child_trie_key_string = item.child_trie_key.clone();
+        let child_trie_key = item
+            .child_trie_key
+            .map(parse_hex_param)
+            .transpose()?
+            .map(ChildInfo::new_default_from_vec);
+        let item = DiffDetails {
+            key,
+            return_type: item.return_type,
+            child_trie_key: child_trie_key.clone(),
+            child_trie_key_string,
+        };
+        let trie = deduplicated.entry(child_trie_key).or_insert(Vec::new());
+        let (mut insert, mut removed) = (true, None);
+        for existing in trie.iter() {
+            if existing.return_type != item.return_type {
+                continue;
+            }
+            if existing.key == item.key || item.key.0.starts_with(&existing.key.0) {
+                insert = false;
+                break;
+            }
+            if existing.key.0.starts_with(&item.key.0) {
+                removed = Some(existing.clone());
+                break;
+            }
+        }
+        if let Some(removed) = removed {
+            trie.retain(|kept| *kept != removed);
+        }
+        if insert {
+            trie.push(item);
+        }
+    }
+    Ok(deduplicated.into_values().collect())
+}
+
+/// The SDK's `ArchiveStorageDiffItem<String>`
+/// (`substrate/client/rpc-spec-v2/src/common/events.rs:178-190`), whose module is private; its name
+/// is the one serde's errors print.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ArchiveStorageDiffItem {
+    key: String,
+    return_type: ArchiveStorageDiffType,
+    #[serde(default)]
+    child_trie_key: Option<String>,
+}
+
+const _: () = assert!(
+    size_of::<ArchiveStorageDiffItem>() == 2 * size_of::<String>() + size_of::<usize>(),
+    "an item is its key, its child trie key in the niche of `Option`, and its return type padded to a word",
+);
+
+/// The SDK's `ArchiveStorageDiffType` (`events.rs:168-176`).
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum ArchiveStorageDiffType {
+    Value,
+    Hash,
+}
+
+/// The SDK's `ArchiveStorageDiffEvent` (`events.rs:231-246`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(tag = "event")]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "the SDK's variant names, which its serde attributes turn into the wire's event names"
+)]
+enum ArchiveStorageDiffEvent {
+    StorageDiff(ArchiveStorageDiffResult),
+    StorageDiffError(ArchiveStorageMethodErr),
+    StorageDiffDone,
+}
+
+impl ArchiveStorageDiffEvent {
+    fn err(error: String) -> Self {
+        Self::StorageDiffError(ArchiveStorageMethodErr { error })
+    }
+}
+
+/// The SDK's `ArchiveStorageMethodErr` (`events.rs:159-165`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveStorageMethodErr {
+    error: String,
+}
+
+/// The SDK's `ArchiveStorageDiffResult` (`events.rs:212-228`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveStorageDiffResult {
+    key: String,
+    #[serde(flatten)]
+    result: StorageResultType,
+    #[serde(rename = "type")]
+    operation_type: ArchiveStorageDiffOperationType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    child_trie_key: Option<String>,
+}
+
+/// The SDK's `StorageResultType` (`events.rs:87-97`), without the closest-descendant merkle value
+/// a storage diff never reports.
+#[derive(PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum StorageResultType {
+    Value(String),
+    Hash(String),
+}
+
+/// The SDK's `ArchiveStorageDiffOperationType` (`events.rs:200-210`).
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ArchiveStorageDiffOperationType {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[cfg(test)]
+mod tests;

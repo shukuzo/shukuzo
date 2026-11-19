@@ -1,0 +1,1307 @@
+use core::pin::Pin;
+use core::time::Duration;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use futures::{FutureExt as _, StreamExt as _};
+use jsonrpsee::types::ErrorObjectOwned;
+use parity_scale_codec::Encode as _;
+use sc_rpc_api::author;
+use sc_service::Role;
+use sc_transaction_pool::PoolLimit;
+use sc_transaction_pool_api::error::{Error, IntoPoolError as _};
+use sc_transaction_pool_api::{
+    ChainEvent, InPoolTransaction, LocalTransactionPool as _, MaintainedTransactionPool as _,
+    ReadyTransactions, TransactionPool as _, TransactionStatus, TransactionStatusStream,
+    TxInvalidityReportMap,
+};
+use shukuzo_test_support::generated::development;
+use sp_core::H256;
+use sp_core::traits::SpawnNamed;
+use sp_runtime::OpaqueExtrinsic;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
+use sp_runtime::transaction_validity::{
+    InvalidTransaction, TransactionSource, TransactionValidity, TransactionValidityError,
+    UnknownTransaction, ValidTransaction,
+};
+use substrate_prometheus_endpoint::Registry;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::pool::COMMANDS;
+use crate::pool::forks::Status;
+use crate::pool::tests::sdk;
+use crate::pool::validation::tests::Node;
+use crate::pool::worker::{FINALITY_TIMEOUT, STATUSES};
+use crate::service::TransactionPool;
+use shukuzo_test_utils::wait::{ANSWER, eventually};
+
+type Watch = Pin<Box<TransactionStatusStream<H256, H256>>>;
+/// The SDK's pool over the node's client, whose view revalidation runs within `maintain`.
+type Sdk = sc_transaction_pool::ForkAwareTxPool<
+    sc_transaction_pool::FullChainApi<crate::service::Client, shukuzo_core::block::Block>,
+    shukuzo_core::block::Block,
+>;
+
+async fn within<T, F: Future<Output = T>>(future: F) -> T {
+    tokio::time::timeout(ANSWER, future).await.unwrap()
+}
+
+/// Maintains the pool at the best block `hash` and waits for that view to be published.
+async fn best(pool: &TransactionPool, hash: H256) {
+    within(pool.maintain(ChainEvent::NewBestBlock { hash, tree_route: None })).await;
+}
+
+async fn watch(pool: &TransactionPool, at: H256, id: u32) -> Watch {
+    within(pool.submit_and_watch(at, TransactionSource::External, development::extrinsic(id)))
+        .await
+        .unwrap()
+}
+
+async fn submit(pool: &TransactionPool, at: H256, id: u32) -> Result<H256, Error> {
+    within(pool.submit_one(at, TransactionSource::External, development::extrinsic(id)))
+        .await
+        .map_err(|error| error.into_pool_error().unwrap())
+}
+
+async fn status(watch: &mut Watch) -> Option<Status> {
+    within(watch.next()).await
+}
+
+fn quiet(watch: &mut Watch) -> bool {
+    watch.next().now_or_never().is_none()
+}
+
+fn hash(id: u32) -> H256 {
+    BlakeTwo256::hash_of(&development::extrinsic(id))
+}
+
+fn ready(pool: &TransactionPool) -> Vec<H256> {
+    pool.ready().map(|transaction| *transaction.hash()).collect()
+}
+
+fn sdk_ready(pool: &Sdk) -> Vec<H256> {
+    pool.ready().map(|transaction| *transaction.hash()).collect()
+}
+
+/// Maintains the SDK's pool at the best block `hash`. The second pass applies the answers of
+/// the revalidation the first one ran.
+async fn sdk_best(pool: &Sdk, hash: H256) {
+    for _ in 0..2 {
+        within(pool.maintain(ChainEvent::NewBestBlock { hash, tree_route: None })).await;
+    }
+}
+
+async fn sdk_watch(pool: &Sdk, at: H256, id: u32) -> Watch {
+    within(pool.submit_and_watch(at, TransactionSource::External, development::extrinsic(id)))
+        .await
+        .unwrap()
+}
+
+/// The answer of each pool to the same submission, as text.
+async fn answers(own: &TransactionPool, theirs: &Sdk, at: H256, id: u32) -> (String, String) {
+    let expected =
+        within(theirs.submit_one(at, TransactionSource::External, development::extrinsic(id)))
+            .await
+            .map_err(|error| error.into_pool_error().unwrap());
+    (format!("{:?}", submit(own, at, id).await), format!("{expected:?}"))
+}
+
+/// Waits until the pool's ready transactions are `expected`, which its task reaches between
+/// its commands when checking a mempool transaction missing from the new view.
+async fn becomes(node: &mut Node, pool: &TransactionPool, expected: &[H256]) {
+    eventually(
+        "the pool's ready transactions",
+        ANSWER,
+        || format!("{:?}; expected {expected:?}", ready(pool)),
+        node.died(),
+        async || ready(pool) == expected,
+    )
+    .await;
+}
+
+fn measured_node() -> (Node, Registry) {
+    let registry = Registry::new();
+    (Node::with_metrics(registry.clone()), registry)
+}
+
+async fn checks_finish(node: &mut Node, registry: &Registry, checked: u64) {
+    eventually(
+        "the background checks finish",
+        ANSWER,
+        || format!("{} completed checks", completed_view_checks(registry)),
+        node.died(),
+        async || completed_view_checks(registry) > checked,
+    )
+    .await;
+}
+
+/// Moves to the next block and lets a second event apply its completed view answers.
+async fn checked_best(
+    node: &mut Node,
+    registry: &Registry,
+    pool: &TransactionPool,
+    former: H256,
+    next: H256,
+) {
+    best(pool, former).await;
+    let checked = completed_view_checks(registry);
+    best(pool, next).await;
+    checks_finish(node, registry, checked).await;
+    best(pool, next).await;
+}
+
+/// Every hash `ready` gives, the transaction at position `reported` having been reported
+/// invalid when it was taken, as a block's author reports one its block refuses.
+fn drained<T: InPoolTransaction<Hash = H256>>(
+    mut ready: Box<dyn ReadyTransactions<Item = Arc<T>> + Send>,
+    reported: usize,
+) -> Vec<H256> {
+    let mut given = Vec::new();
+    while let Some(transaction) = ready.next() {
+        if given.len() == reported {
+            ready.report_invalid(&transaction);
+        }
+        given.push(*transaction.hash());
+    }
+    given
+}
+
+fn hashes(ids: &[u32]) -> Vec<H256> {
+    ids.iter().map(|id| hash(*id)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linear_chain_gives_the_statuses_and_answers_of_the_sdk_pool() {
+    let node = Node::new();
+    let base = node.runtime_table(&[
+        (37, sdk::validity(10, &[], &[10])),
+        (38, sdk::validity(5, &[10], &[20])),
+    ]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    within(theirs.maintain(ChainEvent::NewBestBlock { hash: base, tree_route: None })).await;
+    let mut child = watch(&own, base, 38).await;
+    let mut sdk_child = within(theirs.submit_and_watch(
+        base,
+        TransactionSource::External,
+        development::extrinsic(38),
+    ))
+    .await
+    .unwrap();
+    let mut parent = watch(&own, base, 37).await;
+    let mut sdk_parent = within(theirs.submit_and_watch(
+        base,
+        TransactionSource::External,
+        development::extrinsic(37),
+    ))
+    .await
+    .unwrap();
+    for expected in [TransactionStatus::Future, TransactionStatus::Ready] {
+        assert_eq!(status(&mut sdk_child).await, Some(expected.clone()));
+        assert_eq!(status(&mut child).await, Some(expected));
+    }
+    assert_eq!(status(&mut sdk_parent).await, Some(TransactionStatus::Ready));
+    assert_eq!(status(&mut parent).await, Some(TransactionStatus::Ready));
+    let duplicate =
+        within(theirs.submit_one(base, TransactionSource::External, development::extrinsic(37)))
+            .await
+            .unwrap_err()
+            .into_pool_error()
+            .unwrap();
+    assert!(matches!(duplicate, Error::AlreadyImported(_)));
+    assert!(matches!(submit(&own, base, 37).await, Err(Error::AlreadyImported(_))));
+    let expected: Vec<H256> = theirs.ready().map(|transaction| *transaction.hash()).collect();
+    assert_eq!(expected, [hash(37), hash(38)]);
+    assert_eq!(ready(&own), expected);
+    assert_eq!((own.status().ready, own.status().future), (2, 0));
+    assert_eq!((theirs.status().ready, theirs.status().future), (2, 0));
+
+    let block = node.block(base, vec![development::extrinsic(37), development::extrinsic(38)]);
+    within(theirs.maintain(ChainEvent::NewBestBlock { hash: block, tree_route: None })).await;
+    best(&own, block).await;
+    for (index, ours, sdk) in [(0, &mut parent, &mut sdk_parent), (1, &mut child, &mut sdk_child)] {
+        let expected = TransactionStatus::InBlock((block, index));
+        assert_eq!(status(sdk).await, Some(expected.clone()));
+        assert_eq!(status(ours).await, Some(expected));
+    }
+    assert_eq!(ready(&own), Vec::<H256>::new());
+    assert!(own.status().is_empty());
+
+    let peers = vec![String::from("peer")];
+    let propagated = HashMap::from([(hash(37), peers.clone())]);
+    let mut admission = Vec::with_capacity(COMMANDS);
+    for _ in 0..COMMANDS {
+        admission.push(within(own.commands.reserve()).await.unwrap());
+    }
+    assert_eq!(own.commands.capacity(), 0);
+    theirs.on_broadcasted(propagated.clone());
+    own.on_broadcasted(propagated);
+    assert_eq!(status(&mut sdk_parent).await, Some(TransactionStatus::Broadcast(peers.clone())));
+    assert_eq!(status(&mut parent).await, Some(TransactionStatus::Broadcast(peers)));
+    drop(admission);
+
+    let finalized = ChainEvent::Finalized { hash: block, tree_route: Arc::from(vec![base]) };
+    within(theirs.maintain(finalized)).await;
+    within(own.maintain(ChainEvent::Finalized { hash: block, tree_route: Arc::from(vec![base]) }))
+        .await;
+    for (index, ours, sdk) in [(0, &mut parent, &mut sdk_parent), (1, &mut child, &mut sdk_child)] {
+        let expected = TransactionStatus::Finalized((block, index));
+        assert_eq!(status(sdk).await, Some(expected.clone()));
+        assert_eq!(status(sdk).await, None);
+        assert_eq!(status(ours).await, Some(expected));
+        assert_eq!(status(ours).await, None);
+    }
+    assert!(own.status().is_empty());
+    drop((child, sdk_child, parent, sdk_parent, own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_can_supply_a_future_transaction_without_the_provider_in_the_pool() {
+    let node = Node::new();
+    let base = node.runtime_table_with_block_validation(&[
+        (37, sdk::validity(10, &[], &[10])),
+        (38, sdk::validity(5, &[10], &[20])),
+    ]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    sdk_best(&theirs, base).await;
+    best(&own, base).await;
+    let mut actual = watch(&own, base, 38).await;
+    let mut expected = sdk_watch(&theirs, base, 38).await;
+    assert_eq!(status(&mut expected).await, Some(TransactionStatus::Future));
+    assert_eq!(status(&mut actual).await, Some(TransactionStatus::Future));
+
+    let block = node.block(base, vec![development::extrinsic(37)]);
+    sdk_best(&theirs, block).await;
+    best(&own, block).await;
+    assert_eq!(sdk_ready(&theirs), [hash(38)]);
+    let next: Vec<_> = within(own.ready_at(block)).await.map(|tx| *tx.hash()).collect();
+    assert_eq!(next, sdk_ready(&theirs));
+    assert_eq!(status(&mut expected).await, Some(TransactionStatus::Ready));
+    assert_eq!(status(&mut actual).await, Some(TransactionStatus::Ready));
+    drop((actual, expected, own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_events_retain_the_promoted_extrinsic_after_it_leaves_the_pool() {
+    let node = Node::new();
+    let base = node.runtime_table_with_block_validation(&[
+        (37, sdk::validity(10, &[], &[10])),
+        (38, sdk::validity(5, &[10], &[20])),
+    ]);
+    let pool = node.pool();
+    let mut events = pool.subscribe_ready();
+    assert_eq!(submit(&pool, base, 38).await.unwrap(), hash(38));
+    let (at, pending) = pool.inventory().unwrap();
+    assert_eq!(at, base);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].data().as_ref(), &development::extrinsic(38));
+    assert_eq!(events.try_recv().unwrap_err(), tokio::sync::broadcast::error::TryRecvError::Empty);
+    drop(pending);
+    let block = node.block(base, vec![development::extrinsic(37)]);
+    best(&pool, block).await;
+    let included = node.block(block, vec![development::extrinsic(38)]);
+    best(&pool, included).await;
+    assert!(pool.ready_transaction(&hash(38)).is_none());
+    let (at, promoted) = within(events.recv()).await.unwrap();
+    assert_eq!(at, block);
+    assert_eq!(promoted.data().as_ref(), &development::extrinsic(38));
+    drop((promoted, events, pool));
+    node.shutdown().await;
+}
+
+#[derive(Clone)]
+struct ValidationTasks(mpsc::Sender<JoinHandle<()>>);
+
+impl SpawnNamed for ValidationTasks {
+    fn spawn(&self, _: &'static str, _: Option<&'static str>, future: BoxFuture<'static, ()>) {
+        self.0.try_send(tokio::spawn(future)).unwrap();
+    }
+
+    fn spawn_blocking(&self, _: &'static str, _: Option<&'static str>, _: BoxFuture<'static, ()>) {
+        unreachable!("transaction validation is spawned as an async task");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finality_before_import_releases_the_former_view_and_transaction() {
+    let node = Node::new();
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let (spawned, mut validations) = mpsc::channel(1);
+    let (own, worker) = node.pool_with_spawn(Arc::new(ValidationTasks(spawned))).unwrap();
+    let worker = tokio::spawn(worker.run());
+    assert_eq!(submit(&own, base, 37).await.unwrap(), hash(37));
+    let transaction = own.ready_transaction(&hash(37)).unwrap();
+    let data = Arc::downgrade(transaction.data());
+    drop(transaction);
+
+    let block = node.block(base, vec![development::extrinsic(37)]);
+    let finalized = ChainEvent::Finalized { hash: block, tree_route: Arc::from(vec![base]) };
+    within(own.maintain(finalized)).await;
+    // reason: the validation result can reach the worker before the task releases its transaction.
+    let validation = within(validations.recv()).await.unwrap();
+    within(validation).await.unwrap();
+    assert!(own.status().is_empty());
+    assert!(data.upgrade().is_none(), "the pool released the finalized transaction");
+    drop(own);
+    within(worker).await.unwrap();
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inclusion_without_finality_times_out_after_the_sdk_block_count() {
+    let node = Node::new();
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let own = node.pool();
+    best(&own, base).await;
+    let mut watched = watch(&own, base, 37).await;
+    assert_eq!(status(&mut watched).await, Some(TransactionStatus::Ready));
+    let included = node.block(base, vec![development::extrinsic(37)]);
+    best(&own, included).await;
+    assert_eq!(status(&mut watched).await, Some(TransactionStatus::InBlock((included, 0))));
+
+    let mut tip = included;
+    for _ in 0..FINALITY_TIMEOUT {
+        tip = node.child(tip);
+        best(&own, tip).await;
+    }
+    assert!(quiet(&mut watched));
+    assert!(matches!(submit(&own, tip, 37).await, Err(Error::AlreadyImported(_))));
+    tip = node.child(tip);
+    best(&own, tip).await;
+    assert_eq!(status(&mut watched).await, Some(TransactionStatus::FinalityTimeout(included)));
+    assert_eq!(status(&mut watched).await, None);
+    assert_eq!(submit(&own, tip, 37).await.unwrap(), hash(37));
+    assert_eq!(ready(&own), [hash(37)]);
+    drop((watched, own));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retracted_inclusion_gives_no_status_and_the_transaction_is_included_again() {
+    let mut node = Node::new();
+    let valid = sdk::validity(10, &[], &[10]);
+    let base = node.runtime_table(&[(37, valid.clone())]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    let mut watched = watch(&own, base, 37).await;
+    let mut sdk_watched = sdk_watch(&theirs, base, 37).await;
+    assert_eq!(status(&mut sdk_watched).await, Some(TransactionStatus::Ready));
+    assert_eq!(status(&mut watched).await, Some(TransactionStatus::Ready));
+
+    let first = node.block(base, vec![development::extrinsic(37)]);
+    sdk_best(&theirs, first).await;
+    best(&own, first).await;
+    assert_eq!(status(&mut sdk_watched).await, Some(TransactionStatus::InBlock((first, 0))));
+    assert_eq!(status(&mut watched).await, Some(TransactionStatus::InBlock((first, 0))));
+    assert!(own.status().is_empty());
+
+    let other = node.runtime_table_at(base, &[(37, valid.clone()), (38, valid)]);
+    assert_ne!(other, first);
+    sdk_best(&theirs, other).await;
+    best(&own, other).await;
+    assert_eq!(sdk_ready(&theirs), [hash(37)]);
+    becomes(&mut node, &own, &[hash(37)]).await;
+    assert!(quiet(&mut sdk_watched), "the SDK's pool reports no retraction");
+    assert!(quiet(&mut watched));
+
+    let second = node.block(other, vec![development::extrinsic(38), development::extrinsic(37)]);
+    sdk_best(&theirs, second).await;
+    best(&own, second).await;
+    assert_eq!(status(&mut sdk_watched).await, Some(TransactionStatus::InBlock((second, 1))));
+    assert_eq!(status(&mut watched).await, Some(TransactionStatus::InBlock((second, 1))));
+    let finalized =
+        || ChainEvent::Finalized { hash: second, tree_route: Arc::from(vec![base, other]) };
+    within(theirs.maintain(finalized())).await;
+    within(own.maintain(finalized())).await;
+    for stream in [&mut sdk_watched, &mut watched] {
+        assert_eq!(status(stream).await, Some(TransactionStatus::Finalized((second, 1))));
+        assert_eq!(status(stream).await, None);
+    }
+    assert!(own.status().is_empty());
+    assert!(own.ready_transaction(&hash(37)).is_none());
+    drop((watched, sdk_watched, own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reorg_forgets_the_pruned_tags_of_the_retracted_block() {
+    let (mut node, registry) = measured_node();
+    let dependent = sdk::validity(5, &[10], &[20]);
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10])), (38, dependent.clone())]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    for id in [37, 38] {
+        let (actual, expected) = answers(&own, &theirs, base, id).await;
+        assert_eq!(actual, expected);
+    }
+    let included = node.block(base, vec![development::extrinsic(37)]);
+    sdk_best(&theirs, included).await;
+    best(&own, included).await;
+    assert_eq!(sdk_ready(&theirs), [hash(38)]);
+    becomes(&mut node, &own, &[hash(38)]).await;
+    let side = node
+        .runtime_table_at(base, &[(37, Err(InvalidTransaction::BadProof.into())), (38, dependent)]);
+    sdk_best(&theirs, side).await;
+    checked_best(&mut node, &registry, &own, included, side).await;
+    assert_eq!(sdk_ready(&theirs), []);
+    assert_eq!(ready(&own), []);
+    let futures = |pool: &TransactionPool| {
+        pool.futures().iter().map(|transaction| *transaction.hash()).collect::<Vec<_>>()
+    };
+    let sdk_futures: Vec<_> =
+        theirs.futures().iter().map(|transaction| *transaction.hash()).collect();
+    assert_eq!(sdk_futures, [hash(38)]);
+    assert_eq!(futures(&own), sdk_futures);
+    drop((own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reorg_starts_with_the_sdks_nearest_active_view() {
+    let (mut node, registry) = measured_node();
+    let common = sdk::validity(5, &[], &[20]);
+    let side_only = sdk::validity(10, &[], &[10]);
+    let refused = Err(InvalidTransaction::Payment.into());
+    let base = node.runtime_table(&[(38, common.clone())]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    let (actual, expected) = answers(&own, &theirs, base, 38).await;
+    assert_eq!(actual, expected);
+
+    let side = node.runtime_table_at(base, &[(37, side_only), (38, common.clone())]);
+    sdk_best(&theirs, side).await;
+    best(&own, side).await;
+    let former = node.runtime_table_at(base, &[(38, common.clone()), (37, refused.clone())]);
+    sdk_best(&theirs, former).await;
+    best(&own, former).await;
+    let (actual, expected) = answers(&own, &theirs, former, 37).await;
+    assert_eq!(actual, expected);
+    let side_ready: Vec<_> = within(theirs.ready_at(side)).await.map(|tx| *tx.hash()).collect();
+    assert_eq!(side_ready, [hash(37), hash(38)]);
+
+    let next = node.runtime_table_at(side, &[(37, refused), (38, common)]);
+    best(&own, former).await;
+    let checked = completed_view_checks(&registry);
+    let mut own_view = Box::pin(own.ready_at(next));
+    let mut sdk_view = Box::pin(theirs.ready_at(next));
+    assert!(own_view.as_mut().now_or_never().is_none());
+    assert!(sdk_view.as_mut().now_or_never().is_none());
+    assert!(within(own.light(&former)).await.is_some());
+    within(theirs.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None })).await;
+    best(&own, next).await;
+    let expected: Vec<_> = within(sdk_view).await.map(|tx| *tx.hash()).collect();
+    let actual: Vec<_> = within(own_view).await.map(|tx| *tx.hash()).collect();
+    assert_eq!(expected, [hash(37), hash(38)]);
+    assert_eq!(actual, expected);
+    sdk_best(&theirs, next).await;
+    let revalidated = sdk_ready(&theirs);
+    assert_eq!(revalidated, [hash(38)]);
+    checks_finish(&mut node, &registry, checked).await;
+    best(&own, next).await;
+    assert_eq!(ready(&own), revalidated);
+    drop((own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_at_includes_transactions_already_in_the_mempool() {
+    let node = Node::new();
+    let common = sdk::validity(5, &[], &[20]);
+    let available = sdk::validity(3, &[], &[30]);
+    let refused = Err(InvalidTransaction::Payment.into());
+    let recoverable = sdk::validity(1, &[], &[40]);
+    let base = node.runtime_table(&[(38, common.clone()), (39, available.clone())]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    let (actual, expected) = answers(&own, &theirs, base, 38).await;
+    assert_eq!(actual, expected);
+
+    let side = node
+        .runtime_table_at(base, &[(38, common.clone()), (39, available.clone()), (40, refused)]);
+    sdk_best(&theirs, side).await;
+    best(&own, side).await;
+    let valid = [(38, common), (39, available), (40, recoverable)];
+    let former = node.runtime_table_at(base, &valid);
+    sdk_best(&theirs, former).await;
+    best(&own, former).await;
+    let (actual, expected) = answers(&own, &theirs, former, 39).await;
+    assert_eq!(actual, expected);
+    let (actual, expected) = answers(&own, &theirs, former, 40).await;
+    assert_eq!(actual, expected);
+    let both = [hash(38), hash(39)];
+    assert_eq!(drained(within(theirs.ready_at(side)).await, usize::MAX), both);
+    assert_eq!(drained(within(own.ready_at(side)).await, usize::MAX), both);
+
+    // A momentary invalidity removes the transaction from the side view and leaves the mempool entry.
+    let stale = || -> TxInvalidityReportMap<H256> {
+        [(hash(39), Some(InvalidTransaction::Stale.into()))].into_iter().collect()
+    };
+    assert_eq!(theirs.report_invalid(Some(side), stale()).len(), 0);
+    assert_eq!(own.report_invalid(Some(side), stale()).len(), 0);
+    assert_eq!(drained(within(theirs.ready_at(side)).await, usize::MAX), [hash(38)]);
+    assert_eq!(drained(within(own.ready_at(side)).await, usize::MAX), [hash(38)]);
+    let former_ready = [hash(38), hash(39), hash(40)];
+    assert_eq!(sdk_ready(&theirs), former_ready);
+    assert_eq!(ready(&own), former_ready);
+
+    // Both missing transactions are now valid. The view inherits the side's ban of 40.
+    let next = node.runtime_table_at(side, &valid);
+    let mut own_view = Box::pin(own.ready_at(next));
+    let mut sdk_view = Box::pin(theirs.ready_at(next));
+    assert!(own_view.as_mut().now_or_never().is_none());
+    assert!(sdk_view.as_mut().now_or_never().is_none());
+    assert!(within(own.light(&former)).await.is_some());
+    within(theirs.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None })).await;
+    best(&own, next).await;
+    let expected: Vec<_> = within(sdk_view).await.map(|tx| *tx.hash()).collect();
+    let actual: Vec<_> = within(own_view).await.map(|tx| *tx.hash()).collect();
+    assert_eq!(expected, both);
+    assert_eq!(actual, expected);
+    drop((own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retracted_body_transaction_enters_the_authors_ready_view() {
+    let node = Node::new();
+    let retracted = sdk::validity(10, &[], &[10]);
+    let pending = sdk::validity(5, &[], &[20]);
+    let base = node.runtime_table(&[(37, retracted.clone()), (38, pending.clone())]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    let (actual, expected) = answers(&own, &theirs, base, 38).await;
+    assert_eq!(actual, expected);
+    let included = node.block(base, vec![development::extrinsic(37)]);
+    sdk_best(&theirs, included).await;
+    best(&own, included).await;
+    assert_eq!(sdk_ready(&theirs), [hash(38)]);
+    assert_eq!(ready(&own), [hash(38)]);
+
+    let side = node.runtime_table_at(
+        base,
+        &[(37, retracted), (38, pending), (39, sdk::validity(1, &[], &[30]))],
+    );
+    sdk_best(&theirs, side).await;
+    best(&own, side).await;
+    let expected: Vec<_> = within(theirs.ready_at(side)).await.map(|tx| *tx.hash()).collect();
+    let actual: Vec<_> = within(own.ready_at(side)).await.map(|tx| *tx.hash()).collect();
+    assert_eq!(expected, [hash(37), hash(38)]);
+    assert_eq!(actual, expected);
+
+    let reenacted = node.block(side, vec![development::extrinsic(37)]);
+    sdk_best(&theirs, reenacted).await;
+    best(&own, reenacted).await;
+    let expected: Vec<_> = within(theirs.ready_at(reenacted)).await.map(|tx| *tx.hash()).collect();
+    let actual: Vec<_> = within(own.ready_at(reenacted)).await.map(|tx| *tx.hash()).collect();
+    assert_eq!(expected, [hash(38)]);
+    assert_eq!(actual, expected);
+    drop((own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finality_revalidates_a_future_transaction_that_view_maintenance_kept() {
+    let node = Node::new();
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[1], &[10]))]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    let mut watched = watch(&own, base, 37).await;
+    let mut sdk_watched = sdk_watch(&theirs, base, 37).await;
+    assert_eq!(status(&mut watched).await, Some(TransactionStatus::Future));
+    assert_eq!(status(&mut sdk_watched).await, Some(TransactionStatus::Future));
+
+    let mut route = vec![base];
+    for _ in 0..10 {
+        let parent = *route.last().unwrap();
+        route.push(node.child(parent));
+    }
+    let last = *route.last().unwrap();
+    let next = node.runtime_table_at(last, &[(37, Err(InvalidTransaction::Payment.into()))]);
+    sdk_best(&theirs, next).await;
+    best(&own, next).await;
+    assert_eq!(theirs.status().future, 1);
+    assert_eq!(own.status().future, 1);
+    let route: Arc<[H256]> = route.into();
+    let finalized = || ChainEvent::Finalized { hash: next, tree_route: Arc::clone(&route) };
+    within(theirs.maintain(finalized())).await;
+    within(own.maintain(finalized())).await;
+    assert!(theirs.status().is_empty(), "SDK mempool invalidated the future transaction");
+    let expected = Some(TransactionStatus::Invalid);
+    let sdk_status = tokio::time::timeout(ANSWER, sdk_watched.next()).await;
+    assert_eq!(sdk_status.expect("SDK finalized validation sends the watch status"), expected);
+    let own_status = tokio::time::timeout(ANSWER, watched.next()).await;
+    assert_eq!(own_status.expect("own finalized validation sends the watch status"), expected);
+    assert!(own.status().is_empty());
+    assert!(theirs.status().is_empty());
+    drop((watched, sdk_watched, own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revalidation_on_the_best_view_keeps_transactions_held_by_another_view() {
+    let (mut node, registry) = measured_node();
+    let unknown: TransactionValidity = Err(UnknownTransaction::CannotLookup.into());
+    let invalid: TransactionValidity = Err(InvalidTransaction::BadProof.into());
+    let kept = sdk::validity(1, &[], &[30]);
+    let base = node.runtime_table(&[
+        (37, sdk::validity(10, &[], &[10])),
+        (38, sdk::validity(5, &[], &[20])),
+        (39, kept.clone()),
+    ]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    let mut watches = Vec::new();
+    for id in [37, 38, 39] {
+        let mut ours = watch(&own, base, id).await;
+        let mut sdk = sdk_watch(&theirs, base, id).await;
+        assert_eq!(status(&mut sdk).await, Some(TransactionStatus::Ready));
+        assert_eq!(status(&mut ours).await, Some(TransactionStatus::Ready));
+        watches.push((ours, sdk));
+    }
+
+    let next = node.runtime_table_at(base, &[(37, unknown), (38, invalid), (39, kept)]);
+    sdk_best(&theirs, next).await;
+    checked_best(&mut node, &registry, &own, base, next).await;
+    assert_eq!(sdk_ready(&theirs), [hash(39)]);
+    assert_eq!(ready(&own), [hash(39)]);
+    for (ours, sdk) in &mut watches {
+        assert!(quiet(sdk), "the SDK's other view still holds the transaction");
+        assert!(quiet(ours));
+    }
+    for id in [37, 38] {
+        let (actual, expected) = answers(&own, &theirs, next, id).await;
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual,
+            format!("{:?}", Err::<H256, _>(Error::AlreadyImported(Box::new(hash(id)))))
+        );
+    }
+    assert_eq!((own.status().ready, own.status().future), (1, 0));
+    assert_eq!((theirs.status().ready, theirs.status().future), (1, 0));
+    drop((watches, own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_view_checks_take_effect_on_the_same_event_as_the_sdk() {
+    let (mut node, registry) = measured_node();
+    let base = node.runtime_table(&[(37, sdk::validity(10, &[], &[10]))]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    let (actual, expected) = answers(&own, &theirs, base, 37).await;
+    assert_eq!(actual, expected);
+
+    let checked = completed_view_checks(&registry);
+    let next = node.runtime_table_at(base, &[(37, Err(InvalidTransaction::Payment.into()))]);
+    within(theirs.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None })).await;
+    best(&own, next).await;
+    checks_finish(&mut node, &registry, checked).await;
+    assert!(within(own.light(&next)).await.is_some());
+    let expected = sdk_ready(&theirs);
+    assert_eq!(expected, [hash(37)]);
+    assert_eq!(ready(&own), expected);
+
+    within(theirs.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None })).await;
+    best(&own, next).await;
+    assert_eq!(sdk_ready(&theirs), []);
+    assert_eq!(ready(&own), []);
+    drop((own, theirs));
+    node.shutdown().await;
+}
+
+fn completed_view_checks(registry: &Registry) -> u64 {
+    let registered = registry.gather();
+    let views = registered
+        .iter()
+        .find(|family| {
+            family.get_name() == "substrate_sub_txpool_view_revalidation_duration_seconds"
+        })
+        .unwrap();
+    views.get_metric().iter().map(|metric| metric.get_histogram().get_sample_count()).sum()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runtime_api_error_removes_the_ready_transaction_from_the_new_view() {
+    let (mut node, registry) = measured_node();
+    let base = node.runtime(Some(sdk::validity(10, &[], &[10])), 3);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    sdk_best(&theirs, base).await;
+    best(&own, base).await;
+    let (actual, expected) = answers(&own, &theirs, base, 37).await;
+    assert_eq!(actual, expected);
+    assert_eq!(sdk_ready(&theirs), [hash(37)]);
+    assert_eq!(ready(&own), [hash(37)]);
+
+    let next = node.runtime_at(base, None, 3);
+    sdk_best(&theirs, next).await;
+    checked_best(&mut node, &registry, &own, base, next).await;
+    assert_eq!(sdk_ready(&theirs), []);
+    assert_eq!(ready(&own), []);
+    let mut admission = Vec::with_capacity(COMMANDS);
+    for _ in 0..COMMANDS {
+        admission.push(within(own.commands.reserve()).await.unwrap());
+    }
+    assert_eq!(own.commands.capacity(), 0);
+    let former: Vec<_> = within(own.ready_at(base)).await.map(|tx| *tx.hash()).collect();
+    let expected: Vec<_> = within(theirs.ready_at(base)).await.map(|tx| *tx.hash()).collect();
+    assert_eq!(former, expected);
+    assert_eq!(former, [hash(37)]);
+    drop(admission);
+    drop((own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_at_answers_for_its_block_and_an_author_that_cannot_wait_as_the_sdk_pool() {
+    let (mut node, registry) = measured_node();
+    let base = node.runtime_table(&[
+        (37, sdk::validity(10, &[], &[10])),
+        (38, sdk::validity(5, &[], &[20])),
+        (39, sdk::validity(1, &[10], &[30])),
+    ]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    for id in [38, 39, 37] {
+        let (actual, expected) = answers(&own, &theirs, base, id).await;
+        assert_eq!(actual, expected);
+    }
+    let all = hashes(&[37, 38, 39]);
+    assert_eq!(drained(within(theirs.ready_at(base)).await, usize::MAX), all);
+    assert_eq!(drained(within(own.ready_at(base)).await, usize::MAX), all);
+    let nowhere = H256::repeat_byte(9);
+    let short = Duration::from_millis(10);
+    assert_eq!(
+        drained(within(theirs.ready_at_with_timeout(nowhere, short)).await, usize::MAX),
+        all
+    );
+    assert_eq!(drained(within(own.ready_at_with_timeout(nowhere, short)).await, usize::MAX), all);
+
+    let next = node.block(base, vec![development::extrinsic(37)]);
+    let light = hashes(&[38, 39]);
+    assert_eq!(drained(within(theirs.ready_at_with_timeout(next, short)).await, usize::MAX), light);
+    assert_eq!(drained(within(own.ready_at_with_timeout(next, short)).await, usize::MAX), light);
+    assert_eq!(ready(&own), all, "an answer ahead of the best block changes no fork");
+    let mut sdk_waiting = theirs.ready_at(next);
+    let mut waiting = own.ready_at(next);
+    assert!(futures::poll!(&mut sdk_waiting).is_pending());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let checked = completed_view_checks(&registry);
+    within(theirs.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None })).await;
+    best(&own, next).await;
+    assert_eq!(drained(within(sdk_waiting).await, usize::MAX), light);
+    let answered: Vec<_> = within(waiting).await.collect();
+    assert_eq!(answered.iter().map(|transaction| *transaction.hash()).collect::<Vec<_>>(), light);
+    checks_finish(&mut node, &registry, checked).await;
+    within(theirs.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None })).await;
+    best(&own, next).await;
+    assert!(own.ready().all(|transaction| transaction.at().hash == next));
+    assert_eq!(ready(&own), light);
+    assert_eq!(drained(within(theirs.ready_at(base)).await, usize::MAX), all);
+    assert_eq!(drained(within(own.ready_at(base)).await, usize::MAX), all);
+
+    let stale = || -> TxInvalidityReportMap<H256> {
+        [(hash(38), Some(InvalidTransaction::Stale.into()))].into_iter().collect()
+    };
+    assert_eq!(theirs.report_invalid(Some(base), stale()).len(), 0);
+    assert_eq!(own.report_invalid(Some(base), stale()).len(), 0);
+    let remaining = hashes(&[37, 39]);
+    assert_eq!(drained(within(theirs.ready_at(base)).await, usize::MAX), remaining);
+    assert_eq!(drained(within(own.ready_at(base)).await, usize::MAX), remaining);
+    let invalid = || -> TxInvalidityReportMap<H256> { [(hash(37), None)].into_iter().collect() };
+    let theirs_removed = theirs.report_invalid(Some(base), invalid());
+    let own_removed = own.report_invalid(Some(base), invalid());
+    assert_eq!(
+        theirs_removed.iter().map(|transaction| *transaction.hash()).collect::<Vec<_>>(),
+        [hash(37)]
+    );
+    assert_eq!(
+        own_removed.iter().map(|transaction| *transaction.hash()).collect::<Vec<_>>(),
+        [hash(37)]
+    );
+    assert_eq!(
+        drained(within(own.ready_at(base)).await, usize::MAX),
+        drained(within(theirs.ready_at(base)).await, usize::MAX)
+    );
+    assert_eq!(ready(&own), light);
+    drop((answered, own_removed, theirs_removed, own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reported_transactions_leave_as_they_leave_the_sdk_pool() {
+    let mut node = Node::new();
+    let rows = [
+        (37, sdk::validity(10, &[], &[10])),
+        (38, sdk::validity(5, &[10], &[20])),
+        (39, sdk::validity(1, &[], &[30])),
+        (40, sdk::validity(1, &[77], &[40])),
+    ];
+    let base = node.runtime_table(&rows);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    let mut watches = Vec::new();
+    for id in [37, 38, 39] {
+        let mut ours = watch(&own, base, id).await;
+        let mut sdk = sdk_watch(&theirs, base, id).await;
+        assert_eq!(status(&mut sdk).await, Some(TransactionStatus::Ready));
+        assert_eq!(status(&mut ours).await, Some(TransactionStatus::Ready));
+        watches.push((ours, sdk));
+    }
+    let (actual, expected) = answers(&own, &theirs, base, 40).await;
+    assert_eq!(actual, expected);
+    assert_eq!((own.status().ready, own.status().future), (3, 1));
+    assert_eq!(own.futures()[0].hash(), &hash(40));
+
+    let stale = || -> TxInvalidityReportMap<H256> {
+        [(hash(39), Some(InvalidTransaction::Stale.into()))].into_iter().collect()
+    };
+    assert_eq!(theirs.report_invalid(None, stale()).len(), 0);
+    assert_eq!(own.report_invalid(None, stale()).len(), 0);
+    best(&own, base).await;
+    assert_eq!(sdk_ready(&theirs), hashes(&[37, 38, 39]));
+    assert_eq!(ready(&own), hashes(&[37, 38, 39]));
+    assert_eq!(theirs.report_invalid(Some(base), stale()).len(), 0);
+    assert_eq!(own.report_invalid(Some(base), stale()).len(), 0);
+    best(&own, base).await;
+    assert_eq!(sdk_ready(&theirs), hashes(&[37, 38]));
+    assert_eq!(ready(&own), hashes(&[37, 38]), "a stale transaction leaves the reported block");
+    let (actual, expected) = answers(&own, &theirs, base, 39).await;
+    assert_eq!(actual, expected, "and stays in the pool");
+
+    let report = || -> TxInvalidityReportMap<H256> {
+        [(hash(37), None), (H256::repeat_byte(9), None)].into_iter().collect()
+    };
+    let sdk_removed = theirs.report_invalid(Some(base), report());
+    let rpc_pool = Arc::clone(&own);
+    let removed = within(tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async { rpc_pool.report_invalid(Some(base), report()) })
+    }))
+    .await
+    .unwrap();
+    assert_eq!(sdk_removed.iter().map(|taken| *taken.hash()).collect::<Vec<_>>(), [hash(37)]);
+    assert_eq!(removed.iter().map(|taken| *taken.hash()).collect::<Vec<_>>(), [hash(37)]);
+    best(&own, base).await;
+    let (ours, sdk) = &mut watches[0];
+    for stream in [sdk, ours] {
+        assert_eq!(status(stream).await, Some(TransactionStatus::Invalid));
+        assert_eq!(status(stream).await, None);
+    }
+    for (ours, sdk) in watches.iter_mut().skip(1) {
+        assert!(quiet(sdk), "the SDK's pool says nothing to what needed a reported transaction");
+        assert!(quiet(ours));
+    }
+    assert_eq!(sdk_ready(&theirs), Vec::<H256>::new());
+    assert_eq!(ready(&own), Vec::<H256>::new());
+    for id in [37, 38] {
+        let (actual, expected) = answers(&own, &theirs, base, id).await;
+        assert_eq!(actual, expected, "transaction {id}");
+    }
+
+    let next = node.runtime_table_at(base, &rows);
+    sdk_best(&theirs, next).await;
+    best(&own, next).await;
+    assert_eq!(sdk_ready(&theirs), [hash(39)]);
+    becomes(&mut node, &own, &[hash(39)]).await;
+    eventually(
+        "the transaction that needed the reported one waits again",
+        ANSWER,
+        || format!("{:?}", own.status()),
+        node.died(),
+        async || own.status().future == 2,
+    )
+    .await;
+    assert_eq!((theirs.status().ready, theirs.status().future), (1, 2));
+    for (ours, sdk) in watches.iter_mut().skip(1) {
+        assert!(quiet(sdk));
+        assert!(quiet(ours));
+    }
+    drop((removed, sdk_removed, watches, own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_transactions_come_in_the_sdk_order_and_skip_what_needs_a_refused_one() {
+    let (mut node, registry) = measured_node();
+    let rows = [
+        (1, sdk::validity(100, &[], &[10])),
+        (2, sdk::validity(20, &[10], &[20])),
+        (3, sdk::validity(30, &[10], &[30])),
+        (4, sdk::validity(10, &[20, 30], &[40])),
+        (5, sdk::validity(5, &[], &[50])),
+        (6, sdk::validity(5, &[], &[60])),
+        (7, sdk::validity(50, &[60], &[70])),
+        (8, sdk::validity(20, &[], &[80])),
+    ];
+    let base = node.runtime_table(&rows);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    for id in [4, 6, 5, 3, 7, 8, 1, 2] {
+        let (actual, expected) = answers(&own, &theirs, base, id).await;
+        assert_eq!(actual, expected);
+    }
+    let order = hashes(&[1, 3, 8, 2, 4, 6, 7, 5]);
+    assert_eq!(sdk_ready(&theirs), order);
+    assert_eq!(ready(&own), order);
+    for reported in 0..order.len() {
+        let expected = drained(theirs.ready(), reported);
+        assert_eq!(drained(own.ready(), reported), expected, "reported position {reported}");
+        assert_eq!(drained(within(own.ready_at(base)).await, reported), expected);
+    }
+    assert_eq!(drained(own.ready(), 0), hashes(&[1, 8, 6, 7, 5]));
+    assert_eq!(drained(own.ready(), 5), hashes(&[1, 3, 8, 2, 4, 6, 5]));
+
+    let next = node.runtime_table_at(base, &rows);
+    sdk_best(&theirs, next).await;
+    checked_best(&mut node, &registry, &own, base, next).await;
+    let revalidated = sdk_ready(&theirs);
+    assert_ne!(revalidated, order, "the SDK's revalidation moves equal priorities");
+    assert_eq!(ready(&own), revalidated);
+    for reported in 0..revalidated.len() {
+        let expected = drained(theirs.ready(), reported);
+        assert_eq!(drained(own.ready(), reported), expected, "reported position {reported}");
+    }
+
+    let refused = || -> TxInvalidityReportMap<H256> {
+        [(hash(1), Some(InvalidTransaction::BadProof.into()))].into_iter().collect()
+    };
+    let sdk_removed = theirs.report_invalid(Some(next), refused());
+    let removed = own.report_invalid(Some(next), refused());
+    assert_eq!(sdk_removed.len(), 1);
+    assert_eq!(removed.len(), 1);
+    best(&own, next).await;
+    assert_eq!(ready(&own), sdk_ready(&theirs));
+    assert_eq!(ready(&own).len(), 4);
+    drop((removed, sdk_removed, own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewed_independent_transactions_keep_the_sdk_priority_and_tie_order() {
+    let (mut node, registry) = measured_node();
+    let base = node.runtime_table(&[
+        (1, sdk::validity(100, &[], &[10])),
+        (2, sdk::validity(50, &[], &[20])),
+        (3, sdk::validity(50, &[], &[30])),
+    ]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    for id in [2, 3, 1] {
+        let (actual, expected) = answers(&own, &theirs, base, id).await;
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(ready(&own), hashes(&[1, 2, 3]));
+    let next = node.runtime_table_at(
+        base,
+        &[
+            (1, sdk::validity(50, &[], &[10])),
+            (2, sdk::validity(50, &[], &[20])),
+            (3, sdk::validity(100, &[], &[30])),
+        ],
+    );
+    sdk_best(&theirs, next).await;
+    checked_best(&mut node, &registry, &own, base, next).await;
+    let expected = sdk_ready(&theirs);
+    assert_eq!(expected, hashes(&[3, 1, 2]));
+    assert_eq!(ready(&own), expected);
+    drop((own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn payment_invalid_submissions_and_retries_get_the_sdk_rpc_errors() {
+    let node = Node::new();
+    let unpaid = TransactionValidityError::from(InvalidTransaction::Payment);
+    let base = node.runtime_table(&[(37, Err(unpaid)), (38, Err(unpaid))]);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    sdk_best(&theirs, base).await;
+
+    for (id, expected, code) in [
+        (37, Error::InvalidTransaction(InvalidTransaction::Payment), 1010),
+        (37, Error::TemporarilyBanned, 1012),
+        (37, Error::TemporarilyBanned, 1012),
+        (38, Error::InvalidTransaction(InvalidTransaction::Payment), 1010),
+        (38, Error::TemporarilyBanned, 1012),
+    ] {
+        let ours = submit(&own, base, id).await.unwrap_err();
+        let sdk = within(theirs.submit_one(
+            base,
+            TransactionSource::External,
+            development::extrinsic(id),
+        ))
+        .await
+        .unwrap_err()
+        .into_pool_error()
+        .unwrap();
+        let expected = ErrorObjectOwned::from(author::error::Error::Pool(expected));
+        assert_eq!(expected.code(), code);
+        assert_eq!(ErrorObjectOwned::from(author::error::Error::Pool(ours)), expected);
+        assert_eq!(ErrorObjectOwned::from(author::error::Error::Pool(sdk)), expected);
+        assert!(own.status().is_empty());
+        assert!(theirs.status().is_empty());
+    }
+    drop((own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_submission_gets_the_answer_of_the_sdk_pool() {
+    let node = Node::new();
+    let base = node.runtime_table_for(
+        TransactionSource::Local,
+        &[
+            (37, sdk::validity(10, &[], &[10])),
+            (38, sdk::validity(5, &[77], &[20])),
+            (42, sdk::validity(1, &[], &[])),
+        ],
+    );
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    let local = |pool: &TransactionPool, id: u32| {
+        let answer = pool.submit_local(base, development::extrinsic(id));
+        format!("{:?}", answer.map_err(|error| error.into_pool_error().unwrap()))
+    };
+    let sdk_local = |pool: &Sdk, id: u32| {
+        let answer = tokio::task::block_in_place(|| {
+            pool.submit_local(base, development::extrinsic(id))
+                .map_err(|error| error.into_pool_error().unwrap())
+        });
+        format!("{answer:?}")
+    };
+    for (id, answer) in [
+        (37, Ok(hash(37))),
+        (37, Err(Error::AlreadyImported(Box::new(hash(37))))),
+        (38, Ok(hash(38))),
+        (41, Ok(hash(41))),
+        (41, Ok(hash(41))),
+        (42, Ok(hash(42))),
+    ] {
+        assert_eq!(sdk_local(&theirs, id), format!("{answer:?}"), "transaction {id}");
+        assert_eq!(local(&own, id), format!("{answer:?}"), "transaction {id}");
+    }
+    best(&own, base).await;
+    assert_eq!(sdk_ready(&theirs), hashes(&[37, 42]));
+    assert_eq!(ready(&own), hashes(&[37, 42]));
+    assert_eq!(own.ready_transaction(&hash(37)).unwrap().source(), TransactionSource::Local);
+    assert_eq!((theirs.status().ready, theirs.status().future), (2, 1));
+    assert_eq!((own.status().ready, own.status().future), (2, 1));
+    for refused in [Error::InvalidTransaction(InvalidTransaction::Call), Error::TemporarilyBanned] {
+        let (actual, expected) = answers(&own, &theirs, base, 41).await;
+        assert_eq!(expected, format!("{:?}", Err::<H256, _>(refused)));
+        assert_eq!(actual, expected);
+    }
+    drop((own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_authority_can_take_a_nonpropagating_local_transaction() {
+    let node = Node::with_role(&[], Role::Authority);
+    let mut validity = sdk::validity(10, &[], &[10]).unwrap();
+    validity.propagate = false;
+    let at = node.runtime_table_for(TransactionSource::Local, &[(37, Ok(validity))]);
+    let own = node.pool();
+    let theirs = node.sdk(sc_transaction_pool::Options::default());
+    best(&own, at).await;
+    sdk_best(&theirs, at).await;
+
+    let data = development::extrinsic(37);
+    let expected = tokio::task::block_in_place(|| theirs.submit_local(at, data.clone()).unwrap());
+    let actual = own.submit_local(at, data).unwrap();
+    assert_eq!(actual, expected);
+    let sdk = theirs.ready_transaction(&expected).unwrap();
+    let ours = own.ready_transaction(&actual).unwrap();
+    assert!(!sdk.is_propagable());
+    assert!(!ours.is_propagable());
+    assert_eq!(ready(&own), sdk_ready(&theirs));
+    drop((own, theirs, sdk, ours));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revalidation_reaches_the_tail_of_the_sdks_ready_order() {
+    let (mut node, registry) = measured_node();
+    let count = 1088_u32;
+    let mut rows: Vec<_> = (0..count)
+        .map(|id| {
+            let validity = ValidTransaction {
+                priority: u64::from(count - id),
+                requires: Vec::new(),
+                provides: vec![id.encode()],
+                longevity: 64,
+                propagate: true,
+            };
+            (id, Ok(validity))
+        })
+        .collect();
+    let base = node.runtime_table(&rows);
+    let own = node.pool();
+    let theirs = node.sdk_revalidation();
+    best(&own, base).await;
+    sdk_best(&theirs, base).await;
+    for id in 0..count {
+        let (actual, expected) = answers(&own, &theirs, base, id).await;
+        assert_eq!(actual, expected);
+    }
+    let last = hash(count - 1);
+    assert_eq!(sdk_ready(&theirs).last(), Some(&last));
+    assert_eq!(ready(&own), sdk_ready(&theirs));
+    rows.last_mut().unwrap().1 = Err(InvalidTransaction::Payment.into());
+
+    let next = node.runtime_table_at(base, &rows);
+    sdk_best(&theirs, next).await;
+    checked_best(&mut node, &registry, &own, base, next).await;
+    let expected = sdk_ready(&theirs);
+    assert_eq!(expected.len(), usize::try_from(count).unwrap() - 1);
+    assert!(!expected.contains(&last));
+    assert_eq!(ready(&own), expected);
+    assert!(matches!(
+        submit(&own, next, count).await,
+        Err(Error::InvalidTransaction(InvalidTransaction::Call))
+    ));
+    drop((own, theirs));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_transactions_are_announced_and_a_slow_watcher_loses_its_watch() {
+    let node = Node::new();
+    let base = node
+        .runtime_table(&[(37, sdk::validity(10, &[], &[10])), (38, sdk::validity(5, &[], &[20]))]);
+    let own = node.pool();
+    let mut announcements = own.import_notification_stream();
+    assert_eq!(own.submit_local(base, development::extrinsic(37)).unwrap(), hash(37));
+    best(&own, base).await;
+    assert!(
+        own.ready_transaction(&hash(37)).is_none(),
+        "the runtime only validates external transactions"
+    );
+    assert!(announcements.next().now_or_never().is_none());
+    assert_eq!(submit(&own, base, 37).await.unwrap(), hash(37));
+    assert_eq!(within(announcements.next()).await, Some(hash(37)));
+    let external = own.ready_transaction(&hash(37)).unwrap();
+    assert_eq!(external.source(), TransactionSource::External);
+
+    let mut watched = watch(&own, base, 38).await;
+    assert_eq!(within(announcements.next()).await, Some(hash(38)));
+    assert!(announcements.next().now_or_never().is_none());
+    let peers = vec![String::from("peer")];
+    for _ in 0..STATUSES + 4 {
+        own.on_broadcasted(HashMap::from([(hash(38), peers.clone())]));
+        assert!(within(own.light(&base)).await.is_some());
+    }
+    let mut statuses = Vec::new();
+    while let Some(next) = status(&mut watched).await {
+        statuses.push(next);
+    }
+    assert_eq!(statuses.len(), STATUSES + 1);
+    assert_eq!(statuses[0], TransactionStatus::Ready);
+    assert!(statuses[1..].iter().all(|next| *next == TransactionStatus::Broadcast(peers.clone())));
+    assert_eq!(ready(&own), [hash(37), hash(38)]);
+    drop((external, watched, announcements, own));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_limits_of_the_command_line_are_the_ones_the_pool_enforces() {
+    let node = Node::with(&["--pool-limit", "2", "--pool-kbytes", "1", "--tx-ban-seconds", "0"]);
+    let base = node.runtime_table(&[
+        (37, sdk::validity(10, &[], &[10])),
+        (38, sdk::validity(5, &[], &[20])),
+        (39, sdk::validity(1, &[], &[30])),
+        (40, sdk::validity(20, &[], &[40])),
+    ]);
+    let own = node.pool();
+    let theirs = node.sdk(sc_transaction_pool::Options {
+        ready: PoolLimit { count: 2, total_bytes: 1024 },
+        future: PoolLimit { count: 0, total_bytes: 102 },
+        reject_future_transactions: false,
+        ban_time: Duration::ZERO,
+    });
+    best(&own, base).await;
+    within(theirs.maintain(ChainEvent::NewBestBlock { hash: base, tree_route: None })).await;
+    for id in [37, 38, 39, 40] {
+        let expected = within(theirs.submit_one(
+            base,
+            TransactionSource::External,
+            development::extrinsic(id),
+        ))
+        .await
+        .map_err(|error| error.into_pool_error().unwrap());
+        assert_eq!(format!("{:?}", submit(&own, base, id).await), format!("{expected:?}"));
+    }
+    assert!(matches!(submit(&own, base, 39).await, Err(Error::ImmediatelyDropped)));
+    let expected: Vec<H256> = theirs.ready().map(|transaction| *transaction.hash()).collect();
+    assert_eq!(expected, [hash(40), hash(37)]);
+    assert_eq!(ready(&own), expected);
+    assert_eq!((own.status().ready, own.status().future), (2, 0));
+
+    let large = OpaqueExtrinsic::from_bytes(&vec![1_u8; 2000].encode()).unwrap();
+    let refused = within(own.submit_one(base, TransactionSource::External, large))
+        .await
+        .map_err(|error| error.into_pool_error().unwrap());
+    assert!(matches!(refused, Err(Error::ImmediatelyDropped)), "{refused:?}");
+
+    let local = development::extrinsic(41);
+    let expected = tokio::task::block_in_place(|| {
+        theirs.submit_local(base, local.clone()).unwrap_err().into_pool_error().unwrap()
+    });
+    let actual = own.submit_local(base, local).unwrap_err().into_pool_error().unwrap();
+    assert!(matches!(expected, Error::InvalidTransaction(InvalidTransaction::Call)));
+    assert!(matches!(actual, Error::InvalidTransaction(InvalidTransaction::Call)));
+
+    let remove = || -> TxInvalidityReportMap<H256> { [(hash(40), None)].into_iter().collect() };
+    assert_eq!(theirs.report_invalid(None, remove()).len(), 1);
+    assert_eq!(own.report_invalid(None, remove()).len(), 1);
+    best(&own, base).await;
+    let invalid = Error::InvalidTransaction(InvalidTransaction::Call);
+    assert_eq!(
+        format!("{:?}", submit(&own, base, 41).await),
+        format!("{:?}", Err::<H256, _>(invalid))
+    );
+    assert!(matches!(submit(&own, base, 41).await, Err(Error::TemporarilyBanned)));
+    let next = node.child(base);
+    best(&own, next).await;
+    assert!(matches!(
+        submit(&own, next, 41).await,
+        Err(Error::InvalidTransaction(InvalidTransaction::Call))
+    ));
+    drop((own, theirs));
+    node.shutdown().await;
+}

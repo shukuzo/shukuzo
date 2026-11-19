@@ -1,0 +1,131 @@
+//! TCP listeners of the node's servers.
+
+use core::net::SocketAddr;
+use core::time::Duration;
+use rustix::io::Errno;
+use std::io;
+use tokio::net::{TcpListener, TcpStream};
+
+/// The wait before accepting again after a failure of the listener itself, such as descriptor
+/// exhaustion, as axum's server waits.
+const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+
+/// The backlog mio's `TcpListener::bind` gives a listener, the standard library's
+/// (`mio` `net/tcp/listener.rs:85-93`).
+const BACKLOG: u32 = 128;
+
+/// Whether a listener may be left out when the host has no interface for its address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    /// The listener is left out as `None` where the address is unavailable.
+    Optional,
+    /// Every refusal is an error.
+    Required,
+}
+
+/// The `name` listener at `address`, bound as mio's `TcpListener::bind` binds one.
+///
+/// An IPv6 socket is bound to IPv6 alone: a dual-stack `[::]` holds its port on IPv4 too, so
+/// beside `0.0.0.0` at the same port its bind fails on Linux. An `Optional` address the host has no interface for
+/// is `None`, as sc-rpc-server leaves an optional endpoint out; every other refusal, an address in
+/// use among them, names the listener and its address. Called within a Tokio runtime.
+pub fn listen(
+    name: &str,
+    address: &SocketAddr,
+    presence: Presence,
+) -> io::Result<Option<TcpListener>> {
+    match bind(address) {
+        Ok(listener) => Ok(Some(listener)),
+        Err(error)
+            if presence == Presence::Optional
+                && (error.kind() == io::ErrorKind::AddrNotAvailable
+                    || error.raw_os_error() == Some(Errno::AFNOSUPPORT.raw_os_error())) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("bind the {name} listener at {address}: {error}"),
+        )),
+    }
+}
+
+fn bind(address: &SocketAddr) -> io::Result<TcpListener> {
+    let socket = match address {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => {
+            let socket = tokio::net::TcpSocket::new_v6()?;
+            rustix::net::sockopt::set_ipv6_v6only(&socket, true)?;
+            socket
+        }
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(*address)?;
+    socket.listen(BACKLOG)
+}
+
+/// The next connection on `listener`. A failure of one queued connection is skipped at once; any
+/// other failure, descriptor exhaustion among them, waits `ACCEPT_RETRY` and accepts again, so a
+/// server neither spins on a listener nor ends with it.
+pub(crate) async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    loop {
+        let waiting = match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(error) => retry(&error),
+        };
+        waiting.await;
+    }
+}
+
+/// Returns at once for the failure of one queued connection. A listener failure is logged and
+/// released before its retry waits.
+fn retry(error: &io::Error) -> impl Future<Output = ()> + use<> {
+    let wait = !queued_failure(error);
+    if wait {
+        let cause: &dyn core::error::Error = error;
+        tracing::debug!(error = cause, "accept failed");
+    }
+    async move {
+        if wait {
+            tokio::time::sleep(ACCEPT_RETRY).await;
+        }
+    }
+}
+
+/// Whether `error` is the failure of one queued connection rather than of the listener.
+fn queued_failure(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+    ) || queued_network_failure(error.raw_os_error().map(Errno::from_raw_os_error))
+}
+
+// reason: Linux accept reports queued-connection network and firewall failures on the listener.
+#[cfg(target_os = "linux")]
+fn queued_network_failure(errno: Option<Errno>) -> bool {
+    matches!(
+        errno,
+        Some(
+            Errno::PERM
+                | Errno::NETDOWN
+                | Errno::PROTO
+                | Errno::NOPROTOOPT
+                | Errno::HOSTDOWN
+                | Errno::NONET
+                | Errno::HOSTUNREACH
+                | Errno::OPNOTSUPP
+                | Errno::NETUNREACH
+        )
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn queued_network_failure(_errno: Option<Errno>) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests;

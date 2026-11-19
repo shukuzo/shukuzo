@@ -1,0 +1,295 @@
+use crate::cli::{Cli, pruning};
+use crate::rpc::{QueryStorage, StorageDiff, query_storage_module, storage_diff_module};
+use crate::service;
+use clap::CommandFactory as _;
+use core::assert_matches;
+use jsonrpsee::RpcModule;
+use sc_cli::SubstrateCli as _;
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
+use sc_rpc_api::DenyUnsafe;
+use sc_rpc_api::state::StateApiServer as _;
+use sc_rpc_spec_v2::archive::{Archive, ArchiveApiServer as _};
+use serde_json::{Value, json};
+use shukuzo_core::block::Block;
+use shukuzo_core::memory::Budget;
+use shukuzo_core::merkle::{Entry, MerkleValues, Row, StorageBytes};
+use shukuzo_store::Store;
+use shukuzo_test_support::{generated, history};
+use shukuzo_test_utils::wait;
+use sp_core::Pair as _;
+use sp_storage::well_known_keys::CODE;
+use sp_storage::{StateVersion, Storage};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use tokio::runtime::Handle;
+
+async fn events(module: &RpcModule<()>, request: &str) -> Vec<Value> {
+    let (_, mut notifications) = wait::completed(
+        "the storage diff subscription is accepted",
+        module.raw_json_request(request, 16),
+    )
+    .await
+    .unwrap();
+    let last = core::cell::RefCell::new(Value::Null);
+    wait::value(
+        "the storage diff subscription sends its done or error event",
+        shukuzo_test_utils::process::PROGRESS,
+        || format!("last event: {}", last.borrow()),
+        core::future::pending(),
+        async {
+            let mut events = Vec::new();
+            loop {
+                let notification = notifications
+                    .recv()
+                    .await
+                    .expect("storage diff subscription ended before its terminal event");
+                let event =
+                    serde_json::from_str::<Value>(&notification).unwrap()["params"]["result"]
+                        .clone();
+                let done =
+                    event["event"] == "storageDiffDone" || event["event"] == "storageDiffError";
+                let _ = last.replace(event.clone());
+                events.push(event);
+                if done {
+                    return events;
+                }
+            }
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let document = generated::document(&[(generated::genesis().hash(), 0)]);
+    let path = directory.path().join("chain.json");
+    std::fs::write(&path, &document).unwrap();
+    let matches = Cli::setup_command(Cli::command())
+        .try_get_matches_from([
+            "shukuzo",
+            "--chain",
+            path.to_str().unwrap(),
+            "--base-path",
+            directory.path().to_str().unwrap(),
+            "--sync=full",
+            "--state-pruning=all",
+            "--listen-addr=/ip4/127.0.0.1/tcp/0",
+            "--rpc-port=0",
+            "--no-prometheus",
+        ])
+        .unwrap();
+    let (cli, _) = crate::cli::parse(&matches).unwrap();
+    let config = crate::cli::configuration(&cli, Handle::current()).unwrap();
+    let (chain, genesis) =
+        service::chain(&config, &document, None, core::num::NonZeroU32::new(4096)).unwrap();
+    let crate::cli::Subcommand::Run(run) = &cli.command else {
+        panic!("service command");
+    };
+    let pruning = pruning::parse(&run.store_params, pruning::Existence::New);
+    let (store, _) =
+        service::open(&config, chain, pruning, crate::tests::pools(), &crate::tests::RANDOMNESS)
+            .unwrap();
+    let code = generated::code();
+    let merkle = [None, Some(1), Some(2)].map(|value| {
+        let mut rows = vec![Row {
+            entry: Entry::of(CODE).into_owned(),
+            value: StorageBytes::hashed(sp_crypto_hashing::blake2_256(&code).to_vec()),
+        }];
+        if let Some(value) = value {
+            rows.push(Row {
+                entry: Entry::of(b"k").into_owned(),
+                value: StorageBytes::inline(vec![value]),
+            });
+        }
+        MerkleValues::new(rows).unwrap()
+    });
+    let headers =
+        history::chain(0, generated::genesis().parent_hash, merkle.iter().map(MerkleValues::root));
+    assert_eq!(headers[0], generated::genesis());
+    let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
+    let source_directory = shukuzo_test_utils::directory::scratch();
+    let source = Store::open(
+        source_directory.path(),
+        Arc::clone(store.chain()),
+        Vec::new(),
+        Some(shukuzo_store::pruning::Pruning::default()),
+        shukuzo_store::Resources {
+            pools: crate::tests::pools(),
+            budgets: shukuzo_store::Budgets {
+                cache_bytes: 64 << 20,
+                open_files: service::OPEN_FILES,
+            },
+        },
+        None,
+        &crate::tests::RANDOMNESS,
+    )
+    .unwrap();
+    let first = source.authority_set().advance(&headers[..1], None).unwrap().unwrap();
+    {
+        let _import = source.import_lock().write();
+        let _ = source
+            .bootstrap(
+                [shukuzo_store::Row {
+                    child: None,
+                    key: CODE.to_vec(),
+                    value: StorageBytes::hashed(code.clone()),
+                }]
+                .into_iter()
+                .map(Ok),
+                &first,
+                None,
+            )
+            .unwrap();
+    }
+    source.close_all().unwrap();
+    store
+        .warp(&[shukuzo_store::finality::WarpSyncFragment {
+            header: headers[2].clone(),
+            justification: shukuzo_test_support::justification::justification(
+                &headers[2],
+                &[key],
+                1,
+                0,
+            ),
+        }])
+        .unwrap();
+    let mut operation = store.begin_operation().unwrap();
+    assert_eq!(
+        operation
+            .reset_storage(
+                Storage {
+                    top: BTreeMap::from([(CODE.to_vec(), code.clone()), (b"k".to_vec(), vec![2])]),
+                    children_default: HashMap::new(),
+                },
+                StateVersion::V1
+            )
+            .unwrap(),
+        headers[2].state_root
+    );
+    operation
+        .set_block_data(headers[2].clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    let _ = shukuzo_store::testing::record_ancestry(
+        &store,
+        headers[..2].iter().rev().map(|header| (header.clone(), Vec::new())).collect(),
+    )
+    .unwrap();
+    for kind in [
+        shukuzo_store::file::Kind::Chain(shukuzo_store::file::Chain::Merkle),
+        shukuzo_store::file::Kind::Storage(shukuzo_store::file::Storage::Snapshot(Entry::Main(
+            Entry::of(CODE).into_owned(),
+        ))),
+    ] {
+        let _ = shukuzo_store::close::testing::copy_test(
+            &source,
+            &store,
+            &kind,
+            0,
+            &Arc::new(Budget::new(32 << 20).unwrap()),
+        )
+        .unwrap();
+    }
+    let service::Service { task_manager, parts: service::Parts { client, .. } } =
+        service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
+    // Committed files do not validate their state; historical execution supplies the prefix.
+    // history_above_validated_is_unavailable exercises the joined-state transition path.
+    assert_matches!(
+        client.state_at(headers[0].hash()).unwrap_err(),
+        sp_blockchain::Error::UnknownBlock(_)
+    );
+    let last = client.state_at(headers[2].hash()).unwrap();
+    assert_matches!(
+        client.state_at(headers[1].hash()).unwrap_err(),
+        sp_blockchain::Error::UnknownBlock(_)
+    );
+    assert!(!shukuzo_store::testing::archive_history_complete(&store).unwrap());
+    drop(last);
+    let executor = task_manager.spawn_handle();
+    let mut replaced = storage_diff_module(StorageDiff {
+        client: Arc::clone(&client),
+        executor: executor.clone(),
+    })
+    .unwrap();
+    replaced
+        .merge(
+            query_storage_module(QueryStorage {
+                client: Arc::clone(&client),
+                store: Arc::clone(&store),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let _ = replaced.extensions_mut().insert(DenyUnsafe::No);
+    let mut sdk = Archive::<Store, Block, _>::new(
+        Arc::clone(&client),
+        Arc::clone(&store),
+        headers[0].hash(),
+        Arc::new(executor.clone()),
+    )
+    .into_rpc()
+    .remove_context();
+    sdk.merge(
+        sc_rpc::state::new_full::<Store, Block, _>(Arc::clone(&client), Arc::new(executor))
+            .0
+            .into_rpc(),
+    )
+    .unwrap();
+    let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+    // The public SDK endpoint owns the count; the backend owns exclusive continuation.
+    for (prefix, expected) in [
+        (json!("0x"), vec![json!(sp_core::storage::StorageKey(CODE.to_vec())), json!("0x6b")]),
+        (json!("0x6b"), vec![json!("0x6b")]),
+    ] {
+        let mut start = json!("0x");
+        for index in 0..=expected.len() {
+            let request = json!({"jsonrpc":"2.0", "id":1, "method":"state_getKeysPaged", "params":[prefix,1,start,headers[2].hash()]}).to_string();
+            let response =
+                wait::completed("the JSON-RPC request returns", sdk.raw_json_request(&request, 1))
+                    .await
+                    .unwrap()
+                    .0;
+            let response: Value = serde_json::from_str(&response).unwrap();
+            let page = response["result"].as_array().expect("SDK paged keys answer");
+            let wanted = expected.get(index).cloned().into_iter().collect::<Vec<_>>();
+            assert_eq!(*page, wanted, "SDK count/prefix/exclusive start across a page boundary");
+            if let Some(key) = page.last() {
+                start = key.clone();
+            }
+        }
+    }
+    for params in [
+        json!([headers[2].hash(), [{"key":"0x6b","returnType":"value"}], headers[0].hash()]),
+        json!([headers[0].hash(), [{"key":"0x6b","returnType":"value"}], headers[2].hash()]),
+    ] {
+        let request =
+            json!({"jsonrpc":"2.0","id":1,"method":"archive_v1_storageDiff","params":params})
+                .to_string();
+        let expected = events(&sdk, &request).await;
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0]["event"], "storageDiffError");
+        assert_eq!(events(&replaced, &request).await, expected);
+    }
+    for keys in [json!(["0x6b"]), json!([])] {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"state_queryStorage","params":[keys,headers[0].hash(),headers[2].hash()]}).to_string();
+        let actual =
+            wait::completed("the JSON-RPC request returns", replaced.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0;
+        let expected =
+            wait::completed("the JSON-RPC request returns", sdk.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0;
+        assert_eq!(actual, expected);
+        if keys.as_array().unwrap().is_empty() {
+            assert_eq!(serde_json::from_str::<Value>(&actual).unwrap()["result"], json!([]));
+        } else {
+            assert!(serde_json::from_str::<Value>(&actual).unwrap()["error"].is_object());
+        }
+    }
+    drop((replaced, sdk, client, store));
+    shukuzo_test_support::service::shutdown(task_manager).await;
+}

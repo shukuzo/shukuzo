@@ -9,12 +9,14 @@ members = [
     "crates/store",
     "crates/test-support",
     "crates/sql",
+    "crates/node",
 ]
 default-members = [
     "crates/core",
     "crates/executor",
     "crates/store",
     "crates/sql",
+    "crates/node",
 ]
 
 [workspace.package]

@@ -1,0 +1,2594 @@
+mod availability;
+
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::task::Poll;
+use core::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use jsonrpsee::RpcModule;
+use jsonrpsee::core::server::{ConnectionId, MethodCallback, MethodResponse, ResponsePayload};
+use jsonrpsee::types::{ErrorObjectOwned, Id, Params};
+use parity_scale_codec::Encode as _;
+use sc_client_api::StorageProvider as _;
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
+use sc_rpc::utils::Subscription;
+use sc_rpc_api::DenyUnsafe;
+use sc_rpc_api::chain::ChainApiServer as _;
+use sc_rpc_api::child_state::ChildStateApiServer as _;
+use sc_rpc_api::state::StateApiServer as _;
+use sc_rpc_spec_v2::archive::ArchiveApiServer as _;
+use shukuzo_test_support::spec;
+use shukuzo_test_utils::{allocations, wait};
+use sp_blockchain::HeaderBackend as _;
+use sp_core::{H160, U256};
+use sp_state_machine::Backend as _;
+use substrate_prometheus_endpoint::Registry;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::rpc::{
+    ArchiveCallParams, ArchiveStorageDiffEvent, STORAGE_QUERY_BUF, StorageDiffParams,
+    storage_diff_forward,
+};
+
+impl crate::rpc::RpcError {
+    /// The code of the error object the call answers with.
+    pub(crate) fn code(self) -> i32 {
+        ErrorObjectOwned::from(self).code()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_outer_receiver_releases_the_same_blocked_send() {
+    const ANSWER: Duration = Duration::from_secs(3);
+    let (accepted, mut sinks) = mpsc::channel(1);
+    let mut module = RpcModule::new(());
+    let _ = module
+        .register_subscription("sub", "event", "unsub", move |_, pending, _, _| {
+            let accepted = accepted.clone();
+            async move {
+                accepted.send(Subscription::from(pending.accept().await?)).await.unwrap();
+                Ok::<(), jsonrpsee::core::StringError>(())
+            }
+        })
+        .unwrap();
+    let (_, events) = wait::completed(
+        "the subscription request returns",
+        module.raw_json_request(r#"{"jsonrpc":"2.0","method":"sub","id":1}"#, 1),
+    )
+    .await
+    .unwrap();
+    let sink = wait::completed("the subscription sink is accepted", sinks.recv()).await.unwrap();
+    let (tx, rx) = mpsc::channel(STORAGE_QUERY_BUF);
+    let mut forward = tokio::spawn(storage_diff_forward(sink, rx));
+    let (blocked, pending) = oneshot::channel();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        futures::executor::block_on(async move {
+            for _ in 0..STORAGE_QUERY_BUF + 2 {
+                if tx.send(ArchiveStorageDiffEvent::StorageDiffDone).await.is_err() {
+                    return false;
+                }
+            }
+            let mut send = std::pin::pin!(tx.send(ArchiveStorageDiffEvent::StorageDiffDone));
+            let was_pending =
+                core::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx).is_pending())).await;
+            if !was_pending {
+                return false;
+            }
+            blocked.send(()).unwrap();
+            send.await.is_err()
+        })
+    });
+    let witnessed = tokio::time::timeout(ANSWER, pending).await;
+    let outer_full = events.len() == 1;
+    drop(events);
+    let joined = tokio::time::timeout(ANSWER, async {
+        futures::future::join(&mut worker, &mut forward).await
+    })
+    .await;
+    if joined.is_err() {
+        forward.abort();
+        if !forward.is_finished() {
+            drop(tokio::time::timeout(ANSWER, &mut forward).await.unwrap());
+        }
+        if !worker.is_finished() {
+            drop(tokio::time::timeout(ANSWER, &mut worker).await.unwrap());
+        }
+    }
+    assert!(matches!(witnessed, Ok(Ok(()))), "the nineteenth send never became pending");
+    assert!(outer_full, "the real outer consumer was not full");
+    let (worker, forward) = joined.expect("the owned forwarder and producer must both finish");
+    assert!(worker.unwrap(), "the same pending send must fail after outer close");
+    forward.unwrap();
+}
+
+fn memo_key(method: &str, arguments: &[u8]) -> crate::rpc::memo::Key {
+    memo_key_at(7, method, arguments)
+}
+
+fn memo_key_at(block: u8, method: &str, arguments: &[u8]) -> crate::rpc::memo::Key {
+    crate::rpc::memo::Key {
+        block: sp_core::H256::repeat_byte(block),
+        method: method.to_owned(),
+        arguments: arguments.to_vec(),
+    }
+}
+
+fn memo_answer(bytes: &[u8]) -> crate::rpc::memo::Answer {
+    crate::rpc::memo::Answer::Bytes(bytes.to_vec().into())
+}
+
+/// The JSON an answer writes to its response.
+fn rendered(answer: &crate::rpc::memo::Answer) -> String {
+    serde_json::to_string(answer).unwrap()
+}
+
+fn memo(bytes: usize) -> Arc<crate::rpc::memo::Memo> {
+    Arc::new(crate::rpc::memo::Memo::new(bytes, Arc::new(tokio::sync::Semaphore::new(4))))
+}
+
+/// Concurrent callers share one blocking execution and the already rendered answer.
+#[tokio::test]
+async fn runtime_call_memo_shares_execution() {
+    let memo = memo(1 << 20);
+    let (started, ready) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::sync_channel(1);
+    let first = {
+        let memo = Arc::clone(&memo);
+        tokio::spawn(async move {
+            wait::completed(
+                "the memoized runtime call returns",
+                memo.call(memo_key("Core_version", &[9]), None, move |_| {
+                    started.send(()).unwrap();
+                    wait::receive("the runtime call is released", &held).unwrap();
+                    Ok(memo_answer(&[1, 2, 3, 4]))
+                }),
+            )
+            .await
+        })
+    };
+    wait::completed("the runtime call starts", ready).await.unwrap();
+    let mut second = Box::pin(
+        memo.call(memo_key("Core_version", &[9]), None, |_| panic!("duplicate execution")),
+    );
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    release.send(()).unwrap();
+    let first = wait::completed("the first memo caller returns", first).await.unwrap().unwrap();
+    let second = wait::completed("the second memo caller returns", second).await.unwrap();
+    assert_eq!(rendered(&first), rendered(&second));
+}
+
+fn runtime_client()
+-> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_store::Store>, Arc<crate::service::Client>)
+{
+    let (directory, store, client, _) = runtime_client_at_fork();
+    (directory, store, client)
+}
+
+/// [`runtime_client`] with block 1, its chain's configured hard fork, which the store finalizes
+/// itself.
+pub(crate) fn runtime_client_at_fork() -> (
+    shukuzo_test_utils::directory::Scratch,
+    Arc<shukuzo_store::Store>,
+    Arc<crate::service::Client>,
+    shukuzo_store::finality::Finalized,
+) {
+    let (_directory, store, finalized) = crate::tests::closing_store();
+    let next = shukuzo_test_support::history::child(
+        store.chain().genesis(),
+        store.chain().genesis().state_root,
+    );
+    let forks = [spec::small_genesis(), spec::fork(1, (next.hash(), 1))];
+    let (_, storage) = shukuzo_store::chain::Request::new(
+        &spec::small(&forks),
+        &crate::tests::executor(),
+        core::num::NonZeroU32::new(32),
+    )
+    .unwrap();
+    let executor = store.chain().executor().clone();
+    let genesis = sc_service::GenesisBlockBuilder::new_with_storage(
+        storage,
+        false,
+        Arc::clone(&store),
+        executor.clone(),
+    )
+    .unwrap();
+    let client = Arc::new(
+        sc_service::client::new_with_backend(
+            Arc::clone(&store),
+            executor,
+            genesis,
+            Box::new(sp_core::testing::TaskExecutor::new()),
+            None,
+            None,
+            sc_service::ClientConfig { no_genesis: true, ..Default::default() },
+        )
+        .unwrap(),
+    );
+    (_directory, store, client, finalized)
+}
+
+#[tokio::test]
+async fn runtime_call_memo_matches_sdk_state_call() {
+    let (_directory, store, client) = runtime_client();
+    let mut sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
+        Arc::clone(&client),
+        Arc::new(sp_core::testing::TaskExecutor::new()),
+    )
+    .0
+    .into_rpc()
+    .remove_context();
+    let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+    let mut memo = crate::rpc::state_metadata_module(crate::rpc::RuntimeCalls {
+        client,
+        memo: memo(1 << 20),
+        store: Arc::clone(&store),
+    })
+    .unwrap();
+    let _ = memo.extensions_mut().insert(DenyUnsafe::No);
+    for method in ["Core_version", "Metadata_metadata_versions"] {
+        let request = serde_json::json!({
+            "jsonrpc":"2.0", "id":1, "method":"state_call",
+            "params":[method, "0x", store.chain().genesis_hash()]
+        })
+        .to_string();
+        let expected =
+            wait::completed("the JSON-RPC request returns", sdk.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0;
+        for _ in 0..2 {
+            let actual =
+                wait::completed("the JSON-RPC request returns", memo.raw_json_request(&request, 1))
+                    .await
+                    .unwrap()
+                    .0;
+            assert_eq!(actual.as_bytes(), expected.as_bytes());
+        }
+    }
+}
+
+/// The same `state_call` at one finalized block, sent twice through the served method, executes
+/// the runtime once: the second is answered by the memo, as both name the block by its hash.
+#[tokio::test]
+async fn state_call_repeated_at_a_block_executes_once() {
+    let (_directory, store, client) = runtime_client();
+    let calls = crate::rpc::RuntimeCalls { client, memo: memo(1 << 20), store: Arc::clone(&store) };
+    let executions = Arc::clone(calls.memo.executions());
+    let served = crate::rpc::state_metadata_module(calls).unwrap();
+    let request = serde_json::json!({
+        "jsonrpc":"2.0", "id":1, "method":"state_call",
+        "params":["Core_version", "0x", store.chain().genesis_hash()]
+    })
+    .to_string();
+    let first =
+        wait::completed("the JSON-RPC request returns", served.raw_json_request(&request, 1))
+            .await
+            .unwrap()
+            .0;
+    let second =
+        wait::completed("the JSON-RPC request returns", served.raw_json_request(&request, 1))
+            .await
+            .unwrap()
+            .0;
+    assert_eq!(first, second);
+    assert!(first.contains("\"result\":\"0x"), "{first}");
+    assert_eq!(executions.load(Ordering::Relaxed), 1);
+}
+
+/// `count` bytes of records, each `random` bytes of a xorshift sequence seeded by `seed` then
+/// `zeros` zero bytes: a runtime answer's account ids and its little-endian amounts' high bytes.
+fn records(seed: u64, count: usize, random: usize, zeros: usize) -> Vec<u8> {
+    let mut state = seed;
+    let mut bytes = Vec::with_capacity(count);
+    while bytes.len() < count {
+        for _ in 0..random {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            bytes.push(state as u8);
+        }
+        bytes.extend(core::iter::repeat_n(0, zeros));
+    }
+    bytes.truncate(count);
+    bytes
+}
+
+/// These twelve answers total 83 MB. The raw memo keeps the most recent nine under 64 MiB;
+/// its hits share their execution's bytes, and the other three execute again without refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memo_keeps_nine_of_twelve_large_answers_within_its_bound() {
+    let pool = Arc::new(tokio::sync::Semaphore::new(4));
+    let memo =
+        Arc::new(crate::rpc::memo::Memo::new(crate::rpc::memo::CALL_MEMO_BYTES, Arc::clone(&pool)));
+    let answers: Vec<_> = (0..6_u8)
+        .flat_map(|block| {
+            [
+                (block, "metagraphs", records(u64::from(block) + 1, 5_970_000, 8, 24)),
+                (block, "delegates", records(u64::from(block) + 7, 7_880_000, 32, 12)),
+            ]
+        })
+        .collect();
+    for (block, method, bytes) in &answers {
+        let bytes = bytes.clone();
+        let _ = wait::completed(
+            "the memoized runtime call returns",
+            memo.call(memo_key_at(*block, method, &[]), None, move |_| Ok(memo_answer(&bytes))),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(memo.executions().load(Ordering::Relaxed), 12);
+    let held = wait::completed(
+        "the query acquires its pool permit",
+        Arc::clone(&pool).acquire_many_owned(4),
+    )
+    .await
+    .unwrap();
+    for (block, method, bytes) in &answers[3..] {
+        let hit = wait::completed(
+            "the memoized runtime call returns",
+            memo.call(memo_key_at(*block, method, &[]), None, |_| {
+                panic!("a kept answer executed again")
+            }),
+        )
+        .await
+        .unwrap();
+        let crate::rpc::memo::Answer::Bytes(hit) = hit else {
+            panic!("a runtime answer is its bytes")
+        };
+        assert_eq!(&hit[..], &bytes[..]);
+    }
+    drop(held);
+    assert_eq!(memo.executions().load(Ordering::Relaxed), 12);
+    for (block, method, bytes) in &answers[..3] {
+        let source = bytes.clone();
+        let answer = wait::completed(
+            "the evicted runtime answer is recomputed",
+            memo.call(memo_key_at(*block, method, &[]), None, move |_| Ok(memo_answer(&source))),
+        )
+        .await
+        .unwrap();
+        let crate::rpc::memo::Answer::Bytes(answer) = answer else {
+            panic!("a runtime answer is its bytes")
+        };
+        assert_eq!(&answer[..], &bytes[..]);
+    }
+    assert_eq!(memo.executions().load(Ordering::Relaxed), 15);
+    assert!(memo.resident_bytes() <= crate::rpc::memo::CALL_MEMO_BYTES);
+}
+
+/// Finalizes the child of `parent` writing nothing, as GRANDPA finalizes a block within its
+/// justification period, and drains the generation its commit froze.
+fn finalized_child(
+    store: &shukuzo_store::Store,
+    parent: &shukuzo_core::block::Header,
+) -> shukuzo_core::block::Header {
+    let header = shukuzo_test_support::history::child(parent, parent.state_root);
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
+    operation.update_storage(Vec::new(), Vec::new()).unwrap();
+    operation
+        .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    while store.close().unwrap().is_some() {}
+    header
+}
+
+/// The memo answers by block hash with no State: once a removal records a first kept block above
+/// a block whose answer it keeps, the same call refuses there with the error a fresh State gives,
+/// while a call at a kept block still takes its kept answer.
+#[tokio::test]
+async fn runtime_call_memo_refuses_below_the_kept_history() {
+    let (_directory, store, client, below) = runtime_client_at_fork();
+    crate::tests::closing_commit(&store, &below).unwrap();
+    while store.close().unwrap().is_some() {}
+    let below = below.header().clone();
+    let kept = finalized_child(&store, &below);
+    let calls = crate::rpc::RuntimeCalls {
+        client: Arc::clone(&client),
+        memo: memo(1 << 20),
+        store: Arc::clone(&store),
+    };
+    let extensions = jsonrpsee::Extensions::new();
+    let (executor, served) = (&calls, &extensions);
+    let call = |block: &shukuzo_core::block::Header| {
+        let hash = block.hash();
+        async move {
+            executor
+                .execute(served, "Core_version".to_owned(), sp_core::Bytes(Vec::new()), Some(&hash))
+                .await
+        }
+    };
+    let _ = wait::completed("the runtime call returns", call(&below)).await.unwrap();
+    let answer = wait::completed("the runtime call returns", call(&kept)).await.unwrap();
+    assert_eq!(calls.memo.executions().load(Ordering::Relaxed), 2);
+    store.record_first_kept_test(kept.number).unwrap();
+    let refused = format!("no history is kept at block {}", below.number);
+    let Err(fresh) = client.state_at(below.hash()) else {
+        panic!("a State below the first kept block refuses")
+    };
+    assert!(fresh.to_string().contains(&refused), "{fresh}");
+    let Err(crate::rpc::memo::Failure::Execution(error)) =
+        wait::completed("the runtime call returns", call(&below)).await
+    else {
+        panic!("a kept answer below the first kept block refuses")
+    };
+    assert!(error.to_string().contains(&refused), "{error}");
+    assert_eq!(
+        rendered(&wait::completed("the runtime call returns", call(&kept)).await.unwrap()),
+        rendered(&answer)
+    );
+    assert_eq!(calls.memo.executions().load(Ordering::Relaxed), 2);
+}
+
+/// An answer kept at a block that is then reverted is not answered again: the repeated call
+/// refuses as a fresh call there does, because a call first holds its block's state.
+#[tokio::test]
+async fn runtime_call_memo_refuses_a_reverted_block() {
+    let (_directory, store, client) = runtime_client();
+    let parent = store.chain().genesis().clone();
+    // reason: block 1 of the chain's configured hard fork would be crossed as it is imported,
+    // so the reverted block is another child of genesis.
+    let mut header = shukuzo_test_support::history::child(&parent, parent.state_root);
+    header.digest.push(sp_runtime::DigestItem::Other(b"held".to_vec()));
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
+    operation.update_storage(Vec::new(), Vec::new()).unwrap();
+    operation
+        .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    let calls = crate::rpc::RuntimeCalls {
+        client: Arc::clone(&client),
+        memo: memo(1 << 20),
+        store: Arc::clone(&store),
+    };
+    let extensions = jsonrpsee::Extensions::new();
+    let hash = header.hash();
+    let call = || {
+        calls.execute(
+            &extensions,
+            "Core_version".to_owned(),
+            sp_core::Bytes(Vec::new()),
+            Some(&hash),
+        )
+    };
+    let _ = wait::completed("the runtime call returns", call()).await.unwrap();
+    assert_eq!(store.revert(1, false).unwrap().0, 1);
+    let Err(fresh) = client.state_at(header.hash()) else {
+        panic!("a reverted block has no state")
+    };
+    let Err(crate::rpc::memo::Failure::Execution(error)) =
+        wait::completed("the runtime call returns", call()).await
+    else {
+        panic!("a kept answer at a reverted block refuses")
+    };
+    assert_eq!(error.to_string(), {
+        match client.expect_block_number_from_id(&sp_runtime::generic::BlockId::Hash(header.hash()))
+        {
+            Ok(_) => fresh.to_string(),
+            Err(unknown) => unknown.to_string(),
+        }
+    });
+    assert_eq!(calls.memo.executions().load(Ordering::Relaxed), 1);
+}
+
+/// Oversize answers execute successfully, while kept key, answer and map bytes stay bounded.
+#[tokio::test]
+async fn runtime_call_memo_is_bounded() {
+    let memo = memo(8192);
+    for method in ["one", "two", "three"] {
+        let _ = wait::completed(
+            "the memoized runtime call returns",
+            memo.call(memo_key(method, &[]), None, |_| Ok(memo_answer(&records(3, 1500, 1, 0)))),
+        )
+        .await
+        .unwrap();
+        assert!(memo.resident_bytes() <= 8192);
+    }
+    for _ in 0..2 {
+        let _ = wait::completed(
+            "the memoized runtime call returns",
+            memo.call(memo_key("oversize", &[]), None, |_| {
+                Ok(memo_answer(&records(3, 8192, 1, 0)))
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(memo.resident_bytes() <= 8192);
+    }
+}
+
+#[test]
+fn memo_hits_refuse_oversized_answers_without_copying() {
+    shukuzo_test_utils::process::alone(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                const MAX_RESPONSE_BYTES: usize = 1 << 20;
+                let (_directory, store, client) = runtime_client();
+                let block = store.chain().genesis_hash();
+                let pool = Arc::new(tokio::sync::Semaphore::new(1));
+                let memo = Arc::new(crate::rpc::memo::Memo::new(
+                    crate::rpc::memo::CALL_MEMO_BYTES,
+                    Arc::clone(&pool),
+                ));
+                drop(
+                    memo.call(crate::rpc::memo::Key {
+                            block,
+                            method: "large".to_owned(),
+                            arguments: Vec::new(),
+                        },
+                        None,
+                        |_| Ok(crate::rpc::memo::Answer::Bytes(vec![7; 8 * MAX_RESPONSE_BYTES].into())),
+                    )
+                    .await
+                    .unwrap(),
+                );
+                assert!(memo.resident_bytes() >= 8 * MAX_RESPONSE_BYTES);
+                assert!(memo.resident_bytes() <= crate::rpc::memo::CALL_MEMO_BYTES);
+                let module = crate::rpc::state_metadata_module(crate::rpc::RuntimeCalls {
+                    client,
+                    memo: Arc::clone(&memo),
+                    store: Arc::clone(&store),
+                })
+                .unwrap();
+                let mut config = crate::rpc::server::tests::configuration();
+                config.max_response_size = 1;
+                let runtime = tokio::runtime::Handle::current();
+                let (server, _methods) = crate::rpc::server::start(
+                    &Arc::downgrade(&store),
+                    crate::rpc::server::bind(&config, &runtime).unwrap(),
+                    None,
+                    &runtime,
+                    crate::rpc::answer::memo(module, &["state_call"]),
+                    Vec::new(),
+                    None,
+                    Arc::clone(&pool),
+                    1,
+                    crate::sockets::FIRST_REQUEST,
+                )
+                .unwrap();
+                let address = server.listen_addrs()[0];
+                let host = address.to_string();
+                let request = bytes::Bytes::from(
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": 1, "method": "state_call",
+                        "params": ["large", "0x", block]
+                    })
+                    .to_string(),
+                );
+                let read = async || {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        crate::rpc::server::tests::http(
+                            address,
+                            http::Method::POST,
+                            "/",
+                            &host,
+                            request.clone(),
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                };
+                let held = Arc::clone(&pool).acquire_owned().await.unwrap();
+                let first = read().await;
+                let first: serde_json::Value = serde_json::from_slice(first.body()).unwrap();
+                assert_eq!(
+                    first["error"]["code"],
+                    jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE
+                );
+                let before = allocations::process().unwrap();
+                let response = read().await;
+                let allocated = allocations::process().unwrap().since(before).bytes;
+                let response: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+                drop(held);
+                let stopped = server.handle().clone();
+                drop(server);
+                tokio::time::timeout(Duration::from_secs(3), stopped.stopped()).await.unwrap();
+                assert_eq!(
+                    response["error"]["code"],
+                    jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE
+                );
+                assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+                assert!(
+                    allocated <= (4 * MAX_RESPONSE_BYTES) as u64,
+                    "a refused hit allocated {allocated} bytes for an answer beyond {MAX_RESPONSE_BYTES}"
+                );
+            });
+    });
+}
+
+/// Stops the current-block runtime read between its state capture and memo lookup.
+#[derive(Default)]
+pub(crate) struct MemoGate {
+    pub reached: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
+pub(crate) fn before_block_memo<'extensions>(
+    extensions: &'extensions jsonrpsee::Extensions,
+    method: &str,
+) -> Option<&'extensions tokio::sync::Notify> {
+    if method == "EthereumRuntimeRPCApi_current_block"
+        && let Some(gate) = extensions.get::<Arc<MemoGate>>()
+        && extensions.get::<crate::rpc::concurrency::Connection>().is_none()
+    {
+        gate.reached.notify_one();
+        return Some(&gate.resume);
+    }
+    None
+}
+
+pub(crate) fn clock() -> std::time::Instant {
+    tokio::time::Instant::now().into_std()
+}
+
+pub(crate) fn simulation(
+    calls: crate::rpc::RuntimeCalls,
+    serving: Arc<tokio::sync::Semaphore>,
+    input: Arc<shukuzo_core::memory::Budget>,
+) -> Arc<crate::rpc::eth::simulation::Simulation> {
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let (transactions, worker) = crate::service::TransactionPool::new(
+        Arc::clone(&calls.client),
+        Arc::clone(&calls.store),
+        Arc::new(tasks.spawn_handle()),
+        None,
+        crate::pool::Limits::new(None).unwrap(),
+        sc_service::Role::Full,
+    )
+    .unwrap();
+    let _worker = tokio::spawn(async move {
+        let _tasks_guard = tasks;
+        worker.run().await;
+    });
+    Arc::new(crate::rpc::eth::simulation::Simulation {
+        calls,
+        pool: Arc::new(transactions),
+        serving,
+        input,
+        timestamp: || {
+            sp_timestamp::InherentDataProvider::from_system_time().timestamp().as_millis()
+        },
+    })
+}
+
+#[tokio::test]
+async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
+    const MAX_RESPONSE_BYTES: usize = 1 << 20;
+    let (_directory, store, client) = runtime_client();
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let memo = Arc::new(crate::rpc::memo::Memo::new(MAX_RESPONSE_BYTES, Arc::clone(&pool)));
+    let account = H160::zero();
+    let key = crate::rpc::memo::Key {
+        block: store.chain().genesis_hash(),
+        method: "EthereumRuntimeRPCApi_account_basic".to_owned(),
+        arguments: account.encode(),
+    };
+    let _ = memo
+        .call(key, None, |_| Ok(memo_answer(&(U256::zero(), U256::zero()).encode())))
+        .await
+        .unwrap();
+    let peer = shukuzo_test_support::network::unbound_peer(&store.chain().genesis_hash());
+    let (sender, _commands) = sc_utils::mpsc::tracing_unbounded("ethereum-sync", 1);
+    let sync = Arc::new(sc_network_sync::SyncingService::new(
+        sender,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let mut config = crate::rpc::server::tests::configuration();
+    config.max_request_size = 1;
+    config.max_response_size = 1;
+    let runtime = tokio::runtime::Handle::current();
+    let bound = crate::rpc::server::bind(&config, &runtime).unwrap();
+    let module = crate::rpc::eth::module(
+        &simulation(
+            crate::rpc::RuntimeCalls { client, memo: Arc::clone(&memo), store: Arc::clone(&store) },
+            Arc::clone(&pool),
+            Arc::clone(bound.input()),
+        ),
+        Arc::clone(peer.network()),
+        sync,
+        "Shukuzo/1".into(),
+        clock,
+    )
+    .unwrap();
+    let (server, methods) = crate::rpc::server::start(
+        &Arc::downgrade(&store),
+        bound,
+        None,
+        &runtime,
+        module,
+        Vec::new(),
+        None,
+        pool,
+        1,
+        crate::sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let id = "a".repeat(MAX_RESPONSE_BYTES - 128);
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": id, "method": "eth_getBalance",
+        "params": [account, "latest"]
+    })
+    .to_string();
+    let expected = MethodResponse::response(
+        Id::Str(id.into()),
+        ResponsePayload::success(U256::zero()),
+        MAX_RESPONSE_BYTES,
+    );
+    assert_eq!(request.len(), 1_048_564);
+    assert!(expected.is_success());
+    assert_eq!(expected.as_result().len(), 1_048_488);
+    let address = server.listen_addrs()[0];
+    let answer = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::rpc::server::tests::http(
+            address,
+            http::Method::POST,
+            "/",
+            &address.to_string(),
+            bytes::Bytes::from(request),
+        ),
+    )
+    .await
+    .unwrap();
+    let stopped = server.handle().clone();
+    drop((server, methods));
+    tokio::time::timeout(Duration::from_secs(3), stopped.stopped()).await.unwrap();
+    let decoded: serde_json::Value = serde_json::from_slice(answer.body()).unwrap();
+    assert!(
+        answer.body().as_ref() == expected.as_result().as_bytes(),
+        "a valid balance response was refused: {}",
+        decoded["error"]
+    );
+    assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+}
+
+/// One map can keep the largest measured wire answer without a per-shard capacity loss.
+#[tokio::test]
+async fn memo_keeps_10mb_delegates_answer() {
+    let memo = memo(crate::rpc::memo::CALL_MEMO_BYTES);
+    let first = wait::completed(
+        "the memoized runtime call returns",
+        memo.call(memo_key("get_delegates", &[]), None, |_| Ok(memo_answer(&vec![3; 5_450_000]))),
+    )
+    .await
+    .unwrap();
+    let hit = wait::completed(
+        "the memoized runtime call returns",
+        memo.call(memo_key("get_delegates", &[]), None, |_| panic!("large cached answer missed")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rendered(&first), rendered(&hit));
+    assert!(memo.resident_bytes() <= crate::rpc::memo::CALL_MEMO_BYTES);
+}
+
+/// Dropping a producer queued before work lets one waiter take over with no leaked permit.
+#[tokio::test]
+async fn memo_abandoned_before_start_retries_once() {
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let occupied =
+        wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
+            .await
+            .unwrap();
+    let memo = Arc::new(crate::rpc::memo::Memo::new(8192, Arc::clone(&pool)));
+    let mut first =
+        Box::pin(memo.call(memo_key("call", &[]), None, |_| panic!("abandoned work started")));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    let mut second = Box::pin(memo.call(memo_key("call", &[]), None, |_| Ok(memo_answer(&[1]))));
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    drop(first);
+    drop(occupied);
+    assert_eq!(
+        rendered(&wait::completed("the second memo caller returns", second).await.unwrap()),
+        "\"0x01\""
+    );
+    assert_eq!(pool.available_permits(), 1);
+}
+
+fn assert_runtime_panic(error: tokio::task::JoinError) {
+    assert!(error.is_panic(), "the memo caller did not panic: {error}");
+    let Ok(runtime) = error.into_panic().downcast::<Arc<tokio::task::JoinError>>() else {
+        panic!("the memo caller did not propagate the runtime task's panic payload");
+    };
+    assert!(runtime.is_panic(), "the runtime task did not panic: {runtime}");
+    assert!(
+        runtime.to_string().contains("runtime task panic"),
+        "the memo caller propagated another panic: {runtime}"
+    );
+}
+
+/// The caller's deadline is a test failure, so it cannot stand in for the executor's panic.
+#[tokio::test]
+async fn memo_runtime_panic_check_rejects_a_wait_deadline() {
+    let caller = tokio::spawn(async {
+        wait::value(
+            "the memoized runtime call returns",
+            Duration::ZERO,
+            || "the runtime call is still pending".to_owned(),
+            core::future::pending(),
+            core::future::pending::<()>(),
+        )
+        .await
+    });
+    let error = wait::completed("the timed-out memo caller ends", caller).await.unwrap_err();
+    let rejected = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        assert_runtime_panic(error);
+    }));
+    assert!(rejected.is_err(), "a caller deadline satisfied the runtime-panic assertion");
+}
+
+/// A panic after work starts is shared with current waiters rather than executed twice.
+#[tokio::test]
+async fn memo_started_panic_shared_once() {
+    let memo = memo(8192);
+    let (started, ready) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::sync_channel(1);
+    let first = {
+        let memo = Arc::clone(&memo);
+        tokio::spawn(async move {
+            wait::completed(
+                "the memoized runtime call returns",
+                memo.call(memo_key("panic", &[]), None, move |_| {
+                    started.send(()).unwrap();
+                    wait::receive("the runtime call is released", &held).unwrap();
+                    panic!("runtime task panic")
+                }),
+            )
+            .await
+        })
+    };
+    wait::completed("the runtime call starts", ready).await.unwrap();
+    let other = Arc::clone(&memo);
+    let mut second = Box::pin(async move {
+        wait::completed(
+            "the memoized runtime call returns",
+            other.call(memo_key("panic", &[]), None, |_| panic!("duplicate execution")),
+        )
+        .await
+    });
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    let second = tokio::spawn(second);
+    release.send(()).unwrap();
+    assert_runtime_panic(
+        wait::completed("the first memo caller returns", first).await.unwrap_err(),
+    );
+    assert_runtime_panic(
+        wait::completed("the second memo caller returns", second).await.unwrap_err(),
+    );
+}
+
+/// A hot answer survives insertion after a cold answer fills the other cache entry.
+#[tokio::test]
+async fn memo_lru_survives_churn() {
+    let memo = memo(8192);
+    for method in ["hot", "cold"] {
+        let _ = wait::completed(
+            "the memoized runtime call returns",
+            memo.call(memo_key(method, &[]), None, |_| Ok(memo_answer(&records(7, 3000, 1, 0)))),
+        )
+        .await
+        .unwrap();
+    }
+    let _ = wait::completed(
+        "the memoized runtime call returns",
+        memo.call(memo_key("hot", &[]), None, |_| panic!("hot answer missed")),
+    )
+    .await
+    .unwrap();
+    let _ = wait::completed(
+        "the memoized runtime call returns",
+        memo.call(memo_key("new", &[]), None, |_| Ok(memo_answer(&records(7, 3000, 1, 0)))),
+    )
+    .await
+    .unwrap();
+    let _ = wait::completed(
+        "the memoized runtime call returns",
+        memo.call(memo_key("hot", &[]), None, |_| panic!("FIFO evicted the hot answer")),
+    )
+    .await
+    .unwrap();
+}
+
+/// The memo's gauge reads the payload its eviction counts at each gather: per answer the key's
+/// size and owned bytes, the answer and its shared owner, through
+/// insertion and the eviction of the least recently used answer; a dropped memo reports nothing.
+#[tokio::test]
+async fn memo_occupancy_follows_insertion_and_eviction() {
+    let registry = Registry::new();
+    let memo = memo(8192);
+    crate::rpc::memo::occupancy(&registry, &memo).unwrap();
+    let gathered = |registry: &Registry| -> Vec<(String, u64)> {
+        registry
+            .gather()
+            .iter()
+            .flat_map(|family| {
+                family.get_metric().iter().map(|metric| {
+                    let labels: Vec<_> = metric
+                        .get_label()
+                        .iter()
+                        .map(|label| format!("{}={}", label.get_name(), label.get_value()))
+                        .collect();
+                    (
+                        format!("{}{{{}}}", family.get_name(), labels.join(",")),
+                        metric.get_gauge().get_value() as u64,
+                    )
+                })
+            })
+            .collect()
+    };
+    let series = |bytes| vec![("shukuzo_cache_bytes{cache=call_memo}".to_owned(), bytes)];
+    assert_eq!(gathered(&registry), series(0));
+    // reason: 8192 bytes hold two raw answers, their keys, owners and map.
+    let answer = |method: &str| {
+        (size_of::<crate::rpc::memo::Key>()
+            + method.len()
+            + 3000
+            + size_of::<bytes::Bytes>()
+            + 10 * size_of::<usize>()) as u64
+    };
+    for method in ["hot", "cold"] {
+        let _ = wait::completed(
+            "the memoized runtime call returns",
+            memo.call(memo_key(method, &[]), None, |_| Ok(memo_answer(&records(7, 3000, 1, 0)))),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(gathered(&registry), series(answer("hot") + answer("cold")));
+    let _ = wait::completed(
+        "the memoized runtime call returns",
+        memo.call(memo_key("hot", &[]), None, |_| panic!("hot answer missed")),
+    )
+    .await
+    .unwrap();
+    let _ = wait::completed(
+        "the memoized runtime call returns",
+        memo.call(memo_key("new", &[]), None, |_| Ok(memo_answer(&records(7, 3000, 1, 0)))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gathered(&registry), series(answer("hot") + answer("new")));
+    drop(memo);
+    assert_eq!(gathered(&registry), Vec::new());
+}
+
+/// The production replacement shares state/archive keys and refuses busy outside MethodResult.
+#[tokio::test(start_paused = true)]
+async fn memo_cross_rpc_single_flight() {
+    let (_directory, store, client) = runtime_client();
+    assert!(shukuzo_store::testing::archive_history_complete(&store).unwrap());
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let memo = Arc::new(crate::rpc::memo::Memo::new(64 << 20, Arc::clone(&pool)));
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let sdk =
+        sc_rpc_spec_v2::archive::Archive::<shukuzo_store::Store, shukuzo_core::block::Block, _>::new(
+            Arc::clone(&client),
+            Arc::clone(&store),
+            store.chain().genesis_hash(),
+            Arc::new(sp_core::testing::TaskExecutor::new()),
+        )
+        .into_rpc()
+        .remove_context();
+    let served =
+        crate::rpc::replaced(sdk.clone(), &client, &store, tasks.spawn_handle(), Arc::clone(&memo))
+            .unwrap();
+    let hash = store.chain().genesis_hash();
+    let state = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"state_call", "params":["Core_version", "0x", hash]}).to_string();
+    let archive = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"archive_v1_call", "params":[hash,"Core_version","0x"]}).to_string();
+    let held =
+        wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
+            .await
+            .unwrap();
+    let mut state_miss = Box::pin(served.raw_json_request(&state, 1));
+    let mut archive_miss = Box::pin(served.raw_json_request(&archive, 1));
+    assert!(futures::poll!(state_miss.as_mut()).is_pending());
+    assert!(futures::poll!(archive_miss.as_mut()).is_pending());
+    assert_eq!(memo.executions().load(Ordering::Relaxed), 0);
+    drop(held);
+    let (state_result, archive_result) = wait::completed(
+        "both runtime call requests return",
+        futures::future::join(state_miss, archive_miss),
+    )
+    .await;
+    let state: serde_json::Value = serde_json::from_str(&state_result.unwrap().0).unwrap();
+    let archive: serde_json::Value = serde_json::from_str(&archive_result.unwrap().0).unwrap();
+    assert_eq!(archive["result"]["value"], state["result"]);
+    assert_eq!(
+        memo.executions().load(Ordering::Relaxed),
+        1,
+        "concurrent cross-RPC misses must execute once"
+    );
+    assert!(state.get("result").is_some(), "{state}");
+    let held =
+        wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
+            .await
+            .unwrap();
+    for params in [
+        serde_json::json!([hash, "Core_version", ""]),
+        serde_json::json!({"hash":hash,"function":"Core_version","call_parameters":""}),
+    ] {
+        let request =
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"archive_v1_call","params":params})
+                .to_string();
+        let expected =
+            wait::completed("the JSON-RPC request returns", sdk.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0;
+        let actual =
+            wait::completed("the JSON-RPC request returns", served.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0;
+        assert_eq!(actual, expected);
+    }
+    let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"archive_v1_call","params":[hash,"missing_method","0x"]}).to_string();
+    let busy: serde_json::Value = serde_json::from_str(
+        &wait::completed("the JSON-RPC request returns", served.raw_json_request(&request, 1))
+            .await
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(busy["error"]["code"], -32009);
+    assert!(busy.get("result").is_none());
+    drop(held);
+    for params in [
+        serde_json::json!([hash, "missing_method", "0x"]),
+        serde_json::json!([hash, "Core_version", "invalid hex"]),
+    ] {
+        let request =
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"archive_v1_call","params":params})
+                .to_string();
+        assert_eq!(
+            wait::completed("the JSON-RPC request returns", served.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0,
+            wait::completed("the JSON-RPC request returns", sdk.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0
+        );
+    }
+    drop(served);
+    drop(sdk);
+    drop(tasks);
+}
+
+/// A dropped producer still queued in Tokio's blocking pool is replaced before execution starts.
+#[test]
+fn memo_abandoned_in_blocking_queue_retries_once() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (started, ready) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        let occupied = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            wait::receive("the runtime call is released", &held).unwrap();
+        });
+        wait::completed("the runtime call starts", ready).await.unwrap();
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let memo = Arc::new(crate::rpc::memo::Memo::new(8192, Arc::clone(&pool)));
+        let mut first =
+            Box::pin(memo.call(memo_key("queued", &[]), None, |_| {
+                panic!("abandoned queued producer executed")
+            }));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let mut second =
+            Box::pin(memo.call(memo_key("queued", &[]), None, |_| Ok(memo_answer(&[7]))));
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        drop(first);
+        release.send(()).unwrap();
+        wait::completed("the occupied blocking worker stops", occupied).await.unwrap();
+        assert_eq!(
+            rendered(&wait::completed("the second memo caller returns", second).await.unwrap()),
+            "\"0x07\""
+        );
+        assert_eq!(pool.available_permits(), 1);
+    });
+}
+
+/// Cancelling the original caller after execution starts preserves its answer for current waiters.
+#[tokio::test]
+async fn memo_started_work_survives_caller_drop() {
+    let memo = memo(8192);
+    let (started, ready) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::sync_channel(1);
+    let first = {
+        let memo = Arc::clone(&memo);
+        tokio::spawn(async move {
+            wait::completed(
+                "the memoized runtime call returns",
+                memo.call(memo_key("detached", &[]), None, move |_| {
+                    started.send(()).unwrap();
+                    wait::receive("the runtime call is released", &held).unwrap();
+                    Ok(memo_answer(&[8]))
+                }),
+            )
+            .await
+        })
+    };
+    wait::completed("the runtime call starts", ready).await.unwrap();
+    let mut second = Box::pin(
+        memo.call(memo_key("detached", &[]), None, |_| panic!("started work executed twice")),
+    );
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    first.abort();
+    assert!(
+        wait::completed("the first memo caller returns", first).await.unwrap_err().is_cancelled()
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        rendered(&wait::completed("the second memo caller returns", second).await.unwrap()),
+        "\"0x08\""
+    );
+}
+
+/// Outer control failures cannot become an archive runtime error result.
+#[tokio::test(start_paused = true)]
+async fn memo_busy_and_join_failure_are_outer_errors() {
+    let pool = Arc::new(tokio::sync::Semaphore::new(0));
+    let memo = Arc::new(crate::rpc::memo::Memo::new(8192, pool));
+    let busy = wait::completed(
+        "the memoized runtime call returns",
+        memo.call(memo_key("busy", &[]), None, |_| panic!("refused work ran")),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(ErrorObjectOwned::from(crate::rpc::RpcError::Call(busy)).code(), -32009);
+    let task = tokio::spawn(core::future::pending::<()>());
+    task.abort();
+    let joined = wait::completed("the memo task ends", task).await.unwrap_err();
+    assert_eq!(
+        ErrorObjectOwned::from(crate::rpc::RpcError::Call(crate::rpc::memo::Failure::Join(
+            Arc::new(joined)
+        )))
+        .code(),
+        -32603
+    );
+}
+
+/// A real storage-diff producer fills both bounded channels without holding serving capacity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_diff_never_read_leaves_p_free() {
+    storage_diff_with_backpressure(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_diff_resumes_and_sends_every_sdk_event() {
+    storage_diff_with_backpressure(true).await;
+}
+
+async fn storage_diff_with_backpressure(read: bool) {
+    let (_directory, store, client) = runtime_client();
+    let previous = store.chain().genesis_hash();
+    let mut parent = store.chain().genesis().clone();
+    for number in 1..=2 {
+        let changes = if number == 1 {
+            Vec::new()
+        } else {
+            (0..64u8).map(|index| (vec![b'z', index], Some(vec![index]))).collect::<Vec<_>>()
+        };
+        let mut operation = store.begin_operation().unwrap();
+        store.begin_state_operation(&mut operation, parent.hash()).unwrap();
+        let (root, transaction) = operation.state().unwrap().unwrap().storage_root(
+            changes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+            sp_storage::StateVersion::V1,
+        );
+        let header = shukuzo_test_support::history::child(&parent, root);
+        operation.update_db_storage(transaction).unwrap();
+        operation.update_storage(changes, Vec::new()).unwrap();
+        operation
+            .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
+            .unwrap();
+        store.commit_operation(operation).unwrap();
+        parent = header;
+    }
+    let hash = parent.hash();
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
+    let control = connection.clone();
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let diff = Arc::new(crate::rpc::StorageDiff {
+        client: Arc::clone(&client),
+        executor: tasks.spawn_handle(),
+    });
+    let mut module = RpcModule::new(());
+    let _ = module
+        .register_subscription("sub", "event", "unsub", move |_, pending, _, ext| {
+            let diff = Arc::clone(&diff);
+            let connection = connection.clone();
+            async move {
+                let mut ext = ext;
+                let _ = ext.insert(connection.acquire().await.unwrap());
+                let _ = ext.insert(connection);
+                diff.subscribe(
+                    pending,
+                    &ext,
+                    StorageDiffParams { hash, items: Vec::new(), previous_hash: Some(previous) },
+                );
+                Ok::<(), jsonrpsee::core::StringError>(())
+            }
+        })
+        .unwrap();
+    let (_, mut events) = wait::completed(
+        "the subscription request returns",
+        module.raw_json_request(r#"{"jsonrpc":"2.0","method":"sub","id":1}"#, 1),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while events.len() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let other = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
+    let other = crate::rpc::answer::Response::new(1 << 20, &Id::Null, other).unwrap();
+    let memo = Arc::new(crate::rpc::memo::Memo::new(64 << 20, Arc::clone(&pool)));
+    let served = wait::completed(
+        "the memoized runtime call returns",
+        memo.call(
+            memo_key("other_client", &[]),
+            Some(crate::rpc::memo::Output::Json(&other)),
+            |_| Ok(memo_answer(&[2])),
+        ),
+    )
+    .await;
+    assert!(served.is_ok(), "never-reading subscription pinned P and refused another client");
+    drop(served);
+    if read {
+        // reason: observing a free slot races the producer's next continuation; queue the
+        // competing admitted work so it owns the slot before the first event is consumed.
+        let call =
+            tokio::time::timeout(Duration::from_secs(3), control.resume()).await.unwrap().unwrap();
+        assert_eq!(control.calls().available_permits(), 0);
+        assert_eq!(pool.available_permits(), 0);
+        let first =
+            tokio::time::timeout(Duration::from_secs(3), events.recv()).await.unwrap().unwrap();
+        drop(call);
+        let mut sdk = sc_rpc_spec_v2::archive::Archive::<
+            shukuzo_store::Store,
+            shukuzo_core::block::Block,
+            _,
+        >::new(client, store, previous, Arc::new(tasks.spawn_handle()))
+        .into_rpc();
+        let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "archive_v1_storageDiff",
+            "params": [hash, [], previous]
+        })
+        .to_string();
+        let (_, mut expected) = sdk.raw_json_request(&request, 1).await.unwrap();
+        let mut next = Some(first);
+        for _ in 0..65 {
+            let actual = match next.take() {
+                Some(first) => first,
+                None => tokio::time::timeout(Duration::from_secs(3), events.recv())
+                    .await
+                    .unwrap()
+                    .expect("every change and the final event must arrive"),
+            };
+            let expected = tokio::time::timeout(Duration::from_secs(3), expected.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let actual: serde_json::Value = serde_json::from_str(&actual).unwrap();
+            let expected: serde_json::Value = serde_json::from_str(&expected).unwrap();
+            assert_eq!(actual["params"]["result"], expected["params"]["result"]);
+        }
+    }
+    drop(events);
+    drop(module);
+    drop(tasks);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_diff_closed_receiver_cancels_its_slot_wait() {
+    let (_directory, store, client) = runtime_client();
+    let hash = store.chain().genesis_hash();
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
+    let permits = connection.acquire().await.unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(ArchiveStorageDiffEvent::StorageDiffDone).unwrap();
+    let serving = connection.clone();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        crate::rpc::storage_diff(&client, &hash, &hash, Vec::new(), &tx, Some((serving, permits)));
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while connection.calls().available_permits() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let call = connection.acquire().await.unwrap();
+    let _ = rx.recv().await.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+    assert!(matches!(event, ArchiveStorageDiffEvent::StorageDiffDone));
+    drop(rx);
+    let finished = tokio::time::timeout(Duration::from_secs(3), &mut worker).await;
+    drop(call);
+    if finished.is_err() {
+        tokio::time::timeout(Duration::from_secs(3), worker).await.unwrap().unwrap();
+    }
+    finished
+        .expect(
+            "a closed receiver must cancel reacquisition even while another call holds the slot",
+        )
+        .unwrap();
+    assert_eq!(connection.calls().available_permits(), 1);
+    assert_eq!(pool.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn memo_executes_a_large_answer_once() {
+    let memo =
+        Arc::new(crate::rpc::memo::Memo::new(64 << 20, Arc::new(tokio::sync::Semaphore::new(1))));
+    let renders = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&renders);
+    let answer = wait::completed(
+        "the memoized runtime call returns",
+        memo.call(memo_key("large", &[]), None, move |_| {
+            let _ = counted.fetch_add(1, Ordering::Relaxed);
+            Ok(memo_answer(&vec![7; 5_450_000]))
+        }),
+    )
+    .await
+    .unwrap();
+    for _ in 0..4 {
+        let counted = Arc::clone(&renders);
+        let hit = wait::completed(
+            "the memoized runtime call returns",
+            memo.call(memo_key("large", &[]), None, move |_| {
+                let _ = counted.fetch_add(1, Ordering::Relaxed);
+                Ok(memo_answer(&vec![7; 5_450_000]))
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rendered(&answer), rendered(&hit));
+    }
+    assert_eq!(renders.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn memo_waiters_do_not_take_permits() {
+    let pool = Arc::new(tokio::sync::Semaphore::new(2));
+    let memo = Arc::new(crate::rpc::memo::Memo::new(64 << 20, Arc::clone(&pool)));
+    let producer = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
+    let waiter = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
+    let producer = crate::rpc::answer::Response::new(1 << 20, &Id::Null, producer).unwrap();
+    let response = crate::rpc::answer::Response::new(1 << 20, &Id::Null, waiter.clone()).unwrap();
+    let (started, ready) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::sync_channel(1);
+    let first = {
+        let memo = Arc::clone(&memo);
+        tokio::spawn(async move {
+            wait::completed(
+                "the memoized runtime call returns",
+                memo.call(
+                    memo_key("wait", &[]),
+                    Some(crate::rpc::memo::Output::Json(&producer)),
+                    move |_| {
+                        started.send(()).unwrap();
+                        wait::receive("the memo caller is released", &blocked).unwrap();
+                        Ok(memo_answer(&[1]))
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+        })
+    };
+    wait::completed("the runtime call starts", ready).await.unwrap();
+    let mut second = Box::pin(memo.call(
+        memo_key("wait", &[]),
+        Some(crate::rpc::memo::Output::Json(&response)),
+        |_| panic!("waiter executed"),
+    ));
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    assert_eq!(waiter.calls().available_permits(), 1);
+    assert_eq!(pool.available_permits(), 1);
+    release.send(()).unwrap();
+    assert_eq!(
+        rendered(&wait::completed("the first memo caller returns", first).await.unwrap()),
+        rendered(&wait::completed("the second memo caller returns", second).await.unwrap())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memo_waiters_apply_their_own_response_allowances() {
+    let pool = Arc::new(tokio::sync::Semaphore::new(2));
+    let memo = Arc::new(crate::rpc::memo::Memo::new(1 << 20, Arc::clone(&pool)));
+    let response = |maximum| {
+        crate::rpc::answer::Response::new(
+            maximum,
+            &Id::Number(1),
+            crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1),
+        )
+        .unwrap()
+    };
+    let small = response(1024);
+    let large = response(16 << 10);
+    let (started, ready) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::sync_channel(1);
+    let first = {
+        let memo = Arc::clone(&memo);
+        let small = small.clone();
+        tokio::spawn(async move {
+            memo.call(
+                memo_key("sized", &[]),
+                Some(crate::rpc::memo::Output::Json(&small)),
+                move |_| {
+                    started.send(()).unwrap();
+                    blocked.recv().unwrap();
+                    Ok(memo_answer(&vec![7; 4096]))
+                },
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(3), ready).await.unwrap().unwrap();
+    let mut second = Box::pin(memo.call(
+        memo_key("sized", &[]),
+        Some(crate::rpc::memo::Output::Json(&large)),
+        |_| panic!("a waiter must share the running call"),
+    ));
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    release.send(()).unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), first).await.unwrap().unwrap();
+    let Err(failure @ crate::rpc::memo::Failure::Exceeded { .. }) = first else {
+        panic!("the small response allowance must refuse its answer")
+    };
+    assert_eq!(
+        ErrorObjectOwned::from(crate::rpc::RpcError::Call(failure)).code(),
+        jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE
+    );
+    let answer = tokio::time::timeout(Duration::from_secs(3), second).await.unwrap().unwrap();
+    assert_eq!(rendered(&answer), serde_json::to_string(&sp_core::Bytes(vec![7; 4096])).unwrap());
+    let refused = memo
+        .call(memo_key("sized", &[]), Some(crate::rpc::memo::Output::Json(&small)), |_| {
+            panic!("a refused hit must remain cached")
+        })
+        .await;
+    assert!(matches!(refused, Err(crate::rpc::memo::Failure::Exceeded { .. })));
+    let hit = memo
+        .call(memo_key("sized", &[]), Some(crate::rpc::memo::Output::Json(&large)), |_| {
+            panic!("an affordable hit must remain cached")
+        })
+        .await
+        .unwrap();
+    assert_eq!(rendered(&hit), rendered(&answer));
+    assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+}
+
+/// The archive envelope writes the memo's answer to the same call as `state_call` writes it.
+#[tokio::test]
+async fn archive_call_writes_the_memo_answer() {
+    let (_directory, store, client) = runtime_client();
+    let memo =
+        Arc::new(crate::rpc::memo::Memo::new(64 << 20, Arc::new(tokio::sync::Semaphore::new(1))));
+    let rpc = crate::rpc::RuntimeCalls { client, memo, store: Arc::clone(&store) };
+    let hash = store.chain().genesis_hash();
+    let ext = jsonrpsee::Extensions::new();
+    let cached = wait::completed(
+        "the runtime call returns",
+        rpc.execute(&ext, "Core_version".into(), sp_core::Bytes(Vec::new()), Some(&hash)),
+    )
+    .await
+    .unwrap();
+    let result = wait::completed(
+        "the archive call returns",
+        rpc.archive_call(
+            ext,
+            ArchiveCallParams {
+                hash,
+                function: "Core_version".into(),
+                call_parameters: "0x".into(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let crate::rpc::ArchiveCallResult::Ok(answer) = &result else { panic!("success") };
+    assert!(answer.success);
+    assert_eq!(rendered(&cached), rendered(&answer.value));
+    assert_eq!(
+        serde_json::to_string(&result).unwrap(),
+        format!("{{\"success\":true,\"value\":{}}}", rendered(&cached))
+    );
+    assert_eq!(rpc.memo.executions().load(Ordering::Relaxed), 1);
+}
+
+/// The files under `directory`, at any depth.
+fn files(directory: &std::path::Path) -> usize {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            match entry.file_type().unwrap().is_dir() {
+                true => files(&entry.path()),
+                false => 1,
+            }
+        })
+        .sum()
+}
+
+/// `state_getRuntimeVersion` at three blocks under one code, and with no block named, answers the
+/// SDK's version and compiles nothing: neither the store's executor nor the client's writes
+/// another compiled module, until the SDK's own read compiles the runtime in the client's. Every call
+/// reads the one code the store holds for that hash, whose version it read once, and an unknown
+/// block refuses with the SDK's error.
+#[tokio::test]
+async fn runtime_version_answers_without_compiling() {
+    let executor = |compiled: &std::path::Path| {
+        shukuzo_executor::Executor::new(
+            sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
+            core::num::NonZeroU32::new(4).unwrap(),
+            core::num::NonZeroU32::new(4).unwrap(),
+            Some(compiled),
+        )
+        .unwrap()
+    };
+    let (stored, compiled) =
+        (shukuzo_test_utils::directory::scratch(), shukuzo_test_utils::directory::scratch());
+    let (store_executor, client_executor) = (executor(stored.path()), executor(compiled.path()));
+    let (chain, storage) = shukuzo_store::chain::Request::new(
+        &spec::small(&[spec::small_genesis()]),
+        &store_executor,
+        core::num::NonZeroU32::new(32),
+    )
+    .unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = shukuzo_store::Store::open(
+        directory.path(),
+        chain,
+        Vec::new(),
+        None,
+        shukuzo_store::Resources {
+            pools: crate::tests::pools(),
+            budgets: shukuzo_store::Budgets {
+                cache_bytes: crate::service::CACHE_BYTES,
+                open_files: crate::service::OPEN_FILES,
+            },
+        },
+        None,
+        &crate::tests::RANDOMNESS,
+    )
+    .unwrap();
+    let genesis = store
+        .authority_set()
+        .advance(core::slice::from_ref(store.chain().genesis()), None)
+        .unwrap()
+        .unwrap();
+    {
+        let _import = store.import_lock().write();
+        let _ = store
+            .bootstrap(
+                shukuzo_store::genesis::rows(storage.clone(), sp_storage::StateVersion::V1).map(Ok),
+                &genesis,
+                None,
+            )
+            .unwrap();
+    }
+    let first = finalized_child(&store, store.chain().genesis());
+    let second = finalized_child(&store, &first);
+    let builder = sc_service::GenesisBlockBuilder::new_with_storage(
+        storage,
+        false,
+        Arc::clone(&store),
+        client_executor.clone(),
+    )
+    .unwrap();
+    let client = Arc::new(
+        sc_service::client::new_with_backend(
+            Arc::clone(&store),
+            client_executor,
+            builder,
+            Box::new(sp_core::testing::TaskExecutor::new()),
+            None,
+            None,
+            sc_service::ClientConfig { no_genesis: true, ..Default::default() },
+        )
+        .unwrap(),
+    );
+    let entries = crate::rpc::point::entries(
+        Arc::new(sc_rpc::chain::new_full(
+            Arc::clone(&client),
+            Arc::new(sp_core::testing::TaskExecutor::new()),
+        )),
+        Arc::clone(&client),
+        Arc::clone(&store),
+    );
+    let entry = |method: &str, params: &str| {
+        let (_, entry) = entries.iter().find(|(name, _)| *name == method).unwrap();
+        let mut out = Vec::new();
+        entry(Params::new(Some(params)), &mut out).map(|()| String::from_utf8(out).unwrap())
+    };
+    let blocks = [store.chain().genesis().hash(), first.hash(), second.hash()];
+    let prepared = (files(stored.path()), files(compiled.path()));
+    let mut answers = Vec::new();
+    for method in ["state_getRuntimeVersion", "chain_getRuntimeVersion"] {
+        for block in blocks {
+            answers.push(entry(method, &format!("[\"{block:?}\"]")).unwrap());
+        }
+        answers.push(entry(method, "[]").unwrap());
+    }
+    assert_eq!(
+        (files(stored.path()), files(compiled.path())),
+        prepared,
+        "a version read compiled the runtime"
+    );
+    let codes: Vec<_> = blocks
+        .iter()
+        .map(|block| {
+            let selection = client
+                .state_at(*block)
+                .unwrap()
+                .code(sp_core::traits::CallContext::Offchain)
+                .unwrap();
+            core::ptr::from_ref(selection.code()) as usize
+        })
+        .collect();
+    assert!(codes.iter().all(|code| *code == codes[0]));
+    let unknown = sp_core::H256::repeat_byte(0xEE);
+    let refused = entry("state_getRuntimeVersion", &format!("[\"{unknown:?}\"]")).unwrap_err();
+    let sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
+        Arc::clone(&client),
+        Arc::new(sp_core::testing::TaskExecutor::new()),
+    )
+    .0;
+    let expected = serde_json::to_string(&sdk.runtime_version(Some(blocks[0])).unwrap()).unwrap();
+    assert!(answers.iter().all(|answer| *answer == expected), "{answers:?}");
+    let sdk_refused = ErrorObjectOwned::from(sdk.runtime_version(Some(unknown)).unwrap_err());
+    assert_eq!(ErrorObjectOwned::from(refused), sdk_refused);
+    assert!(files(compiled.path()) > prepared.1, "the SDK's read compiles the runtime");
+}
+
+/// `code` with `version` in the `runtime_version` custom section that `sp_version` emits.
+fn declaring(mut code: Vec<u8>, version: &sp_version::RuntimeVersion) -> Vec<u8> {
+    let leb128 = |mut value: usize, bytes: &mut Vec<u8>| loop {
+        let low = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            bytes.push(low);
+            break;
+        }
+        bytes.push(low | 0x80);
+    };
+    let name = b"runtime_version";
+    let mut section = Vec::new();
+    leb128(name.len(), &mut section);
+    section.extend_from_slice(name);
+    section.extend(version.encode());
+    code.push(0);
+    leb128(section.len(), &mut code);
+    code.extend(section);
+    code
+}
+
+/// A block sets a code that declares its version in the embedded section but whose function
+/// does not validate, so no executor compiles it. The point read answers the version the code
+/// declares, as the runtime's own upgrade check reads it; the SDK's read, which compiles the code
+/// first, refuses there. This is the one way the two answers differ.
+#[tokio::test]
+async fn runtime_version_answers_the_declared_version_where_the_sdk_cannot_compile() {
+    let (_directory, store, client) = runtime_client();
+    let version = sp_version::RuntimeVersion {
+        spec_name: "declared".into(),
+        impl_name: "declared".into(),
+        spec_version: 7,
+        ..Default::default()
+    };
+    let code = declaring(
+        wat::parse_str(r#"(module (func (export "Core_version") (result i64) i32.add))"#).unwrap(),
+        &version,
+    );
+    // reason: the version the runtime's own upgrade check reads from the code (`set_code`).
+    let declared = sc_executor::read_embedded_version(
+        &sc_executor_common::runtime_blob::RuntimeBlob::new(&code).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(declared.spec_version, 7);
+    let parent = store.chain().genesis().clone();
+    let (root, _) = client.state_at(parent.hash()).unwrap().storage_root(
+        core::iter::once((sp_core::storage::well_known_keys::CODE, Some(code.as_slice()))),
+        sp_storage::StateVersion::V1,
+    );
+    let header = shukuzo_test_support::history::child(&parent, root);
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
+    operation
+        .update_storage(
+            vec![(sp_core::storage::well_known_keys::CODE.to_vec(), Some(code))],
+            Vec::new(),
+        )
+        .unwrap();
+    operation
+        .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    let entries = crate::rpc::point::entries(
+        Arc::new(sc_rpc::chain::new_full(
+            Arc::clone(&client),
+            Arc::new(sp_core::testing::TaskExecutor::new()),
+        )),
+        Arc::clone(&client),
+        Arc::clone(&store),
+    );
+    let (_, entry) = entries.iter().find(|(name, _)| *name == "state_getRuntimeVersion").unwrap();
+    let mut out = Vec::new();
+    entry(Params::new(Some(&format!("[\"{:?}\"]", header.hash()))), &mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), serde_json::to_string(&declared).unwrap());
+    let sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
+        Arc::clone(&client),
+        Arc::new(sp_core::testing::TaskExecutor::new()),
+    )
+    .0;
+    let refused = sdk.runtime_version(Some(header.hash())).unwrap_err();
+    assert!(refused.to_string().contains("Failed to get runtime version"), "{refused}");
+
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let module = crate::rpc::replaced(
+        sdk.into_rpc().remove_context(),
+        &client,
+        &store,
+        tasks.spawn_handle(),
+        memo(1 << 20),
+    )
+    .unwrap();
+    let config = crate::rpc::server::tests::configuration();
+    let runtime = tokio::runtime::Handle::current();
+    let (server, _methods) = crate::rpc::server::start(
+        &Arc::downgrade(&store),
+        crate::rpc::server::bind(&config, &runtime).unwrap(),
+        None,
+        &runtime,
+        module,
+        entries,
+        None,
+        Arc::new(tokio::sync::Semaphore::new(2)),
+        2,
+        crate::sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let expected =
+        MethodResponse::response(Id::Number(1), ResponsePayload::success(declared), 1 << 20)
+            .into_result();
+    let address = server.listen_addrs()[0];
+    let host = address.to_string();
+    let mut batch = Vec::new();
+    for method in ["state_getRuntimeVersion", "chain_getRuntimeVersion"] {
+        for params in [
+            serde_json::json!([header.hash()]),
+            serde_json::json!({"hash": header.hash()}),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": params
+            });
+            let response = tokio::time::timeout(
+                Duration::from_secs(3),
+                crate::rpc::server::tests::http(
+                    address,
+                    http::Method::POST,
+                    "/",
+                    &host,
+                    bytes::Bytes::from(request.to_string()),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.body().as_ref(), expected.as_bytes(), "{request}");
+            batch.push(request);
+        }
+    }
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::rpc::server::tests::http(
+            address,
+            http::Method::POST,
+            "/",
+            &host,
+            bytes::Bytes::from(serde_json::to_vec(&batch).unwrap()),
+        ),
+    )
+    .await
+    .unwrap();
+    let expected = format!("[{}]", vec![expected; batch.len()].join(","));
+    assert_eq!(response.body().as_ref(), expected.as_bytes());
+    let stopped = server.handle().clone();
+    drop(server);
+    tokio::time::timeout(Duration::from_secs(3), stopped.stopped()).await.unwrap();
+    drop(tasks);
+}
+
+/// Every SDK method the node replaces takes all of its SDK names with it: over the SDK's state,
+/// chain and archive modules, each set of names the SDK registered for one handler is either all
+/// still on that handler or all on the product's, so no alias such as `state_callAt` reaches the
+/// SDK's `state_call` beside the memo and the serving bound. `state_callAt` with the serving pool
+/// held is refused busy as `state_call` is, and once both answer, a repeat of either is a memo hit.
+#[tokio::test(start_paused = true)]
+async fn replaced_methods_take_their_sdk_aliases() {
+    let (_directory, store, client) = runtime_client();
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let memo = Arc::new(crate::rpc::memo::Memo::new(64 << 20, Arc::clone(&pool)));
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let executor: sc_rpc::SubscriptionTaskExecutor =
+        Arc::new(sp_core::testing::TaskExecutor::new());
+    let mut sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
+        Arc::clone(&client),
+        Arc::clone(&executor),
+    )
+    .0
+    .into_rpc()
+    .remove_context();
+    sdk.merge(sc_rpc::chain::new_full(Arc::clone(&client), Arc::clone(&executor)).into_rpc())
+        .unwrap();
+    sdk.merge(
+        sc_rpc_spec_v2::archive::Archive::<shukuzo_store::Store, shukuzo_core::block::Block, _>::new(
+            Arc::clone(&client),
+            Arc::clone(&store),
+            store.chain().genesis_hash(),
+            executor,
+        )
+        .into_rpc(),
+    )
+    .unwrap();
+    assert!(sdk.method("state_callAt").is_some());
+    let served =
+        crate::rpc::replaced(sdk.clone(), &client, &store, tasks.spawn_handle(), Arc::clone(&memo))
+            .unwrap();
+    let mut names: BTreeMap<*const (), Vec<&str>> = BTreeMap::new();
+    for name in sdk.method_names() {
+        names.entry(crate::rpc::handler(sdk.method(name).unwrap())).or_default().push(name);
+    }
+    let mut replaced = 0;
+    for (handler, names) in &names {
+        let on_sdk: Vec<_> = names
+            .iter()
+            .map(|name| served.method(name).map(crate::rpc::handler) == Some(*handler))
+            .collect();
+        assert!(
+            on_sdk.iter().all(|on| *on) || on_sdk.iter().all(|on| !on),
+            "{names:?} are split between the SDK's handler and the product's"
+        );
+        replaced += usize::from(!on_sdk[0]);
+    }
+    assert!(replaced >= 8, "{replaced} SDK handlers replaced");
+    let hash = store.chain().genesis_hash();
+    let request = |method: &str| {
+        serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":["Core_version", "0x", hash]})
+            .to_string()
+    };
+    let answer = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap();
+    let held =
+        wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
+            .await
+            .unwrap();
+    for method in ["state_call", "state_callAt"] {
+        let refused = answer(
+            wait::completed(
+                &format!("{method} returns"),
+                served.raw_json_request(&request(method), 1),
+            )
+            .await
+            .unwrap()
+            .0,
+        );
+        assert_eq!(refused["error"]["code"], -32009, "{method}: {refused}");
+    }
+    drop(held);
+    assert_eq!(memo.executions().load(Ordering::Relaxed), 0);
+    let first = answer(
+        wait::completed(
+            "state_callAt returns",
+            served.raw_json_request(&request("state_callAt"), 1),
+        )
+        .await
+        .unwrap()
+        .0,
+    );
+    assert!(first.get("result").is_some(), "{first}");
+    for method in ["state_call", "state_callAt"] {
+        let again = answer(
+            wait::completed(
+                &format!("{method} returns"),
+                served.raw_json_request(&request(method), 1),
+            )
+            .await
+            .unwrap()
+            .0,
+        );
+        assert_eq!(again["result"], first["result"]);
+    }
+    assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+    drop(served);
+    drop(sdk);
+    drop(tasks);
+}
+
+/// Through the serving path, `state_callAt` is admitted as `state_call` is, by the memo's
+/// handler both names reach: with one permit of the pool and one call of the connection free, a
+/// cold call executes, its producer taking the only permits; with every permit held, a repeat
+/// under either name is answered from the memo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_call_alias_is_admitted_by_the_memo_handler() {
+    const POOL_PERMITS: usize = 2;
+    let (_directory, store, client) = runtime_client();
+    let pool = Arc::new(tokio::sync::Semaphore::new(POOL_PERMITS));
+    let memo = Arc::new(crate::rpc::memo::Memo::new(64 << 20, Arc::clone(&pool)));
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
+        Arc::clone(&client),
+        Arc::new(sp_core::testing::TaskExecutor::new()),
+    )
+    .0;
+    let served = crate::rpc::replaced(
+        sc_rpc_api::state::StateApiServer::into_rpc(sdk).remove_context(),
+        &client,
+        &store,
+        tasks.spawn_handle(),
+        Arc::clone(&memo),
+    )
+    .unwrap();
+    let config = crate::rpc::server::tests::configuration();
+    let runtime = tokio::runtime::Handle::current();
+    let (server, _methods) = crate::rpc::server::start(
+        &Arc::downgrade(&store),
+        crate::rpc::server::bind(&config, &runtime).unwrap(),
+        None,
+        &runtime,
+        served,
+        Vec::new(),
+        None,
+        Arc::clone(&pool),
+        POOL_PERMITS,
+        crate::sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let address = server.listen_addrs()[0];
+    let host = address.to_string();
+    let hash = store.chain().genesis_hash();
+    let call = |method: &str| {
+        let body = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":["Core_version", "0x", hash]})
+            .to_string();
+        let host = host.clone();
+        async move {
+            let answer = crate::rpc::server::tests::http(
+                address,
+                http::Method::POST,
+                "/",
+                &host,
+                bytes::Bytes::from(body),
+            )
+            .await;
+            serde_json::from_slice::<serde_json::Value>(answer.body()).unwrap()
+        }
+    };
+    let one =
+        wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
+            .await
+            .unwrap();
+    let cold = call("state_callAt").await;
+    assert!(cold.get("result").is_some(), "{cold}");
+    assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+    let every =
+        wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
+            .await
+            .unwrap();
+    for method in ["state_callAt", "state_call"] {
+        let hit = call(method).await;
+        assert_eq!(hit["result"], cold["result"], "{method}: {hit}");
+    }
+    assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+    drop((one, every));
+    let stopped = server.handle().clone();
+    drop(server);
+    wait::completed("the RPC server stops", stopped.stopped()).await;
+    drop(tasks);
+}
+
+/// Bittensor starts two commitment pages beside a runtime request on its WebSocket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
+    use jsonrpsee::core::client::{
+        ReceivedMessage, TransportReceiverT as _, TransportSenderT as _,
+    };
+    use serde_json::{Value, json};
+
+    const POOL: u32 = 4;
+    let (_directory, store, client) = runtime_client();
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let mut sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
+        Arc::clone(&client),
+        Arc::new(sp_core::testing::TaskExecutor::new()),
+    )
+    .0
+    .into_rpc()
+    .remove_context();
+    let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+    let pool = Arc::new(tokio::sync::Semaphore::new(POOL as usize));
+    let served = crate::rpc::replaced(
+        sdk.clone(),
+        &client,
+        &store,
+        tasks.spawn_handle(),
+        Arc::new(crate::rpc::memo::Memo::new(1 << 20, Arc::clone(&pool))),
+    )
+    .unwrap();
+    let config = crate::rpc::server::tests::configuration();
+    let runtime = tokio::runtime::Handle::current();
+    let (server, _methods) = crate::rpc::server::start(
+        &Arc::downgrade(&store),
+        crate::rpc::server::bind(&config, &runtime).unwrap(),
+        None,
+        &runtime,
+        served,
+        Vec::new(),
+        None,
+        Arc::clone(&pool),
+        POOL as usize,
+        crate::sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    let hash = store.chain().genesis_hash();
+    let mut expected = BTreeMap::new();
+    let mut requests = Vec::new();
+    for (id, method, params) in [
+        (1_u64, "state_call", json!(["Core_version", "0x", hash])),
+        (2, "state_getKeysPaged", json!(["0x", 100, "0x", hash])),
+        (3, "state_getKeysPaged", json!(["0x3a", 100, "0x3a", hash])),
+    ] {
+        let request =
+            json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}).to_string();
+        let answer = sdk.raw_json_request(&request, 1).await.unwrap().0;
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert!(answer.get("result").is_some(), "{answer}");
+        if method == "state_getKeysPaged" {
+            assert!(!answer["result"].as_array().unwrap().is_empty(), "{request}");
+        }
+        assert!(expected.insert(id, answer).is_none());
+        requests.push(request);
+    }
+    let blocked = Arc::clone(&pool).acquire_many_owned(POOL).await.unwrap();
+    let (mut sender, mut receiver) =
+        jsonrpsee::client_transport::ws::WsTransportClientBuilder::default()
+            .build(format!("ws://{}", server.listen_addrs()[0]).parse().unwrap())
+            .await
+            .unwrap();
+    // reason: the exempt unsubscription witnesses that the server read all three requests
+    // while the pool was held. The before-limit test retains one additional rejected call.
+    requests.push(
+        json!({"jsonrpc":"2.0", "id":4, "method":"state_unsubscribeStorage", "params":["absent"]})
+            .to_string(),
+    );
+    for request in requests {
+        sender.send(request).await.unwrap();
+    }
+    let ReceivedMessage::Text(marker) =
+        wait::completed("the last request is read", receiver.receive()).await.unwrap()
+    else {
+        panic!("an unsubscription returns one JSON answer");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&marker).unwrap(),
+        json!({"jsonrpc":"2.0", "id":4, "result":false})
+    );
+    drop(blocked);
+    let mut received = BTreeMap::new();
+    for _ in 0..expected.len() {
+        let ReceivedMessage::Text(answer) =
+            wait::completed("an admitted request is answered", receiver.receive()).await.unwrap()
+        else {
+            panic!("the admitted request returns one JSON answer");
+        };
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert!(received.insert(answer["id"].as_u64().unwrap(), answer).is_none());
+    }
+    assert_eq!(received, expected);
+    let stopped = server.handle().clone();
+    drop((sender, receiver, server));
+    wait::completed("the RPC server stops", stopped.stopped()).await;
+    drop(tasks);
+}
+
+async fn queued_paged_read(cancelled: bool) {
+    let (_directory, store, client) = runtime_client();
+    let sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
+        Arc::clone(&client),
+        Arc::new(sp_core::testing::TaskExecutor::new()),
+    )
+    .0
+    .into_rpc();
+    let params = serde_json::json!([null, 2, null, store.chain().genesis_hash()]);
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "state_getKeysPaged", "params": params
+    })
+    .to_string();
+    let expected = sdk.raw_json_request(&request, 1).await.unwrap().0;
+    let decoded: serde_json::Value = serde_json::from_str(&expected).unwrap();
+    assert_eq!(decoded["result"].as_array().unwrap().len(), 2);
+    let params = params.to_string();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&starts);
+    let keys = crate::rpc::keys::Keys::new(client);
+    let module = RpcModule::try_from(crate::rpc::answer::Blocking {
+        name: "state_getKeysPaged",
+        producer: Arc::new(move |params, extensions, writer| {
+            let _ = counted.fetch_add(1, Ordering::Relaxed);
+            keys.write(crate::rpc::keys::Method::KeysPaged, params, extensions, writer)
+        }),
+    })
+    .unwrap();
+    let callback = module.method("state_getKeysPaged").unwrap();
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let first = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
+    let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
+    let held = first.acquire().await.unwrap();
+    let read = async || {
+        let permits =
+            connection.admit(callback, crate::rpc::concurrency::Admission::Pool).await?.unwrap();
+        let mut extensions = jsonrpsee::Extensions::new();
+        let _ = extensions.insert(permits);
+        let MethodCallback::Async(callback) = callback else {
+            panic!("a blocking method has an async callback")
+        };
+        Ok::<_, ErrorObjectOwned>(
+            callback(
+                Id::Number(1),
+                Params::new(Some(&params)).into_owned(),
+                ConnectionId(0),
+                1 << 20,
+                extensions,
+            )
+            .await
+            .into_result(),
+        )
+    };
+    let mut waiting = Box::pin(read());
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    assert_eq!(connection.calls().available_permits(), 0);
+    tokio::time::advance(2 * crate::rpc::concurrency::TARGET).await;
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+    if cancelled {
+        drop(waiting);
+        assert_eq!(connection.calls().available_permits(), 1);
+        drop(held);
+        assert_eq!(starts.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.available_permits(), 1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), read()).await.unwrap().unwrap(),
+            expected
+        );
+    } else {
+        drop(held);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), waiting).await.unwrap().unwrap(),
+            expected
+        );
+    }
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    assert_eq!(connection.calls().available_permits(), 1);
+    assert_eq!(pool.available_permits(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn paged_reads_wait_for_their_turn_and_answer_as_the_sdk() {
+    queued_paged_read(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_queued_paged_reads_starts_no_worker() {
+    queued_paged_read(true).await;
+}
+
+/// The key-enumeration methods answer as the SDK's handlers on every request a state can answer:
+/// the same keys and pairs in the same order, for each prefix, exclusive start key and page
+/// length, under each name and alias, and the same refusals of an unsafe call, a page over the
+/// bound, a child key of no child type and an unknown block.
+#[tokio::test]
+async fn key_methods_answer_as_the_sdk() {
+    let (_directory, store, client) = runtime_client();
+    let (state, child) = sc_rpc::state::new_full::<
+        shukuzo_store::Store,
+        shukuzo_core::block::Block,
+        _,
+    >(Arc::clone(&client), Arc::new(sp_core::testing::TaskExecutor::new()));
+    let mut sdk = state.into_rpc().remove_context();
+    sdk.merge(child.into_rpc().remove_context()).unwrap();
+    let mut ours = crate::rpc::keys::Keys::new(Arc::clone(&client)).into_rpc().remove_context();
+    let genesis = store.chain().genesis_hash();
+    let hex = |bytes: &[u8]| format!("0x{}", hex::encode(bytes));
+    let held: Vec<Vec<u8>> =
+        { client.storage_keys(genesis, None, None).unwrap().map(|key| key.0).collect() };
+    assert!(held.len() > 1, "{held:?}");
+    let mut prefixes = vec![Vec::new(), vec![0xFF]];
+    let mut starts = vec![None, Some(vec![0xFF])];
+    for key in &held {
+        prefixes.push(key[..1].to_vec());
+        prefixes.push(key.clone());
+        starts.push(Some(key.clone()));
+        starts.push(Some(key[..key.len() - 1].to_vec()));
+    }
+    let mut requests = Vec::new();
+    for prefix in &prefixes {
+        let prefix = serde_json::json!(hex(prefix));
+        for method in ["state_getKeys", "state_getPairs"] {
+            requests.push((method, serde_json::json!([prefix, genesis])));
+            requests.push((method, serde_json::json!([prefix])));
+        }
+        let child = serde_json::json!(hex(b":child_storage:default:absent"));
+        requests.push(("childstate_getKeys", serde_json::json!([child, prefix, genesis])));
+        for start in &starts {
+            let start = start.as_deref().map(hex);
+            for count in [0, 1, 2, 1000, 1001] {
+                for method in ["state_getKeysPaged", "state_getKeysPagedAt"] {
+                    requests.push((method, serde_json::json!([prefix, count, start, genesis])));
+                }
+                for method in ["childstate_getKeysPaged", "childstate_getKeysPagedAt"] {
+                    requests
+                        .push((method, serde_json::json!([child, prefix, count, start, genesis])));
+                }
+            }
+        }
+    }
+    requests.push(("state_getKeysPaged", serde_json::json!([null, 3, null, genesis])));
+    requests.push(("childstate_getKeys", serde_json::json!([hex(b"a"), "0x", genesis])));
+    requests.push(("state_getKeys", serde_json::json!(["0x", sp_core::H256::repeat_byte(7)])));
+    for method in ["state_getKeys", "state_getPairs"] {
+        for params in [
+            serde_json::json!({"prefix":"0x", "hash":genesis}),
+            serde_json::json!({"prefix":"0x", "unused":true}),
+            serde_json::json!({"hash":genesis}),
+            serde_json::json!({"prefix":true}),
+            serde_json::json!([]),
+            serde_json::json!(["0x", genesis, 7]),
+        ] {
+            requests.push((method, params));
+        }
+    }
+    for method in ["state_getKeysPaged", "state_getKeysPagedAt"] {
+        for params in [
+            serde_json::json!({"count":2}),
+            serde_json::json!({"prefix":null, "count":2, "startKey":"0x61", "hash":genesis}),
+            serde_json::json!({"count":2, "start_key":"0x61"}),
+            serde_json::json!({"count":2, "start_key":"0x61", "startKey":"0x62"}),
+            serde_json::json!({"count":"two"}),
+            serde_json::json!({"prefix":"0x"}),
+            serde_json::json!({"count":1001, "hash":sp_core::H256::repeat_byte(7)}),
+            serde_json::json!([null, 0]),
+            serde_json::json!([null, 1, null, genesis, 7]),
+        ] {
+            requests.push((method, params));
+        }
+    }
+    let child = hex(b":child_storage:default:absent");
+    for method in ["childstate_getKeys", "childstate_getKeysPaged", "childstate_getKeysPagedAt"] {
+        for params in [
+            serde_json::json!({"child_storage_key":child, "prefix":"0x", "count":2, "hash":genesis}),
+            serde_json::json!({"childStorageKey":child, "prefix":"0x", "count":2, "startKey":"0x61"}),
+            serde_json::json!({"child_storage_key":child, "childStorageKey":child, "prefix":"0x", "count":2}),
+            serde_json::json!({"child_storage_key":true, "prefix":"0x", "count":2}),
+            serde_json::json!({"prefix":"0x", "count":2}),
+            serde_json::json!({"childStorageKey":child}),
+        ] {
+            requests.push((method, params));
+        }
+    }
+    for deny in [DenyUnsafe::No, DenyUnsafe::Yes] {
+        let _ = sdk.extensions_mut().insert(deny);
+        let _ = ours.extensions_mut().insert(deny);
+        for (method, params) in &requests {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": params
+            })
+            .to_string();
+            let expected =
+                wait::completed("the key request returns", sdk.raw_json_request(&request, 1))
+                    .await
+                    .unwrap()
+                    .0;
+            let actual =
+                wait::completed("the key request returns", ours.raw_json_request(&request, 1))
+                    .await
+                    .unwrap()
+                    .0;
+            assert_eq!(actual.as_bytes(), expected.as_bytes(), "{request}");
+        }
+        for (method, params) in [
+            ("state_getKeys", r#"{"prefix":"0x","prefix":"0x61"}"#),
+            ("state_getKeysPaged", r#"{"count":1,"count":2}"#),
+            (
+                "childstate_getKeysPaged",
+                r#"{"childStorageKey":"0x","count":2,"start_key":null,"startKey":null}"#,
+            ),
+        ] {
+            let request =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+            let expected = sdk.raw_json_request(&request, 1).await.unwrap().0;
+            let actual = ours.raw_json_request(&request, 1).await.unwrap().0;
+            assert_eq!(actual.as_bytes(), expected.as_bytes(), "{request}");
+        }
+    }
+}
+
+async fn bounded_enumeration(
+    module: &RpcModule<()>,
+    method: &str,
+    params: &str,
+    maximum: usize,
+) -> MethodResponse {
+    let id = Id::Str("keys\"\n".into());
+    let mut extensions = jsonrpsee::Extensions::new();
+    let _ = extensions.insert(DenyUnsafe::No);
+    let _ = extensions.insert(crate::rpc::answer::tests::response(maximum, &id));
+    let MethodCallback::Async(callback) = module.method(method).unwrap() else {
+        panic!("enumeration runs as a blocking callback")
+    };
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        callback(id, Params::new(Some(params)).into_owned(), ConnectionId(0), maximum, extensions),
+    )
+    .await
+    .unwrap()
+}
+
+fn enumeration_refuses_before_collecting(method: &'static str) {
+    shukuzo_test_utils::process::alone(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+
+                const MAXIMUM: usize = 16 << 10;
+                const ALLOCATED: u64 = 512 << 10;
+                for count in [64_u32, 512] {
+                    let (_directory, store, client) = runtime_client();
+                    let rows: Vec<_> = (0..count)
+                        .map(|number| {
+                            let mut key = vec![0x81; 2048];
+                            key[2044..].copy_from_slice(&number.to_be_bytes());
+                            (key, Some(vec![7; 4096]))
+                        })
+                        .collect();
+                    let child = sp_storage::ChildInfo::new_default(b"listed");
+                    let parent = store.chain().genesis();
+                    let (root, transaction) = client
+                        .state_at(parent.hash())
+                        .unwrap()
+                        .full_storage_root(
+                            rows.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                            core::iter::once((
+                                &child,
+                                rows.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                            )),
+                            sp_storage::StateVersion::V1,
+                        );
+                    let header = shukuzo_test_support::history::child(parent, root);
+                    let mut operation = store.begin_operation().unwrap();
+                    store.begin_state_operation(&mut operation, parent.hash()).unwrap();
+                    operation.update_db_storage(transaction).unwrap();
+                    operation
+                        .update_storage(
+                            rows.clone(),
+                            vec![(child.storage_key().to_vec(), rows.clone())],
+                        )
+                        .unwrap();
+                    operation
+                        .set_block_data(
+                            header.clone(),
+                            Some(Vec::new()),
+                            None,
+                            None,
+                            NewBlockState::Best,
+                        )
+                        .unwrap();
+                    store.commit_operation(operation).unwrap();
+                    let (state, child_state) = sc_rpc::state::new_full::<
+                        shukuzo_store::Store,
+                        shukuzo_core::block::Block,
+                        _,
+                    >(
+                        Arc::clone(&client),
+                        Arc::new(sp_core::testing::TaskExecutor::new()),
+                    );
+                    let mut sdk = state.into_rpc().remove_context();
+                    sdk.merge(child_state.into_rpc().remove_context()).unwrap();
+                    let ours = crate::rpc::keys::Keys::new(client).into_rpc().remove_context();
+                    let params = |prefix: &str| {
+                        let mut params = Vec::new();
+                        if method.starts_with("childstate_") {
+                            params.push(serde_json::json!(format!(
+                                "0x{}", hex::encode(child.prefixed_storage_key().as_slice())
+                            )));
+                        }
+                        params.push(serde_json::json!(prefix));
+                        if method.contains("Paged") {
+                            params.extend([serde_json::json!(count), serde_json::Value::Null]);
+                        }
+                        params.push(serde_json::json!(header.hash()));
+                        serde_json::to_string(&params).unwrap()
+                    };
+                    let one = params(&format!("0x{}", hex::encode(&rows[0].0)));
+                    let expected = bounded_enumeration(&sdk, method, &one, MAXIMUM).await;
+                    assert!(expected.is_success(), "{method}: {}", expected.as_result());
+                    let actual = bounded_enumeration(&ours, method, &one, MAXIMUM).await;
+                    assert_eq!(actual.as_result(), expected.as_result(), "{method}");
+
+                    let all = params("0x81");
+                    let expected = bounded_enumeration(&sdk, method, &all, MAXIMUM).await;
+                    let error: serde_json::Value = serde_json::from_str(expected.as_result()).unwrap();
+                    assert_eq!(
+                        error["error"]["code"],
+                        jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE,
+                        "{method}: {error}"
+                    );
+                    let before = allocations::process().unwrap();
+                    let actual = bounded_enumeration(&ours, method, &all, MAXIMUM).await;
+                    let allocated = allocations::process().unwrap().since(before).bytes;
+                    assert_eq!(actual.as_result(), expected.as_result(), "{method}");
+                    assert!(
+                        allocated <= ALLOCATED,
+                        "{method}: {count} rows allocated {allocated} bytes before refusal; maximum is {ALLOCATED}"
+                    );
+                }
+            });
+    });
+}
+
+#[test]
+fn enumeration_refuses_before_collecting_main_keys() {
+    enumeration_refuses_before_collecting("state_getKeys");
+}
+
+#[test]
+fn enumeration_refuses_before_collecting_pairs() {
+    enumeration_refuses_before_collecting("state_getPairs");
+}
+
+#[test]
+fn enumeration_refuses_before_collecting_paged_keys() {
+    enumeration_refuses_before_collecting("state_getKeysPaged");
+}
+
+#[test]
+fn enumeration_refuses_before_collecting_paged_keys_alias() {
+    enumeration_refuses_before_collecting("state_getKeysPagedAt");
+}
+
+#[test]
+fn enumeration_refuses_before_collecting_child_keys() {
+    enumeration_refuses_before_collecting("childstate_getKeys");
+}
+
+#[test]
+fn enumeration_refuses_before_collecting_child_paged_keys() {
+    enumeration_refuses_before_collecting("childstate_getKeysPaged");
+}
+
+#[test]
+fn enumeration_refuses_before_collecting_child_paged_keys_alias() {
+    enumeration_refuses_before_collecting("childstate_getKeysPagedAt");
+}
+
+/// A read that fails while the keys are listed ends `state_getKeys` and `state_getPairs` with an
+/// error, where the SDK's handlers answer the keys read before it as the whole list.
+#[tokio::test]
+async fn key_methods_end_with_a_failed_read() {
+    let (_directory, store, client) = runtime_client();
+    let mut sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
+        Arc::clone(&client),
+        Arc::new(sp_core::testing::TaskExecutor::new()),
+    )
+    .0
+    .into_rpc()
+    .remove_context();
+    let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
+    let mut ours = crate::rpc::keys::Keys::new(Arc::clone(&client)).into_rpc().remove_context();
+    let _ = ours.extensions_mut().insert(DenyUnsafe::No);
+    let genesis = store.chain().genesis_hash();
+    for method in ["state_getKeys", "state_getPairs"] {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": ["0x", genesis]
+        })
+        .to_string();
+        let whole: serde_json::Value = serde_json::from_str(
+            &wait::completed("the key request returns", sdk.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        let whole = whole["result"].as_array().unwrap().len();
+        assert!(whole > 0, "{method}");
+
+        shukuzo_store::testing::fail_state_iteration(&store);
+        let short: serde_json::Value = serde_json::from_str(
+            &wait::completed("the key request returns", sdk.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        assert_eq!(short["result"].as_array().unwrap().len(), 0, "{method}");
+
+        shukuzo_store::testing::fail_state_iteration(&store);
+        let refused: serde_json::Value = serde_json::from_str(
+            &wait::completed("the key request returns", ours.raw_json_request(&request, 1))
+                .await
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        assert!(refused["result"].is_null(), "{method}: {refused}");
+        assert_eq!(refused["error"]["code"], 4003, "{method}: {refused}");
+        assert!(
+            refused["error"]["message"].as_str().unwrap().contains("state read failed"),
+            "{method}: {refused}"
+        );
+    }
+}
+
+/// A JSON-RPC endpoint whose bound listener cannot join the runtime serving it ends the node with
+/// that task's failure, as every task the node cannot run without does, instead of the endpoint
+/// going silently.
+#[test]
+fn a_json_rpc_listener_that_cannot_register_ends_the_node() {
+    let (_directory, store, _finalized) = crate::tests::closing_store();
+    let binding = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let bound =
+        crate::rpc::server::bind(&crate::rpc::server::tests::configuration(), binding.handle())
+            .unwrap();
+    // reason: a runtime without its IO driver refuses the listener's registration.
+    let serving = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let (server, _methods) = crate::rpc::server::start(
+        &Arc::downgrade(&store),
+        bound,
+        None,
+        serving.handle(),
+        RpcModule::new(()),
+        Vec::new(),
+        None,
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        1,
+        crate::sockets::FIRST_REQUEST,
+    )
+    .unwrap();
+    serving.block_on(async {
+        for _ in 0..1000 {
+            if store.ended().is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let Some(shukuzo_store::End::Failed(error)) = store.ended() else {
+        panic!("the endpoint went without ending the node: {:?}", store.ended());
+    };
+    assert_eq!(error.to_string(), "task `json-rpc` panicked");
+    drop(server);
+}

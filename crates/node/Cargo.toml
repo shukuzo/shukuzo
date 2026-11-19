@@ -1,0 +1,137 @@
+[package]
+name = "shukuzo-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+bench = false
+
+[dependencies]
+signal-hook.workspace = true
+substrate-prometheus-endpoint.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+httparse.workspace = true
+soketto.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
+bytes.workspace = true
+parking_lot.workspace = true
+# Production builds compile trace-level events and records out of the whole graph; debug stays.
+log = { workspace = true, features = ["release_max_level_debug"] }
+tracing = { workspace = true, features = ["std", "release_max_level_debug"] }
+tracing-log = { workspace = true, features = ["log-tracer", "std"] }
+tracing-subscriber = { workspace = true, features = ["registry", "env-filter", "std"] }
+chrono = { workspace = true, features = ["clock", "std"] }
+fdlimit.workspace = true
+console.workspace = true
+sp-panic-handler.workspace = true
+shukuzo-store = { path = "../store" }
+shukuzo-executor.workspace = true
+sc-executor-common.workspace = true
+shukuzo-sql = { path = "../sql" }
+arrow.workspace = true
+arrow-flight.workspace = true
+tonic.workspace = true
+futures = { workspace = true, features = ["std", "executor"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "fs", "io-util", "sync", "macros"] }
+sc-executor.workspace = true
+yoke.workspace = true
+sc-service.workspace = true
+sc-client-api.workspace = true
+sc-consensus.workspace = true
+sc-consensus-aura.workspace = true
+sc-consensus-babe.workspace = true
+sc-consensus-epochs.workspace = true
+sc-consensus-grandpa.workspace = true
+sc-transaction-pool.workspace = true
+sc-utils.workspace = true
+sc-transaction-pool-api.workspace = true
+sc-network.workspace = true
+sc-network-common.workspace = true
+sc-network-sync.workspace = true
+schnellru.workspace = true
+sc-cli.workspace = true
+substrate-frame-rpc-system.workspace = true
+sc-rpc.workspace = true
+sc-rpc-server.workspace = true
+forwarded-header-value.workspace = true
+governor.workspace = true
+sc-rpc-api.workspace = true
+sp-rpc.workspace = true
+sc-rpc-spec-v2.workspace = true
+array-bytes.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+jsonrpsee = { workspace = true, features = ["client-core", "jsonrpsee-types", "server-core"] }
+sp-blockchain.workspace = true
+sp-consensus.workspace = true
+sp-timestamp = { workspace = true, features = ["std"] }
+async-channel.workspace = true
+rand = { workspace = true, features = ["thread_rng"] }
+rayon.workspace = true
+sp-state-machine = { workspace = true }
+sp-storage = { workspace = true }
+clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context", "string"] }
+url.workspace = true
+hex.workspace = true
+serde_json = { workspace = true, features = ["std", "preserve_order", "raw_value"] }
+either.workspace = true
+shukuzo-core = { path = "../core" }
+sp-core = { workspace = true, features = ["std", "serde"] }
+sp-runtime = { workspace = true, features = ["std"] }
+sp-consensus-grandpa = { workspace = true, features = ["std"] }
+sp-externalities.workspace = true
+sp-api = { workspace = true, features = ["std"] }
+sp-block-builder = { workspace = true, features = ["std"] }
+sp-inherents = { workspace = true, features = ["std"] }
+sp-transaction-pool = { workspace = true, features = ["std"] }
+sp-session = { workspace = true, features = ["std"] }
+sp-keystore.workspace = true
+sp-consensus-aura = { workspace = true, features = ["std"] }
+sp-consensus-babe = { workspace = true, features = ["std"] }
+frame-system-rpc-runtime-api = { workspace = true, features = ["std"] }
+sp-version = { workspace = true, features = ["std"] }
+parity-scale-codec = { workspace = true }
+ethereum = { workspace = true, features = ["with-scale", "with-serde"] }
+sp-io = { workspace = true, features = ["std"] }
+frame-metadata = { workspace = true, features = ["current"] }
+scale-value.workspace = true
+evm-core = { workspace = true, features = ["with-codec"] }
+rlp.workspace = true
+prost-sdk.workspace = true
+frame-decode.workspace = true
+
+foldhash = { workspace = true, features = ["std"] }
+hash-db.workspace = true
+trie-db.workspace = true
+sp-trie.workspace = true
+smallvec.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "net", "std", "time"] }
+rocksdb.workspace = true
+parity-db.workspace = true
+
+[dev-dependencies]
+nix = { workspace = true, features = ["fs", "signal", "term"] }
+wat.workspace = true
+jsonrpsee = { workspace = true, features = ["async-client", "client-ws-transport-no-tls", "macros", "server"] }
+shukuzo-test-support = { workspace = true, features = ["archive", "node"] }
+shukuzo-test-utils.workspace = true
+shukuzo-store = { path = "../store", features = ["testing"] }
+sc-client-db = { workspace = true, features = ["test-helpers"] }
+sp-crypto-hashing.workspace = true
+redb = { workspace = true }
+blake2b_simd.workspace = true
+prost.workspace = true
+scale-info = { workspace = true, features = ["derive"] }
+sp-runtime-interface.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }
+
+[lints]
+workspace = true

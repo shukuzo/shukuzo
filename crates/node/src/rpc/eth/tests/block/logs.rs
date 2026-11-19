@@ -1,0 +1,755 @@
+use crate::rpc::concurrency::TARGET;
+use crate::rpc::eth::tests::block::number::populated;
+use crate::rpc::eth::tests::block::receipts::receipts;
+use crate::rpc::eth::tests::read::{exports, import, import_at};
+use crate::rpc::eth::tests::{Native, native, response, result};
+use crate::rpc::server::tests::{SubscriptionAccounting, SubscriptionProbe};
+use crate::warp::syncing::{Activity, Syncing};
+use core::time::Duration;
+use ethereum::ReceiptV4;
+use futures::StreamExt as _;
+use jsonrpsee::core::client::{ReceivedMessage, TransportReceiverT, TransportSenderT};
+use jsonrpsee::core::server::MethodsError;
+use parity_scale_codec::Encode as _;
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _, TrieCacheContext};
+use sc_consensus::{
+    BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
+    StorageChanges,
+};
+use sc_network_sync::service::syncing_service::ToServiceCommand;
+use sc_network_sync::{SyncState, SyncStatus};
+use serde_json::{Value, json};
+use shukuzo_test_support::{history, runtime};
+use sp_blockchain::HeaderBackend as _;
+use sp_consensus::BlockOrigin;
+use sp_core::{H160, H256};
+use sp_state_machine::Backend as _;
+use sp_storage::StateVersion;
+use std::sync::Arc;
+
+const METHOD: &str = "eth_getLogs";
+
+fn code(seed: u8, receipts: Option<Vec<ReceiptV4>>) -> Vec<u8> {
+    let block = populated(seed, 4);
+    runtime::checking(
+        &exports(seed, 6),
+        &[
+            ("EthereumRuntimeRPCApi_current_block", Vec::new(), Some(block).encode()),
+            ("EthereumRuntimeRPCApi_current_receipts", Vec::new(), receipts.encode()),
+        ],
+    )
+}
+
+fn installed(node: &Native, seed: u8, receipts: Option<Vec<ReceiptV4>>) -> u32 {
+    import(node, code(seed, receipts)).number
+}
+
+#[tokio::test]
+async fn ordered_logs_keep_their_original_indices_across_blocks_and_filters() {
+    let node = native(false);
+    let first = installed(&node, 11, Some(receipts(11)));
+    let second = installed(&node, 12, Some(receipts(12)));
+    let lower = format!("{first:#x}");
+    let upper = format!("{second:#x}");
+    let all = result(&node.module, METHOD, json!([{"fromBlock":lower,"toBlock":upper}])).await;
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 8);
+    for (position, row) in all.iter().enumerate() {
+        assert_eq!(row["blockNumber"], if position < 4 { "0xb" } else { "0xc" });
+        assert_eq!(row["transactionIndex"], format!("{:#x}", position % 4));
+        assert_eq!(row["logIndex"], format!("{:#x}", position % 4));
+        assert_eq!(row["transactionLogIndex"], "0x0");
+        assert_eq!(row["removed"], false);
+    }
+    let topics = json!([null, [H256::repeat_byte(1), H256::repeat_byte(3)]]);
+    let selected = result(
+        &node.module,
+        METHOD,
+        json!({"filter":{
+            "fromBlock":lower, "toBlock":"pending", "topics":topics
+        }}),
+    )
+    .await;
+    assert_eq!(selected, json!([all[1], all[3], all[5], all[7]]));
+    let selected = result(
+        &node.module,
+        METHOD,
+        json!([{
+            "fromBlock":lower,"address":H160::repeat_byte(12),
+            "topics":[[H256::repeat_byte(9),null],null,null]
+        }]),
+    )
+    .await;
+    assert_eq!(selected, json!([all[1], all[4]]));
+    let empty = result(&node.module, METHOD, json!([{"fromBlock":lower,"address":[]}])).await;
+    assert_eq!(empty, json!([]));
+    let future =
+        result(&node.module, METHOD, json!([{"fromBlock":format!("{:#x}",second + 1)}])).await;
+    assert_eq!(future, json!([]));
+}
+
+#[tokio::test]
+async fn a_missing_middle_receipt_fails_the_whole_log_range() {
+    let node = native(false);
+    let first = installed(&node, 11, Some(receipts(11)));
+    let _ = installed(&node, 12, None);
+    let _ = installed(&node, 13, Some(receipts(13)));
+    let reply = response(&node.module, METHOD, json!([{"fromBlock":format!("{first:#x}")}])).await;
+    assert!(reply.get("result").is_none());
+    assert_eq!(reply["error"]["code"], -32603);
+}
+
+#[tokio::test]
+async fn log_filters_reject_contradictory_selectors_and_overlong_alternatives() {
+    let node = native(false);
+    let too_many = vec![H256::zero(); 1025];
+    for filter in [
+        json!({"blockHash":H256::zero(),"fromBlock":"latest"}),
+        json!({"blockHash":H256::zero(),"toBlock":"0x0"}),
+        json!({"topics":[too_many]}),
+        json!({"address":vec![H160::zero(); 1025]}),
+        json!({"unknown":null}),
+    ] {
+        let reply = response(&node.module, METHOD, json!([filter])).await;
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+}
+
+fn transaction_pool(
+    node: &Native,
+    tasks: &sc_service::TaskManager,
+) -> Arc<crate::pool::TransactionPool> {
+    let (pool, _worker_guard) = crate::pool::TransactionPool::new(
+        Arc::clone(&node.client),
+        Arc::clone(&node.store),
+        Arc::new(tasks.spawn_handle()),
+        None,
+        crate::pool::Limits::new(None).unwrap(),
+        sc_service::Role::Full,
+    )
+    .unwrap();
+    Arc::new(pool)
+}
+
+#[tokio::test]
+async fn polling_a_fork_retracts_only_delivered_logs_and_enacts_the_new_branch_in_order() {
+    let mut node = native(false);
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let filters = crate::rpc::eth::filters::module(
+        node.calls(),
+        transaction_pool(&node, &tasks),
+        Arc::new(tasks.spawn_handle()),
+        crate::rpc::eth::filters::Owner {
+            maximum: 4,
+            budget: crate::rpc::server::input().unwrap(),
+        },
+        crate::rpc::tests::clock,
+        [7, 19],
+    )
+    .unwrap();
+    node.module.merge(filters).unwrap();
+    let common = import(&node, code(11, Some(receipts(11))));
+    let _ = installed(&node, 12, Some(receipts(12)));
+    let _ = installed(&node, 13, Some(receipts(13)));
+    let blocks = result(&node.module, "eth_newBlockFilter", json!([])).await;
+    let logs = result(&node.module, "eth_newFilter", json!([{"topics":[null,H256::zero()]}])).await;
+    let old = populated(13, 4).header.hash();
+    assert_eq!(result(&node.module, "eth_getFilterChanges", json!([blocks])).await, json!([old]));
+    let initial = result(&node.module, "eth_getFilterChanges", json!([logs])).await;
+    assert_eq!(initial.as_array().unwrap().len(), 1);
+    assert_eq!(initial[0]["blockHash"], json!(old));
+    assert_eq!(initial[0]["removed"], false);
+    let side = import_at(&node, &common, code(22, Some(receipts(22))));
+    let _ = import_at(&node, &side, code(23, Some(receipts(23))));
+    let hashes = [populated(22, 4).header.hash(), populated(23, 4).header.hash()];
+    let changed = result(&node.module, "eth_getFilterChanges", json!([logs])).await;
+    let changed = changed.as_array().unwrap();
+    assert_eq!(changed.len(), 3);
+    let mut retracted = initial[0].clone();
+    retracted["removed"] = json!(true);
+    assert_eq!(changed[0], retracted);
+    for (row, hash) in changed[1..].iter().zip(hashes) {
+        assert_eq!(row["blockHash"], json!(hash));
+        assert_eq!(row["removed"], false);
+    }
+    assert_eq!(result(&node.module, "eth_getFilterChanges", json!([blocks])).await, json!(hashes));
+    assert_eq!(result(&node.module, "eth_getFilterChanges", json!([logs])).await, json!([]));
+    let current = result(&node.module, "eth_getFilterLogs", json!([logs])).await;
+    assert_eq!(current, json!([changed[2]]));
+    assert_eq!(result(&node.module, "eth_uninstallFilter", json!([logs])).await, true);
+    let missing = response(&node.module, "eth_getFilterChanges", json!([logs])).await;
+    assert_eq!(missing["error"]["code"], -32603);
+}
+
+#[tokio::test]
+async fn an_import_sends_the_committed_ethereum_header_and_matching_logs_to_open_subscriptions() {
+    let mut node = native(false);
+    let parent = import(&node, code(11, Some(receipts(11))));
+    assert_eq!(node.client.info().best_hash, parent.hash());
+    let _tasks = subscriptions(&mut node);
+    let mut heads = node.module.subscribe("eth_subscribe", ["newHeads"], 2).await.unwrap();
+    let mut logs = node
+        .module
+        .subscribe(
+            "eth_subscribe",
+            [json!("logs"), json!({"topics":[null,H256::repeat_byte(2)]})],
+            2,
+        )
+        .await
+        .unwrap();
+    let state = node.store.state_at(parent.hash(), TrieCacheContext::Untrusted).unwrap();
+    let main_storage_changes = vec![(
+        sp_core::storage::well_known_keys::CODE.to_vec(),
+        Some(code(12, Some(receipts(12)))),
+    )];
+    let (root, transaction) = state.storage_root(
+        main_storage_changes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+        StateVersion::V1,
+    );
+    drop(state);
+    let header = history::child(&parent, root);
+    let hash = header.hash();
+    let mut block = BlockImportParams::new(BlockOrigin::NetworkBroadcast, header);
+    block.body = Some(Vec::new());
+    block.fork_choice = Some(ForkChoiceStrategy::LongestChain);
+    block.state_action =
+        StateAction::ApplyChanges(StorageChanges::Changes(sp_state_machine::StorageChanges {
+            main_storage_changes,
+            transaction,
+            transaction_storage_root: root,
+            ..Default::default()
+        }));
+    assert_eq!(node.client.import_block(block).await.unwrap(), ImportResult::imported(true));
+    assert_eq!(node.client.info().best_hash, hash);
+    let (head, _) =
+        shukuzo_test_utils::wait::completed("the imported Ethereum head", heads.next::<Value>())
+            .await
+            .unwrap()
+            .unwrap();
+    let (log, _) =
+        shukuzo_test_utils::wait::completed("the matching Ethereum log", logs.next::<Value>())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(head["number"], "0xc");
+    assert_eq!(head["hash"], json!(populated(12, 4).header.hash()));
+    let expected =
+        result(&node.module, METHOD, json!([{"topics":[null,H256::repeat_byte(2)]}])).await;
+    assert_eq!(expected, json!([log]));
+    assert_eq!(log["transactionIndex"], "0x2");
+    assert_eq!(log["removed"], false);
+}
+
+fn subscriptions(node: &mut Native) -> sc_service::TaskManager {
+    subscriptions_with_sync(node, Arc::new(Syncing::new(Activity::Idle)))
+}
+
+fn subscriptions_with_sync(
+    node: &mut Native,
+    transitions: Arc<Syncing>,
+) -> sc_service::TaskManager {
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let subscriptions = crate::rpc::eth::subscriptions::module(
+        node.calls(),
+        transaction_pool(node, &tasks),
+        Arc::new(tasks.spawn_handle()),
+        Arc::clone(&node.synchronizer),
+        transitions,
+        crate::rpc::eth::filters::Owner {
+            maximum: 4,
+            budget: crate::rpc::server::input().unwrap(),
+        },
+        crate::rpc::tests::clock,
+    )
+    .unwrap();
+    node.module.merge(subscriptions).unwrap();
+    tasks
+}
+
+#[tokio::test]
+async fn committing_to_the_store_sends_an_ethereum_head_without_an_sdk_import() {
+    let mut node = native(false);
+    let _ = installed(&node, 11, Some(receipts(11)));
+    let _tasks = subscriptions(&mut node);
+    let mut heads = node.module.subscribe("eth_subscribe", ["newHeads"], 2).await.unwrap();
+
+    let _ = installed(&node, 12, Some(receipts(12)));
+
+    let (head, _) =
+        shukuzo_test_utils::wait::completed("the committed Ethereum head", heads.next::<Value>())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(head["number"], "0xc");
+    assert_eq!(head["hash"], json!(populated(12, 4).header.hash()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_block() {
+    let mut node = native(false);
+    let height = installed(&node, 11, Some(receipts(11)));
+    let transitions = Arc::new(Syncing::new(Activity::Idle));
+    let _tasks = subscriptions_with_sync(&mut node, Arc::clone(&transitions));
+    let held = node.pool.try_acquire().unwrap();
+    let mut subscription = node.module.subscribe("eth_subscribe", ["syncing"], 2).await.unwrap();
+    let (idle, _) = subscription.next::<Value>().await.unwrap().unwrap();
+    assert_eq!(idle, false);
+    transitions.publish(Activity::Major);
+    let _ =
+        tokio::time::timeout(TARGET, async { drop(node.commands.next().await) }).await.unwrap_err();
+    drop(held);
+
+    let Some(ToServiceCommand::Status(send)) = node.commands.next().await else {
+        panic!("the admitted subscription queries sync status");
+    };
+    let _ = node.pool.try_acquire().unwrap_err();
+    send.send(SyncStatus {
+        state: SyncState::Downloading { target: 42 },
+        best_seen_block: Some(42),
+        num_peers: 0,
+        queued_blocks: 0,
+        state_sync: None,
+        warp_sync: None,
+    })
+    .unwrap();
+    let (progress, _) = subscription.next::<Value>().await.unwrap().unwrap();
+    assert_eq!(
+        progress,
+        json!({
+            "startingBlock":height, "currentBlock":height, "highestBlock":42
+        })
+    );
+    assert_eq!(node.pool.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn non_log_subscriptions_ignore_log_selector_conflicts() {
+    let mut node = native(false);
+    let _tasks = subscriptions(&mut node);
+    let filter = json!({"blockHash": H256::zero(), "fromBlock": "latest"});
+    for kind in ["newHeads", "syncing", "newPendingTransactions"] {
+        let accepted =
+            node.module.subscribe("eth_subscribe", [json!(kind), filter.clone()], 2).await;
+        assert!(accepted.is_ok(), "{kind}: {:?}", accepted.err());
+    }
+    let refused = node.module.subscribe("eth_subscribe", [json!("logs"), filter], 2).await;
+    let Err(MethodsError::JsonRpc(error)) = refused else {
+        panic!("logs accepted contradictory selectors");
+    };
+    assert_eq!(
+        serde_json::to_value(error).unwrap(),
+        json!({
+            "code": -32602,
+            "message": "Invalid params",
+            "data": "blockHash cannot be combined with fromBlock or toBlock"
+        })
+    );
+}
+
+/// Serves the Ethereum and SDK chain/state subscriptions on a connection with three call slots.
+fn subscription_server(
+    node: &Native,
+    permits: usize,
+) -> (crate::rpc::server::Server, Arc<jsonrpsee::Methods>) {
+    let runtime = tokio::runtime::Handle::current();
+    let mut config = crate::rpc::server::tests::configuration();
+    config.max_subs_per_conn = 7;
+    let store = Arc::downgrade(&node.store);
+    node.pool.add_permits(permits - 1);
+    crate::rpc::server::start(
+        &store,
+        crate::rpc::server::bind(&config, &runtime).unwrap(),
+        None,
+        &runtime,
+        node.module.clone(),
+        Vec::new(),
+        None,
+        Arc::clone(&node.pool),
+        2,
+        crate::sockets::FIRST_REQUEST,
+    )
+    .unwrap()
+}
+
+async fn socket(
+    server: &crate::rpc::server::Server,
+) -> (impl TransportSenderT, impl TransportReceiverT) {
+    jsonrpsee::client_transport::ws::WsTransportClientBuilder::default()
+        .build(format!("ws://{}", server.listen_addrs()[0]).parse().unwrap())
+        .await
+        .unwrap()
+}
+
+async fn item(receiver: &mut impl TransportReceiverT) -> Value {
+    loop {
+        match tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, receiver.receive())
+            .await
+            .expect("the subscription sends a frame before the socket deadline")
+            .unwrap()
+        {
+            ReceivedMessage::Text(text) => return serde_json::from_str(&text).unwrap(),
+            ReceivedMessage::Pong => {}
+            message => panic!("unexpected WebSocket message: {message:?}"),
+        }
+    }
+}
+
+async fn subscribe(
+    socket: &mut (impl TransportSenderT, impl TransportReceiverT),
+    id: u32,
+    method: &str,
+    params: Value,
+) -> Value {
+    socket
+        .0
+        .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string())
+        .await
+        .unwrap();
+    let answer = item(&mut socket.1).await;
+    assert_eq!(answer["id"], id, "{answer}");
+    assert!(answer["result"].is_string(), "{method}: {answer}");
+    let digits = answer["result"].as_str().unwrap().strip_prefix("0x").unwrap();
+    assert_eq!(digits.len(), 32, "{method}: {answer}");
+    assert!(digits.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+    answer["result"].clone()
+}
+
+#[tokio::test]
+async fn a_drained_subscription_reply_releases_the_request_answer_account() {
+    let mut node = native(false);
+    let _tasks = subscriptions(&mut node);
+    let mut connections = observe_connections(&mut node, None);
+    let (server, _methods) = subscription_server(&node, 1);
+    let mut ws = socket(&server).await;
+    let answers = connections.recv().await.unwrap().answers;
+    let before = answers.remaining_shared();
+    let id = subscribe(&mut ws, 1, "eth_subscribe", json!(["newHeads"])).await;
+    shukuzo_test_utils::wait::completed("the idle subscription releases its answer", async {
+        while answers.remaining_shared() != before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    ws.0.send(json!({"jsonrpc":"2.0","id":2,"method":"eth_unsubscribe","params":[id]}).to_string())
+        .await
+        .unwrap();
+    assert_eq!(item(&mut ws.1).await["result"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_in_process_subscription_waits_while_the_memo_pool_is_busy() {
+    let mut node = native(false);
+    let _ = installed(&node, 11, Some(receipts(11)));
+    let _tasks = subscriptions(&mut node);
+    let gate = Arc::new(crate::rpc::tests::MemoGate::default());
+    let _ = node.module.extensions_mut().insert(Arc::clone(&gate));
+    let rpc = sc_service::RpcHandlers::new(Arc::new(node.module.clone()), Vec::new());
+    let (answer, mut events) = rpc
+        .rpc_query(r#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}"#)
+        .await
+        .unwrap();
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert!(answer.get("result").is_some(), "{answer}");
+
+    let _ = installed(&node, 12, Some(receipts(12)));
+    gate.reached.notified().await;
+    let held = node.pool.try_acquire().unwrap();
+    gate.resume.notify_one();
+    let _ = tokio::time::timeout(2 * TARGET, events.recv()).await.unwrap_err();
+    tokio::time::resume();
+    drop(held);
+    let event = shukuzo_test_utils::wait::completed("the in-process head arrives", events.recv())
+        .await
+        .unwrap();
+    let event: Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(event["params"]["subscription"], answer["result"]);
+    assert_eq!(event["params"]["result"]["hash"], json!(populated(12, 4).header.hash()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_head_producer_does_not_wait_for_its_connection_slots() {
+    let mut node = native(false);
+    let _ = installed(&node, 11, Some(receipts(11)));
+    let _tasks = subscriptions(&mut node);
+    let gate = Arc::new(crate::rpc::tests::MemoGate::default());
+    let mut connections = observe_connections(&mut node, Some(Arc::clone(&gate)));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let _ = node
+        .module
+        .register_async_method("hold", {
+            let release = Arc::clone(&release);
+            move |_, _, _| {
+                let release = Arc::clone(&release);
+                async move { release.acquire().await.is_ok() }
+            }
+        })
+        .unwrap();
+    let (server, _methods) = subscription_server(&node, 4);
+    let mut sub = socket(&server).await;
+    let connection = connections.recv().await.unwrap().connection;
+    let id = subscribe(&mut sub, 1, "eth_subscribe", json!(["newHeads"])).await;
+    let mut other = socket(&server).await;
+    let _ = installed(&node, 12, Some(receipts(12)));
+    shukuzo_test_utils::wait::completed(
+        "the subscribed head reaches the memo",
+        gate.reached.notified(),
+    )
+    .await;
+    for id in [2, 3, 4] {
+        sub.0.send(json!({"jsonrpc":"2.0","id":id,"method":"hold"}).to_string()).await.unwrap();
+    }
+    wait_slots(&connection, 0).await;
+    let pool = node.pool.acquire().await.unwrap();
+    gate.resume.notify_one();
+
+    let hash = node.client.info().best_hash;
+    shukuzo_test_utils::wait::completed("the subscribed head is the elected producer", async {
+        while !node.memo.is_running(&hash, "EthereumRuntimeRPCApi_current_block") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    other
+        .0
+        .send(
+            json!({
+                "jsonrpc":"2.0", "id":1, "method":"eth_getBlockTransactionCountByNumber", "params":["latest"]
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    drop(pool);
+    let answer = item(&mut other.1).await;
+    assert_eq!(answer["id"], 1, "{answer}");
+    assert_eq!(answer["result"], "0x4", "{answer}");
+    let event = item(&mut sub.1).await;
+    assert_eq!(event["params"]["subscription"], id, "{event}");
+    assert_eq!(event["params"]["result"]["hash"], json!(populated(12, 4).header.hash()));
+    assert_eq!(connection.calls().available_permits(), 0);
+    release.add_permits(3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_log_update_counts_work_across_its_blocks_but_excludes_admission() {
+    let mut node = native(false);
+    let common = import(&node, code(11, Some(receipts(11))));
+    let old = import(&node, code(12, Some(receipts(12))));
+    let side = import_at(&node, &common, code(22, Some(receipts(22))));
+    let mut operation = node.store.begin_operation().unwrap();
+    operation.mark_head(old.hash()).unwrap();
+    node.store.commit_operation(operation).unwrap();
+
+    let _tasks = subscriptions(&mut node);
+    let gate = Arc::new(crate::rpc::tests::MemoGate::default());
+    let _ = node.module.extensions_mut().insert(Arc::clone(&gate));
+    let rpc = sc_service::RpcHandlers::new(Arc::new(node.module.clone()), Vec::new());
+    let (answer, mut events) = rpc
+        .rpc_query(r#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["logs"]}"#)
+        .await
+        .unwrap();
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert!(answer.get("result").is_some(), "{answer}");
+
+    let held = node.pool.try_acquire().unwrap();
+    let _ = import_at(&node, &side, code(23, Some(receipts(23))));
+    let wait = crate::rpc::eth::logs::TIMEOUT + Duration::from_secs(1);
+    let _ = tokio::time::timeout(wait, gate.reached.notified()).await.unwrap_err();
+    drop(held);
+
+    // These cuts occur at the two enacted blocks' runtime reads, after admission to
+    // capture each state and before either block has an elected producer.
+    for work in [6, 5] {
+        shukuzo_test_utils::wait::completed(
+            "the next block or receipt read",
+            gate.reached.notified(),
+        )
+        .await;
+        tokio::time::advance(Duration::from_secs(work)).await;
+        gate.resume.notify_one();
+    }
+    tokio::time::resume();
+    let frame = shukuzo_test_utils::wait::completed("the cumulative log deadline", events.recv())
+        .await
+        .unwrap();
+    let frame: Value = serde_json::from_str(&frame).unwrap();
+    assert_eq!(frame["params"]["subscription"], answer["result"]);
+    assert_eq!(frame["params"]["error"], "query timeout of 10 seconds exceeded");
+}
+
+fn observe_connections(
+    node: &mut Native,
+    memo: Option<Arc<crate::rpc::tests::MemoGate>>,
+) -> tokio::sync::mpsc::Receiver<SubscriptionAccounting> {
+    let (connections, receiver) = tokio::sync::mpsc::channel(2);
+    let _ = node.module.extensions_mut().insert(SubscriptionProbe { connections, memo });
+    receiver
+}
+
+async fn wait_slots(connection: &crate::rpc::concurrency::Connection, free: usize) {
+    shukuzo_test_utils::wait::completed(
+        "the connection reaches its expected free call slots",
+        async {
+            while connection.calls().available_permits() != free {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn closing_a_socket_releases_a_subscription_waiting_to_be_accepted() {
+    let mut node = native(false);
+    let _tasks = subscriptions(&mut node);
+    let mut connections = observe_connections(&mut node, None);
+    let (server, _methods) = subscription_server(&node, 1);
+    let mut ws = socket(&server).await;
+    let SubscriptionAccounting { connection, bounded, answers: _ } =
+        connections.recv().await.unwrap();
+    let held = connection.pool().try_acquire().unwrap();
+
+    ws.0.send(
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}"#.to_owned(),
+    )
+    .await
+    .unwrap();
+    wait_slots(&connection, 2).await;
+    assert_eq!(free_subscriptions(&bounded), 6);
+    drop(ws);
+    released(&connection, &bounded).await;
+    drop(held);
+    assert_eq!(connection.pool().available_permits(), 1);
+}
+
+#[tokio::test]
+async fn closing_a_socket_releases_an_accepted_subscription_waiting_to_read() {
+    let mut node = native(false);
+    let _ = installed(&node, 11, Some(receipts(11)));
+    let _tasks = subscriptions(&mut node);
+    let mut connections = observe_connections(&mut node, None);
+    let (server, _methods) = subscription_server(&node, 1);
+    let mut ws = socket(&server).await;
+    let SubscriptionAccounting { connection, bounded, answers: _ } =
+        connections.recv().await.unwrap();
+    let _ = subscribe(&mut ws, 1, "eth_subscribe", json!(["newHeads"])).await;
+    wait_slots(&connection, 3).await;
+
+    let held = connection.pool().try_acquire().unwrap();
+    let _ = installed(&node, 12, Some(receipts(12)));
+    wait_slots(&connection, 2).await;
+    assert_eq!(free_subscriptions(&bounded), 6);
+    drop(ws);
+    released(&connection, &bounded).await;
+    drop(held);
+    assert_eq!(connection.pool().available_permits(), 1);
+}
+
+async fn released(
+    connection: &crate::rpc::concurrency::Connection,
+    bounded: &jsonrpsee::core::server::BoundedSubscriptions,
+) {
+    wait_slots(connection, 3).await;
+    shukuzo_test_utils::wait::completed(
+        "the closed socket releases the subscription unit",
+        async {
+            while free_subscriptions(bounded) != 7 {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await;
+    assert_eq!(connection.pool().available_permits(), 0);
+}
+
+fn free_subscriptions(bounded: &jsonrpsee::core::server::BoundedSubscriptions) -> usize {
+    let permits: Vec<_> = (0..bounded.max()).map_while(|_| bounded.acquire()).collect();
+    permits.len()
+}
+
+async fn heads_on_one_connection(count: u32, permits: usize) {
+    let mut node = native(false);
+    let _ = installed(&node, 11, Some(receipts(11)));
+    let _tasks = subscriptions(&mut node);
+    let (server, _methods) = subscription_server(&node, permits);
+    let mut ws = socket(&server).await;
+    let mut subscriptions = Vec::new();
+    for id in 1..=count {
+        subscriptions.push(subscribe(&mut ws, id, "eth_subscribe", json!(["newHeads"])).await);
+    }
+    for seed in [12, 13] {
+        let _ = installed(&node, seed, Some(receipts(seed)));
+        let mut pending = subscriptions.clone();
+        for _ in 0..count {
+            let update = item(&mut ws.1).await;
+            assert_eq!(update["method"], "eth_subscription");
+            let event = &update["params"];
+            let subscriber = pending.iter().position(|id| *id == event["subscription"]).unwrap();
+            let _ = pending.remove(subscriber);
+            assert_eq!(event["result"]["number"], format!("{seed:#x}"), "{update}");
+            assert_eq!(
+                event["result"]["hash"],
+                json!(populated(seed, 4).header.hash()),
+                "{update}"
+            );
+        }
+        assert_eq!(pending.len(), 0);
+    }
+    let stopped = server.handle().clone();
+    drop((ws, server));
+    shukuzo_test_utils::wait::completed("the RPC server stops", stopped.stopped()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn more_subscriptions_than_call_slots_receive_each_ethereum_head() {
+    heads_on_one_connection(4, 4).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ethereum_heads_keep_arriving_when_open_subscriptions_fill_the_call_slots() {
+    heads_on_one_connection(3, 3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_subscriptions_send_their_current_items_with_two_ethereum_subscriptions_idle() {
+    use sc_rpc_api::chain::ChainApiServer as _;
+    use sc_rpc_api::state::StateApiServer as _;
+
+    let mut node = native(false);
+    let best = import(&node, code(11, Some(receipts(11))));
+    let finalized = node.client.header(node.client.info().finalized_hash).unwrap().unwrap();
+    let version = node.client.runtime_version_at(best.hash()).unwrap();
+    let tasks = subscriptions(&mut node);
+    let spawner: sc_rpc::SubscriptionTaskExecutor = Arc::new(tasks.spawn_handle());
+    let chain = sc_rpc::chain::new_full(Arc::clone(&node.client), Arc::clone(&spawner)).into_rpc();
+    let state = sc_rpc::state::new_full(Arc::clone(&node.client), spawner).0.into_rpc();
+    node.module.merge(chain).unwrap();
+    node.module.merge(state).unwrap();
+    let (server, _methods) = subscription_server(&node, 2);
+    let mut ws = socket(&server).await;
+    let _ = subscribe(&mut ws, 1, "eth_subscribe", json!(["newHeads"])).await;
+    let _ = subscribe(&mut ws, 2, "eth_subscribe", json!(["logs", {}])).await;
+    for (id, method, params, notification, expected) in [
+        (3, "chain_subscribeNewHeads", json!([]), "chain_newHead", json!(best)),
+        (4, "chain_subscribeAllHeads", json!([]), "chain_allHead", json!(best)),
+        (5, "chain_subscribeFinalizedHeads", json!([]), "chain_finalizedHead", json!(finalized)),
+        (6, "state_subscribeRuntimeVersion", json!([]), "state_runtimeVersion", json!(version)),
+        (
+            7,
+            "state_subscribeStorage",
+            json!([["0x00"]]),
+            "state_storage",
+            json!({"block":best.hash(),"changes":[["0x00",null]]}),
+        ),
+    ] {
+        let subscription = subscribe(&mut ws, id, method, params).await;
+        assert_eq!(
+            item(&mut ws.1).await,
+            json!({"jsonrpc":"2.0","method":notification,
+                "params":{"subscription":subscription,"result":expected}}),
+        );
+    }
+    let stopped = server.handle().clone();
+    drop((ws, server));
+    shukuzo_test_utils::wait::completed("the RPC server stops", stopped.stopped()).await;
+}
