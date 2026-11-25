@@ -1,0 +1,107 @@
+[package]
+name = "shukuzo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tracing = { workspace = true, features = ["std", "release_max_level_debug"] }
+shukuzo-store = { path = "../store" }
+shukuzo-sql = { path = "../sql" }
+arrow.workspace = true
+arrow-flight.workspace = true
+tonic.workspace = true
+futures = { workspace = true, features = ["std", "executor"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "fs", "io-util", "sync", "macros"] }
+sc-service.workspace = true
+sc-client-api.workspace = true
+sc-network.workspace = true
+sc-cli.workspace = true
+rustyline.workspace = true
+sp-storage = { workspace = true }
+clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context", "string"] }
+either.workspace = true
+shukuzo-allocator.workspace = true
+shukuzo-node = { path = "../node" }
+shukuzo-core = { path = "../core" }
+sp-runtime = { workspace = true, features = ["std"] }
+substrate-prometheus-endpoint.workspace = true
+
+[dev-dependencies]
+tracing-log = { workspace = true, features = ["log-tracer", "std"] }
+tracing-subscriber = { workspace = true, features = ["registry", "env-filter", "std"] }
+sp-panic-handler.workspace = true
+sc-consensus-babe-rpc.workspace = true
+sc-block-builder = { workspace = true }
+wat.workspace = true
+jsonrpsee = { workspace = true, features = ["async-client", "client-ws-transport-no-tls", "server"] }
+shukuzo-test-support = { workspace = true, features = ["archive", "node"] }
+shukuzo-test-utils.workspace = true
+shukuzo-store = { path = "../store", features = ["testing"] }
+sc-client-db = { workspace = true, features = ["test-helpers"] }
+sp-crypto-hashing.workspace = true
+frame-metadata = { workspace = true, features = ["current"] }
+redb = { workspace = true }
+prost.workspace = true
+scale-info = { workspace = true, features = ["derive"] }
+sp-runtime-interface.workspace = true
+sc-tracing.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }
+bytes.workspace = true
+parking_lot.workspace = true
+shukuzo-executor = { workspace = true, features = ["testing"] }
+sc-executor-common.workspace = true
+sc-executor.workspace = true
+sc-chain-spec.workspace = true
+sc-consensus.workspace = true
+sc-consensus-aura.workspace = true
+sc-consensus-babe.workspace = true
+sc-consensus-epochs.workspace = true
+sc-consensus-grandpa.workspace = true
+sc-transaction-pool.workspace = true
+sc-utils.workspace = true
+sc-transaction-pool-api.workspace = true
+sc-network-common.workspace = true
+sc-network-sync.workspace = true
+substrate-frame-rpc-system.workspace = true
+sc-rpc.workspace = true
+sc-rpc-server.workspace = true
+sc-rpc-api.workspace = true
+sc-rpc-spec-v2.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+sp-blockchain.workspace = true
+sp-consensus.workspace = true
+sp-timestamp = { workspace = true, features = ["std"] }
+async-channel.workspace = true
+rayon.workspace = true
+sp-state-machine = { workspace = true }
+hex.workspace = true
+serde_json = { workspace = true, features = ["std", "preserve_order", "raw_value"] }
+sp-core = { workspace = true, features = ["std", "serde"] }
+sp-consensus-grandpa = { workspace = true, features = ["std"] }
+sp-api = { workspace = true, features = ["std"] }
+sp-inherents = { workspace = true, features = ["std"] }
+sp-transaction-pool = { workspace = true, features = ["std"] }
+sp-keystore.workspace = true
+sp-consensus-aura = { workspace = true, features = ["std"] }
+sp-consensus-babe = { workspace = true, features = ["std"] }
+sp-version = { workspace = true, features = ["std"] }
+parity-scale-codec = { workspace = true }
+prost-sdk.workspace = true
+frame-decode.workspace = true
+sp-trie.workspace = true
+zstd.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+rocksdb.workspace = true
+
+[[bin]]
+name = "shukuzo"
+path = "src/main.rs"
+bench = false
+
+[lints]
+workspace = true

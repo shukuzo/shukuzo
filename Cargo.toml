@@ -10,6 +10,7 @@ members = [
     "crates/test-support",
     "crates/sql",
     "crates/node",
+    "crates/shukuzo",
 ]
 default-members = [
     "crates/core",
@@ -17,6 +18,7 @@ default-members = [
     "crates/store",
     "crates/sql",
     "crates/node",
+    "crates/shukuzo",
 ]
 
 [workspace.package]
