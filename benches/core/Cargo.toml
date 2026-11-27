@@ -1,0 +1,39 @@
+[package]
+name = "shukuzo-core_bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+
+[[bin]]
+name = "shukuzo-core_bench"
+path = "src/main.rs"
+bench = false
+
+[dependencies]
+arrow.workspace = true
+flate2 = { workspace = true, features = ["rust_backend"] }
+frame-decode.workspace = true
+frame-metadata = { workspace = true, features = ["current", "legacy", "std"] }
+hash-db.workspace = true
+hex = { workspace = true, features = ["std"] }
+parity-scale-codec = { workspace = true, features = ["derive", "std"] }
+petgraph.workspace = true
+scale-bits.workspace = true
+scale-decode.workspace = true
+scale-info = { workspace = true, features = ["decode", "derive"] }
+serde_json = { workspace = true, features = ["std"] }
+shukuzo-allocator.workspace = true
+shukuzo-core = { path = "../../crates/core" }
+shukuzo-test-utils.workspace = true
+sp-core.workspace = true
+sp-crypto-hashing.workspace = true
+sp-runtime = { workspace = true, features = ["std"] }
+sp-storage.workspace = true
+sp-trie = { workspace = true, features = ["std"] }
+trie-db.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true

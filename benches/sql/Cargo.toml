@@ -1,0 +1,49 @@
+[package]
+name = "shukuzo-sql_bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+
+[[bin]]
+name = "shukuzo-sql_bench"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+arrow.workspace = true
+arrow-csv.workspace = true
+arrow-flight.workspace = true
+arrow-json.workspace = true
+datafusion = { workspace = true, features = ["datetime_expressions", "encoding_expressions", "nested_expressions", "recursive_protection", "sql"] }
+frame-decode.workspace = true
+frame-metadata = { workspace = true, features = ["current", "legacy"] }
+futures = { workspace = true, features = ["executor", "std"] }
+hex = { workspace = true, features = ["std"] }
+parity-scale-codec = { workspace = true, features = ["derive"] }
+parking_lot.workspace = true
+parquet = { workspace = true, features = ["arrow", "zstd"] }
+prost.workspace = true
+prost-types = { workspace = true, features = ["std"] }
+rayon.workspace = true
+sc-executor.workspace = true
+scale-info = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+shukuzo-allocator.workspace = true
+shukuzo-core = { path = "../../crates/core" }
+shukuzo-sql = { path = "../../crates/sql" }
+shukuzo-store = { path = "../../crates/store" }
+shukuzo-test-support.workspace = true
+shukuzo-test-utils.workspace = true
+sp-core = { workspace = true, features = ["serde"] }
+sp-crypto-hashing.workspace = true
+sp-runtime = { workspace = true, features = ["serde"] }
+sp-storage.workspace = true
+sp-trie.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util"] }
+tonic.workspace = true
+
+[lints]
+workspace = true

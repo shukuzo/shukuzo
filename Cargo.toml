@@ -4,13 +4,18 @@ exclude = ["vendor/redb"]
 members = [
     "crates/allocator",
     "crates/core",
-    "crates/test-utils",
     "crates/executor",
     "crates/store",
-    "crates/test-support",
     "crates/sql",
     "crates/node",
+    "benches/core",
+    "benches/executor",
+    "benches/store",
+    "benches/sql",
+    "benches/node",
     "crates/shukuzo",
+    "crates/test-support",
+    "crates/test-utils",
 ]
 default-members = [
     "crates/core",

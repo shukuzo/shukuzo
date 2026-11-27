@@ -1,0 +1,45 @@
+[package]
+name = "shukuzo-executor_bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+
+[[bin]]
+name = "shukuzo-executor_bench"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+cumulus-primitives-proof-size-hostfunction = { workspace = true, features = ["std"] }
+frame-benchmarking = { workspace = true, features = ["std"] }
+hex = { workspace = true, features = ["std"] }
+parity-scale-codec.workspace = true
+sc-allocator.workspace = true
+sc-executor.workspace = true
+sc-executor-common.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+shukuzo-allocator.workspace = true
+shukuzo-executor = { path = "../../crates/executor" }
+shukuzo-test-utils.workspace = true
+sp-core = { workspace = true, features = ["std"] }
+sp-crypto-ec-utils = { workspace = true, features = ["bls12-381", "std"] }
+sp-crypto-hashing = { workspace = true, features = ["std"] }
+sp-externalities = { workspace = true, features = ["std"] }
+sp-io = { workspace = true, features = ["std"] }
+sp-runtime = { workspace = true, features = ["std"] }
+sp-runtime-interface = { workspace = true, features = ["std"] }
+sp-state-machine = { workspace = true, features = ["std"] }
+sp-trie.workspace = true
+sp-version = { workspace = true, features = ["std"] }
+sp-wasm-interface = { workspace = true, features = ["std", "wasmtime"] }
+tempfile.workspace = true
+tracing.workspace = true
+wasmtime = { workspace = true, features = ["cache", "cranelift", "jitdump", "parallel-compilation", "pooling-allocator"] }
+wat.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true
