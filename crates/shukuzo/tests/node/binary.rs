@@ -711,7 +711,12 @@ fn readers_use_the_recorded_blocks_per_file_without_a_flag() {
     drop(store);
     let proof = directory.path().join("proof");
     for args in [
-        vec!["query", "--format", "json", "SELECT max(number) AS head FROM blocks"],
+        vec![
+            "query",
+            "--format",
+            "json",
+            "SELECT max(number) AS head FROM blocks WHERE number >= 61",
+        ],
         vec!["prove", "--at", &head, "--key", "0x00", "--output", proof.to_str().unwrap()],
     ] {
         let output = collected(

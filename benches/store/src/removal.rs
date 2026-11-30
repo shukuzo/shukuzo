@@ -166,7 +166,6 @@ fn orphans(inputs: &Inputs) {
                             cache_bytes: generated::CACHE_BYTES,
                             open_files: 1024,
                         },
-                        hasher: shukuzo_store::SeedableRandomState::fixed(),
                     },
                 )
                 .unwrap(),
@@ -257,7 +256,6 @@ fn stores(inputs: &Inputs, ranges: usize, window: u32) -> Vec<Held> {
                         cache_bytes: generated::CACHE_BYTES,
                         open_files: 1024,
                     },
-                    hasher: shukuzo_store::SeedableRandomState::fixed(),
                 },
             )
             .unwrap();

@@ -1,7 +1,9 @@
 //! Independent local Index derivation and complete-domain comparison.
 use crate::committed;
+use arrow::array::AsArray as _;
+use arrow::datatypes::UInt32Type;
 use core::ops::RangeInclusive;
-use parity_scale_codec::{Decode as _, Encode as _};
+use parity_scale_codec::Encode as _;
 use redb::ReadableDatabase as _;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::File;
@@ -298,25 +300,36 @@ pub(crate) async fn index_derives_alike(
     first: u32,
     head: u32,
 ) {
-    // A signed version 4 extrinsic, `0x84`, names its signer as `MultiAddress::Id`, `0x00`, and a
-    // 32-byte account.
-    let account = shukuzo_test_support::slice::slice()
-        .blocks
-        .iter()
-        .flat_map(|block| &block.body)
-        .map(|extrinsic| Vec::<u8>::decode(&mut extrinsic.encode().as_slice()).unwrap())
-        .find(|bytes| bytes[..2] == [0x84, 0x00])
-        .unwrap()[2..34]
-        .to_vec();
+    // The recorded System.Account key is absent before 8,870,584 and inserted there.
+    let account = "fe72cf3000ee3e66c6d592a76ad140e80996406d30e64b3bdc540e401884f3a2";
+    let key = hex::decode(format!(
+        "26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9400de092688939fca13665eba784507d{account}"
+    ))
+    .unwrap();
     let query = format!(
-        "SELECT * FROM index('sp_core::crypto::AccountId32', X'{}', {first}, {head}) ORDER BY entry, key_suffix, block",
-        hex::encode(&account)
+        "SELECT * FROM index('sp_core::crypto::AccountId32', X'{account}', {first}, {head}) ORDER BY pallet, entry, key, block"
     );
     let mut answers = Vec::new();
     for (store, _) in &stores {
         answers.push(committed::query(store, query.clone()).await);
     }
-    assert!(answers[0].iter().map(arrow::array::RecordBatch::num_rows).sum::<usize>() > 0);
+    assert!(
+        answers[0].iter().any(|batch| {
+            let blocks = batch.column(0).as_primitive::<UInt32Type>();
+            let pallets = batch.column(1).as_string_view();
+            let entries = batch.column(2).as_string_view();
+            let keys = batch.column(3).as_binary_view();
+            let present = batch.column(4).as_boolean();
+            (0..batch.num_rows()).any(|row| {
+                blocks.value(row) == 8_870_584
+                    && pallets.value(row) == "System"
+                    && entries.value(row) == "Account"
+                    && keys.value(row) == key.as_slice()
+                    && present.value(row)
+            })
+        }),
+        "the account insertion from the recorded slice was absent"
+    );
     assert_eq!(answers[0], answers[1]);
     let chain = Arc::clone(stores[0].0.chain());
     // reason: the files table is read from each store's database, which its open Store holds.
@@ -324,9 +337,13 @@ pub(crate) async fn index_derives_alike(
         assert!(Arc::try_unwrap(store).is_ok(), "a query retained its Store");
         directory
     });
-    let index = Entry::Index(scale_info::Path::from_segments_unchecked(
+    let logical = scale_info::Path::from_segments_unchecked(
         ["sp_core", "crypto", "AccountId32"].map(str::to_owned),
-    ));
+    );
+    let mut physical = chain.extension().index_path(&logical).clone();
+    // reason: this fixture has no runtime overrides, and index() writes the keys occurrence.
+    physical.segments.insert(0, String::from("keys"));
+    let index = Entry::Index(physical);
     let [source, target] = directories;
     compare_index_files(
         Indexed { path: source, files: &index_files(source, &index) },

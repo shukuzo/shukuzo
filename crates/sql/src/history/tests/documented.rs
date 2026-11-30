@@ -74,10 +74,10 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history() {
                     .split("\n## Read state at a block\n")
                     .nth(1)
                     .unwrap()
-                    .split("~~~sql\n")
+                    .split("```sql\n")
                     .nth(1)
                     .unwrap()
-                    .split("\n~~~")
+                    .split("\n```")
                     .next()
                     .unwrap()
                     .replace("BLOCK", &number.to_string());

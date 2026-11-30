@@ -180,17 +180,20 @@ async fn unjustified_archive_tail_is_refused_at_its_bound() {
     .unwrap_err();
     assert_eq!(refused.to_string(), format!("archive blocks 32 to {last} carry no justification"));
     assert_eq!(source.head(), Some((31, headers[2].hash())));
-    assert_eq!(values(&source).await.last(), Some(&(31, 30)));
+    assert_eq!(values(&source, 30).await.last(), Some(&(31, 30)));
 }
 
-async fn values(store: &Arc<Store>) -> Vec<(u32, u32)> {
+async fn values(store: &Arc<Store>, first_held: u32) -> Vec<(u32, u32)> {
     shukuzo_test_utils::wait::completed("the archive history query returns its rows", async {
         let imported = store.finalized(None).unwrap().unwrap();
+        let last = imported.header().number;
         let output = Session::new(&Head::new(Arc::clone(store)), imported, 64 << 20)
             .await
             .unwrap()
             .execute(
-                "SELECT block, value FROM \"Public\".\"Item_history\" ORDER BY block",
+                &format!(
+                    "SELECT block, value FROM table_changes('Public.Item', {first_held}, {last}) ORDER BY block"
+                ),
                 HashMap::<String, _>::new().into(),
             )
             .await

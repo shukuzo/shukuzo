@@ -414,22 +414,41 @@ async fn flight_sql() {
     let (store, heads) = restored(directory.path());
     let (uri, task) = start(Arc::clone(&store), 64 << 20, Duration::from_secs(60)).await;
     let mut client = client(&uri, &task).await;
-    let sql = "SELECT * FROM \"Ledger\".\"Packets\" ORDER BY key_0";
-    let (expected_schema, expected) = wait::completed("the local query returns its rows", async {
-        let local = Session::new(&Head::new(Arc::clone(&store)), heads[0].clone(), 64 << 20)
-            .await
-            .unwrap()
-            .execute(sql, HashMap::<String, _>::new().into())
-            .await
-            .unwrap();
-        let schema = local.schema();
-        let rows =
-            tokio::task::spawn_blocking(move || local.collect::<Result<Vec<_>, _>>().unwrap())
+    let sql = "SELECT key_0, value FROM \"Ledger\".\"Packets\" ORDER BY key_0";
+    let (table_schema, expected_schema, expected) =
+        wait::completed("the local query returns its rows", async {
+            let head = Head::new(Arc::clone(&store));
+            let local = Session::new(&head, heads[0].clone(), 64 << 20).await.unwrap();
+            let full = local
+                .execute("SELECT * FROM \"Ledger\".\"Packets\"", HashMap::<String, _>::new().into())
                 .await
                 .unwrap();
-        (schema, rows)
-    })
-    .await;
+            let table_schema = full.schema();
+            let refusal = tokio::task::spawn_blocking(move || full.collect::<Result<Vec<_>, _>>())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("storage row has no held write; writes are held from block 100"),
+                "{refusal}"
+            );
+            let projected = Session::new(&head, heads[0].clone(), 64 << 20)
+                .await
+                .unwrap()
+                .execute(sql, HashMap::<String, _>::new().into())
+                .await
+                .unwrap();
+            let schema = projected.schema();
+            let rows = tokio::task::spawn_blocking(move || {
+                projected.collect::<Result<Vec<_>, _>>().unwrap()
+            })
+            .await
+            .unwrap();
+            (table_schema, schema, rows)
+        })
+        .await;
     let info =
         task.wait("the Flight query executes", client.execute(sql.into(), None)).await.unwrap();
     let mut other = crate::flight::client(&uri, &task).await;
@@ -497,7 +516,7 @@ async fn flight_sql() {
     // reason: a described statement has no result yet, so its schema states no status.
     assert!(!schema.metadata().contains_key("shukuzo.status"));
     let command = CommandStatementQuery {
-        query: "SELECT * FROM entry_at('\"Ledger\".\"Packets\"', 100)".into(),
+        query: "SELECT key_0, value FROM \"Ledger\".\"Packets\" VERSION AS OF 100".into(),
         transaction_id: None,
     };
     let schema = task
@@ -545,7 +564,7 @@ async fn flight_sql() {
     let stored_schema = tables[0].column(4).as_binary::<i32>().value(0);
     let stored_schema =
         Schema::try_from(arrow_flight::IpcMessage(stored_schema.to_vec().into())).unwrap();
-    assert_eq!(stored_schema.fields(), expected_schema.fields());
+    assert_eq!(stored_schema.fields(), table_schema.fields());
     let info = task
         .wait(
             "the Flight SQL information returns",
@@ -741,7 +760,10 @@ async fn flight_connection_age_ends_a_connection_and_its_tickets() {
     let (uri, task) = start(store, 64 << 20, Duration::from_millis(500)).await;
     let mut client = client(&uri, &task).await;
     let info = task
-        .wait("the Flight query executes", client.execute("SELECT number FROM blocks".into(), None))
+        .wait(
+            "the Flight query executes",
+            client.execute("SELECT number FROM blocks WHERE number >= 100".into(), None),
+        )
         .await
         .unwrap();
     let expires = SystemTime::try_from(info.endpoint[0].expiration_time.unwrap()).unwrap();
@@ -1075,7 +1097,10 @@ async fn flight_selects_authenticated_heads() {
             let info = task
                 .wait(
                     "the Flight query executes",
-                    client.execute("SELECT MAX(number) AS number FROM blocks".into(), None),
+                    client.execute(
+                        "SELECT MAX(number) AS number FROM blocks WHERE number >= 100".into(),
+                        None,
+                    ),
                 )
                 .await
                 .unwrap();
@@ -1408,7 +1433,14 @@ async fn flight_permits_queries_by_their_pools() {
         .wait("the Flight query executes", client.execute("SELECT 2".into(), None))
         .await
         .unwrap_err();
-    assert!(refused.to_string().contains("every Flight query pool is in use"), "{refused}");
+    let assert_slot_limit = |refused: FlightError| {
+        let FlightError::Tonic(status) = refused else {
+            panic!("query admission preserves the Flight status: {refused}")
+        };
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(status.message(), "Flight query slot limit 1 reached");
+    };
+    assert_slot_limit(refused);
     // reason: a call the head's declarations answer plans no query, so it holds no pool.
     let info = task
         .wait(
@@ -1461,10 +1493,7 @@ async fn flight_permits_queries_by_their_pools() {
         async || {
             match client.execute("SELECT 3".into(), None).await {
                 Ok(info) => released = Some(info),
-                Err(error) => assert!(
-                    error.to_string().contains("every Flight query pool is in use"),
-                    "{error}"
-                ),
+                Err(error) => assert_slot_limit(error),
             }
             released.is_some()
         },

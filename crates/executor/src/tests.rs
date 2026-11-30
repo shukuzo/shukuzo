@@ -126,7 +126,7 @@ fn runtime_cache_hits_allocate_nothing() {
     let (_, instance) = counted(|| {
         sc_executor::with_externalities_safe(
             &mut ext,
-            AssertUnwindSafe(|| runtime.call(&executor.shared, "empty", &[])),
+            AssertUnwindSafe(|| runtime.call(&executor.shared, "empty", &[], None)),
         )
         .expect("externalities scope")
         .expect("instance call")

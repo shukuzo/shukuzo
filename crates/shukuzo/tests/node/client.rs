@@ -2670,7 +2670,7 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
             )
             .unwrap();
     }
-    let wasm = crate::support::executor();
+    let wasm = crate::support::executor().for_state_machine();
     let executor = Arc::new(
         sc_service::LocalCallExecutor::new(
             Arc::clone(&store),

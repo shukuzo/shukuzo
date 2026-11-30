@@ -697,6 +697,7 @@ fn client<
     spawn: Box<dyn SpawnNamed>,
 ) -> Result<Arc<ClientOf<B, Executor<HostFunctions>>>, sc_service::Error> {
     let chain = store.chain();
+    let wasm = chain.executor().for_state_machine();
     client_with(
         client_config(config, chain),
         config.prometheus_registry().cloned(),
@@ -704,7 +705,7 @@ fn client<
         backend,
         genesis,
         spawn,
-        chain.executor(),
+        &wasm,
     )
 }
 

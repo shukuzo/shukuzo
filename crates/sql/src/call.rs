@@ -29,6 +29,7 @@ use std::fmt;
 use std::sync::Arc;
 
 mod declared;
+mod output;
 mod projection;
 #[cfg(test)]
 mod tests;
@@ -224,29 +225,21 @@ impl Series {
                     .map_err(external("runtime call"))?;
                 finalized_hash(finalized.as_ref(), block)?
             };
-        let output = self
-            .executor
-            .call(hash, &self.export, &run.input, CallContext::Offchain)
-            .map_err(external("runtime call"))?;
-        let bytes = output.capacity();
-        let encoded = output.len();
-        charge
-            .grow(bytes)
-            .map_err(StoreError::from)
-            .map_err(external("runtime call decode"))
-            .map_err(|error| {
-                error.context(format!(
-                    "runtime call result has {encoded} bytes, query memory limit is {limit} bytes"
-                ))
-            })?;
+        let output = output::call(
+            self.executor.as_ref(),
+            &(hash, block),
+            &(&self.export, &run.input),
+            charge.split(0),
+            limit,
+        )?;
+        let encoded = output.bytes().len();
         let raw = match &self.view {
-            Some(view) => unwrap_view(view, &output)?,
-            None => &output,
+            Some(view) => unwrap_view(view, output.bytes())?,
+            None => output.bytes(),
         };
         let value = decode(&run.program, raw, charge)
             .map_err(|error| result_size(error, encoded, limit))?;
         drop(output);
-        charge.shrink(bytes);
         let value = match &self.domain {
             Some(domain) => projection::array(domain, &value, charge)
                 .map_err(|error| result_size(error, encoded, limit))?,

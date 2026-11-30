@@ -5,14 +5,16 @@ mod proofs;
 mod trie_roots;
 
 use parity_scale_codec::Encode as _;
+use parking_lot::Mutex;
 use sc_executor::error::Error;
 use sc_executor::{RuntimeVersionOf as _, WasmExecutor};
-use shukuzo_executor::{Executor, MissingImports};
+use shukuzo_executor::{Executor, MissingImports, OutputAdmission};
 use sp_core::traits::{
     CallContext, CodeExecutor as _, ReadRuntimeVersion as _, WrappedRuntimeCode,
 };
-use sp_state_machine::BasicExternalities;
+use sp_state_machine::{BasicExternalities, ReadOnlyExternalities, new_in_mem};
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::wasm::{HEAP_BASE, MEMORY, code, legacy, runtime, version};
 
@@ -286,6 +288,55 @@ fn memory_bounds_answer_as_the_sdk() {
         "Err(AbortedDueToTrap(MessageWithBacktrace { message: ",
     );
     assert!(refusal.contains("memory read is out of bounds"), "{refusal}");
+}
+
+#[test]
+fn output_admission_sees_the_validated_length_once() {
+    let pair = Pair::new();
+    let wasm = runtime(&[
+        MEMORY,
+        HEAP_BASE,
+        ECHO,
+        r#"(func (export "invalid") (param i32 i32) (result i64)
+            (i64.const 0x00000001ffffffff))"#,
+    ]);
+    let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
+    let code = code(&fetcher, None);
+    let input = b"known output";
+    let expected = pair
+        .sdk
+        .call(&mut BasicExternalities::default(), &code, "echo", input, CallContext::Offchain)
+        .0
+        .unwrap();
+    let backend = new_in_mem::<sp_core::Blake2Hasher>();
+    let mut direct = ReadOnlyExternalities::from(&backend);
+    let unextended = pair.ours.call(&mut direct, &code, "echo", input, CallContext::Offchain).0;
+    assert_eq!(unextended.unwrap(), expected);
+
+    let executor = pair.ours.for_state_machine();
+    for admit in [false, true] {
+        let mut ext = BasicExternalities::default();
+        let observed = Arc::new(Mutex::new(None));
+        let witness = Arc::clone(&observed);
+        ext.register_extension(OutputAdmission::new(move |len| {
+            *witness.lock() = Some(len);
+            admit
+        }));
+        let result = executor.call(&mut ext, &code, "echo", input, CallContext::Offchain).0;
+        assert_eq!(*observed.lock(), Some(expected.len()));
+        if admit {
+            assert_eq!(result.unwrap(), expected);
+        } else {
+            assert!(result.is_err());
+        }
+        let repeated = executor.call(&mut ext, &code, "echo", input, CallContext::Offchain).0;
+        assert_eq!(repeated.unwrap(), expected);
+    }
+
+    let mut ext = BasicExternalities::default();
+    ext.register_extension(OutputAdmission::new(|_| panic!("invalid output cannot be admitted")));
+    let result = executor.call(&mut ext, &code, "invalid", input, CallContext::Offchain).0;
+    assert!(matches!(result, Err(Error::OutputExceedsBounds)));
 }
 
 /// With `:heappages` zero the memory is the module's one page: a heap from 32,744 holds the empty

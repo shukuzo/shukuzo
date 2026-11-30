@@ -16,6 +16,7 @@ sc-executor.workspace = true
 sc-executor-common.workspace = true
 sp-core = { workspace = true, features = ["std"] }
 sp-crypto-hashing = { workspace = true, features = ["std"] }
+sp-externalities = { workspace = true, features = ["std"] }
 sp-io = { workspace = true, features = ["std"] }
 sp-runtime-interface = { workspace = true, features = ["std"] }
 sp-version = { workspace = true, features = ["std"] }
@@ -48,7 +49,6 @@ sp-crypto-ec-utils = { workspace = true, features = ["bls12-381", "std"] }
 cumulus-primitives-proof-size-hostfunction = { workspace = true, features = ["std"] }
 sp-runtime = { workspace = true, features = ["std"] }
 sp-state-machine = { workspace = true, features = ["std"] }
-sp-externalities = { workspace = true, features = ["std"] }
 sp-panic-handler.workspace = true
 sp-trie.workspace = true
 serde_json = { workspace = true, features = ["std"] }

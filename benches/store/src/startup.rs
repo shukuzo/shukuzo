@@ -57,7 +57,6 @@ pub(crate) fn run() {
                             cache_bytes: generated::CACHE_BYTES,
                             open_files: 1024,
                         },
-                        hasher: shukuzo_store::SeedableRandomState::fixed(),
                     },
                 )
                 .unwrap(),

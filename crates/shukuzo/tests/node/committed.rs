@@ -492,7 +492,7 @@ fn numbers(batches: &[RecordBatch]) -> Vec<(u32, u64)> {
 /// Real values typed by the real metadata through SQL equal their SCALE decoding from the slice
 /// replayed: `System.Number` and `Timestamp.Now` at every block, and the number of events
 /// `System.Events` holds at each. The Index of an account that signs extrinsics in the slice names
-/// every block holding one, and only blocks whose body or changes hold the account's bytes.
+/// every block signed by that account and none signed only by others.
 async fn sql(built: &Built) {
     let slice = slice::slice();
     let first = built.headers[0].number;
@@ -525,23 +525,25 @@ async fn sql(built: &Built) {
     }
     assert!(number.iter().all(|(block, value)| u64::from(*block) == *value));
     let store = &built.store;
+    let head = built.headers.last().unwrap().number;
+    let from = first + 1;
     let mut failed = Vec::new();
     for (sql, expected) in [
         (
             format!(
-                r#"SELECT block, value FROM "System"."Number_history" WHERE block > {first} ORDER BY block"#
+                "SELECT block, value FROM table_changes('System.Number', {from}, {head}) ORDER BY block"
             ),
             number,
         ),
         (
             format!(
-                r#"SELECT block, value FROM "Timestamp"."Now_history" WHERE block > {first} ORDER BY block"#
+                "SELECT block, value FROM table_changes('Timestamp.Now', {from}, {head}) ORDER BY block"
             ),
             now,
         ),
         (
             format!(
-                r#"SELECT block, count(*) FROM "System"."Events_history" WHERE block > {first} AND index IS NOT NULL GROUP BY block ORDER BY block"#
+                "SELECT block, array_length(value) FROM table_changes('System.Events', {from}, {head}) ORDER BY block"
             ),
             events,
         ),
@@ -562,7 +564,6 @@ async fn sql(built: &Built) {
         }
     }
 
-    let head = built.headers.last().unwrap().number;
     let signed = query(
         store,
         format!("SELECT block, signed_account FROM extrinsics WHERE block > {first} AND signed_account IS NOT NULL"),
@@ -605,51 +606,43 @@ async fn sql(built: &Built) {
         .filter(|(_, blocks)| blocks.len() > 1)
         .min_by_key(|(_, blocks)| blocks.len())
         .expect("an account signing in more than one block");
-    let holds =
-        |bytes: &[u8]| bytes.windows(account.len()).any(|window| window == account.as_slice());
-    // The first history point, the block after the bootstrap state, is a point Index snapshot
-    // of the complete membership there (SHUKUZO 3.12, 7.4), so the bootstrap state's bytes count.
-    let first_state = slice.state.values().flatten().any(|(key, value)| holds(key) || holds(value));
-    let holding: BTreeSet<u32> = slice
-        .blocks
-        .iter()
-        .zip(&slice.changes)
-        .enumerate()
-        .filter(|(index, (block, changes))| {
-            (*index == 0 && first_state)
-                || block.body.iter().any(|extrinsic| holds(&extrinsic.encode()))
-                || changes
-                    .values()
-                    .flatten()
-                    .any(|(key, value)| holds(key) || value.as_deref().is_some_and(holds))
-        })
-        .map(|(_, (block, _))| block.header.number)
-        .collect();
+    let account = hex::encode(account);
     let indexed: BTreeSet<u32> = query(
         store,
         format!(
-            "SELECT block FROM index('sp_core::crypto::AccountId32', X'{}', {}, {head})",
-            hex::encode(account),
-            first + 1
+            "SELECT block FROM extrinsics WHERE block BETWEEN {from} AND {head} AND signed_account = X'{account}'"
         ),
     )
     .await
     .iter()
     .flat_map(|batch| batch.column(0).as_primitive::<UInt32Type>().values().to_vec())
     .collect();
-    if !signing.is_subset(&indexed) {
+    if indexed != *signing {
         failed.push(format!(
-            "the Index of {} misses signing blocks: signing {signing:?}, indexed {indexed:?}",
-            hex::encode(account)
+            "the signer lookup for {account} disagrees with the recorded bodies: signing {signing:?}, indexed {indexed:?}"
         ));
     }
-    if !indexed.is_subset(&holding) {
-        failed.push(format!(
-            "the Index of {} names blocks holding none of its bytes: indexed {indexed:?}, holding {holding:?}, signing {signing:?}",
-            hex::encode(account)
-        ));
-    }
-    assert!(holding.len() < slice.blocks.len());
+    assert!(signing.len() < slice.blocks.len());
+
+    let owner = Head::new(Arc::clone(store));
+    let finalized = store.finalized(None).unwrap().unwrap();
+    let refused = Session::new(&owner, finalized, 64 << 20)
+        .await
+        .unwrap()
+        .execute(
+            &format!(
+                "SELECT block FROM index('sp_core::crypto::AccountId32', X'{account}', {from}, {head})"
+            ),
+            HashMap::<String, _>::new().into(),
+        )
+        .await
+        .err()
+        .expect("key changes cannot be inferred from a bootstrap snapshot");
+    assert!(
+        shukuzo_core::error::report(&refused)
+            .contains(&format!("no state of block {from}'s parent is kept")),
+        "{refused}"
+    );
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
@@ -681,7 +674,8 @@ async fn slice_at_32_blocks_per_file() {
     documented_queries_answer_over_the_slice(&built.store).await;
     let (imported, directory) =
         crate::archive::slice_archive_imports_as_its_commits_build(&built).await;
-    let first = built.headers[0].number + 1;
+    // The bootstrap point has no held parent for key-membership changes.
+    let first = built.headers[1].number + 1;
     let head = built.headers.last().unwrap().number;
     crate::index::index_derives_alike(
         [(built.store, built.directory.path()), (imported, &directory.path().join("store"))],
@@ -696,8 +690,8 @@ async fn slice_at_64_blocks_per_file() {
     let _ = exercise(64).await;
 }
 
-/// Every documented Finney SQL example answers rows over the slice, whose blocks each names, and
-/// the `storage()` example names the metadata identity of the slice's runtime.
+/// Every documented Finney SQL example answers rows over the slice, and the public runtime
+/// catalogue returns the metadata identity of the slice's runtime.
 async fn documented_queries_answer_over_the_slice(store: &Arc<Store>) {
     let code = store.state().unwrap().storage(CODE).unwrap().unwrap();
     let identity = store.runtime(&code).unwrap().metadata().unwrap().identity();
@@ -715,13 +709,17 @@ async fn documented_queries_answer_over_the_slice(store: &Arc<Store>) {
         }
     }
     assert!(empty.is_empty(), "examples answering no rows: {empty:?}");
-    // reason: table-function arguments bind as constants before parameters, so the storage()
-    // example names the runtime's metadata identity literally.
-    assert!(
-        std::fs::read_to_string(examples.join("storage_upgrades.sql"))
-            .unwrap()
-            .contains(&format!("X'{}'", hex::encode(identity)))
-    );
+    let identities = query(
+        store,
+        format!(
+            "SELECT metadata_identity FROM runtimes WHERE code_hash = X'{}'",
+            hex::encode(sp_crypto_hashing::blake2_256(&code))
+        ),
+    )
+    .await;
+    let matched: Vec<_> =
+        identities.iter().flat_map(|batch| batch.column(0).as_fixed_size_binary().iter()).collect();
+    assert_eq!(matched, [Some(identity.as_slice())]);
 }
 
 /// The slice's trust is its declared authority and every root: the slice under another

@@ -15,6 +15,7 @@ either.workspace = true
 parking_lot.workspace = true
 datafusion = { workspace = true, features = ["sql", "nested_expressions", "encoding_expressions", "datetime_expressions", "recursive_protection"] }
 shukuzo-core = { path = "../core" }
+shukuzo-executor.workspace = true
 shukuzo-store = { path = "../store" }
 arrow.workspace = true
 chrono.workspace = true
@@ -42,7 +43,6 @@ serde_json.workspace = true
 sp-consensus-grandpa.workspace = true
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
-shukuzo-executor.workspace = true
 shukuzo-store = { path = "../store", features = ["testing"] }
 sc-consensus-grandpa = { workspace = true }
 redb.workspace = true

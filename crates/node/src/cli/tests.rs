@@ -11,7 +11,7 @@ use futures::FutureExt as _;
 use sc_cli::{CliConfiguration as _, SubstrateCli as _, SyncMode};
 use scale_info::Path;
 use shukuzo_core::merkle::Entry;
-use shukuzo_sql::sqlparser::dialect::GenericDialect;
+use shukuzo_sql::sqlparser::dialect::{DatabricksDialect, GenericDialect};
 use shukuzo_sql::sqlparser::parser::Parser;
 use shukuzo_sql::sqlparser::tokenizer::TokenizerError;
 use shukuzo_test_support::generated;
@@ -180,10 +180,14 @@ async fn status_rejects_a_success_reply_missing_the_jsonrpc_version() {
 #[test]
 fn published_guides_have_parsed_commands_and_sql() {
     let parse_sql = |specimen: &str| {
-        assert!(
-            !Parser::parse_sql(&GenericDialect, specimen).unwrap().is_empty(),
-            "empty SQL example"
-        );
+        let statements = if specimen.contains("VERSION AS OF BLOCK") {
+            // The generic dialect does not enable table version syntax.
+            let sql = specimen.replace("VERSION AS OF BLOCK", "VERSION AS OF 1");
+            Parser::parse_sql(&DatabricksDialect, &sql)
+        } else {
+            Parser::parse_sql(&GenericDialect, specimen)
+        };
+        assert!(!statements.unwrap().is_empty(), "empty SQL example");
     };
     let guides = [
         ("README.md", include_str!("../../../../README.md"), (11, 0)),
