@@ -2,7 +2,7 @@ use super::{Function, Request};
 use crate::error::{SqlError, external};
 use crate::{arguments, tables};
 use arrow::array::ArrayRef;
-use arrow::datatypes::Field;
+use arrow::datatypes::{DataType, Field};
 use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use frame_decode::runtime_apis::RuntimeApiTypeInfo as _;
@@ -189,10 +189,11 @@ pub(crate) fn compile(
         }
         let _ = align(request, &input.name, &declarations, &schemas, &[], charge)?;
     }
+    let paths = columns.paths("value");
     let result = if columns.uses("value") {
         schemas.clear();
         schemas.extend(declarations.iter().map(|run| &run.result));
-        Some(align(request, "value", &declarations, &schemas, &columns.paths("value"), charge)?)
+        Some(align(request, "value", &declarations, &schemas, &paths, charge)?)
     } else {
         None
     };
@@ -203,10 +204,48 @@ pub(crate) fn compile(
         let input = encode(run, last, &request.inputs, charge).map_err(|error| {
             error.context(format!("{request} at block {block} (spec {})", run.spec))
         })?;
-        let program = Program::new(&run.result, 0).map_err(external("runtime call result"))?;
+        let program = result_program(&run.result, &paths, charge)?;
         calls.push(Call { blocks: run.blocks.clone(), input, program });
     }
     Ok((calls, result))
+}
+
+/// Projects complete record members by their name in this runtime, retaining the native layout
+/// of nested values for alignment. A tagged enum's tag requires its native arms.
+fn result_program(schema: &Schema, paths: &[Vec<String>], charge: &mut Charge) -> Result<Program> {
+    if paths.is_empty() || paths.iter().any(Vec::is_empty) {
+        return whole_result_program(schema);
+    }
+    let [(_, native)] = schema.columns() else {
+        return Err(DataFusionError::Internal(String::from("runtime call has one result")));
+    };
+    let DataType::Struct(fields) = native.data_type() else { return whole_result_program(schema) };
+    if fields.find("tag").is_some() && fields.find("variants").is_some() {
+        return whole_result_program(schema);
+    }
+    let count = fields.iter().filter(|field| requested_member(field, paths)).count();
+    if count == 0 || count == fields.len() {
+        return whole_result_program(schema);
+    }
+    let mut indices = Vec::new();
+    let mut scratch = charge.split(0);
+    scratch.reserve(&mut indices, count).map_err(memory_error)?;
+    let bytes = count.checked_mul(size_of::<usize>()).ok_or(MemoryError::Overflow);
+    scratch.grow(bytes.map_err(memory_error)?).map_err(memory_error)?;
+    for (index, field) in fields.iter().enumerate() {
+        if requested_member(field, paths) {
+            indices.push(vec![index]);
+        }
+    }
+    Program::selected_charged(schema, 0, &indices, charge).map_err(external("runtime call result"))
+}
+
+fn whole_result_program(schema: &Schema) -> Result<Program> {
+    Program::new(schema, 0).map_err(external("runtime call result"))
+}
+
+fn requested_member(field: &Field, paths: &[Vec<String>]) -> bool {
+    paths.iter().any(|path| path.first().is_some_and(|name| name == field.name()))
 }
 
 fn names(request: &Request, first: &Signature, declarations: &[Signature]) -> Result<()> {

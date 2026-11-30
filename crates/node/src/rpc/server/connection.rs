@@ -131,11 +131,20 @@ impl Output {
 
     /// At least `WRITE_BYTES` wait for the socket.
     pub(crate) fn full(&self) -> bool {
-        self.queued + self.open.len() >= WRITE_BYTES
+        self.pending() >= WRITE_BYTES
+    }
+
+    pub(crate) fn pending(&self) -> usize {
+        self.queued + self.open.len()
     }
 
     /// Writes what the socket takes without waiting.
     pub(crate) fn write(&mut self, stream: &TcpStream) -> std::io::Result<()> {
+        self.write_pending(stream).map(drop)
+    }
+
+    /// Writes what the socket takes and returns the number of bytes still queued.
+    pub(crate) fn write_pending(&mut self, stream: &TcpStream) -> std::io::Result<usize> {
         self.close();
         while !self.chunks.is_empty() {
             let mut slices = [IoSlice::new(&[]); SLICES];
@@ -157,7 +166,9 @@ impl Output {
             let mut wrote = match stream.try_write_vectored(ready) {
                 Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
                 Ok(wrote) => wrote,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Ok(self.queued);
+                }
                 Err(error) => return Err(error),
             };
             self.queued -= wrote;
@@ -178,7 +189,7 @@ impl Output {
                 }
             }
         }
-        Ok(())
+        Ok(0)
     }
 
     /// Drops what is queued but the chunk whose writing has begun: one frame, or the whole

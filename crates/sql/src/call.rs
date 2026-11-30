@@ -21,7 +21,7 @@ use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::Domain;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::{Store, StoreError, schema};
+use shukuzo_store::{ErrorKind, Store, StoreError, schema};
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_runtime::generic::BlockId;
@@ -243,14 +243,16 @@ impl Series {
             Some(view) => unwrap_view(view, &output)?,
             None => &output,
         };
-        let value = decode(&run.program, raw, charge)?;
+        let value = decode(&run.program, raw, charge)
+            .map_err(|error| result_size(error, encoded, limit))?;
         drop(output);
         charge.shrink(bytes);
         let value = match &self.domain {
-            Some(domain) => projection::array(domain, &value, charge)?,
+            Some(domain) => projection::array(domain, &value, charge)
+                .map_err(|error| result_size(error, encoded, limit))?,
             None => Arc::new(NullArray::new(1)),
         };
-        self.batch(block, &value, charge)
+        self.batch(block, &value, charge).map_err(|error| result_size(error, encoded, limit))
     }
 
     fn batch(&self, block: u32, value: &ArrayRef, charge: &mut Charge) -> Result<RecordBatch> {
@@ -303,6 +305,21 @@ fn decode(program: &Program, output: &[u8], charge: &mut Charge) -> Result<Array
     }
     let column = builder.finish(charge).map_err(invalid_result)?;
     Ok(Arc::clone(column.value()))
+}
+
+fn result_size(error: DataFusionError, encoded: usize, limit: usize) -> DataFusionError {
+    let root = error.find_root();
+    let exhausted = matches!(root, DataFusionError::ResourcesExhausted(_))
+        || matches!(root, DataFusionError::External(cause) if cause
+            .downcast_ref::<SqlError>()
+            .is_some_and(|failure| failure.kind() == ErrorKind::Exhausted));
+    if exhausted {
+        error.context(format!(
+            "runtime call result has {encoded} bytes, query memory limit is {limit} bytes"
+        ))
+    } else {
+        error
+    }
 }
 
 fn invalid_result(error: DecodeError) -> DataFusionError {

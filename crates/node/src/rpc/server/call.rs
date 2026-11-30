@@ -453,7 +453,7 @@ impl Calls {
         if batch.clone().next().is_none() {
             return refused_batch(request, ErrorObjectOwned::from(ErrorCode::InvalidRequest)).await;
         }
-        let mut answers: Option<Writer> = None;
+        let mut answers: Option<Writer<[Extensions; 0]>> = None;
         for entry in batch {
             let answer = match self.member(request, entry, limiter, input).await {
                 Ok(Some(answer)) => answer,
@@ -502,9 +502,9 @@ impl Calls {
     async fn joined(
         &self,
         request: &Request,
-        writer: Option<Writer>,
+        writer: Option<Writer<[Extensions; 0]>>,
         answer: bytes::Bytes,
-    ) -> Result<Writer, RpcError> {
+    ) -> Result<Writer<[Extensions; 0]>, RpcError> {
         let mut writer = match writer {
             Some(writer) => writer,
             None => {
@@ -791,8 +791,11 @@ impl Calls {
             return Err(RpcError::NoSubscriptions);
         }
         let response = request.response(&borrowed_id(id))?;
-        let reservation =
-            if callback.is_none() { Some(response.sdk(&borrowed_id(id)).await?) } else { None };
+        let reservation = if callback.is_none() {
+            Some(response.sdk(&borrowed_id(id), permits.as_ref()).await?)
+        } else {
+            None
+        };
         let mut extensions = if matches!(callback, Some(MethodCallback::Sync(_))) {
             self.extensions.take()
         } else {
@@ -954,10 +957,13 @@ impl Calls {
             };
             Entered { node: &self.node, future }.await
         } else {
-            let _permits_guard = permits;
             match self.extensions(request, None, &id.value, Some(callback), None).await {
-                Ok(extensions) => self.ready(&id.value, params, callback, extensions),
+                Ok(extensions) => {
+                    let _permits_guard = permits;
+                    self.ready(&id.value, params, callback, extensions)
+                }
                 Err(error) => {
+                    drop(permits);
                     return Reply::from(request.error(borrowed_id(&id.value), error).await);
                 }
             }
@@ -1386,6 +1392,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_keeps_a_timed_out_native_member_and_its_next_answer() {
+        let module = jsonrpsee::RpcModule::try_from(crate::rpc::answer::Blocking {
+            name: "native",
+            producer: Arc::new(|params, _, writer| {
+                match params.one::<u32>().map_err(Box::new)? {
+                    0 => Err(RpcError::AnswerTimeout),
+                    value => writer.value(&value),
+                }
+            }),
+        })
+        .unwrap();
+        let calls = calls(module, 4096);
+        let body = serde_json::to_vec(&serde_json::json!([
+            {"jsonrpc":"2.0", "id":1, "method":"native", "params":[0]},
+            {"jsonrpc":"2.0", "id":2, "method":"native", "params":[7]},
+        ]))
+        .unwrap();
+        let reply = calls.answer(Shape::Batch, &body, None, None).await.unwrap().into_bytes();
+        let busy = MethodResponse::error(Id::Number(1), ErrorObjectOwned::from(RpcError::Busy));
+        let next = MethodResponse::response(Id::Number(2), ResponsePayload::success(7), 4096);
+        assert_eq!(
+            reply.as_ref(),
+            format!("[{},{}]", busy.as_result(), next.as_result()).as_bytes()
+        );
+        drop(reply);
+        assert_eq!(calls.answers.remaining_shared(), calls.answers.limit());
+    }
+
+    #[tokio::test]
     async fn sdk_batch_return_admission_drops_unsent_answers_before_refusal() {
         const MAXIMUM: usize = 64 << 10;
         const AVAILABLE: usize = 24 << 10;
@@ -1441,6 +1476,105 @@ pub(crate) mod tests {
         assert_eq!(root.remaining_shared(), root.limit());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn answer_releases_a_permit_waiting_on_a_batch_grant_at_the_deadline() {
+        const MAXIMUM: usize = 4096;
+        let large = "x".repeat(2 * crate::rpc::answer::SMALL_BYTES);
+        let batch_body = serde_json::to_vec(&serde_json::json!([
+            {"jsonrpc":"2.0", "id":1, "method":"native", "params":[&large]},
+            {"jsonrpc":"2.0", "id":2, "method":"native", "params":["small"]},
+        ]))
+        .unwrap();
+        let single_body = br#"{"jsonrpc":"2.0","id":3,"method":"subscribe"}"#;
+        let grant = Request::allowance(MAXIMUM, batch_body.len(), Rendering::Sdk);
+        let root = Arc::new(Budget::new(2 * crate::rpc::answer::SMALL_BYTES + grant).unwrap());
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let (open, gate) = futures::channel::oneshot::channel::<()>();
+        let gate = gate.map(|_| ()).shared();
+        let native = jsonrpsee::RpcModule::try_from(crate::rpc::answer::Blocking {
+            name: "native",
+            producer: Arc::new(move |params, _, writer| {
+                let value = params.one::<String>().map_err(Box::new)?;
+                if value.len() > crate::rpc::answer::SMALL_BYTES {
+                    futures::executor::block_on(gate.clone());
+                }
+                writer.value(&value)
+            }),
+        })
+        .unwrap();
+        let mut batch = calls(native, MAXIMUM);
+        batch.connection = concurrency::Connection::new(Arc::clone(&pool), 1);
+        batch.answers = Arc::clone(&root);
+        let mut module = jsonrpsee::RpcModule::new(());
+        let _ = module
+            .register_subscription(
+                "subscribe",
+                "item",
+                "unsubscribe",
+                async move |_, pending, _, _| {
+                    drop(pending);
+                },
+            )
+            .unwrap();
+        let mut single = calls(module, MAXIMUM);
+        single.connection = concurrency::Connection::new(Arc::clone(&pool), 1);
+        single.answers = Arc::clone(&root);
+        single.subscriptions = Some(Subscriptions::new(
+            BoundedSubscriptions::new(1),
+            Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
+            1,
+        ));
+
+        let mut batched = Box::pin(batch.answer(Shape::Batch, &batch_body, None, None));
+        assert!(futures::poll!(batched.as_mut()).is_pending());
+        assert_eq!(pool.available_permits(), 0);
+        let mut called = Box::pin(single.answer(Shape::Single, single_body, None, None));
+        assert!(futures::poll!(called.as_mut()).is_pending());
+        assert_eq!(single.connection.calls().available_permits(), 0);
+        open.send(()).unwrap();
+        shukuzo_test_utils::wait::completed(
+            "the single call holds the permit and waits for the grant the batch holds",
+            core::future::poll_fn(|context| {
+                assert!(batched.as_mut().poll(context).is_pending());
+                assert!(called.as_mut().poll(context).is_pending());
+                if root.waiting() == 1 {
+                    Poll::Ready(())
+                } else {
+                    context.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }),
+        )
+        .await;
+        assert_eq!(root.remaining_shared(), 0);
+
+        let started = tokio::time::Instant::now();
+        let mut single_answer = None;
+        let mut batch_answer = None;
+        let single_done = async { single_answer = Some((called.await, started.elapsed())) };
+        let batch_done = async { batch_answer = Some((batched.await, started.elapsed())) };
+        let both = futures::future::join(single_done, batch_done);
+        let _ = tokio::time::timeout(4 * concurrency::TARGET, both).await;
+        let answered =
+            [&single_answer, &batch_answer].map(|answer| answer.as_ref().map(|(_, at)| *at));
+        assert_eq!(answered, [Some(concurrency::TARGET); 2]);
+        let single_reply = single_answer.unwrap().0.unwrap().into_bytes();
+        let busy = MethodResponse::error(Id::Number(3), ErrorObjectOwned::from(RpcError::Busy));
+        assert_eq!(single_reply.as_ref(), busy.as_result().as_bytes());
+        let batch_reply = batch_answer.unwrap().0.unwrap().into_bytes();
+        let first =
+            MethodResponse::response(Id::Number(1), ResponsePayload::success(&large), MAXIMUM);
+        let second =
+            MethodResponse::response(Id::Number(2), ResponsePayload::success("small"), MAXIMUM);
+        assert_eq!(
+            batch_reply.as_ref(),
+            format!("[{},{}]", first.as_result(), second.as_result()).as_bytes()
+        );
+        drop((single_reply, batch_reply));
+        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(pool.available_permits(), 1);
+    }
+
     #[tokio::test]
     async fn subscription_channel_matches_reused_ids_before_callback_completion() {
         const MAXIMUM: usize = 4096;
@@ -1465,7 +1599,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
             let reservation =
-                request.response(&Id::Number(7)).unwrap().sdk(&Id::Number(7)).await.unwrap();
+                request.response(&Id::Number(7)).unwrap().sdk(&Id::Number(7), None).await.unwrap();
             sinks.push(subscriptions.sink(reservation.clone()));
             reservations.push(reservation);
             requests.push(request);

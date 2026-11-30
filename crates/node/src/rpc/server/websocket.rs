@@ -113,7 +113,7 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
     // reason: one wait for the stop, registered once for the session, not once per wait.
     let mut stopped = std::pin::pin!(stopped(connection.stop.clone()));
     let end = loop {
-        if let Err(end) = prepare(
+        let pending = match prepare(
             &mut connection,
             &calls,
             &mut running,
@@ -122,12 +122,13 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
             endpoint.max_body,
             &mut pacing,
         ) {
-            break end;
-        }
-        let full = connection.out.full();
+            Ok(pending) => pending,
+            Err(end) => break end,
+        };
+        let full = pending >= super::connection::WRITE_BYTES;
         // reason: a pong held behind full output is queued once the socket takes more, even
         // where the write above took all of it.
-        let writing = !connection.out.is_empty() || session.pong.is_some();
+        let writing = pending != 0 || session.pong.is_some();
         tokio::select! {
             biased;
             () = &mut stopped => break End::Close(NORMAL),
@@ -142,14 +143,7 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
                 if let Some(started) = pacing.data.get() { connection.socket.waiting_since(started); }
                 connection.socket.poll_expired(context)
             }) => break End::Close(NORMAL),
-            _ = pacing.ping.tick(), if !pacing.paused.get() => {
-                frame(&mut connection.out, PING, Chunk::from(Vec::new()));
-                session.answered = false;
-                if pacing.unanswered.is_none() {
-                    pacing.unanswered =
-                        Some(Box::pin(tokio::time::sleep(crate::sockets::KEEPALIVE_TIMEOUT)));
-                }
-            }
+            _ = pacing.ping.tick(), if !pacing.paused.get() => pacing.ping(&mut connection.out, &mut session),
             Some((answer, length)) = next_answer(&mut running), if running.as_ref().is_some_and(|running| !running.is_empty()) && !full => {
                 session.waiting -= length;
                 queue(&mut connection.out, answer);
@@ -157,8 +151,9 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
             Some(message) = core::future::poll_fn(|context| subscriptions.poll_message(context, endpoint.max_response)), if !full => {
                 if let Some(end) = streamed(message, &mut connection.out) { break end; }
             }
-            ready = core::future::poll_fn(|context| connection.stream.poll_write_ready(context)), if writing => {
-                if ready.is_err() || connection.out.write(&connection.stream).is_err() { break End::Gone; }
+            ready = writable(&connection.stream, &mut pacing.output), if writing => {
+                if let Err(end) = ready { break end; }
+                if let Err(end) = pacing.write(&mut connection.out, &connection.stream) { break end; }
             }
             received = session.receive(&mut connection.read, &connection.stream, &connection.shared.input,
                 endpoint.input_limit(), &pacing.paused, &pacing.data) => {
@@ -191,6 +186,21 @@ fn calls(connection: &Connection, id: ConnectionId) -> Calls {
 
 async fn stopped(mut stop: tokio::sync::watch::Receiver<bool>) {
     let _stopped_guard = stop.wait_for(|stopped| *stopped).await;
+}
+
+/// Waits for a write or the deadline of the queued output.
+fn writable(
+    stream: &tokio::net::TcpStream,
+    window: &mut Option<(usize, Pin<Box<tokio::time::Sleep>>)>,
+) -> impl Future<Output = Result<(), End>> {
+    core::future::poll_fn(move |context| {
+        if let Some((_, deadline)) = window
+            && deadline.as_mut().poll(context).is_ready()
+        {
+            return Poll::Ready(Err(End::Close(NORMAL)));
+        }
+        stream.poll_write_ready(context).map_err(|_| End::Gone)
+    })
 }
 
 fn next_answer(running: &mut Waiting<'_>) -> impl Future<Output = Option<(Option<Reply>, usize)>> {
@@ -248,6 +258,8 @@ struct Pacing {
     data: Observed,
     was_paused: bool,
     ping: tokio::time::Interval,
+    /// Bytes still owed from the start of the current output window, and their deadline.
+    output: Option<(usize, Pin<Box<tokio::time::Sleep>>)>,
     // reason: the latest ping's deadline for its pong, none once answered.
     unanswered: Option<Pin<Box<tokio::time::Sleep>>>,
 }
@@ -268,7 +280,69 @@ impl Pacing {
             reason = "the loop and the receive branch of one task share the pause flag"
         )]
         let paused = Cell::new(false);
-        Self { paused, data: Observed::new(None), was_paused: false, ping, unanswered }
+        Self {
+            paused,
+            data: Observed::new(None),
+            was_paused: false,
+            ping,
+            output: None,
+            unanswered,
+        }
+    }
+
+    fn ping(&mut self, out: &mut super::connection::Output, session: &mut Session) {
+        frame(out, PING, Chunk::from(Vec::new()));
+        session.answered = false;
+        if self.unanswered.is_none() {
+            self.unanswered = Some(Box::pin(tokio::time::sleep(crate::sockets::KEEPALIVE_TIMEOUT)));
+        }
+    }
+
+    fn write(
+        &mut self,
+        out: &mut super::connection::Output,
+        stream: &tokio::net::TcpStream,
+    ) -> Result<usize, End> {
+        if let Some((_, deadline)) = &self.output {
+            let deadline = deadline.deadline();
+            return self.write_window(out, stream, deadline);
+        }
+        let Ok(pending) = out.write_pending(stream) else { return Err(End::Gone) };
+        if pending != 0 {
+            self.written(0, pending);
+        }
+        Ok(pending)
+    }
+
+    // reason: counting progress before and after a write costs instructions on every
+    // immediately writable session; only an outstanding prefix needs that calculation.
+    #[cold]
+    fn write_window(
+        &mut self,
+        out: &mut super::connection::Output,
+        stream: &tokio::net::TcpStream,
+        deadline: tokio::time::Instant,
+    ) -> Result<usize, End> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(End::Close(NORMAL));
+        }
+        let before = out.pending();
+        let Ok(pending) = out.write_pending(stream) else { return Err(End::Gone) };
+        self.written(before - pending, pending);
+        Ok(pending)
+    }
+
+    fn written(&mut self, written: usize, pending: usize) {
+        if pending == 0 {
+            self.output = None;
+        } else if let Some((remaining, _)) = &mut self.output
+            && *remaining > written
+        {
+            *remaining -= written;
+        } else {
+            self.output =
+                Some((pending, Box::pin(tokio::time::sleep(crate::sockets::KEEPALIVE_TIMEOUT))));
+        }
     }
 }
 
@@ -282,7 +356,7 @@ fn prepare<'calls>(
     limiter: Option<&'calls Limiter>,
     max_body: usize,
     pacing: &mut Pacing,
-) -> Result<(), End> {
+) -> Result<usize, End> {
     if !connection.read.bytes().is_empty() {
         observed(&pacing.data);
     }
@@ -320,10 +394,11 @@ fn prepare<'calls>(
         frame(&mut connection.out, PONG, Chunk::from(pong));
     }
     // reason: the answers to every frame of one read leave in one write, before the wait.
-    if connection.out.write(&connection.stream).is_err() {
-        return Err(End::Gone);
+    if connection.out.is_empty() {
+        Ok(0)
+    } else {
+        pacing.write(&mut connection.out, &connection.stream)
     }
-    Ok(())
 }
 
 /// Closes the connection as `end` says and records its close.
@@ -695,7 +770,9 @@ fn wait<'calls>(
     hold(
         running,
         session,
-        async move { calls.answer(shape, message.body.bytes(), limiter, Some(&mut message.work)).await },
+        async move || {
+            calls.answer(shape, message.body.bytes(), limiter, Some(&mut message.work)).await
+        },
         length,
         max_message,
     )
@@ -714,7 +791,7 @@ fn refuse(
         return hold(
             running,
             session,
-            core::future::ready(Some(Reply::Call(answer))),
+            move || core::future::ready(Some(Reply::Call(answer))),
             bytes,
             max_message,
         );
@@ -725,21 +802,21 @@ fn refuse(
 
 /// Holds `call`, of a message of `bytes`, among the waiting calls, unless they already hold the
 /// message bound in bytes and futures: then the connection closes 1013.
-fn hold<'calls, Call: Future<Output = Option<Reply>> + 'calls>(
+fn hold<'calls, Call: Future<Output = Option<Reply>> + 'calls, Make: FnOnce() -> Call + 'calls>(
     running: &mut Waiting<'calls>,
     session: &mut Session,
-    call: Call,
+    call: Make,
     bytes: usize,
     max_message: usize,
 ) -> Result<(), End> {
-    let cost = bytes + size_of_val(&call);
+    let cost = bytes + size_of::<Call>();
     if session.waiting + cost > max_message {
         return Err(End::Close(TRY_AGAIN_LATER));
     }
     session.waiting += cost;
     running
         .get_or_insert_with(FuturesUnordered::new)
-        .push(Box::pin(async move { (call.await, cost) }));
+        .push(Box::pin(async move { (call().await, cost) }));
     Ok(())
 }
 
@@ -933,6 +1010,47 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpSocket, TcpStream};
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_output_keeps_its_original_write_deadline() {
+        use crate::sockets::KEEPALIVE_TIMEOUT;
+        use tokio::time::{Instant, advance};
+
+        let mut output = Output::default();
+        let mut pacing = super::Pacing::new(&mut output);
+        let opened = Instant::now();
+        pacing.written(0, 100);
+        advance(KEEPALIVE_TIMEOUT / 2).await;
+        pacing.written(60, 70);
+        let (remaining, deadline) = pacing.output.as_ref().unwrap();
+        assert_eq!(*remaining, 40);
+        assert_eq!(deadline.deadline(), opened + KEEPALIVE_TIMEOUT);
+        pacing.written(40, 30);
+        let (remaining, deadline) = pacing.output.as_ref().unwrap();
+        assert_eq!(*remaining, 30);
+        assert_eq!(deadline.deadline(), Instant::now() + KEEPALIVE_TIMEOUT);
+        advance(KEEPALIVE_TIMEOUT / 2).await;
+        pacing.written(30, 0);
+        assert!(pacing.output.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_output_expires_independently_of_keepalive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut output = Output::default();
+        let mut pacing = super::Pacing::new(&mut output);
+        pacing.written(0, output.pending());
+        pacing.unanswered = None;
+        pacing.paused.set(true);
+        tokio::time::advance(crate::sockets::KEEPALIVE_TIMEOUT).await;
+        assert!(matches!(
+            pacing.write(&mut output, &socket),
+            Err(super::End::Close(super::NORMAL))
+        ));
+        assert!(!output.is_empty());
+    }
 
     #[tokio::test]
     async fn sdk_subscription_reply_keeps_its_charge_through_output() {

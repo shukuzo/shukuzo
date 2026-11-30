@@ -68,6 +68,9 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) enum RpcError {
     /// `babe_epochAuthorship` failed; the inner error says why.
     Babe(keystore::babe::BabeError),
+    /// Unwinds native answer construction so its worker releases the partial answer and serving
+    /// permits before the caller writes the busy reply.
+    AnswerTimeout,
     /// The serving pool or the connection holds no room for the call.
     Busy,
     /// A memoized runtime call failed.
@@ -116,7 +119,7 @@ impl From<RpcError> for ErrorObjectOwned {
     fn from(failure: RpcError) -> Self {
         match failure {
             RpcError::Babe(source) => Self::from(source),
-            RpcError::Busy => Self::from(ErrorCode::ServerIsBusy),
+            RpcError::AnswerTimeout | RpcError::Busy => Self::from(ErrorCode::ServerIsBusy),
             RpcError::Call(source) => call_object(source),
             RpcError::Chain(source) => Self::from(source),
             RpcError::ChargeAnswer(source) => {

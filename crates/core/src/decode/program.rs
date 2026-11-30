@@ -580,6 +580,43 @@ impl Program {
         Self::compile(schema, column, field)
     }
 
+    /// Compiles one selected root under the statement's budget. The caller retains the charge
+    /// for the selected field while it uses the program.
+    pub fn selected_charged(
+        schema: &Schema,
+        column: usize,
+        paths: &[Vec<usize>],
+        charge: &mut Charge,
+    ) -> Result<Self, DecodeError> {
+        let root = schema.column(column)?;
+        let width = root.1.size().checked_mul(3).ok_or(DecodeError::AllocationOverflow)?;
+        let path_bytes = paths
+            .len()
+            .checked_mul(2 * size_of::<&[usize]>())
+            .ok_or(DecodeError::AllocationOverflow)?;
+        let mut fields = charge.split(0);
+        admission::reserve(
+            &mut fields,
+            width.checked_add(path_bytes).ok_or(DecodeError::AllocationOverflow)?,
+        )?;
+        let field = select(&root.1, &paths.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
+        if field == root.1 {
+            return schema.charged_program(column, charge);
+        }
+        let mut allocation = charge.split(0);
+        Self::reserve_build(schema, &field, &mut allocation)?;
+        let retained = field
+            .size()
+            .checked_add(2 * size_of::<usize>())
+            .ok_or(DecodeError::AllocationOverflow)?;
+        fields.resize(retained).map_err(DecodeError::Memory)?;
+        let program = Self::build(schema, root, field, &BTreeSet::new())
+            .map_err(CompileError::decode)?
+            .own_build(allocation);
+        charge.absorb(fields);
+        Ok(program)
+    }
+
     /// The root with an already selected field of its schema field.
     pub(crate) fn compile(
         schema: &Schema,

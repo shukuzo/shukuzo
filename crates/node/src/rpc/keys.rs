@@ -271,7 +271,7 @@ impl Keys {
         method: Method,
         params: Params<'_>,
         extensions: &Extensions,
-        writer: &mut Writer,
+        writer: &mut Writer<&[Extensions]>,
     ) -> Result<(), RpcError> {
         let listing = Listing::try_from((method, params)).map_err(Box::new)?;
         if matches!(method, Method::Pairs) {
