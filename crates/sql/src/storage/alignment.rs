@@ -66,7 +66,7 @@ impl Aligned {
 
 /// The shape of the last declaration with each participating column aligned.
 pub(crate) fn columns(
-    statement: &Statement,
+    statement: Option<&Statement>,
     name: &TableReference,
     blocks: &RangeInclusive<u32>,
     declarations: &[(u32, u32, Arc<Storage>)],
@@ -77,10 +77,7 @@ pub(crate) fn columns(
         return Err(DataFusionError::Plan(format!("no storage declaration for {name}")));
     };
     check_key_arity(name, blocks, declarations, latest, columns)?;
-    let allocation =
-        datafusion::execution::memory_pool::MemoryConsumer::new("aligned storage fields")
-            .register(&statement.pool);
-    let mut charge = crate::table::charge(Arc::new(allocation))?;
+    let mut charge = column_charge(statement)?;
     let key_metadata = FieldMetadata::new(declarations);
     let value_metadata =
         if core::ptr::eq(declarations, written) { None } else { Some(FieldMetadata::new(written)) };
@@ -129,9 +126,11 @@ pub(crate) fn columns(
             }
             Err(error) => return Err(external("storage alignment")(error)),
         };
-        let (aligned, owner) = domain.field_with_owner();
-        statement.retain_field(owner);
-        let mut field = last.as_ref().clone().with_data_type(aligned.data_type().clone());
+        if let Some(statement) = statement {
+            let (_, owner) = domain.field_with_owner();
+            statement.retain_field(owner);
+        }
+        let mut field = last.as_ref().clone().with_data_type(domain.field().data_type().clone());
         field.metadata_mut().retain(|key, value| metadata.shared(path, key, value));
         output.push(Arc::new(field));
         let _ = domains.insert(path.clone(), domain);
@@ -142,6 +141,14 @@ pub(crate) fn columns(
         body: false,
         extensions: BTreeMap::new(),
     })
+}
+
+fn column_charge(statement: Option<&Statement>) -> Result<Charge> {
+    let Some(statement) = statement else { return Ok(Charge::default()) };
+    let allocation =
+        datafusion::execution::memory_pool::MemoryConsumer::new("aligned storage fields")
+            .register(&statement.pool);
+    crate::table::charge(Arc::new(allocation))
 }
 
 struct FieldMetadata {

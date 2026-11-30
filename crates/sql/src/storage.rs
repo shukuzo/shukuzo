@@ -148,7 +148,14 @@ pub(crate) fn align(
         None
     };
     let written = written.as_deref().unwrap_or(&declarations);
-    Ok(Arc::new(alignment::columns(statement, name, blocks, &declarations, written, columns)?))
+    Ok(Arc::new(alignment::columns(
+        Some(statement),
+        name,
+        blocks,
+        &declarations,
+        written,
+        columns,
+    )?))
 }
 
 fn declaration(run: &Run) -> (u32, u32, Arc<Storage>) {
@@ -158,7 +165,7 @@ fn declaration(run: &Run) -> (u32, u32, Arc<Storage>) {
 pub(crate) use alignment::{BodyDeclaration, Disagreement, bodies, disagreement};
 
 pub(crate) fn point_shape(
-    statement: &Statement,
+    statement: Option<&Statement>,
     name: &TableReference,
     storage: &Arc<Storage>,
     block: u32,
@@ -182,7 +189,7 @@ pub(crate) fn table(
     storage: &Arc<Storage>,
     lookup: Lookup,
 ) -> Result<ViewTable> {
-    let aligned = point_shape(statement, name, storage, block)?;
+    let aligned = point_shape(Some(statement), name, storage, block)?;
     let plan = if matches!(lookup, Lookup::Missing) {
         let _ = statement
             .view

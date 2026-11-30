@@ -199,12 +199,20 @@ pub(crate) struct Function {
     pub calls: Arc<[PreparedCall]>,
 }
 
+/// The metadata source retained once by all the providers in a catalogue.
+#[derive(Debug)]
+struct CatalogSource {
+    store: Arc<Store>,
+    metadata: Option<Metadata>,
+    /// The block that supplied this metadata when the catalogue was created.
+    declared_at: u32,
+}
+
 /// The fixed relations and the extrinsic declaration built when its schema is requested.
 #[derive(Debug)]
 struct FixedSchema {
     fixed: MemorySchemaProvider,
-    store: Arc<Store>,
-    metadata: Option<Metadata>,
+    source: Arc<CatalogSource>,
     body: SchemaRef,
     extrinsics: parking_lot::Mutex<Option<Arc<dyn TableProvider>>>,
 }
@@ -216,7 +224,8 @@ impl FixedSchema {
             return Ok(Arc::clone(table));
         }
         let body = table::views(&self.body);
-        let fields = crate::outcome::declared(&self.store, self.metadata.as_ref(), &body)?;
+        let fields =
+            crate::outcome::declared(&self.source.store, self.source.metadata.as_ref(), &body)?;
         let table: Arc<dyn TableProvider> = Arc::new(table::extrinsics(table::empty(fields)?)?);
         *cached = Some(Arc::clone(&table));
         Ok(table)
@@ -267,9 +276,8 @@ impl SchemaProvider for FixedSchema {
 
 /// A pallet's declared relations: their fields, for declarations and planning alike.
 struct PalletSchema {
-    metadata: Metadata,
+    source: Arc<CatalogSource>,
     pallet: Arc<schema::Pallet>,
-    store: Arc<Store>,
     fields: parking_lot::Mutex<BTreeMap<Entry, Arc<dyn TableProvider>>>,
 }
 
@@ -480,10 +488,15 @@ pub(crate) fn declare(default_schema: &str, tables: &Arc<Tables>) -> Result<Memo
     let _ = fixed
         .register_table(String::from("events"), Arc::new(EmptyTable::new(events::fields())))?;
     let _ = fixed.register_table(String::from("chains"), Arc::new(table::chains(tables)?))?;
+    let code = if tables.code.is_some() { Some(tables.code()?) } else { None };
+    let source = Arc::new(CatalogSource {
+        store: Arc::clone(&tables.store),
+        metadata: code.map(|code| code.metadata.clone()),
+        declared_at: tables.head.header().number,
+    });
     let fixed = FixedSchema {
         fixed,
-        store: Arc::clone(&tables.store),
-        metadata: tables.code.as_ref().map(|code| code.metadata.clone()),
+        source: Arc::clone(&source),
         body: Arc::clone(&tables.extrinsic.1),
         extrinsics: parking_lot::Mutex::default(),
     };
@@ -493,7 +506,7 @@ pub(crate) fn declare(default_schema: &str, tables: &Arc<Tables>) -> Result<Memo
         TableReference::bare(default_schema),
         TableReference::bare("information_schema"),
     ]);
-    let pallets = match tables.code.as_ref() {
+    let pallets = match code {
         Some(code) => code.facts.pallets().map_err(external("tables"))?,
         None => &[],
     };
@@ -505,9 +518,8 @@ pub(crate) fn declare(default_schema: &str, tables: &Arc<Tables>) -> Result<Memo
         let _ = schemas.register_schema(
             pallet.name(),
             Arc::new(PalletSchema {
-                metadata: tables.code()?.metadata.clone(),
+                source: Arc::clone(&source),
                 pallet: Arc::clone(pallet),
-                store: Arc::clone(&tables.store),
                 fields: parking_lot::Mutex::default(),
             }),
         )?;
@@ -702,11 +714,14 @@ impl PalletSchema {
         self.pallet.entries().find(|(declared, _, _)| *declared == name).map(|(_, entry, _)| entry)
     }
 
+    fn storage(&self, name: &TableReference) -> Result<Option<(Entry, Arc<schema::Storage>)>> {
+        let metadata = self.source.metadata.as_ref().expect("a catalogue pallet has metadata");
+        exact_storage(&self.source.store, metadata, name)
+    }
+
     fn call(&self, name: &str, tables: &Tables) -> Result<Option<Call>> {
         let name = TableReference::partial(self.pallet.name(), name);
-        let Some((entry, selected)) = exact_storage(&self.store, &self.metadata, &name)? else {
-            return Ok(None);
-        };
+        let Some((entry, selected)) = self.storage(&name)? else { return Ok(None) };
         Ok(Some(Call::Point {
             name,
             entry,
@@ -735,11 +750,9 @@ impl SchemaProvider for PalletSchema {
                 return Ok(Some(Arc::clone(table)));
             }
             let name = TableReference::partial(self.pallet.name(), name);
-            let Some((_, storage)) = exact_storage(&self.store, &self.metadata, &name)? else {
-                return Ok(None);
-            };
-            let table: Arc<dyn TableProvider> =
-                Arc::new(EmptyTable::new(table::views(&storage.fields())));
+            let Some((_, storage)) = self.storage(&name)? else { return Ok(None) };
+            let fields = point_fields(None, &name, &storage, self.source.declared_at)?;
+            let table: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(fields));
             let table = Arc::clone(self.fields.lock().entry(entry.clone()).or_insert(table));
             Ok(Some(table))
         })
@@ -1081,17 +1094,8 @@ impl Statement {
         if points == Points::Fields
             && let Call::Point { name, block, selected, entry: _, lookup: _ } = &call
         {
-            let native = selected.fields();
-            let fields = if native
-                .fields()
-                .iter()
-                .any(|field| wire_enum(field.data_type(), crate::session::Depth::ROOT))
-            {
-                storage::point_shape(self, name, selected, *block)?.fields()
-            } else {
-                native
-            };
-            return Ok(Arc::new(EmptyTable::new(table::views(&fields))));
+            let fields = point_fields(Some(self), name, selected, *block)?;
+            return Ok(Arc::new(EmptyTable::new(fields)));
         }
         self.prepare(call)
     }
@@ -1446,6 +1450,22 @@ fn uncertain_prefixes(prefixes: &mut BTreeMap<Entry, DeclaredStorage>, first: u3
     for prefix in prefixes.values_mut() {
         let _ = prefix.uncertain.get_or_insert(first);
     }
+}
+
+fn point_fields(
+    statement: Option<&Statement>,
+    name: &TableReference,
+    storage: &Arc<schema::Storage>,
+    block: u32,
+) -> Result<SchemaRef> {
+    let native = storage.fields();
+    if native.fields().iter().any(|field| wire_enum(field.data_type(), crate::session::Depth::ROOT))
+    {
+        let aligned = storage::point_shape(statement, name, storage, block)?;
+        // The view owns its field tree. The catalogue can release the alignment here.
+        return Ok(table::views(&aligned.fields()));
+    }
+    Ok(table::views(&native))
 }
 
 fn wire_enum(ty: &DataType, depth: crate::session::Depth) -> bool {

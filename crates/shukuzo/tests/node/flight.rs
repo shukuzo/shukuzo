@@ -693,8 +693,9 @@ async fn flight_sql() {
         task.wait("the Flight result stream opens", client.do_get(discarded)).await.unwrap_err();
     released(&store, 4, &task).await;
 
+    let sql = "SELECT number FROM blocks WHERE number >= 100";
     let info = task
-        .wait("the Flight query executes", client.execute("SELECT number FROM blocks".into(), None))
+        .wait("the Flight query executes", client.execute(String::from(sql), None))
         .await
         .unwrap();
     drop(client);
