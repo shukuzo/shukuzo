@@ -335,6 +335,7 @@ fn badly_sealed_historical_block_is_refused() {
             Vec::new(),
             None,
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::support::pools(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: service::CACHE_BYTES,
@@ -472,6 +473,7 @@ pub(crate) async fn joined_ranges() {
         Vec::new(),
         None,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: service::CACHE_BYTES,

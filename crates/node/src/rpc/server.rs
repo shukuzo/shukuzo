@@ -15,7 +15,7 @@ use sc_rpc_api::DenyUnsafe;
 use sc_rpc_server::{IpNetwork, RpcEndpoint, SubscriptionIdProvider};
 use sc_service::config::{RpcBatchRequestConfig, RpcConfiguration};
 use shukuzo_core::memory::Budget;
-use shukuzo_store::StoreError;
+use shukuzo_store::{SeedableRandomState, StoreError};
 use std::sync::{Arc, Weak};
 use substrate_prometheus_endpoint::Registry;
 use tokio::net::{TcpListener, TcpStream};
@@ -416,6 +416,7 @@ pub(crate) fn start(
     serving: Arc<Semaphore>,
     parallelism: usize,
     first_request: Duration,
+    hasher: SeedableRandomState,
 ) -> Result<(Server, Arc<Methods>), BoxError> {
     let Bound { endpoints, input } = bound;
     for listener in &endpoints {
@@ -463,7 +464,9 @@ pub(crate) fn start(
     let mut addresses = Vec::with_capacity(endpoints.len());
     for item in endpoints {
         addresses.push(item.address);
-        serve_endpoint(store, runtime, &methods, &threads, &stopping, item, first_request)?;
+        let maximum = widen(item.endpoint.max_connections);
+        let sockets = crate::sockets::Sockets::new(maximum, maximum, first_request, hasher);
+        serve_endpoint(store, runtime, &methods, &threads, &stopping, item, sockets)?;
     }
     let separator = if addresses.len() == 1 { "," } else { "" };
     tracing::info!(target: "rpc", "Running JSON-RPC server: addr={}{separator}", addresses.iter().map(|address| format!("{address}")).collect::<Vec<_>>().join(","));
@@ -538,7 +541,7 @@ fn serve_endpoint(
     threads: &Arc<[Thread]>,
     stopping: &watch::Receiver<bool>,
     item: EndpointListener,
-    first_request: Duration,
+    sockets: crate::sockets::Sockets,
 ) -> Result<(), BoxError> {
     let EndpointListener { endpoint, listener, address } = item;
     let cors = match endpoint.cors {
@@ -557,11 +560,7 @@ fn serve_endpoint(
         batch: endpoint.batch_config,
         max_subscriptions: endpoint.max_subscriptions_per_connection,
         message_buffer: widen(endpoint.max_buffer_capacity_per_connection),
-        sockets: crate::sockets::Sockets::new(
-            widen(endpoint.max_connections),
-            widen(endpoint.max_connections),
-            first_request,
-        ),
+        sockets,
         idle: idle::Idle::default(),
         rate_limit: endpoint.rate_limit,
         trust_proxy_headers: endpoint.rate_limit_trust_proxy_headers,

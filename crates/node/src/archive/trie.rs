@@ -4,7 +4,7 @@ use crate::archive;
 use crate::archive::Db;
 use hash_db::Prefix;
 use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, StorageBytes};
-use shukuzo_store::Parents;
+use shukuzo_store::{Parents, SeedableRandomState};
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{StorageKey, StorageValue};
@@ -23,7 +23,7 @@ type Node<'source> = OwnedNode<Cow<'source, [u8]>>;
 /// Verified nodes by hash. The keys are hashes of bytes the archive supplies, so the table is
 /// seeded, with the store's hasher for its node tables.
 type Fetched<'source> = Option<(Cow<'source, [u8]>, bool)>;
-type Nodes<'source> = HashMap<H256, Arc<Node<'source>>, foldhash::quality::RandomState>;
+type Nodes<'source> = HashMap<H256, Arc<Node<'source>>, SeedableRandomState>;
 
 /// A key of a trie that differs between two roots, with its value after, or none when removed.
 #[derive(Debug, PartialEq, Eq)]
@@ -103,6 +103,7 @@ impl From<Box<sp_trie::TrieError<Layout>>> for DiffError {
 /// equal on both sides. The verified nodes of the `before` trie it reads are kept for the
 /// commit that updates that state.
 pub struct Diff<'source> {
+    hasher: SeedableRandomState,
     source: &'source Db,
     root: H256,
     pairs: Vec<Pair<'source>>,
@@ -136,14 +137,20 @@ struct Pair<'source> {
 }
 
 impl<'source> Diff<'source> {
-    pub fn new(source: &'source Db, before: &H256, after: &H256) -> Self {
+    pub fn new(
+        source: &'source Db,
+        before: &H256,
+        after: &H256,
+        hasher: SeedableRandomState,
+    ) -> Self {
         let mut diff = Self {
+            hasher,
             source,
             root: *after,
             pairs: Vec::new(),
-            parents: Parents::default(),
+            parents: Parents::seeded(hasher),
             parents_bytes: PARENT_FIXED_BYTES,
-            known: Default::default(),
+            known: (Nodes::with_hasher(hasher), Parents::seeded(hasher)),
             read: None,
         };
         diff.push(None, &NibbleVec::new(), None, root(before), root(after));
@@ -155,18 +162,20 @@ impl<'source> Diff<'source> {
     /// next diff's `before` side; it takes them instead of fetching and hashing them again.
     pub fn then(self, after: &H256) -> Self {
         let before = self.root;
+        let hasher = self.hasher;
+        let known = match self.read {
+            Some(read) => read,
+            None => (Nodes::with_hasher(hasher), Parents::seeded(hasher)),
+        };
         let mut diff = Self {
+            hasher,
             source: self.source,
             root: *after,
             pairs: Vec::new(),
-            parents: Parents::default(),
+            parents: Parents::seeded(hasher),
             parents_bytes: PARENT_FIXED_BYTES,
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a diff from `new` reads a whole state and keeps none of its nodes, so its successor knows none"
-            )]
-            known: self.read.unwrap_or_default(),
-            read: Some(Default::default()),
+            known,
+            read: Some((Nodes::with_hasher(hasher), Parents::seeded(hasher))),
         };
         diff.push(None, &NibbleVec::new(), None, root(&before), root(after));
         diff
@@ -177,7 +186,7 @@ impl<'source> Diff<'source> {
     /// parent payloads and hash-map growth.
     pub fn parents(&mut self) -> (Parents, usize) {
         let charged = core::mem::replace(&mut self.parents_bytes, PARENT_FIXED_BYTES);
-        (core::mem::take(&mut self.parents), charged)
+        (core::mem::replace(&mut self.parents, Parents::seeded(self.hasher)), charged)
     }
 
     /// Charges a `before` node of `length` bytes newly held for the commit.

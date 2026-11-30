@@ -34,11 +34,21 @@ pub(crate) struct Sockets {
 
 /// The open sockets of each peer address, an IPv4-mapped IPv6 address counted as its IPv4
 /// address.
-type Peers = Arc<Mutex<HashMap<IpAddr, usize>>>;
+type Peers = Arc<Mutex<HashMap<IpAddr, usize, shukuzo_store::SeedableRandomState>>>;
 
 impl Sockets {
-    pub(crate) fn new(limit: usize, share: usize, timeout: Duration) -> Self {
-        Self { permits: Arc::new(Semaphore::new(limit)), peers: Peers::default(), share, timeout }
+    pub(crate) fn new(
+        limit: usize,
+        share: usize,
+        timeout: Duration,
+        hasher: shukuzo_store::SeedableRandomState,
+    ) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(limit)),
+            peers: Arc::new(Mutex::new(HashMap::with_hasher(hasher))),
+            share,
+            timeout,
+        }
     }
 
     /// The places of a socket accepted from `address`, unless the listener's limit or the
@@ -165,7 +175,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn partial_input_keeps_one_deadline() {
-        let sockets = Sockets::new(1, 1, FIRST_REQUEST);
+        let sockets =
+            Sockets::new(1, 1, FIRST_REQUEST, shukuzo_store::SeedableRandomState::fixed());
         let mut socket = sockets.admit(&IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
         assert!(futures::poll!(Box::pin(socket.expired())).is_pending());
         tokio::time::advance(FIRST_REQUEST / 2).await;

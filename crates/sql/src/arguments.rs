@@ -736,7 +736,7 @@ impl<'call> Arguments<'call> {
     }
 
     pub(crate) fn ordering(&mut self, query: &ast::Query) {
-        demand::projected_demand(self, query);
+        demand::propagate(self, query);
         if query.order_by.is_none() {
             return;
         }

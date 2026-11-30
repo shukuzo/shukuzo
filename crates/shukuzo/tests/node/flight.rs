@@ -118,6 +118,7 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: 64 << 20,
@@ -199,6 +200,7 @@ fn restored(path: &Path) -> (Arc<Store>, Vec<Finalized>) {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: 64 << 20,
@@ -277,6 +279,7 @@ async fn start(store: Arc<Store>, bytes: usize, age: Duration) -> (String, Servi
             Duration::from_secs(10),
             age,
             16 << 20,
+            shukuzo_store::SeedableRandomState::fixed(),
         )
         .await
         .unwrap();
@@ -395,6 +398,7 @@ fn commit(store: &Store, head: &Finalized) {
                     Vec::new(),
                     Vec::new(),
                     StateVersion::V1,
+                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                 ),
                 body: history::empty_body(),
                 version: StateVersion::V1,
@@ -1149,6 +1153,7 @@ async fn flight_kept_queries_leave_capacity_for_other_connections() {
             FIRST_REQUEST,
             Duration::from_secs(600),
             16 << 20,
+            shukuzo_store::SeedableRandomState::fixed(),
         )
         .await
         .unwrap();
@@ -1264,6 +1269,7 @@ async fn flight_peers_cannot_exhaust_the_process() {
             Duration::from_secs(10),
             Duration::from_secs(600),
             16 << 20,
+            shukuzo_store::SeedableRandomState::fixed(),
         )
         .await
         .unwrap();
@@ -1388,6 +1394,7 @@ async fn flight_permits_queries_by_their_pools() {
             Duration::from_secs(10),
             Duration::from_secs(60),
             16 << 20,
+            shukuzo_store::SeedableRandomState::fixed(),
         )
         .await
         .unwrap();

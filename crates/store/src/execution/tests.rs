@@ -52,6 +52,7 @@ pub(crate) fn starting_pruned_at(
         Vec::new(),
         blocks.map(|blocks| crate::pruning::Pruning { states: Some(blocks), blocks: Some(blocks) }),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -829,6 +830,7 @@ fn closing_completes_at_width_one_beside_backfill_and_execution() {
                 blocks: core::num::NonZeroU32::new(3),
             }),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::Pools {
                     state: pool(),
                     closing: pool(),
@@ -953,6 +955,7 @@ fn closing_waits_for_the_slot_outside_its_pool() {
         Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -1126,6 +1129,7 @@ fn absent_heap_pages_seed_survives_reopen_under(warp: Option<u64>) {
             blocks: core::num::NonZeroU32::new(3),
         }),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -1231,6 +1235,7 @@ fn heap_pages_of_an_unclosed_warp_survive_reopen() {
             blocks: core::num::NonZeroU32::new(3),
         }),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -2869,6 +2874,7 @@ fn generated_store(
         Vec::new(),
         pruning,
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,

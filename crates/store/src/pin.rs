@@ -1570,18 +1570,21 @@ pub(crate) mod tests {
                 directory.path(),
                 crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
                 Vec::new(),
-                Pools {
-                    state: Arc::new(
-                        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                    ),
-                    closing: Arc::new(
-                        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-                    ),
-                    sync: crate::sync::testing::observed,
-                },
-                crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
+                crate::Resources {
+                    pools: Pools {
+                        state: Arc::new(
+                            rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                        ),
+                        closing: Arc::new(
+                            rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                        ),
+                        sync: crate::sync::testing::observed,
+                    },
+                    budgets: crate::Budgets {
+                        cache_bytes: 64 << 20,
+                        open_files: crate::store::tests::OPEN_FILES,
+                    },
+                    hasher: crate::SeedableRandomState::fixed(),
                 },
             )
         };
@@ -1701,6 +1704,7 @@ pub(crate) mod tests {
             Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
                 budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: limit },
             },
@@ -1767,6 +1771,7 @@ pub(crate) mod tests {
             Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: pools.clone(),
                 budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: limit },
             },
@@ -2183,6 +2188,7 @@ pub(crate) mod tests {
             Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
                 budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: 3 },
             },

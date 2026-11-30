@@ -174,7 +174,13 @@ pub(crate) fn build(count: u32, child: bool) -> Built {
         let _ = store
             .commit(
                 shukuzo_store::Candidate {
-                    changes: Unfinalized::new(header.clone(), main, children, StateVersion::V1),
+                    changes: Unfinalized::new(
+                        header.clone(),
+                        main,
+                        children,
+                        StateVersion::V1,
+                        shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
+                    ),
                     body: body.clone(),
                     version: StateVersion::V1,
                 },

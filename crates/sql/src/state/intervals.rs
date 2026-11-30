@@ -8,6 +8,7 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
+use shukuzo_store::SeedableRandomState;
 use shukuzo_store::file::Version;
 use shukuzo_store::import::History;
 use std::collections::{HashMap, VecDeque};
@@ -66,6 +67,8 @@ struct Fold {
 
 /// The blocks an entry's state relation answers, and the part of them its read covers.
 pub(crate) struct Ranges {
+    /// The state for storage-key lookups.
+    pub hasher: SeedableRandomState,
     /// The blocks the relation answers for the entry.
     pub blocks: RangeInclusive<u32>,
     /// The blocks read: those of `blocks` through the last block the fold reads.
@@ -89,7 +92,7 @@ impl Intervals {
         working: MemoryReservation,
         active: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Self> {
-        let Ranges { blocks, read, counters, pool } = ranges;
+        let Ranges { blocks, read, counters, pool, hasher } = ranges;
         let mut sources = history::sources(&history, &entry, read.clone(), 0)?;
         let allocation = Arc::clone(&sources.allocation);
         let absent = core::mem::take(&mut sources.absent);
@@ -105,7 +108,7 @@ impl Intervals {
             working.new_empty(),
             active,
         )?;
-        let latest = HashMap::default();
+        let latest = HashMap::with_hasher(hasher);
         Ok(Self {
             input: Input::Read(Box::new(input)),
             fold: Fold {

@@ -70,7 +70,7 @@ use shukuzo_executor::{Executor, create_cache_directory};
 use shukuzo_sql::session::control::PlanningWorker;
 use shukuzo_store::chain::{Chain, Request};
 use shukuzo_store::runtime::HostFunctions;
-use shukuzo_store::{End, Randomness, Store};
+use shukuzo_store::{End, Randomness, SeedableRandomState, Store};
 use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
 use sp_core::H256;
 use sp_core::crypto::AccountId32;
@@ -465,10 +465,13 @@ fn levels(base: &Path, data: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
     Ok(levels)
 }
 
-/// The resources a node opens its store with: `pools`, and the node's cache and descriptor
-/// budgets.
-pub fn resources(pools: shukuzo_store::Pools) -> shukuzo_store::Resources {
+/// The node's store resources with its cache and descriptor budgets.
+pub fn resources(
+    pools: shukuzo_store::Pools,
+    hasher: SeedableRandomState,
+) -> shukuzo_store::Resources {
     shukuzo_store::Resources {
+        hasher,
         pools,
         budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES, open_files: OPEN_FILES },
     }
@@ -548,13 +551,13 @@ pub fn open(
     config: &Configuration,
     chain: Request,
     pruning: shukuzo_store::pruning::Request,
-    pools: shukuzo_store::Pools,
+    resources: shukuzo_store::Resources,
     randomness: &Randomness,
 ) -> Result<(Arc<Store>, NodeKeyConfig), sc_cli::Error> {
     data_path(config.base_path.path(), &config.data_path)?;
     let directory = store_directory(&config.data_path);
     let admission = Store::admit_to_create(&directory, CACHE_BYTES).map_err(stored)?;
-    open_admitted(config, admission, chain, pruning, pools, randomness)
+    open_admitted(config, admission, chain, pruning, resources, randomness)
 }
 
 /// Open the store under its admission lock. Read an existing identity before writable open,
@@ -568,7 +571,7 @@ pub fn open_admitted(
     admission: shukuzo_store::Admission,
     chain: Request,
     pruning: shukuzo_store::pruning::Request,
-    pools: shukuzo_store::Pools,
+    resources: shukuzo_store::Resources,
     randomness: &Randomness,
 ) -> Result<(Arc<Store>, NodeKeyConfig), sc_cli::Error> {
     let sync = config.network.sync_mode;
@@ -583,10 +586,10 @@ pub fn open_admitted(
     let overrides = overrides(config.wasm_runtime_overrides.as_deref())?;
     let _ = crate::rpc::keystore::location(config)?;
     let _ = existing_directory(&config.data_path.join("executor"))?;
-    let sync_with = pools.sync;
+    let sync_with = resources.pools.sync;
     let registry = config.prometheus_registry();
     let accepted = admission
-        .accept(chain, overrides, pruning, resources(pools), registry, randomness)
+        .accept(chain, overrides, pruning, resources, registry, randomness)
         .map_err(stored)?;
     // reason: a refused start makes nothing, so the directories a new store needs are made after
     // every refusal the node and the store decide from their inputs.

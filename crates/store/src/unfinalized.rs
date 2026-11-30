@@ -62,15 +62,9 @@ impl core::fmt::Debug for Parents {
     }
 }
 
-impl Default for Parents {
-    fn default() -> Self {
-        Self::seeded(foldhash::quality::RandomState::default())
-    }
-}
-
 impl Parents {
     /// An empty table whose hasher `state` seeds.
-    fn seeded(state: foldhash::quality::RandomState) -> Self {
+    pub fn seeded(state: crate::SeedableRandomState) -> Self {
         Self(crate::nodes::Table::with_hasher(state))
     }
 
@@ -107,7 +101,7 @@ impl Parents {
 
     /// Takes the held nodes by hash, with their reference counts and table.
     #[cfg(any(test, feature = "testing"))]
-    pub fn drain(&mut self) -> HashMap<H256, (Vec<u8>, i32), foldhash::quality::RandomState> {
+    pub fn drain(&mut self) -> HashMap<H256, (Vec<u8>, i32), crate::SeedableRandomState> {
         self.0.drain()
     }
 }
@@ -126,15 +120,10 @@ impl Unfinalized {
         changes: StorageCollection,
         children: ChildStorageCollection,
         version: StateVersion,
+        parents: Parents,
     ) -> Self {
         let (changes, children) = crate::nodes::update::normalized(changes, children);
-        Self { header, changes, children, version, parents: Parents::default() }
-    }
-
-    /// Nodes of the parent state that the update reads before reconstructing any.
-    pub fn with_parents(mut self, parents: Parents) -> Self {
-        self.parents = parents;
-        self
+        Self { header, changes, children, version, parents }
     }
 
     /// The block's update over its parent's `state` and the supplied parent nodes, which it
@@ -149,7 +138,8 @@ impl Unfinalized {
         &mut self,
         state: &BlockTrie<FlatStorage>,
     ) -> Result<crate::nodes::update::TrieUpdate, StoreError> {
-        let parents = core::mem::take(&mut self.parents);
+        let parents =
+            core::mem::replace(&mut self.parents, Parents::seeded(state.flat().core().hasher));
         crate::nodes::update::TrieUpdate::compute(
             state.root(),
             None,
@@ -565,6 +555,7 @@ pub(crate) fn retire(blocks: Vec<Arc<Imported>>) {
 /// The unfinalized blocks keyed by hash, the best block among them, the SDK's leaf set, and the
 /// pins the SDK client counts on any block.
 pub(crate) struct Tree {
+    hasher: crate::SeedableRandomState,
     blocks: ByHash<Arc<Imported>>,
     best: Option<H256>,
     leaves: Leaves,
@@ -600,10 +591,15 @@ impl Tree {
     }
 
     /// The blocks a store holds after opening, with the leaf set and best block it kept.
-    pub(crate) fn new(leaves: Leaves, best: Option<&H256>) -> Self {
+    pub(crate) fn new(
+        leaves: Leaves,
+        best: Option<&H256>,
+        hasher: crate::SeedableRandomState,
+    ) -> Self {
         #[expect(clippy::disallowed_types, reason = "the counter that the `lowest` field declares")]
         let lowest = Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX));
         Self {
+            hasher,
             blocks: ByHash::with_hasher(BuildHasherDefault::new()),
             best: best.copied(),
             leaves,
@@ -649,7 +645,8 @@ impl Tree {
                 self.head_finality(finalized, header, &mut leaves)
             }
         };
-        let gone: HashSet<_> = finalized.iter().chain(&displaced).map(|block| block.hash).collect();
+        let mut gone = HashSet::with_hasher(self.hasher);
+        gone.extend(finalized.iter().chain(&displaced).map(|block| block.hash));
         let extending = imported
             .as_ref()
             .map(|block| &block.header.parent_hash)
@@ -796,7 +793,7 @@ impl Tree {
     }
 
     /// Whether the tree holds `hash` and it is not among the `gone` blocks.
-    fn kept(&self, hash: &H256, gone: &HashSet<H256>) -> bool {
+    fn kept(&self, hash: &H256, gone: &HashSet<H256, crate::SeedableRandomState>) -> bool {
         self.blocks.contains_key(hash) && !gone.contains(hash)
     }
 
@@ -1396,6 +1393,7 @@ mod tests {
                             })
                             .collect(),
                         block,
+                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                 )
                 .unwrap();
@@ -1414,6 +1412,7 @@ mod tests {
                         })
                         .collect(),
                     block,
+                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 );
                 let mut actual_references =
                     probe.materialize(&store.state().unwrap()).unwrap().references;
@@ -1585,6 +1584,7 @@ mod tests {
                                 main.clone(),
                                 groups.clone(),
                                 requested,
+                                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                             );
                             let applied = probe.materialize(&parent).unwrap();
                             let expected_references =
@@ -1633,7 +1633,13 @@ mod tests {
                         }
                         let result = Materialized::new(
                             &parent,
-                            Unfinalized::new(header, main.clone(), groups, requested),
+                            Unfinalized::new(
+                                header,
+                                main.clone(),
+                                groups,
+                                requested,
+                                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+                            ),
                         );
                         if uncomputed_mismatch {
                             let Err(error) = result else {
@@ -1843,6 +1849,7 @@ mod tests {
             Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
@@ -1894,6 +1901,7 @@ mod tests {
                             .map(|child| (child.storage_key().to_vec(), delta.clone()))
                             .collect(),
                         version,
+                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     );
                     let pointers: Vec<_> = block
                         .changes
@@ -1941,6 +1949,7 @@ mod tests {
                 })
                 .collect(),
             StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
         );
         let sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
         let (expected, _) = sdk.full_storage_root(
@@ -2051,6 +2060,7 @@ mod tests {
                     Vec::new(),
                     Some(crate::pruning::Pruning::default()),
                     crate::Resources {
+                        hasher: crate::SeedableRandomState::fixed(),
                         pools: crate::Pools {
                             state: Arc::new(
                                 ThreadPoolBuilder::new().num_threads(threads).build().unwrap(),
@@ -2099,6 +2109,7 @@ mod tests {
                         })
                         .collect(),
                     version,
+                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 );
                 let updated = block.materialize(&state).unwrap();
                 let delta = updated
@@ -2205,13 +2216,14 @@ mod tests {
                     (child.storage_key().to_vec(), child_changes),
                 ],
                 version,
+                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             );
             let state = store.state().unwrap();
             let held = Materialized::new(&state, block).unwrap();
             let executed = state.above(&[&held]).unwrap();
             assert_eq!(executed.merkle().unwrap().root(), *sdk.root());
             let read = |hash: &H256, prefix: Prefix<'_>| executed.flat().node(None, hash, &prefix);
-            let overlay = Delta::over(read);
+            let overlay = Delta::over(read, crate::SeedableRandomState::fixed());
             let overlay: &dyn HashDB<BlakeTwo256, Vec<u8>> = &overlay;
             for row in sdk.pairs(Default::default()).unwrap() {
                 let (key, value) = row.unwrap();
@@ -2275,8 +2287,13 @@ mod tests {
                 extrinsics_root: H256::zero(),
                 digest: Default::default(),
             };
-            let block =
-                Unfinalized::new(header.clone(), changes.clone(), Vec::new(), StateVersion::V1);
+            let block = Unfinalized::new(
+                header.clone(),
+                changes.clone(),
+                Vec::new(),
+                StateVersion::V1,
+                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+            );
             let mut actual = block.clone().materialize(&state).unwrap().transaction;
             let mut expected = sdk
                 .storage_root(
@@ -2386,6 +2403,7 @@ mod tests {
                 Vec::new(),
                 vec![(child.storage_key().to_vec(), delta)],
                 StateVersion::V1,
+                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             );
             assert_eq!(values(&mut block, &store.state().unwrap()).root(), *next.root());
             assert_eq!(block.changes, vec![(key.clone(), next.storage(&key).unwrap())]);
@@ -2429,6 +2447,7 @@ mod tests {
                 vec![(key.clone(), explicit.clone())],
                 Vec::new(),
                 StateVersion::V1,
+                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             );
             let Err(error) = Materialized::new(&state, block) else {
                 panic!("an uncomputed child root minted a State")
@@ -2451,6 +2470,7 @@ mod tests {
             vec![(key.clone(), sdk.storage(&key).unwrap())],
             Vec::new(),
             StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
         );
         let held = Materialized::new(&state, block).unwrap();
         assert_eq!(state.above(&[&held]).unwrap().merkle().unwrap().root(), *sdk.root());
@@ -2539,6 +2559,7 @@ mod tests {
             changes,
             vec![(child.storage_key().to_vec(), delta)],
             StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
         );
         let state = store.state().unwrap();
         let (_, transaction) = state.full_storage_root(
@@ -2614,7 +2635,11 @@ mod tests {
         // Each held block shares one materialization whose rows make `per` key-index nodes.
         let shared = materialized(changes(per));
         assert_eq!(crate::generation::indexed(&shared.changes), per);
-        let mut tree = crate::unfinalized::Tree::new(crate::unfinalized::Leaves::new(), None);
+        let mut tree = crate::unfinalized::Tree::new(
+            crate::unfinalized::Leaves::new(),
+            None,
+            crate::SeedableRandomState::fixed(),
+        );
         for number in 1..crate::unfinalized::UNFINALIZED_BLOCKS as u32 {
             let held = block(number, &shared);
             let _ = tree.blocks.insert(held.hash, Arc::new(held));
@@ -2729,6 +2754,7 @@ mod tests {
                 writes[index].clone(),
                 Vec::new(),
                 StateVersion::V1,
+                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             ),
             body: shukuzo_test_support::history::empty_body(),
             version: StateVersion::V0,
@@ -2801,7 +2827,13 @@ mod tests {
             (shukuzo_test_support::history::child(parent, *sdk.root()), main)
         };
         let block = |header: &Header, main: &StorageCollection| crate::Candidate {
-            changes: Unfinalized::new(header.clone(), main.clone(), Vec::new(), StateVersion::V1),
+            changes: Unfinalized::new(
+                header.clone(),
+                main.clone(),
+                Vec::new(),
+                StateVersion::V1,
+                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+            ),
             body: shukuzo_test_support::history::empty_body(),
             version: StateVersion::V0,
         };
@@ -2863,6 +2895,7 @@ mod tests {
             sibling,
             Vec::new(),
             StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
         );
         let finalized = finalities(&chain, &store, core::slice::from_ref(&header)).remove(0);
         let _import = store.import_lock().write();
@@ -2886,7 +2919,7 @@ mod tests {
     fn parents_hold_a_node_only_under_its_hash() {
         let chain = crate::store::backend::tests::Signed::new();
         let parent = &chain.headers[0];
-        let mut parents = super::Parents::default();
+        let mut parents = super::Parents::seeded(crate::SeedableRandomState::fixed());
         let forged = b"not a node";
         let (hash, new) = parents.insert(forged);
         assert!(new);
@@ -2894,7 +2927,7 @@ mod tests {
         assert_eq!(parents.get(&hash).as_deref(), Some(&forged[..]));
         assert_eq!(parents.get(&parent.state_root), None);
         assert_eq!(parents.insert(forged), (hash, false));
-        let mut taken = super::Parents::default();
+        let mut taken = super::Parents::seeded(crate::SeedableRandomState::fixed());
         assert_eq!(taken.take(&mut parents, &parent.state_root), None);
         assert_eq!(taken.take(&mut parents, &hash), Some((forged.len(), true)));
         assert_eq!(taken.get(&hash).as_deref(), Some(&forged[..]));
@@ -2919,9 +2952,10 @@ mod tests {
             vec![(b"key".to_vec(), Some(b"value".to_vec()))],
             Vec::new(),
             StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
         );
         let expected = block.clone().materialize(&state).unwrap().root;
-        let mut block = block.with_parents(parents);
+        let mut block = Unfinalized { parents, ..block };
         assert_eq!(block.materialize(&state).unwrap().root, expected);
     }
 }

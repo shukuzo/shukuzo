@@ -1017,7 +1017,7 @@ async fn table_columns_do_not_read_history() {
                     let body: arrow::datatypes::Fields = fields
                         .fields()
                         .iter()
-                        .filter(|field| !crate::outcome::is_outcome(field.name()))
+                        .filter(|field| !crate::outcome::is_column(field.name()))
                         .cloned()
                         .collect();
                     let columns: Vec<_> = body.iter().map(|field| field.name().as_str()).collect();
@@ -1639,6 +1639,7 @@ async fn head_tables_follow_state_import() {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),

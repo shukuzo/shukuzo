@@ -385,6 +385,7 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
             Arc::clone(&node.pool),
             1,
             crate::sockets::FIRST_REQUEST,
+            shukuzo_store::SeedableRandomState::fixed(),
         )
         .unwrap();
         let address = server.listen_addrs()[0];

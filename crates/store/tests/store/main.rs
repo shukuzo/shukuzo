@@ -59,6 +59,7 @@ fn open(path: &Path) -> Result<Arc<Store>, StoreError> {
         Vec::new(),
         Some(shukuzo_store::pruning::Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
         },
@@ -115,8 +116,11 @@ fn store_refuses_unknown_version() {
         &path,
         chain(&[shukuzo_test_support::spec::small_genesis()]),
         Vec::new(),
-        pools(),
-        shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES }
+        shukuzo_store::Resources {
+            pools: pools(),
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+            hasher: shukuzo_store::SeedableRandomState::fixed()
+        }
     )));
     {
         let db = Database::open(path.join("store.redb")).unwrap();
@@ -205,6 +209,7 @@ fn a_store_from_an_older_build_names_its_directory_and_how_to_start_again() {
                     blocks: NonZeroU32::new(blocks),
                 }),
                 shukuzo_store::Resources {
+                    hasher: shukuzo_store::SeedableRandomState::fixed(),
                     pools: pools(),
                     budgets: shukuzo_store::Budgets {
                         cache_bytes: 64 << 20,
@@ -239,8 +244,14 @@ fn a_store_from_an_older_build_names_its_directory_and_how_to_start_again() {
                 &path,
                 chain(&[shukuzo_test_support::spec::small_genesis()]),
                 Vec::new(),
-                pools(),
-                shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+                shukuzo_store::Resources {
+                    pools: pools(),
+                    budgets: shukuzo_store::Budgets {
+                        cache_bytes: 64 << 20,
+                        open_files: OPEN_FILES,
+                    },
+                    hasher: shukuzo_store::SeedableRandomState::fixed(),
+                },
             ),
         ] {
             let error = result.err().unwrap();
@@ -337,6 +348,7 @@ fn open_chain(path: &Path, chain: Request) -> Result<Arc<Store>, StoreError> {
         Vec::new(),
         Some(shukuzo_store::pruning::Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -506,6 +518,7 @@ fn hard_fork_above_head_adopted_at_open() {
                         Vec::new(),
                         Vec::new(),
                         StateVersion::V1,
+                        shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                     ),
                     body: shukuzo_test_support::history::empty_body(),
                     version: StateVersion::V1,

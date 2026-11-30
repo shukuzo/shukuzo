@@ -50,10 +50,14 @@ pub(crate) fn run() {
                     directories.next().unwrap().path(),
                     Arc::clone(&case.chain),
                     Vec::new(),
-                    pools.clone(),
-                    shukuzo_store::Budgets {
-                        cache_bytes: generated::CACHE_BYTES,
-                        open_files: 1024,
+                    shukuzo_store::Resources {
+                        hasher: shukuzo_store::SeedableRandomState::fixed(),
+                        pools: pools.clone(),
+                        budgets: shukuzo_store::Budgets {
+                            cache_bytes: generated::CACHE_BYTES,
+                            open_files: 1024,
+                        },
+                        hasher: shukuzo_store::SeedableRandomState::fixed(),
                     },
                 )
                 .unwrap(),
@@ -118,6 +122,7 @@ fn cases() -> Vec<Case> {
                         Vec::new(),
                         Some(Pruning::default()),
                         shukuzo_store::Resources {
+                            hasher: shukuzo_store::SeedableRandomState::fixed(),
                             pools: generated::pools(),
                             budgets: shukuzo_store::Budgets {
                                 cache_bytes: generated::CACHE_BYTES,
@@ -161,6 +166,9 @@ fn cases() -> Vec<Case> {
                                     .collect(),
                                 Vec::new(),
                                 StateVersion::V1,
+                                shukuzo_store::Parents::seeded(
+                                    shukuzo_store::SeedableRandomState::fixed(),
+                                ),
                             );
                             let _import = store.import_lock().write();
                             let _ = store

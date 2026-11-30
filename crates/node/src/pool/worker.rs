@@ -1,7 +1,5 @@
-use core::hash::BuildHasherDefault;
 use core::{future, iter, mem};
 use std::collections::{HashMap, VecDeque};
-use std::hash::DefaultHasher;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,7 +12,7 @@ use sc_service::Role;
 use sc_transaction_pool_api::{ChainEvent, TransactionStatus, error};
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::{Budget, Charge};
-use shukuzo_store::Store;
+use shukuzo_store::{SeedableRandomState, Store};
 use sp_blockchain::{Backend as _, HashAndNumber, TreeRoute};
 use sp_core::H256;
 use sp_core::traits::SpawnNamed;
@@ -46,7 +44,7 @@ const WAITING: usize = 16;
 /// How many finalized blocks can wait for a mempool validation to finish.
 const FINALITY_BACKLOG: usize = 16;
 
-type Watches = HashMap<H256, Watch, BuildHasherDefault<DefaultHasher>>;
+type Watches = HashMap<H256, Watch, SeedableRandomState>;
 
 /// The SDK pool's metrics whose events this pool has, under the SDK's names.
 pub(crate) struct Metrics {
@@ -223,9 +221,9 @@ impl Chain {
     }
 
     fn capture(&self, best: &H256, others: &[Arc<At>]) -> Result<Forks, PoolError> {
-        let Limits { ready, future, ban_time } = &self.limits;
-        let queue = Queue::new(Arc::clone(&self.spawn), ready.total_bytes)?;
-        Forks::new(self.at(best)?, others, ready, future, *ban_time, queue, self.role)
+        let hasher = *self.store.hasher();
+        let queue = Queue::new(Arc::clone(&self.spawn), self.limits.ready.total_bytes, hasher)?;
+        Forks::new(self.at(best)?, others, &self.limits, queue, self.role, hasher)
     }
 
     fn leaves(&self) -> Vec<H256> {
@@ -411,17 +409,19 @@ fn send(watches: &mut Watches, hash: &H256, status: Status) {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct WatchStreams(Mutex<Watches>);
 
 impl WatchStreams {
+    pub(crate) fn new(hasher: SeedableRandomState) -> Self {
+        Self(Mutex::new(HashMap::with_hasher(hasher)))
+    }
+
     pub(crate) fn broadcast(&self, peers: HashMap<H256, Vec<String>>) {
+        let mut ordered = Vec::with_capacity(peers.len());
+        ordered.extend(peers);
+        ordered.sort_unstable_by_key(|(hash, _)| *hash);
         let mut watches = self.0.lock();
-        #[expect(
-            clippy::iter_over_hash_type,
-            reason = "the SDK supplies a hash map and each key names a different subscription with no shared order"
-        )]
-        for (hash, recipients) in peers {
+        for (hash, recipients) in ordered {
             send(&mut watches, &hash, TransactionStatus::Broadcast(recipients));
         }
     }
@@ -435,7 +435,12 @@ struct Watchers {
 
 impl Drop for Watchers {
     fn drop(&mut self) {
-        self.streams.0.lock().clear();
+        let mut watches = self.streams.0.lock();
+        let mut keys: Vec<_> = watches.keys().copied().collect();
+        keys.sort_unstable();
+        for hash in keys {
+            let _ = watches.remove(&hash);
+        }
     }
 }
 

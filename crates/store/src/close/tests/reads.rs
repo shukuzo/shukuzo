@@ -151,6 +151,7 @@ fn open_with(chain: &Signed, path: &std::path::Path, pools: &Pools, open_files: 
         Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::clone(state),
                 closing: Arc::clone(closing),

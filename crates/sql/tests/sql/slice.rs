@@ -139,6 +139,7 @@ fn open(chain: Request, randomness: &Randomness) -> (Arc<Store>, Scratch) {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools,
             budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES, open_files: OPEN_FILES },
         },
@@ -187,6 +188,7 @@ fn commit(store: &Store, finalized: &Finalized, body: Vec<u8>, mut changes: Chan
                     main,
                     children,
                     state_version,
+                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                 ),
                 body,
                 version: extrinsics_version,

@@ -2122,6 +2122,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
         Vec::new(),
         Some(crate::pruning::Pruning { states: None, blocks: None }),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: pool(),
                 closing: pool(),
@@ -2169,6 +2170,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
                         shukuzo_test_support::history::changes(&states[at - 1], &states[at]),
                         Vec::new(),
                         StateVersion::V1,
+                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: bodies[at].encode(),
                     version: StateVersion::V1,

@@ -21,7 +21,6 @@ mod subtensor;
 
 use crate::service::{Client, TransactionPool};
 use core::borrow::Borrow;
-use core::hash::BuildHasherDefault;
 use core::ops::ControlFlow;
 use futures::FutureExt as _;
 use jsonrpsee::core::server::{DisconnectError, MethodCallback};
@@ -57,7 +56,6 @@ use sp_storage::ChildInfo;
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::DefaultHasher;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
@@ -323,6 +321,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
             &config.impl_version,
         )?;
     }
+    let hasher = *backend.hasher();
     if let Some(endpoint) = listeners.prometheus {
         spawn_handle.spawn(
             "prometheus-endpoint",
@@ -330,7 +329,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
             crate::service::supervised(
                 Arc::downgrade(&backend),
                 "prometheus-endpoint",
-                endpoint.serve(crate::sockets::FIRST_REQUEST, Arc::clone(&serving)),
+                endpoint.serve(crate::sockets::FIRST_REQUEST, Arc::clone(&serving), hasher),
             )
             .boxed(),
         );
@@ -342,7 +341,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
         .prometheus_registry()
         .map(sc_rpc_spec_v2::transaction::TransactionMetrics::new)
         .transpose()?;
-    let memo = Arc::new(memo::Memo::new(memo::CALL_MEMO_BYTES, Arc::clone(&serving)));
+    let memo = Arc::new(memo::Memo::new(memo::CALL_MEMO_BYTES, Arc::clone(&serving), hasher));
     if let Some(registry) = config.prometheus_registry() {
         memo::occupancy(registry, &memo)?;
     }
@@ -455,6 +454,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
         serving,
         crate::service::P()?.get(),
         crate::sockets::FIRST_REQUEST,
+        hasher,
     )
     .map_err(sc_service::Error::Application)?;
     let listen_addresses = server.listen_addrs().iter().map(listen_address).collect();
@@ -1313,8 +1313,7 @@ fn query_storage(
         None => &first,
     };
     let mut changes = BTreeMap::<u32, StorageChangeSet<H256>>::new();
-    let mut seen: HashSet<_, BuildHasherDefault<DefaultHasher>> =
-        HashSet::with_hasher(BuildHasherDefault::new());
+    let mut seen = HashSet::with_hasher(*store.hasher());
     for key in keys {
         if cancelled(stopped) {
             return Ok(Vec::new());
@@ -1494,8 +1493,7 @@ fn query_storage_values(
     keys: &[StorageKey],
 ) -> Result<Vec<StorageChangeSet<H256>>, RpcError> {
     let mut changes = Vec::new();
-    let mut last_values: HashMap<_, _, BuildHasherDefault<DefaultHasher>> =
-        HashMap::with_hasher(BuildHasherDefault::new());
+    let mut last_values = HashMap::with_hasher(*store.hasher());
     let mut headers = store.headers();
     for &hash in hashes {
         let state =

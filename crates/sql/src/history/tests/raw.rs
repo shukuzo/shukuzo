@@ -1450,6 +1450,7 @@ async fn history_preserves_child_tries() {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
@@ -1520,6 +1521,9 @@ async fn history_preserves_child_tries() {
                             },
                             changes,
                             StateVersion::V1,
+                            shukuzo_store::Parents::seeded(
+                                shukuzo_store::SeedableRandomState::fixed(),
+                            ),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,

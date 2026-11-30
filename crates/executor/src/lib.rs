@@ -88,7 +88,7 @@ struct Shared {
 /// Prepared runtimes by code hash and heap pages, and those being prepared, which eviction never
 /// reaches: one runtime compiles once however small the cache is.
 struct Runtimes {
-    ready: LruMap<Id<Vec<u8>>, Arc<Runtime>>,
+    ready: LruMap<Id<Vec<u8>>, Arc<Runtime>, ByLength, BuildHasherDefault<DefaultHasher>>,
     preparing: HashMap<Id<Vec<u8>>, Arc<Prepared>, BuildHasherDefault<DefaultHasher>>,
 }
 
@@ -309,7 +309,10 @@ impl<H: HostFunctions> Executor<H> {
                 engine: engine(&config)?,
                 uncached,
                 runtimes: Mutex::new(Runtimes {
-                    ready: LruMap::new(ByLength::new(runtimes.get())),
+                    ready: LruMap::with_hasher(
+                        ByLength::new(runtimes.get()),
+                        BuildHasherDefault::new(),
+                    ),
                     preparing: HashMap::with_hasher(BuildHasherDefault::new()),
                 }),
                 instances: Instances {

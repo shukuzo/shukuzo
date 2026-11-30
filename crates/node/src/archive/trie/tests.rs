@@ -15,7 +15,12 @@ fn consecutive_diffs_construct_only_the_parent_tables_they_keep() {
     let secondary = shukuzo_test_utils::directory::scratch();
     let source = Db::open(directory.path(), secondary.path(), &chain).unwrap();
     for cached in [true, false] {
-        let previous = Diff::new(&source, &EMPTY_TRIE_ROOT, &EMPTY_TRIE_ROOT);
+        let previous = Diff::new(
+            &source,
+            &EMPTY_TRIE_ROOT,
+            &EMPTY_TRIE_ROOT,
+            shukuzo_store::SeedableRandomState::fixed(),
+        );
         let previous = if cached { previous.then(&EMPTY_TRIE_ROOT) } else { previous };
         let before = shukuzo_test_utils::allocations::thread().unwrap();
         let next = core::hint::black_box(previous.then(&EMPTY_TRIE_ROOT));
@@ -45,10 +50,18 @@ fn journal_borrow_survives_fetch_load_and_caches() {
     source.journal = journal.sort();
     {
         let expected = source.journal.get(&hash).unwrap().as_ptr();
-        let mut diff = Diff::new(&source, &EMPTY_TRIE_ROOT, &hash);
+        let mut diff = Diff::new(
+            &source,
+            &EMPTY_TRIE_ROOT,
+            &hash,
+            shukuzo_store::SeedableRandomState::fixed(),
+        );
         let (fetched, _) = Diff::fetch(&source, None, &hash, &EMPTY_PREFIX, None).unwrap().unwrap();
         assert_eq!(fetched.as_ptr(), expected, "fetch copied journal bytes");
-        diff.read = Some(Default::default());
+        diff.read = Some((
+            std::collections::HashMap::with_hasher(diff.hasher),
+            shukuzo_store::Parents::seeded(diff.hasher),
+        ));
         let loaded = diff
             .load(
                 None,
@@ -131,7 +144,12 @@ fn corrupt_non_root_nodes_and_external_values_are_refused() {
         let _ = READS.take();
         let (before_root, after_root) =
             if before { (root, EMPTY_TRIE_ROOT) } else { (EMPTY_TRIE_ROOT, root) };
-        let mut diff = Diff::new(&source, &before_root, &after_root);
+        let mut diff = Diff::new(
+            &source,
+            &before_root,
+            &after_root,
+            shukuzo_store::SeedableRandomState::fixed(),
+        );
         if let Some(expected_hash) = damaged {
             assert!(matches!(
                 diff.next(),

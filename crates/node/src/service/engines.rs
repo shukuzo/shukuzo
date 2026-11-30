@@ -77,7 +77,11 @@ struct Babes<B: sc_client_api::Backend<Block>, I, E> {
 }
 
 /// BABE's engines by the encoding of the configuration they were built under.
-type Built<B, I, E> = std::collections::HashMap<Vec<u8>, Arc<Babe<B, I, E>>>;
+type Built<B, I, E> = std::collections::HashMap<
+    Vec<u8>,
+    Arc<Babe<B, I, E>>,
+    core::hash::BuildHasherDefault<std::hash::DefaultHasher>,
+>;
 
 /// Reasons a consensus engine is not built or restored.
 #[derive(Debug)]

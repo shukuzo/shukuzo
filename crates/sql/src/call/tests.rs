@@ -52,7 +52,13 @@ fn refused_pins_are_unavailable() {
         let _import = store.import_lock().write();
         store.commit(
             shukuzo_store::Candidate {
-                changes: Unfinalized::new(next, Vec::new(), Vec::new(), StateVersion::V1),
+                changes: Unfinalized::new(
+                    next,
+                    Vec::new(),
+                    Vec::new(),
+                    StateVersion::V1,
+                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
+                ),
                 body: history::empty_body(),
                 version: StateVersion::V1,
             },
@@ -104,6 +110,7 @@ fn store(path: &std::path::Path, document: &[u8], pruning: Option<Pruning>) -> A
         Vec::new(),
         pruning,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),

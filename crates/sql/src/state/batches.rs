@@ -179,6 +179,7 @@ fn select(
                     Arc::clone(&source.history),
                     key.clone(),
                     Ranges {
+                        hasher: source.hasher,
                         blocks: blocks.clone(),
                         read,
                         counters: Arc::clone(&execution.counters),
@@ -195,6 +196,7 @@ fn select(
                     &source.history,
                     key,
                     Ranges {
+                        hasher: source.hasher,
                         blocks: blocks.clone(),
                         read,
                         counters: Arc::clone(&execution.counters),

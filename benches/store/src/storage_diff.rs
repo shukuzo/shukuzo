@@ -34,6 +34,7 @@ pub(crate) fn run() {
         Vec::new(),
         None,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools { state: pool, closing, sync: shukuzo_store::sync::issue },
             budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES, open_files: 64 },
         },
@@ -88,7 +89,13 @@ pub(crate) fn run() {
         };
         let main = changes.remove(&None).into_iter().flatten().collect();
         let children = changes.into_iter().map(|(child, rows)| (child.unwrap(), rows)).collect();
-        let unfinalized = Unfinalized::new(block.header.clone(), main, children, state_version);
+        let unfinalized = Unfinalized::new(
+            block.header.clone(),
+            main,
+            children,
+            state_version,
+            shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
+        );
         let _ = store
             .commit(
                 shukuzo_store::Candidate {

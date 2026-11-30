@@ -736,7 +736,12 @@ fn share(
         None => {
             let configuration = Arc::get_mut(&mut connection.endpoint).unwrap();
             configuration.max_body = MAX_BODY;
-            configuration.sockets = Sockets::new(SOCKETS, SOCKETS, wait::START);
+            configuration.sockets = Sockets::new(
+                SOCKETS,
+                SOCKETS,
+                wait::START,
+                shukuzo_store::SeedableRandomState::fixed(),
+            );
             *endpoint = Some(Arc::clone(&connection.endpoint));
         }
     }

@@ -394,7 +394,6 @@ pub(crate) struct NonCanonicalOverlay {
     /// their own entry, as the SDK's noncanonical overlay keeps each block's insertions
     /// (`noncanonical.rs:39`).
     nodes: parking_lot::RwLock<NodeIndex>,
-    hasher: foldhash::quality::RandomState,
     /// The journals in memory by creation with their bytes, which the entry's remover returns
     /// to `cache` under this lock, so the bytes charged never exceed the entries'. The oldest
     /// spill while the charged bytes exceed `capacity`: following the chain holds a few dozen
@@ -472,7 +471,6 @@ impl NonCanonicalOverlay {
         Self {
             rows: parking_lot::RwLock::default(),
             nodes: parking_lot::RwLock::default(),
-            hasher: foldhash::quality::RandomState::default(),
             memory: parking_lot::Mutex::default(),
             created,
             capacity,
@@ -499,7 +497,7 @@ impl NonCanonicalOverlay {
     }
 
     fn hash(&self, key: &[u8]) -> u64 {
-        core::hash::BuildHasher::hash_one(&self.hasher, key)
+        core::hash::BuildHasher::hash_one(self.cache.hasher(), key)
     }
 
     /// Indexes the block whose payload is `changes` and whose journal lies in `journal`,
@@ -1263,8 +1261,12 @@ fn without_base(row: StoragePair, base: usize) -> Result<StoredRow, StoreError> 
 /// The nodes of the subtrie `depth` nibbles below its trie's root, rebuilt from its rows keyed
 /// below that trie's root: every node below it is the standalone trie's, and its own node is that
 /// trie's root repositioned.
-fn subtrie(rows: &[RawRow], depth: usize) -> Result<crate::nodes::Table, StoreError> {
-    let mut nodes = Delta::over(|_: &H256, _| Ok(None));
+fn subtrie(
+    rows: &[RawRow],
+    depth: usize,
+    hasher: &crate::SeedableRandomState,
+) -> Result<crate::nodes::Table, StoreError> {
+    let mut nodes = Delta::over(|_: &H256, _| Ok(None), *hasher);
     let result = merkle::rebuild(&mut nodes, rows).map_err(StoreError::from);
     let root = nodes.finish(result)?;
     if depth > 0 && !rows.is_empty() {
@@ -1813,7 +1815,7 @@ impl FlatStorage {
                 merkle.elements().get(index..=index).expect("a merkle position names an element")
             }
             None => {
-                let nodes = crate::nodes::materialize(merkle)?;
+                let nodes = crate::nodes::materialize(merkle, self.cache.hasher())?;
                 let value = crate::nodes::get(&nodes, hash);
                 self.cache.consolidate(nodes);
                 if value.is_some() {
@@ -1908,7 +1910,7 @@ impl FlatStorage {
                 }
             }
         }
-        let nodes = subtrie(&rows, nibbles(prefix))?;
+        let nodes = subtrie(&rows, nibbles(prefix), self.cache.hasher())?;
         let value = crate::nodes::get(&nodes, hash);
         self.cache.consolidate(nodes);
         Ok(value)

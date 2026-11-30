@@ -57,7 +57,10 @@ fn reconstruction_refuses_before_the_first_owned_copy() {
     let input = vec![1_u8; 8192];
     let (pool, working) = reservation(input.len() / 2);
     let payload = working.new_empty();
-    let mut keys = Keys { latest: HashMap::default(), absent: Vec::new() };
+    let mut keys = Keys {
+        latest: HashMap::with_hasher(shukuzo_store::SeedableRandomState::fixed()),
+        absent: Vec::new(),
+    };
     let error = keys.admit(1, 1 + input.len(), &payload, &working).unwrap_err();
     assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
     assert!(keys.latest.is_empty());
@@ -71,7 +74,10 @@ fn replacements_release_the_previous_owned_value_after_each_batch() {
     let later = [2; 256];
     let (pool, working) = reservation(16 << 10);
     let payload = working.new_empty();
-    let mut keys = Keys { latest: HashMap::default(), absent: Vec::new() };
+    let mut keys = Keys {
+        latest: HashMap::with_hasher(shukuzo_store::SeedableRandomState::fixed()),
+        absent: Vec::new(),
+    };
     keys.admit(1, 1 + first.len(), &payload, &working).unwrap();
     assert_eq!(keys.step(b"k", 0, Some(&first), |_, _, _, _| unreachable!()), 0);
     for blocks in [1..=4, 5..=8, 9..=12, 13..=16] {
@@ -182,6 +188,7 @@ fn closed_difference_repeats_its_read_count() {
             Vec::new(),
             None,
             Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: tests::pools(),
                 budgets: Budgets { cache_bytes: 8 << 20, open_files: tests::OPEN_FILES },
             },
@@ -202,6 +209,7 @@ fn closed_difference_repeats_its_read_count() {
                 .unwrap(),
         );
         let ranges = Ranges {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             blocks: blocks.clone(),
             read: blocks.clone(),
             counters: Arc::new(crate::state::Counters::new(&ExecutionPlanMetricsSet::new(), 0)),
@@ -233,6 +241,7 @@ fn assert_window_refund(
             Arc::clone(history),
             entry.clone(),
             Ranges {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 blocks: blocks.clone(),
                 read: blocks.clone(),
                 counters: Arc::new(crate::state::Counters::new(&ExecutionPlanMetricsSet::new(), 0)),

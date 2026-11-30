@@ -33,11 +33,11 @@ impl<
 where
     K::Key: Send + Sync,
 {
-    fn new(read: F) -> Self {
+    fn new(read: F, hasher: S) -> Self {
         Self {
             read,
             working: Mutex::new(Working { refused: None, unwound: false }),
-            nodes: sp_trie::GenericMemoryDB::with_hasher(S::default()),
+            nodes: sp_trie::GenericMemoryDB::with_hasher(hasher),
         }
     }
 
@@ -180,10 +180,10 @@ where
 }
 
 impl<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync>
-    Delta<F, sp_trie::HashKey<BlakeTwo256>, foldhash::quality::RandomState>
+    Delta<F, sp_trie::HashKey<BlakeTwo256>, crate::SeedableRandomState>
 {
-    pub(crate) fn over(read: F) -> Self {
-        Self::new(read)
+    pub(crate) fn over(read: F, hasher: crate::SeedableRandomState) -> Self {
+        Self::new(read, hasher)
     }
 
     /// The node the trie wrote at `hash` (`branches::held`).
@@ -196,7 +196,7 @@ impl<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sy
     Delta<F, sp_trie::PrefixedKey<BlakeTwo256>, sp_trie::RandomState>
 {
     pub(crate) fn prefixed(read: F) -> Self {
-        Self::new(read)
+        Self::new(read, sp_trie::RandomState::default())
     }
 
     /// A delta whose table starts as `nodes`, the records of an earlier delta over the same trie;

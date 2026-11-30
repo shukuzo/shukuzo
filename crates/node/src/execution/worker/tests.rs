@@ -188,6 +188,7 @@ async fn reception_keeps_worker_events_live(saved: bool) {
             blocks: NonZeroU32::new(if saved { 4 } else { 2 }),
         }),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: crate::service::CACHE_BYTES,
@@ -589,6 +590,7 @@ fn configured_execution(
         Vec::new(),
         None,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: crate::service::CACHE_BYTES,
@@ -723,6 +725,7 @@ fn joining_scratch_survives_twenty_kills() {
             Vec::new(),
             None,
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::tests::pools(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: crate::service::CACHE_BYTES,
@@ -940,6 +943,7 @@ async fn executes_window(window: u32, target_number: u32, rise: u32) -> Vec<u32>
             blocks: NonZeroU32::new(window),
         }),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: crate::service::CACHE_BYTES,
@@ -1167,6 +1171,7 @@ fn a_scan_after_backfill_reads_the_ancestry_recorded_since() {
         Vec::new(),
         None,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: crate::service::CACHE_BYTES,

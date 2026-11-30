@@ -57,13 +57,22 @@ fn attempt(
     }?;
     let _import = store.import_lock().write();
     let state = store.state()?;
-    let mut rows =
-        Diff::new(source, &state.merkle().unwrap().root(), &finalized.header().state_root);
+    let mut rows = Diff::new(
+        source,
+        &state.merkle().unwrap().root(),
+        &finalized.header().state_root,
+        shukuzo_store::SeedableRandomState::fixed(),
+    );
     let mut candidate =
         import::block(&state, import::changes(&mut rows, number)?.0, finalized, body)?;
     if fault == "root" {
-        candidate.changes =
-            Unfinalized::new(finalized.header().clone(), Vec::new(), Vec::new(), StateVersion::V1);
+        candidate.changes = Unfinalized::new(
+            finalized.header().clone(),
+            Vec::new(),
+            Vec::new(),
+            StateVersion::V1,
+            shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
+        );
     }
     Ok(store.commit(candidate, finalized)?)
 }
@@ -128,7 +137,12 @@ fn import_resumes_without_gap() {
             let _import = interrupted.import_lock().write();
             let state = interrupted.state().unwrap();
             let previous = state.merkle().unwrap().root();
-            let mut diff = Diff::new(&source, &previous, &finalized[2].header().state_root);
+            let mut diff = Diff::new(
+                &source,
+                &previous,
+                &finalized[2].header().state_root,
+                shukuzo_store::SeedableRandomState::fixed(),
+            );
             let candidate = import::block(
                 &state,
                 import::changes(&mut diff, finalized[2].header().number).unwrap().0,
@@ -270,6 +284,7 @@ fn archive_batch_child(directory: &Path) -> ! {
         store.state().unwrap().root(),
         &send,
         &semaphore,
+        *store.hasher(),
     )
     .unwrap();
     drop(send);

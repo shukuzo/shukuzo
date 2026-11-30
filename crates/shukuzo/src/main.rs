@@ -38,7 +38,7 @@ use shukuzo_sql::flight::{MAX_TICKETS, Server};
 use shukuzo_sql::session::Head;
 use shukuzo_sql::sqlparser::tokenizer::TokenizerError;
 use shukuzo_sql::{DataFusionError, ParamValues};
-use shukuzo_store::{Randomness, Store, StoreError};
+use shukuzo_store::{Randomness, SeedableRandomState, Store, StoreError};
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::Storage;
@@ -394,6 +394,7 @@ struct Startup {
     randomness: Randomness,
     rpc_clock: fn() -> Instant,
     filter_seed: [u64; 2],
+    hasher: SeedableRandomState,
 }
 
 impl Startup {
@@ -404,11 +405,20 @@ impl Startup {
             randomness: store_randomness(entropy),
             rpc_clock,
             filter_seed: [u64::from_le_bytes(*first), u64::from_le_bytes(*last)],
+            hasher: hasher(entropy),
         }
     }
 }
 
-/// The persisted identity is a hash of the draw, so it does not expose the filter seed.
+/// The map seed uses a word outside those used by the filter identifiers.
+fn hasher(entropy: &[u8; ENTROPY_BYTES]) -> SeedableRandomState {
+    let [_, word, ..] = entropy.as_chunks::<8>().0 else {
+        unreachable!("32 bytes include a second word");
+    };
+    SeedableRandomState::with_seed(u64::from_le_bytes(*word), foldhash::SharedSeed::global_fixed())
+}
+
+/// The persisted identity is a hash of the draw, so it does not expose the filter or map seed.
 fn store_randomness(entropy: &[u8; ENTROPY_BYTES]) -> Randomness {
     Randomness { identity: BlakeTwo256::hash(entropy).0 }
 }
@@ -469,18 +479,26 @@ fn run(
         Subcommand::Run(run) => {
             service(cli, run, started, &filter, &Startup::new(rpc_clock, &draw_entropy()))?
         }
-        Subcommand::Import(command) => import(cli, command, &store_randomness(&draw_entropy()))?,
+        Subcommand::Import(command) => {
+            let entropy = draw_entropy();
+            import(cli, command, &store_randomness(&entropy), hasher(&entropy))?
+        }
         Subcommand::Query(query) => output(async |handle| {
-            let mut connection = connect(cli, &query.connection, handle).await?;
+            let mut connection = connect(cli, &query.connection, handle, draw_entropy).await?;
             Box::pin(query_run(query, &mut connection, None, stdout)).await
         })?,
         Subcommand::Shell(shell) => output(async |handle| {
-            let connection = connect(cli, shell, handle).await?;
+            let connection = connect(cli, shell, handle, draw_entropy).await?;
             Box::pin(shell_run(shell, connection, stdout, stderr)).await
         })?,
         Subcommand::Prove(prove) => output(async |handle| {
             let config = cli.create_configuration(prove, handle)?;
-            Ok(prove.run(open_existing(&config, prove).await?, cli::proof::VERIFY_BYTES).await?)
+            Ok(prove
+                .run(
+                    open_existing(&config, prove, hasher(&draw_entropy())).await?,
+                    cli::proof::VERIFY_BYTES,
+                )
+                .await?)
         })?,
         Subcommand::Verify(verify) => output(async |handle| {
             let config = cli.create_configuration(verify, handle)?;
@@ -515,10 +533,15 @@ fn run(
     clippy::result_large_err,
     reason = "sc-cli's own `sc_cli::Error`, which its runner returns"
 )]
-fn import(cli: &Cli, command: &cli::Import, randomness: &Randomness) -> sc_cli::Result<ExitCode> {
+fn import(
+    cli: &Cli,
+    command: &cli::Import,
+    randomness: &Randomness,
+    hasher: SeedableRandomState,
+) -> sc_cli::Result<ExitCode> {
     let (mut secondary, mut closed) = (None, None);
     let imported = node(cli.create_runner(command)?, |config| {
-        import_run(config, command, &mut secondary, &mut closed, randomness)
+        import_run(config, command, &mut secondary, &mut closed, randomness, hasher)
     });
     // reason: the archive's secondary directory outlives the runtime, which joins the import's
     // blocking work that reads it.
@@ -737,6 +760,7 @@ async fn serve(
     let (params, pool) = (run.store_params.clone(), run.pool_config.clone());
     let show_data = tracing::event_enabled!(target: "shukuzo::store", tracing::Level::INFO, message, path, bytes, best, finalized, __operator);
     let store_randomness = startup.randomness;
+    let hasher = startup.hasher;
     let (store, prepared) = blocking::run(move || -> Result<_, CommandError> {
         service::data_path(config.base_path.path(), &config.data_path)?;
         let directory = service::store_directory(&config.data_path);
@@ -758,7 +782,7 @@ async fn serve(
             admission,
             chain,
             pruning,
-            service::pools()?,
+            service::resources(service::pools()?, hasher),
             &store_randomness,
         )?;
         config.network.node_key = key;
@@ -798,7 +822,7 @@ async fn serve(
             }
         };
     announce_serving(run, listen_addresses.as_slice(), &network.local_peer_id(), &rpc, &listening);
-    spawn_flight(&task_manager, &store, flight, server);
+    spawn_flight(&task_manager, &store, flight, server, hasher);
     // reason: the started node's stop owns the store.
     *opened = None;
     Ok((task_manager, store, shutdown))
@@ -810,6 +834,7 @@ fn spawn_flight(
     store: &Arc<Store>,
     listeners: Vec<TcpListener>,
     server: Server,
+    hasher: SeedableRandomState,
 ) {
     // reason: Flight SQL ends the store with its failure, so its task is an ordinary one: the
     // SDK's essential-task wrapper would log its end without the cause first.
@@ -823,6 +848,7 @@ fn spawn_flight(
                 shukuzo_node::sockets::FIRST_REQUEST,
                 CONNECTION_AGE,
                 PREPARED_BYTES,
+                hasher,
             )
             .await
             .map_err(CommandError::ServeFlight)?;
@@ -927,6 +953,7 @@ async fn import_run(
     secondary: &mut Option<tempfile::TempDir>,
     closed: &mut Option<shukuzo_store::Closed>,
     randomness: &Randomness,
+    hasher: SeedableRandomState,
 ) -> Result<(), CommandError> {
     let chain_id = command.chain_id(command.is_dev()?)?;
     let (chain, genesis) = chain(&config, &chain_id, None, command.store_params.blocks_per_file)?;
@@ -945,7 +972,7 @@ async fn import_run(
         // reason: the store refuses its own directory first; a source that does not resolve or
         // holds no database it recognizes is refused before anything is made.
         let source = Source::resolve(&source)?;
-        let resources = service::resources(pools);
+        let resources = service::resources(pools, hasher);
         let accepted = admission.accept(
             chain,
             overrides,
@@ -1054,6 +1081,7 @@ fn addresses(listeners: &[TcpListener]) -> Result<String, CommandError> {
 async fn open_existing(
     config: &Configuration,
     command: &impl CliConfiguration,
+    hasher: SeedableRandomState,
 ) -> Result<Arc<Store>, CommandError> {
     let (path, chain, pools) = (
         service::store_directory(&config.data_path),
@@ -1062,16 +1090,7 @@ async fn open_existing(
     );
     let overrides = service::overrides(config.wasm_runtime_overrides.as_deref())?;
     Ok(blocking::run(move || {
-        Store::open_existing(
-            &path,
-            chain,
-            overrides,
-            pools,
-            shukuzo_store::Budgets {
-                cache_bytes: service::CACHE_BYTES,
-                open_files: service::OPEN_FILES,
-            },
-        )
+        Store::open_existing(&path, chain, overrides, service::resources(pools, hasher))
     })
     .await??)
 }
@@ -1080,12 +1099,13 @@ async fn connect(
     cli: &Cli,
     connection: &cli::Connection,
     handle: tokio::runtime::Handle,
+    draw_entropy: impl FnOnce() -> [u8; ENTROPY_BYTES],
 ) -> Result<Connection, CommandError> {
     match &connection.connect {
         None => {
             let config = cli.create_configuration(connection, handle)?;
             Ok(Either::Left(
-                Head::new(open_existing(&config, connection).await?)
+                Head::new(open_existing(&config, connection, hasher(&draw_entropy())).await?)
                     .with_planning_worker(service::planning_worker()?),
             ))
         }
@@ -1327,11 +1347,14 @@ mod tests {
     const ANSWER: Duration = Duration::from_secs(30);
     const RANDOMNESS: shukuzo_store::Randomness =
         shukuzo_store::Randomness { identity: [0xD3; 32] };
-    const STARTUP: super::Startup = super::Startup {
-        randomness: RANDOMNESS,
-        rpc_clock: || tokio::time::Instant::now().into_std(),
-        filter_seed: [7, 19],
-    };
+    fn startup() -> super::Startup {
+        super::Startup {
+            randomness: RANDOMNESS,
+            rpc_clock: || tokio::time::Instant::now().into_std(),
+            filter_seed: [7, 19],
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_prepare_returns_before_the_store_closes() {
@@ -1365,7 +1388,7 @@ mod tests {
         let (mut opened, mut tasks) = (None, None);
         let error = tokio::time::timeout(
             ANSWER,
-            crate::serve(config, run, &mut opened, &mut tasks, &STARTUP),
+            crate::serve(config, run, &mut opened, &mut tasks, &startup()),
         )
         .await
         .expect("the actual failed preparation returns its store before teardown")
@@ -1451,6 +1474,7 @@ mod tests {
             Vec::new(),
             cli::pruning::parse(&run.store_params, cli::pruning::Existence::New),
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: service::pools().unwrap(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: service::CACHE_BYTES,
@@ -1481,7 +1505,7 @@ mod tests {
             let (mut opened, mut tasks) = (None, None);
             let error = tokio::time::timeout(
                 ANSWER,
-                crate::serve(config, run, &mut opened, &mut tasks, &STARTUP),
+                crate::serve(config, run, &mut opened, &mut tasks, &startup()),
             )
             .await
             .unwrap()
@@ -1514,7 +1538,7 @@ mod tests {
         let (mut opened, mut tasks) = (None, None);
         let (manager, store, shutdown) = tokio::time::timeout(
             ANSWER,
-            crate::serve(config, run, &mut opened, &mut tasks, &STARTUP),
+            crate::serve(config, run, &mut opened, &mut tasks, &startup()),
         )
         .await
         .unwrap()
@@ -1540,7 +1564,7 @@ mod tests {
                 run,
                 &mut opened,
                 &mut tasks,
-                &super::Startup { randomness, ..STARTUP },
+                &super::Startup { randomness, ..startup() },
             ),
         )
         .await
@@ -1613,7 +1637,11 @@ mod tests {
                     chain.clone(),
                     Vec::new(),
                     new,
-                    shukuzo_store::Resources { pools, budgets },
+                    shukuzo_store::Resources {
+                        hasher: shukuzo_store::SeedableRandomState::fixed(),
+                        pools,
+                        budgets,
+                    },
                     None,
                     &RANDOMNESS,
                 )
@@ -1643,7 +1671,11 @@ mod tests {
                     chain,
                     Vec::new(),
                     kept,
-                    shukuzo_store::Resources { pools: service::pools().unwrap(), budgets },
+                    shukuzo_store::Resources {
+                        hasher: shukuzo_store::SeedableRandomState::fixed(),
+                        pools: service::pools().unwrap(),
+                        budgets,
+                    },
                     None,
                     &RANDOMNESS,
                 );
@@ -1676,6 +1708,7 @@ mod tests {
                     &mut secondary,
                     &mut closed,
                     &RANDOMNESS,
+                    shukuzo_store::SeedableRandomState::fixed(),
                 )
                 .await
                 .unwrap_err();
@@ -1684,11 +1717,11 @@ mod tests {
                 assert_image(&data, &before);
 
                 let (mut opened, mut tasks) = (None, None);
-                let error = crate::serve(config, run, &mut opened, &mut tasks, &STARTUP)
+                let serve_error = crate::serve(config, run, &mut opened, &mut tasks, &startup())
                     .await
                     .err()
                     .expect("the service refuses the incompatible authority state");
-                assert_eq!(shukuzo_core::error::report(&error), expected);
+                assert_eq!(shukuzo_core::error::report(&serve_error), expected);
                 assert!(opened.is_none() && tasks.is_none());
                 assert!(!key.exists());
                 assert_image(&data, &before);

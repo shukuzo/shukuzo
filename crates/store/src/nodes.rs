@@ -17,7 +17,7 @@ use sp_trie::MemoryDB;
 /// The nodes an update writes, keyed by their hash: the SDK's `MemoryDB` with the seeded hasher
 /// memory-db and sp-trie give it without `std`. Unkeyed, a block writing chosen values could
 /// cluster this table, which no capacity bounds.
-pub(crate) type Table = MemoryDB<BlakeTwo256, foldhash::quality::RandomState>;
+pub(crate) type Table = MemoryDB<BlakeTwo256, crate::SeedableRandomState>;
 pub(crate) fn get<S: core::hash::BuildHasher + Default>(
     nodes: &MemoryDB<BlakeTwo256, S>,
     hash: &H256,
@@ -30,20 +30,22 @@ pub(crate) fn get<S: core::hash::BuildHasher + Default>(
 
 pub(crate) fn materialize(
     merkle: &shukuzo_core::merkle::MerkleValues,
+    hasher: &crate::SeedableRandomState,
 ) -> Result<Table, crate::StoreError> {
-    let mut nodes = delta::Delta::over(|_: &H256, _| Ok(None));
+    let mut nodes = delta::Delta::over(|_: &H256, _| Ok(None), *hasher);
     let root = merkle.materialize(&mut nodes);
     let _ = nodes.finish(Ok(root))?;
     Ok(nodes.into_table())
 }
 
-type Map = LruMap<H256, Vec<u8>, crate::cache::Bytes, foldhash::quality::RandomState>;
+type Map = LruMap<H256, Vec<u8>, crate::cache::Bytes, crate::SeedableRandomState>;
 type Shard = RwLock<Map>;
 
 /// The store's trie nodes in memory, within one share of its cache budget: held blocks' journals
 /// take the share first. The hash-addressed node cache uses the remainder through independent
 /// shard locks. The journal byte counter couples them without a lock spanning both.
 pub(crate) struct SharedCache {
+    hasher: crate::SeedableRandomState,
     nodes: Vec<Shard>,
     /// The bytes of the held blocks' journals in memory.
     #[expect(
@@ -54,7 +56,7 @@ pub(crate) struct SharedCache {
 }
 
 impl SharedCache {
-    pub(crate) fn new(capacity: u64) -> Self {
+    pub(crate) fn new(capacity: u64, hasher: crate::SeedableRandomState) -> Self {
         let count = crate::cache::CACHE_SHARDS;
         let shards = u64::try_from(count).expect("the shard count fits in 64 bits");
         let structs =
@@ -66,7 +68,7 @@ impl SharedCache {
                         crate::cache::Bytes::new(
                             capacity / shards + u64::from(index < capacity % shards),
                         ),
-                        foldhash::quality::RandomState::default(),
+                        hasher,
                     ))
                 })
                 .collect(),
@@ -77,7 +79,11 @@ impl SharedCache {
             reason = "the counter that the `journals` field declares"
         )]
         let journals = core::sync::atomic::AtomicU64::default();
-        Self { nodes, journals }
+        Self { hasher, nodes, journals }
+    }
+
+    pub(crate) fn hasher(&self) -> &crate::SeedableRandomState {
+        &self.hasher
     }
 
     fn shard(&self, hash: &H256) -> Option<&Shard> {
@@ -134,7 +140,7 @@ impl SharedCache {
         if 3 * table > shard.limiter().limit() {
             let mut limiter = crate::cache::Bytes::new(shard.limiter().capacity());
             limiter.yield_to(yielded);
-            *shard = LruMap::with_hasher(limiter, foldhash::quality::RandomState::default());
+            *shard = LruMap::with_hasher(limiter, self.hasher);
         }
     }
 

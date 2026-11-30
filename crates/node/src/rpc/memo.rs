@@ -2,15 +2,15 @@ use crate::rpc::RpcError;
 use crate::rpc::answer::Response;
 use crate::rpc::concurrency::{Permits, Subscription, TARGET};
 use core::future::ready;
-use core::hash::{BuildHasher as _, BuildHasherDefault};
+use core::hash::BuildHasher as _;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use futures::future::Either;
 use parking_lot::Mutex;
 use schnellru::{Limiter, LruMap};
 use serde_json::value::RawValue;
+use shukuzo_store::SeedableRandomState;
 use sp_core::H256;
 use std::collections::HashMap;
-use std::hash::DefaultHasher;
 use std::sync::{Arc, Weak};
 use substrate_prometheus_endpoint::prometheus::core::{Collector, Desc};
 use substrate_prometheus_endpoint::prometheus::proto::MetricFamily;
@@ -271,13 +271,14 @@ pub(crate) struct Memo {
 }
 
 struct Entries {
-    answers: LruMap<Arc<Key>, Answer, Bytes, BuildHasherDefault<DefaultHasher>>,
-    running: HashMap<Arc<Key>, watch::Receiver<Publication>>,
+    answers: LruMap<Arc<Key>, Answer, Bytes, SeedableRandomState>,
+    running: HashMap<Arc<Key>, watch::Receiver<Publication>, SeedableRandomState>,
 }
 
 impl Entries {
     fn kept(&mut self, key: &Key) -> Option<Answer> {
-        let hash = BuildHasherDefault::<DefaultHasher>::new().hash_one(key);
+        // reason: both tables take the same state, so one precomputed hash finds the answer.
+        let hash = self.running.hasher().hash_one(key);
         self.answers.get_by_hash(hash, |stored, _| stored.as_ref() == key).cloned()
     }
 
@@ -419,20 +420,13 @@ impl Collector for Occupancy {
 }
 
 impl Memo {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "clients choose the keys of running calls, so the hasher keeps its random seed"
-    )]
-    pub(crate) fn new(capacity: usize, pool: Arc<Semaphore>) -> Self {
+    pub(crate) fn new(capacity: usize, pool: Arc<Semaphore>, hasher: SeedableRandomState) -> Self {
         #[expect(clippy::disallowed_types, reason = "the count that `Bytes::payload` declares")]
         let payload = Arc::new(AtomicUsize::new(0));
         Self {
             entries: Mutex::new(Entries {
-                answers: LruMap::with_hasher(
-                    Bytes { capacity, payload, table: 0 },
-                    BuildHasherDefault::default(),
-                ),
-                running: HashMap::new(),
+                answers: LruMap::with_hasher(Bytes { capacity, payload, table: 0 }, hasher),
+                running: HashMap::with_hasher(hasher),
             }),
             pool,
             pending: pending::Prefix::default(),
@@ -760,7 +754,11 @@ mod tests {
 
     #[tokio::test]
     async fn memo_publishes_the_worker_panic_to_every_waiter() {
-        let memo = Arc::new(Memo::new(CALL_MEMO_BYTES, Arc::new(tokio::sync::Semaphore::new(1))));
+        let memo = Arc::new(Memo::new(
+            CALL_MEMO_BYTES,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            shukuzo_store::SeedableRandomState::fixed(),
+        ));
         let key = || Key { block: H256::zero(), method: "panic".to_owned(), arguments: Vec::new() };
         // reason: answer selects the producer and registers the other waiter before either polls.
         let producer = memo.answer(key(), None, || |_| panic!("the blocking producer panicked"));
@@ -789,7 +787,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_subscription_produces_its_answer_when_the_shared_call_is_refused() {
-        let memo = Arc::new(Memo::new(CALL_MEMO_BYTES, Arc::new(tokio::sync::Semaphore::new(1))));
+        let memo = Arc::new(Memo::new(
+            CALL_MEMO_BYTES,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            shukuzo_store::SeedableRandomState::fixed(),
+        ));
         let key = || Key { block: H256::zero(), method: "read".to_owned(), arguments: Vec::new() };
         let call = response(1 << 20, &Id::Number(1));
         let _held = call.acquire().await.unwrap();
@@ -818,8 +820,11 @@ mod tests {
     async fn large_scale_memo_hits_preserve_the_cold_answer() {
         for length in [10 << 20, 20 << 20] {
             let response = response(1 << 20, &Id::Number(1));
-            let memo =
-                Arc::new(Memo::new(CALL_MEMO_BYTES, Arc::new(tokio::sync::Semaphore::new(1))));
+            let memo = Arc::new(Memo::new(
+                CALL_MEMO_BYTES,
+                Arc::new(tokio::sync::Semaphore::new(1)),
+                shukuzo_store::SeedableRandomState::fixed(),
+            ));
             let key =
                 || Key { block: H256::zero(), method: "count".to_owned(), arguments: Vec::new() };
             let cold = memo
@@ -863,8 +868,11 @@ mod tests {
         const MAX_RESPONSE_BYTES: usize = 1 << 20;
         let id = Id::Str("a".repeat(MAX_RESPONSE_BYTES - 128).into());
         let response = response(MAX_RESPONSE_BYTES, &id);
-        let memo =
-            Arc::new(Memo::new(MAX_RESPONSE_BYTES, Arc::new(tokio::sync::Semaphore::new(1))));
+        let memo = Arc::new(Memo::new(
+            MAX_RESPONSE_BYTES,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            shukuzo_store::SeedableRandomState::fixed(),
+        ));
         let key = || Key {
             block: H256::zero(),
             method: "EthereumRuntimeRPCApi_account_basic".to_owned(),
@@ -916,6 +924,7 @@ mod tests {
                     let memo = Arc::new(Memo::new(
                         CALL_MEMO_BYTES,
                         Arc::new(tokio::sync::Semaphore::new(1)),
+                        shukuzo_store::SeedableRandomState::fixed(),
                     ));
                     let key = |method: &str| Key {
                         block: H256::zero(),
@@ -962,7 +971,11 @@ mod tests {
                 .into(),
             ),
         ] {
-            let memo = Memo::new(8192, Arc::new(tokio::sync::Semaphore::new(1)));
+            let memo = Memo::new(
+                8192,
+                Arc::new(tokio::sync::Semaphore::new(1)),
+                shukuzo_store::SeedableRandomState::fixed(),
+            );
             let key = |method: &str| {
                 Arc::new(Key {
                     block: H256::zero(),
@@ -1011,7 +1024,11 @@ mod tests {
     #[tokio::test]
     async fn oversized_raw_memo_hits_allocate_only_their_refusal() {
         let length = 8 << 20;
-        let memo = Arc::new(Memo::new(CALL_MEMO_BYTES, Arc::new(tokio::sync::Semaphore::new(1))));
+        let memo = Arc::new(Memo::new(
+            CALL_MEMO_BYTES,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            shukuzo_store::SeedableRandomState::fixed(),
+        ));
         let key = || Key { block: H256::zero(), method: "large".to_owned(), arguments: Vec::new() };
         let _ = memo
             .call(key(), None, move |_| Ok(Answer::Bytes(vec![7; length].into())))

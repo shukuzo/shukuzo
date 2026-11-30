@@ -79,6 +79,7 @@ fn awaiting(inputs: &Inputs, blocks: usize) -> Held {
                 changes.clone(),
                 Vec::new(),
                 StateVersion::V1,
+                shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
             );
             held.staged.push(
                 held.store

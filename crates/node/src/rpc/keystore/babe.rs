@@ -1,6 +1,5 @@
 use crate::rpc::RpcError;
 use crate::service::{Client, ConsensusMode};
-use core::hash::BuildHasherDefault;
 use jsonrpsee::types::{ErrorCode, ErrorObjectOwned};
 use jsonrpsee::{Extensions, RpcModule};
 use sc_consensus::LongestChain;
@@ -16,11 +15,10 @@ use sp_consensus_babe::digests::PreDigest;
 use sp_consensus_babe::{AuthorityId, BabeApi as _, Slot};
 use sp_core::crypto::{ByteArray as _, key_types};
 use sp_keystore::KeystorePtr;
-use std::collections::HashMap;
-use std::hash::DefaultHasher;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-type Claims = HashMap<AuthorityId, EpochAuthorship, BuildHasherDefault<DefaultHasher>>;
+type Claims = BTreeMap<AuthorityId, EpochAuthorship>;
 
 /// Reasons `babe_epochAuthorship` fails.
 #[derive(Debug)]
@@ -150,7 +148,7 @@ impl Babe {
             .filter(|(_, authority)| keys.has_keys(&[(authority.0.to_raw_vec(), key_types::BABE)]))
             .map(|(index, authority)| (authority.0.clone(), index))
             .collect();
-        let mut claims: Claims = HashMap::with_hasher(BuildHasherDefault::new());
+        let mut claims = Claims::new();
         if !local.is_empty() {
             let first = u64::from(epoch.start_slot);
             let Some(end) = first.checked_add(epoch.duration) else {

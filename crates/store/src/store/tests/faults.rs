@@ -324,6 +324,7 @@ fn open(recovery: &Recovery, directory: &Path, threads: usize) -> Result<Arc<Sto
             blocks: Some(NonZeroU32::new(8).unwrap()),
         }),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(threads),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -431,6 +432,7 @@ fn a_creation_stopped_after_publishing_its_state_completes_forward() {
             blocks: Some(NonZeroU32::new(8).unwrap()),
         }),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(1),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -472,6 +474,7 @@ fn creating(
         Vec::new(),
         Some(pruning),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(1),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -563,8 +566,14 @@ fn forward_completion_names_nothing_for_a_refused_request() {
         &root,
         Arc::clone(&recovery.chain),
         Vec::new(),
-        pools(1),
-        crate::Budgets { cache_bytes: 64 << 20, open_files: crate::store::tests::OPEN_FILES },
+        crate::Resources {
+            pools: pools(1),
+            budgets: crate::Budgets {
+                cache_bytes: 64 << 20,
+                open_files: crate::store::tests::OPEN_FILES,
+            },
+            hasher: crate::SeedableRandomState::fixed(),
+        },
     )
     .map(drop);
     assert!(matches!(existing, Err(StoreError::MissingStore)), "{existing:?}");
@@ -1002,8 +1011,14 @@ fn recover_creation(recovery: &Recovery, image: &Image, loss: u64, seed: u64, ca
         &path,
         Arc::clone(&recovery.chain),
         Vec::new(),
-        pool(),
-        crate::Budgets { cache_bytes: 64 << 20, open_files: crate::store::tests::OPEN_FILES },
+        crate::Resources {
+            pools: pool(),
+            budgets: crate::Budgets {
+                cache_bytes: 64 << 20,
+                open_files: crate::store::tests::OPEN_FILES,
+            },
+            hasher: crate::SeedableRandomState::fixed(),
+        },
     ) {
         Ok(store) => {
             assert_eq!(store.head(), None, "loss {loss}, seed {seed}");
@@ -1183,6 +1198,7 @@ fn concurrent_creation_is_refused() {
                     Vec::new(),
                     None,
                     crate::Resources {
+                        hasher: crate::SeedableRandomState::fixed(),
                         pools: pool(),
                         budgets: crate::Budgets {
                             cache_bytes: 64 << 20,
@@ -1203,6 +1219,7 @@ fn concurrent_creation_is_refused() {
         Vec::new(),
         None,
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pool(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -1222,8 +1239,14 @@ fn concurrent_creation_is_refused() {
             &path,
             chain(&[shukuzo_test_support::spec::small_genesis()]),
             Vec::new(),
-            pool(),
-            crate::Budgets { cache_bytes: 64 << 20, open_files: crate::store::tests::OPEN_FILES }
+            crate::Resources {
+                pools: pool(),
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::OPEN_FILES
+                },
+                hasher: crate::SeedableRandomState::fixed()
+            }
         )
         .map(drop)
     ));
@@ -1233,8 +1256,14 @@ fn concurrent_creation_is_refused() {
             &path,
             chain(&[shukuzo_test_support::spec::small_genesis()]),
             Vec::new(),
-            pool(),
-            crate::Budgets { cache_bytes: 64 << 20, open_files: crate::store::tests::OPEN_FILES },
+            crate::Resources {
+                pools: pool(),
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::OPEN_FILES,
+                },
+                hasher: crate::SeedableRandomState::fixed(),
+            },
         )
         .unwrap(),
     );

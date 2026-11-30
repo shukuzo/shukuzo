@@ -68,6 +68,7 @@ fn miss_reconstructs() {
             main,
             vec![(Vec::from(child.storage_key()), child_delta)],
             StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
         ),
         Vec::new(),
         transaction,
@@ -102,6 +103,7 @@ fn open_bootstrapped(path: &Path, signed: &Signed) -> Arc<Store> {
         Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets { cache_bytes: 0, open_files: crate::store::tests::OPEN_FILES },
         },
@@ -189,7 +191,13 @@ fn later_stages(
     let imported_next = operation(
         store,
         &header.hash(),
-        Unfinalized::new(next.clone(), next_main, Vec::new(), StateVersion::V1),
+        Unfinalized::new(
+            next.clone(),
+            next_main,
+            Vec::new(),
+            StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+        ),
         Vec::new(),
         next_transaction,
         Vec::new(),
@@ -239,7 +247,13 @@ fn main_miss_reconstructs() {
     let imported = operation(
         &store,
         &parent.hash(),
-        Unfinalized::new(header.clone(), main, Vec::new(), StateVersion::V1),
+        Unfinalized::new(
+            header.clone(),
+            main,
+            Vec::new(),
+            StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+        ),
         Vec::new(),
         transaction,
         Vec::new(),

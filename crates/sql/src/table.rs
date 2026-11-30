@@ -346,7 +346,7 @@ pub(crate) fn extrinsics(plan: LogicalPlan) -> Result<ViewTable> {
         plan.schema()
             .fields()
             .iter()
-            .filter(|extra| crate::outcome::is_outcome(extra.name()))
+            .filter(|extra| crate::outcome::is_column(extra.name()))
             .map(|extra| col(extra.name())),
     );
     let plan = LogicalPlanBuilder::from(plan)

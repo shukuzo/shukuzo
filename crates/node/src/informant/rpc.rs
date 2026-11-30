@@ -425,6 +425,7 @@ mod tests {
             Vec::new(),
             Some(shukuzo_store::pruning::Pruning { states: None, blocks: None }),
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::tests::pools(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: crate::service::CACHE_BYTES,

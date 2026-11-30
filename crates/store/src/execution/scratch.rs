@@ -38,7 +38,7 @@ const PAGE_CACHE_BYTES: usize = WORKER_BYTES / 4;
 const NODE_CACHE_BYTES: u64 = 32 << 20;
 
 type NodeCache =
-    schnellru::LruMap<Vec<u8>, Vec<u8>, crate::cache::Bytes, foldhash::quality::RandomState>;
+    schnellru::LruMap<Vec<u8>, Vec<u8>, crate::cache::Bytes, crate::SeedableRandomState>;
 
 /// The checked checkpoint and one committed working view, replaced together after each block.
 /// Readers hold the execution's read guard, so the writer can share the cache across views.
@@ -50,10 +50,14 @@ pub(crate) struct View {
 }
 
 impl View {
-    fn new(db: &Arc<redb::Database>, read: &redb::ReadTransaction) -> Result<Self, StoreError> {
+    fn new(
+        db: &Arc<redb::Database>,
+        read: &redb::ReadTransaction,
+        hasher: crate::SeedableRandomState,
+    ) -> Result<Self, StoreError> {
         let cache = Arc::new(Mutex::new(schnellru::LruMap::with_hasher(
             crate::cache::Bytes::new(NODE_CACHE_BYTES),
-            foldhash::quality::RandomState::default(),
+            hasher,
         )));
         Self::from_read(db, read, cache)
     }
@@ -233,7 +237,7 @@ impl Stored {
         }
         reset_working(&db, &self.writes)?;
         let db = Arc::new(db);
-        let nodes = View::new(&db, &db.begin_read()?)?;
+        let nodes = View::new(&db, &db.begin_read()?, *self.store.hasher())?;
         let (number, hash, root) = self.at;
         let execution = Execution {
             nodes,
@@ -345,6 +349,7 @@ fn remove_directory(sync: crate::sync::Synchronize, directory: &Path) -> Result<
 /// A new scratch under a `seed-` name. Its streamed trie becomes reusable after the seed's
 /// auxiliary rows and metadata commit and the directory is renamed.
 pub(crate) struct Seeding {
+    hasher: crate::SeedableRandomState,
     writes: crate::metrics::Writes,
     db: Arc<redb::Database>,
     directory: PathBuf,
@@ -375,7 +380,7 @@ impl Seeding {
         drop(write.open_table(NODES)?);
         drop(write.open_table(WORKING)?);
         crate::sync::commit_unflushed(write, &writes)?;
-        Ok(Self { writes, db: Arc::new(db), directory, temporary, start })
+        Ok(Self { hasher: *store.hasher(), writes, db: Arc::new(db), directory, temporary, start })
     }
 
     pub(crate) fn builder(&self) -> Batch<'_> {
@@ -383,7 +388,7 @@ impl Seeding {
     }
 
     pub(crate) fn view(&self) -> Result<View, StoreError> {
-        View::new(&self.db, &self.db.begin_read()?)
+        View::new(&self.db, &self.db.begin_read()?, self.hasher)
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -402,7 +407,7 @@ impl Seeding {
     /// Flushes the walked nodes with `execution`'s auxiliary rows and metadata, then exposes the
     /// accepted name.
     pub(crate) fn accept(self, execution: &Execution) -> Result<Scratch, StoreError> {
-        let Self { writes, db, directory, temporary, start } = self;
+        let Self { hasher: _, writes, db, directory, temporary, start } = self;
         if execution.hash != start.hash() || directory.exists() {
             return Err(StoreError::MalformedScratch);
         }

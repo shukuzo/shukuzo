@@ -2227,7 +2227,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn serialized_answers_are_charged_through_the_output_queue() {
         let pool = Arc::new(tokio::sync::Semaphore::new(1));
-        let memo = Arc::new(Memo::new(64 << 20, Arc::clone(&pool)));
+        let memo = Arc::new(Memo::new(
+            64 << 20,
+            Arc::clone(&pool),
+            shukuzo_store::SeedableRandomState::fixed(),
+        ));
         let key = || Key {
             block: sp_core::H256::repeat_byte(1),
             method: "large".to_owned(),

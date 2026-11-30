@@ -517,7 +517,9 @@ fn archive_parity_source_is_unchanged() {
 type Change = (Option<ChildInfo>, Vec<u8>, Option<StorageBytes<Vec<u8>>>);
 
 fn diff(source: &Db, before: H256, after: H256) -> Result<Vec<Change>, trie::DiffError> {
-    trie::Diff::new(source, &before, &after).map(|row| row.map(change)).collect()
+    trie::Diff::new(source, &before, &after, shukuzo_store::SeedableRandomState::fixed())
+        .map(|row| row.map(change))
+        .collect()
 }
 
 fn change(row: trie::Row) -> Change {
@@ -947,7 +949,9 @@ fn consecutive_diffs_fetch_shared_nodes_once() {
         let rows = diff(&source, roots[before], roots[after]).unwrap();
         (rows, fetches())
     });
-    let mut chained = trie::Diff::new(&source, &roots[1], &roots[1]).then(&roots[2]);
+    let mut chained =
+        trie::Diff::new(&source, &roots[1], &roots[1], shukuzo_store::SeedableRandomState::fixed())
+            .then(&roots[2]);
     let _ = READS.take();
     assert_eq!(chained.by_ref().map(|row| change(row.unwrap())).collect::<Vec<_>>(), first.0);
     assert_eq!(fetches(), first.1);
@@ -958,7 +962,8 @@ fn consecutive_diffs_fetch_shared_nodes_once() {
     assert_eq!(fetches() * 2, second.1);
     // reason: the commit reads the parent nodes a diff hands it before the store's, so a taken
     // node is handed on as a fetched one is.
-    let mut fresh = trie::Diff::new(&source, &roots[2], &roots[3]);
+    let mut fresh =
+        trie::Diff::new(&source, &roots[2], &roots[3], shukuzo_store::SeedableRandomState::fixed());
     assert_eq!(fresh.by_ref().count(), second.0.len());
     let (mut parents, charged) = chained.parents();
     let (mut fresh_parents, fresh_charged) = fresh.parents();

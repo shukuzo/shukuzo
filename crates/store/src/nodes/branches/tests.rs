@@ -831,6 +831,7 @@ fn branch_node_table_rebuilds_identically() {
             blocks[index].clone().into_iter().collect(),
             Vec::new(),
             StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
         )
     };
     let commit = |store: &Arc<Store>, index: usize| {

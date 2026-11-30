@@ -434,6 +434,7 @@ fn reopen_overriding(
         overrides,
         None,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools,
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
         },
@@ -649,6 +650,7 @@ fn bootstrapped<const N: usize>(
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
         },
@@ -699,6 +701,9 @@ fn bootstrapped<const N: usize>(
                             writes.into_iter().collect(),
                             Vec::new(),
                             StateVersion::V1,
+                            shukuzo_store::Parents::seeded(
+                                shukuzo_store::SeedableRandomState::fixed(),
+                            ),
                         ),
                         body: bodies[index].encode(),
                         version: StateVersion::V1,
@@ -768,6 +773,7 @@ pub(crate) fn peer(
         Vec::new(),
         Some(pruning),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
         },
@@ -806,6 +812,7 @@ pub(crate) fn peer(
                         writes,
                         Vec::new(),
                         StateVersion::V1,
+                        shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                     ),
                     body: bodies[index].encode(),
                     version: StateVersion::V1,

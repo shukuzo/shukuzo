@@ -173,6 +173,7 @@ fn open_unpruned(path: &Path) -> Result<Arc<Store>, StoreError> {
         Vec::new(),
         None,
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
         },
@@ -188,7 +189,13 @@ fn commit_header(store: &Store, authority: &mut AuthoritySet, header: &Header) {
     let _ = store
         .commit(
             Candidate {
-                changes: Unfinalized::new(header.clone(), Vec::new(), Vec::new(), StateVersion::V1),
+                changes: Unfinalized::new(
+                    header.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    StateVersion::V1,
+                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+                ),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V1,
             },
@@ -254,6 +261,7 @@ fn open_arc(path: &Path, chain: Arc<crate::chain::Request>) -> Arc<Store> {
         Vec::new(),
         None,
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
         },
@@ -271,6 +279,7 @@ fn open_requested(path: &Path, requested: u32) -> Result<Arc<Store>, StoreError>
         Vec::new(),
         Some(Pruning::default()),
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
         },
@@ -1383,6 +1392,7 @@ fn incompatible_chain_preserves_pending_and_unreferenced_files() {
         Vec::new(),
         None,
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -1438,6 +1448,7 @@ fn opening_the_fold_layout_preserves_the_recorded_policy() {
             blocks: core::num::NonZeroU32::new(1),
         }),
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
         },
@@ -1508,6 +1519,7 @@ fn opening_layout_refusals_preserve_the_recorded_policy() {
                 blocks: core::num::NonZeroU32::new(1),
             }),
             Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: pools(),
                 budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
             },
@@ -1623,6 +1635,7 @@ fn reopen_refused(
         Vec::new(),
         requested,
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
         },
@@ -1685,6 +1698,7 @@ fn contradictory_checkpoint_refuses_before_recovery() {
         Vec::new(),
         None,
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 1 << 20_u32, open_files: OPEN_FILES },
         },
@@ -1743,6 +1757,7 @@ fn contradictory_checkpoint_refuses_before_recovery() {
         Vec::new(),
         None,
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 1 << 20_u32, open_files: OPEN_FILES },
         },
@@ -1761,6 +1776,7 @@ fn contradictory_checkpoint_refuses_before_recovery() {
         Vec::new(),
         None,
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 1 << 20_u32, open_files: OPEN_FILES },
         },
@@ -1978,6 +1994,7 @@ pub(crate) fn open_pruned(
         Vec::new(),
         Some(pruning),
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
         },
@@ -2001,6 +2018,7 @@ fn open_sized(
         Vec::new(),
         Some(Pruning::default()),
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: Pools {
                 state: pool_of(state),
                 closing: pool_of(closing),
@@ -2055,6 +2073,7 @@ fn dropped_store_releases_its_directory() {
         Vec::new(),
         Some(Pruning::default()),
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: Pools {
                 state: Arc::clone(&pool),
                 closing: pool,
@@ -2142,6 +2161,7 @@ fn cache_misses_promote_bounded_hash_shared_nodes() {
         Vec::new(),
         Some(Pruning::default()),
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: Pools {
                 state: pool_of(2),
                 closing: pool_of(2),
@@ -2243,6 +2263,7 @@ fn flat_state_serves_backend() {
         Vec::new(),
         Some(Pruning::default()),
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
         },
@@ -2342,6 +2363,7 @@ fn flat_state_serves_backend() {
         Vec::new(),
         Some(Pruning::default()),
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 4 << 30_u32, open_files: OPEN_FILES },
         },
@@ -2556,6 +2578,7 @@ fn finalization_keeps_head_readers() {
                     changes,
                     vec![(Vec::from(child_a.storage_key()), child_changes)],
                     StateVersion::V1,
+                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 ),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V0,
@@ -2656,6 +2679,7 @@ fn head_names_a_point_of_the_publication_readers_read() {
                         changes,
                         Vec::new(),
                         StateVersion::V1,
+                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: shukuzo_test_support::history::empty_body(),
                     version: StateVersion::V0,
@@ -2730,8 +2754,13 @@ fn commit_refuses_unclosed_boundary() {
 
 /// Commits the block `finalized` names, with no rows and no extrinsics.
 fn commit_empty(store: &Store, finalized: &Finalized) -> Result<Proven, StoreError> {
-    let block =
-        Unfinalized::new(finalized.header().clone(), Vec::new(), Vec::new(), StateVersion::V1);
+    let block = Unfinalized::new(
+        finalized.header().clone(),
+        Vec::new(),
+        Vec::new(),
+        StateVersion::V1,
+        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+    );
     let _import_guard = store.import_lock.write();
     store.commit(
         Candidate {
@@ -2847,6 +2876,7 @@ fn measure_bootstrap(child: Option<&ChildInfo>, count: u32) -> (u32, usize) {
         Vec::new(),
         None,
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: CACHE_BYTES, open_files: OPEN_FILES },
         },
@@ -3035,6 +3065,7 @@ fn materialize_resolves_by_hash() {
             Vec::new(),
             Some(Pruning::default()),
             Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: pools(),
                 budgets: Budgets { cache_bytes: bytes, open_files: OPEN_FILES },
             },
@@ -3284,6 +3315,7 @@ fn root_error_names_entry() {
             Vec::new(),
             Some(Pruning::default()),
             Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: pools(),
                 budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
             },
@@ -3411,6 +3443,7 @@ fn storage_root_matches_delta_trie_root() {
                 Vec::new(),
                 Some(Pruning::default()),
                 Resources {
+                    hasher: crate::SeedableRandomState::fixed(),
                     pools: Pools {
                         state: pool_of(threads),
                         closing: pool_of(threads),
@@ -3513,6 +3546,7 @@ fn storage_root_matches_delta_trie_root() {
                             Some((node, _)) => Ok(Some(node.clone())),
                             None => state.flat().node(None, hash, &prefix),
                         },
+                        crate::SeedableRandomState::fixed(),
                     );
                     let mut kept: BTreeMap<_, _> =
                         top.iter().map(|row| (row.key.clone(), row.value.bytes.clone())).collect();
@@ -3782,6 +3816,7 @@ fn admission_refuses_a_state_database_from_a_divergent_history() {
             Vec::new(),
             Some(Pruning::default()),
             Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: pools(),
                 budgets: Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
             },
@@ -4271,6 +4306,7 @@ fn refuse_before_recovery(path: &Path, chain: &Signed) {
             blocks: core::num::NonZeroU32::new(80),
         }),
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
         },
@@ -4505,8 +4541,11 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
         &file,
         chain(&[spec::small_genesis()]),
         Vec::new(),
-        pools(),
-        Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+        Resources {
+            pools: pools(),
+            budgets: Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+            hasher: crate::SeedableRandomState::fixed(),
+        },
     )
     .map(drop);
     assert!(existing.as_ref().is_err_and(not_a_directory), "{existing:?}");
@@ -4516,6 +4555,7 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
         Vec::new(),
         None,
         Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
         },
@@ -5216,6 +5256,7 @@ fn an_absent_admission_refuses_the_store_another_creator_made() {
             Vec::new(),
             pruning::Request::from(&requested),
             Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: pools(),
                 budgets: Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
             },
@@ -5296,8 +5337,11 @@ fn open_existing_of(directory: &Path, signed: &Signed) -> Result<Arc<Store>, Sto
         directory,
         signed.chain(),
         Vec::new(),
-        pools(),
-        Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+        Resources {
+            pools: pools(),
+            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+            hasher: crate::SeedableRandomState::fixed(),
+        },
     )
 }
 

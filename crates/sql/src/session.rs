@@ -32,11 +32,13 @@ use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use futures::StreamExt as _;
 use futures::future::Either;
 
+use core::hash::BuildHasherDefault;
 use shukuzo_core::block::Block;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{ReadView, Store};
 use sp_runtime::generic::BlockId;
 use std::collections::HashMap;
+use std::hash::DefaultHasher;
 use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -105,8 +107,13 @@ impl core::fmt::Debug for Head {
     clippy::disallowed_types,
     reason = "declarations are dropped with their last holder, which a head or session holds at its own time"
 )]
-type Runtimes =
-    parking_lot::Mutex<HashMap<Option<[u8; METADATA_HASH_LEN]>, Weak<MemoryCatalogProvider>>>;
+type Runtimes = parking_lot::Mutex<
+    HashMap<
+        Option<[u8; METADATA_HASH_LEN]>,
+        Weak<MemoryCatalogProvider>,
+        BuildHasherDefault<DefaultHasher>,
+    >,
+>;
 
 /// The length of a runtime metadata identity, in bytes.
 pub(crate) const METADATA_HASH_LEN: usize = 32;
@@ -375,7 +382,15 @@ fn declare(
         None => {
             let catalog = Arc::new(tables::declare(naming, &tables)?);
             let mut runtimes = runtimes.lock();
-            runtimes.retain(|_, weak| weak.strong_count() > 0);
+            let mut expired: Vec<_> = runtimes
+                .iter()
+                .filter(|(_, weak)| weak.strong_count() == 0)
+                .map(|(key, _)| *key)
+                .collect();
+            expired.sort_unstable();
+            for key in expired {
+                let _ = runtimes.remove(&key);
+            }
             let _ = runtimes.insert(metadata, Arc::downgrade(&catalog));
             catalog
         }
@@ -1019,6 +1034,7 @@ fn variant_impl(tables: &Tables, pool: &Arc<dyn MemoryPool>) -> crate::variant::
                 .clone())
         }),
         Arc::clone(pool),
+        *tables.store.hasher(),
     )
 }
 

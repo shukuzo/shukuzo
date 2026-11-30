@@ -1,5 +1,4 @@
 use core::fmt::{self, Write as _};
-use core::time::Duration;
 use core::{iter, mem, slice};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -16,11 +15,11 @@ use sp_runtime::transaction_validity::{
     InvalidTransaction, TransactionSource, TransactionTag, TransactionValidityError,
 };
 
-use crate::pool::Transaction;
 use crate::pool::bans::Bans;
 use crate::pool::entries::{Entries, Entry, Removed};
 use crate::pool::graph::{Changes, Graph, Updates};
 use crate::pool::validation::{At, Completed, Queue, Valid, Validated, Validation};
+use crate::pool::{Limits, Transaction};
 use crate::service::Client;
 
 pub(crate) type SdkError = <FullChainApi<Client, Block> as ChainApi>::Error;
@@ -172,12 +171,12 @@ impl Forks {
     pub(crate) fn new(
         best: Arc<At>,
         others: &[Arc<At>],
-        ready: &PoolLimit,
-        future: &PoolLimit,
-        ban_time: Duration,
+        limits: &Limits,
         queue: Queue,
         role: Role,
+        hasher: shukuzo_store::SeedableRandomState,
     ) -> Result<Self, crate::pool::PoolError> {
+        let Limits { ready, future, ban_time } = limits;
         let budget = Arc::clone(queue.budget());
         let Some(count) = ready.count.checked_add(future.count) else {
             return Err(crate::pool::PoolError::LimitOverflow);
@@ -198,7 +197,7 @@ impl Forks {
         let mut best = Fork {
             at: best,
             graph,
-            bans: Bans::new(expected, ban_time, Arc::clone(&budget))?,
+            bans: Bans::new(expected, *ban_time, Arc::clone(&budget), hasher)?,
             inactive_ready: None,
         };
         let mut forks = Vec::with_capacity(others.len());
@@ -206,7 +205,7 @@ impl Forks {
             forks.push(Fork {
                 at: Arc::clone(at),
                 graph: Graph::new(ready.clone(), future.clone(), Arc::clone(&budget))?,
-                bans: Bans::new(expected, ban_time, Arc::clone(&budget))?,
+                bans: Bans::new(expected, *ban_time, Arc::clone(&budget), hasher)?,
                 inactive_ready: None,
             });
         }

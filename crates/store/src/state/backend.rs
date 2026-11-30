@@ -353,8 +353,10 @@ impl<S: FlatBacking> Backend<BlakeTwo256> for BlockTrie<S> {
     }
 
     fn closest_merkle_value(&self, key: &[u8]) -> Result<Option<MerkleValue<H256>>, StoreError> {
-        let mut nodes =
-            Delta::over(|hash: &H256, prefix: Prefix<'_>| self.flat().node(None, hash, &prefix));
+        let mut nodes = Delta::over(
+            |hash: &H256, prefix: Prefix<'_>| self.flat().node(None, hash, &prefix),
+            self.flat().core().hasher,
+        );
         let hashes: &dyn HashDB<BlakeTwo256, Vec<u8>> = &nodes;
         let value = sp_trie::read_trie_first_descendant_value::<LayoutV1<BlakeTwo256>, _>(
             &hashes,
@@ -372,8 +374,10 @@ impl<S: FlatBacking> Backend<BlakeTwo256> for BlockTrie<S> {
         key: &[u8],
     ) -> Result<Option<MerkleValue<H256>>, StoreError> {
         let Some(root) = self.flat().child_root(child_info)? else { return Ok(None) };
-        let mut nodes =
-            Delta::over(|hash: &H256, prefix: Prefix<'_>| self.flat().node(None, hash, &prefix));
+        let mut nodes = Delta::over(
+            |hash: &H256, prefix: Prefix<'_>| self.flat().node(None, hash, &prefix),
+            self.flat().core().hasher,
+        );
         let hashes: &dyn HashDB<BlakeTwo256, Vec<u8>> = &nodes;
         let value = sp_trie::read_child_trie_first_descendant_value::<LayoutV1<BlakeTwo256>, _>(
             child_info.keyspace(),
@@ -1814,7 +1818,15 @@ pub(crate) mod tests {
                 &justifications,
                 bootstrap,
                 [(changes, block)],
-                Unfinalized::new,
+                |header, main, children, version| {
+                    Unfinalized::new(
+                        header,
+                        main,
+                        children,
+                        version,
+                        crate::Parents::seeded(*store.hasher()),
+                    )
+                },
                 crate::Candidate
             );
             let state = store.state().unwrap();
@@ -2011,7 +2023,13 @@ pub(crate) mod tests {
             let _import = store.import_lock().write();
             store.commit(
                 crate::Candidate {
-                    changes: Unfinalized::new(target.clone(), delta.clone(), Vec::new(), version),
+                    changes: Unfinalized::new(
+                        target.clone(),
+                        delta.clone(),
+                        Vec::new(),
+                        version,
+                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+                    ),
                     body: shukuzo_test_support::history::empty_body(),
                     version,
                 },
@@ -2065,6 +2083,7 @@ pub(crate) mod tests {
                 delta.clone(),
                 Vec::new(),
                 version,
+                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             ),
         );
         let Err(error) = refused else {
@@ -2079,7 +2098,13 @@ pub(crate) mod tests {
             let _import = store.import_lock().write();
             store.commit(
                 crate::Candidate {
-                    changes: Unfinalized::new(end.clone(), Vec::new(), Vec::new(), version),
+                    changes: Unfinalized::new(
+                        end.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        version,
+                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+                    ),
                     body: shukuzo_test_support::history::empty_body(),
                     version,
                 },
@@ -2196,8 +2221,10 @@ pub(crate) mod tests {
         let held = store.state().unwrap();
         let mut proofs = [store.state().unwrap(), store.state().unwrap()];
         for (capacity, state) in [0, 128 << 10].into_iter().zip(&mut proofs) {
-            state.trie.backend_storage_mut().cache =
-                Arc::new(crate::nodes::SharedCache::new(capacity));
+            state.trie.backend_storage_mut().cache = Arc::new(crate::nodes::SharedCache::new(
+                capacity,
+                crate::SeedableRandomState::fixed(),
+            ));
         }
         let finalized =
             authority.advance(core::slice::from_ref(&headers[1]), None).unwrap().unwrap();
@@ -2211,6 +2238,7 @@ pub(crate) mod tests {
                         inserted,
                         Vec::new(),
                         StateVersion::V1,
+                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: shukuzo_test_support::history::empty_body(),
                     version: StateVersion::V1,
@@ -2551,6 +2579,7 @@ pub(crate) mod tests {
                     .map(|(child, changes)| (child.unwrap().storage_key().to_vec(), changes))
                     .collect(),
                 version,
+                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             )
         };
 
@@ -2610,7 +2639,8 @@ pub(crate) mod tests {
         let second =
             Materialized::new(&store.state().unwrap(), unfinalized(2, StateVersion::V0)).unwrap();
         let parent = store.state().unwrap().above(&[&second]).unwrap();
-        let cache = Arc::new(crate::nodes::SharedCache::new(capacity));
+        let cache =
+            Arc::new(crate::nodes::SharedCache::new(capacity, crate::SeedableRandomState::fixed()));
         let mut states = [closed, committed, parent];
         for (state, header) in states.iter_mut().zip(&headers) {
             state.trie.backend_storage_mut().cache = Arc::clone(&cache);
@@ -2936,7 +2966,8 @@ pub(crate) mod tests {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), None);
         let mut captured = store.state().unwrap();
-        captured.trie.backend_storage_mut().cache = Arc::new(crate::nodes::SharedCache::new(0));
+        captured.trie.backend_storage_mut().cache =
+            Arc::new(crate::nodes::SharedCache::new(0, crate::SeedableRandomState::fixed()));
         let root = captured.flat().child_root(&child).unwrap().unwrap();
         let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
         sdk.insert(
@@ -3020,7 +3051,10 @@ pub(crate) mod tests {
                 StateVersion::V1,
             );
             let mut held = store.state().unwrap();
-            let cache = Arc::new(crate::nodes::SharedCache::new(capacity));
+            let cache = Arc::new(crate::nodes::SharedCache::new(
+                capacity,
+                crate::SeedableRandomState::fixed(),
+            ));
             held.trie.backend_storage_mut().cache = Arc::clone(&cache);
             assert!(held.flat().unfinalized.is_none());
             let keys = vec![key(0), key(1), key(count / 2), key(count - 1), key(count)];
@@ -3372,6 +3406,7 @@ pub(crate) mod tests {
             Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::Pools {
                     state: Arc::new(
                         rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
@@ -4214,6 +4249,7 @@ pub(crate) mod tests {
                             delta.clone(),
                             Vec::new(),
                             StateVersion::V1,
+                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,
@@ -4428,6 +4464,7 @@ pub(crate) mod tests {
                             delta,
                             Vec::new(),
                             StateVersion::V1,
+                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,
@@ -4577,6 +4614,7 @@ pub(crate) mod tests {
             Vec::new(),
             None,
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
                 budgets: crate::Budgets {
                     cache_bytes: 64 << 20,
@@ -4610,6 +4648,7 @@ pub(crate) mod tests {
                             top,
                             vec![(child.storage_key().to_vec(), children)],
                             StateVersion::V1,
+                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,

@@ -187,8 +187,11 @@ impl Service<http::Request<Body>> for Requests {
     }
 }
 
-fn sockets(first_request: Duration) -> crate::sockets::Sockets {
-    crate::sockets::Sockets::new(MAX_CONNECTIONS, PEER_CONNECTIONS, first_request)
+fn sockets(
+    first_request: Duration,
+    hasher: shukuzo_store::SeedableRandomState,
+) -> crate::sockets::Sockets {
+    crate::sockets::Sockets::new(MAX_CONNECTIONS, PEER_CONNECTIONS, first_request, hasher)
 }
 
 /// Serves Flight on `listeners` until the transport fails.
@@ -202,8 +205,9 @@ pub async fn serve(
     first_request: Duration,
     age: Duration,
     prepared_bytes: usize,
+    hasher: shukuzo_store::SeedableRandomState,
 ) -> Result<(), tonic::transport::Error> {
-    let sockets = Arc::new(sockets(first_request));
+    let sockets = Arc::new(sockets(first_request, hasher));
     let incoming = stream::unfold(listeners, move |listeners| {
         let sockets = Arc::clone(&sockets);
         async move {
@@ -604,9 +608,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            crate::flight::serve(vec![listener], server, first_request, age, 16 << 20)
-                .await
-                .unwrap();
+            crate::flight::serve(
+                vec![listener],
+                server,
+                first_request,
+                age,
+                16 << 20,
+                shukuzo_store::SeedableRandomState::fixed(),
+            )
+            .await
+            .unwrap();
         });
         (address, task)
     }
@@ -1044,7 +1055,8 @@ mod tests {
         let ipv6 = TcpListener::bind("[::1]:0").await.unwrap();
         let (holder, other) = (ipv4.local_addr().unwrap(), ipv6.local_addr().unwrap());
         let listeners = [ipv4, ipv6];
-        let sockets = sockets(crate::sockets::FIRST_REQUEST);
+        let sockets =
+            sockets(crate::sockets::FIRST_REQUEST, shukuzo_store::SeedableRandomState::fixed());
         let mut held = Vec::new();
         for index in 0..PEER_CONNECTIONS {
             let client = TcpStream::connect(holder).await.unwrap();
@@ -1097,7 +1109,8 @@ mod tests {
 
     #[tokio::test]
     async fn flight_connection_limit_counts_distinct_peer_addresses() {
-        let sockets = sockets(crate::sockets::FIRST_REQUEST);
+        let sockets =
+            sockets(crate::sockets::FIRST_REQUEST, shukuzo_store::SeedableRandomState::fixed());
         let address = |number| IpAddr::V4(Ipv4Addr::from(number));
         let mut held = (1..=shukuzo_sql::flight::MAX_CONNECTIONS)
             .map(|number| sockets.admit(&address(number as u32)).unwrap())

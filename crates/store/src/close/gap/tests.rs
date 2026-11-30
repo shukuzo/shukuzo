@@ -597,6 +597,7 @@ pub(crate) fn warped_later_proof()
         Vec::new(),
         Some(crate::pruning::Pruning { states: None, blocks: None }),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -776,6 +777,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
                 blocks: Some(core::num::NonZeroU32::new(LAST as u32 - START + 1).unwrap()),
             }),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
                 budgets: crate::Budgets {
                     cache_bytes: 1 << 20,
@@ -1059,6 +1061,7 @@ fn warp_range_snapshots_wait_for_validation() {
         Vec::new(),
         None,
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -1245,12 +1248,22 @@ fn live_and_reopened_stores_serve_the_proof_appended_to_the_finalized_head() {
             directory.path(),
             chain.chain(),
             Vec::new(),
-            crate::Pools {
-                state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+            crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
+                pools: crate::Pools {
+                    state: Arc::new(
+                        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                    ),
+                    closing: Arc::new(
+                        rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                    ),
+                    sync: crate::sync::testing::observed,
+                },
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::OPEN_FILES,
+                },
             },
-            crate::Budgets { cache_bytes: 64 << 20, open_files: crate::store::tests::OPEN_FILES },
         )
         .unwrap();
         let finalized = store.finalized(None).unwrap().unwrap();

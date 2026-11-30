@@ -156,6 +156,7 @@ fn closed() -> Closed {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -241,6 +242,9 @@ fn closed() -> Closed {
                             delta,
                             vec![(child.storage_key().to_vec(), child_delta)],
                             StateVersion::V1,
+                            shukuzo_store::Parents::seeded(
+                                shukuzo_store::SeedableRandomState::fixed(),
+                            ),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,
@@ -521,6 +525,7 @@ fn full_row_history_answers_without_commitment_table() {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -573,6 +578,7 @@ fn proofs_below_the_kept_history_refuse() {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),

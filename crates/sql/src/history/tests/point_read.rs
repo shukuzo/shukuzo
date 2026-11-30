@@ -455,8 +455,14 @@ async fn version_key_reads_within_its_file_in_a_small_pool() {
                 directory.path(),
                 Arc::clone(&chain),
                 Vec::new(),
-                tests::pools(),
-                shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: tests::OPEN_FILES },
+                shukuzo_store::Resources {
+                    hasher: shukuzo_store::SeedableRandomState::fixed(),
+                    pools: tests::pools(),
+                    budgets: shukuzo_store::Budgets {
+                        cache_bytes: 64 << 20,
+                        open_files: tests::OPEN_FILES,
+                    },
+                },
             )
             .unwrap();
             session = tests::session(&store, 1 << 20).await;

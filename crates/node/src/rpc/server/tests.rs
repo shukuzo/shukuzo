@@ -88,6 +88,7 @@ async fn input_completion_larger_than_the_root_is_refused_at_startup() {
         Arc::new(Semaphore::new(1)),
         1,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     );
     let error = match result {
         Err(error) => error.to_string(),
@@ -201,6 +202,7 @@ async fn native_http_and_websocket_answers_match_sdk_bytes() {
             Arc::new(Semaphore::new(4)),
             2,
             crate::sockets::FIRST_REQUEST,
+            SeedableRandomState::fixed(),
         )
         .unwrap();
         let address = server.listen_addrs()[0];
@@ -407,6 +409,7 @@ async fn sockets_hold_the_connection_limit_from_accept() {
             Arc::new(Semaphore::new(4)),
             2,
             first_request,
+            SeedableRandomState::fixed(),
         )
         .unwrap();
         (served, address, sockets)
@@ -541,6 +544,7 @@ async fn websocket_upgrades_follow_the_origin_list() {
         Arc::new(Semaphore::new(4)),
         2,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];
@@ -615,6 +619,7 @@ async fn notifications_beyond_the_response_size_end_the_session() {
         Arc::new(Semaphore::new(4)),
         2,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     let (sender, receiver) = jsonrpsee::client_transport::ws::WsTransportClientBuilder::default()
@@ -673,6 +678,7 @@ async fn unknown_method_names_share_one_metric_label() {
         Arc::new(Semaphore::new(4)),
         2,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];
@@ -760,6 +766,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
         Arc::new(Semaphore::new(4)),
         2,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];
@@ -909,6 +916,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
         Arc::new(Semaphore::new(4)),
         2,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     assert_eq!(
@@ -996,6 +1004,7 @@ fn shutdown_drops_methods_before_listeners_start() {
         Arc::new(Semaphore::new(4)),
         2,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     assert!(weak.upgrade().is_some());
@@ -1061,6 +1070,7 @@ async fn ws_pipeline_busy_precedes_work() {
         Arc::new(Semaphore::new(4)),
         2,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     let (sender, receiver) = jsonrpsee::client_transport::ws::WsTransportClientBuilder::default()
@@ -1145,6 +1155,7 @@ async fn blocking_permit_survives_http_disconnect() {
         Arc::clone(&pool),
         2,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];
@@ -1246,6 +1257,7 @@ async fn executions_holding_every_permit_delay_no_point_read() {
         Arc::clone(&pool),
         PARALLELISM,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];
@@ -1358,6 +1370,7 @@ async fn ws_waiting_beyond_the_request_bound_closes_1013() {
         Arc::new(Semaphore::new(4)),
         2,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];
@@ -1559,6 +1572,7 @@ async fn sync_calls_touch_no_other_thread() {
         Arc::new(Semaphore::new(4)),
         2,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];
@@ -1643,6 +1657,7 @@ async fn ws_slow_calls_of_one_write_run_in_parallel() {
         Arc::new(Semaphore::new(PARALLELISM)),
         PARALLELISM,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];
@@ -1731,6 +1746,7 @@ async fn head_answers_carry_no_body() {
         Arc::new(Semaphore::new(4)),
         2,
         crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];
@@ -1796,7 +1812,12 @@ async fn websocket_sessions_close_on_an_unanswered_ping() {
         batch: RpcBatchRequestConfig::Unlimited,
         max_subscriptions: 1,
         message_buffer: 4,
-        sockets: crate::sockets::Sockets::new(4, 4, crate::sockets::FIRST_REQUEST),
+        sockets: crate::sockets::Sockets::new(
+            4,
+            4,
+            crate::sockets::FIRST_REQUEST,
+            SeedableRandomState::fixed(),
+        ),
         idle: Default::default(),
         rate_limit: None,
         trust_proxy_headers: false,
@@ -1914,7 +1935,12 @@ async fn websocket_session_future_stays_small() {
         batch: RpcBatchRequestConfig::Unlimited,
         max_subscriptions: 1,
         message_buffer: 4,
-        sockets: crate::sockets::Sockets::new(4, 4, crate::sockets::FIRST_REQUEST),
+        sockets: crate::sockets::Sockets::new(
+            4,
+            4,
+            crate::sockets::FIRST_REQUEST,
+            SeedableRandomState::fixed(),
+        ),
         idle: Default::default(),
         rate_limit: None,
         trust_proxy_headers: false,

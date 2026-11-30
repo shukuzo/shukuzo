@@ -42,6 +42,7 @@ async fn preserve_accepted_input() {
             Vec::new(),
             Some(Pruning::default()),
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: shukuzo_store::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),

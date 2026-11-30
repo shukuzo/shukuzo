@@ -1,9 +1,9 @@
-//! Storage declarations preserve ordered key hashers and expand only direct value sequences.
+//! Storage declarations retain ordered key hashers and the whole declared value.
 
 use crate::view_cases;
 use frame_decode::storage::{StorageHasher, StorageInfo, StorageKeyInfo};
 use parity_scale_codec::Encode;
-use scale_info::{Registry, TypeInfo, meta_type};
+use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo, meta_type};
 use shukuzo_core::schema::Schema;
 use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
@@ -17,16 +17,19 @@ struct Wrapped<T>(T);
 pub(crate) fn run() {
     measure::<u32, u32>("scalar", None);
     measure::<Vec<u8>, Vec<u8>>("binary", None);
-    measure::<Vec<u32>, u32>("sequence", Some(0));
-    measure::<Wrapped<Vec<u32>>, u32>("one newtype around a sequence", Some(1));
+    measure::<Vec<u32>, u32>("whole sequence", Some(0));
+    measure::<Wrapped<Vec<u32>>, u32>("one newtype around a whole sequence", Some(1));
     measure::<Wrapped<Wrapped<Wrapped<Wrapped<Vec<u32>>>>>, u32>(
-        "four newtypes around a sequence",
+        "four newtypes around a whole sequence",
         Some(4),
     );
-    measure::<Vec<Vec<u8>>, Vec<u8>>("binary sequence", Some(0));
+    measure::<Vec<Vec<u8>>, Vec<u8>>("whole binary sequence", Some(0));
     measure::<Option<Vec<u32>>, Option<Vec<u32>>>("optional sequence", None);
     measure::<[u32; 4], [u32; 4]>("fixed array", None);
-    measure::<Vec<(u32, Vec<u8>, String)>, (u32, Vec<u8>, String)>("record sequence", Some(0));
+    measure::<Vec<(u32, Vec<u8>, String)>, (u32, Vec<u8>, String)>(
+        "whole record sequence",
+        Some(0),
+    );
 }
 
 fn measure<T: TypeInfo + 'static, E: TypeInfo + 'static>(shape: &str, sequence: Option<usize>) {
@@ -89,7 +92,7 @@ fn measure<T: TypeInfo + 'static, E: TypeInfo + 'static>(shape: &str, sequence: 
                 .enumerate()
                 .map(|(index, name)| (name.as_str(), key_ids[index % key_ids.len()]))
                 .collect();
-            roots.push(("value", element_id));
+            roots.push(("value", value_id));
             let declared = owner.select(&roots).unwrap();
             let direct = || {
                 let _source = owner.clone();
@@ -98,13 +101,17 @@ fn measure<T: TypeInfo + 'static, E: TypeInfo + 'static>(shape: &str, sequence: 
                     .iter()
                     .map(|(id, field)| (*id, Arc::new(view_cases::construct(field))))
                     .collect::<Vec<_>>();
-                (fields, hashers.clone(), sequence)
+                (fields, hashers.clone())
             };
             let selected = owner.clone().storage(&info).unwrap();
             let expected = direct();
             assert_eq!(selected.schema.columns(), expected.0);
             assert_eq!(selected.hashers, expected.1, "ordered storage hashers");
-            assert_eq!(selected.sequence, sequence, "value sequence newtype depth");
+            assert_eq!(
+                sequence_shape(selected.schema.registry(), info.value_id),
+                sequence.map(|depth| (element_id, depth)),
+                "value sequence element and newtype depth"
+            );
             assert_eq!(selected.schema.identity(), IDENTITY);
             assert!(selected.schema.is_shared());
             assert!(core::ptr::eq(selected.schema.registry(), owner.registry()));
@@ -112,5 +119,26 @@ fn measure<T: TypeInfo + 'static, E: TypeInfo + 'static>(shape: &str, sequence: 
             bench(&format!("select {name}"), CALLS, || owner.clone().storage(&info).unwrap());
             bench(&format!("assemble {name} with arrow"), CALLS, direct);
         }
+    }
+}
+
+/// The sequence element and transparent newtype depth recorded by a fixture's declaration.
+fn sequence_shape(registry: &PortableRegistry, id: u32) -> Option<(u32, usize)> {
+    let mut definition = &registry.resolve(id)?.type_def;
+    let mut depth = 0;
+    while let TypeDef::Composite(composite) = definition {
+        let [field] = composite.fields.as_slice() else { return None };
+        if field.name.is_some() {
+            return None;
+        }
+        definition = &registry.resolve(field.ty.id)?.type_def;
+        depth += 1;
+    }
+    let TypeDef::Sequence(sequence) = definition else { return None };
+    let element = sequence.type_param.id;
+    if registry.resolve(element)?.type_def == TypeDef::Primitive(TypeDefPrimitive::U8) {
+        None
+    } else {
+        Some((element, depth))
     }
 }

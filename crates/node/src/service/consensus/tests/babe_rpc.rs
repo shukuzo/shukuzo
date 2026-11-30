@@ -151,6 +151,7 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
             Vec::new(),
             None,
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::tests::pools(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: crate::service::CACHE_BYTES,

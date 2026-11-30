@@ -22,8 +22,19 @@ use crate::pool::validation::{At, Queue};
 use shukuzo_test_utils::wait::{ANSWER, eventually};
 
 fn new_forks(best: Arc<At>, others: &[Arc<At>], options: &Options, queue: Queue) -> Forks {
-    Forks::new(best, others, &options.ready, &options.future, options.ban_time, queue, Role::Full)
-        .unwrap()
+    Forks::new(
+        best,
+        others,
+        &crate::pool::Limits {
+            ready: options.ready.clone(),
+            future: options.future.clone(),
+            ban_time: options.ban_time,
+        },
+        queue,
+        Role::Full,
+        shukuzo_store::SeedableRandomState::fixed(),
+    )
+    .unwrap()
 }
 
 fn now() -> Instant {

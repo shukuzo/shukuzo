@@ -605,7 +605,7 @@ impl Store {
         let verified = self.pool.install(|| {
             ordinary
                 .into_par_iter()
-                .filter_map(|proof| judged(&sets, head, proof))
+                .filter_map(|proof| judged(&sets, head, proof, self.hasher()))
                 .collect::<Vec<_>>()
         });
         if let Some((_, proved)) = verified.iter().find(|(valid, _)| !valid) {
@@ -793,7 +793,8 @@ impl Store {
         let mut fold = crate::finality::AuthoritySet::with_checkpoint(
             fork_list,
             self.chain().checkpoint().as_ref(),
-        )?;
+        )?
+        .with_hasher(*self.hasher());
         let (events, until) = signal_events(&signals, first, last, fork_list)?;
         drop(signals);
         let mut spans =
@@ -1194,13 +1195,24 @@ fn holds_at(
 
 /// The proof of a block and whether its justification finalizes it under the set that finalizes
 /// the block, or none where no derived set does.
-fn judged(sets: &Sets, head: u32, block: Proved) -> Option<(bool, Proved)> {
+fn judged(
+    sets: &Sets,
+    head: u32,
+    block: Proved,
+    hasher: &crate::SeedableRandomState,
+) -> Option<(bool, Proved)> {
     let Proved { hash, header, proof } = block;
     let (set_id, voters) = sets.at(header.number, head)?;
     let valid = GrandpaJustification::<Header>::decode_all(&mut proof.as_slice()).is_ok_and(
         |justification| {
-            crate::finality::finalizes(&justification, &(hash, header.number), set_id, voters)
-                .is_ok()
+            crate::finality::finalizes(
+                &justification,
+                &(hash, header.number),
+                set_id,
+                voters,
+                hasher,
+            )
+            .is_ok()
         },
     );
     Some((valid, Proved { hash, header, proof }))
@@ -1428,6 +1440,7 @@ mod tests {
                     Vec::new(),
                     None,
                     crate::Resources {
+                        hasher: crate::SeedableRandomState::fixed(),
                         pools: crate::Pools {
                             state: Arc::new(
                                 rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
@@ -1590,6 +1603,7 @@ mod tests {
                         Vec::new(),
                         Vec::new(),
                         StateVersion::V1,
+                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: shukuzo_test_support::history::empty_body(),
                     version: StateVersion::V1,
@@ -1641,6 +1655,7 @@ mod tests {
                             Vec::new(),
                             Vec::new(),
                             StateVersion::V1,
+                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,

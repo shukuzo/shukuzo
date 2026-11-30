@@ -118,6 +118,7 @@ fn history_begins_after_the_bootstrap_block() {
                     changes,
                     Vec::new(),
                     StateVersion::V1,
+                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                 ),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V1,

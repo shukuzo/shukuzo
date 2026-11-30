@@ -87,9 +87,14 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         panic!("service command");
     };
     let pruning = pruning::parse(&run.store_params, pruning::Existence::New);
-    let (store, _) =
-        service::open(&config, chain, pruning, crate::tests::pools(), &crate::tests::RANDOMNESS)
-            .unwrap();
+    let (store, _) = service::open(
+        &config,
+        chain,
+        pruning,
+        service::resources(crate::tests::pools(), shukuzo_store::SeedableRandomState::fixed()),
+        &crate::tests::RANDOMNESS,
+    )
+    .unwrap();
     let code = generated::code();
     let merkle = [None, Some(1), Some(2)].map(|value| {
         let mut rows = vec![Row {
@@ -115,6 +120,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         Vec::new(),
         Some(shukuzo_store::pruning::Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: 64 << 20,

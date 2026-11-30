@@ -95,6 +95,7 @@ pub(crate) fn store(last: u32) -> (Scratch, Arc<Store>, Vec<Header>) {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: pools(),
             budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES, open_files: 1024 },
         },
@@ -125,8 +126,13 @@ pub(crate) fn store(last: u32) -> (Scratch, Arc<Store>, Vec<Header>) {
         store.close_each(|| (), |(), _| {}).expect("a complete range closes");
         let writes = writes.into_iter().map(|(key, value)| (key, Some(value)));
         let _import = store.import_lock().write();
-        let unfinalized =
-            Unfinalized::new(header.clone(), writes.collect(), Vec::new(), StateVersion::V1);
+        let unfinalized = Unfinalized::new(
+            header.clone(),
+            writes.collect(),
+            Vec::new(),
+            StateVersion::V1,
+            shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
+        );
         let _ = store
             .commit(
                 shukuzo_store::Candidate {

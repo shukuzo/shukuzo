@@ -257,6 +257,7 @@ pub(crate) fn history_with_child_values(
         Vec::new(),
         Some(pruning),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -320,6 +321,7 @@ pub(crate) fn history_with_child_values(
                             )]
                         },
                         StateVersion::V1,
+                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: bodies[index].encode(),
                     version: StateVersion::V1,
@@ -1171,6 +1173,7 @@ fn lazy_runtime_preparation_serves_what_the_store_served() {
         Vec::new(),
         None,
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,

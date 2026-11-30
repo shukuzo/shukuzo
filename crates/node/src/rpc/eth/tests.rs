@@ -180,7 +180,11 @@ pub(crate) fn native(listening: bool) -> Native {
     let sync =
         Arc::new(SyncingService::new(sender, Arc::new(AtomicUsize::new(0)), Arc::clone(&major)));
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
-    let memo = Arc::new(crate::rpc::memo::Memo::new(1 << 20, Arc::clone(&pool)));
+    let memo = Arc::new(crate::rpc::memo::Memo::new(
+        1 << 20,
+        Arc::clone(&pool),
+        shukuzo_store::SeedableRandomState::fixed(),
+    ));
     let calls = RuntimeCalls {
         client: Arc::clone(&client),
         memo: Arc::clone(&memo),

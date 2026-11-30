@@ -383,6 +383,7 @@ fn open_gap(chain: impl Into<crate::chain::Request>, path: &Path) -> Arc<Store> 
         Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: pools(1),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -785,6 +786,7 @@ fn history(
                             vec![(key.clone(), Some(7_u32.encode()))],
                             Vec::new(),
                             StateVersion::V1,
+                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V0,
@@ -1104,6 +1106,7 @@ fn open_range(chain: &Signed, headers: &[Header], path: &Path, apart: bool) -> A
                             vec![(key.clone(), Some(7_u32.encode()))],
                             Vec::new(),
                             StateVersion::V1,
+                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V0,

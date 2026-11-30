@@ -654,6 +654,7 @@ fn slice_node_files_decode_to_their_journals() {
         Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -723,7 +724,13 @@ fn slice_node_files_decode_to_their_journals() {
             let _ = store
                 .commit(
                     crate::Candidate {
-                        changes: crate::Unfinalized::new(header, main, children, versions.0),
+                        changes: crate::Unfinalized::new(
+                            header,
+                            main,
+                            children,
+                            versions.0,
+                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+                        ),
                         body: block.body.encode(),
                         version: versions.1,
                     },

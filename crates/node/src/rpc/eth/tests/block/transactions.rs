@@ -457,6 +457,7 @@ async fn transaction_by_number_admits_header_and_status_reads_with_one_serving_p
         Arc::clone(&node.pool),
         1,
         crate::sockets::FIRST_REQUEST,
+        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];

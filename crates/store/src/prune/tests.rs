@@ -69,6 +69,7 @@ fn open(path: &Path, blocks: Option<NonZeroU32>) -> Arc<Store> {
         Vec::new(),
         Some(Pruning { states: blocks, blocks }),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -1740,6 +1741,7 @@ fn the_window_changes_between_opens() {
         Vec::new(),
         None,
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -1800,6 +1802,7 @@ fn a_store_without_a_recorded_first_kept_block_is_refused() {
             Vec::new(),
             Some(Pruning { states: recent(count), blocks: recent(count) }),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -1877,6 +1880,7 @@ fn archive_and_window_refuse_each_other() {
             Vec::new(),
             Some(Pruning { states: requested, blocks: requested }),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -2010,6 +2014,7 @@ fn keeping(path: &Path, pruning: Pruning) -> Arc<Store> {
         Vec::new(),
         Some(pruning),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),

@@ -109,6 +109,7 @@ fn orphans(inputs: &Inputs) {
             Vec::new(),
             Some(Pruning::default()),
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: generated::pools(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: generated::CACHE_BYTES,
@@ -158,10 +159,14 @@ fn orphans(inputs: &Inputs) {
                     awaiting.next().unwrap().path(),
                     inputs.chain.clone(),
                     Vec::new(),
-                    generated::pools(),
-                    shukuzo_store::Budgets {
-                        cache_bytes: generated::CACHE_BYTES,
-                        open_files: 1024,
+                    shukuzo_store::Resources {
+                        hasher: shukuzo_store::SeedableRandomState::fixed(),
+                        pools: generated::pools(),
+                        budgets: shukuzo_store::Budgets {
+                            cache_bytes: generated::CACHE_BYTES,
+                            open_files: 1024,
+                        },
+                        hasher: shukuzo_store::SeedableRandomState::fixed(),
                     },
                 )
                 .unwrap(),
@@ -214,6 +219,7 @@ fn stores(inputs: &Inputs, ranges: usize, window: u32) -> Vec<Held> {
                     changes.clone(),
                     Vec::new(),
                     StateVersion::V1,
+                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                 );
                 held.staged.push(
                     held.store
@@ -244,8 +250,15 @@ fn stores(inputs: &Inputs, ranges: usize, window: u32) -> Vec<Held> {
                 copy.path(),
                 inputs.chain.clone(),
                 Vec::new(),
-                generated::pools(),
-                shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES, open_files: 1024 },
+                shukuzo_store::Resources {
+                    hasher: shukuzo_store::SeedableRandomState::fixed(),
+                    pools: generated::pools(),
+                    budgets: shukuzo_store::Budgets {
+                        cache_bytes: generated::CACHE_BYTES,
+                        open_files: 1024,
+                    },
+                    hasher: shukuzo_store::SeedableRandomState::fixed(),
+                },
             )
             .unwrap();
             Held { store, staged: Vec::new(), directory: copy }

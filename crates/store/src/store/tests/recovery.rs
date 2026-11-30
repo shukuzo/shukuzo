@@ -134,6 +134,7 @@ impl Recovery {
             Vec::new(),
             Some(crate::pruning::Pruning { states: blocks, blocks }),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -223,6 +224,7 @@ impl Recovery {
                     top.clone(),
                     vec![(self.child.storage_key().to_vec(), children.clone())],
                     *version,
+                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 ),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V0,
@@ -900,6 +902,7 @@ mod tests {
                 blocks: NonZeroU32::new(2),
             }),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),

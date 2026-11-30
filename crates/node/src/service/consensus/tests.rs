@@ -84,6 +84,7 @@ async fn crossed_consensus_has_zero_sdk_writers() {
             Vec::new(),
             None,
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::tests::pools(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: crate::service::CACHE_BYTES,
@@ -427,6 +428,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         Vec::new(),
         None,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: crate::service::CACHE_BYTES,
@@ -587,6 +589,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         Vec::new(),
         None,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: crate::service::CACHE_BYTES,

@@ -325,6 +325,9 @@ fn binary_import_recovers_closing() {
                                         changes,
                                         Vec::new(),
                                         state_version,
+                                        shukuzo_store::Parents::seeded(
+                                            shukuzo_store::SeedableRandomState::fixed(),
+                                        ),
                                     ),
                                     body: shukuzo_test_support::history::empty_body(),
                                     version: body_version,
@@ -1438,6 +1441,7 @@ fn windowed(base: &Path, document: &[u8]) -> Arc<shukuzo_store::Store> {
             blocks: core::num::NonZeroU32::new(101),
         }),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: shukuzo_node::service::CACHE_BYTES,

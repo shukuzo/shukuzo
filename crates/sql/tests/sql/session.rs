@@ -47,6 +47,7 @@ fn store(path: &Path) -> (Arc<Store>, [Header; 2]) {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: 64 << 20,
@@ -96,6 +97,7 @@ async fn session_pins_one_head() {
                     Vec::new(),
                     Vec::new(),
                     StateVersion::V1,
+                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                 ),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V1,

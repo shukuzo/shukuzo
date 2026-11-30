@@ -194,6 +194,7 @@ fn open_with_blocks_per_file(
         Vec::new(),
         pruning,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: crate::service::CACHE_BYTES,
@@ -1228,6 +1229,9 @@ async fn gap_bodies_close_in_both_backfill_and_local_closing_orders() {
                             Vec::new(),
                             Vec::new(),
                             StateVersion::V1,
+                            shukuzo_store::Parents::seeded(
+                                shukuzo_store::SeedableRandomState::fixed(),
+                            ),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V0,
@@ -1630,6 +1634,9 @@ fn gap_body_closing_preserves_the_bootstrap_boundary() {
                             Vec::new(),
                             Vec::new(),
                             StateVersion::V1,
+                            shukuzo_store::Parents::seeded(
+                                shukuzo_store::SeedableRandomState::fixed(),
+                            ),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V0,
@@ -3274,7 +3281,7 @@ async fn backfill_retries_required_enactment_proofs_with_another_peer() {
         }));
         let (chain, storage) = Request::new(&serde_json::to_vec(&document).unwrap(), &crate::tests::executor(), core::num::NonZeroU32::new(32)).unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(directory.path(), chain, Vec::new(), None, shukuzo_store::Resources { pools: crate::tests::pools(), budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES, open_files: crate::service::OPEN_FILES } }, None, &crate::tests::RANDOMNESS).unwrap();
+        let store = Store::open(directory.path(), chain, Vec::new(), None, shukuzo_store::Resources { hasher: shukuzo_store::SeedableRandomState::fixed(), pools: crate::tests::pools(), budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES, open_files: crate::service::OPEN_FILES } }, None, &crate::tests::RANDOMNESS).unwrap();
         let fragment = |number: usize| WarpSyncFragment { header: headers[number].clone(), justification: shukuzo_test_support::justification::justification(&headers[number], core::slice::from_ref(&key), 1, 1) };
         store.warp(&[fragment(4), fragment(8)]).unwrap();
         let mut operation = store.begin_operation().unwrap();
@@ -3394,7 +3401,7 @@ async fn ancestry_enactment_proof(set: u64) {
         }));
         let (chain, storage) = Request::new(&serde_json::to_vec(&document).unwrap(), &crate::tests::executor(), Some(core::num::NonZeroU32::new(FILE_BLOCKS).unwrap())).unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(directory.path(), chain, Vec::new(), None, shukuzo_store::Resources { pools: crate::tests::pools(), budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES, open_files: crate::service::OPEN_FILES } }, None, &crate::tests::RANDOMNESS).unwrap();
+        let store = Store::open(directory.path(), chain, Vec::new(), None, shukuzo_store::Resources { hasher: shukuzo_store::SeedableRandomState::fixed(), pools: crate::tests::pools(), budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES, open_files: crate::service::OPEN_FILES } }, None, &crate::tests::RANDOMNESS).unwrap();
         let fragment = |number: usize| WarpSyncFragment { header: headers[number].clone(), justification: shukuzo_test_support::justification::justification(&headers[number], core::slice::from_ref(&key), 1, 1) };
         store.warp(&[fragment(4), fragment(target as usize)]).unwrap();
         let mut operation = store.begin_operation().unwrap();
@@ -3547,6 +3554,7 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
             Vec::new(),
             None,
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::tests::pools(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: crate::service::CACHE_BYTES,
@@ -4081,7 +4089,8 @@ async fn unsent_windows_follow_the_current_pruning_floor() {
             }
             for finalized in finalized.iter().rev() {
                 let import = store.import_lock().write();
-                let _ = store.commit(shukuzo_store::Candidate { changes: shukuzo_store::Unfinalized::new(finalized.header().clone(), Vec::new(), Vec::new(), StateVersion::V1), body: shukuzo_test_support::history::empty_body(), version: StateVersion::V0 }, finalized).unwrap();
+                let _ = store.commit(shukuzo_store::Candidate { changes: shukuzo_store::Unfinalized::new(finalized.header().clone(), Vec::new(), Vec::new(), StateVersion::V1,
+shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed())), body: shukuzo_test_support::history::empty_body(), version: StateVersion::V0 }, finalized).unwrap();
                 drop(import);
                 store.close_all().unwrap();
             }

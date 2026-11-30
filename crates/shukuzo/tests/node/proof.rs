@@ -220,6 +220,7 @@ async fn proof_export_selects_kept_files() {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: 8 << 20,
@@ -411,6 +412,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
         Vec::new(),
         None,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: 8 << 20,
@@ -448,6 +450,9 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
                             main,
                             children,
                             StateVersion::V1,
+                            shukuzo_store::Parents::seeded(
+                                shukuzo_store::SeedableRandomState::fixed(),
+                            ),
                         ),
                         body: history::empty_body(),
                         version: StateVersion::V1,

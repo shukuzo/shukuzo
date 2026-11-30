@@ -5,9 +5,11 @@
 //! it asked for, which grows a series for each name a client invents; here every name no method
 //! registers shares the one label `UNKNOWN`.
 
+use core::hash::BuildHasherDefault;
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::collections::HashMap;
+use std::hash::DefaultHasher;
 #[expect(
     clippy::disallowed_types,
     reason = "a method's series is resolved on its first observation, from any connection task"
@@ -83,7 +85,7 @@ pub(crate) struct Metrics {
     )]
     session_time: OnceLock<Histogram>,
     /// Each registered method's series and `UNKNOWN`'s, HTTP's then WebSocket's.
-    methods: HashMap<&'static str, [Series; 2]>,
+    methods: HashMap<&'static str, [Series; 2], BuildHasherDefault<DefaultHasher>>,
 }
 
 /// One call's metrics, from its start to its answer.

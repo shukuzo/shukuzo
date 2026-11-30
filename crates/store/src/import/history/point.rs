@@ -4019,6 +4019,7 @@ pub(crate) mod tests {
                 Vec::new(),
                 None,
                 crate::Resources {
+                    hasher: crate::SeedableRandomState::fixed(),
                     pools: crate::store::tests::pools(),
                     budgets: crate::Budgets {
                         cache_bytes: 0,
@@ -4280,6 +4281,7 @@ pub(crate) mod tests {
             Vec::new(),
             None,
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
                 budgets: crate::Budgets {
                     cache_bytes: 0,

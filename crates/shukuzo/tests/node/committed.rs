@@ -136,6 +136,7 @@ fn commit(
                     main,
                     children,
                     state_version,
+                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                 ),
                 body: body.encode(),
                 version: extrinsics_version,

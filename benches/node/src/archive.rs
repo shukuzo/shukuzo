@@ -33,7 +33,8 @@ pub(crate) fn run() {
     let source = Db::open(&archive, &secondary, &chain).unwrap();
     let first = deep.first.0.state_root;
     let mut roots = deep.blocks.iter().map(|block| block.header.state_root);
-    let mut diff = Some(Diff::new(&source, &first, &first));
+    let mut diff =
+        Some(Diff::new(&source, &first, &first, shukuzo_store::SeedableRandomState::fixed()));
     bench("read a block's changes from an archive", 32, || {
         let mut next = diff.take().unwrap().then(&roots.next().unwrap());
         let rows = next.by_ref().collect::<Result<Vec<_>, _>>().unwrap();

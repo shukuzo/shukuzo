@@ -106,6 +106,7 @@ async fn call_admits_a_slot_override_at_the_http_request_limit() {
         Arc::clone(&node.pool),
         1,
         crate::sockets::FIRST_REQUEST,
+        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     let address = server.listen_addrs()[0];

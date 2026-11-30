@@ -56,6 +56,7 @@ fn captures_without_files_keep_core() {
         Vec::new(),
         Some(Pruning::default()),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -174,6 +175,7 @@ fn code_read_failure_is_not_absence() {
             Vec::new(),
             Some(Pruning::default()),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -464,6 +466,7 @@ fn coded(
             blocks: blocks.and_then(NonZeroU32::new),
         }),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -524,6 +527,7 @@ fn coded(
                         changes,
                         Vec::new(),
                         StateVersion::V1,
+                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: shukuzo_test_support::history::empty_body(),
                     version: StateVersion::V1,
@@ -636,6 +640,7 @@ fn code_bytes_read_the_value_path_only() {
                 Vec::new(),
                 Some(Pruning::default()),
                 crate::Resources {
+                    hasher: crate::SeedableRandomState::fixed(),
                     pools: crate::store::tests::pools(),
                     budgets: crate::Budgets {
                         cache_bytes: 64 << 20,
@@ -1079,6 +1084,7 @@ fn genesis_code_reads_the_value_path_after_pruning() {
             Vec::new(),
             Some(Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) }),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
                 budgets: crate::Budgets {
                     cache_bytes: 64 << 20,
@@ -1167,6 +1173,7 @@ fn reopened_code_history_preserves_identities() {
         Vec::new(),
         Some(Pruning::default()),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -1251,6 +1258,7 @@ fn code_sources_leave_with_pruned_blocks() {
         Vec::new(),
         Some(Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) }),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -1357,6 +1365,7 @@ fn code_identities_survive_reopen_and_pruning() {
             Vec::new(),
             Some(Pruning { states: NonZeroU32::new(window), blocks: NonZeroU32::new(window) }),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools,
                 budgets: crate::Budgets {
                     cache_bytes: 64 << 20,
@@ -1551,6 +1560,7 @@ fn heap_history(window: u32, writes: &[(u32, Option<Vec<u8>>)]) -> (usize, usize
             Vec::new(),
             Some(Pruning { states: NonZeroU32::new(window), blocks: NonZeroU32::new(window) }),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
                 budgets: crate::Budgets {
                     cache_bytes: 64 << 20,

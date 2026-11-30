@@ -278,7 +278,7 @@ fn upgraded_ledger() -> (impl Sized, std::sync::Arc<shukuzo_store::Store>, Vec<u
 
 /// Positional payloads of different arity refuse before a row is read.
 #[tokio::test]
-async fn variant_refuses_a_change_of_positional_arity() {
+async fn refuses_a_change_of_positional_arity() {
     let (_directory, store, older, newer) = upgraded_ledger();
     let mut session = tests::session(&store, 64 << 20).await;
     for sql in [
@@ -361,7 +361,7 @@ async fn a_variant_uses_its_input_occurrence() {
 }
 
 #[tokio::test]
-async fn variant_binding_keeps_its_public_signature_and_name() {
+async fn binding_keeps_its_public_signature_and_name() {
     let (_directory, store, _, _) = upgraded_ledger();
     let mut session = tests::session(&store, 64 << 20).await;
     let report = refusal(

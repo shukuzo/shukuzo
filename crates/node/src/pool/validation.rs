@@ -1,7 +1,5 @@
 use core::fmt;
-use core::hash::BuildHasherDefault;
 use std::collections::HashMap;
-use std::hash::DefaultHasher;
 use std::sync::{Arc, OnceLock, Weak};
 
 use futures::FutureExt as _;
@@ -12,7 +10,7 @@ use sc_client_api::backend::Backend as _;
 use sc_transaction_pool_api::{InPoolTransaction, error::Error};
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::memory::{Budget, Charge};
-use shukuzo_store::Store;
+use shukuzo_store::{SeedableRandomState, Store};
 use sp_api::{ApiError, ApiExt as _, Core as _, ProvideRuntimeApi};
 use sp_blockchain::HashAndNumber;
 use sp_core::H256;
@@ -259,7 +257,7 @@ impl Validated {
 
 struct Cache {
     #[expect(clippy::disallowed_types, reason = "the cache must not keep a validation alive")]
-    values: HashMap<Key, Weak<Validation>, BuildHasherDefault<DefaultHasher>>,
+    values: HashMap<Key, Weak<Validation>, SeedableRandomState>,
     charge: Charge,
 }
 
@@ -322,6 +320,7 @@ impl Queue {
     pub(crate) fn new(
         spawn: Arc<dyn SpawnNamed>,
         max_input_bytes: usize,
+        hasher: SeedableRandomState,
     ) -> Result<Self, PoolError> {
         let Some(workspace) = OUTPUT_BYTES
             .checked_add(max_input_bytes)
@@ -332,7 +331,7 @@ impl Queue {
         };
         let metadata =
             Arc::new(Budget::new(METADATA_BYTES).map_err(shukuzo_store::StoreError::from)?);
-        let values = HashMap::with_hasher(BuildHasherDefault::new());
+        let values = HashMap::with_hasher(hasher);
         let cache = Cache { values, charge: metadata.charge(0)? };
         Ok(Self {
             spawn,

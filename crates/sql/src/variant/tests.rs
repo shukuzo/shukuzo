@@ -78,6 +78,7 @@ fn variant(runtimes: &[&Runtime]) -> Variant {
                 .ok_or_else(|| DataFusionError::Plan("unrecorded metadata".into()))
         }),
         Arc::new(UnboundedMemoryPool::default()),
+        shukuzo_store::SeedableRandomState::fixed(),
     );
     let runs = runtimes
         .iter()
@@ -583,6 +584,7 @@ fn variant_refuses_a_changed_payload_member_type() {
     let mut variant = Variant::new(
         Arc::new(|_| panic!("the declaration is refused before reading a row")),
         Arc::new(UnboundedMemoryPool::default()),
+        shukuzo_store::SeedableRandomState::fixed(),
     );
     scope(
         &mut variant,
@@ -663,6 +665,7 @@ fn variant_decoder_refuses_and_refunds_a_finite_pool_then_retries() {
             Ok(schema.clone())
         }),
         query_pool,
+        shukuzo_store::SeedableRandomState::fixed(),
     );
     scope(&mut variant, vec![super::Run { start: 1, spec: 1, schema: head }]);
     let named = super::Named { event: false, pallet: "Ledger", name: "Store" };
@@ -766,6 +769,7 @@ fn variant_refuses_trailing_bytes_truncated_fields_and_failed_metadata_lookup() 
             }
         }),
         pool.clone(),
+        shukuzo_store::SeedableRandomState::fixed(),
     );
     scope(&mut variant, vec![super::Run { start: 1, spec: 1, schema: declared }]);
     let named = super::Named { event: false, pallet: "Ledger", name: "Store" };

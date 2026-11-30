@@ -18,7 +18,16 @@ fn now() -> Instant {
 
 fn new(count: usize, duration: Duration) -> (Bans, Arc<Budget>) {
     let budget = Arc::new(Budget::new(4 << 20).unwrap());
-    (Bans::new(count, duration, Arc::clone(&budget)).unwrap(), budget)
+    (
+        Bans::new(
+            count,
+            duration,
+            Arc::clone(&budget),
+            shukuzo_store::SeedableRandomState::fixed(),
+        )
+        .unwrap(),
+        budget,
+    )
 }
 
 #[test]

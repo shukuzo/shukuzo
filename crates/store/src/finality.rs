@@ -655,6 +655,7 @@ struct Fork {
 /// The GRANDPA authority set that verifies justifications, with the hard forks it adopts later.
 #[derive(Clone)]
 pub struct AuthoritySet {
+    hasher: crate::SeedableRandomState,
     head: Head,
     set_id: u64,
     voters: Arc<Authorities>,
@@ -682,6 +683,7 @@ impl AuthoritySet {
             Head::Finalized(head) => head.header().number,
         };
         Self {
+            hasher: policy.hasher,
             head: progress.head,
             set_id: progress.set_id,
             voters: progress.voters,
@@ -722,6 +724,7 @@ impl AuthoritySet {
             });
         }
         Ok(Self {
+            hasher: crate::SeedableRandomState::fixed(),
             head: Head::HardFork { hash: first.block.0, number: first.block.1 },
             set_id: first.set_id,
             voters: voters(&first.authorities)?,
@@ -731,6 +734,15 @@ impl AuthoritySet {
             forced: None,
             checkpoint: checkpoint.copied(),
         })
+    }
+
+    pub(crate) fn with_hasher(mut self, hasher: crate::SeedableRandomState) -> Self {
+        self.hasher = hasher;
+        self
+    }
+
+    pub(crate) fn hasher(&self) -> &crate::SeedableRandomState {
+        &self.hasher
     }
 
     /// The last header this set finalized, `None` while it stands at a hard fork.
@@ -1212,7 +1224,7 @@ impl AuthoritySet {
         let Ok(justification) = decoded else {
             return Err(StoreError::from(sp_blockchain::Error::JustificationDecode));
         };
-        finalizes(&justification, target, self.set_id, &self.voters.set)
+        finalizes(&justification, target, self.set_id, &self.voters.set, &self.hasher)
     }
 
     fn enact(&mut self, number: u32) -> Result<(), StoreError> {
@@ -1444,14 +1456,16 @@ pub(crate) fn finalizes(
     target: &(H256, u32),
     set_id: u64,
     voters: &Voters,
+    hasher: &crate::SeedableRandomState,
 ) -> Result<(), StoreError> {
     let commit = &justification.commit;
     if (commit.target_hash, commit.target_number) != *target {
         return Err(bad("invalid commit target in grandpa justification"));
     }
-    let ancestry = Ancestry(
-        justification.votes_ancestries.iter().map(|header| (header.hash(), header)).collect(),
-    );
+    let mut headers =
+        HashMap::with_capacity_and_hasher(justification.votes_ancestries.len(), *hasher);
+    headers.extend(justification.votes_ancestries.iter().map(|header| (header.hash(), header)));
+    let ancestry = Ancestry(headers);
     if !finality_grandpa::validate_commit(commit, voters, &ancestry)
         .is_ok_and(|result| result.is_valid())
     {
@@ -1490,7 +1504,8 @@ pub(crate) fn finalizes(
         let _ = visited.insert(signed.precommit.target_hash);
         visited.extend(route);
     }
-    if visited != ancestry.0.keys().copied().collect() {
+    // reason: every visited hash was looked up in the supplied ancestry while walking its route.
+    if visited.len() != ancestry.0.len() {
         return Err(bad(
             "invalid precommit ancestries in grandpa justification with unused headers",
         ));
@@ -1505,7 +1520,7 @@ fn bad(reason: &str) -> StoreError {
 
 /// A justification's votes ancestry by hash, the SDK's `AncestryChain`
 /// (`justification.rs:264-307`).
-struct Ancestry<'headers>(HashMap<H256, &'headers Header>);
+struct Ancestry<'headers>(HashMap<H256, &'headers Header, crate::SeedableRandomState>);
 
 impl finality_grandpa::Chain<H256, u32> for Ancestry<'_> {
     /// The route from `block`'s parent down to, and without, `base`.

@@ -44,8 +44,9 @@ fn node_tables_seed_chain_influenced_keys() {
     use core::hash::BuildHasher as _;
 
     let key = BlakeTwo256::hash(&[7; 64]);
-    let mut first = crate::nodes::Table::with_hasher(Default::default());
-    let mut second = crate::nodes::Table::with_hasher(Default::default());
+    let mut first = crate::nodes::Table::with_hasher(crate::SeedableRandomState::fixed());
+    let other = crate::SeedableRandomState::with_seed(7, foldhash::SharedSeed::global_fixed());
+    let mut second = crate::nodes::Table::with_hasher(other);
     assert_ne!(first.drain().hasher().hash_one(key), second.drain().hasher().hash_one(key));
 }
 
@@ -58,8 +59,8 @@ fn cache_accounting_visits_changed_nodes() {
         }])
         .unwrap()
     };
-    let cache = SharedCache::new(u64::MAX);
-    let mut initial = MemoryDB::default();
+    let cache = SharedCache::new(u64::MAX, crate::SeedableRandomState::fixed());
+    let mut initial = MemoryDB::with_hasher(crate::SeedableRandomState::fixed());
     for value in 0u32..4096 {
         let _ = merkle(value).materialize(&mut initial);
     }
@@ -68,7 +69,7 @@ fn cache_accounting_visits_changed_nodes() {
     assert_eq!(resident.keys().len(), 4096);
     let mut incoming_nodes = 0;
     for value in 0u32..11 {
-        let mut incoming = MemoryDB::default();
+        let mut incoming = MemoryDB::with_hasher(crate::SeedableRandomState::fixed());
         let root = merkle(value).materialize(&mut incoming);
         let encoded = incoming.get(&root, EMPTY_PREFIX).unwrap();
         let zero = incoming.insert(EMPTY_PREFIX, b"cancelled local write");
@@ -91,27 +92,28 @@ fn refused_first_node_growth_releases_charge_for_later_insert() {
         sp_core::H256,
         Vec<u8>,
         crate::cache::Bytes,
-        foldhash::quality::RandomState,
+        crate::SeedableRandomState,
     >::with_hasher(
-        crate::cache::Bytes::new(u64::MAX), foldhash::quality::RandomState::default()
+        crate::cache::Bytes::new(u64::MAX), crate::SeedableRandomState::fixed()
     );
     assert!(probe.insert(sp_core::H256::zero(), vec![0; 4]));
     let capacity = 3 * probe.memory_usage() as u64 + 8;
     let cache = SharedCache {
+        hasher: crate::SeedableRandomState::fixed(),
         nodes: vec![parking_lot::RwLock::new(schnellru::LruMap::with_hasher(
             crate::cache::Bytes::new(capacity),
-            foldhash::quality::RandomState::default(),
+            crate::SeedableRandomState::fixed(),
         ))],
         journals: Default::default(),
     };
     for _ in 0..2 {
-        let mut nodes = MemoryDB::default();
+        let mut nodes = MemoryDB::with_hasher(crate::SeedableRandomState::fixed());
         let _ = nodes.insert(EMPTY_PREFIX, &vec![7; capacity as usize]);
         cache.consolidate(nodes);
         assert_eq!(snapshot(&cache).1, 0);
         assert_eq!(cache.nodes[0].read().memory_usage(), 0);
     }
-    let mut nodes = MemoryDB::default();
+    let mut nodes = MemoryDB::with_hasher(crate::SeedableRandomState::fixed());
     let hash = nodes.insert(EMPTY_PREFIX, b"tiny");
     cache.consolidate(nodes);
     assert_eq!(get(&cache, &hash), Some(b"tiny".to_vec()));
@@ -120,21 +122,22 @@ fn refused_first_node_growth_releases_charge_for_later_insert() {
 
 #[test]
 fn cache_read_refreshes_eviction_recency() {
+    use crate::SeedableRandomState;
     use crate::cache::Bytes;
-    use foldhash::quality::RandomState;
     use parking_lot::RwLock;
     use schnellru::LruMap;
 
-    let mut probe = LruMap::<sp_core::H256, Vec<u8>, Bytes, RandomState>::with_hasher(
+    let mut probe = LruMap::<sp_core::H256, Vec<u8>, Bytes, SeedableRandomState>::with_hasher(
         Bytes::new(u64::MAX),
-        RandomState::default(),
+        SeedableRandomState::fixed(),
     );
     assert!(probe.insert(sp_core::H256::zero(), vec![0; 4]));
     let table = probe.memory_usage();
     let cache = SharedCache {
+        hasher: SeedableRandomState::fixed(),
         nodes: vec![RwLock::new(LruMap::with_hasher(
             Bytes::new(3 * table as u64 + 8),
-            RandomState::default(),
+            SeedableRandomState::fixed(),
         ))],
         journals: Default::default(),
     };
@@ -155,32 +158,33 @@ fn cache_evicts_least_recent_bytes() {
         sp_core::H256,
         Vec<u8>,
         crate::cache::Bytes,
-        foldhash::quality::RandomState,
+        crate::SeedableRandomState,
     >::with_hasher(
-        crate::cache::Bytes::new(u64::MAX), foldhash::quality::RandomState::default()
+        crate::cache::Bytes::new(u64::MAX), crate::SeedableRandomState::fixed()
     );
     let _ = probe.insert(sp_core::H256::zero(), vec![0; 4]);
     let table = probe.memory_usage();
     let cache = SharedCache {
+        hasher: crate::SeedableRandomState::fixed(),
         nodes: vec![parking_lot::RwLock::new(schnellru::LruMap::with_hasher(
             crate::cache::Bytes::new(3 * table as u64 + 8),
-            foldhash::quality::RandomState::default(),
+            crate::SeedableRandomState::fixed(),
         ))],
         journals: Default::default(),
     };
     let mut hashes = Vec::new();
     for value in [b"aaaa", b"bbbb"] {
-        let mut nodes = MemoryDB::default();
+        let mut nodes = MemoryDB::with_hasher(crate::SeedableRandomState::fixed());
         hashes.push(nodes.insert(EMPTY_PREFIX, value));
         cache.consolidate(nodes);
     }
     assert_eq!(snapshot(&cache).1, 8);
     // Reads and commits refresh recency; committing the first node makes the second oldest.
     let held = get(&cache, &hashes[1]).unwrap();
-    let mut nodes = MemoryDB::default();
+    let mut nodes = MemoryDB::with_hasher(crate::SeedableRandomState::fixed());
     let _ = nodes.insert(EMPTY_PREFIX, b"aaaa");
     cache.consolidate(nodes);
-    let mut nodes = MemoryDB::default();
+    let mut nodes = MemoryDB::with_hasher(crate::SeedableRandomState::fixed());
     let last = nodes.insert(EMPTY_PREFIX, b"cccc");
     cache.consolidate(nodes);
     assert_eq!(get(&cache, &hashes[1]), None);
@@ -189,11 +193,11 @@ fn cache_evicts_least_recent_bytes() {
     assert_eq!(snapshot(&cache).1, 8);
     assert_eq!(held, b"bbbb");
     let before = snapshot(&cache);
-    let mut nodes = MemoryDB::default();
+    let mut nodes = MemoryDB::with_hasher(crate::SeedableRandomState::fixed());
     let _ = nodes.insert(EMPTY_PREFIX, &vec![7; 3 * table + 9]);
     cache.consolidate(nodes);
     assert!(before == snapshot(&cache));
-    let mut nodes = MemoryDB::default();
+    let mut nodes = MemoryDB::with_hasher(crate::SeedableRandomState::fixed());
     let _ = nodes.insert(EMPTY_PREFIX, &held);
     cache.consolidate(nodes);
     assert_eq!(get(&cache, &hashes[1]), Some(held));
@@ -206,7 +210,7 @@ fn cache_evicts_least_recent_bytes() {
 /// within what they leave while they stay, and takes the whole share back once they go.
 #[test]
 fn journals_take_the_share_before_cached_nodes() {
-    let cache = SharedCache::new(1 << 20);
+    let cache = SharedCache::new(1 << 20, crate::SeedableRandomState::fixed());
     let share = cache.capacity();
     let fill = |from: u32| {
         for number in from..from + 4096 {

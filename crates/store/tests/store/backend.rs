@@ -1570,6 +1570,7 @@ fn state_import_keeps_child_roots() {
             Vec::new(),
             Some(shukuzo_store::pruning::Pruning::default()),
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: shukuzo_store::Pools {
                     state: Arc::new(
                         rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
@@ -1625,8 +1626,11 @@ fn concurrent_runtime_reads_exceed_the_read_cache() {
             directory.path(),
             crate::support::chain::chain(&history.hard_forks()),
             Vec::new(),
-            crate::pools(),
-            shukuzo_store::Budgets { cache_bytes: 2 << 20, open_files: 8 },
+            shukuzo_store::Resources {
+                pools: crate::pools(),
+                budgets: shukuzo_store::Budgets { cache_bytes: 2 << 20, open_files: 8 },
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
+            },
         )
         .unwrap();
         let wasm = wat::parse_str(

@@ -7,12 +7,10 @@ mod tests;
 pub(crate) mod validation;
 mod worker;
 
-use core::hash::BuildHasherDefault;
 use core::pin::Pin;
 use core::time::Duration;
 use core::{error, fmt, iter, mem};
 use std::collections::HashMap;
-use std::hash::DefaultHasher;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
 
@@ -30,7 +28,7 @@ use sc_transaction_pool_api::{
 };
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
-use shukuzo_store::{Store, StoreError};
+use shukuzo_store::{SeedableRandomState, Store, StoreError};
 use sp_core::H256;
 use sp_core::traits::SpawnNamed;
 use sp_runtime::OpaqueExtrinsic;
@@ -355,7 +353,7 @@ struct Transactions {
     next: usize,
     /// The tags of the transactions reported invalid or passed over, each with the promotion of
     /// its provider.
-    withheld: HashMap<TransactionTag, u64, BuildHasherDefault<DefaultHasher>>,
+    withheld: HashMap<TransactionTag, u64, SeedableRandomState>,
 }
 
 impl Transactions {
@@ -403,13 +401,14 @@ impl ReadyTransactions for Transactions {
 
 pub(crate) use forks::Ready;
 
-fn transactions(ready: Option<Arc<Ready>>) -> Box<dyn ReadyTransactions<Item = Arc<Valid>> + Send> {
+fn transactions(
+    ready: Option<Arc<Ready>>,
+    hasher: SeedableRandomState,
+) -> Box<dyn ReadyTransactions<Item = Arc<Valid>> + Send> {
     match ready {
-        Some(ready) => Box::new(Transactions {
-            ready,
-            next: 0,
-            withheld: HashMap::with_hasher(BuildHasherDefault::new()),
-        }),
+        Some(ready) => {
+            Box::new(Transactions { ready, next: 0, withheld: HashMap::with_hasher(hasher) })
+        }
         None => Box::new(iter::empty()),
     }
 }
@@ -457,6 +456,7 @@ impl Limits {
 /// named block are answered by the task in order; status, the best fork's transactions and
 /// subscriptions are answered from what the task last published.
 pub struct TransactionPool {
+    hasher: SeedableRandomState,
     commands: mpsc::Sender<Command>,
     maintenance: mpsc::Sender<Maintenance>,
     shared: Arc<Shared>,
@@ -512,12 +512,13 @@ impl TransactionPool {
             sinks: Vec::new(),
             promotions: None,
         });
-        let shared = Arc::new(Shared { published, watches: Arc::new(WatchStreams::default()) });
+        let hasher = *store.hasher();
+        let shared = Arc::new(Shared { published, watches: Arc::new(WatchStreams::new(hasher)) });
         let chain = Chain { client, store, spawn, limits, role };
         let submitted = metrics.as_ref().map(Metrics::submitted);
         let worker = Worker::new(chain, received, events, Arc::clone(&shared), metrics)?;
         let bytes = Arc::clone(worker.bytes());
-        Ok((Self { commands, maintenance, shared, bytes, submitted }, worker))
+        Ok((Self { hasher, commands, maintenance, shared, bytes, submitted }, worker))
     }
 
     fn incoming(&self, data: OpaqueExtrinsic) -> Result<Incoming, Error> {
@@ -645,11 +646,11 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
     }
 
     async fn ready_at(&self, at: H256) -> Box<dyn ReadyTransactions<Item = Arc<Valid>> + Send> {
-        transactions(self.awaited(&at).await)
+        transactions(self.awaited(&at).await, self.hasher)
     }
 
     fn ready(&self) -> Box<dyn ReadyTransactions<Item = Arc<Valid>> + Send> {
-        transactions(self.shared.ready())
+        transactions(self.shared.ready(), self.hasher)
     }
 
     /// Reports transactions a block's author or an operator found invalid, as the SDK's pool
@@ -724,8 +725,8 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
         timeout: Duration,
     ) -> Box<dyn ReadyTransactions<Item = Arc<Valid>> + Send> {
         match tokio::time::timeout(timeout, self.awaited(&at)).await {
-            Ok(ready) => transactions(ready),
-            Err(_) => transactions(self.light(&at).await),
+            Ok(ready) => transactions(ready, self.hasher),
+            Err(_) => transactions(self.light(&at).await, self.hasher),
         }
     }
 }

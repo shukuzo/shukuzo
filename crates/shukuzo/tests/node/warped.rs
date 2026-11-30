@@ -107,6 +107,7 @@ fn fill_buffers_justifications_until_checkpoint_ancestry() {
             Vec::new(),
             Some(shukuzo_store::pruning::Pruning::default()),
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::support::pools(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: shukuzo_node::service::CACHE_BYTES,

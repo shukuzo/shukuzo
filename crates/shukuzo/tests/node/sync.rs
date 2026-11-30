@@ -2904,6 +2904,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
         Vec::new(),
         Some(shukuzo_store::pruning::Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state,
                 closing: Arc::clone(&closing),
@@ -4524,6 +4525,7 @@ async fn every_operation_is_measured() {
         Duration::from_secs(10),
         Duration::from_secs(60),
         16 << 20,
+        shukuzo_store::SeedableRandomState::fixed(),
     ));
     let mut nodes: [(&str, &mut dyn node::Mortal); 2] =
         [("node", &mut tasks), ("Flight SQL server", &mut serving)];
@@ -4622,7 +4624,7 @@ async fn service_open_preserves_the_typed_store_cause() {
         &config,
         chain,
         shukuzo_store::pruning::Request::default(),
-        crate::support::pools(),
+        service::resources(crate::support::pools(), shukuzo_store::SeedableRandomState::fixed()),
         &crate::RANDOMNESS,
     ) {
         Ok(_) => panic!("a regular file cannot hold the store"),
@@ -4749,7 +4751,7 @@ async fn full_sync_refuses_an_existing_store_without_finalized_state() {
         &config,
         chain,
         shukuzo_store::pruning::Request::default(),
-        crate::support::pools(),
+        service::resources(crate::support::pools(), shukuzo_store::SeedableRandomState::fixed()),
         &crate::RANDOMNESS,
     ) else {
         panic!("full sync opened a checkpoint store without finalized state");

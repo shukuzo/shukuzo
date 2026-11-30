@@ -374,9 +374,14 @@ async fn terminated_network_backend_ends_the_node() {
         panic!("service command");
     };
     let pruning = pruning::parse(&run.store_params, Existence::New);
-    let (store, _) =
-        service::open(&config, chain, pruning, crate::tests::pools(), &crate::tests::RANDOMNESS)
-            .unwrap();
+    let (store, _) = service::open(
+        &config,
+        chain,
+        pruning,
+        service::resources(crate::tests::pools(), shukuzo_store::SeedableRandomState::fixed()),
+        &crate::tests::RANDOMNESS,
+    )
+    .unwrap();
     let node = service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
     let mut client_tasks = node.task_manager;
     let spawn = client_tasks.spawn_handle();
@@ -666,6 +671,7 @@ fn block_backfill_progress_ignores_head_growth() {
             Vec::new(),
             Some(shukuzo_store::pruning::Pruning { states: window, blocks: window }),
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::tests::pools(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: service::CACHE_BYTES,
@@ -825,6 +831,7 @@ fn import_client() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, servi
         Vec::new(),
         None,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: service::CACHE_BYTES,

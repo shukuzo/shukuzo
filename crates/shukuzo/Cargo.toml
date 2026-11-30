@@ -24,6 +24,7 @@ rustyline.workspace = true
 sp-storage = { workspace = true }
 clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context", "string"] }
 either.workspace = true
+foldhash = { workspace = true, features = ["std"] }
 shukuzo-allocator.workspace = true
 shukuzo-node = { path = "../node" }
 shukuzo-core = { path = "../core" }

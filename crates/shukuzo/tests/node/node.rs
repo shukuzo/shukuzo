@@ -110,15 +110,18 @@ pub(crate) fn store(
         admission,
         chain,
         pruning,
-        shukuzo_store::Pools {
-            state: Arc::new(
-                ThreadPoolBuilder::new().num_threads(threads).build().map_err(application)?,
-            ),
-            closing: Arc::new(
-                ThreadPoolBuilder::new().num_threads(threads).build().map_err(application)?,
-            ),
-            sync: shukuzo_store::sync::testing::observed,
-        },
+        service::resources(
+            shukuzo_store::Pools {
+                state: Arc::new(
+                    ThreadPoolBuilder::new().num_threads(threads).build().map_err(application)?,
+                ),
+                closing: Arc::new(
+                    ThreadPoolBuilder::new().num_threads(threads).build().map_err(application)?,
+                ),
+                sync: shukuzo_store::sync::testing::observed,
+            },
+            shukuzo_store::SeedableRandomState::fixed(),
+        ),
         &crate::RANDOMNESS,
     )?;
     Ok((store, genesis))

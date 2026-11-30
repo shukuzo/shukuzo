@@ -128,6 +128,7 @@ impl GeneratedHistory {
             Vec::new(),
             None,
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::support::pools(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: 8 << 20,
@@ -280,7 +281,13 @@ fn commit_source(
             (history.changes.clone(), version),
             (vec![(None, vec![(CODE.to_vec(), Some(code.clone()))])], version)
         ],
-        Unfinalized::new,
+        |header, main, children, state_version| Unfinalized::new(
+            header,
+            main,
+            children,
+            state_version,
+            shukuzo_store::Parents::seeded(*source.hasher()),
+        ),
         shukuzo_store::Candidate
     );
     (source_directory, source)
@@ -375,8 +382,11 @@ async fn check_cell(
         &service::store_directory(&config.data_path),
         Arc::clone(&history.chain),
         Vec::new(),
-        crate::support::pools(),
-        shukuzo_store::Budgets { cache_bytes, open_files: service::OPEN_FILES },
+        shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
+            pools: crate::support::pools(),
+            budgets: shukuzo_store::Budgets { cache_bytes, open_files: service::OPEN_FILES },
+        },
     )
     .unwrap();
     assert!(store.chain().is_file_range_end(following.number));
@@ -1044,6 +1054,7 @@ fn upgrade_image() -> &'static Upgrade {
                 blocks: Some(shukuzo_node::cli::pruning::sdk_window()),
             }),
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::support::pools(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: service::CACHE_BYTES,
@@ -1582,7 +1593,10 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             &config,
             chain,
             shukuzo_store::pruning::Request::default(),
-            crate::support::pools(),
+            service::resources(
+                crate::support::pools(),
+                shukuzo_store::SeedableRandomState::fixed(),
+            ),
             &crate::RANDOMNESS,
         )
         .unwrap();
@@ -1624,7 +1638,10 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             &config,
             chain,
             shukuzo_store::pruning::Request::default(),
-            crate::support::pools(),
+            service::resources(
+                crate::support::pools(),
+                shukuzo_store::SeedableRandomState::fixed(),
+            ),
             &crate::RANDOMNESS,
         )
         .unwrap();
@@ -2839,6 +2856,9 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
                             state.into_iter().map(|(key, value)| (key, Some(value))).collect(),
                             Vec::new(),
                             StateVersion::V1,
+                            shukuzo_store::Parents::seeded(
+                                shukuzo_store::SeedableRandomState::fixed(),
+                            ),
                         ),
                         body: history::empty_body(),
                         version: StateVersion::V1,

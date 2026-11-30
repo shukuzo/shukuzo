@@ -440,6 +440,7 @@ pub(crate) fn open(
         Vec::new(),
         None,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: crate::service::CACHE_BYTES,
@@ -767,7 +768,7 @@ fn started_over(
         config,
         chain,
         shukuzo_store::pruning::Request::default(),
-        pools,
+        crate::service::resources(pools, shukuzo_store::SeedableRandomState::fixed()),
         &crate::tests::RANDOMNESS,
     )
     .map(|(store, _)| store)

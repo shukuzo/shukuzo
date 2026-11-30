@@ -12,8 +12,8 @@ use arrow::record_batch::RecordBatch;
 use core::ops::ControlFlow;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use shukuzo_sql::session::Head;
-use shukuzo_store::file;
 use shukuzo_store::finality::Finalized;
+use shukuzo_store::{SeedableRandomState, file};
 use shukuzo_test_utils::bench::bench;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -93,7 +93,8 @@ fn direct(built: &mutations::Built, head: &Finalized, from: u32, keys: usize) ->
     let reading = MemoryConsumer::new("diff cursor output").register(&pool);
     let working = MemoryConsumer::new("diff candidates and values").register(&pool);
     working.try_grow(1024).unwrap();
-    let mut candidates = HashMap::<Box<[u8]>, Candidate>::new();
+    let mut candidates =
+        HashMap::<Box<[u8]>, Candidate, SeedableRandomState>::with_hasher(*built.store.hasher());
     loop {
         let rows = {
             let mut workspace = memory::admission("cursor workspace", &pool);

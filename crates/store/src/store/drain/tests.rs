@@ -36,7 +36,13 @@ fn segment_rows_drop_sdk_records_at_drain() {
         .0;
     let block = Materialized::new(
         &state,
-        crate::Unfinalized::new(header, writes, Vec::new(), StateVersion::V1),
+        crate::Unfinalized::new(
+            header,
+            writes,
+            Vec::new(),
+            StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+        ),
     )
     .unwrap();
     assert!(block.overlay.journal().unwrap().node_count() > 0);
@@ -233,6 +239,7 @@ fn unmerged_segments_preserve_selected_history() {
                             main,
                             child_changes,
                             StateVersion::V1,
+                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V0,
@@ -448,6 +455,7 @@ impl History {
                                 .map(|(child, rows)| (child.storage_key().to_vec(), rows))
                                 .collect(),
                             StateVersion::V1,
+                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V0,
@@ -486,8 +494,18 @@ impl History {
             _directory.path(),
             chain.chain(),
             Vec::new(),
-            crate::Pools { state: pool(), closing: pool(), sync: crate::sync::testing::observed },
-            crate::Budgets { cache_bytes: 64 << 20, open_files: crate::store::tests::OPEN_FILES },
+            crate::Resources {
+                pools: crate::Pools {
+                    state: pool(),
+                    closing: pool(),
+                    sync: crate::sync::testing::observed,
+                },
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::OPEN_FILES,
+                },
+                hasher: crate::SeedableRandomState::fixed(),
+            },
         )
         .unwrap();
         Self { store, states, chain, sdk, authorities, _directory }
@@ -1194,16 +1212,22 @@ fn index_rebuilt_at_open_equals_the_drained_one() {
         _directory.path(),
         chain.chain(),
         Vec::new(),
-        crate::Pools {
-            state: std::sync::Arc::new(
-                rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-            ),
-            closing: std::sync::Arc::new(
-                rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-            ),
-            sync: crate::sync::testing::observed,
+        crate::Resources {
+            pools: crate::Pools {
+                state: std::sync::Arc::new(
+                    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                ),
+                closing: std::sync::Arc::new(
+                    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                ),
+                sync: crate::sync::testing::observed,
+            },
+            budgets: crate::Budgets {
+                cache_bytes: 64 << 20,
+                open_files: crate::store::tests::OPEN_FILES,
+            },
+            hasher: crate::SeedableRandomState::fixed(),
         },
-        crate::Budgets { cache_bytes: 64 << 20, open_files: crate::store::tests::OPEN_FILES },
     )
     .unwrap();
     assert_eq!(store.core.published.load().published.indexes, drained);

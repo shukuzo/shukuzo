@@ -1280,6 +1280,7 @@ pub(crate) mod tests {
             Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
                 budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: 4 },
             },
@@ -1309,6 +1310,7 @@ pub(crate) mod tests {
             Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
                 budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: 4 },
             },

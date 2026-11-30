@@ -38,7 +38,10 @@ impl Listener {
         socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let listener = socket.listen(8).unwrap();
         let address = listener.local_addr().unwrap();
-        let endpoint = endpoint(address.port(), Sockets::new(limit, limit, FIRST_REQUEST));
+        let endpoint = endpoint(
+            address.port(),
+            Sockets::new(limit, limit, FIRST_REQUEST, shukuzo_store::SeedableRandomState::fixed()),
+        );
         let mut module = RpcModule::new(());
         let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
         let methods = Arc::new(Methods::from(module));

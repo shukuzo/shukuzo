@@ -546,12 +546,11 @@ const _: () = assert!(CACHE_SHARDS.is_power_of_two() && CACHE_SHARDS <= 1 << 16)
 /// its value out, and an eviction drops what it uncharges.
 pub(crate) struct Values {
     shards: Vec<ValueShard>,
-    select: foldhash::quality::RandomState,
+    select: crate::SeedableRandomState,
 }
 
 impl Values {
-    pub(crate) fn new(bytes: u64) -> Self {
-        let select = foldhash::quality::RandomState::default();
+    pub(crate) fn new(bytes: u64, select: crate::SeedableRandomState) -> Self {
         let fixed = wide(CACHE_SHARDS * size_of::<ValueShard>());
         let Some(bytes) = bytes.checked_sub(fixed) else {
             return Self { shards: Vec::new(), select };
@@ -574,8 +573,12 @@ impl Values {
     }
 
     fn shard(&self, hashed: &Hashed<'_>) -> Option<&ValueShard> {
+        self.shards.get(Self::shard_index(hashed))
+    }
+
+    fn shard_index(hashed: &Hashed<'_>) -> usize {
         let index = (hashed.hash >> SHARD_SHIFT) % wide(CACHE_SHARDS);
-        self.shards.get(usize::try_from(index).expect("a remainder of CACHE_SHARDS fits usize"))
+        usize::try_from(index).expect("a remainder of CACHE_SHARDS fits usize")
     }
 
     /// The outcome cached at `hashed`, copied out of the shard: `None` on a miss.
@@ -669,6 +672,10 @@ pub(crate) mod tests {
     }
 
     impl Values {
+        pub(crate) fn shard_for(&self, identity: &Identity<'_>) -> usize {
+            Self::shard_index(&self.hashed(identity))
+        }
+
         /// Empties every shard, so the next reads reach their sources.
         pub(crate) fn clear(&self) {
             for shard in &self.shards {
@@ -741,9 +748,9 @@ pub(crate) mod tests {
         for bytes in [0, 1, 2, 3, 63, 4096, 1 << 20] {
             let Shares { redb, nodes, native, values } = split(bytes);
             assert_eq!(redb + nodes + native + values, bytes);
-            let nodes = crate::nodes::SharedCache::new(nodes);
+            let nodes = crate::nodes::SharedCache::new(nodes, crate::SeedableRandomState::fixed());
             let cache = Cache::new(native);
-            let values = Values::new(values);
+            let values = Values::new(values, crate::SeedableRandomState::fixed());
             let file = crate::File::import(&mut b"identity".as_slice()).unwrap();
             for number in 0_u32..1000 {
                 // Halfway, journals take half the node share from a full node cache, and then the
@@ -834,7 +841,7 @@ pub(crate) mod tests {
             (fixed + 64 * (16 << 10), true),
             (fixed + 64 * (64 << 10), true),
         ] {
-            let values = Values::new(budget);
+            let values = Values::new(budget, crate::SeedableRandomState::fixed());
             let target = |key: &[u8]| {
                 values.shard(&values.hashed(&at(&block, key, None))).map(core::ptr::from_ref)
             };
@@ -1010,7 +1017,7 @@ pub(crate) mod tests {
     /// of the earlier misses rather than answering the later's outcome.
     #[test]
     fn value_cache_confirms_the_identity_its_hash_finds() {
-        let values = Values::new(16 << 20);
+        let values = Values::new(16 << 20, crate::SeedableRandomState::fixed());
         let block = [9; 32];
         let hash = values.hashed(&Identity { block: &block, child: None, key: b"first" }).hash;
         let first =

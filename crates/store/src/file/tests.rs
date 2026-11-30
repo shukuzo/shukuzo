@@ -440,6 +440,7 @@ fn descriptor_cache_bounds_idle_files_without_restricting_active_reads() {
         Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: limit },
         },

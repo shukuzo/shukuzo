@@ -140,9 +140,11 @@ impl Bound {
         self,
         first_request: Duration,
         serving: Arc<Semaphore>,
+        hasher: shukuzo_store::SeedableRandomState,
     ) -> Result<(), BoxError> {
         let scrape = Arc::new(Scrape::new(self.registry, serving));
-        let sockets = crate::sockets::Sockets::new(MAX_CONNECTIONS, MAX_CONNECTIONS, first_request);
+        let sockets =
+            crate::sockets::Sockets::new(MAX_CONNECTIONS, MAX_CONNECTIONS, first_request, hasher);
         let (sender, mut receiver) = mpsc::channel(TASKS);
         let mut server = hyper_util::server::conn::auto::Builder::new(Executor(sender));
         let _ = server.http1().timer(TokioTimer::new()).header_read_timeout(first_request);

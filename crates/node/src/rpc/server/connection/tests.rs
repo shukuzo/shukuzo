@@ -61,7 +61,10 @@ fn connection(
     peer: SocketAddr,
     timeout: Duration,
 ) -> (Connection, watch::Sender<bool>) {
-    let endpoint = endpoint(stream.local_addr().unwrap().port(), Sockets::new(1, 1, timeout));
+    let endpoint = endpoint(
+        stream.local_addr().unwrap().port(),
+        Sockets::new(1, 1, timeout, shukuzo_store::SeedableRandomState::fixed()),
+    );
     let socket = endpoint.sockets.admit(&peer.ip()).unwrap();
     let (stop, stopping) = watch::channel(false);
     (
@@ -137,7 +140,10 @@ async fn refused_worker_handoff_returns_the_open_count() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let client = TcpStream::connect(address).await.unwrap();
-    let endpoint = endpoint(address.port(), Sockets::new(1, 1, FIRST_REQUEST));
+    let endpoint = endpoint(
+        address.port(),
+        Sockets::new(1, 1, FIRST_REQUEST, shukuzo_store::SeedableRandomState::fixed()),
+    );
     let methods = Arc::new(Methods::from(RpcModule::new(())));
     let (_stop, stopping) = watch::channel(false);
     let (sender, receiver) = tokio::sync::mpsc::channel(1);

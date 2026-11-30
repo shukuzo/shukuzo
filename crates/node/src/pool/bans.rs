@@ -1,19 +1,18 @@
-use core::hash::BuildHasherDefault;
 use core::time::Duration;
 use std::collections::HashMap;
-use std::hash::DefaultHasher;
 use std::sync::Arc;
 use std::time::Instant;
 
 use sc_transaction_pool_api::error::Error;
 use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_store::SeedableRandomState;
 use sp_core::H256;
 
 // reason: doubling requested rows covers spare buckets, control bytes and alignment.
 const ENTRY_BYTES: usize = 2 * size_of::<(H256, Instant)>() + 4 * size_of::<usize>();
 
 pub(crate) struct Bans {
-    since: HashMap<H256, Instant, BuildHasherDefault<DefaultHasher>>,
+    since: HashMap<H256, Instant, SeedableRandomState>,
     duration: Duration,
     expected: usize,
     budget: Arc<Budget>,
@@ -25,12 +24,13 @@ impl Bans {
         expected: usize,
         duration: Duration,
         budget: Arc<Budget>,
+        hasher: SeedableRandomState,
     ) -> Result<Self, crate::pool::PoolError> {
         let Some(_) = expected.checked_mul(2) else {
             return Err(crate::pool::PoolError::LimitOverflow);
         };
         let charge = budget.charge(size_of::<Self>())?;
-        let since = HashMap::with_hasher(BuildHasherDefault::new());
+        let since = HashMap::with_hasher(hasher);
         Ok(Self { since, duration, expected, budget, charge })
     }
 
@@ -39,7 +39,9 @@ impl Bans {
     }
 
     pub(crate) fn duplicate(&self) -> Result<Self, Error> {
-        let Ok(mut copy) = Self::new(self.expected, self.duration, Arc::clone(&self.budget)) else {
+        let Ok(mut copy) =
+            Self::new(self.expected, self.duration, Arc::clone(&self.budget), *self.since.hasher())
+        else {
             return Err(Error::ImmediatelyDropped);
         };
         copy.reserve(self.since.len())?;

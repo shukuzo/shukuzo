@@ -367,6 +367,7 @@ fn subscription_server(
         Arc::clone(&node.pool),
         2,
         crate::sockets::FIRST_REQUEST,
+        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap()
 }

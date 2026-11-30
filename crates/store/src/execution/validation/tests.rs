@@ -310,6 +310,7 @@ fn a_range_the_fold_has_not_passed_waits_whole() {
         Vec::new(),
         None,
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,

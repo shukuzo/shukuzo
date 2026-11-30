@@ -1241,8 +1241,14 @@ fn reopen_refuses_drained_above_the_finalized_head() {
             directory.path(),
             chain,
             Vec::new(),
-            crate::store::tests::pools(),
-            crate::Budgets { cache_bytes: 64 << 20, open_files: crate::store::tests::OPEN_FILES },
+            crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
+                pools: crate::store::tests::pools(),
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::OPEN_FILES,
+                },
+            },
         );
         if accepted {
             let store = reopened.unwrap();
@@ -1630,6 +1636,7 @@ fn merkle_replacement_preserves_one_block_predecessor() {
                             vec![(b"a".to_vec(), Some(values[index].to_vec()))],
                             Vec::new(),
                             StateVersion::V1,
+                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,
@@ -1923,6 +1930,7 @@ fn gap_body_closing_preserves_pending_bootstrap_snapshot() {
         Vec::new(),
         None,
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -2111,12 +2119,18 @@ fn head_closing_packs_entries_by_kind() {
         directory.path(),
         chain,
         Vec::new(),
-        crate::Pools {
-            state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-            closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-            sync: crate::sync::testing::observed,
+        crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
+            pools: crate::Pools {
+                state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                sync: crate::sync::testing::observed,
+            },
+            budgets: crate::Budgets {
+                cache_bytes: 64 << 20,
+                open_files: crate::store::tests::OPEN_FILES,
+            },
         },
-        crate::Budgets { cache_bytes: 64 << 20, open_files: crate::store::tests::OPEN_FILES },
     )
     .unwrap();
     points(&store);
@@ -3037,6 +3051,7 @@ fn historical_values_survive_two_file_ranges() {
                             changes,
                             Vec::new(),
                             StateVersion::V1,
+                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V0,
@@ -3272,8 +3287,15 @@ fn closing_merge(sources: u32) -> (usize, u64) {
         directory.path(),
         chain.chain(),
         Vec::new(),
-        crate::Pools { state: pool(), closing: pool(), sync: crate::sync::testing::observed },
-        crate::Budgets { cache_bytes: 0, open_files: crate::store::tests::OPEN_FILES },
+        crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
+            pools: crate::Pools {
+                state: pool(),
+                closing: pool(),
+                sync: crate::sync::testing::observed,
+            },
+            budgets: crate::Budgets { cache_bytes: 0, open_files: crate::store::tests::OPEN_FILES },
+        },
     )
     .unwrap();
     let state = store.state().unwrap();

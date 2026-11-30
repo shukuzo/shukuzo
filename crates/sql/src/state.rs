@@ -6,7 +6,7 @@ use arrow::array::{
     ArrayBuilder as _, ArrayRef, BinaryBuilder, FixedSizeBinaryArray, RecordBatch, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use core::hash::{BuildHasher, BuildHasherDefault, Hash};
+use core::hash::{BuildHasher, Hash};
 use core::ops::{Bound, RangeInclusive};
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{Session, TableProvider};
@@ -31,12 +31,12 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt as _;
 use shukuzo_core::merkle::{Entry, Key};
+use shukuzo_store::SeedableRandomState;
 use shukuzo_store::import::History;
 use sp_core::H256;
 use sp_core::storage::ChildInfo;
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::DefaultHasher;
 use std::sync::Arc;
 
 mod batches;
@@ -62,6 +62,7 @@ pub(crate) fn table(
     let (entries, allocation) = entries(statement, &history, &blocks)?;
     let selection = Arc::new(allocation.new_empty());
     let source = StateTable {
+        hasher: *statement.tables.store.hasher(),
         prefix: Arc::from([]),
         child: Arc::from([]),
         until: u32::MAX,
@@ -95,6 +96,7 @@ pub(crate) fn diff(
     let (entries, allocation) = entries(statement, &history, &blocks)?;
     let selection = Arc::new(allocation.new_empty());
     let source = StateTable {
+        hasher: *statement.tables.store.hasher(),
         prefix: Arc::from([]),
         child: Arc::from([]),
         until: u32::MAX,
@@ -167,6 +169,7 @@ fn view(
 /// value; the working set is one entry's state rather than its history or every entry's.
 #[derive(Clone)]
 struct StateTable {
+    hasher: SeedableRandomState,
     prefix: Arc<[u8]>,
     child: Arc<[Span<Arc<[u8]>>]>,
     until: u32,
@@ -244,6 +247,7 @@ impl TableProvider for StateTable {
             ),
         );
         let source = Self {
+            hasher: self.hasher,
             prefix: Arc::from(prefix),
             child: Arc::from(child),
             until: if matches!(self.output, Output::Intervals(_)) {
@@ -579,7 +583,7 @@ fn reserve<K: Eq + Hash, V, S: BuildHasher>(
 
 /// Each key's latest row while an entry is folded.
 struct Keys {
-    latest: HashMap<Arc<[u8]>, Latest, BuildHasherDefault<DefaultHasher>>,
+    latest: HashMap<Arc<[u8]>, Latest, SeedableRandomState>,
     absent: Vec<u32>,
 }
 

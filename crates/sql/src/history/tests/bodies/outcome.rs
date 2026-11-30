@@ -224,7 +224,7 @@ async fn refusal(session: &Session, sql: &str, fragments: &[&str]) {
 }
 
 #[tokio::test]
-async fn outcome_columns_match_application_phase_and_preserve_the_typed_error() {
+async fn columns_match_application_phase_and_preserve_the_typed_error() {
     let denied = LedgerError::Denied.encode()[0];
     let data = records(vec![
         failed(2, Dispatch::BadOrigin),
@@ -339,7 +339,7 @@ async fn dispatch_error_uses_the_executing_declaration() {
 }
 
 #[tokio::test]
-async fn outcome_and_fee_each_validate_their_own_events() {
+async fn status_and_fee_each_validate_their_own_events() {
     let data = records(vec![passed(0), passed(0), fee(0, 7, 0)]);
     let (_directory, mut session) =
         open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(data), 1).await;
@@ -493,7 +493,7 @@ async fn outcomes_and_events_refuse_an_unwrapped_event() {
 }
 
 #[test]
-fn outcome_reservations_share_the_stream_ledger() {
+fn reservations_share_the_stream_ledger() {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
@@ -517,7 +517,7 @@ fn outcome_reservations_share_the_stream_ledger() {
 }
 
 #[tokio::test]
-async fn outcome_reads_one_event_record_across_body_batches() {
+async fn reads_one_event_record_across_body_batches() {
     let data = records(vec![passed(0), fee(0, 7, 0), passed(1), passed(2)]);
     let (_directory, mut session) =
         open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(data), 3).await;

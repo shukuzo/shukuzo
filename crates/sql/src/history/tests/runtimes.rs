@@ -150,6 +150,7 @@ fn setup_keeping_blocks_per_file(
         Vec::new(),
         Some(pruning),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: tests::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: 64 << 20,
@@ -190,6 +191,7 @@ fn setup_keeping_blocks_per_file(
                         Vec::new(),
                         Vec::new(),
                         StateVersion::V1,
+                        shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                     ),
                     body: history::empty_body(),
                     version: version.extrinsics_root_state_version(),
@@ -216,7 +218,13 @@ pub(crate) fn append(
         let _import = store.import_lock().write();
         store.commit(
             shukuzo_store::Candidate {
-                changes: Unfinalized::new(header.clone(), writes, Vec::new(), StateVersion::V1),
+                changes: Unfinalized::new(
+                    header.clone(),
+                    writes,
+                    Vec::new(),
+                    StateVersion::V1,
+                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
+                ),
                 body: history::empty_body(),
                 version: StateVersion::V1,
             },

@@ -9,7 +9,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 use std::collections::BTreeSet;
 
-pub(crate) fn projected_demand(arguments: &mut Arguments<'_>, query: &Query) {
+pub(crate) fn propagate(arguments: &mut Arguments<'_>, query: &Query) {
     let SetExpr::Select(select) = query.body.as_ref() else { return };
     if !select_sources(select).any(|source| {
         matches!(
@@ -64,7 +64,7 @@ fn apply_projected(
         if copies != 1 || exposed_without_alias(inner, source) {
             continue;
         }
-        let Some(paths) = member_demand(outer, name, alias.name.value.as_str()) else { continue };
+        let Some(paths) = members(outer, name, alias.name.value.as_str()) else { continue };
         if used.remove(source) {
             used.extend(paths.into_iter().map(|path| source.iter().chain(path).cloned().collect()));
         }
@@ -113,7 +113,7 @@ fn exposed_without_alias(select: &Select, source: &[String]) -> bool {
     false
 }
 
-fn member_demand<'query>(
+fn members<'query>(
     outer: &'query BTreeSet<Vec<String>>,
     column: &str,
     relation: &str,

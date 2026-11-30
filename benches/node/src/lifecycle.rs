@@ -80,6 +80,7 @@ pub(crate) fn run() {
             Vec::new(),
             Some(Pruning::default()),
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: pools.clone(),
                 budgets: shukuzo_store::Budgets {
                     cache_bytes: service::CACHE_BYTES,
@@ -123,6 +124,9 @@ pub(crate) fn run() {
                                 Vec::new(),
                                 Vec::new(),
                                 StateVersion::V1,
+                                shukuzo_store::Parents::seeded(
+                                    shukuzo_store::SeedableRandomState::fixed(),
+                                ),
                             ),
                             body: history::empty_body(),
                             version: StateVersion::V1,
@@ -326,7 +330,7 @@ fn open(mut prepared: Prepared, document: &[u8], pools: &shukuzo_store::Pools) -
         &prepared.config,
         chain,
         shukuzo_store::pruning::Request::from(&Pruning::default()),
-        pools.clone(),
+        service::resources(pools.clone(), shukuzo_store::SeedableRandomState::fixed()),
         &crate::RANDOMNESS,
     )
     .unwrap();

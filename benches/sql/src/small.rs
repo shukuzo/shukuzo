@@ -56,6 +56,7 @@ pub(crate) fn open(chain: Request) -> (Scratch, Arc<Store>) {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: pool(),
                 closing: pool(),

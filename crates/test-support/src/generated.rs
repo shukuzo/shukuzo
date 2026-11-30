@@ -360,7 +360,7 @@ pub fn storage(
 /// each a `$candidate` whose changes `$unfinalized` builds.
 #[macro_export]
 macro_rules! commit_history {
-    ($store:expr, $headers:expr, $justifications:expr, $rows:expr, $transitions:expr, $unfinalized:path, $candidate:path) => {{
+    ($store:expr, $headers:expr, $justifications:expr, $rows:expr, $transitions:expr, $unfinalized:expr, $candidate:path) => {{
         let headers = $headers;
         let justifications = $justifications;
         let mut authority = $store.authority_set();
@@ -394,7 +394,7 @@ macro_rules! commit_history {
             $store
                 .commit(
                     Candidate {
-                        changes: $unfinalized((*header).clone(), main, children, version),
+                        changes: ($unfinalized)((*header).clone(), main, children, version),
                         body: $crate::history::empty_body(),
                         version,
                     },

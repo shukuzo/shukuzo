@@ -156,7 +156,7 @@ impl Node {
             &config,
             chain,
             shukuzo_store::pruning::Request::default(),
-            crate::tests::pools(),
+            service::resources(crate::tests::pools(), shukuzo_store::SeedableRandomState::fixed()),
             &crate::tests::RANDOMNESS,
         )
         .unwrap();
@@ -176,7 +176,7 @@ impl Node {
 
     pub(crate) fn queue(&self) -> Queue {
         let spawn: Arc<dyn SpawnNamed> = Arc::new(self.partial.task_manager.spawn_handle());
-        Queue::new(spawn, 1024).unwrap()
+        Queue::new(spawn, 1024, shukuzo_store::SeedableRandomState::fixed()).unwrap()
     }
 
     pub(crate) async fn died(&mut self) -> String {
@@ -879,7 +879,7 @@ async fn validation_capacity_and_queue_shutdown_preserve_running_owners() {
 async fn configured_input_bytes_refuse_work_before_validation_admission() {
     let node = Node::new();
     let spawn: Arc<dyn SpawnNamed> = Arc::new(node.partial.task_manager.spawn_handle());
-    let queue = Queue::new(spawn, 0).unwrap();
+    let queue = Queue::new(spawn, 0, shukuzo_store::SeedableRandomState::fixed()).unwrap();
     let transaction = transaction(development::extrinsic(37));
     let at = node.at(node.partial.parts.client.info().best_hash);
     assert!(matches!(

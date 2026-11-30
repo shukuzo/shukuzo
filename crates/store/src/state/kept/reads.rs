@@ -134,6 +134,7 @@ pub(crate) mod tests {
             Vec::new(),
             None,
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
                 budgets: crate::Budgets {
                     cache_bytes: 256 << 20,
@@ -164,6 +165,7 @@ pub(crate) mod tests {
                             delta,
                             Vec::new(),
                             StateVersion::V1,
+                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,

@@ -162,6 +162,7 @@ fn build(
                         changes,
                         Vec::new(),
                         StateVersion::V1,
+                        shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                     ),
                     body: body.clone(),
                     version: StateVersion::V1,

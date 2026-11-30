@@ -14,6 +14,7 @@ use datafusion::logical_expr::{
 };
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::schema::{OuterEnum, Schema};
+use shukuzo_store::SeedableRandomState;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -50,7 +51,7 @@ struct OutputKey {
 struct Scope {
     inputs: Vec<Input>,
     owners: crate::tables::FieldOwners,
-    outputs: parking_lot::Mutex<HashMap<OutputKey, Arc<aligned::Payload>>>,
+    outputs: parking_lot::Mutex<HashMap<OutputKey, Arc<aligned::Payload>, SeedableRandomState>>,
 }
 
 /// The `variant` function and the declarations participating in its statement.
@@ -61,7 +62,7 @@ pub(crate) struct Variant {
     lookup: Arc<dyn Fn([u8; IDENTITY_LEN]) -> Result<Schema> + Send + Sync>,
     pool: Arc<dyn MemoryPool>,
     /// Each identity's selection of one variant, `None` where its metadata declares no such pair.
-    selections: parking_lot::Mutex<HashMap<Key, Option<Arc<Selection>>>>,
+    selections: parking_lot::Mutex<HashMap<Key, Option<Arc<Selection>>, SeedableRandomState>>,
     /// The count of decodes that `invoke_with_args` runs.
     #[expect(
         clippy::disallowed_types,
@@ -136,6 +137,7 @@ impl Variant {
     pub(crate) fn new(
         lookup: Arc<dyn Fn([u8; IDENTITY_LEN]) -> Result<Schema> + Send + Sync>,
         pool: Arc<dyn MemoryPool>,
+        hasher: SeedableRandomState,
     ) -> Self {
         #[expect(
             clippy::disallowed_types,
@@ -148,18 +150,23 @@ impl Variant {
             scope: Scope {
                 inputs: Vec::new(),
                 owners: crate::tables::FieldOwners::default(),
-                outputs: parking_lot::Mutex::default(),
+                outputs: parking_lot::Mutex::new(HashMap::with_hasher(hasher)),
             },
             lookup,
             pool,
-            selections: parking_lot::Mutex::default(),
+            selections: parking_lot::Mutex::new(HashMap::with_hasher(hasher)),
             decodes,
         }
     }
 
     pub(crate) fn scope(&mut self, inputs: Vec<Input>, owners: crate::tables::FieldOwners) {
         self.signature = Signature::any(4, Volatility::Immutable);
-        self.scope = Scope { inputs, owners, outputs: parking_lot::Mutex::default() };
+        let hasher = *self.scope.outputs.get_mut().hasher();
+        self.scope = Scope {
+            inputs,
+            owners,
+            outputs: parking_lot::Mutex::new(HashMap::with_hasher(hasher)),
+        };
     }
 
     fn aligned(&self, input: usize, named: &Named<'_>) -> Result<Arc<aligned::Payload>> {

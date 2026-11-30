@@ -49,6 +49,7 @@
 //!             sync: shukuzo_store::sync::issue,
 //!         },
 //!         budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20, open_files: 64 },
+//!         hasher: shukuzo_store::SeedableRandomState::fixed(),
 //!     },
 //!     None,
 //!     &shukuzo_store::Randomness { identity: [7; 32] },
@@ -146,6 +147,7 @@ pub use crate::store::{
     SEGMENT_BLOCKS, Staged, Store,
 };
 pub use crate::unfinalized::{Parents, UNFINALIZED_BLOCKS, Unfinalized};
+pub use foldhash::quality::SeedableRandomState;
 
 /// Verification of SDK storage proofs at finalized states.
 pub mod verify;

@@ -315,6 +315,7 @@ fn history_from_headers(
         Vec::new(),
         Some(pruning),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -488,6 +489,7 @@ fn commit_body(
                         changes,
                         Vec::new(),
                         StateVersion::V1,
+                        shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                     ),
                     body: extrinsics.encode(),
                     version,
@@ -512,6 +514,7 @@ fn open(path: &Path, document: &[u8], pruning: Option<Pruning>) -> Arc<Store> {
         Vec::new(),
         pruning,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -954,6 +957,7 @@ fn materialized_changes_require_their_parent() {
             vec![(b"b".to_vec(), Some(vec![2]))],
             Vec::new(),
             StateVersion::V1,
+            shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
         );
         let result = store.commit(
             shukuzo_store::Candidate {
@@ -977,6 +981,7 @@ fn materialized_changes_require_their_parent() {
         vec![(b"a".to_vec(), None), (b"b".to_vec(), Some(vec![2]))],
         Vec::new(),
         StateVersion::V1,
+        shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
     );
     assert_eq!(parent.storage(b"a").unwrap(), None);
     let _ = store
@@ -2678,6 +2683,7 @@ fn code_pruning_is_required() {
         Vec::new(),
         None,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),

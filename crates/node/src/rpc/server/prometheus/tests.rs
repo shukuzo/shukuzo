@@ -55,7 +55,12 @@ async fn admitted_requests_keep_input_wait_disarmed() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (io, peer) = listener.accept().await.unwrap();
-    let sockets = crate::sockets::Sockets::new(1, 1, crate::sockets::FIRST_REQUEST);
+    let sockets = crate::sockets::Sockets::new(
+        1,
+        1,
+        crate::sockets::FIRST_REQUEST,
+        shukuzo_store::SeedableRandomState::fixed(),
+    );
     let progress = Arc::new(Progress::default());
     let active = progress.request(http::Version::HTTP_11);
     let mut socket = Socket {

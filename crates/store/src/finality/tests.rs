@@ -278,6 +278,7 @@ pub(crate) fn open(
             blocks: Some(NonZeroU32::new(1).unwrap()),
         }),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -443,8 +444,13 @@ pub(crate) fn bootstrap(store: &Store, states: &[Finalized], index: usize) {
 
 pub(crate) fn append(store: &Store, states: &[Finalized]) {
     for finalized in states {
-        let block =
-            Unfinalized::new(finalized.header().clone(), Vec::new(), Vec::new(), StateVersion::V1);
+        let block = Unfinalized::new(
+            finalized.header().clone(),
+            Vec::new(),
+            Vec::new(),
+            StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+        );
         let _ = {
             let _closing = store.import_lock().upgradable_read();
             store.close()
@@ -600,6 +606,7 @@ fn authority_set_persists_across_open() {
             Vec::new(),
             None,
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -1108,6 +1115,7 @@ fn authority_resume_is_bound_to_its_header() {
         Vec::new(),
         None,
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -1220,6 +1228,7 @@ fn backfill_restores_its_lowest_authenticated_row() {
             Vec::new(),
             None,
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -1943,6 +1952,7 @@ fn warp_before_checkpoint_preserves_live_checkpoint_check() {
         Vec::new(),
         None,
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),

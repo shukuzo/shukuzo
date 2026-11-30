@@ -1128,7 +1128,13 @@ impl Store {
         let state = match (changes, parent) {
             (Some((main, child)), Some(parent)) => {
                 let (version, extrinsics) = parent.execution_version()?;
-                let unfinalized = Unfinalized::new(header.clone(), main, child, version);
+                let unfinalized = Unfinalized::new(
+                    header.clone(),
+                    main,
+                    child,
+                    version,
+                    crate::Parents::seeded(*self.hasher()),
+                );
                 let prepared = self.core.prepared.lock().take_if(|(prepared, handoff)| {
                     *prepared == hash
                         && matches!(
@@ -1181,7 +1187,11 @@ impl Store {
         let ordered = orders.iter()?.map(|row| reload_row(&tables, appended, row));
         let rows = ordered;
         let best = read.open_table(BEST)?.get(())?.map(|best| best.value());
-        let mut tree = Tree::new(crate::unfinalized::leaves(read)?, best.map(H256::from).as_ref());
+        let mut tree = Tree::new(
+            crate::unfinalized::leaves(read)?,
+            best.map(H256::from).as_ref(),
+            *self.hasher(),
+        );
         tree.share_lowest(Arc::clone(&self.lowest_pin));
         // reason: validation loads the pin floor with Acquire; the Release store pairs with those
         // loads, and the floor is the only value the readers take from this reset.
@@ -1487,7 +1497,8 @@ impl Store {
                 let Some(target) = authorities.head().cloned() else {
                     return Err(StoreError::InvalidBlock { hash: *hash });
                 };
-                let verified = AuthoritySet::from_warp(&self.chain().authority_set(), authorities);
+                let policy = self.chain().authority_set().with_hasher(*self.hasher());
+                let verified = AuthoritySet::from_warp(&policy, authorities);
                 Ok(VerifiedImport { kept, target, authorities: verified, change: None })
             }
             None => {
@@ -3143,21 +3154,27 @@ pub(crate) mod tests {
                 self.chain(),
                 Vec::new(),
                 Some(pruning),
-                crate::Resources {
-                    pools: crate::Pools {
-                        state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                        closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                        sync: crate::sync::testing::observed,
-                    },
-                    budgets: crate::Budgets {
-                        cache_bytes,
-                        open_files: crate::store::tests::OPEN_FILES,
-                    },
-                },
+                Self::resources(cache_bytes, crate::SeedableRandomState::fixed()),
                 None,
                 &crate::testing::RANDOMNESS,
             )
             .unwrap()
+        }
+
+        fn resources(cache_bytes: u64, hasher: crate::SeedableRandomState) -> crate::Resources {
+            crate::Resources {
+                hasher,
+                pools: crate::store::tests::pools(),
+                budgets: crate::Budgets {
+                    cache_bytes,
+                    open_files: crate::store::tests::OPEN_FILES,
+                },
+            }
+        }
+
+        fn reopen_seeded(&self, path: &Path, hasher: crate::SeedableRandomState) -> Arc<Store> {
+            Store::open_existing(path, self.chain(), Vec::new(), Self::resources(64 << 20, hasher))
+                .unwrap()
         }
 
         pub(crate) fn bootstrap(&self, store: &Arc<Store>) {
@@ -3239,6 +3256,7 @@ pub(crate) mod tests {
                                     Vec::new(),
                                     Vec::new(),
                                     StateVersion::V1,
+                                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                                 ),
                                 body: shukuzo_test_support::history::empty_body(),
                                 version: StateVersion::V0,
@@ -3413,6 +3431,72 @@ pub(crate) mod tests {
         assert_eq!(store.boundary().unwrap(), Some(point..=point));
         assert_eq!(store.close().unwrap(), Some(point..=point));
         assert_eq!(store.boundary().unwrap(), Some(point + 1..=point + 1));
+    }
+
+    fn value_shards(store: &Store, block: &[u8; 32]) -> Vec<usize> {
+        (0..64_u32)
+            .map(|key| {
+                let key = key.to_le_bytes();
+                store.core.values.shard_for(&crate::cache::Identity::new(block, None, &key))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stores_reopened_with_the_same_state_choose_the_same_value_shards() {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let block = chain.headers[0].hash().0;
+        drop(chain.open(directory.path(), None));
+        let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
+        let first = value_shards(&store, &block);
+        drop(store);
+        let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
+        assert_eq!(value_shards(&store, &block), first);
+    }
+
+    #[test]
+    fn stores_opened_with_different_states_can_choose_different_shards() {
+        let chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let block = chain.headers[0].hash().0;
+        drop(chain.open(directory.path(), None));
+        let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
+        let first = value_shards(&store, &block);
+        drop(store);
+        let hasher = crate::SeedableRandomState::with_seed(7, foldhash::SharedSeed::global_fixed());
+        let store = chain.reopen_seeded(directory.path(), hasher);
+        assert_ne!(value_shards(&store, &block), first);
+    }
+
+    #[test]
+    fn stores_reopened_with_the_same_state_repeat_read_allocations() {
+        let rows: StorageCollection = (0..256_u32)
+            .map(|index| {
+                (
+                    [&[0x41; 32][..], &index.to_be_bytes()].concat(),
+                    Some(vec![7; (index % 31 + 4) as usize]),
+                )
+            })
+            .collect();
+        let chain = Signed::bootstrapped(vec![(None, rows.clone())]);
+        let directory = shukuzo_test_utils::directory::scratch();
+        let block = chain.headers[0].hash();
+        let read = |store: &Store| {
+            let ((), counts) = shukuzo_test_utils::allocations::counted(|| {
+                for (key, expected) in &rows {
+                    assert_eq!(store.value(&block, key).unwrap().as_ref(), expected.as_ref());
+                }
+            });
+            counts
+        };
+        drop(chain.open(directory.path(), None));
+        let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
+        let first = read(&store);
+        drop(store);
+        let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
+        let reopened = read(&store);
+        assert_eq!((reopened.allocations, reopened.bytes), (first.allocations, first.bytes));
     }
 
     /// A below-head open state uses the same flat point-read route as the head without deriving
@@ -3626,6 +3710,7 @@ pub(crate) mod tests {
             Vec::new(),
             Some(Pruning::default()),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -3756,6 +3841,7 @@ pub(crate) mod tests {
             Vec::new(),
             Some(Pruning::default()),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
                 budgets: crate::Budgets {
                     cache_bytes: 64 << 20,
@@ -3997,12 +4083,18 @@ pub(crate) mod tests {
             directory.path(),
             chain.chain(),
             Vec::new(),
-            crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+            crate::Resources {
+                pools: crate::Pools {
+                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                    sync: crate::sync::testing::observed,
+                },
+                budgets: crate::Budgets {
+                    cache_bytes,
+                    open_files: crate::store::tests::OPEN_FILES,
+                },
+                hasher: crate::SeedableRandomState::fixed(),
             },
-            crate::Budgets { cache_bytes, open_files: crate::store::tests::OPEN_FILES },
         )
         .unwrap()
     }
@@ -4417,12 +4509,18 @@ pub(crate) mod tests {
             directory.path(),
             chain.chain(),
             Vec::new(),
-            crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+            crate::Resources {
+                pools: crate::Pools {
+                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                    sync: crate::sync::testing::observed,
+                },
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::OPEN_FILES,
+                },
+                hasher: crate::SeedableRandomState::fixed(),
             },
-            crate::Budgets { cache_bytes: 64 << 20, open_files: crate::store::tests::OPEN_FILES },
         ) else {
             panic!("a damaged held commitment reopened")
         };
@@ -4496,14 +4594,21 @@ pub(crate) mod tests {
                     directory.path(),
                     chain.chain(),
                     Vec::new(),
-                    crate::Pools {
-                        state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                        closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                        sync: crate::sync::testing::observed,
-                    },
-                    crate::Budgets {
-                        cache_bytes: 64 << 20,
-                        open_files: crate::store::tests::OPEN_FILES,
+                    crate::Resources {
+                        pools: crate::Pools {
+                            state: Arc::new(
+                                ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                            ),
+                            closing: Arc::new(
+                                ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                            ),
+                            sync: crate::sync::testing::observed,
+                        },
+                        budgets: crate::Budgets {
+                            cache_bytes: 64 << 20,
+                            open_files: crate::store::tests::OPEN_FILES,
+                        },
+                        hasher: crate::SeedableRandomState::fixed(),
                     },
                 ) else {
                     panic!("a damaged finalized commitment at {damaged_at} reopened")
@@ -4613,12 +4718,18 @@ pub(crate) mod tests {
             directory.path(),
             chain.chain(),
             Vec::new(),
-            crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+            crate::Resources {
+                pools: crate::Pools {
+                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                    sync: crate::sync::testing::observed,
+                },
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::OPEN_FILES,
+                },
+                hasher: crate::SeedableRandomState::fixed(),
             },
-            crate::Budgets { cache_bytes: 64 << 20, open_files: crate::store::tests::OPEN_FILES },
         ) else {
             panic!("an open over altered merkle values succeeded");
         };
@@ -4783,12 +4894,18 @@ pub(crate) mod tests {
             directory.path(),
             chain.chain(),
             Vec::new(),
-            crate::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+            crate::Resources {
+                pools: crate::Pools {
+                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                    sync: crate::sync::testing::observed,
+                },
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::OPEN_FILES,
+                },
+                hasher: crate::SeedableRandomState::fixed(),
             },
-            crate::Budgets { cache_bytes: 64 << 20, open_files: crate::store::tests::OPEN_FILES },
         )
         .unwrap();
         check_versions(&store);
@@ -6409,6 +6526,7 @@ pub(crate) mod tests {
                 Vec::new(),
                 None,
                 crate::Resources {
+                    hasher: crate::SeedableRandomState::fixed(),
                     pools: crate::Pools {
                         state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                         closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -6545,7 +6663,13 @@ pub(crate) mod tests {
             Backend::state_at(&*store, header.parent_hash, TrieCacheContext::Untrusted).unwrap();
         let held = Materialized::new(
             &parent,
-            Unfinalized::new(header.clone(), changes, Vec::new(), StateVersion::V1),
+            Unfinalized::new(
+                header.clone(),
+                changes,
+                Vec::new(),
+                StateVersion::V1,
+                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+            ),
         )
         .unwrap();
         drop(parent);
@@ -6653,7 +6777,13 @@ pub(crate) mod tests {
             .advance(core::slice::from_ref(&header), Some(&chain.justify(&header)))
             .unwrap()
             .unwrap();
-        let block = Unfinalized::new(header.clone(), changes, Vec::new(), StateVersion::V1);
+        let block = Unfinalized::new(
+            header.clone(),
+            changes,
+            Vec::new(),
+            StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+        );
         let encoded = body.encode();
         let (result, counts) = crate::tests::allocations_of_each(sizes, || {
             let _import = store.import_lock().write();
@@ -6688,7 +6818,13 @@ pub(crate) mod tests {
                     .unwrap();
             let held = Materialized::new(
                 &parent,
-                Unfinalized::new(header.clone(), changes.clone(), Vec::new(), StateVersion::V1),
+                Unfinalized::new(
+                    header.clone(),
+                    changes.clone(),
+                    Vec::new(),
+                    StateVersion::V1,
+                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+                ),
             )
             .unwrap();
             // reason: a held block is its changes' one exact-size buffer, which every import of

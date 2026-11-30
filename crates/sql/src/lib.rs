@@ -43,7 +43,7 @@
 //!     chain,
 //!     Vec::new(),
 //!     None,
-//!     shukuzo_store::Resources { pools, budgets },
+//!     shukuzo_store::Resources { hasher: shukuzo_store::SeedableRandomState::fixed(), pools, budgets },
 //!     None,
 //!     &RANDOMNESS,
 //! )?;

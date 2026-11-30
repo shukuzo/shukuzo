@@ -72,6 +72,7 @@ pub(crate) fn closing_store_over(
         Vec::new(),
         None,
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools,
             budgets: shukuzo_store::Budgets {
                 cache_bytes: crate::service::CACHE_BYTES,
@@ -119,6 +120,7 @@ pub(crate) fn closing_commit(
                     Vec::new(),
                     Vec::new(),
                     sp_storage::StateVersion::V1,
+                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                 ),
                 body: shukuzo_test_support::history::empty_body(),
                 version: sp_storage::StateVersion::V1,

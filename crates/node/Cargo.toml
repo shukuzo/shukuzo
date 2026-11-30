@@ -106,7 +106,6 @@ rlp.workspace = true
 prost-sdk.workspace = true
 frame-decode.workspace = true
 
-foldhash = { workspace = true, features = ["std"] }
 hash-db.workspace = true
 trie-db.workspace = true
 sp-trie.workspace = true

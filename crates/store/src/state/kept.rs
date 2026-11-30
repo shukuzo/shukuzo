@@ -2574,7 +2574,8 @@ pub(crate) mod tests {
         finalize(&store, &chain, &headers[1..]);
         let block = &headers[1];
         let mut captured = state(&store, block.number);
-        captured.trie.backend_storage_mut().cache = Arc::new(crate::nodes::SharedCache::new(0));
+        captured.trie.backend_storage_mut().cache =
+            Arc::new(crate::nodes::SharedCache::new(0, crate::SeedableRandomState::fixed()));
         let expected = state(&store, block.number).closest_merkle_value(&key(1)).unwrap();
         assert!(expected.is_some());
         crate::store::tests::drain(&store);
@@ -3452,6 +3453,7 @@ pub(crate) mod tests {
             Vec::new(),
             Some(crate::pruning::Pruning::default()),
             crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::Pools {
                     state: Arc::new(
                         rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),

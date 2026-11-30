@@ -107,7 +107,10 @@ impl JournalFile {
 impl NonCanonicalOverlay {
     /// An index that never spills, for tests that build held blocks without a store.
     pub(crate) fn unbounded() -> Self {
-        Self::new(std::path::PathBuf::new(), Arc::new(SharedCache::new(u64::MAX)))
+        Self::new(
+            std::path::PathBuf::new(),
+            Arc::new(SharedCache::new(u64::MAX, crate::SeedableRandomState::fixed())),
+        )
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -185,7 +188,8 @@ impl BlockOverlay {
 impl BlockTrie<FlatStorage> {
     /// This state with a node cache that holds nothing, so every node read reaches the store.
     pub(crate) fn uncached(mut self) -> Self {
-        self.trie.backend_storage_mut().cache = Arc::new(SharedCache::new(0));
+        self.trie.backend_storage_mut().cache =
+            Arc::new(SharedCache::new(0, crate::SeedableRandomState::fixed()));
         self
     }
 }
@@ -390,7 +394,13 @@ fn opening_a_held_state_hashes_no_header() {
     };
     let held = Materialized::new(
         &state,
-        Unfinalized::new(header.clone(), Vec::new(), Vec::new(), StateVersion::V1),
+        Unfinalized::new(
+            header.clone(),
+            Vec::new(),
+            Vec::new(),
+            StateVersion::V1,
+            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+        ),
     )
     .unwrap();
     let (opened, peak) = crate::tests::allocated(|| state.above(&[&held]));
@@ -442,6 +452,7 @@ fn held_overlay_cursors_match_sdk_across_finality() {
         Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
             budgets: crate::Budgets {
                 cache_bytes: 64 << 20,
@@ -531,6 +542,7 @@ fn held_overlay_cursors_match_sdk_across_finality() {
                     (other.storage_key().to_vec(), foreign.clone()),
                 ],
                 version,
+                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             ),
         )
         // reason: the keeper supplies the SDK-computed root for these exact changes.
@@ -1595,6 +1607,7 @@ fn sdk_iteration_survives_commit() {
                         changes.to_vec(),
                         vec![(child.storage_key().to_vec(), changes.to_vec())],
                         StateVersion::V1,
+                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: shukuzo_test_support::history::empty_body(),
                     version: StateVersion::V1,
@@ -1644,6 +1657,7 @@ fn sdk_iteration_survives_commit() {
                     changes.clone(),
                     vec![(child_key.storage_key().to_vec(), changes)],
                     StateVersion::V1,
+                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 ),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V1,
@@ -1902,6 +1916,7 @@ fn unfinalized_merge_matches_ext() {
                         .map(|(child, changes)| (child.unwrap().storage_key().to_vec(), changes))
                         .collect(),
                     StateVersion::V0,
+                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 ),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V0,
@@ -1982,6 +1997,7 @@ fn unfinalized_merge_matches_ext() {
                     expected.main_storage_changes,
                     expected.child_storage_changes,
                     version,
+                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 ),
             )
             .unwrap(),

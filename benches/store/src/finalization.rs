@@ -154,6 +154,7 @@ pub(crate) fn inputs_at(
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: generated::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: generated::CACHE_BYTES,
@@ -188,6 +189,7 @@ pub(crate) fn bootstrapped_with(inputs: &Inputs, pruning: Pruning) -> Held {
         Vec::new(),
         Some(pruning),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: generated::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: generated::CACHE_BYTES,
@@ -225,6 +227,7 @@ pub(crate) fn held(inputs: &Inputs, blocks: usize) -> Held {
                 changes.clone(),
                 Vec::new(),
                 StateVersion::V1,
+                shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
             );
             held.store
                 .stage(

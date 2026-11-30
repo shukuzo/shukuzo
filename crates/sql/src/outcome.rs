@@ -42,7 +42,7 @@ pub(crate) fn used(columns: &Columns) -> bool {
     COLUMNS.iter().any(|column| columns.uses_root(column))
 }
 
-pub(crate) fn is_outcome(column: &str) -> bool {
+pub(crate) fn is_column(column: &str) -> bool {
     COLUMNS.contains(&column)
 }
 

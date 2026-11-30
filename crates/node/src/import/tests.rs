@@ -57,6 +57,7 @@ fn archive_finalizes_once_per_batch() {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
@@ -111,6 +112,7 @@ fn archive_finalizes_once_per_batch() {
         &finalized[0].header().state_root,
         &send,
         &semaphore,
+        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     drop(send);
@@ -154,6 +156,7 @@ fn cancel_after_two_blocks(store: &Arc<Store>, source: &Db) {
         store.state().unwrap().root(),
         &send,
         &semaphore,
+        shukuzo_store::SeedableRandomState::fixed(),
     )
     .unwrap();
     drop(send);
@@ -274,6 +277,7 @@ fn archive_cancellation_reopens_and_resumes_without_extra_flushes() {
                 Vec::new(),
                 Some(Pruning::default()),
                 shukuzo_store::Resources {
+                    hasher: shukuzo_store::SeedableRandomState::fixed(),
                     pools: shukuzo_store::Pools {
                         state: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
                         closing: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
@@ -358,6 +362,7 @@ fn archive_cancellation_reopens_and_resumes_without_extra_flushes() {
             resumed.state().unwrap().root(),
             &send,
             &semaphore,
+            shukuzo_store::SeedableRandomState::fixed(),
         )
         .unwrap();
         drop(send);
@@ -382,6 +387,7 @@ fn archive_cancellation_reopens_and_resumes_without_extra_flushes() {
             resumed.state().unwrap().root(),
             &send,
             &semaphore,
+            shukuzo_store::SeedableRandomState::fixed(),
         )
         .unwrap();
         drop(send);
@@ -415,8 +421,12 @@ fn archive_staged_block_refuses_replacement() {
     let store = store(destination.path(), chain);
     let _import = store.import_lock().write();
     let _ = store.bootstrap(rows.into_iter().map(Ok), &blocks[0], None).unwrap();
-    let mut diff =
-        Diff::new(&source, &blocks[0].header().state_root, &blocks[1].header().state_root);
+    let mut diff = Diff::new(
+        &source,
+        &blocks[0].header().state_root,
+        &blocks[1].header().state_root,
+        shukuzo_store::SeedableRandomState::fixed(),
+    );
     let changes = import::changes(&mut diff, 2).unwrap().0;
     let (main, children) = (changes.main.clone(), changes.children.clone());
     let candidate =
@@ -535,11 +545,25 @@ fn read_ahead_blocks_charge_owned_body() {
     let mut authorities = store.authority_set();
     let _ = authorities.advance(slice::from_ref(blocks[0].header()), None).unwrap().unwrap();
     let before = blocks[0].header().state_root;
-    let mut diff = Diff::new(&source, &before, &blocks[1].header().state_root);
+    let mut diff = Diff::new(
+        &source,
+        &before,
+        &blocks[1].header().state_root,
+        shukuzo_store::SeedableRandomState::fixed(),
+    );
     let (_, changes_bytes) = import::changes(&mut diff, 2).unwrap();
     let semaphore = Arc::new(tokio::sync::Semaphore::new(import::READ_AHEAD_BYTES));
     let (send, read) = std::sync::mpsc::sync_channel(1);
-    import::blocks(&source, authorities, 1..=2, &before, &send, &semaphore).unwrap();
+    import::blocks(
+        &source,
+        authorities,
+        1..=2,
+        &before,
+        &send,
+        &semaphore,
+        shukuzo_store::SeedableRandomState::fixed(),
+    )
+    .unwrap();
     let import::ReadBlock { body, permit, .. } =
         wait::receive("the archive reader supplies its next block", &read).unwrap();
     assert_ne!(body, Vec::<u8>::new());
@@ -575,7 +599,16 @@ fn read_ahead_defers_unfinalized_bodies() {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(import::READ_AHEAD_BYTES));
     let (send, read) = std::sync::mpsc::sync_channel(1);
     let _ = crate::archive::tests::READS.take();
-    import::blocks(&source, authorities, 1..=2, &first.state_root, &send, &semaphore).unwrap();
+    import::blocks(
+        &source,
+        authorities,
+        1..=2,
+        &first.state_root,
+        &send,
+        &semaphore,
+        shukuzo_store::SeedableRandomState::fixed(),
+    )
+    .unwrap();
     assert!(read.try_recv().is_err());
     assert!(!crate::archive::tests::READS.take().contains_key("col5"));
     assert_eq!(source.body(&blocks[1]).unwrap().unwrap(), [255]);
@@ -623,8 +656,14 @@ fn changes_groups_multiple_child_tries_in_key_order() {
     }
     let secondary = shukuzo_test_utils::directory::scratch();
     let source = Db::open(directory.path(), secondary.path(), &chain).unwrap();
-    let walked =
-        Diff::new(&source, before.root(), after.root()).map(Result::unwrap).collect::<Vec<_>>();
+    let walked = Diff::new(
+        &source,
+        before.root(),
+        after.root(),
+        shukuzo_store::SeedableRandomState::fixed(),
+    )
+    .map(Result::unwrap)
+    .collect::<Vec<_>>();
     assert_eq!(
         walked.iter().map(|row| row.child.as_ref().map(ChildInfo::storage_key)).collect::<Vec<_>>(),
         [
@@ -641,7 +680,12 @@ fn changes_groups_multiple_child_tries_in_key_order() {
             None
         ]
     );
-    let mut diff = Diff::new(&source, before.root(), after.root());
+    let mut diff = Diff::new(
+        &source,
+        before.root(),
+        after.root(),
+        shukuzo_store::SeedableRandomState::fixed(),
+    );
     let (import::Transition { main, children, .. }, _bytes) =
         import::changes(&mut diff, 1).unwrap();
     let root_change = |child: &ChildInfo| {
@@ -718,10 +762,12 @@ fn child_changes_allocate_per_group() {
     }
     let secondary = shukuzo_test_utils::directory::scratch();
     let source = Db::open(directory.path(), secondary.path(), &chain).unwrap();
-    let mut warm = Diff::new(&source, &EMPTY_TRIE_ROOT, &root);
+    let mut warm =
+        Diff::new(&source, &EMPTY_TRIE_ROOT, &root, shukuzo_store::SeedableRandomState::fixed());
     drop(import::changes(&mut warm, 1).unwrap());
 
-    let mut scan = Diff::new(&source, &EMPTY_TRIE_ROOT, &root);
+    let mut scan =
+        Diff::new(&source, &EMPTY_TRIE_ROOT, &root, shukuzo_store::SeedableRandomState::fixed());
     let before = allocations::thread().unwrap();
     let mut visited = 0;
     for row in scan.by_ref() {
@@ -732,7 +778,8 @@ fn child_changes_allocate_per_group() {
     let walked = allocations::thread().unwrap().since(before);
     assert_eq!(visited, ROWS + 1);
 
-    let mut diff = Diff::new(&source, &EMPTY_TRIE_ROOT, &root);
+    let mut diff =
+        Diff::new(&source, &EMPTY_TRIE_ROOT, &root, shukuzo_store::SeedableRandomState::fixed());
     let before = allocations::thread().unwrap();
     let (import::Transition { main, children, .. }, _bytes) =
         import::changes(&mut diff, 1).unwrap();
@@ -759,8 +806,12 @@ fn read_ahead_changes_charge_owned_capacities() {
     let (chain, blocks, _, _) = source(directory.path(), &[StateVersion::V0]);
     let secondary = shukuzo_test_utils::directory::scratch();
     let source = Db::open(directory.path(), secondary.path(), &chain).unwrap();
-    let mut diff =
-        Diff::new(&source, &blocks[0].header().state_root, &blocks[1].header().state_root);
+    let mut diff = Diff::new(
+        &source,
+        &blocks[0].header().state_root,
+        &blocks[1].header().state_root,
+        shukuzo_store::SeedableRandomState::fixed(),
+    );
     let (changes, bytes) = import::changes(&mut diff, 2).unwrap();
     assert!(!changes.main.is_empty() && !changes.children.is_empty());
     let rows_bytes = |rows: &sp_state_machine::StorageCollection| {
@@ -805,8 +856,12 @@ fn read_ahead_commit_keeps_permit_and_closes_on_error() {
             let _ = store.bootstrap(rows.into_iter().map(Ok), &blocks[0], None).unwrap();
         }
         store.close_all().unwrap();
-        let mut diff =
-            Diff::new(&source, &blocks[0].header().state_root, &blocks[1].header().state_root);
+        let mut diff = Diff::new(
+            &source,
+            &blocks[0].header().state_root,
+            &blocks[1].header().state_root,
+            shukuzo_store::SeedableRandomState::fixed(),
+        );
         let changes = import::changes(&mut diff, 2).unwrap().0;
         let semaphore = Arc::new(tokio::sync::Semaphore::new(import::READ_AHEAD_BYTES));
         let permit =
@@ -1023,9 +1078,13 @@ fn import_uses_parent_runtime_and_preserves_values() {
         let import = store.import_lock().write();
         let state = store.state().unwrap();
         assert_eq!(state.merkle().unwrap().root(), headers[index - 1].state_root);
-        let mut rows =
-            Diff::new(&source, &state.merkle().unwrap().root(), &headers[index].state_root);
-        let changes = import::changes(&mut rows, headers[index].number).unwrap().0;
+        let mut diff = Diff::new(
+            &source,
+            &state.merkle().unwrap().root(),
+            &headers[index].state_root,
+            shukuzo_store::SeedableRandomState::fixed(),
+        );
+        let changes = import::changes(&mut diff, headers[index].number).unwrap().0;
         if index == 1 {
             assert!(
                 changes
@@ -1142,12 +1201,17 @@ fn prefix_keys_match_sdk_roots() {
                 .collect::<Vec<_>>();
             let _ = {
                 let _import = store.import_lock().write();
-                let rows =
-                    Diff::new(&source, &EMPTY_TRIE_ROOT, &headers[0].state_root).map(|row| {
-                        let row = row.unwrap();
-                        let value = row.value.unwrap();
-                        Ok(Row { child: row.child, key: row.key, value })
-                    });
+                let rows = Diff::new(
+                    &source,
+                    &EMPTY_TRIE_ROOT,
+                    &headers[0].state_root,
+                    shukuzo_store::SeedableRandomState::fixed(),
+                )
+                .map(|row| {
+                    let row = row.unwrap();
+                    let value = row.value.unwrap();
+                    Ok(Row { child: row.child, key: row.key, value })
+                });
                 store.bootstrap(rows, &finalized[0], None)
             }
             .map_err(|error| format!("bootstrap holding {short:?}: {error:?}"))
@@ -1179,8 +1243,12 @@ fn prefix_keys_match_sdk_roots() {
                         header.number
                     );
                 }
-                let mut rows =
-                    Diff::new(&source, &state.merkle().unwrap().root(), &header.state_root);
+                let mut rows = Diff::new(
+                    &source,
+                    &state.merkle().unwrap().root(),
+                    &header.state_root,
+                    shukuzo_store::SeedableRandomState::fixed(),
+                );
                 let candidate = import::block(
                     &state,
                     import::changes(&mut rows, header.number).unwrap().0,
@@ -1223,6 +1291,7 @@ pub(crate) fn store(path: &Path, chain: Request) -> Arc<Store> {
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
@@ -1283,11 +1352,16 @@ fn import_runtime_follows_hash_and_substitute() {
         let parent = finalized[index].header();
         let target = &finalized[index + 1];
 
-        let mut rows = Diff::new(&source, &parent.state_root, &target.header().state_root);
+        let mut diff = Diff::new(
+            &source,
+            &parent.state_root,
+            &target.header().state_root,
+            shukuzo_store::SeedableRandomState::fixed(),
+        );
         let import = store.import_lock().write();
         let candidate = import::block(
             &store.state().unwrap(),
-            import::changes(&mut rows, target.header().number).unwrap().0,
+            import::changes(&mut diff, target.header().number).unwrap().0,
             target,
             body(&source, target),
         )

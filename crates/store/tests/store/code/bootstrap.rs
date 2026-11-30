@@ -195,6 +195,7 @@ fn bootstrap_is_first_snapshot() {
             Vec::new(),
             Some(pruning.clone()),
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: shukuzo_store::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -236,6 +237,9 @@ fn bootstrap_is_first_snapshot() {
                             Vec::new(),
                             Vec::new(),
                             version.state_version(),
+                            shukuzo_store::Parents::seeded(
+                                shukuzo_store::SeedableRandomState::fixed(),
+                            ),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: version.extrinsics_root_state_version(),

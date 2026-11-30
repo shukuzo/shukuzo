@@ -198,8 +198,7 @@ fn block(
         (version.state_version(), version.extrinsics_root_state_version())
     };
     Ok(shukuzo_store::Candidate {
-        changes: Unfinalized::new(header.clone(), main, children, state_version)
-            .with_parents(parents),
+        changes: Unfinalized::new(header.clone(), main, children, state_version, parents),
         body,
         version: extrinsics_version,
     })
@@ -246,8 +245,9 @@ fn bootstrap_fork(
         let _ = store.bootstrap(rows.map(Ok), &finalized, body.as_deref())?;
     } else {
         let block = finalized.header().number;
-        let rows = Diff::new(source, &EMPTY_TRIE_ROOT, &finalized.header().state_root)
-            .map(|row| bootstrap_row(row, block));
+        let rows =
+            Diff::new(source, &EMPTY_TRIE_ROOT, &finalized.header().state_root, *store.hasher())
+                .map(|row| bootstrap_row(row, block));
         let _ = store.bootstrap_reading(rows, &finalized, body.as_deref())?;
     }
     Ok(())
@@ -297,7 +297,15 @@ fn import(
         let semaphore = Arc::new(Semaphore::new(READ_AHEAD_BYTES));
         let reading_semaphore = Arc::clone(&semaphore);
         let reading = scope.spawn(move || {
-            blocks(source, authorities, head..=target.number, &before, &send, &reading_semaphore)
+            blocks(
+                source,
+                authorities,
+                head..=target.number,
+                &before,
+                &send,
+                &reading_semaphore,
+                *store.hasher(),
+            )
         });
         let imported = commit(store, read, &wake, running, &semaphore);
         let scanned = match reading.join() {
@@ -418,9 +426,10 @@ fn blocks(
     before: &H256,
     send: &SyncSender<ReadBlock>,
     semaphore: &Arc<Semaphore>,
+    hasher: shukuzo_store::SeedableRandomState,
 ) -> Result<(), ImportError> {
     let mut path = Vec::new();
-    let mut diff = Diff::new(source, before, before);
+    let mut diff = Diff::new(source, before, before, hasher);
     // reason: open blocks without a justification stay uncommitted until a later import authenticates it.
     for number in numbers.skip(1) {
         let (header, proof) =

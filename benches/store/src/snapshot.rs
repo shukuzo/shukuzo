@@ -82,6 +82,7 @@ fn awaiting(inputs: &Inputs, first_history: bool) -> Held {
             inputs.changes[0].clone(),
             Vec::new(),
             StateVersion::V1,
+            shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
         );
         let staged = held
             .store

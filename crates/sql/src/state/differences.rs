@@ -10,9 +10,12 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
+use shukuzo_store::SeedableRandomState;
 use shukuzo_store::import::History;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+type Writes = HashMap<Box<[u8]>, Written, SeedableRandomState>;
 
 struct Written {
     /// The block of the key's last write, or the first block for a key only held there.
@@ -92,7 +95,7 @@ impl Changes {
         working: MemoryReservation,
         active: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Self> {
-        let Ranges { blocks, read: read_blocks, counters, pool } = ranges;
+        let Ranges { blocks, read: read_blocks, counters, pool, hasher } = ranges;
         let first = *blocks.start();
         let last = *read_blocks.end();
         let mut sources = open(history, entry, read_blocks.clone(), first, &working)?;
@@ -112,11 +115,7 @@ impl Changes {
             working.new_empty(),
             Arc::clone(active),
         )?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "keys are collected by lookup and sorted before predecessor reads"
-        )]
-        let mut written = HashMap::<Box<[u8]>, Written>::new();
+        let mut written = Writes::with_hasher(hasher);
         collect(read, &mut written, &working)?;
         // reason: an inventory-proven empty entry ends every value it held without writing its keys.
         if absent.iter().any(|point| (first + 1..=last).contains(point)) {
@@ -166,11 +165,7 @@ fn open(
     }
 }
 
-fn collect(
-    mut read: Read,
-    written: &mut HashMap<Box<[u8]>, Written>,
-    working: &MemoryReservation,
-) -> Result<()> {
+fn collect(mut read: Read, written: &mut Writes, working: &MemoryReservation) -> Result<()> {
     let limit = NonZeroUsize::new(
         usize::try_from(shukuzo_store::file::PAGE_ROWS).expect("a page size fits usize"),
     )
@@ -204,7 +199,7 @@ fn hold_first(
     entry: &Entry,
     first: u32,
     prefix: &Arc<[u8]>,
-    written: &mut HashMap<Box<[u8]>, Written>,
+    written: &mut Writes,
     working: &MemoryReservation,
     active: &Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<()> {

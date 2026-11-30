@@ -123,6 +123,7 @@ impl History {
             Vec::new(),
             Some(shukuzo_store::pruning::Pruning::default()),
             shukuzo_store::Resources {
+                hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: shukuzo_store::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
@@ -208,6 +209,7 @@ impl History {
                         changes,
                         Vec::new(),
                         StateVersion::V1,
+                        shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                     ),
                     body: self.bodies[index].as_ref().unwrap().encode(),
                     version: StateVersion::V0,
@@ -610,6 +612,7 @@ fn own_finality_refuses_a_live_block_above_it() {
                     vec![(b"a".to_vec(), history.states[3].get(&b"a"[..]).cloned())],
                     Vec::new(),
                     StateVersion::V1,
+                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                 ),
                 body: history.bodies[3].as_ref().unwrap().encode(),
                 version: StateVersion::V0,
@@ -624,6 +627,7 @@ fn own_finality_refuses_a_live_block_above_it() {
                 vec![(b"a".to_vec(), history.states[1].get(&b"a"[..]).cloned())],
                 Vec::new(),
                 StateVersion::V1,
+                shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
             ),
             body: history.bodies[1].as_ref().unwrap().encode(),
             version: StateVersion::V0,

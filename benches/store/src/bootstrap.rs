@@ -38,6 +38,7 @@ pub(crate) fn run() {
                         Vec::new(),
                         Some(Pruning::default()),
                         shukuzo_store::Resources {
+                            hasher: shukuzo_store::SeedableRandomState::fixed(),
                             pools: generated::pools(),
                             budgets: shukuzo_store::Budgets {
                                 cache_bytes: generated::CACHE_BYTES,

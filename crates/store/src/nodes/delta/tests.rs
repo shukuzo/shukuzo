@@ -75,11 +75,14 @@ fn delta_never_writes_shared_cache() {
     .unwrap();
     let shared = nodes.insert(EMPTY_PREFIX, b"shared");
     let before = nodes.clone();
-    let cache = SharedCache::new(u64::MAX);
+    let cache = SharedCache::new(u64::MAX, crate::SeedableRandomState::fixed());
     cache.consolidate(nodes);
     let cached = snapshot(&cache).0;
     {
-        let mut nodes = Delta::over(|hash: &sp_core::H256, _| Ok(cache.get(hash)));
+        let mut nodes = Delta::over(
+            |hash: &sp_core::H256, _| Ok(cache.get(hash)),
+            crate::SeedableRandomState::fixed(),
+        );
         assert_eq!(nodes.get(&shared, (b"ignored", Some(3))), Some(b"shared".to_vec()));
         nodes.remove(&shared, EMPTY_PREFIX);
         assert_eq!(nodes.nodes.raw(&shared, EMPTY_PREFIX).unwrap().1, -1);
@@ -119,9 +122,12 @@ fn delta_never_writes_shared_cache() {
 
 #[test]
 fn delta_preserves_read_error() {
-    let mut nodes = Delta::over(|_: &sp_core::H256, _| {
-        Err(crate::StoreError::Read(std::io::Error::from(std::io::ErrorKind::PermissionDenied)))
-    });
+    let mut nodes = Delta::over(
+        |_: &sp_core::H256, _| {
+            Err(crate::StoreError::Read(std::io::Error::from(std::io::ErrorKind::PermissionDenied)))
+        },
+        crate::SeedableRandomState::fixed(),
+    );
     let result = nodes.apply_captured::<LayoutV1<BlakeTwo256>>(
         &[],
         &sp_core::H256::repeat_byte(42),
@@ -130,7 +136,8 @@ fn delta_preserves_read_error() {
     assert!(
         matches!(result, Err(crate::StoreError::Read(ref error)) if error.kind() == std::io::ErrorKind::PermissionDenied)
     );
-    let mut nodes = Delta::over(|_: &sp_core::H256, _| Ok(None));
+    let mut nodes =
+        Delta::over(|_: &sp_core::H256, _| Ok(None), crate::SeedableRandomState::fixed());
     let hash = sp_core::H256::repeat_byte(42);
     let result = nodes.apply_captured::<LayoutV1<BlakeTwo256>>(
         &[],
@@ -145,7 +152,10 @@ fn delta_preserves_read_error() {
 #[test]
 fn delta_resumes_a_store_read_panic() {
     let panic = std::panic::catch_unwind(|| {
-        let mut nodes = Delta::over(|_: &sp_core::H256, _| panic!("store read panicked"));
+        let mut nodes = Delta::over(
+            |_: &sp_core::H256, _| panic!("store read panicked"),
+            crate::SeedableRandomState::fixed(),
+        );
         let _ = nodes.apply_captured::<LayoutV1<BlakeTwo256>>(
             &[],
             &sp_core::H256::repeat_byte(42),
@@ -176,7 +186,7 @@ fn lazy_delta_matches_the_sdk_root_with_many_node_reads() {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        let mut source = crate::nodes::Table::with_hasher(Default::default());
+        let mut source = crate::nodes::Table::with_hasher(crate::SeedableRandomState::fixed());
         let mut root = sp_core::H256::zero();
         {
             let mut trie = sp_trie::TrieDBMutBuilder::<L>::new(&mut source, &mut root).build();
@@ -198,16 +208,19 @@ fn lazy_delta_matches_the_sdk_root_with_many_node_reads() {
         let borrowed =
             delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())).collect::<Vec<_>>();
         let reads = AtomicUsize::new(0);
-        let mut nodes = Delta::over(|hash: &sp_core::H256, prefix| {
-            let Some((node, count)) = source.raw(hash, prefix) else {
-                return Ok(None);
-            };
-            if count <= 0 {
-                return Ok(None);
-            }
-            let _ = reads.fetch_add(1, Ordering::Relaxed);
-            Ok(Some(node.clone()))
-        });
+        let mut nodes = Delta::over(
+            |hash: &sp_core::H256, prefix| {
+                let Some((node, count)) = source.raw(hash, prefix) else {
+                    return Ok(None);
+                };
+                if count <= 0 {
+                    return Ok(None);
+                }
+                let _ = reads.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(node.clone()))
+            },
+            crate::SeedableRandomState::fixed(),
+        );
         let read = nodes.get(&root, EMPTY_PREFIX).unwrap();
         assert_eq!(&read, source.raw(&root, EMPTY_PREFIX).unwrap().0);
         drop(read);
@@ -267,7 +280,10 @@ fn delta_holds_a_new_root_equal_to_a_removed_node() {
     let kept = [(vec![0xA5, 0x55], first), (vec![0xB5, 0x55], second)];
     let expected = LayoutV1::<BlakeTwo256>::trie_root(kept.clone());
     assert!(parent.contains(&expected, EMPTY_PREFIX), "the parent's branch over the moved keys");
-    let mut nodes = Delta::over(|hash: &sp_core::H256, _| Ok(crate::nodes::get(&parent, hash)));
+    let mut nodes = Delta::over(
+        |hash: &sp_core::H256, _| Ok(crate::nodes::get(&parent, hash)),
+        crate::SeedableRandomState::fixed(),
+    );
     let changes =
         [(vec![0x11, 0xA5, 0x55], None), (vec![0x11, 0xB5, 0x55], None), (vec![0x12, 0x00], None)]
             .into_iter()

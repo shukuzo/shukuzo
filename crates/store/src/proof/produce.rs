@@ -433,7 +433,7 @@ fn signalled(
 
 /// Whether the chain's authority fold finalizes every header of `rows`, as a verifier's does.
 fn finalizes(store: &Store, rows: &[finality::Row]) -> bool {
-    let mut authorities = store.chain().authority_set();
+    let mut authorities = store.chain().authority_set().with_hasher(*store.hasher());
     let mut path = Vec::new();
     for finality::Row { header, proof, encoded: _ } in rows {
         path.push(header.clone());

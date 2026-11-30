@@ -59,6 +59,7 @@ fn stored(rows: &[(Header, Vec<u8>)], chain: crate::chain::Request) -> (Scratch,
         Vec::new(),
         Some(Pruning::default()),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),

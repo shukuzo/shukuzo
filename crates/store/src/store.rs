@@ -440,6 +440,7 @@ impl Published {
         read: &ReadTransaction,
         chain: &Chain,
         view: Arc<view::View>,
+        hasher: &crate::SeedableRandomState,
     ) -> Result<Self, StoreError> {
         let revision = catalogue_revision(&read.open_table(CATALOGUE_REVISION)?)?;
         // reason: recovery restores the finalized head and its proof before `opened` reads the
@@ -447,7 +448,7 @@ impl Published {
         let appended = metadata(&read.open_table(METADATA)?, APPENDED)?;
         Ok(Self {
             generations: Arc::default(),
-            authorities: Arc::new(chain.authority_set()),
+            authorities: Arc::new(chain.authority_set().with_hasher(*hasher)),
             finalized: None,
             merkle: MerkleValues::new(Vec::new())?,
             drained: 0,
@@ -576,7 +577,7 @@ pub(crate) struct Committed {
     pub key_lookup: OnceLock<ReadOnlyTable<[u8; HASH_LEN], u32>>,
     /// The finalized blocks' numbers `key_lookup` gave this snapshot's reads, at most `NUMBERS`:
     /// the snapshot never changes, so each stays its number for the publication's life.
-    pub numbers: Mutex<std::collections::HashMap<[u8; HASH_LEN], u32>>,
+    pub numbers: Mutex<std::collections::HashMap<[u8; HASH_LEN], u32, crate::SeedableRandomState>>,
     pub metadata: OnceLock<ReadOnlyTable<u8, u32>>,
     pub identities: OnceLock<ReadOnlyTable<u32, Option<[u8; HASH_LEN]>>>,
     /// The opening boundary derived from this publication's metadata and files.
@@ -668,6 +669,8 @@ impl Committed {
     ) -> Self {
         // reason: the count is a statistic; no other memory is published through it.
         let _ = publications.fetch_add(1, Ordering::Relaxed);
+        let numbers =
+            Mutex::new(std::collections::HashMap::with_hasher(*published.authorities.hasher()));
         Self {
             published,
             sources,
@@ -675,7 +678,7 @@ impl Committed {
             blocks: OnceLock::new(),
             bodies: OnceLock::new(),
             key_lookup: OnceLock::new(),
-            numbers: Mutex::default(),
+            numbers,
             metadata: OnceLock::new(),
             identities: OnceLock::new(),
             history_start: OnceLock::new(),
@@ -1052,6 +1055,7 @@ pub(crate) const fn test_counters() -> usize {
 /// no further Store/Core lock; internal resource-account locks are outside this classification.
 #[clippy::has_significant_drop]
 pub(crate) struct Core {
+    pub hasher: crate::SeedableRandomState,
     pub chain: Arc<Chain>,
     pub interpretation: Interpretation,
     /// After files when nested. Serializes the first computation of an availability slot's
@@ -1467,7 +1471,7 @@ pub struct Store {
     /// enters only once this store's `KEY_LOOKUP` names its hash, as it names every block a block
     /// file holds, and `KEY_LOOKUP` never removes a row, so an entry's header never changes; a
     /// proof appended later advances the appended count past the entry's, whose read replaces it.
-    headers: Mutex<LruMap<H256, Arc<blockchain::Decoded>>>,
+    headers: Mutex<LruMap<H256, Arc<blockchain::Decoded>, ByLength, crate::SeedableRandomState>>,
     /// After writing. Blocks imported above the finalized head and the
     /// pins the SDK client counts, whose rows
     /// every change commits before it changes the tree; publication changes under this guard,
@@ -2779,6 +2783,8 @@ pub struct Randomness {
 /// The threads a store runs on and the memory and descriptors it may hold.
 #[derive(Debug, Clone)]
 pub struct Resources {
+    /// The caller-owned state for the store and its keyed tables.
+    pub hasher: crate::SeedableRandomState,
     /// The store's thread pools.
     pub pools: Pools,
     /// The store's memory and descriptor budgets.
@@ -2814,6 +2820,7 @@ pub struct Accepted<'open> {
     requested: pruning::Request,
     registry: Option<&'open Registry>,
     randomness: Option<&'open Randomness>,
+    hasher: crate::SeedableRandomState,
     pools: Pools,
     cache_bytes: u64,
     open_files: file::Capacity,
@@ -2835,6 +2842,7 @@ impl Accepted<'_> {
             requested,
             registry,
             randomness,
+            hasher,
             pools,
             cache_bytes,
             open_files,
@@ -2877,6 +2885,7 @@ impl Accepted<'_> {
         }
         Store::load(
             CoreParts {
+                hasher,
                 interpretation,
                 directory,
                 lock,
@@ -2904,6 +2913,7 @@ impl fmt::Debug for Accepted<'_> {
 
 /// What `Store::open_core` builds the store's core from.
 struct CoreParts {
+    hasher: crate::SeedableRandomState,
     interpretation: Interpretation,
     /// The canonical store directory.
     directory: PathBuf,
@@ -3025,10 +3035,9 @@ impl Store {
         path: &Path,
         chain: Source,
         overrides: Vec<Vec<u8>>,
-        pools: Pools,
-        budgets: Budgets,
+        resources: Resources,
     ) -> Result<Arc<Self>, StoreError> {
-        Self::open_at(path, chain, overrides, Resources { pools, budgets }, &OpenMode::Existing)
+        Self::open_at(path, chain, overrides, resources, &OpenMode::Existing)
     }
 
     /// [`Self::admit_directory`] for an open that may create the store at `path`, which refuses a
@@ -3085,7 +3094,7 @@ impl Store {
             }
             OpenMode::Existing => (pruning::Request::default(), None, None),
         };
-        let Resources { pools, budgets: Budgets { cache_bytes, open_files } } = resources;
+        let Resources { hasher, pools, budgets: Budgets { cache_bytes, open_files } } = resources;
         if Arc::ptr_eq(&pools.state, &pools.closing) {
             return Err(StoreError::DuplicatePool);
         }
@@ -3098,6 +3107,7 @@ impl Store {
             requested,
             registry,
             randomness,
+            hasher,
             pools,
             cache_bytes,
             open_files,
@@ -3143,6 +3153,7 @@ impl Store {
         parts: CoreParts,
     ) -> Result<OpenedCore, StoreError> {
         let CoreParts {
+            hasher,
             directory,
             lock,
             db,
@@ -3154,7 +3165,7 @@ impl Store {
             interpretation,
         } = parts;
         let progress = progress::Progress::start();
-        let nodes = Arc::new(SharedCache::new(cache.nodes));
+        let nodes = Arc::new(SharedCache::new(cache.nodes, hasher));
         let held = Arc::new(crate::state::NonCanonicalOverlay::new(
             directory.join("pending"),
             Arc::clone(&nodes),
@@ -3166,7 +3177,7 @@ impl Store {
         let view = Arc::new(view::View::new(&state)?);
         let publications = Arc::new(AtomicU64::new(0));
         let opened = Committed::new(
-            Published::empty(read, chain, view)?,
+            Published::empty(read, chain, view, &hasher)?,
             db.begin_read()?,
             0,
             &db,
@@ -3181,7 +3192,8 @@ impl Store {
             publications,
             writes,
             cache: Arc::new(crate::cache::Cache::new(cache.native)),
-            values: crate::cache::Values::new(cache.values),
+            values: crate::cache::Values::new(cache.values, hasher),
+            hasher,
             reconstructed: Mutex::new(None),
             readers,
             directory,
@@ -3228,7 +3240,8 @@ impl Store {
     ) -> Arc<Self> {
         let overlay =
             GenerationQueue::new(Arc::clone(progress.committed()), chain.blocks_per_file());
-        let tree = Tree::new(crate::unfinalized::Leaves::new(), None);
+        let tree = Tree::new(crate::unfinalized::Leaves::new(), None, core.hasher);
+        let headers = Mutex::new(LruMap::with_hasher(ByLength::new(CACHE_HEADERS), core.hasher));
         let lowest_pin = Arc::clone(tree.lowest_bound());
         Arc::new_cyclic(|this| {
             let runtimes =
@@ -3239,7 +3252,7 @@ impl Store {
                 closing: Mutex::new(None),
                 overlay: RwLock::new(overlay),
                 header_metadata: HeaderMetadataCache::default(),
-                headers: Mutex::new(LruMap::new(ByLength::new(CACHE_HEADERS))),
+                headers,
                 tree: RwLock::new(tree),
                 progress,
                 import_waits: AtomicU64::new(0),
@@ -4937,6 +4950,11 @@ impl Store {
         Ok(dropped)
     }
 
+    /// The caller's hasher state for this open, also used by attached tables.
+    pub fn hasher(&self) -> &crate::SeedableRandomState {
+        &self.core.hasher
+    }
+
     /// The GRANDPA authority set at the current finalized head.
     pub fn authority_set(&self) -> AuthoritySet {
         (*self.core.published.load().published.authorities).clone()
@@ -4991,11 +5009,12 @@ impl Store {
                 match forks.iter().position(|fork| fork.block == (first.0.hash(), first.0.number)) {
                     Some(at) => AuthoritySet::new(
                         forks.get(at..).expect("a found fork lies within the forks"),
-                    )?,
+                    )?
+                    .with_hasher(*self.hasher()),
                     None if self.chain().first_hard_fork().1 == 0 => {
                         // SDK proofs without a later checkpoint begin with the first enactment,
                         // or the target, rather than repeating the genesis request's root.
-                        let mut authorities = AuthoritySet::new(forks)?;
+                        let mut authorities = AuthoritySet::new(forks)?.with_hasher(*self.hasher());
                         let _ =
                             authorities.advance(slice::from_ref(self.chain().genesis()), None)?;
                         authorities

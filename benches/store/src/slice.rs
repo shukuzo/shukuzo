@@ -93,6 +93,7 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
         Vec::new(),
         Some(Pruning::default()),
         shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: generated::pools(),
             budgets: shukuzo_store::Budgets { cache_bytes, open_files: 1024 },
         },
@@ -194,7 +195,13 @@ impl Bootstrapped {
         let header = block.finalized.header().clone();
         Archived {
             block: shukuzo_store::Candidate {
-                changes: Unfinalized::new(header, main, children, self.state_version),
+                changes: Unfinalized::new(
+                    header,
+                    main,
+                    children,
+                    self.state_version,
+                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
+                ),
                 body: block.body.encode(),
                 version: self.extrinsics_version,
             },

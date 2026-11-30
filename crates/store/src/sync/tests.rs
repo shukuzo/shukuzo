@@ -214,7 +214,16 @@ fn batch(chain: &Signed, store: &Store, blocks: u32) -> Vec<(Unfinalized, Finali
         .zip(changes)
         .zip(finalized)
         .map(|((header, main), finalized)| {
-            (Unfinalized::new(header, main, Vec::new(), StateVersion::V1), finalized)
+            (
+                Unfinalized::new(
+                    header,
+                    main,
+                    Vec::new(),
+                    StateVersion::V1,
+                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
+                ),
+                finalized,
+            )
         })
         .collect()
 }

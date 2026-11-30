@@ -57,7 +57,7 @@ pub(crate) enum ArrowShape {
     Views,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy)]
 enum StorageColumn {
     Key(usize),
     Block,

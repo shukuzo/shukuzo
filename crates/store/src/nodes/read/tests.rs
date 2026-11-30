@@ -94,7 +94,7 @@ fn rebuilt_node_moves_into_cache() {
     use trie_db::NodeCodec as _;
     let encoded = super::Codec::empty_node();
     let expected = BlakeTwo256::hash(encoded);
-    let cache = crate::nodes::SharedCache::new(64 << 20);
+    let cache = crate::nodes::SharedCache::new(64 << 20, crate::SeedableRandomState::fixed());
     let (root, found) = read::rebuild(&expected, 0, iter::empty(), Some(&cache)).unwrap();
     assert_eq!(root, expected);
     let found = found.unwrap();
@@ -118,7 +118,7 @@ fn rebuilt_nodes_cache_only_hashed_nodes() {
     ];
     let mut reference = MemoryDB::<BlakeTwo256>::default();
     let root = shukuzo_core::merkle::rebuild(&mut reference, &rows).unwrap();
-    let cache = crate::nodes::SharedCache::new(64 << 20);
+    let cache = crate::nodes::SharedCache::new(64 << 20, crate::SeedableRandomState::fixed());
     let input = rows.iter().map(|RawRow { key, value: StorageBytes { hashed, bytes: value } }| {
         Ok(StoredRow {
             key: key.clone(),
@@ -192,7 +192,7 @@ fn rebuilt_value_reaches_each_consumer() {
     let expected = BlakeTwo256::hash(&value);
     for cached in [false, true] {
         for requested in [false, true] {
-            let cache = SharedCache::new(1 << 20);
+            let cache = SharedCache::new(1 << 20, crate::SeedableRandomState::fixed());
             assert!(cache.get(&expected).is_none());
             let mut read = Read {
                 output: if requested { expected } else { H256::zero() },
