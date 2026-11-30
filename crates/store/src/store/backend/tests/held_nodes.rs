@@ -921,6 +921,44 @@ fn attempt(state: &BlockTrie<FlatStorage>, child: &ChildInfo) -> Result<(), Refu
     Ok(())
 }
 
+#[test]
+fn a_held_node_read_refuses_a_linked_spilled_journal() {
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    store.core.held.limit(0);
+    let child = ChildInfo::new_default(b"scratch");
+    let (header, _) = import_child(
+        &store,
+        &chain.headers[0],
+        rows(50, 32),
+        &child,
+        rows(51, 32),
+        NewBlockState::Best,
+    );
+    let scratch = directory.path().join("pending");
+    let mut files = std::fs::read_dir(scratch).unwrap();
+    let named = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    let outside = shukuzo_test_utils::directory::scratch();
+    let expected = read(&opened(&store, &header), &child);
+
+    let (target, bytes) = crate::store::tests::link_outside(&named, outside.path());
+    let state = opened(&store, &header);
+    let trie = state.as_trie_backend();
+    let refused = sp_state_machine::TrieBackendStorage::get(
+        trie.backend_storage(),
+        &header.state_root,
+        hash_db::EMPTY_PREFIX,
+    );
+    assert!(
+        matches!(&refused, Err(error) if error.contains(named.to_str().unwrap())),
+        "{refused:?}"
+    );
+    crate::store::tests::restore_link(&named, &target, &bytes);
+    assert_eq!(read(&opened(&store, &header), &child), expected);
+}
+
 /// A spilled journal's node reads check every byte they use: one changed byte in a record's
 /// header, key or node gives the SDK's read error, and the restored byte reads again. A full read
 /// refuses a byte appended to the file.

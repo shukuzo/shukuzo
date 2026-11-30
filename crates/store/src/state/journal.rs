@@ -1,14 +1,17 @@
 use super::{BlockJournal, JournalFile};
 use crate::StoreError;
 use crate::changes::journal::JournalCursor;
+use crate::store::{named, regular};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt as _;
 
 impl JournalFile {
     fn opened(&self) -> Result<File, StoreError> {
-        let mut file = File::open(&self.path).map_err(StoreError::Open)?;
-        if file.metadata().map_err(StoreError::Inspect)?.len() != self.length {
+        let Some((mut file, metadata)) = regular(&self.path, rustix::fs::OFlags::RDONLY)? else {
+            return Err(StoreError::MistypedEntry { name: named(&self.path) });
+        };
+        if metadata.len() != self.length {
             return Err(StoreError::MalformedJournal);
         }
         let mut hash = blake2b_simd::Params::new().hash_length(32).to_state();

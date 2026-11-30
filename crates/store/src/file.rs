@@ -14,7 +14,7 @@ use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
 
 use crate::StoreError;
-use crate::store::Stored;
+use crate::store::{Stored, named, regular};
 
 /// The version of the index files this binary derives, carried in their files-table kind.
 pub(crate) const INDEX_VERSION: u8 = 1;
@@ -448,15 +448,17 @@ impl Descriptors {
                 }
                 None => Slot(Arc::downgrade(shared)),
             };
-            let input = match fs::File::open(path()) {
-                Ok(input) => input,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let path = path();
+            let (input, metadata) = match regular(&path, rustix::fs::OFlags::RDONLY) {
+                Ok(Some(opened)) => opened,
+                Ok(None) => return Err(StoreError::MistypedEntry { name: named(&path) }),
+                Err(StoreError::Open(error)) if error.kind() == io::ErrorKind::NotFound => {
                     return Ok(Opened::Missing);
                 }
-                Err(error) => return Err(StoreError::Open(error)),
+                Err(error) => return Err(error),
             };
             length_checked();
-            if input.metadata().map_err(StoreError::Inspect)?.len() != length {
+            if metadata.len() != length {
                 return Ok(Opened::Length);
             }
             let opened = Arc::new(Descriptor { input, slot });

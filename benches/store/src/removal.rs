@@ -22,7 +22,8 @@ pub(crate) fn run() {
     let inputs = finalization::prepare_inputs("prepare the shared removal inputs", || {
         finalization::inputs_at(16, 1, 2079, true, 0, 32)
     });
-    for (ranges, window, count) in [(1, 32, 1), (5, 1, 17), (64, 32, 210)] {
+    // The one-block window keeps four additional files for replay of its predecessor.
+    for (ranges, window, count) in [(1, 32, 1), (5, 1, 13), (64, 32, 210)] {
         let mut prepared = Vec::with_capacity(2);
         bench(
             &format!("prepare removal after {ranges} ranges with {window} kept blocks"),

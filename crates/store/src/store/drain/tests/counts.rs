@@ -468,6 +468,33 @@ fn close_drains_every_eligible_segment_before_marking_the_head() {
 }
 
 #[test]
+fn closing_refuses_a_linked_spilled_journal() {
+    let key = key(0);
+    let mut history = super::History::new(32, Vec::new());
+    history.store.core.held.limit(0);
+    for number in 32..64_u32 {
+        let _ = history
+            .commit(vec![(key.clone(), Some(vec![u8::try_from(number).unwrap(); 64]))], Vec::new());
+    }
+    let scratch = history.store.core.directory.join("pending");
+    let named = std::fs::read_dir(scratch).unwrap().next().unwrap().unwrap().path();
+    let outside = shukuzo_test_utils::directory::scratch();
+    let (target, bytes) = crate::store::tests::link_outside(&named, outside.path());
+    let refused = crate::store::backend::tests::settle(&history.store);
+    let Err(crate::StoreError::ProgressClosed(failure)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        matches!(failure.as_ref(), crate::StoreError::MistypedEntry { name } if std::path::Path::new(name) == named),
+        "{failure:?}"
+    );
+    crate::store::tests::restore_link(&named, &target, &bytes);
+    let history = history.reopened();
+    crate::store::backend::tests::settle(&history.store).unwrap();
+    history.verify(core::slice::from_ref(&key), &[]);
+}
+
+#[test]
 fn changed_spilled_journal_records_no_drain_and_reopens_held() {
     use std::os::unix::fs::FileExt as _;
     let key = key(0);

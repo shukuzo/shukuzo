@@ -418,7 +418,7 @@ fn argument(command: &str, arg: clap::Arg) -> clap::Arg {
 /// It holds the file range length, sc-cli's `PruningParams`, flattened as sc-cli's `ImportParams`
 /// flattens them for `RunCmd`, and Shukuzo's selection of storage items, which no SDK flag states.
 /// Only the commands that may create a store take them.
-#[derive(Clone, Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct StoreParams {
     /// Blocks per history file range at creation; an existing store keeps its own and refuses a
     /// different value.

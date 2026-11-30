@@ -34,7 +34,7 @@ use crate::nodes::SharedCache;
 use crate::nodes::delta::Delta;
 use crate::nodes::stored::StoredRow;
 use crate::state::diff::TransitionKeys;
-use crate::store::{Core, Reconstructed, inverted};
+use crate::store::{Core, Reconstructed, inverted, named, open_leaf};
 use crate::unfinalized::{Materialized, MerkleDelta};
 use crate::{StoreError, block, code, runtime};
 
@@ -305,7 +305,9 @@ impl JournalFile {
         if start + wide(header.len()) > self.length {
             return Err(StoreError::MalformedJournal);
         }
-        let file = std::fs::File::open(&self.path).map_err(StoreError::Open)?;
+        let Some(file) = open_leaf(&self.path, rustix::fs::OFlags::RDONLY)? else {
+            return Err(StoreError::MistypedEntry { name: named(&self.path) });
+        };
         file.read_exact_at(&mut header, start).map_err(StoreError::Read)?;
         let (key_length, node_length) = crate::changes::node_lengths(header);
         let body = start + wide(header.len());

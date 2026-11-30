@@ -4148,13 +4148,64 @@ fn refuse_before_recovery(path: &Path, chain: &Signed) {
 
 /// Moves the file at `named` into `outside` and leaves a link to it at the name, returning the
 /// link's target and its bytes.
-fn link_outside(named: &Path, outside: &Path) -> (PathBuf, Vec<u8>) {
+pub(crate) fn link_outside(named: &Path, outside: &Path) -> (PathBuf, Vec<u8>) {
     let target = outside.join(named.file_name().unwrap());
     let _ = fs::copy(named, &target).unwrap();
     fs::remove_file(named).unwrap();
     std::os::unix::fs::symlink(&target, named).unwrap();
     let bytes = fs::read(&target).unwrap();
     (target, bytes)
+}
+
+/// Confirms that the target still contains the test's bytes, then restores the regular name.
+pub(crate) fn restore_link(named: &Path, target: &Path, bytes: &[u8]) {
+    use std::io::Read as _;
+    let mut actual = vec![0; bytes.len()];
+    let mut input = fs::File::open(target).unwrap();
+    input.read_exact(&mut actual).unwrap();
+    assert_eq!(input.read(&mut [0]).unwrap(), 0);
+    assert_eq!(actual, bytes);
+    fs::remove_file(named).unwrap();
+    fs::rename(target, named).unwrap();
+}
+
+#[test]
+fn a_cold_historical_read_refuses_a_linked_packed_file() {
+    let key = [0x43; 33];
+    let value = vec![0x37; 64];
+    let chain = Signed::bootstrapped(vec![(None, vec![(key.to_vec(), Some(value.clone()))])]);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    store.close_all().unwrap();
+    let headers = held_chain(&chain, &store, 3);
+    finalize(&store, &headers.iter().collect::<Vec<_>>(), chain.justify(&headers[2]), Vec::new())
+        .unwrap();
+    drain(&store);
+    let entry = Entry::Main(Entry::of(&key).into_owned());
+    let published = store.core.published.load_full();
+    let file = published
+        .published
+        .catalogue
+        .iter()
+        .find(|((kind, _), _)| matches!(kind, Kind::Storage(Storage::Snapshot(found)) if *found == entry))
+        .unwrap()
+        .1
+        .record()
+        .file;
+    drop((published, store));
+
+    let store = chain.reopen_pruned(directory.path(), Pruning { states: None, blocks: None });
+    let named = directory.path().join(file.name());
+    let outside = shukuzo_test_utils::directory::scratch();
+    let (target, bytes) = link_outside(&named, outside.path());
+    let hash = chain.headers[0].hash();
+    let refused = store.value(&hash, &key);
+    assert!(
+        matches!(&refused, Err(StoreError::MistypedEntry { name }) if Path::new(name) == named),
+        "{refused:?}"
+    );
+    restore_link(&named, &target, &bytes);
+    assert_eq!(store.value(&hash, &key).unwrap(), Some(value));
 }
 
 #[test]

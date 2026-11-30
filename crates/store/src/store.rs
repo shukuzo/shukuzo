@@ -2309,14 +2309,19 @@ pub(crate) fn regular(
     path: &Path,
     access: OFlags,
 ) -> Result<Option<(fs::File, fs::Metadata)>, StoreError> {
-    let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = match rustix::fs::open(path, flags, rustix::fs::Mode::empty()) {
-        Ok(descriptor) => fs::File::from(descriptor),
-        Err(rustix::io::Errno::LOOP) => return Ok(None),
-        Err(error) => return Err(StoreError::Open(std::io::Error::from(error))),
-    };
+    let Some(file) = open_leaf(path, access)? else { return Ok(None) };
     let metadata = file.metadata().map_err(StoreError::Inspect)?;
     Ok(if metadata.is_file() { Some((file, metadata)) } else { None })
+}
+
+/// Opens the leaf without following a link or waiting on a pipe.
+pub(crate) fn open_leaf(path: &Path, access: OFlags) -> Result<Option<fs::File>, StoreError> {
+    let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match rustix::fs::open(path, flags, rustix::fs::Mode::empty()) {
+        Ok(descriptor) => Ok(Some(fs::File::from(descriptor))),
+        Err(rustix::io::Errno::LOOP) => Ok(None),
+        Err(error) => Err(StoreError::Open(std::io::Error::from(error))),
+    }
 }
 
 /// A new database in the new file `creating`, which its creator publishes at `path` once its
