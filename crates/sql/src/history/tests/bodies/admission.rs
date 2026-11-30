@@ -41,21 +41,18 @@ fn statement(account: u8) -> String {
     let last = FIRST + BLOCKS - 1;
     let account = hex::encode([account; 32]);
     format!(
-        r#"SELECT x.block, x.index, count(e.index) AS events
-           FROM extrinsics x
-           JOIN (
-               SELECT block, index, value.phase.variants."ApplyExtrinsic"._0 AS extrinsic
-               FROM "Ledger"."Events_history"
-               WHERE block BETWEEN {FIRST} AND {last} AND index IS NOT NULL
-           ) e ON e.block = x.block AND e.extrinsic = x.index
-           WHERE x.block BETWEEN {FIRST} AND {last}
-             AND x.signed_account = X'{account}'
-             AND x.block IN (
-                 SELECT block
-                 FROM index('sp_core::crypto::AccountId32', X'{account}', {FIRST}, {last})
-             )
-           GROUP BY x.block, x.index
-           ORDER BY x.block, x.index"#
+        r#"SELECT block, index, count(*) AS events
+           FROM (
+               SELECT x.block, x.index, unnest(e.value) AS event
+               FROM extrinsics x
+               JOIN table_changes('Ledger.Events', {FIRST}, {last}) e ON e.block = x.block
+               WHERE x.block BETWEEN {FIRST} AND {last}
+                 AND x.signed_account = X'{account}'
+
+           )
+           WHERE event.phase.variants."ApplyExtrinsic"._0 = index
+           GROUP BY block, index
+           ORDER BY block, index"#
     )
 }
 
@@ -101,7 +98,7 @@ async fn answer(session: &Session, sql: &str) -> (Vec<(u32, u32, i64)>, Option<u
         .iter()
         .filter(|(schema, _)| {
             schema.field_with_name("value").is_ok_and(|value| {
-                matches!(value.data_type(), DataType::Struct(fields) if fields.find("phase").is_some())
+                matches!(value.data_type(), DataType::List(item) if matches!(item.data_type(), DataType::Struct(members) if members.find("phase").is_some()))
             })
         })
         .collect();
@@ -128,10 +125,19 @@ fn store() -> (Scratch, Arc<Store>) {
         default: Vec::new(),
         docs: Vec::new(),
     });
+    let record_key = frame_decode::storage::encode_storage_key_prefix("Storage", "Record").to_vec();
+    let mut declarations = Vec::from(maps);
+    declarations.push(v15::StorageEntryMetadata {
+        name: "Record",
+        modifier: v15::StorageEntryModifier::Optional,
+        ty: v15::StorageEntryType::Plain(meta_type::<EventRecord>()),
+        default: Vec::new(),
+        docs: Vec::new(),
+    });
     let runtime = metadata_code(
         1,
         1,
-        metadata(meta_type::<MultiAddress<AccountId32, u32>>(), maps.into()).into(),
+        metadata(meta_type::<MultiAddress<AccountId32, u32>>(), declarations).into(),
     );
     let extrinsic = |preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>| {
         let mut bytes = preamble.encode();
@@ -164,6 +170,7 @@ fn store() -> (Scratch, Arc<Store>) {
             records.push(record(1, block));
         }
         let _ = state.insert(events.clone(), records.encode());
+        let _ = state.insert(record_key.clone(), record(0, block).encode());
         states.push(state.clone());
         bodies.push(body);
     }
@@ -231,18 +238,17 @@ async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
     }
 }
 
-/// A scan's selection charges the programs it holds for the storage values it decodes to its
-/// reservation, which releases them with the plan.
+/// A scan holds the charged decoder of a selected storage member until its plan is gone.
 #[tokio::test]
 async fn held_value_programs_are_charged_to_the_selection() {
-    check_held_programs(true).await;
+    check_held_programs(ProgramSource::Storage).await;
 }
 
 /// A scan's selection charges the extrinsic programs it holds to its reservation, which releases
 /// them with the plan.
 #[tokio::test]
 async fn held_extrinsic_value_programs_are_charged_to_the_selection() {
-    check_held_programs(false).await;
+    check_held_programs(ProgramSource::Bodies).await;
 }
 
 /// The paths of `full` that `narrowed` keeps, as indices of the struct members from the root.
@@ -272,9 +278,16 @@ fn selected_paths(
     }
 }
 
-async fn check_held_programs(storage: bool) {
-    let (projection, table) = if storage {
-        ("value.phase", r#""Ledger"."Events_history""#)
+#[derive(PartialEq, Eq)]
+enum ProgramSource {
+    Storage,
+    Bodies,
+}
+
+async fn check_held_programs(relation: ProgramSource) {
+    let changes = format!("table_changes('Ledger.Record', {FIRST}, {})", FIRST + BLOCKS - 1);
+    let (projection, table): (&str, &str) = if relation == ProgramSource::Storage {
+        ("value.phase", &changes)
     } else {
         ("call.name", "extrinsics")
     };
@@ -315,7 +328,7 @@ async fn check_held_programs(storage: bool) {
     let Selection { _memory: memory, programs } = source.selection.as_ref().unwrap();
     let typed = &source.inputs.first().unwrap().typed;
     let typed = typed.as_ref().unwrap();
-    let full = if storage {
+    let full = if relation == ProgramSource::Storage {
         typed.storage.as_ref().unwrap().value().field()
     } else {
         typed.extrinsics.as_ref().unwrap().field()
@@ -325,17 +338,17 @@ async fn check_held_programs(storage: bool) {
     selected_paths(full.data_type(), narrowed.field().data_type(), &mut Vec::new(), &mut paths);
     let held: usize = programs
         .iter()
-        .map(|(_, selected)| match (storage, selected.as_ref()) {
-            (true, Selected::Storage { program, .. }) => program.size(),
-            (false, Selected::Extrinsics { selection, .. }) => selection.size(),
-            (true, Selected::Extrinsics { selection: _ })
-            | (false, Selected::Storage { program: _ }) => {
+        .map(|(_, selected)| match (&relation, selected.as_ref()) {
+            (ProgramSource::Storage, Selected::Storage { program, .. }) => program.size(),
+            (ProgramSource::Bodies, Selected::Extrinsics { selection, .. }) => selection.size(),
+            (ProgramSource::Storage, Selected::Extrinsics { selection: _ })
+            | (ProgramSource::Bodies, Selected::Storage { program: _ }) => {
                 panic!("the selection must decode the requested program kind")
             }
         })
         .sum();
     assert!(held > 0);
-    if storage {
+    if relation == ProgramSource::Storage {
         let allocation = Arc::new(MemoryConsumer::new("storage value programs").register(&pool));
         assert_eq!(allocation.size(), 0);
         let compiled = crate::history::programs(&source.inputs, &paths, &allocation).unwrap();

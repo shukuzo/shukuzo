@@ -52,11 +52,14 @@ struct Span<T> {
     high: Bound<T>,
 }
 
-/// The raw `state` relation: each entry's value intervals over every available range.
-pub(crate) fn table(statement: &Statement) -> Result<(RangeInclusive<u32>, ViewTable)> {
-    let blocks = 0..=statement.tables.head.header().number;
+/// The raw `state` relation: each entry's value intervals over the requested range.
+pub(crate) fn table(
+    statement: &Statement,
+    blocks: RangeInclusive<u32>,
+) -> Result<(RangeInclusive<u32>, ViewTable)> {
     let history = statement.captured();
-    let (entries, allocation) = entries(statement, &history, &blocks, Extent::Intervals)?;
+    history.require_states(&blocks).map_err(external("state"))?;
+    let (entries, allocation) = entries(statement, &history, &blocks)?;
     let selection = Arc::new(allocation.new_empty());
     let source = StateTable {
         prefix: Arc::from([]),
@@ -79,12 +82,17 @@ pub(crate) fn diff(
     blocks: RangeInclusive<u32>,
 ) -> Result<(RangeInclusive<u32>, ViewTable)> {
     let history = statement.captured();
-    let (entries, allocation) = entries(statement, &history, &blocks, Extent::Whole)?;
-    if entries.is_empty() {
-        return Err(DataFusionError::Plan(format!(
-            "storage_diff has no kept storage over {blocks:?}"
-        )));
+    history.require_states(&blocks).map_err(external("storage_diff"))?;
+    if blocks.start() < blocks.end() {
+        let writes = (*blocks.start() + 1)..=*blocks.end();
+        if let Some(first) = crate::tables::first_unheld(&writes, history.writes()) {
+            return Err(DataFusionError::Plan(format!(
+                "storage_diff cannot read writes at block {first}; held intervals {:?}",
+                history.writes()
+            )));
+        }
     }
+    let (entries, allocation) = entries(statement, &history, &blocks)?;
     let selection = Arc::new(allocation.new_empty());
     let source = StateTable {
         prefix: Arc::from([]),
@@ -106,37 +114,18 @@ pub(crate) fn diff(
     Ok((blocks.clone(), view(statement, source, blocks)?))
 }
 
-/// The blocks over which each entry of a read is read.
-#[derive(Clone, Copy)]
-enum Extent {
-    /// Each interval whose state the store keeps.
-    Intervals,
-    /// The blocks of the read as one range.
-    Whole,
-}
-
-/// Every storage entry `history` holds over `blocks`, each with the blocks it is read over, as
-/// `span` selects them.
+/// Every storage entry the capture holds, assigned the already checked read range.
 fn entries(
     statement: &Statement,
     history: &History,
     blocks: &RangeInclusive<u32>,
-    span: Extent,
 ) -> Result<(Arc<Entries>, Arc<MemoryReservation>)> {
     let allocation = Arc::new(MemoryConsumer::new("state entries").register(&statement.pool));
     let (held, _charge) = history.entries(blocks).map_err(external("state"))?;
-    let ranges = match span {
-        // reason: every storage entry is kept at each block whose state the store keeps.
-        Extent::Intervals => history
-            .kept(&Entry::Main(Key::ChildRoots), blocks.clone())
-            .map_err(external("state"))?,
-        Extent::Whole => vec![blocks.clone()],
-    };
     let mut bytes = size_of::<Vec<(Entry, RangeInclusive<u32>)>>() + 2 * size_of::<usize>();
     for entry in &held {
         let Some(grown) = parity_scale_codec::Encode::encoded_size(entry)
             .checked_add(size_of::<(Entry, RangeInclusive<u32>)>())
-            .and_then(|each| each.checked_mul(ranges.len()))
             .and_then(|each| bytes.checked_add(each))
         else {
             return Err(overflow());
@@ -144,10 +133,7 @@ fn entries(
         bytes = grown;
     }
     allocation.try_grow(bytes)?;
-    let mut entries = Vec::with_capacity(held.len() * ranges.len());
-    for entry in &held {
-        entries.extend(ranges.iter().map(|range| (entry.clone(), range.clone())));
-    }
+    let entries = held.into_iter().map(|entry| (entry, blocks.clone())).collect();
     Ok((Arc::new(entries), allocation))
 }
 
@@ -174,7 +160,7 @@ fn view(
 ) -> Result<ViewTable> {
     let plan =
         LogicalPlanBuilder::scan("state", provider_as_source(Arc::new(source)), None)?.build()?;
-    status::table(statement, plan, None, blocks)
+    status::raw_table(statement, plan, None, blocks)
 }
 
 /// Folds each entry's rows in block order, one entry at a time, holding only each key's latest
@@ -280,12 +266,25 @@ impl TableProvider for StateTable {
             Some(projection) => Arc::new(self.schema.project(projection)?),
             None => Arc::clone(&self.schema),
         };
+        let blocks =
+            source.entries.first().map(|(_, span)| *span.start()..=(*span.end()).min(source.until));
+        let large =
+            blocks.is_some_and(|kept| table::block_count(&kept) >= table::MIN_PARALLEL_WORK);
+        let unrestricted = source.prefix.is_empty() && source.child.is_empty();
+        let partitions = if large && limit.is_none() && unrestricted {
+            table::partitions(
+                u64::try_from(source.entries.len()).expect("an entry count fits u64"),
+                state.config_options().execution.target_partitions,
+            )
+        } else {
+            1
+        };
         Ok(Arc::new(Scan {
             fold: source,
             projection: projection.cloned(),
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema),
-                Partitioning::UnknownPartitioning(1),
+                Partitioning::UnknownPartitioning(partitions),
                 EmissionType::Incremental,
                 Boundedness::Bounded,
             )),
@@ -451,7 +450,7 @@ impl Counters {
     }
 }
 
-/// The plan of a fold: its one partition, projected.
+/// The plan of a fold, with a disjoint range of entries per partition.
 #[derive(Debug)]
 struct Scan {
     fold: StateTable,
@@ -461,7 +460,15 @@ struct Scan {
 }
 
 impl DisplayAs for Scan {
-    fn fmt_as(&self, _display: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if matches!(t, DisplayFormatType::Verbose) {
+            return write!(
+                f,
+                "State: entries={}, partitions={}",
+                self.fold.entries.len(),
+                self.properties.partitioning.partition_count()
+            );
+        }
         write!(f, "State")
     }
 }
@@ -500,13 +507,22 @@ impl ExecutionPlan for Scan {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        if partition != 0 {
-            return Err(DataFusionError::Internal(String::from("State has one partition")));
+        let count = self.properties.partitioning.partition_count();
+        if partition >= count {
+            return Err(DataFusionError::Internal(format!(
+                "state partition {partition} outside {count}"
+            )));
         }
+        let work = u64::try_from(self.fold.entries.len()).expect("an entry count fits u64");
+        let entries = table::partition(work, partition, count);
+        let first = usize::try_from(entries.start).expect("an entry belongs to the input");
+        let end = usize::try_from(entries.end).expect("entry bounds fit the input");
         let batch_size = context.session_config().batch_size();
         let execution = batches::Execution {
             source: self.fold.clone(),
+            entries: first..end,
             working: MemoryConsumer::new("state").register(context.memory_pool()),
+            pool: Arc::clone(context.memory_pool()),
             counters: Arc::new(Counters::new(&self.metrics, partition)),
         };
         let stream = table::stream(
@@ -758,6 +774,13 @@ impl Batches<'_> {
         let size = key.len() + old.map_or(0, <[u8]>::len) + new.map_or(0, <[u8]>::len);
         columns.bytes += size;
         Ok(())
+    }
+
+    fn remaining(&self) -> usize {
+        match &self.open {
+            Some(columns) => self.rows.saturating_sub(columns.keys.len()),
+            None => self.rows,
+        }
     }
 
     fn ready(&self) -> bool {

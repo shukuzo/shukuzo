@@ -234,7 +234,7 @@ async fn a_stream_holds_serving_capacity_between_batches() {
 
 #[tokio::test]
 async fn admitted_partitions_and_aggregates_preserve_answers() {
-    let (_scratch, store, _, _) = crate::history::tests::store(16, None);
+    let (_scratch, store) = crate::history::tests::genesis_store(16);
     let process = Arc::new(Semaphore::new(1));
     let connection = Arc::new(Semaphore::new(1));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -287,7 +287,11 @@ async fn admitted_partitions_and_aggregates_preserve_answers() {
         "SELECT sum(observe_number(number)) AS total FROM blocks",
         "SELECT observe_number(a.number) AS value FROM blocks a JOIN blocks b ON a.number = b.number ORDER BY value",
     ] {
-        let expected = context.sql(sql).await.unwrap().collect().await.unwrap();
+        let oracle = sql.replace(
+            "sum(observe_number(number))",
+            "sum(CAST(observe_number(number) AS DECIMAL(28, 0)))",
+        );
+        let expected = context.sql(&oracle).await.unwrap().collect().await.unwrap();
         let control = StatementControl::new(Some((Arc::clone(&process), Arc::clone(&connection))));
         let session = head.session(None, 64 << 20).await.unwrap().unwrap().with_control(control);
         let before = calls.load(Ordering::SeqCst);

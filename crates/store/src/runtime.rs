@@ -10,11 +10,11 @@ use parking_lot::Mutex;
 use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition};
 use sc_executor::{RuntimeVersionOf as _, read_embedded_version};
 use sc_executor_common::runtime_blob::RuntimeBlob;
-use scale_info::PortableRegistry;
+use scale_info::{PortableRegistry, TypeDefPrimitive};
 use schnellru::{ByLength, LruMap};
 use serde_json::value::RawValue;
 use shukuzo_core::extrinsic::table::Table;
-use shukuzo_core::merkle::Entry;
+use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_executor::Executor;
 use sp_core::OpaqueMetadata;
 use sp_core::traits::{CallContext, CodeExecutor as _, RuntimeCode, WrappedRuntimeCode};
@@ -88,8 +88,8 @@ impl Metadata {
     /// Validates this runtime's timestamp binding using its shared storage declarations.
     pub fn timestamp(
         &self,
-        binding: &([u8; DIGEST_BYTES], scale_info::TypeDefPrimitive),
-    ) -> Result<scale_info::TypeDefPrimitive, StoreError> {
+        binding: &([u8; DIGEST_BYTES], TypeDefPrimitive),
+    ) -> Result<TypeDefPrimitive, StoreError> {
         let Some(declared) = &self.declarations else {
             return Err(StoreError::UnsupportedMetadata);
         };
@@ -99,8 +99,44 @@ impl Metadata {
         crate::schema::timestamp::select(
             types,
             declared.entries().iter().map(|(entry, plain)| (entry, *plain)),
-            binding,
+            &binding.0,
+            Some(&binding.1),
         )
+    }
+
+    /// The storage key and primitive declared for Timestamp.Now, where it exists.
+    pub fn block_time(&self) -> Result<Option<([u8; DIGEST_BYTES], TypeDefPrimitive)>, StoreError> {
+        let Some(declared) = &self.declarations else {
+            return Err(StoreError::UnsupportedMetadata);
+        };
+        let Ok(pallets) = declared.pallets() else { return Err(StoreError::UnsupportedMetadata) };
+        let Some((_, timestamp, _)) = pallets
+            .iter()
+            .filter(|pallet| pallet.name() == "Timestamp")
+            .flat_map(|pallet| pallet.entries())
+            .find(|(name, _, _)| *name == "Now")
+        else {
+            return Ok(None);
+        };
+        let Entry::Main(Key::Prefix(key)) = timestamp else {
+            return Err(StoreError::UnsupportedMetadata);
+        };
+        // reason: declarations exist only for portable metadata.
+        let types = shukuzo_core::schema::registry(&self.original.0.1)
+            .expect("portable metadata has a registry");
+        let primitive = crate::schema::timestamp::select(
+            types,
+            declared.entries().iter().map(|(entry, plain)| (entry, *plain)),
+            key,
+            None,
+        )?;
+        if matches!(
+            primitive,
+            TypeDefPrimitive::Bool | TypeDefPrimitive::Char | TypeDefPrimitive::Str
+        ) {
+            return Err(StoreError::UnsupportedMetadata);
+        }
+        Ok(Some((*key, primitive)))
     }
 
     /// The metadata the runtime declared.
@@ -909,14 +945,12 @@ impl Cache {
             let Some(facts) = self.facts(identity, || Ok(Some(metadata.clone())))? else {
                 return Ok(None);
             };
-            let info = facts.pallets()?.iter().find_map(|pallet| {
-                pallet
-                    .entries()
-                    .find(|(_, declared, _)| *declared == entry)
-                    .map(|(_, _, info)| info.clone())
-            });
-            let Some(info) = info else { return Ok(None) };
-            Ok(Some(Arc::new(Storage::prepared(facts.types(), info)?)))
+            Ok(facts
+                .pallets()?
+                .iter()
+                .find_map(|pallet| pallet.schema(entry, facts.types()))
+                .transpose()?
+                .map(Arc::new))
         })
     }
 

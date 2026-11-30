@@ -1,12 +1,15 @@
 use crate::cli::Format;
 use crate::cli::logging::grouped;
-use arrow::array::{Array, RecordBatch, RecordBatchReader};
+use arrow::array::{Array, AsArray as _, RecordBatch, RecordBatchReader};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatchWriter as _;
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use core::{error, fmt};
+use shukuzo_core::schema::ACCOUNT;
 use shukuzo_sql::export::Writer;
+use shukuzo_sql::status::SS58_FORMAT;
+use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
 use std::fs::File;
 use std::io;
 use std::io::Write;
@@ -133,7 +136,7 @@ async fn persist<T>(
 
 /// Writes `batches` to `output` in `format` as they arrive, returning their schema and row count.
 /// A table has no borders, four spaces between columns, numbers right-aligned with thousands
-/// separators and binary values by their ends; its columns are as wide as the header and the first
+/// separators and full binary values; its columns are as wide as the header and the first
 /// batch's values, and a wider value of a later batch extends its own row.
 pub(crate) async fn render<W: Write + Send + 'static>(
     output: W,
@@ -188,7 +191,7 @@ fn write_batch<W: Write + Send>(
     let rows = batch.num_rows();
     match writer {
         Sink::Table { output, widths } => {
-            let values = values(batch)?;
+            let values = values(schema, batch)?;
             let text = match widths {
                 Some(widths) => lines(schema, &values, widths, rows),
                 None => {
@@ -220,24 +223,46 @@ fn finish<W: Write + Send>(writer: Sink<W>, schema: &Schema) -> Result<(), Arrow
     Ok(())
 }
 
-/// Binary values longer than this are shown by their ends, as a hash is.
-const SHOWN_BYTES: usize = 8;
-
-/// Hexadecimal digits kept at each end of a binary value shown by its ends.
-const SHOWN_DIGITS: usize = 4;
-
 /// Columns of a table are separated by this.
 const GAP: &str = "    ";
 
 /// `batch`'s values as shown, by column.
-fn values(batch: &RecordBatch) -> Result<Vec<Vec<String>>, ArrowError> {
+fn values(schema: &Schema, batch: &RecordBatch) -> Result<Vec<Vec<String>>, ArrowError> {
     let options = FormatOptions::default();
+    let format = schema.metadata().get(SS58_FORMAT).and_then(|number| number.parse::<u16>().ok());
     let mut columns = Vec::new();
-    for array in batch.columns() {
-        let formatter = ArrayFormatter::try_new(array, &options)?;
-        columns.push((0..array.len()).map(|row| value(array, row, &formatter)).collect());
+    // reason: the batch and its reader share the same columns.
+    for (field, array) in schema.fields().iter().zip(batch.columns()) {
+        if field.data_type() == &DataType::FixedSizeBinary(32)
+            && field.metadata().contains_key(ACCOUNT)
+        {
+            let Some(format) = format else {
+                return Err(ArrowError::SchemaError(String::from(
+                    "account display requires properties.ss58Format in the chain specification",
+                )));
+            };
+            columns.push(accounts(array, Ss58AddressFormat::from(format))?);
+        } else {
+            let formatter = ArrayFormatter::try_new(array, &options)?;
+            columns.push((0..array.len()).map(|row| value(array, row, &formatter)).collect());
+        }
     }
     Ok(columns)
+}
+
+fn accounts(array: &dyn Array, format: Ss58AddressFormat) -> Result<Vec<String>, ArrowError> {
+    let values = array.as_fixed_size_binary();
+    let mut output = Vec::with_capacity(values.len());
+    for bytes in values.iter() {
+        let Some(bytes) = bytes else {
+            output.push(String::from("NULL"));
+            continue;
+        };
+        let account = AccountId32::try_from(bytes)
+            .map_err(|()| ArrowError::SchemaError(String::from("account width is 32 bytes")))?;
+        output.push(account.to_ss58check_with_version(format));
+    }
+    Ok(output)
 }
 
 /// Each column's width: its name's, or its widest value's in `values`.
@@ -289,7 +314,7 @@ fn lines(schema: &Schema, values: &[Vec<String>], widths: &[usize], rows: usize)
 
 fn value(array: &dyn Array, row: usize, formatter: &ArrayFormatter<'_>) -> String {
     if array.is_null(row) {
-        return String::new();
+        return String::from("NULL");
     }
     let text = format!("{}", formatter.value(row));
     let data_type = array.data_type();
@@ -302,12 +327,10 @@ fn value(array: &dyn Array, row: usize, formatter: &ArrayFormatter<'_>) -> Strin
     );
     if data_type.is_integer() {
         grouped(text)
-    } else if binary && text.len() / 2 > SHOWN_BYTES {
-        let head: String = text.chars().take(SHOWN_DIGITS).collect();
-        let tail: String = text.chars().skip(text.len() - SHOWN_DIGITS).collect();
-        format!("0x{head}\u{2026}{tail}")
     } else if binary {
         format!("0x{text}")
+    } else if data_type.is_string() && text == "NULL" {
+        String::from("\"NULL\"")
     } else {
         text
     }

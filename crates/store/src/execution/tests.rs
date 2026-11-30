@@ -2627,7 +2627,7 @@ fn executed_below_the_warp_target(records: &[usize]) {
         })
     };
     assert_eq!(read(1), Some((1, Some(value.clone()))), "range 0's own Keys");
-    assert_eq!(read(32), Some((31, Some(value))), "the joined row names range 0");
+    assert_eq!(read(32), Some((1, Some(value))), "the joined row keeps the write");
     assert_eq!(read(35), Some((33, None)), "deleted at 33");
     // reason: a store keeping every entry answers `state_at` and its scans from the intervals, so
     // no ordinary read derives the files generation's timeline (L-AVAIL-1).
@@ -3136,20 +3136,20 @@ fn index_files_derived_before_validation_joins_equal_those_derived_after() {
     let unjoined = below();
     unjoined.starting();
     assert!(unjoined.store.validated().unwrap().is_none_or(|validated| validated < BELOW_STARTING));
-    assert_eq!(
-        rows(&unjoined.store, crate::store::PENDING)
-            .keys()
-            .filter(|(kind, _)| matches!(
-                kind,
-                crate::file::Kind::Storage(crate::file::Storage::Changes(
-                    shukuzo_core::merkle::Entry::Index(_)
-                ))
-            ))
-            .map(|(_, from)| *from)
-            .collect::<Vec<_>>(),
-        [BELOW_STARTING + 1, 2 * BELOW_FILE, 3 * BELOW_FILE, 4 * BELOW_FILE],
-        "each range's index waits"
-    );
+    use crate::import::Occurrence;
+    for occurrence in [Occurrence::Events, Occurrence::Keys, Occurrence::Signers] {
+        let logical = crate::close::tests::kept_account_index();
+        let entry = unjoined.store.core().interpretation.entry(occurrence, &logical).unwrap();
+        let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
+        assert_eq!(
+            rows(&unjoined.store, crate::store::PENDING)
+                .keys()
+                .filter_map(|(held, from)| (held == &kind).then_some(*from))
+                .collect::<Vec<_>>(),
+            [BELOW_STARTING + 1, 2 * BELOW_FILE, 3 * BELOW_FILE, 4 * BELOW_FILE],
+            "each range's {occurrence:?} index waits"
+        );
+    }
     assert_view_holds_the_validated_prefix(&unjoined.store);
     unjoined.genesis();
     assert_eq!(unjoined.store.validated().unwrap(), Some(BELOW_WARP - 1));
@@ -3162,7 +3162,7 @@ fn index_files_derived_before_validation_joins_equal_those_derived_after() {
             .collect::<BTreeMap<_, _>>()
     };
     let expected = range(&index_files(&joined.store));
-    assert_eq!(expected.len(), 4);
+    assert_eq!(expected.len(), 12);
     let found = range(&index_files(&unjoined.store));
     for (kind, from) in expected.keys() {
         assert_eq!(
@@ -3899,6 +3899,8 @@ fn the_first_history_point_moves_when_validation_joins() {
     let index = BTreeSet::from([entry.clone()]);
     let imported = BELOW_WARP + 1;
     assert_eq!(first(&below.store), Some(imported));
+    let entry =
+        below.store.core().interpretation.entry(crate::import::Occurrence::Keys, &entry).unwrap();
     let held = |store: &Store| {
         rows(store, crate::store::FILES)
             .into_iter()
@@ -3920,19 +3922,14 @@ fn the_first_history_point_moves_when_validation_joins() {
         crate::file::Kind::Storage(crate::file::Storage::Snapshot(entry.clone())),
         imported
     )));
-    assert!(from_imported.contains_key(&(
+    assert!(!from_imported.contains_key(&(
         crate::file::Kind::Storage(crate::file::Storage::Changes(entry.clone())),
         imported
     )));
-    assert_eq!(
-        crate::import::index::derived_after(
-            &crate::file::Storage::Changes(entry.clone()),
-            BELOW_WARP,
-            imported
-        ),
-        imported,
-        "the first changes file derives storage presence after its snapshot's block"
-    );
+    assert!(from_imported.contains_key(&(
+        crate::file::Kind::Storage(crate::file::Storage::Changes(entry.clone())),
+        imported + 1
+    )));
     let budget = crate::store::tests::budget();
     let below_warp = 3 * BELOW_FILE + 4;
     let after_warp = imported..=imported + 4;

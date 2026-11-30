@@ -285,10 +285,10 @@ pub(crate) fn run() {
             assert_eq!(expected.num_rows(), if presence == "absent" { 0 } else { count });
             let statements = (0..count).map(|index| {
                 let key = match ids {
-                    Some(ids) => format!(", named_struct('key_0', X'{}')", hex::encode(&ids[index])),
+                    Some(ids) => format!(" WHERE key_0 = X'{}'", hex::encode(&ids[index])),
                     None => String::new(),
                 };
-                format!("SELECT {index} AS point, value FROM entry_at('\"System\".\"{name}\"', {block}{key})")
+                format!("SELECT {index} AS point, value FROM System.{name} VERSION AS OF {block}{key}")
             }).collect::<Vec<_>>().join(" UNION ALL ");
             let sql = format!("SELECT * FROM ({statements}) AS points ORDER BY point");
             inputs

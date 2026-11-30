@@ -873,9 +873,9 @@ fn selected(
             core: &store.core,
             tables: &published,
             catalogue: &published.published.catalogue,
-            ranges: &published.published.ranges,
             indexes: &published.published.indexes,
             blocks_per_file: store.chain().blocks_per_file(),
+            provenance: crate::availability::Provenance::Applied,
         },
         &crate::import::history::point::EntryKey { entry: &entry, key },
         block,
@@ -921,9 +921,9 @@ fn index_walk_passes_a_gap_of_ranges_in_one_step() {
                 core: &store.core,
                 tables: &published,
                 catalogue: &published.published.catalogue,
-                ranges: &published.published.ranges,
                 indexes: &indexes,
                 blocks_per_file,
+                provenance: crate::availability::Provenance::Applied,
             },
             &crate::import::history::point::EntryKey { entry: &entry, key: &key },
             first + 5,
@@ -1046,7 +1046,7 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
 }
 
 /// A key no indexed range holds is read below them from its flat row, which reports the
-/// closed range's snapshot after its write as its version.
+/// write's block.
 #[test]
 fn indexed_misses_fall_to_the_row() {
     let blocks_per_file = 64;
@@ -1079,7 +1079,7 @@ fn indexed_misses_fall_to_the_row() {
     );
     assert_eq!(
         selected(store, &key, 3 * blocks_per_file + 20, None),
-        (Some((None, 2 * blocks_per_file - 1)), 1)
+        (Some((None, blocks_per_file + 5)), 1)
     );
     history.verify(&[key, other], &[]);
 }
@@ -1369,9 +1369,9 @@ fn closed_range_points_read_only_the_chosen_array() {
                 core: &store.core,
                 tables: &published,
                 catalogue: &published.published.catalogue,
-                ranges: &published.published.ranges,
                 indexes: &published.published.indexes,
                 blocks_per_file: store.chain().blocks_per_file(),
+                provenance: crate::availability::Provenance::Applied,
             },
             &crate::import::history::point::EntryKey { entry: &entry, key: &key },
             blocks_per_file + 40,

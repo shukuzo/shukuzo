@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
+use arrow::array::{Array as _, RecordBatch};
 use frame_metadata::{v15, v16};
 use parity_scale_codec::{Decode as _, DecodeAll as _, Encode as _};
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState};
@@ -1162,8 +1162,8 @@ fn any_proxy_type(code: &[u8]) -> String {
     let mut variants = proxy_type.variants.clone();
     variants.sort_by_key(|variant| variant.index);
     format!(
-        "named_struct('tag', CAST({} AS TINYINT UNSIGNED), 'variants', named_struct({}))",
-        variants[0].index,
+        "named_struct('tag', '{}', 'variants', named_struct({}))",
+        variants[0].name,
         variants
             .iter()
             .enumerate()
@@ -1192,7 +1192,7 @@ async fn runtime_calls_are_typed_by_metadata() {
         &store,
         &client,
         "SELECT value.spec_name, value.spec_version, cardinality(value.apis), value.apis[1]['_1'] \
-         FROM runtime_call(1, 'Core', 'version')",
+         FROM runtime_call('Core', 'version', block => 1)",
     )
     .await
     .unwrap();
@@ -1211,7 +1211,7 @@ async fn runtime_calls_are_typed_by_metadata() {
     let rows = query(
         &store,
         &client,
-        "SELECT CAST(value AS VARCHAR) FROM runtime_call(1, 'Metadata', 'metadata_versions')",
+        "SELECT CAST(value AS VARCHAR) FROM runtime_call('Metadata', 'metadata_versions', block => 1)",
     )
     .await
     .unwrap();
@@ -1227,7 +1227,7 @@ async fn runtime_calls_are_typed_by_metadata() {
         &store,
         &client,
         &format!(
-            "SELECT value FROM runtime_call(1, 'AccountNonceApi', 'account_nonce', X'{}')",
+            "SELECT value FROM runtime_call('AccountNonceApi', 'account_nonce', X'{}', block => 1)",
             hex::encode(account)
         ),
     )
@@ -1238,20 +1238,36 @@ async fn runtime_calls_are_typed_by_metadata() {
         (&arrow::datatypes::DataType::UInt32, nonce.to_string())
     );
 
+    let address = sp_core::crypto::Ss58Codec::to_ss58check_with_version(
+        &sp_core::crypto::AccountId32::new(account),
+        42_u16.into(),
+    );
+    let rows = query(
+        &store,
+        &client,
+        &format!("SELECT value FROM runtime_call('AccountNonceApi', 'account_nonce', '{address}')"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(text(&rows, 0), nonce.to_string());
+
     let dynamic = call("SubnetInfoRuntimeApi_get_dynamic_info", &1_u16.encode());
     let rows = query(
         &store,
         &client,
-        "SELECT value IS NULL FROM runtime_call(1, 'SubnetInfoRuntimeApi', 'get_dynamic_info', 1)",
+        "SELECT value IS NULL FROM runtime_call('SubnetInfoRuntimeApi', 'get_dynamic_info', 1, block => 1)",
     )
     .await
     .unwrap();
     assert_eq!(text(&rows, 0), (dynamic == [0]).to_string());
 
-    let error =
-        query(&store, &client, "SELECT * FROM runtime_call(1, 'AccountNonceApi', 'account_nonce')")
-            .await
-            .unwrap_err();
+    let error = query(
+        &store,
+        &client,
+        "SELECT * FROM runtime_call('AccountNonceApi', 'account_nonce', block => 1)",
+    )
+    .await
+    .unwrap_err();
     assert!(error.contains("declares 1 inputs, got 0"), "{error}");
 }
 
@@ -1270,31 +1286,61 @@ async fn runtime_call_set_follows_upgrades() {
 
     for (sql, expected) in [
         (
-            "SELECT value.spec_version FROM runtime_call(1, 'Core', 'version')".to_owned(),
+            "SELECT value.spec_version FROM runtime_call('Core', 'version', block => 1)".to_owned(),
             Ok("447".to_owned()),
         ),
         (
             "SELECT value IS NOT NULL FROM \
-             runtime_call(1, 'SubnetRegistrationRuntimeApi', 'get_network_registration_cost')"
+             runtime_call('SubnetRegistrationRuntimeApi', 'get_network_registration_cost', block => 1)"
                 .to_owned(),
             Ok("true".to_owned()),
         ),
         (
-            "SELECT * FROM runtime_call(0, 'Core', 'version')".to_owned(),
+            "SELECT * FROM runtime_call('Core', 'version', block => 0)".to_owned(),
             Err("metadata V14 at block 0 declares no runtime API"),
         ),
         (
-            "SELECT * FROM runtime_call(1, 'DelegateInfoRuntimeApi', 'get_delegated_stake')"
+            "SELECT * FROM runtime_call('DelegateInfoRuntimeApi', 'get_delegated_stake', block => 1)"
                 .to_owned(),
             Err("Runtime API method `get_delegated_stake` not found"),
         ),
         (
-            format!("SELECT * FROM view_function(0, 'Proxy', 'is_superset', {any}, {any})"),
+            format!("SELECT * FROM view_function('Proxy', 'is_superset', {any}, {any}, block => 0)"),
             Err("metadata V14 at block 0 declares no view function"),
         ),
         (
-            format!("SELECT * FROM view_function(1, 'Proxy', 'is_superset', {any}, {any})"),
+            format!("SELECT * FROM view_function('Proxy', 'is_superset', {any}, {any}, block => 1)"),
             Err("Exported method RuntimeViewFunction_execute_view_function is not found"),
+        ),
+        (
+            "SELECT * FROM runtime_call('Core', 'version', block => 1, block_start => 0)"
+                .to_owned(),
+            Err("cannot combine block with block_start"),
+        ),
+        (
+            "SELECT * FROM runtime_call('Core', 'version', block_end => 1)".to_owned(),
+            Err("needs block_start"),
+        ),
+        (
+            "SELECT * FROM runtime_call('Core', 'version', block_start => 1, block_end => 0)"
+                .to_owned(),
+            Err("invalid runtime_call range 1..=0 at session block 1"),
+        ),
+        (
+            "SELECT * FROM runtime_call('Core', 'version', block => 2)".to_owned(),
+            Err("invalid runtime_call range 2..=2 at session block 1"),
+        ),
+        (
+            "SELECT * FROM runtime_call('Core', 'version', block => null)".to_owned(),
+            Err("invalid block for runtime_call"),
+        ),
+        (
+            "SELECT * FROM runtime_call('Core', 'version', block => 1, block => 1)".to_owned(),
+            Err("repeated argument block"),
+        ),
+        (
+            "SELECT * FROM runtime_call('Core', 'version', unknown => 1)".to_owned(),
+            Err("unknown argument unknown"),
         ),
     ] {
         match (query(&store, &client, &sql).await, expected) {
@@ -1303,9 +1349,12 @@ async fn runtime_call_set_follows_upgrades() {
             (actual, expected) => panic!("{sql}: {actual:?}, expected {expected:?}"),
         }
     }
-    let call = format!("SELECT * FROM view_function(1, 'Proxy', 'is_superset', {any}, {any})");
+    let call =
+        format!("SELECT * FROM view_function('Proxy', 'is_superset', {any}, {any}, block => 1)");
     let fields = query(&store, &client, &format!("DESCRIBE {call}")).await.unwrap();
-    assert_eq!(text(&fields, 0), "value");
+    assert_eq!(text(&fields, 0), "block");
+    assert_eq!(fields.num_rows(), 2);
+    assert_eq!(arrow::util::display::array_value_to_string(fields.column(0), 1).unwrap(), "value");
     let _ = query(&store, &client, &format!("EXPLAIN {call}")).await.unwrap();
 }
 
@@ -1397,7 +1446,7 @@ async fn calls_pin_their_block() {
         import(header);
     }
     let call = |block: u32| {
-        format!("SELECT value.spec_version FROM runtime_call({block}, 'Core', 'version')")
+        format!("SELECT value.spec_version FROM runtime_call('Core', 'version', block => {block})")
     };
     let retained = query(&store, &client, &call(1)).await.unwrap();
     assert_eq!(text(&retained, 0), "447");
@@ -2453,7 +2502,9 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
                 .map_err(|error| shukuzo_core::error::report(&error))?
                 .with_executor(executor)
                 .execute(
-                    &format!("SELECT * FROM view_function(0, 'Example', 'read', {argument})"),
+                    &format!(
+                        "SELECT value FROM view_function('Example', 'read', {argument}, block => 0)"
+                    ),
                     ParamValues::List(Vec::new()),
                 )
                 .await
@@ -2493,6 +2544,10 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
 
 #[tokio::test]
 async fn runtime_call_results_require_complete_scale_and_decode_memory() {
+    #[derive(scale_info::TypeInfo)]
+    struct Input {
+        _bytes: [u8; 4],
+    }
     let metadata: frame_metadata::RuntimeMetadataPrefixed = v15::RuntimeMetadataV15::new(
         Vec::new(),
         v15::ExtrinsicMetadata {
@@ -2517,12 +2572,21 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
                     docs: Vec::new(),
                 },
                 v15::RuntimeApiMethodMetadata {
+                    name: "record",
+                    inputs: vec![v15::RuntimeApiMethodParamMetadata {
+                        name: "argument",
+                        ty: meta_type::<Input>(),
+                    }],
+                    output: meta_type::<u32>(),
+                    docs: Vec::new(),
+                },
+                v15::RuntimeApiMethodMetadata {
                     name: "wide",
                     inputs: vec![v15::RuntimeApiMethodParamMetadata {
                         name: "argument",
                         ty: meta_type::<u32>(),
                     }],
-                    output: meta_type::<[u32; 4096]>(),
+                    output: meta_type::<[u32; 65_536]>(),
                     docs: Vec::new(),
                 },
             ],
@@ -2537,10 +2601,11 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
     )
     .into();
     let calls = [
+        ("Example_record", 0x04030201_u32, vec![73, 0, 0, 0]),
         ("Example_read", 7_u32, vec![42, 0, 0, 0]),
         ("Example_read", 8, vec![42, 0, 0]),
         ("Example_read", 9, vec![42, 0, 0, 0, 99]),
-        ("Example_wide", 7, vec![0; 4096 * size_of::<u32>()]),
+        ("Example_wide", 7, vec![0; 65_536 * size_of::<u32>()]),
     ]
     .map(|(method, argument, output)| (method, argument.to_le_bytes().to_vec(), output));
     let code = runtime::checking(
@@ -2598,7 +2663,7 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
         )
         .unwrap(),
     );
-    let read = |method, argument, bytes| {
+    let read = |method, argument: &'static str, bytes| {
         let store = Arc::clone(&store);
         let executor = Arc::clone(&executor);
         async move {
@@ -2608,7 +2673,7 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
                 .map_err(|error| shukuzo_core::error::report(&error))?
                 .with_executor(executor)
                 .execute(
-                    &format!("SELECT * FROM runtime_call(0, 'Example', '{method}', {argument})"),
+                    &format!("SELECT value FROM runtime_call('Example', '{method}', {argument}, block => 0)"),
                     ParamValues::List(Vec::new()),
                 )
                 .await
@@ -2619,15 +2684,25 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
                 .map_err(|error| shukuzo_core::error::report(&error))
         }
     };
-    let [row]: [RecordBatch; 1] = read("read", 7, 4 << 20).await.unwrap().try_into().unwrap();
+    let [record]: [RecordBatch; 1] = read("record", "named_struct('_bytes', X'01020304')", 4 << 20)
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(text(&record, 0), "73");
+    let [row]: [RecordBatch; 1] = read("read", "7", 4 << 20).await.unwrap().try_into().unwrap();
     assert_eq!(row.num_rows(), 1);
     assert_eq!(row.schema().field(0).data_type(), &arrow::datatypes::DataType::UInt32);
     assert_eq!(text(&row, 0), "42");
-    let truncated = read("read", 8, 4 << 20).await.unwrap_err();
+    let undeclared = read("missing", "7", 4 << 20).await.unwrap_err();
+    assert!(undeclared.contains("block 0"), "{undeclared}");
+    assert!(undeclared.contains("missing"), "{undeclared}");
+    let truncated = read("read", "8", 4 << 20).await.unwrap_err();
     assert!(truncated.contains("runtime call result"), "{truncated}");
-    let trailing = read("read", 9, 4 << 20).await.unwrap_err();
+    assert!(truncated.contains("block 0"), "{truncated}");
+    let trailing = read("read", "9", 4 << 20).await.unwrap_err();
     assert!(trailing.ends_with("runtime call result leaves 1 undecoded bytes"), "{trailing}");
-    let [wide]: [RecordBatch; 1] = read("wide", 7, 4 << 20).await.unwrap().try_into().unwrap();
+    let [wide]: [RecordBatch; 1] = read("wide", "7", 4 << 20).await.unwrap().try_into().unwrap();
     assert_eq!(wide.num_rows(), 1);
     assert_eq!(
         wide.column(0)
@@ -2635,10 +2710,391 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
             .downcast_ref::<arrow::array::FixedSizeListArray>()
             .unwrap()
             .value_length(),
-        4096,
+        65_536,
     );
-    let exhausted = read("wide", 7, 4096).await.unwrap_err();
+    let exhausted = read("wide", "7", 64 << 10).await.unwrap_err();
     assert!(exhausted.contains("runtime call decode"), "{exhausted}");
-    let [row]: [RecordBatch; 1] = read("read", 7, 4 << 20).await.unwrap().try_into().unwrap();
+    assert!(exhausted.contains("262144 bytes") && exhausted.contains("65536 bytes"), "{exhausted}");
+    assert!(exhausted.contains("block 0"), "{exhausted}");
+    let [row]: [RecordBatch; 1] = read("read", "7", 4 << 20).await.unwrap().try_into().unwrap();
     assert_eq!(text(&row, 0), "42");
+}
+
+fn series_code(
+    spec: u32,
+    inputs: Vec<v15::RuntimeApiMethodParamMetadata>,
+    output: scale_info::MetaType,
+    call: (Vec<u8>, Vec<u8>),
+) -> Vec<u8> {
+    let metadata: frame_metadata::RuntimeMetadataPrefixed = v15::RuntimeMetadataV15::new(
+        Vec::new(),
+        v15::ExtrinsicMetadata {
+            version: 4,
+            address_ty: meta_type::<()>(),
+            call_ty: meta_type::<()>(),
+            signature_ty: meta_type::<()>(),
+            extra_ty: meta_type::<()>(),
+            signed_extensions: Vec::new(),
+        },
+        meta_type::<()>(),
+        vec![v15::RuntimeApiMetadata {
+            name: "Example",
+            methods: vec![v15::RuntimeApiMethodMetadata {
+                name: "read",
+                inputs,
+                output,
+                docs: Vec::new(),
+            }],
+            docs: Vec::new(),
+        }],
+        v15::OuterEnums {
+            call_enum_ty: meta_type::<()>(),
+            event_enum_ty: meta_type::<()>(),
+            error_enum_ty: meta_type::<()>(),
+        },
+        v15::CustomMetadata { map: BTreeMap::new() },
+    )
+    .into();
+    runtime::checking(
+        &[
+            (
+                "Core_version",
+                runtime::version(
+                    "generated",
+                    spec,
+                    1,
+                    &[("Core", 4), ("Metadata", 1), ("Example", 1)],
+                )
+                .encode(),
+            ),
+            ("Metadata_metadata", metadata.encode().encode()),
+        ],
+        &[("Example_read", call.0, call.1)],
+    )
+}
+
+#[tokio::test]
+async fn call_series_uses_post_state_and_maps_arguments_by_name() {
+    #[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
+    struct Before {
+        shared: u16,
+        earlier: u32,
+    }
+    #[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
+    struct After {
+        added: bool,
+        shared: u32,
+    }
+    let parameter = |name, ty| v15::RuntimeApiMethodParamMetadata { name, ty };
+    let first = series_code(
+        1,
+        vec![parameter("block", meta_type::<u16>()), parameter("flag", meta_type::<bool>())],
+        meta_type::<Before>(),
+        ((9_u16, true).encode(), Before { shared: 10, earlier: 11 }.encode()),
+    );
+    let second = series_code(
+        2,
+        vec![parameter("flag", meta_type::<bool>()), parameter("block", meta_type::<u32>())],
+        meta_type::<After>(),
+        ((true, 9_u32).encode(), After { added: true, shared: 70_000 }.encode()),
+    );
+    let third = series_code(
+        3,
+        vec![parameter("flag", meta_type::<bool>()), parameter("different", meta_type::<u32>())],
+        meta_type::<After>(),
+        ((true, 9_u32).encode(), vec![1_u8]),
+    );
+    let states = [first, second, third].map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+    let headers = history::headers(
+        0,
+        H256::zero(),
+        states.iter().map(|state| {
+            (
+                BlakeTwo256::trie_root(state.clone().into_iter().collect(), StateVersion::V1),
+                BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
+            )
+        }),
+    );
+    let forks: Vec<_> =
+        headers.iter().map(|header| spec::fork(0, (header.hash(), header.number))).collect();
+    let document =
+        serde_json::to_vec(&spec::document("call-series", states[0].clone(), &forks)).unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = crate::setup::store(directory.path(), &document, 32);
+    let mut authority = store.authority_set();
+    for (header, state) in headers.iter().zip(states) {
+        let at = authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
+        let _import = store.import_lock().write();
+        if header.number == 0 {
+            let rows = state.into_iter().map(|(key, value)| {
+                Ok(shukuzo_store::Row { child: None, key, value: StorageBytes::hashed(value) })
+            });
+            let _ = store.bootstrap(rows, &at, None).unwrap();
+        } else {
+            let _ = store
+                .commit(
+                    shukuzo_store::Candidate {
+                        changes: Unfinalized::new(
+                            header.clone(),
+                            state.into_iter().map(|(key, value)| (key, Some(value))).collect(),
+                            Vec::new(),
+                            StateVersion::V1,
+                        ),
+                        body: history::empty_body(),
+                        version: StateVersion::V1,
+                    },
+                    &at,
+                )
+                .unwrap();
+        }
+    }
+    let wasm = crate::support::executor();
+    let executor = Arc::new(
+        sc_service::LocalCallExecutor::new(
+            Arc::clone(&store),
+            wasm.clone(),
+            sc_service::ClientConfig::default(),
+            sc_client_api::execution_extensions::ExecutionExtensions::new(None, Arc::new(wasm)),
+        )
+        .unwrap(),
+    );
+    let head = Head::new(Arc::clone(&store));
+    let at_one = store.finalized(Some(&sp_runtime::generic::BlockId::Number(1))).unwrap().unwrap();
+    let session = async || {
+        Session::new(&head, at_one.clone(), 64 << 20).await.unwrap().with_executor(executor.clone())
+    };
+    let reader = session().await.execute(
+        "SELECT * FROM runtime_call('Example', 'read', true, 9, block_start => 0) ORDER BY block",
+        ParamValues::List(Vec::new()),
+    ).await.unwrap();
+    let schema = reader.schema();
+    let status: serde_json::Value =
+        serde_json::from_str(&schema.metadata()["shukuzo.status"]).unwrap();
+    assert_eq!(status["head"]["number"], 1);
+    assert_eq!(status["head"]["hash"], format!("{:x}", headers[1].hash()));
+    assert_eq!(status["inputs"][0]["from_block"], 0);
+    assert_eq!(status["inputs"][0]["to_block"], 2);
+    assert_eq!(status["inputs"][0]["state_code"][0]["spec_version"], 1);
+    assert_eq!(status["inputs"][0]["state_code"][1]["spec_version"], 2);
+    let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap();
+    let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
+    assert_eq!(rows.num_rows(), 2);
+    let values = rows.column(1).as_any().downcast_ref::<arrow::array::StructArray>().unwrap();
+    assert_eq!(values.column_names(), ["added", "shared", "earlier"]);
+    assert_eq!(
+        values.column(1).as_any().downcast_ref::<arrow::array::UInt32Array>().unwrap().values(),
+        &[10, 70_000]
+    );
+    assert_eq!(arrow::util::display::array_value_to_string(rows.column(0), 0).unwrap(), "0");
+    assert_eq!(arrow::util::display::array_value_to_string(rows.column(0), 1).unwrap(), "1");
+    assert!(values.column(0).is_null(0));
+    assert!(values.column(2).is_null(1));
+    assert_eq!(arrow::util::display::array_value_to_string(values.column(2), 0).unwrap(), "11");
+
+    let reader = session()
+        .await
+        .execute(
+            "SELECT block, value.shared FROM runtime_call('Example', 'read', true, 9)",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap();
+    let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(text(&row, 0), "1");
+    assert_eq!(text(&row, 1), "70000");
+
+    let latest = store.finalized(None).unwrap().unwrap();
+    let before = store.states(&headers[0].hash());
+    let error = Session::new(&head, latest, 64 << 20).await.unwrap().with_executor(executor)
+        .execute(
+            "SELECT block FROM runtime_call('Example', 'read', true, 9, block_start => 0) WHERE false",
+            ParamValues::List(Vec::new()),
+        ).await.err().unwrap();
+    let error = shukuzo_core::error::report(&error);
+    assert!(
+        error.contains("block 2") && error.contains("different") && error.contains("spec 3"),
+        "{error}"
+    );
+    assert_eq!(store.states(&headers[0].hash()), before);
+}
+
+#[tokio::test]
+async fn call_series_refuses_an_interior_state_gap_before_execution() {
+    let code = series_code(1, Vec::new(), meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
+    let top = BTreeMap::from([(CODE.to_vec(), code)]);
+    let root = BlakeTwo256::trie_root(top.clone().into_iter().collect(), StateVersion::V1);
+    let headers = history::headers(
+        0,
+        H256::zero(),
+        core::iter::repeat_n(
+            (root, BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1)),
+            3,
+        ),
+    );
+    let (forks, proofs) = generated::finality(&[&headers[1], &headers[2]]);
+    let document = serde_json::to_vec(&spec::document("call-gap", top.clone(), &forks)).unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = crate::setup::store(directory.path(), &document, 32);
+    let fragments: Vec<_> = headers[1..]
+        .iter()
+        .zip(proofs)
+        .map(|(header, justification)| shukuzo_store::finality::WarpSyncFragment {
+            header: header.clone(),
+            justification,
+        })
+        .collect();
+    store.warp(&fragments).unwrap();
+    let target = &headers[2];
+    let storage = sp_storage::Storage { top, children_default: Default::default() };
+    let mut operation = store.begin_operation().unwrap();
+    let _ = operation.reset_storage(storage.clone(), StateVersion::V1).unwrap();
+    operation
+        .set_block_data(target.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    let _ = shukuzo_store::testing::record_ancestry(
+        &store,
+        vec![(headers[1].clone(), Vec::new()), (headers[0].clone(), Vec::new())],
+    )
+    .unwrap();
+    let wasm = crate::support::executor();
+    let executor = Arc::new(
+        sc_service::LocalCallExecutor::new(
+            Arc::clone(&store),
+            wasm.clone(),
+            sc_service::ClientConfig::default(),
+            sc_client_api::execution_extensions::ExecutionExtensions::new(None, Arc::new(wasm)),
+        )
+        .unwrap(),
+    );
+    let head = Head::new(Arc::clone(&store));
+    let at = store.finalized(None).unwrap().unwrap();
+    let session = async || {
+        Session::new(&head, at.clone(), 64 << 20).await.unwrap().with_executor(executor.clone())
+    };
+    let head_before = store.head();
+    let revision_before = store.revision();
+    let point = "SELECT block, value FROM runtime_call('Example', 'read', block => 0)";
+    let unavailable =
+        session().await.execute(point, ParamValues::List(Vec::new())).await.err().unwrap();
+    let unavailable = shukuzo_core::error::report(&unavailable);
+    assert!(unavailable.contains("no history is kept at block 0"), "{unavailable}");
+
+    let lower = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
+    let _lower = shukuzo_store::execution::Run::new(lower, 1 << 20).unwrap();
+    assert_eq!(store.validated().unwrap(), Some(0));
+    assert!(store.have_state_at(headers[0].hash(), 0));
+    assert!(!store.have_state_at(headers[1].hash(), 1));
+    assert!(store.have_state_at(target.hash(), 2));
+
+    assert_eq!(store.head(), head_before);
+    assert!(store.revision() > revision_before);
+    let reader = session().await.execute(point, ParamValues::List(Vec::new())).await.unwrap();
+    let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(text(&row, 0), "0");
+    assert_eq!(text(&row, 1), "7");
+
+    let before = store.states(&headers[0].hash());
+    let error = session()
+        .await
+        .execute(
+            "SELECT * FROM runtime_call('Example', 'read', block_start => 0) WHERE value = 0",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .err()
+        .unwrap();
+    let error = shukuzo_core::error::report(&error);
+    assert!(error.contains("no history is kept at block 1"), "{error}");
+    assert_eq!(store.states(&headers[0].hash()), before);
+
+    assert!(!store.write_ranges(&at).iter().any(|range| range.contains(&2)));
+    let reader = session()
+        .await
+        .execute(
+            "SELECT * FROM runtime_call('Example', 'read', block => 2)",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap();
+    let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(text(&row, 0), "2");
+    assert_eq!(text(&row, 1), "7");
+
+    let reader = session()
+        .await
+        .execute(
+            "SELECT block, value FROM runtime_call('Example', 'read', block_start => 0) \
+             WHERE block = 2",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap();
+    let status: serde_json::Value =
+        serde_json::from_str(&reader.schema().metadata()["shukuzo.status"]).unwrap();
+    assert_eq!(status["inputs"][0]["from_block"], 2);
+    assert_eq!(status["inputs"][0]["to_block"], 3);
+    let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(text(&row, 0), "2");
+    assert_eq!(text(&row, 1), "7");
+
+    let reader = session()
+        .await
+        .execute(
+            "SELECT a.block, b.block FROM \
+             runtime_call('Example', 'read', block_start => 0) AS a CROSS JOIN \
+             runtime_call('Example', 'read', block_start => 0) AS b \
+             WHERE a.block = 0 AND b.block = 2",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap();
+    let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(text(&row, 0), "0");
+    assert_eq!(text(&row, 1), "2");
+
+    let before = (store.states(&headers[0].hash()), store.states(&target.hash()));
+    let reader = session()
+        .await
+        .execute(
+            "SELECT * FROM runtime_call('Example', 'read', block_start => 0) WHERE block > 2",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reader.schema().field(1).data_type(), &arrow::datatypes::DataType::UInt32);
+    let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    assert_eq!((store.states(&headers[0].hash()), store.states(&target.hash())), before);
 }

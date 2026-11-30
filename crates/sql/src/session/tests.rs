@@ -14,6 +14,7 @@ use datafusion::optimizer::analyzer::Analyzer;
 use datafusion::optimizer::optimizer::Optimizer;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+use futures::TryStreamExt as _;
 use std::fmt;
 use std::sync::Arc;
 
@@ -59,6 +60,9 @@ impl Session {
             executor: self.executor.clone(),
             work: self.work.clone(),
             reuse: None,
+            follow_head: false,
+            runtimes: Arc::clone(&self.runtimes),
+            revision: self.revision,
         }
         .planning(sql, parameters, move |mut session, sql, parameters| async move {
             let relations = if declarations { Relations::Declared } else { Relations::Named };
@@ -373,7 +377,7 @@ async fn token_bound_statements_fit_the_work_budget() {
         assert_eq!(tokens(&sql), bound);
         sql
     };
-    let (_directory, store, _, _) = crate::history::tests::store(4, None);
+    let (_directory, store) = crate::history::tests::genesis_store(4);
     let head = store.authority_set().head().unwrap().clone();
     let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
     let mut statements = vec![
@@ -386,7 +390,7 @@ async fn token_bound_statements_fit_the_work_budget() {
             ")",
             "",
         ),
-        at_bound("SELECT key FROM storage_diff(4094", "+0", ",4095) d", ""),
+        at_bound("SELECT key FROM storage_diff(1", "+0", ",2) d", ""),
     ];
     for (opening, closing) in [("- ", ""), ("(", ")")] {
         let nested = |depth: usize| {
@@ -398,17 +402,15 @@ async fn token_bound_statements_fit_the_work_budget() {
             )
         };
         let depth = (0..)
-            .find(|depth| match crate::session::statement(&session.state, &nested(depth + 1)) {
-                Ok(_) => false,
-                Err(DataFusionError::SQL(error, _))
-                    if matches!(
-                        *error,
-                        datafusion::sql::sqlparser::parser::ParserError::RecursionLimitExceeded
-                    ) =>
-                {
-                    true
-                }
-                Err(error) => panic!("{error}"),
+            .find(|depth| {
+                let Err(error) = crate::session::statement(&session.state, &nested(depth + 1))
+                else {
+                    return false;
+                };
+                assert!(matches!(error.find_root(), DataFusionError::SQL(source, _)
+                    if matches!(source.as_ref(), datafusion::sql::sqlparser::parser::ParserError::RecursionLimitExceeded)),
+                    "{error}");
+                true
             })
             .unwrap();
         statements.push(nested(depth));
@@ -452,7 +454,7 @@ impl datafusion::optimizer::analyzer::AnalyzerRule for PlanningThreads {
 
 #[tokio::test]
 async fn planning_phases_leave_the_async_caller() {
-    let (_directory, store, _, _) = crate::history::tests::store(0, None);
+    let (_directory, store) = crate::history::tests::genesis_store(0);
     let calls = Arc::new(AtomicUsize::new(0));
     let inline = Arc::new(AtomicUsize::new(0));
     let mut head = Head::new(store);
@@ -485,9 +487,7 @@ async fn planning_phases_leave_the_async_caller() {
 
 #[tokio::test]
 async fn admitted_subqueries_answer_like_copied_rows() {
-    use futures::TryStreamExt as _;
-
-    let (_directory, store, _, _) = crate::history::tests::store(16, None);
+    let (_directory, store) = crate::history::tests::genesis_store(16);
     let head = store.authority_set().head().unwrap().clone();
     let owner = Head::new(Arc::clone(&store));
     let session = Session::new(&owner, head.clone(), 64 << 20).await.unwrap();
@@ -549,4 +549,44 @@ async fn admitted_subqueries_answer_like_copied_rows() {
         .unwrap_err();
     assert_eq!(actual.find_root().to_string(), expected.find_root().to_string());
     assert!(expected.to_string().contains("declared as non-nullable"));
+}
+
+#[tokio::test]
+async fn temporal_unpinned_execution_starts_at_the_current_head() {
+    use crate::history::tests::runtimes::{append, setup};
+    use sp_storage::well_known_keys::CODE;
+    use std::collections::BTreeMap;
+
+    let code = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        shukuzo_test_support::runtime::pallets_metadata(Vec::new()),
+    );
+    let state = BTreeMap::from([(Vec::from(CODE), code)]);
+    let (_directory, store, headers, mut authority, _) =
+        setup(&[state.clone(), state.clone()], serde_json::json!({}), serde_json::json!({}), 0);
+    let head = Head::new(Arc::clone(&store));
+    let unpinned = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let fixed = head
+        .session(Some(&sp_runtime::generic::BlockId::Number(0)), 64 << 20)
+        .await
+        .unwrap()
+        .unwrap();
+    append(&store, &mut authority, &headers[1], &state, &state);
+    let sessions = [(unpinned, 1), (fixed, 0)];
+    for (session, expected) in sessions {
+        let stream = session
+            .stream("SELECT max(number) AS head FROM blocks", ParamValues::List(Vec::new()))
+            .await
+            .unwrap();
+        let status: serde_json::Value =
+            serde_json::from_str(&stream.schema().metadata()["shukuzo.status"]).unwrap();
+        assert_eq!(status["head"]["number"], expected);
+        let rows: Vec<arrow::array::RecordBatch> = stream.try_collect().await.unwrap();
+        assert_eq!(
+            arrow::array::as_primitive_array::<arrow::datatypes::UInt32Type>(rows[0].column(0))
+                .value(0),
+            expected
+        );
+    }
 }

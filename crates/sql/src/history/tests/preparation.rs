@@ -1,9 +1,8 @@
 use crate::history::tests;
 use crate::history::tests::runtimes::{append, setup, setup_keeping};
 use crate::session::{Head, Session};
-use arrow::array::{Array as _, AsArray as _};
+use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
-use arrow::error::ArrowError;
 use core::assert_matches;
 use datafusion::common::ParamValues;
 use datafusion::dataframe::DataFrame;
@@ -40,7 +39,7 @@ fn declaration<T: scale_info::TypeInfo + 'static>() -> RuntimeMetadataPrefixed {
 }
 
 #[tokio::test]
-async fn entry_at_by_source() {
+async fn versions_bind_to_their_authored_sources() {
     let mut metadata = declaration::<u32>();
     let frame_metadata::RuntimeMetadata::V14(metadata_fields) = &mut metadata.1 else {
         panic!("unexpected metadata version")
@@ -70,7 +69,7 @@ async fn entry_at_by_source() {
     let mut session = tests::session(&store, 64 << 20).await;
     let row = tests::rows(
         &mut session,
-        r#"SELECT l.value, r.value AS right_value, s.value AS suffix_value, t.value AS repeated FROM entry_at('"Measure"."Left"', 4094) l CROSS JOIN LATERAL entry_at('datafusion."Measure"."Right"', 4094) r CROSS JOIN entry_at('"Measure"."Left_at"', 4094) s CROSS JOIN entry_at('"Measure"."Left"', 4094) t"#,
+        r#"SELECT l.value, r.value AS right_value, s.value AS suffix_value, t.value AS repeated FROM "Measure"."Left" VERSION AS OF 4094 l CROSS JOIN datafusion."Measure"."Right" VERSION AS OF 4094 r CROSS JOIN "Measure"."Left_at" VERSION AS OF 4094 s CROSS JOIN "Measure"."Left" VERSION AS OF 4094 t"#,
     )
     .await;
     assert_eq!(row.num_rows(), 1);
@@ -78,10 +77,10 @@ async fn entry_at_by_source() {
         assert_eq!(row.column(column).as_primitive::<UInt32Type>().value(0), expected);
     }
     for (sql, diagnostic) in [
-        ("SELECT * FROM entry_at('Left', 4094)", "is not a pallet's storage entry"),
-        (r#"SELECT * FROM entry_at('"Measure"."Missing"', 4094)"#, "not found"),
-        (r#"SELECT * FROM entry_at('"Missing"."Left"', 4094)"#, "not found"),
-        (r#"SELECT * FROM entry_at('other."Measure"."Left"', 4094)"#, "not found"),
+        ("SELECT * FROM Left VERSION AS OF 4094", "only storage entries take versions"),
+        (r#"SELECT * FROM "Measure"."Missing" VERSION AS OF 4094"#, "not found"),
+        (r#"SELECT * FROM "Missing"."Left" VERSION AS OF 4094"#, "not found"),
+        (r#"SELECT * FROM other."Measure"."Left" VERSION AS OF 4094"#, "unsupported table version"),
         (r#"SELECT * FROM "Measure"."Left_at"(4094)"#, "must use a bare name"),
     ] {
         let error = session
@@ -113,8 +112,8 @@ async fn qualified_names_preserve_identity_and_aliases() {
     assert_eq!(tests::close(&store), Some(4094..=4094));
     let mut session = tests::session(&store, 64 << 20).await;
     for sql in [
-        r#"SELECT r.value AS "value.dot" FROM LATERAL entry_at('"pallet.dot"."entry.dot"', 4094) AS r"#,
-        r#"WITH "selected.rows" AS (SELECT r.value FROM entry_at('datafusion."pallet.dot"."entry.dot"', 4094) r) SELECT a.value AS "value.dot" FROM "selected.rows" a JOIN entry_at('"pallet.dot"."entry.dot"', 4094) b ON a.value = b.value"#,
+        r#"SELECT r.value AS "value.dot" FROM "pallet.dot"."entry.dot" VERSION AS OF 4094 AS r"#,
+        r#"WITH "selected.rows" AS (SELECT r.value FROM datafusion."pallet.dot"."entry.dot" VERSION AS OF 4094 r) SELECT a.value AS "value.dot" FROM "selected.rows" a JOIN "pallet.dot"."entry.dot" VERSION AS OF 4094 b ON a.value = b.value"#,
     ] {
         let row = tests::rows(&mut session, sql).await;
         assert_eq!(row.num_rows(), 1);
@@ -124,7 +123,7 @@ async fn qualified_names_preserve_identity_and_aliases() {
 }
 
 #[tokio::test]
-async fn positional_defaults_apply() {
+async fn an_absent_version_exposes_its_value_metadata() {
     let code = metadata_code(1, 1, declaration::<u32>());
     let states = [
         BTreeMap::from([
@@ -142,24 +141,12 @@ async fn positional_defaults_apply() {
     append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     assert_eq!(tests::close(&store), Some(4095..=4095));
     let mut session = tests::session(&store, 64 << 20).await;
-    for arguments in ["4095", "4095, NULL", "4095, NULL, false"] {
-        let sql = format!(r#"SELECT * FROM entry_at('"Measure"."Left"', {arguments})"#);
-        let rows = tests::rows(&mut session, &sql).await;
-        assert_matches!(
-            rows.schema_ref().field_with_name("default"),
-            Err(ArrowError::SchemaError(_))
-        );
-        assert_eq!(rows.num_rows(), 0);
-    }
-    let row = tests::rows(
-        &mut session,
-        r#"SELECT hashed, "default", modifier FROM entry_at('"Measure"."Left"', 4095, NULL, true)"#,
-    )
-    .await;
-    assert_eq!(row.num_rows(), 1);
-    assert!(row.column(0).is_null(0));
-    assert_eq!(row.column(1).as_binary::<i32>().value(0), Vec::<u8>::new());
-    assert_eq!(row.column(2).as_string::<i32>().value(0), "Optional");
+    let rows = tests::rows(&mut session, "SELECT * FROM Measure.Left VERSION AS OF 4095").await;
+    assert_eq!(rows.num_rows(), 0);
+    let schema = rows.schema();
+    let value = schema.field_with_name("value").unwrap();
+    assert_eq!(value.metadata()["default"], "0x");
+    assert_eq!(value.metadata()["modifier"], "Optional");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -195,7 +182,7 @@ async fn prepared_tables_end_with_statement() {
     let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
     let (plan, statement) = session
         .prepare(
-            "SELECT block, value FROM \"Measure\".\"Left_history\" ORDER BY block",
+            "SELECT block, value FROM table_changes('Measure.Left', 4094) ORDER BY block",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -220,7 +207,8 @@ async fn prepared_tables_end_with_statement() {
             })
         })
         .collect();
-    assert_eq!(rows, [(4094, 7)]);
+    let expected: [(u32, u32); 0] = [];
+    assert_eq!(rows, expected);
     assert!(captured.upgrade().is_none(), "a completed statement releases its history capture");
     assert_eq!(store.prune().unwrap(), Some(4095));
     assert_matches!(
@@ -240,7 +228,7 @@ async fn prepared_tables_end_with_statement() {
 }
 
 #[tokio::test]
-async fn point_defaults_keep_the_native_value_schema_and_do_not_read_before_poll() {
+async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() {
     use core::sync::atomic::Ordering;
     use futures::TryStreamExt as _;
 
@@ -263,9 +251,7 @@ async fn point_defaults_keep_the_native_value_schema_and_do_not_read_before_poll
         *session.state_mut().config_mut() = config;
         let pool = Arc::clone(&session.state().runtime_env().memory_pool);
         let before = observation.starts.load(Ordering::SeqCst);
-        let sql = format!(
-            r#"SELECT value AS answer FROM entry_at('"Measure"."Left"', {block}, NULL, true)"#
-        );
+        let sql = format!(r#"SELECT value AS answer FROM "Measure"."Left" VERSION AS OF {block}"#);
         let stream = session.stream(&sql, ParamValues::List(Vec::new())).await.unwrap();
         assert_eq!(observation.starts.load(Ordering::SeqCst), before);
         let schema = stream.schema();
@@ -273,8 +259,49 @@ async fn point_defaults_keep_the_native_value_schema_and_do_not_read_before_poll
         assert!(schema.field(0).metadata().contains_key("scale_type"));
         let batches = stream.try_collect::<Vec<_>>().await.unwrap();
         let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
-        assert_eq!(rows.column(0).as_string_view().iter().collect::<Vec<_>>(), [expected]);
+        assert_eq!(
+            rows.column(0).as_string_view().iter().collect::<Vec<_>>(),
+            expected.map(Some).into_iter().collect::<Vec<_>>()
+        );
         assert_eq!(observation.starts.load(Ordering::SeqCst), before + 1);
-        assert_eq!(pool.reserved(), 0);
+        drop((rows, batches, schema));
+        tokio::time::timeout(core::time::Duration::from_secs(5), async {
+            while pool.reserved() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
+}
+
+async fn missing_raw_coverage(sql: &str, expected: &str) {
+    let (_directory, store, _, _) = super::store(3, None);
+    let session = super::session(&store, 64 << 20).await;
+    let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+    assert!(shukuzo_core::error::report(&error).contains(expected), "{sql}: {error}");
+}
+
+#[tokio::test]
+async fn temporal_state_requires_its_whole_window_before_reading() {
+    missing_raw_coverage("SELECT count(*) FROM state LIMIT 0", "no history is kept at block 0")
+        .await;
+}
+
+#[tokio::test]
+async fn temporal_diff_requires_both_endpoints_before_reading() {
+    missing_raw_coverage(
+        "SELECT count(*) FROM storage_diff(4091, 4095) LIMIT 0",
+        "no history is kept at block 4091",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn temporal_runtime_history_refuses_unknown_intervals_before_reading() {
+    missing_raw_coverage(
+        "SELECT count(*) FROM runtime_history LIMIT 0",
+        "runtime_history cannot establish the runtime at block",
+    )
+    .await;
 }

@@ -61,7 +61,7 @@
 //! let reader = runtime.block_on(async {
 //!     let session = Session::new(&Head::new(store), head, 64 << 20).await?;
 //!     let parameters = datafusion::common::ParamValues::List(Vec::new());
-//!     session.execute("SELECT max(number) FROM blocks", parameters).await
+//!     session.execute("SELECT max(number) FROM blocks WHERE number>=100", parameters).await
 //! })?;
 //! let batches = runtime
 //!     .block_on(tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>()))??;
@@ -80,6 +80,7 @@ mod arguments;
 mod block;
 mod call;
 mod error;
+mod events;
 /// `DataFusion`'s error, for clients that report what a statement's planning or run refused, and the
 /// values that clients bind to the parameters of a statement.
 pub use datafusion::common::{DataFusionError, ParamValues};
@@ -93,12 +94,15 @@ mod history;
 /// Block and type identifiers as the command line spells them.
 pub mod identifier;
 mod index;
+mod lookup;
 mod order;
+mod outcome;
 mod preparation;
 mod relation;
 mod runtime;
 /// A query session at one finalized block.
 pub mod session;
+mod signers;
 mod ss58;
 mod state;
 /// The schema metadata key that carries a relation's status.

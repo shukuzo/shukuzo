@@ -106,7 +106,7 @@ async fn session_pins_one_head() {
     .unwrap();
     assert_eq!(store.head(), Some((101, second.header().hash())));
     let reader = session
-        .execute("SELECT max(number) FROM blocks", ParamValues::List(Vec::new()))
+        .execute("SELECT max(number) FROM blocks WHERE number>=100", ParamValues::List(Vec::new()))
         .await
         .unwrap();
     let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
@@ -218,8 +218,8 @@ fn reader_completes_outside_an_entered_runtime() {
     let readers = runtime.block_on(async {
         let mut readers = Vec::new();
         for (sql, count) in [
-            ("SELECT number FROM blocks", 1),
-            ("SELECT number FROM blocks UNION ALL SELECT number FROM blocks", 2),
+            ("SELECT number FROM blocks WHERE number=100", 1),
+            ("SELECT number FROM blocks WHERE number=100 UNION ALL SELECT number FROM blocks WHERE number=100", 2),
         ] {
             let reader = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20)
                 .await
@@ -250,11 +250,8 @@ fn reader_completes_outside_an_entered_runtime() {
                         .map(|row| ScalarValue::try_from_array(batch.column(0), row).unwrap()),
                 );
             }
-            assert_eq!(values.len(), 2 * count);
-            for number in [0, 100] {
-                let expected = ScalarValue::UInt32(Some(number));
-                assert_eq!(values.iter().filter(|value| *value == &expected).count(), count);
-            }
+            assert_eq!(values.len(), count);
+            assert_eq!(values, vec![ScalarValue::UInt32(Some(100)); count]);
             let _ = tokio::runtime::Handle::try_current().unwrap_err();
         }
         sent.send(()).unwrap();

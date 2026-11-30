@@ -15,7 +15,7 @@ use crate::file::{self, Kind, Storage};
 use crate::finality::{self, Finalized};
 use crate::import::Direction;
 use crate::pin::Pin;
-use crate::{Store, StoreError};
+use crate::{BlockTimes, StoreError};
 
 mod extrinsics;
 #[cfg(test)]
@@ -37,9 +37,18 @@ pub struct Blocks {
     _charge: shukuzo_core::memory::Charge,
 }
 
+/// Which justification, if any, an exact header read returns.
+#[derive(Debug, Clone, Copy)]
+pub enum HeaderProof {
+    /// The proof held in the captured read.
+    Held,
+    /// No proof.
+    Omit,
+}
+
 /// Header files in the captured window and the original open rows.
 struct HeaderSources {
-    files: Vec<(u32, crate::pin::Kept)>,
+    files: crate::store::Catalogue,
     rows: Arc<redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>>,
     finalized: Option<u32>,
 }
@@ -51,19 +60,8 @@ impl HeaderSources {
         charge: &mut shukuzo_core::memory::Charge,
     ) -> Result<Self, StoreError> {
         let kind = Kind::Chain(file::Chain::Block);
-        let mut files = Vec::new();
-        for ((_, from), record) in
-            published.published.catalogue.range((kind.clone(), 0)..=(kind, *blocks.end()))
-        {
-            if record.record().range.blocks().end() < blocks.start() {
-                continue;
-            }
-            if files.len() == files.capacity() {
-                let more = files.len().max(1);
-                charge.reserve(&mut files, more)?;
-            }
-            files.push((*from, record.clone()));
-        }
+        let files = published.published.catalogue.blocks(&[kind], blocks);
+        charge.grow(files.slice_bytes()?)?;
         Ok(Self {
             files,
             rows: Arc::clone(published.block_rows()?),
@@ -86,20 +84,14 @@ impl BodySources {
         blocks: &RangeInclusive<u32>,
         charge: &mut shukuzo_core::memory::Charge,
     ) -> Result<Self, StoreError> {
-        let mut catalogue = crate::store::Catalogue::new_sync();
-        for storage in [Storage::Changes(Entry::Extrinsics), Storage::Snapshot(Entry::Extrinsics)] {
-            let kind = Kind::Storage(storage);
-            for (key, record) in
-                published.published.catalogue.range((kind.clone(), 0)..=(kind, *blocks.end()))
-            {
-                if record.record().range.blocks().end() < blocks.start() {
-                    continue;
-                }
-                charge
-                    .grow(crate::availability::tree_bytes::<((Kind, u32), crate::pin::Kept)>(1)?)?;
-                catalogue.insert_mut(key.clone(), record.clone());
-            }
-        }
+        let catalogue = published.published.catalogue.blocks(
+            &[
+                Kind::Storage(Storage::Changes(Entry::Extrinsics)),
+                Kind::Storage(Storage::Snapshot(Entry::Extrinsics)),
+            ],
+            blocks,
+        );
+        charge.grow(catalogue.slice_bytes()?)?;
         Ok(Self {
             catalogue,
             blocks: Arc::clone(published.block_rows()?),
@@ -134,10 +126,12 @@ impl BodySources {
 
 /// Timestamp reads keep only the overlapping Merkle files and the flat base and writes.
 struct TimestampSources {
-    files: Vec<crate::pin::Kept>,
+    files: crate::store::Catalogue,
     flat: Option<FlatMerkle>,
-    floor: u32,
+    kept: Vec<RangeInclusive<u32>>,
 }
+
+type TimestampRows = BTreeMap<u32, BTreeMap<Vec<u8>, Option<StorageBytes<Vec<u8>>>>>;
 
 struct FlatMerkle {
     from: u32,
@@ -149,18 +143,12 @@ impl TimestampSources {
     fn capture(
         published: &crate::store::Committed,
         blocks: &RangeInclusive<u32>,
-        hold: &crate::store::Hold,
         charge: &mut shukuzo_core::memory::Charge,
     ) -> Result<Self, StoreError> {
         let facts = &published.published;
         let kind = Kind::Chain(file::Chain::Merkle);
-        let mut files = Vec::new();
-        for (_, record) in facts.catalogue.range((kind.clone(), 0)..=(kind, *blocks.end())) {
-            if record.record().range.blocks().end() >= blocks.start() {
-                charge.reserve(&mut files, 1)?;
-                files.push(record.clone());
-            }
-        }
+        let files = facts.catalogue.blocks(&[kind], blocks);
+        charge.grow(files.slice_bytes()?)?;
         let from = facts.drained;
         let flat = if from <= *blocks.end() {
             let mut writes = Vec::new();
@@ -181,11 +169,9 @@ impl TimestampSources {
         } else {
             None
         };
-        let floor = match hold {
-            crate::store::Hold::Work(_) => 0,
-            crate::store::Hold::Read(_) | crate::store::Hold::Captured(_) => facts.first_kept,
-        };
-        Ok(Self { files, flat, floor })
+        let kept = facts.states(*blocks.end());
+        charge.grow(kept.capacity() * size_of::<RangeInclusive<u32>>())?;
+        Ok(Self { files, flat, kept })
     }
 }
 
@@ -274,12 +260,42 @@ impl Blocks {
             self.at.0,
             published.published.finalized.map(|(number, _)| number),
         )?
-        .map(|source| source.row(self.at.0, self.appended, self.budget.as_ref(), &mut charge, None))
+        .map(|source| {
+            source.row(self.at.0, Some(self.appended), self.budget.as_ref(), &mut charge, None)
+        })
         .transpose()?
         else {
             return Err(StoreError::MissingHeader { block: self.at.0 });
         };
         if header.hash() == self.at.1 { Ok(()) } else { Err(StoreError::RecordMismatch) }
+    }
+
+    /// Checks header coverage in the captured catalogue and open rows without decoding payloads.
+    pub fn require_headers(&self, blocks: &RangeInclusive<u32>) -> Result<(), StoreError> {
+        let at = &self.headers;
+        let kind = Kind::Chain(file::Chain::Block);
+        let last = u64::from(*blocks.end());
+        let mut next = u64::from((*blocks.start()).max(1));
+        while next <= last {
+            // reason: `last` is a u32 block number.
+            let number = u32::try_from(next).expect("a requested block fits its number type");
+            let bounds = (kind.clone(), 0)..=(kind.clone(), number);
+            let closed = at
+                .files
+                .nearest(&bounds, Direction::Reverse)
+                .map(|(_, record)| *record.record().range.blocks().end())
+                .filter(|end| *end >= number);
+            next = match closed {
+                Some(end) => u64::from(end) + 1,
+                None => {
+                    if crate::block::at(&at.rows, number, at.finalized)?.is_none() {
+                        return Err(StoreError::MissingHeader { block: number });
+                    }
+                    next + 1
+                }
+            };
+        }
+        Ok(())
     }
 
     /// `reads` accumulates this iterator's native header reads, including failed point reads.
@@ -291,6 +307,28 @@ impl Blocks {
         admit: &'call mut shukuzo_core::memory::Charge,
         reads: Option<&'call mut file::Reads>,
     ) -> HeaderSteps<'call> {
+        self.headers_projected(blocks, direction, admit, reads, Some(self.appended))
+    }
+
+    /// The captured headers without loading their separate justification values.
+    pub fn headers_without_proofs<'call>(
+        &'call self,
+        blocks: RangeInclusive<u32>,
+        direction: Direction,
+        admit: &'call mut shukuzo_core::memory::Charge,
+        reads: Option<&'call mut file::Reads>,
+    ) -> HeaderSteps<'call> {
+        self.headers_projected(blocks, direction, admit, reads, None)
+    }
+
+    fn headers_projected<'call>(
+        &'call self,
+        blocks: RangeInclusive<u32>,
+        direction: Direction,
+        admit: &'call mut shukuzo_core::memory::Charge,
+        reads: Option<&'call mut file::Reads>,
+        appended: Option<u64>,
+    ) -> HeaderSteps<'call> {
         let range =
             (*blocks.start()).max(*self.blocks.start())..=(*blocks.end()).min(*self.blocks.end());
         let next = if !range.is_empty() {
@@ -298,7 +336,7 @@ impl Blocks {
         } else {
             None
         };
-        HeaderSteps { captured: self, next, range, direction, admit, reads }
+        HeaderSteps { captured: self, next, range, direction, admit, reads, appended }
     }
 
     /// The first captured header from `from` through `range` in reading order, with its number.
@@ -309,6 +347,7 @@ impl Blocks {
         direction: Direction,
         admit: &mut shukuzo_core::memory::Charge,
         reads: Option<&mut file::Reads>,
+        appended: Option<u64>,
     ) -> Result<Option<(u32, finality::Row)>, StoreError> {
         let reverse = direction == Direction::Reverse;
         let block_rows = &self.headers.rows;
@@ -332,8 +371,26 @@ impl Blocks {
         let Some(number) = nearest.filter(|number| range.contains(number)) else {
             return Ok(None);
         };
-        let row = self.header_row(number, admit, reads)?;
+        let row = self.header_row(number, admit, reads, appended)?;
         Ok(Some((number, row)))
+    }
+
+    /// Reads exactly this block's header and any requested proof in the captured range.
+    pub fn header_at(
+        &self,
+        number: u32,
+        proof: HeaderProof,
+        admit: &mut shukuzo_core::memory::Charge,
+        reads: Option<&mut file::Reads>,
+    ) -> Result<finality::Row, StoreError> {
+        if !self.blocks.contains(&number) {
+            return Err(StoreError::MissingHeader { block: number });
+        }
+        let appended = match proof {
+            HeaderProof::Held => Some(self.appended),
+            HeaderProof::Omit => None,
+        };
+        self.header_row(number, admit, reads, appended)
     }
 
     /// Reads a captured header and the proofs its captured revision holds.
@@ -342,6 +399,7 @@ impl Blocks {
         number: u32,
         admit: &mut shukuzo_core::memory::Charge,
         reads: Option<&mut file::Reads>,
+        appended: Option<u64>,
     ) -> Result<finality::Row, StoreError> {
         if number == 0 {
             let header = self.chain.genesis();
@@ -349,21 +407,20 @@ impl Blocks {
             return finality::decoded_header(&header.encode(), 0, None, admit);
         }
         let headers = &self.headers;
-        let index = headers.files.partition_point(|(from, _)| *from <= number);
-        let kept = index
-            .checked_sub(1)
-            .and_then(|index| headers.files.get(index))
+        let kind = Kind::Chain(file::Chain::Block);
+        let kept = headers
+            .files
+            .nearest(&((kind.clone(), 0)..=(kind.clone(), number)), Direction::Reverse)
             .filter(|(_, record)| record.record().range.blocks().contains(&number));
         let source = match kept {
             Some((_, record)) => {
-                let kind = Kind::Chain(file::Chain::Block);
                 Some(finality::Source::File(record.held(&self.chain.genesis_hash(), &kind)))
             }
             None => crate::block::at(&headers.rows, number, headers.finalized)?
                 .map(|(_, row)| finality::Source::Row(row)),
         };
         let Some(row) = source
-            .map(|source| source.row(number, self.appended, self.budget.as_ref(), admit, reads))
+            .map(|source| source.row(number, appended, self.budget.as_ref(), admit, reads))
             .transpose()?
         else {
             return Err(StoreError::MissingHeader { block: number });
@@ -623,16 +680,51 @@ impl Blocks {
         states: RangeInclusive<u32>,
         admit: &mut shukuzo_core::memory::Charge,
     ) -> Result<Vec<(RangeInclusive<u32>, Option<StorageBytes<Vec<u8>>>)>, StoreError> {
+        let Some((key, _)) = self.chain.extension().timestamp() else { return Ok(Vec::new()) };
+        self.timestamp_values(key, states, admit)
+    }
+
+    /// Refuses any gap in the captured post-states that supply timestamps.
+    pub fn require_timestamp_states(&self, states: &RangeInclusive<u32>) -> Result<(), StoreError> {
+        let Some(sources) = &self.timestamps else {
+            return Err(StoreError::MissingHistory { block: *states.start() });
+        };
+        crate::store::require_kept(&sources.kept, states)
+    }
+
+    /// The captured intervals over which the declared timestamp key holds a value.
+    #[expect(
+        clippy::type_complexity,
+        reason = "timestamp intervals keep optional inline or hashed bytes"
+    )]
+    pub fn timestamps_for_key(
+        &self,
+        key: &[u8; size_of::<H256>()],
+        states: RangeInclusive<u32>,
+        admit: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Vec<(RangeInclusive<u32>, Option<StorageBytes<Vec<u8>>>)>, StoreError> {
+        self.require_timestamp_states(&states)?;
+        self.timestamp_values(key, states, admit)
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "timestamp intervals keep optional inline or hashed bytes"
+    )]
+    fn timestamp_values(
+        &self,
+        key: &[u8; size_of::<H256>()],
+        states: RangeInclusive<u32>,
+        admit: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Vec<(RangeInclusive<u32>, Option<StorageBytes<Vec<u8>>>)>, StoreError> {
         let states =
             (*states.start()).max(*self.blocks.start())..=(*states.end()).min(*self.blocks.end());
         if states.is_empty() {
             return Ok(Vec::new());
         }
-        let Some((key, _)) = self.chain.extension().timestamp() else { return Ok(Vec::new()) };
-        let Some(sources) = &self.timestamps else { return Ok(Vec::new()) };
-        if *states.start() < sources.floor {
+        let Some(sources) = &self.timestamps else {
             return Err(StoreError::MissingHistory { block: *states.start() });
-        }
+        };
         finality::admission(
             admit,
             crate::availability::tree_bytes::<(u32, Option<StorageBytes<Vec<u8>>>)>(1)?,
@@ -650,31 +742,20 @@ impl Blocks {
     fn timestamp_files(
         &self,
         states: &RangeInclusive<u32>,
-        files: &[crate::pin::Kept],
+        files: &crate::store::Catalogue,
         key: &[u8],
         admit: &mut shukuzo_core::memory::Charge,
         values: &mut BTreeMap<u32, Option<StorageBytes<Vec<u8>>>>,
     ) -> Result<Option<u32>, StoreError> {
         let mut through: Option<u32> = None;
         let kind = Kind::Chain(file::Chain::Merkle);
-        for record in files {
+        for (_, record) in files {
             let file::Domain { first, last } = file::domain(&kind, &record.record().range);
             let range = first..=last;
             if *range.start() > *states.end() || range.end() < states.start() {
                 continue;
             }
             let pin = record.held(&self.chain.genesis_hash(), &kind);
-            let workspace = pin.read_bytes()?;
-            finality::admission(admit, workspace)?;
-            let rows = crate::verify::grouped(
-                pin.scan_blocks(
-                    workspace,
-                    *range.start()..=(*range.end()).min(*states.end()),
-                    None,
-                    Direction::Forward,
-                )?,
-                admit,
-            )?;
             if let Some(after) =
                 through.filter(|end| *range.start() <= *end).and_then(|end| end.checked_add(1))
             {
@@ -697,7 +778,9 @@ impl Blocks {
                 }
                 let _ = values.insert(after, None);
             }
-            fold_timestamps(rows, key, values, admit)?;
+            let selected =
+                (*range.start()).max(*states.start())..=(*range.end()).min(*states.end());
+            read_timestamps(&pin, *range.start(), selected, key, values, admit)?;
         }
         Ok(through)
     }
@@ -733,7 +816,7 @@ impl Blocks {
                     BTreeMap<Vec<u8>, Option<StorageBytes<Vec<u8>>>>,
                 )>(1)?,
             )?;
-            let mut rows = crate::verify::Grouped::from([(from, parent)]);
+            let mut rows = TimestampRows::from([(from, parent)]);
             flat.changes_through(key, *states.end(), &mut rows, admit)?;
             if let Some(after) = through
                 .filter(|end| from <= end.saturating_add(1))
@@ -760,7 +843,7 @@ impl FlatMerkle {
         &self,
         key: &[u8],
         end: u32,
-        rows: &mut crate::verify::Grouped,
+        rows: &mut TimestampRows,
         admit: &mut shukuzo_core::memory::Charge,
     ) -> Result<(), StoreError> {
         for source in &self.writes {
@@ -799,18 +882,18 @@ impl FlatMerkle {
 
 /// Captures the headers, body sources and appended proof count of `published` under `hold`.
 pub(crate) fn capture_view(
-    store: &Arc<Store>,
+    view: &crate::ReadView,
     head: &Finalized,
     blocks: RangeInclusive<u32>,
-    published: &crate::store::Committed,
     hold: crate::store::Hold,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
+    block_times: BlockTimes,
 ) -> Result<Blocks, StoreError> {
     let head_number = head.header().number;
     crate::availability::requested(&blocks, head_number)?;
-    let published_head =
-        published.published.finalized.map(|(number, _)| number).unwrap_or(head_number);
-    let requested = crate::availability::body_floor(store, published_head);
+    let store = view.store();
+    let published = view.committed();
+    let requested = view.body_floor(head_number);
     let body_floor = match &hold {
         crate::store::Hold::Work(lease) => requested.min(lease.number()),
         crate::store::Hold::Read(_) | crate::store::Hold::Captured(_) => requested,
@@ -822,10 +905,9 @@ pub(crate) fn capture_view(
     } else {
         None
     };
-    let timestamps = if store.chain().extension().timestamp().is_some() {
-        Some(TimestampSources::capture(published, &blocks, &hold, &mut charge)?)
-    } else {
-        None
+    let timestamps = match block_times {
+        BlockTimes::Included => Some(TimestampSources::capture(published, &blocks, &mut charge)?),
+        BlockTimes::Omitted => None,
     };
     let headers = HeaderSources::capture(published, &blocks, &mut charge)?;
     Ok(Blocks {
@@ -852,6 +934,7 @@ pub struct HeaderSteps<'capture> {
     direction: Direction,
     admit: &'capture mut shukuzo_core::memory::Charge,
     reads: Option<&'capture mut file::Reads>,
+    appended: Option<u64>,
 }
 
 impl fmt::Debug for HeaderSteps<'_> {
@@ -871,7 +954,14 @@ impl Iterator for HeaderSteps<'_> {
         let from = self.next?;
         let step = self
             .captured
-            .step(from, &self.range, self.direction, self.admit, self.reads.as_deref_mut())
+            .step(
+                from,
+                &self.range,
+                self.direction,
+                self.admit,
+                self.reads.as_deref_mut(),
+                self.appended,
+            )
             .transpose()?;
         self.next = match &step {
             Ok((number, _)) => (if self.direction == Direction::Reverse {
@@ -896,15 +986,14 @@ fn cover(requested: &RangeInclusive<u32>, direction: Direction, last: u32) -> Ra
 
 /// The nearest header in the captured files, in the direction of the read.
 fn closed_from(
-    files: &[(u32, crate::pin::Kept)],
+    files: &crate::store::Catalogue,
     from: u32,
     end: u32,
     direction: Direction,
 ) -> Option<u32> {
-    let index = files.partition_point(|(start, _)| *start <= from);
-    let below = index
-        .checked_sub(1)
-        .and_then(|index| files.get(index))
+    let kind = Kind::Chain(file::Chain::Block);
+    let below = files
+        .nearest(&((kind.clone(), 0)..=(kind.clone(), from)), Direction::Reverse)
         .map(|(_, record)| record.record().range.blocks());
     if direction == Direction::Reverse {
         return below.map(|blocks| from.min(*blocks.end()));
@@ -912,10 +1001,10 @@ fn closed_from(
     if below.is_some_and(|blocks| blocks.contains(&from)) {
         return Some(from);
     }
+    let after = from.checked_add(1)?;
     files
-        .get(index)
-        .filter(|(first, _)| *first <= end)
-        .map(|(_, record)| *record.record().range.blocks().start())
+        .nearest(&((kind.clone(), after)..=(kind, end)), Direction::Forward)
+        .map(|((_, first), _)| *first)
 }
 
 fn bodies_batch(
@@ -992,8 +1081,86 @@ fn timestamp_intervals(
     Ok(output)
 }
 
+/// Reads the version at the window start, then only the selected key's writes within the window.
+fn read_timestamps(
+    pin: &Pin<'_>,
+    base: u32,
+    blocks: RangeInclusive<u32>,
+    key: &[u8],
+    output: &mut BTreeMap<u32, Option<StorageBytes<Vec<u8>>>>,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<(), StoreError> {
+    let workspace = pin.read_bytes()?;
+    let mut working = crate::import::charge(admit.budget(), workspace)?;
+    let start = *blocks.start();
+    let mut pages = pin.raw(workspace)?;
+    let seed = if let Some(selected) = pages.select(key, start)? {
+        let bytes = key.len().checked_add(selected.payload()).ok_or(StoreError::SizeOverflow)?;
+        finality::admission(&mut working, bytes)?;
+        Some(pages.row::<file::raw::Row>(key, &selected, bytes)?)
+    } else {
+        None
+    };
+    drop(pages);
+    if let Some(row) = seed {
+        let depth = if row.block == base {
+            crate::inventory::base_depth(
+                pin,
+                workspace,
+                base,
+                key,
+                &mut |bytes| finality::admission(&mut working, bytes),
+                &|| false,
+            )?
+            .expect("an uncancelled seed read has a depth")
+        } else {
+            key.len() * 2
+        };
+        let encoded = file::storage(row.payload())?.map(|node| node.bytes);
+        let value = timestamp_node(encoded, key, depth, admit)?;
+        record_timestamp(output, start, value, admit)?;
+    }
+
+    if start < *blocks.end() {
+        let mut rows = pin.scan_keys(workspace, start + 1..=*blocks.end(), None)?;
+        finality::admission(&mut working, 2 * key.len())?;
+        rows.seek_versions(Vec::from(key));
+        let mut capacity = rows.key_scan_bytes()?;
+        finality::admission(&mut working, capacity)?;
+        while let Some(required) = rows.required()? {
+            if required > capacity {
+                finality::admission(&mut working, required - capacity)?;
+                capacity = required;
+            }
+            let Some(batch) = rows.read(required)? else { break };
+            for row in batch {
+                let encoded = file::storage(row.payload())?.map(|node| node.bytes);
+                let value = timestamp_node(encoded, key, key.len() * 2, admit)?;
+                record_timestamp(output, row.block, value, admit)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record_timestamp(
+    values: &mut BTreeMap<u32, Option<StorageBytes<Vec<u8>>>>,
+    block: u32,
+    value: Option<StorageBytes<Vec<u8>>>,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<(), StoreError> {
+    if !values.contains_key(&block) {
+        finality::admission(
+            admit,
+            crate::availability::tree_bytes::<(u32, Option<StorageBytes<Vec<u8>>>)>(1)?,
+        )?;
+    }
+    let _ = values.insert(block, value);
+    Ok(())
+}
+
 fn fold_timestamps(
-    rows: crate::verify::Grouped,
+    rows: TimestampRows,
     id: &[u8],
     output: &mut BTreeMap<u32, Option<StorageBytes<Vec<u8>>>>,
     admit: &mut shukuzo_core::memory::Charge,
@@ -1006,18 +1173,12 @@ fn fold_timestamps(
             value = timestamp_value(&changes, key, position, admit)?;
         }
         position = Position::Later;
-        if !output.contains_key(&number) {
-            finality::admission(
-                admit,
-                crate::availability::tree_bytes::<(u32, Option<StorageBytes<Vec<u8>>>)>(1)?,
-            )?;
-        }
         #[expect(
             clippy::disallowed_methods,
             reason = "an absent timestamp carries no inline or hashed value bytes"
         )]
         finality::admission(admit, value.as_ref().map_or(0, |value| value.bytes.len()))?;
-        let _ = output.insert(number, value.clone());
+        record_timestamp(output, number, value.clone(), admit)?;
     }
     Ok(())
 }
@@ -1029,13 +1190,21 @@ fn timestamp_value(
     position: Position,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Option<StorageBytes<Vec<u8>>>, StoreError> {
-    let Some(Some(StorageBytes { hashed: _, bytes: encoded })) = changes.get(key) else {
-        return Ok(None);
-    };
+    let Some(Some(node)) = changes.get(key) else { return Ok(None) };
     let depth = match position {
         Position::First => key_depth(changes, key, admit)?,
         Position::Later => key.len() * 2,
     };
+    timestamp_node(Some(node.bytes.as_slice()), key, depth, admit)
+}
+
+fn timestamp_node(
+    encoded: Option<&[u8]>,
+    key: &[u8],
+    depth: usize,
+    admit: &mut shukuzo_core::memory::Charge,
+) -> Result<Option<StorageBytes<Vec<u8>>>, StoreError> {
+    let Some(encoded) = encoded else { return Ok(None) };
     finality::admission(admit, encoded.len())?;
     let (partial, value) = match sp_trie::NodeCodec::<BlakeTwo256>::decode(encoded)
         .map_err(shukuzo_core::merkle::MerkleError::from)?

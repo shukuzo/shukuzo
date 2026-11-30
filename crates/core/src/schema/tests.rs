@@ -119,7 +119,7 @@ fn finney_declarations_and_extrinsics_share_one_mapping_owner() {
         .collect::<Vec<_>>();
     let owner = Schema::new(Arc::clone(&metadata), &IDENTITY, &[]).unwrap();
     for info in &declarations {
-        let crate::schema::SelectedStorage { schema: selected, hashers, sequence: _ } =
+        let crate::schema::SelectedStorage { schema: selected, hashers } =
             owner.clone().storage(info).unwrap();
         assert!(Arc::ptr_eq(&owner.mappings, &selected.mappings));
         assert_eq!(hashers, info.keys.iter().map(|key| key.hasher).collect::<Vec<_>>());
@@ -212,16 +212,38 @@ fn storage_projection_preserves_original_nesting_boundary() {
         );
         assert_eq!(projected.is_ok(), accepted, "projection outer={outer} inner={inner}");
         match projected {
-            Ok(crate::schema::SelectedStorage { schema: selected, hashers: _, sequence }) => {
-                assert_eq!(sequence, Some(outer));
-                assert_eq!(selected.columns()[0].0, item);
-                assert_eq!(
-                    selected.columns()[0].1.data_type(),
-                    &arrow::datatypes::DataType::UInt32
-                );
-                assert!(selected.columns()[0].1.is_nullable());
+            Ok(crate::schema::SelectedStorage { schema: selected, hashers: _ }) => {
+                assert_eq!(selected.columns()[0].0, root);
+                assert_eq!(selected.columns()[0], original.unwrap().columns()[0]);
             }
             Err(error) => assert_eq!(error.kind(), ErrorKind::Exhausted),
         }
     }
+}
+
+#[test]
+fn finney_fixed_point_fields_state_the_fractional_bits() {
+    let metadata = Arc::new(
+        crate::scale::decode_all::<RuntimeMetadataPrefixed>(
+            &shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale"),
+        )
+        .unwrap(),
+    );
+    let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("protected Finney V16 metadata") };
+    let fixed = native
+        .types
+        .types
+        .iter()
+        .find(|entry| entry.ty.path.segments == ["substrate_fixed", "FixedI128"])
+        .unwrap();
+    let schema = Schema::new(Arc::clone(&metadata), &IDENTITY, &[("number", fixed.id)]).unwrap();
+    let field = &schema.columns()[0].1;
+    let arrow::datatypes::DataType::Struct(fields) = field.data_type() else { panic!("{field:?}") };
+    assert_eq!(fields.len(), 1);
+    let bits = &fields[0];
+    assert_eq!(bits.name(), "bits");
+    assert_eq!(bits.data_type(), &arrow::datatypes::DataType::Decimal256(39, 0));
+    assert_eq!(bits.metadata().get("width").map(String::as_str), Some("128"));
+    assert_eq!(bits.metadata().get("signed").map(String::as_str), Some("true"));
+    assert!(bits.metadata().get("fractional_bits").unwrap().parse::<u8>().is_ok());
 }

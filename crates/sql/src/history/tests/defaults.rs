@@ -1,9 +1,7 @@
 use crate::history::tests;
 use crate::history::tests::{Tree, closed, code};
 use crate::session::Session;
-use arrow::array::{Array as _, AsArray as _, StructArray};
-use arrow::error::ArrowError;
-use core::assert_matches;
+use arrow::array::{Array as _, AsArray as _};
 use datafusion::common::{ParamValues, ScalarValue};
 use frame_metadata::v14;
 use parity_scale_codec::Encode as _;
@@ -15,7 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[tokio::test]
-async fn point_defaults_use_queried_metadata() {
+async fn value_metadata_comes_from_the_version_read() {
     let runtime = |default: Vec<u8>, modifier| {
         code(vec![v14::PalletMetadata {
             name: "Visible",
@@ -51,29 +49,19 @@ async fn point_defaults_use_queried_metadata() {
     let (_directory, store, _, _document) =
         tests::imported(states.into(), Default::default(), None, false, &[], &[], true);
     let mut session = tests::session(&store, 64 << 20).await;
-    for (block, absent) in [(4093, false), (4094, true)] {
-        let sql = format!(
-            r#"SELECT block, hashed, value, "default", modifier FROM entry_at('"Visible"."Value"', {block}, NULL, true)"#
-        );
+    for (block, expected, modifier, default) in [
+        (4093, 1, "Default", "0xfb02"),
+        (4094, 0, "Default", "0xfb02"),
+        (4095, 0, "Optional", "0x013412"),
+    ] {
+        let sql = format!("SELECT hashed, value FROM Visible.Value VERSION AS OF {block}");
         let batch = tests::rows(&mut session, &sql).await;
-        assert_eq!(batch.num_rows(), 1, "{sql}");
-        assert_eq!(batch.column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(0), block);
-        assert_eq!(batch.column(1).is_null(0), absent);
-        assert!(batch.column(2).is_null(0));
-        assert_eq!(batch.column(3).is_null(0), !absent);
-        assert_eq!(batch.column(4).as_string::<i32>().value(0), "Default");
-        if absent {
-            assert_eq!(batch.column(3).as_binary::<i32>().value(0), [0xFB, 2]);
-        }
+        assert_eq!(batch.num_rows(), expected, "{sql}");
+        assert_eq!(batch.column(1).null_count(), expected, "{sql}");
+        assert_eq!(batch.column(0).null_count(), 0, "{sql}");
+        assert_eq!(batch.schema().field(1).metadata()["modifier"], modifier, "{sql}");
+        assert_eq!(batch.schema().field(1).metadata()["default"], default, "{sql}");
     }
-    let batch = tests::rows(
-        &mut session,
-        r#"SELECT modifier, "default" FROM entry_at('"Visible"."Value"', 4095, NULL, true)"#,
-    )
-    .await;
-    assert_eq!(batch.num_rows(), 1);
-    assert_eq!(batch.column(0).as_string::<i32>().value(0), "Optional");
-    assert_eq!(batch.column(1).as_binary::<i32>().value(0), [1, 0x34, 0x12]);
 }
 
 fn mapping(session: &Session, entry: &str) -> Arc<shukuzo_store::schema::Storage> {
@@ -109,20 +97,11 @@ fn argument(storage: &Arc<shukuzo_store::schema::Storage>, suffix: Vec<u8>) -> S
     )
     .unwrap();
     let batch = storage.decode(raw, shukuzo_core::memory::Charge::default()).unwrap().remove(0);
-    let positions: Vec<_> = (0..storage.hashers().len()).collect();
-    ScalarValue::Struct(Arc::new(StructArray::new(
-        positions
-            .iter()
-            .map(|&index| Arc::clone(&batch.schema().fields()[index]))
-            .collect::<Vec<_>>()
-            .into(),
-        positions.iter().map(|&index| Arc::clone(batch.column(index))).collect(),
-        None,
-    )))
+    ScalarValue::try_from_array(batch.column(0), 0).unwrap()
 }
 
 #[tokio::test]
-async fn point_defaults_follow_selected_keys() {
+async fn keyed_reads_keep_whole_values_and_digests() {
     let runtime = code(vec![v14::PalletMetadata {
         name: "Visible",
         storage: Some(v14::PalletStorageMetadata {
@@ -209,9 +188,10 @@ async fn point_defaults_follow_selected_keys() {
         [(1, 2, Some(17), true), (9, 2, None, true), (1, 3, None, false)]
     {
         let sql = format!(
-            r#"SELECT key_0, key_1, hashed, value, "default" FROM entry_at('"Visible"."Map"', 4095, named_struct('key_0', {left}, 'key_1', {right}), true)"#
+            "SELECT key_0, key_1, hashed, value FROM Visible.Map WHERE key_1 = {right} AND key_0 = {left}"
         );
         let batch = tests::rows(&mut session, &sql).await;
+        assert_eq!(batch.num_rows(), usize::from(present), "{sql}");
         for root in 0..2 {
             assert_eq!(
                 batch.schema().field(root).metadata(),
@@ -219,87 +199,74 @@ async fn point_defaults_follow_selected_keys() {
                 "{sql}"
             );
         }
-        assert_eq!(batch.num_rows(), 1, "{sql}");
-        assert_eq!(
-            batch.column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(0),
-            left as u32
-        );
-        assert_eq!(
-            batch.column(1).as_primitive::<arrow::datatypes::UInt16Type>().value(0),
-            right as u16
-        );
-        assert_eq!(batch.column(2).is_valid(0), present);
-        let values = batch.column(3).as_primitive::<arrow::datatypes::UInt32Type>();
-        assert_eq!(values.is_valid(0).then(|| values.value(0)), expected);
-        assert_eq!(batch.column(4).is_null(0), present);
-        if !present {
-            assert_eq!(batch.column(4).as_binary::<i32>().value(0), [0xFD, 7]);
-        }
-    }
-    for defaults in ["", ", false"] {
-        let batch = tests::rows(&mut session, &format!(r#"SELECT * FROM entry_at('"Visible"."Map"', 4095, named_struct('key_0', 1, 'key_1', 3){defaults})"#)).await;
-        assert_eq!(batch.num_rows(), 0);
-        assert_matches!(batch.schema().index_of("default"), Err(ArrowError::SchemaError(_)));
-    }
-    for block in 4093..=4095 {
-        let batch = tests::rows(&mut session, &format!(r#"SELECT index, block, hashed, value, "default" FROM entry_at('"Visible"."Vector"', {block}, named_struct('key_0', 1), true) ORDER BY index"#)).await;
-        assert_eq!(batch.num_rows(), if block == 4093 { 2 } else { 1 });
-        assert_eq!(batch.column(0).is_null(0), block != 4093);
-        assert_eq!(batch.column(2).is_null(0), block == 4095);
-        assert_eq!(batch.column(4).is_valid(0), block == 4095);
-        if block == 4093 {
-            assert_eq!(batch.column(3).as_primitive::<arrow::datatypes::UInt32Type>().value(0), 7);
-            assert!(batch.column(3).is_null(1));
-        }
-        if block == 4095 {
-            assert_eq!(batch.column(4).as_binary::<i32>().value(0), [0xFD, 7]);
-        }
-    }
-    let batch = tests::rows(&mut session, &format!(r#"SELECT value, "default" FROM entry_at('"Visible"."Hash"', 4095, named_struct('key_0', decode('{}', 'hex')), true)"#, hex::encode(hash))).await;
-    assert_eq!(batch.column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(0), 19);
-    assert!(batch.column(1).is_null(0));
-    let storage = mapping(&session, "Recursive");
-    let first = argument(&storage, recursive.encode());
-    let second = argument(&storage, Tree::Next(Box::new(Tree::Leaf(2))).encode());
-    let ScalarValue::Struct(first_array) = &first else { panic!("key struct") };
-    let ScalarValue::Struct(second_array) = &second else { panic!("key struct") };
-    assert_ne!(first_array.column(0), second_array.column(0));
-    for (key, present) in [(&first, true), (&second, false)] {
-        let batch = tests::rows(&mut session, &format!(r#"SELECT key_0, hashed, value, "default" FROM entry_at('"Visible"."Recursive"', 4095, {}, true)"#, tests::constant(key))).await;
-        assert_eq!(batch.num_rows(), 1);
-        assert_eq!(batch.column(1).is_valid(0), present);
-        assert_eq!(batch.column(3).is_null(0), present);
-        let ScalarValue::Struct(key) = key else { panic!("key struct") };
-        assert_eq!(tests::opaque(batch.column(0)), tests::opaque(key.column(0)));
+        assert_eq!(batch.schema().field(3).metadata()["default"], "0xfd07");
         if present {
-            assert_eq!(batch.column(2).as_primitive::<arrow::datatypes::UInt32Type>().value(0), 77);
+            let values = batch.column(3).as_primitive::<arrow::datatypes::UInt32Type>();
+            assert_eq!(values.is_valid(0).then(|| values.value(0)), expected);
+            assert!(batch.column(2).is_valid(0));
         }
     }
-    for input in [
-        "NULL, true",
-        "1, true",
-        "named_struct('key_0', 1), true",
-        "named_struct('key_1', 2, 'key_0', 1), true",
-        "named_struct('key_0', -1, 'key_1', 2), true",
-        "named_struct('key_0', 1, 'key_1', 65536), true",
-        "named_struct('key_0', '1', 'key_1', 2), true",
-        "named_struct('key_0', 1, 'key_1', 2, 'extra', 0), true",
-        "named_struct('key_0', 1, 'key_1', 2), NULL",
-    ] {
-        let sql = format!(r#"SELECT * FROM entry_at('"Visible"."Map"', 4095, {input}) LIMIT 0"#);
-        assert!(
-            session
-                .prepare(&sql, ParamValues::List(Vec::new()), false)
-                .await
-                .map(|(plan, _)| plan)
-                .is_err(),
-            "{sql}"
+    for (block, expected) in [(4093, Some(2)), (4094, Some(0)), (4095, None)] {
+        let sql = format!("SELECT value FROM Visible.Vector VERSION AS OF {block} WHERE key_0 = 1");
+        let batch = tests::rows(&mut session, &sql).await;
+        assert_eq!(batch.num_rows(), usize::from(expected.is_some()));
+        if let Some(expected) = expected {
+            let value = batch.column(0).as_list::<i32>().value(0);
+            assert_eq!(value.len(), expected);
+            if expected == 2 {
+                assert_eq!(value.null_count(), 0);
+            }
+        }
+    }
+    let sql =
+        format!("SELECT key_0, value FROM Visible.Hash WHERE key_0 = X'{}'", hex::encode(hash));
+    let batch = tests::rows(&mut session, &sql).await;
+    assert_eq!(batch.column(0).as_fixed_size_binary().value(0), hash);
+    assert_eq!(batch.column(1).as_primitive::<arrow::datatypes::UInt32Type>().value(0), 19);
+    let error = session
+        .prepare(
+            "SELECT value FROM Visible.Hash WHERE key_0 = 9",
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .map(|(plan, _)| plan)
+        .unwrap_err();
+    assert!(error.to_string().contains("Blake2_256 digest"), "{error}");
+
+    let storage = mapping(&session, "Recursive");
+    for (suffix, present) in
+        [(recursive.encode(), true), (Tree::Next(Box::new(Tree::Leaf(2))).encode(), false)]
+    {
+        let key = argument(&storage, suffix);
+        let plan = session
+            .prepare(
+                "SELECT value FROM Visible.Recursive WHERE key_0 = $1",
+                vec![key].into(),
+                false,
+            )
+            .await
+            .map(|(plan, _)| plan)
+            .unwrap();
+        let batches = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(arrow::array::RecordBatch::num_rows).sum::<usize>(),
+            usize::from(present)
         );
+        if present {
+            assert_eq!(
+                batches[0].column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(0),
+                77
+            );
+        }
     }
 }
 
 #[tokio::test]
-async fn point_defaults_preserve_absent_metadata() {
+async fn absent_values_keep_field_metadata_in_the_schema() {
     let runtime = code(vec![v14::PalletMetadata {
         name: "Visible",
         storage: Some(v14::PalletStorageMetadata {
@@ -323,15 +290,12 @@ async fn point_defaults_preserve_absent_metadata() {
         closed(vec![state; 3], Default::default(), None, true, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     for suffix in ["", " LIMIT 0"] {
-        let sql =
-            format!(r#"SELECT * FROM entry_at('"Visible"."Empty"', 4094, NULL, true){suffix}"#);
+        let sql = format!("SELECT * FROM Visible.Empty VERSION AS OF 4094{suffix}");
         let batch = tests::rows(&mut session, &sql).await;
-        assert_eq!(batch.num_rows(), usize::from(suffix.is_empty()));
-        if suffix.is_empty() {
-            assert_eq!(
-                batch.column_by_name("default").unwrap().as_binary::<i32>().value(0),
-                [0xFE]
-            );
-        }
+        assert_eq!(batch.num_rows(), 0);
+        let fields = batch.schema();
+        let field = fields.field_with_name("value").unwrap();
+        assert_eq!(field.metadata()["default"], "0xfe");
+        assert_eq!(field.metadata()["modifier"], "Default");
     }
 }

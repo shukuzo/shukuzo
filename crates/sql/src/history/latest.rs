@@ -120,7 +120,6 @@ fn recipes(
                 prefix: _,
                 exact: _,
                 provenance: _,
-                _allocation: _,
                 _inputs: _,
             }
             | Read::File { view: _, kind: _, blocks: _, _allocation: _ } => 0,

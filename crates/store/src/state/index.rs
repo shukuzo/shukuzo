@@ -41,7 +41,7 @@ pub(crate) struct Index {
 }
 
 /// The indexes of the unapplied file ranges, by first block.
-pub(crate) type Indexes = RedBlackTreeMapSync<u32, Index>;
+pub(crate) type Indexes = crate::store::tree::Map<u32, Index>;
 
 impl Index {
     /// The empty index of the file range holding `block`.

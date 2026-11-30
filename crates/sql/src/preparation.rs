@@ -6,7 +6,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::code::Run;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::runtime::Metadata;
-use shukuzo_store::{Store, StoreError, code, schema};
+use shukuzo_store::{BlockTimes, ReadView, StoreError, code};
 use sp_core::traits::CallContext;
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ fn captured() {
 /// One statement's runtime sources over `0..=head`, read from a capture that ends with `new`; a
 /// runtime is selected only for the runs a statement reads.
 pub(crate) struct Preparation {
-    store: Arc<Store>,
+    view: ReadView,
     head: u32,
     finalized: Finalized,
     states: RangeInclusive<u32>,
@@ -42,41 +42,22 @@ impl Preparation {
         &self.source
     }
 
-    pub(crate) fn new(
-        store: &Arc<Store>,
-        head: &Finalized,
-        states: RangeInclusive<u32>,
-        query: Option<Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<Self, StoreError> {
-        Self::prepare(store, head, states, query, None)
-    }
-
-    pub(crate) fn captured(
-        store: &Arc<Store>,
-        head: &Finalized,
-        states: RangeInclusive<u32>,
-        blocks: Arc<shukuzo_store::import::Blocks>,
-    ) -> Result<Self, StoreError> {
-        let query = blocks.budget().cloned();
-        Self::prepare(store, head, states, query, Some(blocks))
-    }
-
-    fn prepare(
-        store: &Arc<Store>,
+    pub(crate) fn within(
+        view: ReadView,
         head: &Finalized,
         states: RangeInclusive<u32>,
         query: Option<Arc<shukuzo_core::memory::Budget>>,
         blocks: Option<Arc<shukuzo_store::import::Blocks>>,
     ) -> Result<Self, StoreError> {
         captured();
-        let source = Arc::new(store.code_history(
+        let source = Arc::new(view.code_history(
             head,
             states.clone(),
             CallContext::Offchain,
             query.as_ref(),
         )?);
         Ok(Self {
-            store: Arc::clone(store),
+            view,
             head: head.header().number,
             finalized: head.clone(),
             states,
@@ -86,15 +67,21 @@ impl Preparation {
         })
     }
 
+    /// Reuses the history capture's block rows after binding the statement's inputs.
+    pub(crate) fn use_history_blocks(&self, blocks: Arc<shukuzo_store::import::Blocks>) {
+        *self.blocks.lock() = Some(blocks);
+    }
+
     /// The block rows of the statement's states.
     pub(crate) fn blocks(&self) -> Result<Arc<shukuzo_store::import::Blocks>, StoreError> {
         if let Some(blocks) = &*self.blocks.lock() {
             return Ok(Arc::clone(blocks));
         }
-        let blocks = Arc::new(self.store.blocks(
+        let blocks = Arc::new(self.view.blocks(
             &self.finalized,
             self.states.clone(),
             self.query.as_ref(),
+            BlockTimes::Included,
         )?);
         Ok(Arc::clone(self.blocks.lock().get_or_insert(blocks)))
     }
@@ -158,49 +145,27 @@ impl Preparation {
             .filter(move |(_, _, context)| !extrinsics || *context == CallContext::Onchain))
     }
 
-    pub(crate) fn declaration(
-        &self,
-        entry: &Entry,
-        state: u32,
-        context: CallContext,
-    ) -> Result<schema::Declaration, StoreError> {
-        Ok(match self.metadata(state, context)? {
-            None => schema::Declaration::Unavailable(state),
-            Some(metadata) => match self.store.storage(&metadata, entry)? {
-                Some(storage) => schema::Declaration::Storage(storage),
-                None => schema::Declaration::Absent,
-            },
-        })
-    }
-
-    /// `schema::compatible` over the declarations of `entry` in `runs`, in their order.
-    pub(crate) fn compatible(
-        &self,
-        entry: &Entry,
-        selected: Arc<schema::Storage>,
-        runs: impl IntoIterator<Item = (RangeInclusive<u32>, u32, CallContext)>,
-        mode: schema::Ranges,
-    ) -> Result<(Arc<schema::Storage>, Vec<RangeInclusive<u32>>), StoreError> {
-        schema::compatible(
-            selected,
-            runs.into_iter().map(|(range, state, context)| {
-                self.declaration(entry, state, context).map(|declaration| (range, declaration))
-            }),
-            mode,
-        )
-    }
-
     pub(crate) fn metadata(
         &self,
         block: u32,
         context: CallContext,
     ) -> Result<Option<Metadata>, StoreError> {
+        Ok(self.metadata_spec(block, context)?.map(|(metadata, _)| metadata))
+    }
+
+    pub(crate) fn metadata_spec(
+        &self,
+        block: u32,
+        context: CallContext,
+    ) -> Result<Option<(Metadata, u32)>, StoreError> {
         let Some((_, Some(source))) =
             self.source.sources().find(|(range, _)| range.contains(&block))
         else {
             return Ok(None);
         };
-        source.prepare(context)?.map(|selected| selected.code().metadata()).transpose()
+        let Some(selected) = source.prepare(context)? else { return Ok(None) };
+        let code = selected.code();
+        Ok(Some((code.metadata()?, code.version().spec_version)))
     }
 }
 
@@ -216,6 +181,18 @@ pub(crate) fn overlap(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::*;
+
+    impl Preparation {
+        pub(crate) fn new(
+            store: &Arc<shukuzo_store::Store>,
+            head: &Finalized,
+            states: RangeInclusive<u32>,
+            query: Option<Arc<shukuzo_core::memory::Budget>>,
+        ) -> Result<Self, StoreError> {
+            Self::within(store.read_view(), head, states, query, None)
+        }
+    }
 
     std::thread_local! {
         #[expect(

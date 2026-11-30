@@ -1878,6 +1878,8 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
     let index = Entry::Index(scale_info::Path {
         segments: vec!["sp_core".into(), "crypto".into(), "AccountId32".into()],
     });
+    let index =
+        store.core().interpretation.entry(crate::import::Occurrence::Signers, &index).unwrap();
     let kind = Kind::Storage(file::Storage::Changes(index));
     let from = store
         .core()
@@ -2803,6 +2805,45 @@ fn one_state_window_keeps_unchanged_index_members() {
     drop(store);
     let reopened = chain.reopen_pruned(directory.path(), pruning);
     assert_eq!(members(&reopened), expected);
+
+    let head = reopened.finalized(None).unwrap().unwrap();
+    let at = head.header().number;
+    let index = kept_account_index();
+    let occurrence = crate::import::Occurrence::Keys;
+    let physical = reopened.core().interpretation.entry(occurrence, &index).unwrap();
+    let kind = Kind::Storage(file::Storage::Changes(physical));
+    // A store can reopen without derived regions after a change in derivation.
+    let mut published = reopened.core().facts();
+    let existing = published.catalogue.range((kind.clone(), 0)..=(kind, at)).next_back();
+    if let Some((key, kept)) = existing
+        && kept.record().range.blocks().contains(&at)
+    {
+        let key = key.clone();
+        let write = reopened.core().db.begin_write().unwrap();
+        let mut files = crate::store::tests::advance(&write, FILES).unwrap();
+        let _ = files.remove(&key).unwrap();
+        drop(files);
+        published.remove(&key);
+        reopened.commit_flushed(write, published).unwrap();
+    }
+    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let history = reopened
+        .history(
+            &head,
+            &[crate::import::Requested {
+                entries: Some(BTreeSet::from([index.clone()])),
+                blocks: at..=at,
+            }],
+            Some(&budget),
+        )
+        .unwrap();
+    let before = reopened.revision();
+    let prepared = reopened
+        .prepare_lookup(Arc::new(history), index, occurrence, at..=at, &budget, &|| true)
+        .unwrap();
+    assert_eq!(reopened.revision(), before + 1);
+    let mut charge = budget.charge(0).unwrap();
+    assert!(prepared.rows(&[], 0, &mut charge, &|| true).unwrap().next().is_none());
 }
 
 /// Eight one-block segments, each holding a row of two entries, closed into one

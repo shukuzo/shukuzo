@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 
 use core::fmt::Write as _;
 use core::ops::RangeInclusive;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::code;
 use shukuzo_store::code::{Run, Selection};
@@ -24,6 +25,13 @@ pub(crate) struct Input {
     sources: Vec<Arc<dyn TableSource>>,
     entries: Option<BTreeSet<Entry>>,
     blocks: RangeInclusive<u32>,
+    runtime_ids: RuntimeIds,
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeIds {
+    Included,
+    Omitted,
 }
 
 pub(crate) fn table(
@@ -31,6 +39,25 @@ pub(crate) fn table(
     plan: LogicalPlan,
     entries: Option<BTreeSet<Entry>>,
     blocks: RangeInclusive<u32>,
+) -> Result<ViewTable> {
+    scoped_table(statement, plan, entries, blocks, RuntimeIds::Included)
+}
+
+pub(crate) fn raw_table(
+    statement: &Statement,
+    plan: LogicalPlan,
+    entries: Option<BTreeSet<Entry>>,
+    blocks: RangeInclusive<u32>,
+) -> Result<ViewTable> {
+    scoped_table(statement, plan, entries, blocks, RuntimeIds::Omitted)
+}
+
+fn scoped_table(
+    statement: &Statement,
+    plan: LogicalPlan,
+    entries: Option<BTreeSet<Entry>>,
+    blocks: RangeInclusive<u32>,
+    runtime_ids: RuntimeIds,
 ) -> Result<ViewTable> {
     let mut sources = Vec::new();
     let _ = plan.apply_with_subqueries(|plan| {
@@ -46,7 +73,7 @@ pub(crate) fn table(
     inputs.retain(|input| {
         !input.sources.iter().all(|input| sources.iter().any(|source| Arc::ptr_eq(input, source)))
     });
-    inputs.push(Input { sources, entries, blocks });
+    inputs.push(Input { sources, entries, blocks, runtime_ids });
     Ok(ViewTable::new(plan, None))
 }
 
@@ -87,21 +114,15 @@ pub(crate) async fn read(statement: &Arc<Statement>, plan: &LogicalPlan) -> Resu
 
 /// The status values of the inputs at the positions `selected`.
 fn capture(statement: &Statement, selected: Vec<usize>) -> Result<Vec<Value>> {
-    let preparation = statement.preparation()?;
-    let external = external("capture query status");
     let mut values = Vec::new();
     let inputs = statement.inputs.lock();
     for index in selected {
         let input = inputs.get(index).expect("a scanned position names an input of the statement");
         let blocks = input.blocks.clone();
-        let (state, _state) = preparation
-            .selected(blocks.clone(), CallContext::Offchain, |run| interval(&run, 0, &blocks))
-            .map_err(external)?;
-        let (execution, _execution) = preparation
-            .selected(code::parents(&blocks), CallContext::Onchain, |run| {
-                interval(&run, 1, &blocks)
-            })
-            .map_err(external)?;
+        let [(state, _state), (execution, _execution)] = match input.runtime_ids {
+            RuntimeIds::Included => runtime(statement, &blocks)?,
+            RuntimeIds::Omitted => Default::default(),
+        };
         values.push(json!({
             "from_block": blocks.start(),
             "to_block": u64::from(*blocks.end()) + 1,
@@ -113,13 +134,43 @@ fn capture(statement: &Statement, selected: Vec<usize>) -> Result<Vec<Value>> {
     Ok(values)
 }
 
+fn runtime(
+    statement: &Statement,
+    blocks: &RangeInclusive<u32>,
+) -> Result<[(Vec<Value>, Charge); 2]> {
+    let preparation = statement.preparation()?;
+    let external = external("capture query status");
+    let state = preparation
+        .selected(blocks.clone(), CallContext::Offchain, |run| interval(&run, 0, blocks))
+        .map_err(external)?;
+    let execution = preparation
+        .selected(code::parents(blocks), CallContext::Onchain, |run| interval(&run, 1, blocks))
+        .map_err(external)?;
+    Ok([state, execution])
+}
+
 /// The result schema metadata key stating the result's status as JSON.
 pub const STATUS: &str = "shukuzo.status";
 
-/// `fields` stating `status` once, as its [`STATUS`] metadata.
-pub(crate) fn attach(fields: &Schema, status: &Value) -> SchemaRef {
+/// The chain's SS58 prefix in a result schema.
+pub const SS58_FORMAT: &str = "shukuzo.ss58_format";
+
+/// The result schema with the statement status and the chain's account spelling.
+pub(crate) fn attach(
+    fields: &Schema,
+    status: &Value,
+    format: Option<sp_core::crypto::Ss58AddressFormat>,
+) -> SchemaRef {
     let mut metadata = fields.metadata().clone();
     let _ = metadata.insert(String::from(STATUS), format!("{status}"));
+    if let Some(format) = format
+        && fields
+            .fields()
+            .iter()
+            .any(|field| field.metadata().contains_key(shukuzo_core::schema::ACCOUNT))
+    {
+        let _ = metadata.insert(String::from(SS58_FORMAT), format!("{}", u16::from(format)));
+    }
     Arc::new(fields.clone().with_metadata(metadata))
 }
 

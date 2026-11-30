@@ -1,74 +1,17 @@
 use crate::error::external;
 use crate::history::Inputs;
-use crate::state::{Counters, payload_len};
+use crate::state::Counters;
+use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::common::Result;
-use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::StoreError;
-use shukuzo_store::file::{self, Kind, Row, Storage};
-use shukuzo_store::import::History;
+use shukuzo_store::file::{Kind, Storage, Version};
 use shukuzo_store::import::cursor::Rows;
+use shukuzo_store::import::{BATCH_BYTES, History};
 use std::sync::Arc;
-
-pub(crate) struct Batch {
-    rows: Vec<Row>,
-    blocks: RangeInclusive<u32>,
-    next: usize,
-    payload: usize,
-}
-
-impl Batch {
-    fn new(rows: Vec<Row>, blocks: RangeInclusive<u32>, entry: &Entry) -> Result<Self, StoreError> {
-        if let Entry::Main(prefix) = entry
-            && rows.iter().any(|row| !row.key().starts_with(prefix.bytes()))
-        {
-            return Err(StoreError::UnexpectedKey);
-        }
-        let mut payload = 0;
-        for row in &rows {
-            let value = file::storage(row.payload())?.map(|value| value.bytes);
-            payload += row.key().len() + payload_len(value);
-        }
-        Ok(Self { rows, blocks, next: 0, payload })
-    }
-
-    pub(crate) fn rows(&self) -> impl Iterator<Item = (&[u8], u32, Option<&[u8]>)> {
-        self.rows.iter().map(storage_row)
-    }
-
-    pub(crate) const fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    pub(crate) const fn blocks(&self) -> &RangeInclusive<u32> {
-        &self.blocks
-    }
-
-    pub(crate) const fn payload_bytes(&self) -> usize {
-        self.payload
-    }
-
-    pub(crate) fn is_drained(&self) -> bool {
-        self.next >= self.rows.len()
-    }
-
-    pub(crate) const fn take(&mut self) -> usize {
-        let index = self.next;
-        self.next += 1;
-        index
-    }
-
-    pub(crate) fn row(&self, index: usize) -> (&[u8], u32, Option<&[u8]>) {
-        storage_row(self.rows.get(index).expect("the batch has a next row"))
-    }
-}
-
-fn storage_row(row: &Row) -> (&[u8], u32, Option<&[u8]>) {
-    let value = file::storage(row.payload()).expect("the batch validates each stored value");
-    (row.key(), row.block, value.map(|value| value.bytes))
-}
 
 struct Current {
     rows: Rows,
@@ -85,6 +28,7 @@ pub(crate) struct Read {
     _prefix: MemoryReservation,
     workspace: Charge,
     memory: MemoryReservation,
+    pool: Arc<dyn MemoryPool>,
     _slots: MemoryReservation,
     _allocation: Arc<Charge>,
     active: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -100,6 +44,8 @@ pub(crate) struct Window {
     pub prefix: Arc<[u8]>,
     /// What the read counts.
     pub counters: Arc<Counters>,
+    /// The query pool supplying the limit for each read's target.
+    pub pool: Arc<dyn MemoryPool>,
 }
 
 impl Read {
@@ -111,7 +57,7 @@ impl Read {
         memory: MemoryReservation,
         active: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Self> {
-        let Window { blocks, from, prefix, counters } = window;
+        let Window { blocks, from, prefix, counters, pool } = window;
         for (files, _) in &mut sources.files {
             files.sort_unstable_by_key(|file| *file.blocks.start());
         }
@@ -156,61 +102,103 @@ impl Read {
             _prefix: prefix_memory,
             workspace: crate::table::charge(Arc::new(memory.new_empty()))?,
             memory,
+            pool,
             _slots: slots,
             _allocation: sources.allocation,
             active,
         })
     }
 
-    pub(crate) fn next_batch(&mut self) -> Result<Option<Batch>> {
-        loop {
-            if !(self.active)() {
-                return Ok(None);
+    /// Visits a bounded group of checked versions through the held cursor.
+    pub(crate) fn visit(
+        &mut self,
+        limit: NonZeroUsize,
+        mut receive: impl for<'row> FnMut(
+            &mut dyn Iterator<Item = core::result::Result<Version<'row>, StoreError>>,
+        ) -> Result<()>,
+    ) -> Result<bool> {
+        while (self.active)() {
+            if self.current.is_none() {
+                self.current = self.open()?;
             }
-            if let Some(current) = &mut self.current {
-                let mut workspace = self.workspace.split(0);
-                let rows = current
-                    .rows
-                    .read_with(
-                        &mut workspace,
-                        &|bytes| {
-                            self.memory
-                                .try_resize(bytes)
-                                .map_err(|error| StoreError::MemoryAdmission(Box::new(error)))
-                        },
-                        Some(&|| (self.active)()),
-                    )
-                    .map_err(external("state"))?;
-                if let Some(rows) = rows {
-                    self.counters.rows.add(rows.len());
-                    let batch = Batch::new(rows, current.blocks.clone(), &self.entry)
-                        .map_err(external("state"))?;
-                    return Ok(Some(batch));
-                }
-                for read in current.rows.reads() {
-                    self.counters.files.add(1);
-                    self.counters.payloads.add(count(read.payloads));
-                    self.counters.cached.add(count(read.cached));
-                }
-                self.current = None;
-                let _ = self.memory.free();
-            }
-            let Some((kind, blocks)) = self.inputs.next() else { return Ok(None) };
-            match kind {
-                Storage::Changes(_) => self.counters.changes.add(1),
-                Storage::Snapshot(_) => self.counters.snapshots.add(1),
-            }
-            self.counters.last_block.set_max(
-                usize::try_from(*blocks.end()).expect("a block number fits the address space"),
+            let Some(current) = &mut self.current else { break };
+            let retained = current.rows.retained_output_bytes().map_err(external("state"))?;
+            self.memory.try_resize(retained)?;
+            let bytes = match self.pool.memory_limit() {
+                MemoryLimit::Finite(capacity) => capacity.saturating_sub(self.pool.reserved()) / 2,
+                MemoryLimit::Infinite | MemoryLimit::Unknown => BATCH_BYTES,
+            };
+            let mut result = Ok(());
+            let active = self.active.as_ref();
+            let visited = current.rows.visit_storage(
+                &mut self.workspace,
+                &|amount| reserve(&self.memory, amount),
+                Some(active),
+                (limit, bytes.min(BATCH_BYTES)),
+                &mut |rows, _| {
+                    let mut delivered = 0;
+                    let mut versions = rows.filter_map(|row| {
+                        checked(row, &self.entry, &current.blocks, &mut delivered)
+                    });
+                    result = receive(&mut versions);
+                    self.counters.rows.add(delivered);
+                    if result.is_err() { Err(StoreError::QueryClosed) } else { Ok(()) }
+                },
             );
-            let mut rows = self
-                .history
-                .scan(&Kind::Storage(kind.clone()), blocks.clone(), 0)
-                .map_err(external("state"))?;
-            rows.restrict_prefix(Vec::from(&*self.prefix)).map_err(external("state"))?;
-            self.current = Some(Current { rows, blocks });
+            result?;
+            if visited.map_err(external("state"))? {
+                return Ok(true);
+            }
+            for read in current.rows.reads() {
+                self.counters.files.add(1);
+                self.counters.payloads.add(count(read.payloads));
+                self.counters.cached.add(count(read.cached));
+            }
+            self.current = None;
+            let _ = self.memory.free();
         }
+        Ok(false)
     }
+
+    fn open(&mut self) -> Result<Option<Current>> {
+        let Some((kind, blocks)) = self.inputs.next() else { return Ok(None) };
+        match kind {
+            Storage::Changes(_) => self.counters.changes.add(1),
+            Storage::Snapshot(_) => self.counters.snapshots.add(1),
+        }
+        self.counters.last_block.set_max(
+            usize::try_from(*blocks.end()).expect("a block number fits the address space"),
+        );
+        let mut rows = self
+            .history
+            .scan(&Kind::Storage(kind), blocks.clone(), 0)
+            .map_err(external("state"))?;
+        rows.restrict_prefix(Vec::from(&*self.prefix)).map_err(external("state"))?;
+        Ok(Some(Current { rows, blocks }))
+    }
+}
+
+fn checked<'row>(
+    row: core::result::Result<Version<'row>, StoreError>,
+    entry: &Entry,
+    blocks: &RangeInclusive<u32>,
+    delivered: &mut usize,
+) -> Option<core::result::Result<Version<'row>, StoreError>> {
+    *delivered += 1;
+    let row = match row {
+        Ok(row) => row,
+        Err(error) => return Some(Err(error)),
+    };
+    if let Entry::Main(prefix) = entry
+        && !row.key.starts_with(prefix.bytes())
+    {
+        return Some(Err(StoreError::UnexpectedKey));
+    }
+    if blocks.contains(&row.block) { Some(Ok(row)) } else { None }
+}
+
+fn reserve(memory: &MemoryReservation, bytes: usize) -> core::result::Result<(), StoreError> {
+    memory.try_resize(bytes).map_err(|error| StoreError::MemoryAdmission(Box::new(error)))
 }
 
 /// `value` as a metric's count.

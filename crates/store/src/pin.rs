@@ -786,9 +786,8 @@ impl Kept {
         &self.record
     }
 
-    /// The file range holding `from`, this record's first block.
-    pub(crate) fn range(&self, from: u32) -> u32 {
-        from / self.identity.blocks_per_file
+    pub(crate) fn blocks_per_file(&self) -> u32 {
+        self.identity.blocks_per_file
     }
 }
 

@@ -4,13 +4,11 @@ use crate::schema::{Batches, ExtrinsicBatches, FileSchema, Selected, Storage};
 use crate::{Store, StoreError};
 use arrow::array::cast::AsArray as _;
 use arrow::array::{Array as _, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
-use arrow::compute::take;
 use arrow::datatypes::SchemaRef;
-use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Entry, Key, StorageBytes};
 
-use shukuzo_core::decode::program::Decoder;
+use shukuzo_core::decode::program::{Decoder, Program};
 use shukuzo_core::extrinsic::table::{Selection, Table};
 use shukuzo_core::storage::KeyBatch;
 use sp_core::traits::CallContext;
@@ -29,11 +27,9 @@ const EXTRINSIC_COLUMNS: usize = 4;
 
 pub(crate) type Schemas = BTreeMap<Entry, Vec<(RangeInclusive<u32>, Option<FileSchema>)>>;
 pub(crate) type Indices = BTreeMap<Entry, Vec<(RangeInclusive<u32>, Option<index::Sources>)>>;
-/// One typed element: the position of its key, its block, its element index and its hashed flag.
+/// The coordinates of a decoded storage item.
 struct Row {
-    key: usize,
     block: u32,
-    index: Option<u32>,
     hashed: Option<bool>,
 }
 
@@ -42,47 +38,70 @@ pub(crate) fn storage_batch(
     storage: &Arc<Storage>,
     columns: Option<Arc<[usize]>>,
     value: Option<Arc<Selected>>,
-    charge: Charge,
-) -> Result<Batches, StoreError> {
-    typed(Input::Batch(batch), storage, columns, value, None, charge)
-}
-
-pub(crate) fn storage_rows(
-    rows: Vec<crate::file::Row>,
-    entry: &Entry,
-    storage: &Arc<Storage>,
-    columns: Option<Arc<[usize]>>,
-    value: Option<Arc<Selected>>,
-    limit: Option<core::num::NonZeroUsize>,
-    charge: Charge,
-) -> Result<Batches, StoreError> {
-    let prefix = match entry {
-        Entry::Main(key) => key.bytes(),
-        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
-    };
-    if rows.iter().any(|row| !row.key().starts_with(prefix)) {
-        return Err(StoreError::UnexpectedKey);
-    }
-    typed(Input::Native { rows, prefix: prefix.len() }, storage, columns, value, limit, charge)
-}
-
-fn typed(
-    input: Input,
-    storage: &Arc<Storage>,
-    columns: Option<Arc<[usize]>>,
-    value: Option<Arc<Selected>>,
-    limit: Option<core::num::NonZeroUsize>,
     mut charge: Charge,
 ) -> Result<Batches, StoreError> {
-    charge.grow(input.len() * size_of::<Unit>())?;
-    let mut units = Vec::with_capacity(input.len());
-    for row in 0..input.len() {
-        units.push(input.unit(row, storage)?);
-    }
-    let fields = storage.selected_fields(columns.as_deref(), value.as_deref())?;
-    let fields = match input {
-        Input::Batch(_) => fields,
-        Input::Native { rows: _, prefix: _ } => {
+    let projection = StorageProjection::new(
+        storage,
+        columns.as_deref(),
+        value,
+        ArrowShape::Columns,
+        charge.split(0),
+    )?;
+    let typed = projection.decoder(Input::Batch(batch), None);
+    Ok(Batches::new(typed, charge))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArrowShape {
+    Columns,
+    Views,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StorageColumn {
+    Key(usize),
+    Block,
+    Hashed,
+    Value,
+}
+
+const _: () = assert!(size_of::<StorageColumn>() <= 16, "a projection holds one slot per column");
+
+/// The native schema and column mapping of one storage declaration's projection.
+#[derive(Debug)]
+pub struct StorageProjection {
+    storage: Arc<Storage>,
+    fields: SchemaRef,
+    columns: Vec<StorageColumn>,
+    keys: Vec<bool>,
+    value: Option<Arc<Selected>>,
+    values: bool,
+    limit: usize,
+    views: bool,
+    _charge: Charge,
+}
+
+impl StorageProjection {
+    pub(crate) fn new(
+        storage: &Arc<Storage>,
+        columns: Option<&[usize]>,
+        value: Option<Arc<Selected>>,
+        shape: ArrowShape,
+        mut charge: Charge,
+    ) -> Result<Arc<Self>, StoreError> {
+        let views = matches!(shape, ArrowShape::Views);
+        let full = storage.fields();
+        let key_count = storage.hashers().len();
+        let count = match columns {
+            Some(columns) => columns.len(),
+            None => full.fields().len(),
+        };
+        charge.grow(size_of::<Self>() + count * size_of::<StorageColumn>() + key_count)?;
+        if views || columns.is_some() || value.is_some() {
+            charge.grow(full.fields().size())?;
+        }
+        let fields = storage.selected_fields(columns, value.as_deref())?;
+        let fields = if views {
             Arc::new(arrow::datatypes::Schema::new_with_metadata(
                 fields
                     .fields()
@@ -91,32 +110,151 @@ fn typed(
                     .collect::<Vec<_>>(),
                 fields.metadata().clone(),
             ))
+        } else {
+            fields
+        };
+        let mut keys = vec![false; key_count];
+        let mut values = false;
+        let mut slots = Vec::with_capacity(count);
+        for position in 0..count {
+            let index = match columns {
+                Some(columns) => *columns.get(position).expect("a selected column has a position"),
+                None => position,
+            };
+            let slot = if let Some(key) = keys.get_mut(index) {
+                *key = true;
+                StorageColumn::Key(index)
+            } else {
+                match full.field(index).name().as_str() {
+                    "block" => StorageColumn::Block,
+                    "hashed" => StorageColumn::Hashed,
+                    "value" => {
+                        values = true;
+                        StorageColumn::Value
+                    }
+                    _ => unreachable!("the storage declaration names these columns"),
+                }
+            };
+            slots.push(slot);
         }
-    };
-    let value_at = storage.fields().index_of("value")?;
-    let value_paths = if columns.as_ref().is_some_and(|columns| !columns.contains(&value_at)) {
-        // reason: an unselected value is validated and passed over by type.
-        Some(Arc::new(Selected::storage(storage, &[])?))
-    } else {
-        value
-    };
-    let limit = match limit {
-        Some(limit) => limit.get().min(crate::schema::batch_rows(&fields)),
-        None => crate::schema::batch_rows(&fields),
-    };
-    Ok(Batches::new(
-        Typed {
+        let limit = crate::schema::batch_rows(&fields);
+        Ok(Arc::new(Self {
             storage: Arc::clone(storage),
             fields,
+            columns: slots,
+            keys,
+            value,
+            values,
             limit,
-            input,
-            units,
+            views,
+            _charge: charge,
+        }))
+    }
+
+    /// Decodes owned native rows in windows bounded by `limit` and the projection's shape.
+    pub fn rows(
+        self: &Arc<Self>,
+        rows: Vec<crate::file::Row>,
+        entry: &Entry,
+        limit: Option<core::num::NonZeroUsize>,
+        charge: Charge,
+    ) -> Result<Batches, StoreError> {
+        let prefix = prefix(entry);
+        if rows.iter().any(|row| !row.key().starts_with(prefix)) {
+            return Err(StoreError::UnexpectedKey);
+        }
+        let typed = self.decoder(Input::Native { rows, prefix: prefix.len() }, limit);
+        Ok(Batches::new(typed, charge))
+    }
+
+    /// Decodes one bounded delivery of borrowed versions.
+    pub fn versions(
+        self: &Arc<Self>,
+        rows: &[crate::file::Version<'_>],
+        entry: &Entry,
+        charge: &mut Charge,
+    ) -> Result<Option<RecordBatch>, StoreError> {
+        let prefix = prefix(entry);
+        if rows.iter().any(|row| !row.key.starts_with(prefix)) {
+            return Err(StoreError::UnexpectedKey);
+        }
+        let mut typed = self.decoder(Input::Borrowed { rows, prefix: prefix.len() }, None);
+        typed.limit = rows.len();
+        typed.batch(charge)
+    }
+
+    fn decoder<'rows>(
+        self: &Arc<Self>,
+        input: Input<'rows>,
+        limit: Option<core::num::NonZeroUsize>,
+    ) -> Typed<'rows> {
+        let limit = match limit {
+            Some(limit) => limit.get().min(self.limit),
+            None => self.limit,
+        };
+        Typed { projection: Arc::clone(self), limit, input, at: 0 }
+    }
+
+    fn program(&self) -> &Program {
+        match &self.value {
+            Some(selection) if self.values => selection.program(),
+            Some(_) | None => self.storage.value(),
+        }
+    }
+
+    fn assemble(
+        &self,
+        value: Option<Decoder<'_, '_>>,
+        suffixes: &[&[u8]],
+        rows: &[Row],
+        charge: &mut Charge,
+    ) -> Result<RecordBatch, StoreError> {
+        let value = value.map(|value| value.finish(charge)).transpose()?;
+        let storage = &self.storage;
+        let keys = KeyBatch::selected(
+            storage.keys(),
+            storage.hashers(),
+            suffixes,
+            Some(&self.keys),
+            charge,
+        )?;
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for &slot in &self.columns {
+            columns.push(match slot {
+                StorageColumn::Key(index) => {
+                    Arc::clone(keys.column(index).expect("a selected key has a column"))
+                }
+                StorageColumn::Block => {
+                    Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.block)))
+                }
+                StorageColumn::Hashed => {
+                    Arc::new(BooleanArray::from_iter(rows.iter().map(|row| row.hashed)))
+                }
+                StorageColumn::Value => {
+                    Arc::clone(value.as_ref().expect("the selected value has a column").value())
+                }
+            });
+        }
+        if self.views {
+            // reason: each projected field has one mapped column.
+            for (column, field) in columns.iter_mut().zip(self.fields.fields()) {
+                charge.grow(crate::schema::view_bytes(column.as_ref())?)?;
+                *column = arrow::compute::cast(column, field.data_type())?;
+            }
+        }
+        Ok(RecordBatch::try_new_with_options(
+            Arc::clone(&self.fields),
             columns,
-            value_paths,
-            at: Position { unit: 0, typed: 0, consumed: 0 },
-        },
-        charge,
-    ))
+            &arrow::array::RecordBatchOptions::new().with_row_count(Some(rows.len())),
+        )?)
+    }
+}
+
+fn prefix(entry: &Entry) -> &[u8] {
+    match entry {
+        Entry::Main(key) => key.bytes(),
+        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
+    }
 }
 
 pub(crate) fn extrinsics_batch(
@@ -124,79 +262,202 @@ pub(crate) fn extrinsics_batch(
     table: &Arc<Table>,
     columns: Option<Arc<[usize]>>,
     value: Option<Arc<Selected>>,
-    charge: Charge,
+    mut charge: Charge,
 ) -> Result<ExtrinsicBatches, StoreError> {
-    let table = Arc::clone(table);
-    let fields =
-        crate::schema::extrinsics_selected_fields(&table, columns.as_deref(), value.as_deref())?;
-    let value = if columns.as_ref().is_some_and(|columns| !columns.contains(&RAW_VALUE)) {
-        Some(Arc::new(Selected::extrinsics(&table, &[])?))
-    } else {
-        value
-    };
-    let limit = crate::schema::batch_rows(&fields);
-    let count = batch.num_rows();
-    Ok(ExtrinsicBatches::new(
-        Windows { batch, table, fields, columns, value, count, limit, start: 0 },
-        charge,
-    ))
+    let projection = BodyProjection::new(table, columns, value, charge.split(0))?;
+    Ok(projection.batches(batch, charge))
 }
 
-/// The extrinsics of one batch, cut into windows of at most `limit` rows.
-pub(crate) struct Windows {
-    batch: RecordBatch,
+/// A body declaration with its selected columns and native Arrow shape.
+#[derive(Debug)]
+pub struct BodyProjection {
     table: Arc<Table>,
     fields: SchemaRef,
     columns: Option<Arc<[usize]>>,
     value: Option<Arc<Selected>>,
-    count: usize,
     limit: usize,
-    /// The first row of the next window.
-    start: usize,
+    _charge: Charge,
 }
 
-impl Windows {
-    /// The typed rows of the next window, or `None` past the last row.
-    pub(crate) fn window(
-        &mut self,
-        charge: &mut Charge,
-    ) -> Option<Result<RecordBatch, StoreError>> {
-        let (count, limit, start) = (self.count, self.limit, self.start);
-        if start >= count {
-            return None;
-        }
-        self.start = start.saturating_add(limit);
-        Some(self.batch(start, charge))
+impl BodyProjection {
+    /// One retained offset entry per extrinsic (including an empty body's marker).
+    pub const PART_BYTES: usize = size_of::<BodyPart>();
+
+    pub(crate) fn new(
+        table: &Arc<Table>,
+        columns: Option<Arc<[usize]>>,
+        value: Option<Arc<Selected>>,
+        mut charge: Charge,
+    ) -> Result<Arc<Self>, StoreError> {
+        charge.grow(
+            size_of::<Self>()
+                + size_of::<arrow::datatypes::Schema>()
+                + EXTRINSIC_COLUMNS
+                    * (size_of::<arrow::datatypes::Field>() + 4 * size_of::<usize>()),
+        )?;
+        let fields =
+            crate::schema::extrinsics_selected_fields(table, columns.as_deref(), value.as_deref())?;
+        let value = if columns.as_ref().is_some_and(|columns| !columns.contains(&RAW_VALUE)) {
+            let selected = Selected::extrinsics(table, &[])?;
+            charge.grow(selected.size())?;
+            Some(Arc::new(selected))
+        } else {
+            value
+        };
+        let limit = crate::schema::batch_rows(&fields);
+        Ok(Arc::new(Self {
+            table: Arc::clone(table),
+            fields,
+            columns,
+            value,
+            limit,
+            _charge: charge,
+        }))
     }
 
-    /// The typed rows of the window starting at row `start`.
-    fn batch(&self, start: usize, charge: &mut Charge) -> Result<RecordBatch, StoreError> {
-        let (count, limit) = (self.count, self.limit);
-        extrinsics(
-            &self.batch,
-            start..(start + limit).min(count),
-            &self.table,
-            &self.fields,
-            self.columns.as_deref(),
-            self.value.as_deref().map(Selected::selection),
+    /// Decodes an internally validated raw body batch using the prepared declaration.
+    pub fn batches(self: &Arc<Self>, batch: RecordBatch, charge: Charge) -> ExtrinsicBatches {
+        let count = batch.num_rows();
+        self.windows(BodyInput::Arrow(batch), count, charge)
+    }
+
+    /// Decodes the native body bytes, with no intermediate binary column.
+    pub fn native(
+        self: &Arc<Self>,
+        rows: Vec<crate::file::Row>,
+        empty: crate::import::Empty,
+        mut charge: Charge,
+    ) -> Result<ExtrinsicBatches, StoreError> {
+        let mut slots = 0_usize;
+        for row in &rows {
+            let left = crate::file::extrinsics(row.key(), row.payload())?.left();
+            let Ok(left) = usize::try_from(left) else { return Err(StoreError::CountOverflow) };
+            slots = slots.checked_add(left).ok_or(StoreError::CountOverflow)?;
+        }
+        let mut mapped = charge.split(0);
+        mapped.grow(slots.checked_mul(Self::PART_BYTES).ok_or(StoreError::SizeOverflow)?)?;
+        let mut parts = Vec::with_capacity(slots);
+        for (source, row) in rows.iter().enumerate() {
+            let mut extrinsics = crate::file::extrinsics(row.key(), row.payload())?;
+            loop {
+                let start = extrinsics.offset();
+                let Some(next) = extrinsics.next() else { break };
+                let next = next?;
+                if next.ordinal.is_some() || empty == crate::import::Empty::Include {
+                    parts.push(BodyPart {
+                        source,
+                        ordinal: next.ordinal,
+                        hashed: next.hashed,
+                        start,
+                        end: start + next.encoded.len(),
+                    });
+                }
+            }
+        }
+        let count = parts.len();
+        let input = BodyInput::Native { rows, parts, _charge: mapped };
+        Ok(self.windows(input, count, charge))
+    }
+
+    fn windows(
+        self: &Arc<Self>,
+        input: BodyInput,
+        count: usize,
+        charge: Charge,
+    ) -> ExtrinsicBatches {
+        ExtrinsicBatches::new(
+            Windows { input, projection: Arc::clone(self), count, start: 0 },
             charge,
         )
     }
 }
 
-/// The typed extrinsics of `rows` of `batch`.
-fn extrinsics(
-    batch: &RecordBatch,
-    rows: core::ops::Range<usize>,
-    table: &Table,
-    fields: &SchemaRef,
-    columns: Option<&[usize]>,
-    selection: Option<&Selection>,
-    charge: &mut Charge,
-) -> Result<RecordBatch, StoreError> {
-    charge.grow(rows.len() * size_of::<Body<'_>>())?;
-    let parts: Vec<_> = rows.map(|row| body_of(batch, row)).collect();
-    extrinsic_parts(&parts, table, fields, columns, selection, charge)
+struct BodyPart {
+    source: usize,
+    ordinal: Option<u32>,
+    hashed: bool,
+    start: usize,
+    end: usize,
+}
+
+const _: () =
+    assert!(size_of::<BodyPart>() <= 40, "each extrinsic has one entry in its body window");
+
+enum BodyInput {
+    Arrow(RecordBatch),
+    Native { rows: Vec<crate::file::Row>, parts: Vec<BodyPart>, _charge: Charge },
+}
+
+impl BodyInput {
+    fn part(&self, index: usize) -> Body<'_> {
+        match self {
+            Self::Arrow(batch) => body_of(batch, index),
+            Self::Native { rows, parts, _charge: _ } => {
+                let part = parts.get(index).expect("a body part lies inside its window");
+                let row = rows.get(part.source).expect("a body part's source owns its bytes");
+                let body = part.ordinal.map(|_| {
+                    row.payload()
+                        .get(part.start..part.end)
+                        .expect("the body walk checked its bytes")
+                });
+                Body { index: part.ordinal, block: row.block, hashed: Some(part.hashed), body }
+            }
+        }
+    }
+}
+
+/// The extrinsics of one batch, cut into windows of at most the shape's batch limit.
+pub(crate) struct Windows {
+    input: BodyInput,
+    projection: Arc<BodyProjection>,
+    count: usize,
+    start: usize,
+}
+
+impl Windows {
+    pub(crate) fn validate<E>(
+        &self,
+        mut check: impl FnMut(u32, u32, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for row in 0..self.count {
+            let Body { index, block, hashed: _, body } = self.input.part(row);
+            if let (Some(index), Some(bytes)) = (index, body) {
+                check(block, index, bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The typed rows of the next window, or `None` past the last row.
+    pub(crate) fn window(
+        &mut self,
+        charge: &mut Charge,
+    ) -> Option<Result<RecordBatch, StoreError>> {
+        let start = self.start;
+        if start >= self.count {
+            return None;
+        }
+        self.start = start.saturating_add(self.projection.limit).min(self.count);
+        Some(self.batch(start..self.start, charge))
+    }
+
+    fn batch(
+        &self,
+        rows: core::ops::Range<usize>,
+        charge: &mut Charge,
+    ) -> Result<RecordBatch, StoreError> {
+        charge.grow(rows.len() * size_of::<Body<'_>>())?;
+        let parts: Vec<_> = rows.map(|index| self.input.part(index)).collect();
+        let projection = &self.projection;
+        extrinsic_parts(
+            &parts,
+            &projection.table,
+            &projection.fields,
+            projection.columns.as_deref(),
+            projection.value.as_deref().map(Selected::selection),
+            charge,
+        )
+    }
 }
 
 /// The extrinsic at `row` of `batch`.
@@ -294,53 +555,38 @@ fn count_decode() {
     }
 }
 
-/// A stored row's consecutive elements and their SCALE byte range in the source buffer.
-/// Deletions and empty sequences each produce one row without a value.
-#[derive(Clone, Copy)]
-struct Unit {
-    row: usize,
-    hashed: Option<bool>,
-    count: u32,
-    bytes: (usize, usize),
-}
-
-const _: () = assert!(
-    size_of::<Unit>() == 4 * size_of::<usize>(),
-    "a unit is four words: the row, the byte range, and the count with the hash flag packed in padding",
-);
-
-fn unit_of(
-    row: usize,
-    bytes: usize,
-    value: Option<&StorageBytes<&[u8]>>,
-    storage: &Storage,
-) -> Result<Unit, StoreError> {
-    let Some(&StorageBytes { hashed, bytes: encoded }) = value else {
-        return Ok(Unit { row, hashed: None, count: 0, bytes: (0, 0) });
-    };
-    let mut input = encoded;
-    let count =
-        if storage.sequence().is_some() { Compact::<u32>::decode(&mut input)?.0 } else { 1 };
-    Ok(Unit { row, hashed: Some(hashed), count, bytes: (bytes - input.len(), bytes) })
-}
-
-enum Input {
+/// Raw storage items in their source order.
+enum Input<'rows> {
     Batch(RecordBatch),
     Native { rows: Vec<crate::file::Row>, prefix: usize },
+    Borrowed { rows: &'rows [crate::file::Version<'rows>], prefix: usize },
 }
 
-impl Input {
+impl Input<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Batch(batch) => batch.num_rows(),
             Self::Native { rows, prefix: _ } => rows.len(),
+            Self::Borrowed { rows, prefix: _ } => rows.len(),
         }
     }
 
-    fn unit(&self, row: usize, storage: &Storage) -> Result<Unit, StoreError> {
+    fn value(&self, row: usize) -> Result<Option<StorageBytes<&[u8]>>, StoreError> {
         match self {
-            Self::Batch(batch) => batch_unit(batch, row, storage),
-            Self::Native { rows, prefix: _ } => native_unit(rows, row, storage),
+            Self::Batch(batch) => {
+                let values = batch.column(RAW_VALUE).as_binary::<i32>();
+                if values.is_null(row) {
+                    return Ok(None);
+                }
+                Ok(Some(StorageBytes {
+                    hashed: batch.column(RAW_HASHED).as_boolean().value(row),
+                    bytes: values.value(row),
+                }))
+            }
+            Self::Native { rows, prefix: _ } => {
+                crate::file::storage(native_row(rows, row).payload())
+            }
+            Self::Borrowed { rows, prefix: _ } => Ok(version(rows, row).value),
         }
     }
 
@@ -352,6 +598,10 @@ impl Input {
                 .get(*prefix..)
                 // reason: `storage_rows` checked that every key starts with the prefix.
                 .expect("a native key holds its entry's prefix"),
+            Self::Borrowed { rows, prefix } => version(rows, row)
+                .key
+                .get(*prefix..)
+                .expect("a borrowed key holds its entry's prefix"),
         }
     }
 
@@ -361,15 +611,29 @@ impl Input {
                 batch.column(RAW_BLOCK).as_primitive::<arrow::datatypes::UInt32Type>().value(row)
             }
             Self::Native { rows, prefix: _ } => native_row(rows, row).block,
+            Self::Borrowed { rows, prefix: _ } => version(rows, row).block,
         }
     }
 
-    fn bytes(&self, row: usize) -> &[u8] {
+    fn bytes(&self, row: usize) -> usize {
         match self {
-            Self::Batch(batch) => batch.column(RAW_VALUE).as_binary::<i32>().value(row),
-            Self::Native { rows, prefix: _ } => native_row(rows, row).payload(),
+            Self::Batch(batch) => batch.column(RAW_VALUE).as_binary::<i32>().value(row).len(),
+            Self::Native { rows, prefix: _ } => native_row(rows, row).payload().len(),
+            Self::Borrowed { rows, prefix: _ } => {
+                <crate::file::Row as crate::file::raw::StorageRow>::payload_bytes(
+                    version(rows, row).value,
+                )
+            }
         }
     }
+}
+
+fn version<'rows>(
+    rows: &'rows [crate::file::Version<'rows>],
+    row: usize,
+) -> &'rows crate::file::Version<'rows> {
+    // reason: the decoder visits only positions below the input length.
+    rows.get(row).expect("a version is below the input's length")
 }
 
 fn native_row(rows: &[crate::file::Row], row: usize) -> &crate::file::Row {
@@ -377,284 +641,71 @@ fn native_row(rows: &[crate::file::Row], row: usize) -> &crate::file::Row {
     rows.get(row).expect("a row is below the input's length")
 }
 
-/// The unit of row number `row` of a canonical raw `batch`.
-fn batch_unit(batch: &RecordBatch, row: usize, storage: &Storage) -> Result<Unit, StoreError> {
-    // reason: Storage::validate establishes the canonical input columns.
-    let values = batch.column(RAW_VALUE).as_binary::<i32>();
-    let value = if values.is_valid(row) {
-        Some(StorageBytes {
-            hashed: batch.column(RAW_HASHED).as_boolean().value(row),
-            bytes: values.value(row),
-        })
-    } else {
-        None
-    };
-    unit_of(row, values.value(row).len(), value.as_ref(), storage)
-}
-
-/// The unit of native row number `row` of `rows`.
-fn native_unit(
-    rows: &[crate::file::Row],
-    row: usize,
-    storage: &Storage,
-) -> Result<Unit, StoreError> {
-    let native = native_row(rows, row);
-    let value = crate::file::storage(native.payload())?;
-    unit_of(row, native.payload().len(), value.as_ref(), storage)
-}
-
-pub(crate) fn count_native_rows(
-    rows: &[crate::file::Row],
-    storage: &Storage,
-) -> Result<usize, StoreError> {
-    count(rows.len(), |row| native_unit(rows, row, storage))
-}
-
-/// The elements of `rows` units, each read by `unit`, an empty unit counting one.
-fn count<U: FnMut(usize) -> Result<Unit, StoreError>>(
-    rows: usize,
-    mut unit: U,
-) -> Result<usize, StoreError> {
-    let mut count: usize = 0;
-    for row in 0..rows {
-        let elements = usize::try_from(unit(row)?.count.max(1));
-        let next = elements.ok().and_then(|elements| count.checked_add(elements));
-        let Some(next) = next else { return Err(StoreError::CountOverflow) };
-        count = next;
+pub(crate) fn count_native_rows(rows: &[crate::file::Row]) -> Result<usize, StoreError> {
+    for row in rows {
+        let _ = crate::file::storage(row.payload())?;
     }
-    Ok(count)
+    Ok(rows.len())
 }
 
-/// Typed rows of storage units, in their order, one bounded batch at a time.
-pub(crate) struct Typed {
-    storage: Arc<Storage>,
-    fields: SchemaRef,
+/// Typed storage items in input order, one bounded Arrow batch at a time.
+pub(crate) struct Typed<'rows> {
+    projection: Arc<StorageProjection>,
     limit: usize,
-    input: Input,
-    units: Vec<Unit>,
-    columns: Option<Arc<[usize]>>,
-    value_paths: Option<Arc<Selected>>,
-    /// Where the next batch starts.
-    at: Position,
+    input: Input<'rows>,
+    at: usize,
 }
 
-/// A place in a list of units: a unit and how much of it is already typed.
-#[derive(Clone, Copy)]
-struct Position {
-    /// The next unit.
-    unit: usize,
-    /// The elements of the next unit already typed.
-    typed: u32,
-    /// The bytes of the next unit already typed.
-    consumed: usize,
-}
-
-/// The elements and the bytes of the next batch of `units`, which starts at `at`.
-fn extent(units: &[Unit], limit: usize, at: &Position) -> (usize, usize) {
-    let Position { unit: at_unit, typed, consumed } = *at;
-    let mut capacity = 0_usize;
-    let mut bytes = 0_usize;
-    for (index, unit) in units.iter().skip(at_unit).enumerate() {
-        if capacity == limit {
-            break;
-        }
-        let remaining = unit.count.max(1).saturating_sub(if index == 0 { typed } else { 0 });
-        // reason: `usize` holds 32 bits on every supported target.
-        let count = usize::try_from(remaining).expect("an element count fits in usize");
-        capacity = capacity.saturating_add(count).min(limit);
-        bytes = bytes
-            .saturating_add(unit.bytes.1 - unit.bytes.0 - if index == 0 { consumed } else { 0 });
-    }
-    (capacity, bytes)
-}
-
-/// The key suffixes of decoded rows, borrowed from the input.
-type Suffixes<'input> = Vec<&'input [u8]>;
-
-/// Decodes the next elements of `units` from `at` into `value`, up to `limit` rows, and moves `at`
-/// past them.
-fn fill<'program, 'input>(
-    units: &[Unit],
-    input: &'input Input,
-    storage: &Storage,
-    capacity: usize,
-    at: &mut Position,
-    mut value: Decoder<'program, 'input>,
-    charge: &mut Charge,
-) -> Result<(Decoder<'program, 'input>, Suffixes<'input>, Vec<Row>), StoreError> {
-    let Position { unit: mut at_unit, mut typed, mut consumed } = *at;
-    let mut suffixes = Vec::with_capacity(capacity);
-    let mut rows: Vec<Row> = Vec::with_capacity(capacity);
-    while rows.len() < capacity {
-        let Some(&unit) = units.get(at_unit) else { break };
-        let mut element = typed;
-        let mut offset = unit.bytes.0 + consumed;
-        let block = input.block(unit.row);
-        let hashed = unit.hashed;
-        if element == 0 {
-            count_decode();
-        }
-        let key = suffixes.len();
-        suffixes.push(input.key(unit.row));
-        let last = unit.count.max(1);
-        while element < last && rows.len() < capacity {
-            if hashed.is_some() && unit.count != 0 {
-                // reason: a unit's bytes lie inside its row's payload, past its decoded offset.
-                let input = input
-                    .bytes(unit.row)
-                    .get(offset..unit.bytes.1)
-                    .expect("a unit's bytes lie inside its row");
-                let (next, rest) = value.append(input, charge)?;
-                value = next;
-                let end = unit.bytes.1 - rest.len();
-                offset = end;
-            } else {
-                value.append_null(charge)?;
-            }
-            rows.push(Row {
-                key,
-                block,
-                index: if storage.sequence().is_some() && unit.count != 0 {
-                    Some(element)
-                } else {
-                    None
-                },
-                hashed,
-            });
-            element += 1;
-        }
-        if element == last {
-            if offset != unit.bytes.1 {
-                return Err(StoreError::UnexpectedBytes);
-            }
-            (at_unit, typed, consumed) = (at_unit + 1, 0, 0);
-        } else {
-            (typed, consumed) = (element, offset - unit.bytes.0);
-        }
-    }
-    *at = Position { unit: at_unit, typed, consumed };
-    Ok((value, suffixes, rows))
-}
-
-impl Typed {
-    /// The next typed batch, or `None` past the last unit.
+impl Typed<'_> {
+    /// The next typed batch, or none past the last storage item.
     pub(crate) fn batch(&mut self, charge: &mut Charge) -> Result<Option<RecordBatch>, StoreError> {
-        if self.at.unit == self.units.len() {
+        let capacity = (self.input.len() - self.at).min(self.limit);
+        if capacity == 0 {
             return Ok(None);
         }
-        let (capacity, bytes) = extent(&self.units, self.limit, &self.at);
+        let end = self.at + capacity;
         charge.grow(capacity * (size_of::<Row>() + size_of::<&[u8]>() + 32))?;
-        let program = match &self.value_paths {
-            Some(selection) => selection.program(),
-            None => self.storage.value(),
+        let projection = &self.projection;
+        let program = projection.program();
+        let mut value = if projection.values {
+            let bytes = (self.at..end)
+                .fold(0_usize, |bytes, index| bytes.saturating_add(self.input.bytes(index)));
+            Some(program.decoder(capacity, bytes, charge)?)
+        } else {
+            None
         };
-        let value = program.decoder(capacity, bytes, charge)?;
-        let (value, suffixes, rows) =
-            fill(&self.units, &self.input, &self.storage, capacity, &mut self.at, value, charge)?;
-        self.assemble(value, &suffixes, &rows, charge).map(Some)
-    }
-
-    /// The typed batch of `rows`, whose values `value` decoded and whose keys end in `suffixes`.
-    fn assemble(
-        &self,
-        value: Decoder<'_, '_>,
-        suffixes: &[&[u8]],
-        rows: &[Row],
-        charge: &mut Charge,
-    ) -> Result<RecordBatch, StoreError> {
-        let Self {
-            storage,
-            fields,
-            input,
-            columns: selected,
-            limit: _,
-            units: _,
-            value_paths: _,
-            at: _,
-        } = self;
-        let value = value.finish(charge)?;
-        let keys = KeyBatch::new(storage.keys(), storage.hashers(), suffixes, charge)?;
-        let indices = admitted_key_indices(&keys, selected.as_deref(), storage, charge, rows)?;
-        let full = storage.fields();
-        let count = match selected.as_deref() {
-            Some(columns) => columns.len(),
-            None => full.fields().len(),
-        };
-        let mut columns = Vec::with_capacity(count);
-        for position in 0..count {
-            let index = match selected.as_deref() {
-                // reason: `position` is below the number of selected columns.
-                Some(chosen) => {
-                    *chosen.get(position).expect("a column position is below the count")
+        let mut suffixes = Vec::with_capacity(capacity);
+        let mut rows = Vec::with_capacity(capacity);
+        for index in self.at..end {
+            count_decode();
+            let stored = self.input.value(index)?;
+            let hashed = match stored {
+                Some(StorageBytes { hashed, mut bytes }) => {
+                    if let Some(decoder) = value.take() {
+                        let (next, rest) = decoder.append(bytes, charge)?;
+                        bytes = rest;
+                        value = Some(next);
+                    } else {
+                        program.pass(&mut bytes, &mut charge.split(0))?;
+                    }
+                    if !bytes.is_empty() {
+                        return Err(StoreError::UnexpectedBytes);
+                    }
+                    Some(hashed)
                 }
-                None => position,
+                None => {
+                    if let Some(decoder) = &mut value {
+                        decoder.append_null(charge)?;
+                    }
+                    None
+                }
             };
-            if index < storage.hashers().len() {
-                // reason: Storage's fields and KeyBatch have the same metadata-validated key roots.
-                let (_, column) = keys.columns().nth(index).expect("metadata key root exists");
-                // reason: the key-root branch above requested the repetition indices.
-                columns.push(take(
-                    column.as_ref(),
-                    indices.as_ref().expect("selected key needs indices"),
-                    None,
-                )?);
-                continue;
-            }
-            columns.push(match full.field(index).name().as_str() {
-                "index" => Arc::new(UInt32Array::from_iter(rows.iter().map(|row| row.index))),
-                "block" => {
-                    Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.block)))
-                }
-                "hashed" => Arc::new(BooleanArray::from_iter(rows.iter().map(|row| row.hashed))),
-                "value" => Arc::clone(value.value()),
-                _ => unreachable!(
-                    "the field names come from the schema the store declared for the batch"
-                ),
-            });
+            suffixes.push(self.input.key(index));
+            rows.push(Row { block: self.input.block(index), hashed });
         }
-        if matches!(input, Input::Native { rows: _, prefix: _ }) {
-            // reason: `fields` holds one field for each selected column, and `columns` one array.
-            for (column, field) in columns.iter_mut().zip(fields.fields()) {
-                charge.grow(crate::schema::view_bytes(column.as_ref())?)?;
-                *column = arrow::compute::cast(column, field.data_type())?;
-            }
-        }
-        Ok(RecordBatch::try_new_with_options(
-            Arc::clone(fields),
-            columns,
-            &arrow::array::RecordBatchOptions::new().with_row_count(Some(rows.len())),
-        )?)
-    }
-}
-
-/// Admits the repeated key columns that `selected` keeps, and returns the key position of each of
-/// `rows` when a key column is selected.
-fn admitted_key_indices(
-    keys: &KeyBatch<'_>,
-    selected: Option<&[usize]>,
-    storage: &Storage,
-    charge: &mut Charge,
-    rows: &[Row],
-) -> Result<Option<UInt32Array>, StoreError> {
-    let mut key_bytes = 0_usize;
-    for (index, (_, column)) in keys.columns().enumerate() {
-        if selected.is_none_or(|columns| columns.contains(&index)) {
-            let sum = key_bytes.checked_add(column.get_array_memory_size());
-            let Some(sum) = sum else { return Err(StoreError::SizeOverflow) };
-            key_bytes = sum;
-        }
-    }
-    let Some(repeated) = key_bytes.checked_mul(rows.len()) else {
-        return Err(StoreError::SizeOverflow);
-    };
-    charge.grow(repeated)?;
-    if selected.is_none_or(|columns| columns.iter().any(|&index| index < storage.hashers().len())) {
-        // reason: a key position is below the batch's row count, which a batch bounds in 32 bits.
-        Ok(Some(UInt32Array::from_iter_values(
-            rows.iter().map(|row| u32::try_from(row.key).expect("a key position fits in 32 bits")),
-        )))
-    } else {
-        Ok(None)
+        let batch = projection.assemble(value, &suffixes, &rows, charge)?;
+        self.at = end;
+        Ok(Some(batch))
     }
 }
 

@@ -17,8 +17,8 @@ use trie_db::NodeCodec as _;
 mod holding;
 
 pub(crate) use holding::{
-    FiledBody, Holding, MerkleSource, base, bounded, flat_available, history, latest,
-    merkle_source, source, start,
+    FiledBody, HistoryAnchor, Holding, MerkleSource, base, bounded, flat_available, history,
+    latest, merkle_source, source, start,
 };
 
 pub(crate) mod reads;
@@ -962,6 +962,7 @@ pub(crate) fn value<T>(
                         block,
                         selection.baseline(),
                         crate::import::history::point::Absent::Baseline,
+                        crate::availability::Provenance::Applied,
                         admit,
                         None,
                         Some(selection),
@@ -1322,7 +1323,7 @@ impl Selection {
     /// oldest first, taken from `ranges` by the range's first read.
     pub(crate) fn files(
         &mut self,
-        ranges: &crate::store::Ranges,
+        catalogue: &crate::store::Catalogue,
         entry: &Entry,
         range: u32,
     ) -> Result<(usize, &mut [Opened]), StoreError> {
@@ -1330,13 +1331,16 @@ impl Selection {
         let at = match found {
             Some(at) => at,
             None => {
-                let files = crate::import::history::point::sources(ranges, entry, range);
+                let files = crate::import::history::point::sources(catalogue, entry, range);
                 let budget = self.charge.budget().cloned();
                 let mut opened = Vec::new();
-                self.charge.reserve(&mut opened, files.len())?;
-                opened.extend(
-                    files.iter().map(|file| Opened::held(Arc::clone(file), budget.as_ref())),
-                );
+                for file in files {
+                    if opened.len() == opened.capacity() {
+                        let more = opened.len().max(1);
+                        self.charge.reserve(&mut opened, more)?;
+                    }
+                    opened.push(Opened::held(Arc::clone(file), budget.as_ref()));
+                }
                 self.charge.reserve(&mut self.ranges, 1)?;
                 self.ranges.push((range, opened));
                 self.ranges.len() - 1
@@ -3599,10 +3603,10 @@ pub(crate) mod tests {
             .count();
         let timestamp_files =
             if store.chain().extension().timestamp().is_some() { timestamps } else { 0 };
-        let identities = bodies + selected + timestamp_files;
+        assert!(bodies + selected + timestamp_files > 0);
         let captured = store.blocks(&head, 1..=4094, None).unwrap();
-        assert_eq!(store.identity_clones(), clones + identities);
-        assert_eq!(owners(&store), owned + identities);
+        assert_eq!(store.identity_clones(), clones);
+        assert_eq!(owners(&store), owned);
         let read = || {
             captured
                 .headers(
@@ -3617,11 +3621,8 @@ pub(crate) mod tests {
         let headers = read();
         assert!(headers > 0, "the capture reads kept headers");
         assert_eq!(read(), headers);
-        assert_eq!(
-            store.identity_clones(),
-            clones + identities,
-            "closed-header reads clone no identity"
-        );
+        assert_eq!(store.identity_clones(), clones, "closed-header reads clone no identity");
+        assert_eq!(owners(&store), owned, "repeated reads keep no new direct owners");
         drop(captured);
         assert_eq!(owners(&store), owned);
         assert_eq!(registry(&store), before);

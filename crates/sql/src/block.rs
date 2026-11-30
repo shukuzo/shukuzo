@@ -3,11 +3,10 @@ use crate::relation::comparison;
 use crate::session::Depth;
 use crate::table;
 use arrow::array::{
-    ArrayBuilder as _, ArrayRef, BinaryArray, BinaryBuilder, BooleanArray, FixedSizeBinaryBuilder,
-    ListBuilder, RecordBatch, RecordBatchOptions, StringBuilder, TimestampMicrosecondArray,
-    UInt32Array, UInt32Builder,
+    ArrayBuilder as _, ArrayRef, BinaryArray, BinaryBuilder, FixedSizeBinaryBuilder, ListBuilder,
+    RecordBatch, RecordBatchOptions, StringBuilder, TimestampMillisecondArray, UInt32Array,
+    UInt32Builder,
 };
-use arrow::buffer::BooleanBuffer;
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::TableProvider;
@@ -23,7 +22,7 @@ use shukuzo_core::merkle::StorageBytes;
 
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::{
-    Expr, LogicalPlanBuilder, Operator, TableProviderFilterPushDown, TableType, col, lit,
+    Expr, LogicalPlanBuilder, Operator, TableProviderFilterPushDown, TableType,
 };
 use datafusion::physical_expr::analysis::{AnalysisContext, ExprBoundaries, analyze};
 use datafusion::physical_expr::expressions::Column;
@@ -40,7 +39,6 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
     SortOrderPushdownResult,
 };
-use parity_scale_codec::Decode as _;
 use scale_info::TypeDefPrimitive;
 
 use core::num::NonZeroUsize;
@@ -53,16 +51,16 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
+pub(crate) mod time;
+
 #[cfg(test)]
 mod tests;
 
-/// A stored `blocks` column, in table order after the view's constant `genesis_hash`.
+/// A stored `blocks` column, in table order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlocksColumn {
     Number,
     Hash,
-    Canonical,
-    Finalized,
     ParentHash,
     StateRoot,
     ExtrinsicsRoot,
@@ -86,14 +84,11 @@ const _: () = assert!(
 const HASH_WIDTH: i32 = 32;
 
 /// The timestamp a run of blocks shares, absent where the run holds no state.
-struct Timestamp {
+pub(crate) struct Timestamp {
+    /// The blocks sharing this value.
     blocks: RangeInclusive<u32>,
+    /// The declared timestamp, absent if the runtime declares no timestamp entry.
     value: Option<i64>,
-}
-
-/// Whether the block runs `interval` and `range` share a block.
-fn overlaps(interval: &RangeInclusive<u32>, range: &RangeInclusive<u32>) -> bool {
-    interval.start() <= range.end() && interval.end() >= range.start()
 }
 
 /// The counters of a scan: header bytes scanned, header payloads read and header logical decodes.
@@ -117,11 +112,9 @@ enum Payload {
 }
 
 impl BlocksColumn {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 14] = [
         Self::Number,
         Self::Hash,
-        Self::Canonical,
-        Self::Finalized,
         Self::ParentHash,
         Self::StateRoot,
         Self::ExtrinsicsRoot,
@@ -140,8 +133,6 @@ impl BlocksColumn {
         match self {
             Self::Number => Field::new("number", DataType::UInt32, false),
             Self::Hash => hash_field("hash"),
-            Self::Canonical => Field::new("canonical", DataType::Boolean, false),
-            Self::Finalized => Field::new("finalized", DataType::Boolean, false),
             Self::ParentHash => hash_field("parent_hash"),
             Self::StateRoot => hash_field("state_root"),
             Self::ExtrinsicsRoot => hash_field("extrinsics_root"),
@@ -151,9 +142,11 @@ impl BlocksColumn {
                 DataType::List(Arc::new(Field::new("item", DataType::Binary, false))),
                 true,
             ),
-            Self::Timestamp => {
-                Field::new("timestamp", DataType::Timestamp(TimeUnit::Microsecond, None), true)
-            }
+            Self::Timestamp => Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))),
+                true,
+            ),
             Self::StoredCodeHash => nullable_hash_field("stored_code_hash"),
             Self::StateCodeHash => nullable_hash_field("state_code_hash"),
             Self::ExecutionCodeHash => nullable_hash_field("execution_code_hash"),
@@ -173,12 +166,7 @@ fn nullable_hash_field(name: &str) -> Field {
 }
 
 pub(crate) fn fields() -> SchemaRef {
-    let chain = hash_field("genesis_hash");
-    Arc::new(Schema::new(
-        core::iter::once(chain)
-            .chain(BlocksColumn::ALL.map(BlocksColumn::field))
-            .collect::<Vec<_>>(),
-    ))
+    Arc::new(Schema::new(Vec::from(BlocksColumn::ALL.map(BlocksColumn::field))))
 }
 
 pub(crate) fn table(
@@ -193,26 +181,12 @@ pub(crate) fn table(
         state: Arc::clone(preparation.source()),
         execution: Some(Arc::clone(preparation.source())),
         columns: Vec::from(BlocksColumn::ALL),
-        schema: source_fields(),
+        schema: fields(),
         reverse: false,
         limit: None,
     };
-    view(&preparation.source().chain().genesis().hash(), Arc::new(source))
-}
-
-pub(crate) fn source_fields() -> SchemaRef {
-    Arc::new(Schema::new(Vec::from(BlocksColumn::ALL.map(BlocksColumn::field))))
-}
-
-pub(crate) fn view(genesis: &H256, source: Arc<dyn TableProvider>) -> Result<ViewTable> {
-    let chain = ScalarValue::FixedSizeBinary(HASH_WIDTH, Some(Vec::from(genesis.as_bytes())));
-    let columns: Vec<_> = core::iter::once(lit(chain).alias("genesis_hash"))
-        .chain(source.schema().fields().iter().map(|field| col(field.name())))
-        .collect();
-    let plan = LogicalPlanBuilder::scan("blocks", provider_as_source(source), None)?
-        .project(columns)?
-        .build()?;
-    Ok(ViewTable::new(plan, None))
+    let plan = LogicalPlanBuilder::scan("blocks", provider_as_source(Arc::new(source)), None)?;
+    Ok(ViewTable::new(plan.build()?, None))
 }
 
 #[derive(Debug, Clone)]
@@ -456,25 +430,22 @@ impl BlocksTable {
     ) -> impl Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>> + use<> {
         let source = Arc::clone(&self.source);
         let reverse = self.reverse;
-        let direction =
-            if reverse { import::Direction::Reverse } else { import::Direction::Forward };
+        let proof = if self.has(BlocksColumn::Justification) {
+            import::HeaderProof::Held
+        } else {
+            import::HeaderProof::Omit
+        };
         let mut remaining = Some(self.range.clone());
         core::iter::from_fn(move || {
-            let range = remaining.take()?;
+            let mut range = remaining.take()?;
+            let required = if reverse { range.next_back() } else { range.next() }?;
             let mut memory = match budget.charge(0) {
                 Ok(memory) => memory,
                 Err(error) => return Some(Err(shukuzo_store::StoreError::from(error))),
             };
             let mut reads = shukuzo_store::file::Reads::default();
-            let row = source
-                .headers(
-                    range.clone(),
-                    direction,
-                    &mut memory,
-                    counters.as_ref().map(|_| &mut reads),
-                )
-                .next()
-                .transpose();
+            let metrics = counters.as_ref().map(|_| &mut reads);
+            let row = source.header_at(required, proof, &mut memory, metrics);
             if let Some(counters) = &counters {
                 // reason: both sides hold three values, so `zip` visits every counter.
                 for (counter, amount) in counters.iter().zip([
@@ -487,23 +458,11 @@ impl BlocksTable {
                 }
             }
             match row {
-                Ok(Some(row)) => {
-                    remaining = if reverse {
-                        row.header
-                            .number
-                            .checked_sub(1)
-                            .filter(|number| range.contains(number))
-                            .map(|number| *range.start()..=number)
-                    } else {
-                        row.header
-                            .number
-                            .checked_add(1)
-                            .filter(|number| range.contains(number))
-                            .map(|number| number..=*range.end())
-                    };
+                Ok(row) if row.header.number == required => {
+                    remaining = Some(range);
                     Some(Ok(Input { row, body: None, memory, body_memory: Charge::default() }))
                 }
-                Ok(None) => None,
+                Ok(_) => Some(Err(shukuzo_store::StoreError::MissingHeader { block: required })),
                 Err(error) => Some(Err(error)),
             }
         })
@@ -575,16 +534,8 @@ impl BlocksTable {
         let batch_size = batch_size.min(blocks);
         let reading = table::budget(reading)?;
         let headers = self.headers(Arc::clone(&reading), counters);
-        let time = (if self.has(BlocksColumn::Timestamp) {
-            Some(self.state.chain().extension().timestamp())
-        } else {
-            None
-        })
-        .flatten()
-        .cloned();
-        let state_needed = self.has(BlocksColumn::StateCodeHash)
-            || self.has(BlocksColumn::StateCodeSource)
-            || time.is_some();
+        let state_needed =
+            self.has(BlocksColumn::StateCodeHash) || self.has(BlocksColumn::StateCodeSource);
         let execution_needed = self.has(BlocksColumn::ExecutionCodeHash)
             || self.has(BlocksColumn::ExecutionCodeSource);
         let code = reading.charge(0).map_err(shukuzo_store::StoreError::from)?;
@@ -612,7 +563,6 @@ impl BlocksTable {
                 reading,
                 active,
                 batch_size,
-                time,
                 state_needed,
                 execution_needed,
             },
@@ -740,7 +690,6 @@ struct Reader {
     reading: Arc<Budget>,
     active: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     batch_size: usize,
-    time: Option<([u8; size_of::<H256>()], TypeDefPrimitive)>,
     state_needed: bool,
     execution_needed: bool,
 }
@@ -858,7 +807,11 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         }
         // reason: the queue's front was inspected above without removing it.
         let mut input = self.waiting.pop_front().expect("queue front was inspected above");
-        input.body = self.bodies.remove(&input.row.header.number);
+        let block = input.row.header.number;
+        input.body = self.bodies.remove(&block);
+        if block != 0 && input.body.is_none() {
+            return Err(external("blocks")(shukuzo_store::StoreError::MissingBody { block }));
+        }
         let bytes = match &input.body {
             Some(body) => {
                 body.capacity() * size_of::<Vec<u8>>()
@@ -1025,7 +978,16 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         }
         let mut timestamp_charge =
             self.context.reading.charge(0).map_err(shukuzo_store::StoreError::from)?;
-        let timestamps = self.timestamps(blocks, &mut timestamp_charge)?;
+        let timestamps = if self.context.has(BlocksColumn::Timestamp) {
+            timestamps(
+                &self.context.table.source,
+                &self.context.table.state,
+                blocks,
+                &mut timestamp_charge,
+            )?
+        } else {
+            Vec::new()
+        };
         let Some(output_bytes) = output_size(&self.context.table.columns, headers.len(), bytes)
         else {
             return Err(SqlError::SizeOverflow);
@@ -1057,12 +1019,6 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
             Direction::Ascending => Either::Right(runs),
         };
         let runs = prepare_runs(runs, direction, CallContext::Offchain, &mut self.code)?;
-        if let Some(binding) = &self.context.time {
-            for selected in runs.iter().filter_map(|run| run.selection.as_ref()) {
-                let metadata = selected.code().metadata()?;
-                let _ = metadata.timestamp(binding)?;
-            }
-        }
         append_runs(&mut self.state, runs, direction, &mut self.code)
     }
 
@@ -1088,33 +1044,6 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         append_runs(&mut self.execution, runs, direction, &mut self.code)
     }
 
-    /// The timestamp of each run of state code over `blocks`, where the column is read.
-    fn timestamps(
-        &self,
-        blocks: RangeInclusive<u32>,
-        charge: &mut Charge,
-    ) -> Result<Vec<Timestamp>, SqlError> {
-        let mut timestamps = Vec::new();
-        let Some((_, primitive)) = &self.context.time else { return Ok(timestamps) };
-        let context = &self.context;
-        let mut working = context.reading.charge(0).map_err(shukuzo_store::StoreError::from)?;
-        let raw = context.table.source.timestamps(blocks, &mut working)?;
-        for code::Run { states: range, selection: selected } in &self.state {
-            for (interval, value) in raw.iter().filter(|(interval, _)| overlaps(interval, range)) {
-                let from = (*interval.start()).max(*range.start());
-                let to = (*interval.end()).min(*range.end());
-                let value = match (selected, value) {
-                    (Some(_), Some(bytes)) => Some(selected_timestamp(primitive, bytes, from)?),
-                    _ => None,
-                };
-
-                charge.reserve(&mut timestamps, 1).map_err(shukuzo_store::StoreError::from)?;
-                timestamps.push(Timestamp { blocks: from..=to, value });
-            }
-        }
-        Ok(timestamps)
-    }
-
     fn column(
         &self,
         column: BlocksColumn,
@@ -1127,9 +1056,6 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
                 rows.iter().map(|input| &input.row).map(|row| row.header.number),
             )),
             BlocksColumn::Hash => hashes(rows, &|header| Some(header.hash()))?,
-            BlocksColumn::Canonical | BlocksColumn::Finalized => {
-                Arc::new(BooleanArray::new(BooleanBuffer::new_set(rows.len()), None))
-            }
             BlocksColumn::ParentHash => hashes(rows, &|header| Some(header.parent_hash))?,
             BlocksColumn::StateRoot => hashes(rows, &|header| Some(header.state_root))?,
             BlocksColumn::ExtrinsicsRoot => hashes(rows, &|header| Some(header.extrinsics_root))?,
@@ -1155,11 +1081,14 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
                 }
                 Arc::new(values.finish())
             }
-            BlocksColumn::Timestamp => Arc::new(TimestampMicrosecondArray::from_iter(
-                rows.iter()
-                    .map(|input| &input.row)
-                    .map(|row| time_at(timestamps, row.header.number)),
-            )),
+            BlocksColumn::Timestamp => Arc::new(
+                TimestampMillisecondArray::from_iter(
+                    rows.iter()
+                        .map(|input| &input.row)
+                        .map(|row| time_at(timestamps, row.header.number)),
+                )
+                .with_timezone("UTC"),
+            ),
             BlocksColumn::StoredCodeHash => hashes(rows, &|header| {
                 hash(Some(self.context.table.state.as_ref()), header.number)
             })?,
@@ -1193,7 +1122,6 @@ fn output_size(columns: &[BlocksColumn], rows: usize, bytes: &[usize; BUFFERS]) 
     for column in columns {
         let payload = match column {
             BlocksColumn::Number => rows.checked_mul(4),
-            BlocksColumn::Canonical | BlocksColumn::Finalized => Some(rows.div_ceil(8)),
             BlocksColumn::Header => bytes[0].checked_add((rows + 1) * 4),
             BlocksColumn::Justification => bytes[1].checked_add((rows + 1) * 4),
             BlocksColumn::Body => bytes[3].checked_add((bytes[2] + rows + 2) * 4),
@@ -1240,7 +1168,13 @@ fn sources(rows: &[Input], runs: &[code::Run], block: fn(u32) -> Option<u32>) ->
 }
 
 fn source_name(selected: &code::Selection) -> &'static str {
-    if selected.substitute().is_some() { "substitute" } else { "stored" }
+    if selected.substitute().is_some() {
+        "substitute"
+    } else if selected.is_override() {
+        "override"
+    } else {
+        "stored"
+    }
 }
 
 fn code_hashes(
@@ -1303,8 +1237,95 @@ fn append_runs(
     Ok(())
 }
 
+/// A declaration and the post-states written under it.
+struct TimestampInput {
+    blocks: RangeInclusive<u32>,
+    declaration: Option<([u8; size_of::<H256>()], TypeDefPrimitive)>,
+}
+
+fn timestamp_inputs(
+    codes: &code::Capture,
+    blocks: RangeInclusive<u32>,
+    charge: &mut Charge,
+) -> Result<impl Iterator<Item = Result<TimestampInput, SqlError>>, SqlError> {
+    let blocks = (*blocks.start()).max(1)..=*blocks.end();
+    let runs = if blocks.is_empty() {
+        Vec::new()
+    } else {
+        let parents = code::parents(&blocks);
+        code::prepare(
+            codes.sources().filter_map(|(range, source)| {
+                crate::preparation::overlap(range, &parents).map(|range| (range, source))
+            }),
+            CallContext::Onchain,
+            charge,
+        )?
+    };
+    Ok(runs.into_iter().map(timestamp_input))
+}
+
+fn timestamp_input(run: code::Run) -> Result<TimestampInput, SqlError> {
+    // reason: `code::parents` excludes the state at the last possible block number.
+    let first = *run.states.start() + 1;
+    let last = *run.states.end() + 1;
+    let selected = run.selection.ok_or(shukuzo_store::StoreError::MissingCode { block: first })?;
+    let declaration = selected
+        .code()
+        .metadata()
+        .and_then(|metadata| metadata.block_time())
+        .map_err(|error| SqlError::TimestampSource { block: first, error: Box::new(error) })?;
+    Ok(TimestampInput { blocks: first..=last, declaration })
+}
+
+/// Checks required timestamp state before optimizing the statement or reading values.
+pub(crate) fn require_timestamps(
+    source: &import::Blocks,
+    codes: &code::Capture,
+    blocks: RangeInclusive<u32>,
+) -> Result<(), SqlError> {
+    let mut working = codes.charge()?;
+    for input in timestamp_inputs(codes, blocks, &mut working)? {
+        let TimestampInput { blocks: post_states, declaration } = input?;
+        if declaration.is_some() {
+            source.require_timestamp_states(&post_states)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads the timestamps under the declarations that executed the selected blocks.
+pub(crate) fn timestamps(
+    source: &import::Blocks,
+    codes: &code::Capture,
+    blocks: RangeInclusive<u32>,
+    charge: &mut Charge,
+) -> Result<Vec<Timestamp>, SqlError> {
+    let mut working = charge.split(0);
+    let inputs = timestamp_inputs(codes, blocks, &mut working)?;
+    let mut timestamps = Vec::new();
+    for input in inputs {
+        let TimestampInput { blocks: post_states, declaration } = input?;
+        let Some((key, primitive)) = declaration else {
+            charge.reserve(&mut timestamps, 1).map_err(shukuzo_store::StoreError::from)?;
+            timestamps.push(Timestamp { blocks: post_states, value: None });
+            continue;
+        };
+        let mut payload = charge.split(0);
+        for (span, bytes) in source.timestamps_for_key(&key, post_states, &mut payload)? {
+            let block = *span.start();
+            let bytes = bytes.ok_or(shukuzo_store::StoreError::MissingHistory { block })?;
+            let value = selected_timestamp(&primitive, &bytes, block)?;
+            charge.reserve(&mut timestamps, 1).map_err(shukuzo_store::StoreError::from)?;
+            timestamps.push(Timestamp { blocks: span, value: Some(value) });
+        }
+    }
+    Ok(timestamps)
+}
+
 fn time_at(runs: &[Timestamp], block: u32) -> Option<i64> {
-    runs.get(runs.partition_point(|run| *run.blocks.end() < block)).and_then(|run| run.value)
+    runs.get(runs.partition_point(|run| *run.blocks.end() < block))
+        .filter(|run| run.blocks.contains(&block))
+        .and_then(|run| run.value)
 }
 
 /// The timestamp of a selected run, from its hashed flag and bytes.
@@ -1330,33 +1351,33 @@ fn timestamp(
     let value = {
         #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
         match primitive {
-            TypeDefPrimitive::U8 => Some(i64::from(u8::decode(&mut input)?)),
-            TypeDefPrimitive::U16 => Some(i64::from(u16::decode(&mut input)?)),
-            TypeDefPrimitive::U32 => Some(i64::from(u32::decode(&mut input)?)),
+            TypeDefPrimitive::U8 => Some(i64::from(decode_time::<u8>(&mut input, block)?)),
+            TypeDefPrimitive::U16 => Some(i64::from(decode_time::<u16>(&mut input, block)?)),
+            TypeDefPrimitive::U32 => Some(i64::from(decode_time::<u32>(&mut input, block)?)),
             TypeDefPrimitive::U64 => {
-                let Ok(value) = i64::try_from(u64::decode(&mut input)?) else {
+                let Ok(value) = i64::try_from(decode_time::<u64>(&mut input, block)?) else {
                     return Err(invalid(block));
                 };
                 Some(value)
             }
             TypeDefPrimitive::U128 => {
-                let Ok(value) = i64::try_from(u128::decode(&mut input)?) else {
+                let Ok(value) = i64::try_from(decode_time::<u128>(&mut input, block)?) else {
                     return Err(invalid(block));
                 };
                 Some(value)
             }
-            TypeDefPrimitive::I8 => Some(i64::from(i8::decode(&mut input)?)),
-            TypeDefPrimitive::I16 => Some(i64::from(i16::decode(&mut input)?)),
-            TypeDefPrimitive::I32 => Some(i64::from(i32::decode(&mut input)?)),
-            TypeDefPrimitive::I64 => Some(i64::decode(&mut input)?),
+            TypeDefPrimitive::I8 => Some(i64::from(decode_time::<i8>(&mut input, block)?)),
+            TypeDefPrimitive::I16 => Some(i64::from(decode_time::<i16>(&mut input, block)?)),
+            TypeDefPrimitive::I32 => Some(i64::from(decode_time::<i32>(&mut input, block)?)),
+            TypeDefPrimitive::I64 => Some(decode_time::<i64>(&mut input, block)?),
             TypeDefPrimitive::I128 => {
-                let Ok(value) = i64::try_from(i128::decode(&mut input)?) else {
+                let Ok(value) = i64::try_from(decode_time::<i128>(&mut input, block)?) else {
                     return Err(invalid(block));
                 };
                 Some(value)
             }
             TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => {
-                let value = U256::decode(&mut input)?;
+                let value = decode_time::<U256>(&mut input, block)?;
                 if value <= U256::from(i64::MAX) {
                     Some(value.low_u64().cast_signed())
                 } else {
@@ -1366,13 +1387,19 @@ fn timestamp(
             _ => return Err(invalid(block)),
         }
     }
-    .filter(|value| *value >= 0)
-    .and_then(|value| value.checked_mul(1_000));
+    .filter(|value| *value >= 0);
     let Some(value) = value else { return Err(invalid(block)) };
     if !input.is_empty() {
         return Err(invalid(block));
     }
     Ok(value)
+}
+
+fn decode_time<T: parity_scale_codec::Decode>(
+    input: &mut &[u8],
+    block: u32,
+) -> Result<T, SqlError> {
+    T::decode(input).map_err(|error| SqlError::MalformedTimestamp { block, error })
 }
 
 const fn invalid(block: u32) -> SqlError {

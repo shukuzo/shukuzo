@@ -1,5 +1,6 @@
 use crate::file::Kind;
 use crate::import::index;
+use crate::import::index::identity::{Interpretation, Occurrence};
 use crate::state::FlatStorage;
 use crate::store::{FILES, blockchain};
 use crate::{BlockTrie, Store, StoreError, file, pruning};
@@ -48,6 +49,8 @@ pub(crate) struct Writing<'store> {
     writes: &'store crate::metrics::Writes,
     checked: &'store parking_lot::Mutex<crate::pin::Checked>,
     readers: &'store file::Descriptors,
+    interpretation: &'store Interpretation,
+    extension: &'store crate::chain::extension::Extension,
     chain: sp_core::H256,
     blocks_per_file: u32,
 }
@@ -61,9 +64,15 @@ impl<'store> Writing<'store> {
             writes: &store.core().writes,
             checked: &store.core().checked,
             readers: &store.core().readers,
+            interpretation: &store.core().interpretation,
+            extension: store.chain().extension(),
             chain: store.chain().genesis_hash(),
             blocks_per_file: store.chain().blocks_per_file(),
         })
+    }
+
+    pub(crate) const fn extension(&self) -> &crate::chain::extension::Extension {
+        self.extension
     }
 
     pub(crate) fn scratch(&self) -> Result<index::Scratch, StoreError> {
@@ -94,7 +103,7 @@ fn partitions<'entries>(
             continue;
         }
         let observer = match index {
-            Some(index) => index.partition(entry)?,
+            Some(index) => index.partition(entry)?.map(Box::new),
             None => None,
         };
         let kind = if *entry == Entry::Extrinsics {
@@ -116,14 +125,74 @@ fn wanted_ranges<'index>(
     sources: &'index [(RangeInclusive<u32>, Option<index::Sources>)],
     applicable: &[RangeInclusive<u32>],
     within: RangeInclusive<u32>,
-) {
+    occurrence: Occurrence,
+    extension: &crate::chain::extension::Extension,
+) -> Result<(), StoreError> {
     for range in applicable {
         let first = (*range.start()).max(*within.start());
         let last = (*range.end()).min(*within.end());
-        if first <= last {
-            wanted.push(index::Wanted::new(entry, sources, first..=last));
+        if first > last {
+            continue;
+        }
+        if occurrence != Occurrence::Keys {
+            wanted.push(index::Wanted::new(entry, sources, first..=last).kind(occurrence));
+            continue;
+        }
+        let mut start = first;
+        let mut charge = shukuzo_core::memory::Charge::default();
+        for [(older, old), (newer, new)] in sources.array_windows() {
+            let boundary = *newer.start();
+            let adjacent = older.end().checked_add(1) == Some(boundary);
+            if !adjacent || !(start..=last).contains(&boundary) {
+                continue;
+            }
+            if !index::domain::cuts(entry, extension, old.as_ref(), new.as_ref(), &mut charge)? {
+                continue;
+            }
+            if boundary > start {
+                wanted.push(
+                    index::Wanted::new(entry, sources, start..=boundary - 1).kind(occurrence),
+                );
+            }
+            wanted.push(index::Wanted::new(entry, sources, boundary..=boundary).kind(occurrence));
+            let Some(next) = boundary.checked_add(1) else { return Ok(()) };
+            start = next;
+        }
+        if start <= last {
+            wanted.push(index::Wanted::new(entry, sources, start..=last).kind(occurrence));
         }
     }
+    Ok(())
+}
+
+/// Removes already held ranges from the Index jobs a closing would derive.
+fn missing_indices<'index>(
+    wanted: Vec<index::Wanted<'index>>,
+    interpretation: &Interpretation,
+    catalogue: &crate::store::Catalogue,
+) -> Result<Vec<index::Wanted<'index>>, StoreError> {
+    let mut missing = Vec::new();
+    for request in wanted {
+        let occurrence = request.occurrence().expect("a writer selects one occurrence kind");
+        let entry = interpretation.entry(occurrence, request.index())?;
+        let kind = Kind::Storage(file::Storage::Changes(entry));
+        let range = request.blocks();
+        let mut next = Some(*range.start());
+        let last = *range.end();
+        while let Some(from) = next.filter(|from| *from <= last) {
+            if let Some((_, held)) = index::prepare::covered(catalogue, &kind, from) {
+                next = held.record().range.blocks().end().checked_add(1);
+                continue;
+            }
+            let to = match catalogue.range((kind.clone(), from)..=(kind.clone(), last)).next() {
+                Some(((_, after), _)) => after - 1,
+                None => last,
+            };
+            missing.push(request.within(from..=to));
+            next = to.checked_add(1);
+        }
+    }
+    Ok(missing)
 }
 
 /// Adds every child storage root the flat state holds to `entries`.
@@ -608,7 +677,9 @@ fn wanted_files<'index>(
     entries: &mut BTreeSet<Entry>,
     origin: HistoryStart,
     closing: &file::Range,
-) -> (BTreeMap<Entry, u32>, Vec<index::Wanted<'index>>) {
+    history: u32,
+    extension: &crate::chain::extension::Extension,
+) -> Result<(BTreeMap<Entry, u32>, Vec<index::Wanted<'index>>), StoreError> {
     let blocks = closing.blocks();
     let end = *blocks.end();
     let mut starts = BTreeMap::new();
@@ -622,13 +693,38 @@ fn wanted_files<'index>(
         if !matches!(closing, file::Range::Changes(_)) {
             continue;
         }
-        wanted_ranges(&mut wanted, entry, sources.as_slice(), &applicable, origin.changes()..=end);
         let last = applicable.last().filter(|last| last.start() >= blocks.start());
         if let Some(last) = last {
             let _ = starts.insert(entry.clone(), *last.start());
         }
     }
-    (starts, wanted)
+    if !matches!(closing, file::Range::Changes(_)) {
+        return Ok((starts, wanted));
+    }
+    for occurrence in Occurrence::ALL {
+        let Some(from) = index_start(occurrence, origin.changes(), history) else { continue };
+        for (entry, sources) in indices {
+            let applicable = index::ranges(sources);
+            wanted_ranges(
+                &mut wanted,
+                entry,
+                sources,
+                &applicable,
+                from..=end,
+                occurrence,
+                extension,
+            )?;
+        }
+    }
+    Ok((starts, wanted))
+}
+
+/// A key transition starts only where both declarations can be known.
+fn index_start(occurrence: Occurrence, from: u32, history: u32) -> Option<u32> {
+    if occurrence == Occurrence::Keys {
+        return history.checked_add(1).map(|first| from.max(first));
+    }
+    Some(from)
 }
 
 /// What a closing writes its files from, once it has opened its state and typed its entries.
@@ -655,7 +751,16 @@ fn written_files(
 ) -> Result<Vec<Written>, StoreError> {
     let Typed { state, captured, mut entries, schemas: prepared, indices } = typed;
     let end = *closing.blocks().end();
-    let (starts, wanted) = wanted_files(&indices, &mut entries, origin, closing);
+    let history = if indices.is_empty() {
+        origin.history
+    } else {
+        let first = index::first_point(captured.metadata()?)?;
+        if origin.bootstrap { first.max(origin.history) } else { first }
+    };
+    let (starts, wanted) =
+        wanted_files(&indices, &mut entries, origin, closing, history, store.chain().extension())?;
+    let wanted =
+        missing_indices(wanted, &store.core().interpretation, &captured.published.catalogue)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "Runtime metadata may declare no extrinsic table; then no body declaration contributes to the index inputs."
@@ -669,10 +774,6 @@ fn written_files(
     let mut index = if wanted.is_empty() {
         None
     } else {
-        let first = index::first_point(captured.metadata()?)?;
-        // Replay can lower FIRST before this range closes. The live bootstrap still derives
-        // membership from its typed snapshot, whose metadata comes from the imported state.
-        let history = if origin.bootstrap { first.max(origin.history) } else { first };
         Some(index::closing::Preparation::new(
             store,
             &wanted,
@@ -787,7 +888,7 @@ fn leaving_entries<'latest>(
         let storage = file::Storage::Changes(entry.clone());
         let mut segments = Vec::new();
         for file in
-            crate::import::history::point::sources(&latest.ranges, &entry, end / blocks_per_file)
+            crate::import::history::point::sources(&latest.catalogue, &entry, end / blocks_per_file)
         {
             let ((source_kind, source_from), held) = file.row();
             let pin = held.held(&store.chain().genesis_hash(), source_kind);
@@ -956,7 +1057,7 @@ fn recorded(
     Ok(())
 }
 
-type Members<'entries> = Vec<(&'entries Entry, Option<index::closing::Prepared<'entries>>)>;
+type Members<'entries> = Vec<(&'entries Entry, Option<Box<index::closing::Prepared<'entries>>>)>;
 type Groups<'entries> = BTreeMap<file::packed::Kind, Members<'entries>>;
 
 /// Writes the body file of the snapshot's block when its changes closed before the snapshot.
@@ -1144,7 +1245,7 @@ impl<
                 })?;
             }
             for (entry, prepared) in entries {
-                let mut observer = prepared.map(|prepared| prepared.bind(builders));
+                let mut observer = prepared.map(|prepared| (*prepared).bind(builders));
                 let held = *entry == Entry::Extrinsics && held_bodies == Filed::Held;
                 if let Some(index) = observer.as_mut().filter(|_| held) {
                     index.held_bodies()?;
@@ -1235,8 +1336,11 @@ impl<
         };
         let mut encoded = Vec::new();
         let output = write_kind(self.writing, &binding, |mut packed| {
-            for entry in self.indices.keys() {
-                packed = self.index_entry(entry, &mut built, &mut encoded, packed)?;
+            for occurrence in Occurrence::ALL {
+                for entry in self.indices.keys() {
+                    packed =
+                        self.index_entry(entry, occurrence, &mut built, &mut encoded, packed)?;
+                }
             }
             Ok(packed)
         })?;
@@ -1248,6 +1352,7 @@ impl<
     fn index_entry<'packed>(
         &self,
         entry: &Entry,
+        occurrence: Occurrence,
         built: &mut Built<'_>,
         encoded: &mut Vec<Encoded>,
         mut packed: file::packed::Packed<'packed>,
@@ -1262,13 +1367,18 @@ impl<
             range: closing,
             live: _,
         } = self;
+        let physical = writing.interpretation.entry(occurrence, entry)?;
         let mut current = BTreeMap::new();
-        while let Some((wanted_file, builder)) =
-            built.next_if(|(wanted, _)| wanted.index() == entry)
-        {
+        while let Some((wanted_file, builder)) = built.next_if(|(wanted, _)| {
+            wanted.index() == entry && wanted.occurrence() == Some(occurrence)
+        }) {
             let range = wanted_file.blocks();
-            let runs = Arc::new(builder.into_inner().finish()?);
-            let kind = Kind::Storage(file::Storage::Changes(entry.clone()));
+            let builder = builder.into_inner();
+            if builder.refused() {
+                continue;
+            }
+            let runs = Arc::new(builder.finish()?);
+            let kind = Kind::Storage(file::Storage::Changes(physical.clone()));
             let rows = index::Rows::Runs { runs: &runs, active: None };
             let (next, file) = Writer::prepare(
                 writing,
@@ -1284,8 +1394,18 @@ impl<
                 encoded.push(file);
             }
         }
-        let Some(source) = self.index_snapshot(entry, &current)? else { return Ok(packed) };
-        let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
+        if occurrence != Occurrence::Keys {
+            return Ok(packed);
+        }
+        let snapshot = self.index_snapshot(entry, &physical, &current);
+        let Some(source) = (match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(error) if error.kind() == crate::ErrorKind::Source => return Ok(packed),
+            Err(error) => return Err(error),
+        }) else {
+            return Ok(packed);
+        };
+        let kind = Kind::Storage(file::Storage::Snapshot(physical));
         let rows = index::Rows::Snapshot { snapshot: &source, active: None };
         let range = file::Range::Snapshot(*closing.blocks().end());
         let (next, region) = Writer::prepare(writing, published, backing, &kind, range)?.append(
@@ -1301,6 +1421,7 @@ impl<
     fn index_snapshot(
         &self,
         entry: &Entry,
+        physical: &Entry,
         current: &BTreeMap<(Kind, u32), snapshot::Current>,
     ) -> Result<Option<index::Snapshot>, StoreError> {
         let Self { writing, published, backing, lease, starts, indices, range: closing, live: _ } =
@@ -1308,10 +1429,13 @@ impl<
         let state = backing.state;
         let end = *closing.blocks().end();
         let files = &published.published.catalogue;
+        let physical_starts =
+            starts.get(entry).map(|&start| BTreeMap::from([(physical.clone(), start)]));
+        let starts = physical_starts.as_ref().unwrap_or(starts);
         snapshot::select_index(
             &snapshot::Selecting { chain: writing.chain, blocks_per_file: writing.blocks_per_file },
             &published.published,
-            entry,
+            physical,
             starts,
             current,
             closing,
@@ -1320,12 +1444,16 @@ impl<
                 snapshot::exact(mode.snapshot(
                     index::Writer { writing, lease },
                     state,
-                    entry,
+                    if matches!(mode, index::SnapshotMode::Full(_)) { entry } else { physical },
                     end,
                     current,
                 ))
             },
-            |mode| mode.snapshot(index::Writer { writing, lease }, state, entry, end, current),
+            |mode| {
+                let selected =
+                    if matches!(mode, index::SnapshotMode::Full(_)) { entry } else { physical };
+                mode.snapshot(index::Writer { writing, lease }, state, selected, end, current)
+            },
         )
     }
 }
@@ -1649,7 +1777,7 @@ pub(crate) fn record(
     // the range holds their keys.
     if let Some(flat) = flat.as_mut() {
         for (entry, segments) in leaving {
-            crate::point::forget(store.core(), flat, &next.ranges, &entry, segments)?;
+            crate::point::forget(store.core(), flat, &next.catalogue, &entry, segments)?;
         }
     }
     drop(flat);
@@ -2568,6 +2696,13 @@ impl<
         let bytes = binding.bytes(writing.blocks_per_file);
         let packed =
             file::packed::Packed::new(output, writing.pending.path(), &bytes, binding.domain(), 0)?;
+        let packed = match index_rows {
+            Some(
+                index::Rows::Snapshot { snapshot: _, active: Some(active) }
+                | index::Rows::Runs { runs: _, active: Some(active) },
+            ) => packed.writing_index(*active),
+            _ => packed,
+        };
         let packed = if file::trie(&kind) {
             packed.train_keys(|sampling| self.sample(sampling))?
         } else {
@@ -2674,7 +2809,7 @@ impl<
             Kind::Storage(
                 file::Storage::Changes(Entry::Index(_)) | file::Storage::Snapshot(Entry::Index(_)),
             ) => {
-                let Some(rows) = index_rows else { return Ok(Box::new(core::iter::empty())) };
+                let rows = index_rows.ok_or(StoreError::InvalidSource)?;
                 Ok(Box::new(rows.native(allowance)?.filter(move |row| {
                     row.as_ref().is_err()
                         || row.as_ref().is_ok_and(|row| within.contains(&row.block))

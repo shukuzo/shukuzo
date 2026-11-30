@@ -1,5 +1,6 @@
 use crate::call::Executor;
 use crate::session::control::{PlanningWorker, StatementControl};
+use crate::session::dialect::SqlDialect;
 use crate::session::requirements::EnsureRequirements;
 use crate::tables::Tables;
 use crate::{arguments, history, ss58, status, table, tables};
@@ -18,7 +19,8 @@ use datafusion::execution::memory_pool::{
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::execution::{FunctionRegistry as _, SessionState, TaskContext};
-use datafusion::logical_expr::{LogicalPlan, ScalarUDF};
+use datafusion::logical_expr::planner::ExprPlanner;
+use datafusion::logical_expr::{AggregateUDF, LogicalPlan, ScalarUDF};
 use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
@@ -31,18 +33,23 @@ use futures::StreamExt as _;
 use futures::future::Either;
 
 use shukuzo_core::block::Block;
-use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
+use shukuzo_store::{ReadView, Store};
 use sp_runtime::generic::BlockId;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+pub(crate) mod arithmetic;
 pub mod control;
+mod dialect;
+mod discovery;
 mod execution;
+mod exported;
 pub(crate) mod planner;
 pub(crate) mod planning;
 mod requirements;
+mod series;
 mod state;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -56,6 +63,9 @@ pub struct Session {
     executor: Option<Arc<Executor>>,
     work: Vec<Arc<OwnedSemaphorePermit>>,
     reuse: Option<state::Reuse>,
+    follow_head: bool,
+    runtimes: Arc<Runtimes>,
+    revision: u64,
 }
 
 /// The latest finalized head that sessions plan over.
@@ -161,7 +171,10 @@ impl Head {
         bytes: usize,
     ) -> Result<Option<Session>, DataFusionError> {
         let Some(declared) = self.declared(at, Vec::new()).await? else { return Ok(None) };
-        self.served(&declared, Arc::new(GreedyMemoryPool::new(bytes)), Vec::new()).map(Some)
+        let mut session =
+            self.served(&declared, Arc::new(GreedyMemoryPool::new(bytes)), Vec::new())?;
+        session.follow_head = at.is_none();
+        Ok(Some(session))
     }
 
     /// A session over `declared` using `pool`, holding `work` until it drops.
@@ -194,6 +207,9 @@ impl Head {
             .catalog_list()
             .register_catalog(state.config_options().catalog.default_catalog.clone(), catalog);
         let _ = state.register_udf(variant(&declared.tables, &state.runtime_env().memory_pool))?;
+        for function in series::functions(&state.runtime_env().memory_pool) {
+            let _ = state.register_udf(function)?;
+        }
         let session = Session {
             state,
             information_schema: false,
@@ -201,6 +217,9 @@ impl Head {
             executor: None,
             work,
             reuse: if idle { Some(state::Reuse::new(&self.idle_state, original)) } else { None },
+            follow_head: false,
+            runtimes: Arc::clone(&self.runtimes),
+            revision: declared.revision,
         };
         Ok(match &self.executor {
             Some(executor) => session.with_executor(Arc::clone(executor)),
@@ -233,7 +252,11 @@ impl Head {
             cache_manager: Arc::clone(&services.cache_manager),
             object_store_registry: Arc::clone(&services.object_store_registry),
         });
-        Ok(self.template.clone().with_session_id(id).with_runtime_env(runtime).build())
+        let mut state = self.template.clone().with_session_id(id).with_runtime_env(runtime).build();
+        let calls = Arc::new(planner::Calls::default());
+        *state.config_mut() = state.config().clone().with_extension(Arc::clone(&calls));
+        state.register_relation_planner(calls)?;
+        Ok(state)
     }
 
     /// The tables and declarations at the finalized block `at`, the latest when `None`. A call
@@ -265,12 +288,13 @@ impl Head {
         let naming = self.naming.clone();
         let declared = SpawnedTask::spawn_blocking(move || {
             let _work_guard = work;
+            let view = store.read_view();
             let Some(head) =
-                store.finalized(at.as_ref()).map_err(crate::error::external("finalized head"))?
+                view.finalized(at.as_ref()).map_err(crate::error::external("finalized head"))?
             else {
                 return Ok(None);
             };
-            declare(store, &runtimes, &naming, head).map(Some)
+            declare(&view, &runtimes, &naming, head).map(Some)
         })
         .join_unwind()
         .await
@@ -290,11 +314,12 @@ impl Head {
         let store = Arc::clone(&self.store);
         let runtimes = Arc::clone(&self.runtimes);
         let naming = self.naming.clone();
-        let declared =
-            SpawnedTask::spawn_blocking(move || declare(store, &runtimes, &naming, head))
-                .join_unwind()
-                .await
-                .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))??;
+        let declared = SpawnedTask::spawn_blocking(move || {
+            declare(&store.read_view(), &runtimes, &naming, head)
+        })
+        .join_unwind()
+        .await
+        .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))??;
         self.hold(&declared);
         Ok(declared)
     }
@@ -332,13 +357,13 @@ fn position(declared: &Declaration) -> (u64, u32) {
 /// The tables at `head` and the declarations of its metadata identity: the ones a head or session
 /// holds, else declared once and shared from here.
 fn declare(
-    store: Arc<Store>,
+    view: &ReadView,
     runtimes: &Runtimes,
     naming: &str,
     head: Finalized,
 ) -> Result<Arc<Declaration>, DataFusionError> {
-    let revision = store.revision();
-    let tables = Arc::new(Tables::new(store, head)?);
+    let revision = view.revision();
+    let tables = Arc::new(Tables::new(view, head)?);
     let metadata = tables.code.as_ref().map(|code| code.metadata.identity());
     #[expect(
         clippy::disallowed_types,
@@ -377,15 +402,15 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
     // their bytes, so rows of a wide type, each batch bounded by `BATCH_BYTES`, join into one
     // batch beyond the pool.
     config.options_mut().optimizer.enable_round_robin_repartition = false;
-    // reason: a history scan produces one partition; hashing its rows out to every core of the
-    // host adds repartitions and per-partition joins whose cost grows with the core count, not
-    // with the rows.
+    // reason: native scans choose partitions for their own work. Hashing small inputs out to
+    // every core adds exchange and join setup whose cost grows with the number of cores.
     let optimizer = &mut config.options_mut().optimizer;
     optimizer.repartition_joins = false;
     optimizer.repartition_aggregations = false;
     optimizer.repartition_windows = false;
     optimizer.repartition_sorts = false;
     config.options_mut().sql_parser.parse_float_as_decimal = true;
+    config.options_mut().sql_parser.enable_ident_normalization = false;
     let mut state = SessionStateBuilder::new_with_default_features()
         .with_config(config)
         .with_optimizer_rule(Arc::new(history::ValuePaths));
@@ -394,19 +419,48 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
             *rule = Arc::new(EnsureRequirements);
         }
     }
+    let aggregates = state.aggregate_functions().get_or_insert_default();
+    if let Some(sum) = aggregates.iter_mut().find(|function| function.name() == "sum") {
+        *sum = Arc::new(AggregateUDF::new_from_impl(arithmetic::IntegerSum::new(Arc::clone(sum))));
+    }
+    let decode = Arc::new(ss58::decode());
+    let comparisons = Arc::new(ss58::Comparisons::new(Arc::clone(&decode)));
+    let first: Arc<dyn ExprPlanner> = Arc::<ss58::Comparisons>::clone(&comparisons);
+    let existing = state.expr_planners().get_or_insert_default();
+    let mut planners = Vec::with_capacity(existing.len() + 1);
+    planners.push(first);
+    planners.append(existing);
+    *existing = planners;
+    let analyzer = state.analyzer().get_or_insert_default();
+    let mut rules: Vec<Arc<dyn datafusion::optimizer::analyzer::AnalyzerRule + Send + Sync>> =
+        Vec::with_capacity(analyzer.rules.len() + 2);
+    // Account IN operands must be comparable before native coercion. Checked operators use its
+    // resulting types and must reach the optimizer before it simplifies their expressions.
+    rules.push(Arc::new(planner::Rewrite::new(comparisons, ss58::Comparisons::needed)));
+    rules.append(&mut analyzer.rules);
+    rules.push(Arc::new(planner::Rewrite::new(
+        Arc::new(arithmetic::Checked),
+        arithmetic::Checked::needed,
+    )));
+    analyzer.rules = rules;
     let scalars = state.scalar_functions().get_or_insert_default();
     scalars.retain(|function| SCALARS.contains(&function.name()));
-    scalars.extend([Arc::new(ss58::encode(store.chain().ss58_format())), Arc::new(ss58::decode())]);
+    if let Some(metadata) = scalars.iter_mut().find(|function| function.name() == "with_metadata") {
+        *metadata = Arc::new(ScalarUDF::new_from_impl(ss58::Metadata(
+            datafusion::functions::core::with_metadata::WithMetadataFunc::new(),
+        )));
+    }
+    scalars.extend([Arc::new(ss58::encode(store.chain().ss58_format())), decode]);
     state
 }
 
 /// `DataFusion`'s scalar functions a statement may call: each one's result is bounded by its
 /// arguments, so the query's pool bounds what it builds. A function whose result a number or a
 /// repeated argument sizes (`repeat`, `lpad`, `rpad`, `replace`, `regexp_replace`, `concat_ws`,
-/// `array_repeat`, `array_resize`, `array_replace*`, `array_to_string`, scalar `range` and
-/// `generate_series`), or a written type (`arrow_cast`, `arrow_try_cast`), would build it before
-/// the optimizer or the pool sees it, so it is not registered. The table functions `range` and
-/// `generate_series` stream their rows and stay.
+/// `array_repeat`, `array_resize`, `array_replace*`, `array_to_string`), or a written type
+/// (`arrow_cast`, `arrow_try_cast`), builds its result before the pool sees it. Sessions register
+/// the two scalar series separately, with a reservation before building the lists. Their table
+/// forms stream their rows.
 pub(crate) const SCALARS: [&str; 160] = [
     "abs",
     "acos",
@@ -587,7 +641,12 @@ impl Session {
     }
 
     /// Uses Flight's SQL string format and retains its memory capacity in execution tasks.
-    pub(crate) fn with_flight_options(mut self, capacity: [Arc<OwnedSemaphorePermit>; 2]) -> Self {
+    pub(crate) fn with_flight_options(
+        mut self,
+        capacity: [Arc<OwnedSemaphorePermit>; 2],
+        at: Option<&BlockId<Block>>,
+    ) -> Self {
+        self.follow_head = at.is_none();
         let mut config = self.state.config().clone().with_extension(Arc::new(capacity));
         config.options_mut().sql_parser.map_string_types_to_utf8view = false;
         *self.state.config_mut() = config;
@@ -666,14 +725,20 @@ impl Session {
 
     /// The reader's schema states `shukuzo.status` once as JSON metadata, and its batches share
     /// it. Consume this blocking reader on a blocking thread while its Tokio runtime runs. Results
-    /// are complete only at successful end.
+    /// are complete only at successful end. The reader and its batches share a caller-owned
+    /// copy of the result schema, including nested fields. Array buffers stay shared and retain
+    /// their allocation owners after the reader is dropped.
     pub async fn execute(
         self,
         sql: &str,
         parameters: ParamValues,
     ) -> Result<Box<dyn RecordBatchReader + Send>, DataFusionError> {
+        let pool = Arc::clone(&self.state.runtime_env().memory_pool);
         let mut stream = self.stream(sql, parameters).await?;
-        let schema = stream.schema();
+        let admission = MemoryConsumer::new("caller-owned result schema").register(&pool);
+        let schema = exported::detach(&stream.schema(), &admission)?;
+        drop(admission);
+        let fields = Arc::clone(&schema);
         let runtime = tokio::runtime::Handle::current();
         // reason: Tokio's cooperative budget resets only when a task yields to the runtime, which
         // a blocking read inside an entered runtime never does; spent, it would make every later
@@ -682,7 +747,11 @@ impl Session {
             let _entered_guard = runtime.enter();
             futures::executor::block_on(tokio::task::unconstrained(stream.next()))
         })
-        .map(|batch| batch.map_err(|error| ArrowError::ExternalError(Box::new(error))));
+        .map(move |batch| {
+            batch
+                .and_then(|batch| exported::batch(batch, &fields))
+                .map_err(|error| ArrowError::ExternalError(Box::new(error)))
+        });
         Ok(Box::new(RecordBatchIterator::new(batches, schema)))
     }
 
@@ -709,6 +778,7 @@ impl Session {
         let (plan, statement) = self.prepare_inner(sql, parameters, Relations::Named).await?;
         let planning = Arc::clone(&statement.control);
         let inputs = status::read(&statement, &plan).await?;
+        let field_owners = statement.field_owners();
         // reason: providers hold what they read; status was the statement's last reader.
         drop(statement);
         let context = self.task_context();
@@ -717,7 +787,8 @@ impl Session {
         // reason: native information-schema sources do not reserve their output batches.
         let output = MemoryConsumer::new("SQL output").register(context.memory_pool());
         let status = status::value(&self.tables, self.head(), &inputs);
-        let schema = status::attach(&physical.schema(), &status);
+        let schema = physical.schema();
+        let schema = status::attach(&schema, &status, self.tables.store.chain().ss58_format());
         // reason: CoalescePartitionsExec starts its partition tasks when execute creates the stream.
         let control = self.control();
         let cancellation = control::Cancellation::new(Arc::clone(&control));
@@ -733,7 +804,8 @@ impl Session {
                 Either::Right(rows)
             };
         // reason: every output reservation ends before the session can be returned.
-        let rows = table::holding(rows, (plan, cancellation, state::Return(Some(self))));
+        let rows =
+            table::holding(rows, (plan, field_owners, (cancellation, state::Return(Some(self)))));
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)))
     }
 
@@ -745,18 +817,51 @@ impl Session {
         self,
         sql: &str,
         parameters: ParamValues,
-    ) -> Result<SchemaRef, DataFusionError> {
-        let (schema, session) = self
-            .planning(sql, parameters, |mut session, sql, parameters| async move {
-                let (plan, statement) =
-                    session.prepare_inner(&sql, parameters, Relations::Declared).await?;
-                let schema =
-                    physical_plan(&session.state, &plan, &statement.control).await?.schema();
-                Ok((schema, session))
-            })
-            .await?;
-        drop(state::Return(Some(session)));
-        Ok(schema)
+    ) -> Result<exported::SchemaResult, DataFusionError> {
+        self.planning(sql, parameters, |mut session, sql, parameters| async move {
+            let (plan, statement) =
+                session.prepare_inner(&sql, parameters, Relations::Declared).await?;
+            let schema = physical_plan(&session.state, &plan, &statement.control).await?.schema();
+            Ok(exported::SchemaResult::new(
+                schema,
+                statement.field_owners(),
+                state::Return(Some(session)),
+            ))
+        })
+        .await
+    }
+
+    /// Binds the declaration to this statement's publication and follows finality when unpinned.
+    fn refresh_head(&mut self, view: &ReadView) -> Result<(), DataFusionError> {
+        let current = !self.follow_head
+            || view.head().is_some_and(|(_, hash)| hash == self.tables.head.hash());
+        if current && self.revision == view.revision() {
+            return Ok(());
+        }
+        let head = if current {
+            self.tables.head.clone()
+        } else {
+            let Some(head) =
+                view.finalized(None).map_err(crate::error::external("finalized head"))?
+            else {
+                return Err(DataFusionError::Plan(String::from(
+                    "store has no committed finalized head",
+                )));
+            };
+            head
+        };
+        let options = &self.state.config_options().catalog;
+        let declared = declare(view, &self.runtimes, &options.default_schema, head)?;
+        let catalog = Arc::clone(&declared.catalog);
+        let _ =
+            self.state.catalog_list().register_catalog(options.default_catalog.clone(), catalog);
+        let _ = self
+            .state
+            .register_udf(variant(&declared.tables, &self.state.runtime_env().memory_pool))?;
+        self.tables = Arc::clone(&declared.tables);
+        self.reuse = None;
+        self.revision = declared.revision;
+        Ok(())
     }
 
     async fn prepare_inner(
@@ -766,7 +871,9 @@ impl Session {
         relations: Relations,
     ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
         self.control().check()?;
-        let statement = statement(&self.state, sql)?;
+        let view = self.tables.store.read_view();
+        self.refresh_head(&view)?;
+        let mut statement = statement(&self.state, sql)?;
         let normalization = if self.state.config_options().sql_parser.enable_ident_normalization {
             planning::Normalization::Applied
         } else {
@@ -774,49 +881,97 @@ impl Session {
         };
         let declarations = relations == Relations::Declared || describes(&statement);
         let executor = self.executor.as_ref();
-        let (control, calls) = planning::Planning::controlled_statement(
+        let (control, mut bindings) = planning::Planning::controlled_statement(
             &statement,
             normalization,
             self.control(),
-            Some(arguments::Arguments::new(&self.state, executor)),
+            Some(arguments::Arguments::new(&self.state, executor, &parameters)),
         )?;
-        let references = self.state.resolve_table_references(&statement)?;
+        let mut references = self.state.resolve_table_references(&statement)?;
         let catalog = &self.state.config_options().catalog;
-        self.information_schema = references.iter().any(|name| {
-            name.schema() == Some("information_schema")
-                && name.catalog().is_none_or(|name| name == catalog.default_catalog)
-        });
-        let references = if declarations { Vec::new() } else { references };
+        self.information_schema = discovery::requested(&references, &catalog.default_catalog);
+        references.retain(|name| !bindings.versions_only.contains(name));
+        if declarations {
+            references.retain(|name| needs_declared_relation(name, catalog));
+            bindings.calls.retain(|call| {
+                !matches!(call.source, arguments::Source::Blocks { name: _, end: _ })
+            });
+        }
         let tables = Arc::clone(&self.tables);
+        let points = if declarations && !bindings.variants.used() {
+            tables::Points::Fields
+        } else {
+            tables::Points::Rows
+        };
         // reason: a statement naming no relation or call prepares nothing and reads no store.
         let (prepared, providers) = tables::Statement::new(
             tables,
+            view,
             executor,
             &self.state,
-            references,
-            calls,
+            (references, points),
+            bindings.calls,
             Arc::clone(&control),
         )?;
+        let prepared = Arc::new(prepared);
+        if bindings.variants.used() {
+            let inputs =
+                crate::variant::bind(&mut statement, &prepared, &providers, bindings.variants)?;
+            let _ = self.state.register_udf(scoped_variant(&prepared, inputs))?;
+        }
         let configured = self.state.config().information_schema();
         if configured != self.information_schema {
             self.state.config_mut().options_mut().catalog.information_schema =
                 self.information_schema;
         }
-        let plan = planner::statement(&mut self.state, statement, providers, executor).await;
+        if let Statement::Statement(statement) = &mut statement {
+            ss58::comparisons(statement);
+        }
+        let plan = planner::statement(
+            &mut self.state,
+            statement,
+            providers,
+            bindings.versions_only,
+            executor,
+        )
+        .await;
         if configured != self.information_schema {
             self.state.config_mut().options_mut().catalog.information_schema = configured;
         }
-        let plan = plan?;
-        control.check(&plan)?;
-        SQLOptions::new()
-            .with_allow_ddl(false)
-            .with_allow_dml(false)
-            .with_allow_statements(false)
-            .verify_plan(&plan)?;
-        let plan = plan.replace_params_with_values(&parameters)?;
-        control.check(&plan)?;
-        Ok((plan, Arc::new(prepared)))
+        let discover = if self.information_schema { Some(&self.state) } else { None };
+        let plan = discovery::prune(plan?, discover)?;
+        let plan = checked_read(plan, &control, &ParamValues::Map(bindings.parameters))?;
+        Ok((plan, prepared))
     }
+}
+
+fn checked_read(
+    plan: LogicalPlan,
+    control: &planning::Planning,
+    parameters: &ParamValues,
+) -> Result<LogicalPlan, DataFusionError> {
+    control.check(&plan)?;
+    SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false)
+        .verify_plan(&plan)?;
+    let plan = plan.replace_params_with_values(parameters)?;
+    control.check(&plan)?;
+    Ok(plan)
+}
+
+fn needs_declared_relation(
+    name: &datafusion::common::TableReference,
+    catalog: &datafusion::common::config::CatalogOptions,
+) -> bool {
+    let local = name.catalog().is_none_or(|name| name == catalog.default_catalog);
+    let body = name.table() == "extrinsics"
+        && name.schema().is_none_or(|name| name == catalog.default_schema);
+    let typed = name
+        .schema()
+        .is_some_and(|name| name != catalog.default_schema && name != "information_schema");
+    local && (body || typed)
 }
 
 /// Checks the logical shape at the optimization and physical planning boundaries.
@@ -829,16 +984,28 @@ async fn physical_plan(
     let optimized = state.optimize(plan)?;
     control.check(&optimized)?;
     let physical = state.query_planner().create_physical_plan(&optimized, state).await?;
+    let physical = requirements::preserve_join_lists(physical, state.config_options())?;
     control.authority().check()?;
     Ok(physical)
 }
 
+fn scoped_variant(
+    statement: &tables::Statement,
+    inputs: Vec<crate::variant::Input>,
+) -> Arc<ScalarUDF> {
+    let mut implementation = variant_impl(&statement.tables, &statement.pool);
+    implementation.scope(inputs, Arc::clone(&statement.fields));
+    Arc::new(ScalarUDF::new_from_impl(implementation))
+}
+
 fn variant(tables: &Tables, pool: &Arc<dyn MemoryPool>) -> Arc<ScalarUDF> {
+    Arc::new(ScalarUDF::new_from_impl(variant_impl(tables, pool)))
+}
+
+fn variant_impl(tables: &Tables, pool: &Arc<dyn MemoryPool>) -> crate::variant::Variant {
     // reason: a running stream holds the session state, and must not keep the store open.
     let store = Arc::downgrade(&tables.store);
-    let types = tables.code.as_ref().map(|code| code.facts.types().clone());
-    Arc::new(ScalarUDF::new_from_impl(crate::variant::Variant::new(
-        types,
+    crate::variant::Variant::new(
         Arc::new(move |identity| {
             let Some(store) = store.upgrade() else {
                 return Err(DataFusionError::Execution(String::from(
@@ -852,7 +1019,7 @@ fn variant(tables: &Tables, pool: &Arc<dyn MemoryPool>) -> Arc<ScalarUDF> {
                 .clone())
         }),
         Arc::clone(pool),
-    )))
+    )
 }
 
 /// Whether `statement` is `DESCRIBE` or `DESC` of a table or of a statement.
@@ -915,16 +1082,22 @@ impl Depth {
 /// tree exists.
 pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, DataFusionError> {
     let options = &state.config_options().sql_parser;
-    let Some(dialect) = dialect_from_str(options.dialect) else {
-        return Err(DataFusionError::Plan(format!(
-            "Unsupported SQL dialect: {}. Available dialects: {}.",
-            options.dialect,
-            Dialect::available()
-        )));
+    let generic = SqlDialect;
+    let alternate = if options.dialect == Dialect::Generic {
+        None
+    } else {
+        let Some(dialect) = dialect_from_str(options.dialect) else {
+            return Err(DataFusionError::Plan(format!(
+                "Unsupported SQL dialect: {}. Available dialects: {}.",
+                options.dialect,
+                Dialect::available()
+            )));
+        };
+        Some(dialect)
     };
-    let tokens = Tokenizer::new(dialect.as_ref(), sql)
-        .tokenize_with_location()
-        .map_err(ParserError::from)?;
+    let dialect = alternate.as_deref().unwrap_or(&generic);
+    let tokens =
+        Tokenizer::new(dialect, sql).tokenize_with_location().map_err(ParserError::from)?;
     if tokens.iter().filter(|token| !matches!(token.token, Token::Whitespace(_))).count()
         > MAX_STATEMENT_TOKENS
     {
@@ -932,11 +1105,13 @@ pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, Da
             "statement is too long: more than {MAX_STATEMENT_TOKENS} tokens"
         )));
     }
-    let mut statements = DFParserBuilder::new(tokens)
-        .with_dialect(dialect.as_ref())
-        .with_recursion_limit(options.recursion_limit.get())
+    let recursion = options.recursion_limit.get();
+    let parsed = DFParserBuilder::new(tokens)
+        .with_dialect(dialect)
+        .with_recursion_limit(recursion)
         .build()?
-        .parse_statements()?;
+        .parse_statements();
+    let mut statements = parsed.map_err(|error| parser_error(error, recursion))?;
     if statements.len() > 1 {
         return Err(DataFusionError::NotImplemented(String::from(
             "The context currently only supports a single SQL statement",
@@ -948,4 +1123,15 @@ pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, Da
         )));
     };
     Ok(statement)
+}
+
+/// Adds the active depth limit to a parser recursion refusal.
+fn parser_error(error: DataFusionError, recursion: usize) -> DataFusionError {
+    if matches!(error.find_root(), DataFusionError::SQL(source, _)
+        if matches!(source.as_ref(), ParserError::RecursionLimitExceeded))
+    {
+        error.context(format!("SQL parser recursion depth limit {recursion}"))
+    } else {
+        error
+    }
 }

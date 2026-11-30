@@ -41,8 +41,8 @@ pub(crate) fn history_fields() -> SchemaRef {
         Field::new("context", DataType::Utf8, false),
         Field::new("from_block", DataType::UInt64, false),
         Field::new("to_block", DataType::UInt64, false),
-        Field::new("code_hash", DataType::FixedSizeBinary(HASH_WIDTH), true),
-        Field::new("source", DataType::Utf8, true),
+        Field::new("code_hash", DataType::FixedSizeBinary(HASH_WIDTH), false),
+        Field::new("source", DataType::Utf8, false),
         Field::new("new_runtime", DataType::Boolean, true),
         Field::new("substitute_specification", DataType::FixedSizeBinary(HASH_WIDTH), true),
         Field::new("substitute_from_block", DataType::UInt64, true),
@@ -55,7 +55,7 @@ pub(crate) fn history(
 ) -> Result<ViewTable> {
     let schema = history_fields();
     let source =
-        StreamingTable::try_new(Arc::clone(&schema), history_sources(preparation, blocks.clone()))?;
+        StreamingTable::try_new(Arc::clone(&schema), history_sources(preparation, &blocks)?)?;
     let plan =
         LogicalPlanBuilder::scan("runtime_history", provider_as_source(Arc::new(source)), None)?;
     Ok(ViewTable::new(plan.build()?, None))
@@ -63,24 +63,23 @@ pub(crate) fn history(
 
 fn history_sources(
     preparation: &Arc<crate::preparation::Preparation>,
-    blocks: RangeInclusive<u32>,
-) -> Vec<Arc<dyn PartitionStream>> {
+    blocks: &RangeInclusive<u32>,
+) -> Result<Vec<Arc<dyn PartitionStream>>> {
     let first = blocks.start().saturating_sub(1);
     let mut sources =
-        vec![versions(preparation, &blocks, first..=*blocks.end(), first, CallContext::Offchain)];
+        vec![versions(preparation, blocks, first..=*blocks.end(), first, CallContext::Offchain)?];
     let executed = first.max(1)..=*blocks.end();
-    if !executed.is_empty() || *blocks.start() == 0 {
-        let states =
-            if executed.is_empty() { RangeInclusive::new(1, 0) } else { code::parents(&executed) };
+    if !executed.is_empty() {
+        let states = code::parents(&executed);
         sources.push(versions(
             preparation,
-            &blocks,
+            blocks,
             states,
             *executed.start(),
             CallContext::Onchain,
-        ));
+        )?);
     }
-    sources
+    Ok(sources)
 }
 
 /// The partition of the runtime history that reads `states` under `context`.
@@ -90,8 +89,8 @@ fn versions(
     states: RangeInclusive<u32>,
     first: u32,
     context: CallContext,
-) -> Arc<dyn PartitionStream> {
-    Arc::new(Versions {
+) -> Result<Arc<dyn PartitionStream>> {
+    let version = Versions {
         first,
         source: Arc::clone(preparation.source()),
         states,
@@ -99,7 +98,10 @@ fn versions(
         blocks: blocks.clone(),
         schema: history_fields(),
         specification: preparation.source().chain().identity(preparation.head()).1,
-    })
+    };
+    let mut charge = preparation.source().charge().map_err(external("runtime_history"))?;
+    let rows = version.runs(&mut charge)?;
+    Ok(Arc::new(VersionRows { version, rows: Arc::new(HistoryRows { rows, _charge: charge }) }))
 }
 
 #[derive(Debug, Clone)]
@@ -113,47 +115,78 @@ struct Versions {
     specification: H256,
 }
 
-/// The two facts a history row needs from the selected runtime.
-struct RuntimeRow {
-    states: RangeInclusive<u32>,
-    code: Option<([u8; HASH_LEN], Option<u32>)>,
+/// The code that ran and the source that supplied it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    hash: [u8; HASH_LEN],
+    origin: Origin,
 }
 
-impl PartitionStream for Versions {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Genesis,
+    Stored,
+    Substitute(u32),
+    Override,
+}
+
+#[derive(Debug)]
+struct RuntimeRow {
+    states: RangeInclusive<u32>,
+    code: Identity,
+}
+
+const _: () = assert!(size_of::<RuntimeRow>() <= 64, "runtime intervals are retained by value");
+
+fn identity(
+    source: &code::Source,
+    context: CallContext,
+    block: u32,
+) -> Result<Identity, shukuzo_store::StoreError> {
+    if !source.replacement_possible() {
+        return Ok(Identity { hash: source.stored_hash().0, origin: Origin::Stored });
+    }
+    let selected =
+        source.prepare(context)?.ok_or(shukuzo_store::StoreError::MissingCode { block })?;
+    let origin = if let Some(from) = selected.substitute() {
+        Origin::Substitute(from)
+    } else if selected.is_override() {
+        Origin::Override
+    } else {
+        Origin::Stored
+    };
+    Ok(Identity { hash: selected.code().hash(), origin })
+}
+
+#[derive(Debug)]
+struct VersionRows {
+    version: Versions,
+    rows: Arc<HistoryRows>,
+}
+
+#[derive(Debug)]
+struct HistoryRows {
+    rows: Vec<RuntimeRow>,
+    _charge: shukuzo_core::memory::Charge,
+}
+
+impl PartitionStream for VersionRows {
     fn schema(&self) -> &SchemaRef {
-        &self.schema
+        &self.version.schema
     }
 
     fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let versions = self.clone();
+        let version = self.version.clone();
+        let source = Arc::clone(&self.rows);
         let batch_size = ctx.session_config().batch_size();
-        table::stream("runtime", Arc::clone(&self.schema), ctx, move |output, _active| {
-            let mut code = table::charge(Arc::new(output.new_empty()))?;
-            let runs = code::project(
-                versions.source.sources().filter_map(|(range, source)| {
-                    overlap(range, &versions.states).map(|common| (common, source))
-                }),
-                versions.context,
-                &mut code,
-                |run| {
-                    Some(RuntimeRow {
-                        states: run.states,
-                        code: run
-                            .selection
-                            .map(|selected| (selected.code().hash(), selected.substitute())),
-                    })
-                },
-            )
-            .map_err(external("runtime"))?;
+        table::stream("runtime", Arc::clone(&self.version.schema), ctx, move |output, _active| {
+            let runs = Arc::clone(&source);
             let mut previous = None;
-            let mut genesis =
-                versions.context == CallContext::Onchain && *versions.blocks.start() == 0;
             let mut at = 0;
             let output = Arc::clone(output);
             Ok(core::iter::from_fn(move || {
-                let _runs_guard = &code;
-                let is_genesis = at == runs.len();
-                if is_genesis && !core::mem::take(&mut genesis) {
+                let runs = &runs.rows;
+                if at == runs.len() {
                     return None;
                 }
                 let end = (runs.len() - at).min(batch_size) + at;
@@ -164,13 +197,59 @@ impl PartitionStream for Versions {
                 if let Err(error) = output.try_resize(bytes) {
                     return Some(Err(error.context("runtime")));
                 }
-                Some(versions.batch(rows, &mut previous).map_err(|error| error.context("runtime")))
+                Some(version.batch(rows, &mut previous).map_err(|error| error.context("runtime")))
             }))
         })
     }
 }
 
 impl Versions {
+    fn runs(&self, charge: &mut shukuzo_core::memory::Charge) -> Result<Vec<RuntimeRow>> {
+        let offset = u32::from(self.context == CallContext::Onchain);
+        let mut next = u64::from(*self.states.start());
+        let mut rows = Vec::<RuntimeRow>::new();
+        for (range, source) in self.source.sources() {
+            let Some(states) = overlap(range, &self.states) else { continue };
+            let block = *states.start() + offset;
+            if next != u64::from(*states.start()) {
+                return Err(unknown(next + u64::from(offset)));
+            }
+            let Some(source) = source else { return Err(unknown(u64::from(block))) };
+            let code =
+                identity(source, self.context, block).map_err(external("runtime_history"))?;
+            let last = *states.end();
+            let first = if self.context == CallContext::Offchain && block == 0 {
+                let genesis = Identity { hash: code.hash, origin: Origin::Genesis };
+                charge
+                    .reserve(&mut rows, 1)
+                    .map_err(shukuzo_store::StoreError::from)
+                    .map_err(external("runtime_history"))?;
+                rows.push(RuntimeRow { states: 0..=0, code: genesis });
+                1
+            } else {
+                *states.start()
+            };
+            if first <= last {
+                if let Some(previous) = rows.last_mut()
+                    && previous.code == code
+                {
+                    previous.states = *previous.states.start()..=last;
+                } else {
+                    charge
+                        .reserve(&mut rows, 1)
+                        .map_err(shukuzo_store::StoreError::from)
+                        .map_err(external("runtime_history"))?;
+                    rows.push(RuntimeRow { states: first..=last, code });
+                }
+            }
+            next = u64::from(last) + 1;
+        }
+        if next <= u64::from(*self.states.end()) {
+            return Err(unknown(next + u64::from(offset)));
+        }
+        Ok(rows)
+    }
+
     /// The batch of the runtime history of `rows`; `previous` is the code hash of the run before
     /// them, and holds the last of theirs afterwards. An empty slice emits only genesis.
     fn batch(
@@ -190,22 +269,11 @@ impl Versions {
         let mut new_runtimes = BooleanBuilder::with_capacity(count);
         let mut specifications = FixedSizeBinaryBuilder::with_capacity(count, HASH_WIDTH);
         let mut substitutes = UInt64Builder::with_capacity(count);
-        if rows.is_empty() {
-            contexts.append_value("execution");
-            from.append_value(0);
-            to.append_value(1);
-            hashes.append_null();
-            sources.append_null();
-            new_runtimes.append_value(false);
-            specifications.append_null();
-            substitutes.append_null();
-        }
-        for RuntimeRow { states: range, code: selected } in rows {
+        for RuntimeRow { states: range, code } in rows {
             let start = u64::from(self.first) + u64::from(*range.start() - state);
             let stop = u64::from(self.first) + u64::from(*range.end() - state) + 1;
-            let new_runtime =
-                selected.as_ref().and_then(|(hash, _)| is_new(range, previous.as_ref(), hash));
-            *previous = selected.map(|(hash, _)| hash);
+            let new_runtime = is_new(range, previous.as_ref(), &code.hash);
+            *previous = Some(code.hash);
             if stop <= lower || start >= upper {
                 continue;
             }
@@ -215,22 +283,19 @@ impl Versions {
             });
             from.append_value(start.max(lower));
             to.append_value(stop.min(upper));
-            if let Some((hash, substitute)) = selected {
-                hashes.append_value(hash)?;
-                new_runtimes.append_option(if start < lower { Some(false) } else { new_runtime });
-                if let Some(substituted) = *substitute {
-                    sources.append_value("substitute");
-                    specifications.append_value(self.specification.as_bytes())?;
-                    substitutes.append_value(u64::from(substituted));
-                } else {
-                    sources.append_value("stored");
-                    specifications.append_null();
-                    substitutes.append_null();
-                }
+            hashes.append_value(code.hash)?;
+            new_runtimes.append_option(if start < lower { Some(false) } else { new_runtime });
+            let source = match code.origin {
+                Origin::Genesis => "genesis",
+                Origin::Stored => "stored",
+                Origin::Substitute(_) => "substitute",
+                Origin::Override => "override",
+            };
+            sources.append_value(source);
+            if let Origin::Substitute(substituted) = code.origin {
+                specifications.append_value(self.specification.as_bytes())?;
+                substitutes.append_value(u64::from(substituted));
             } else {
-                hashes.append_null();
-                sources.append_null();
-                new_runtimes.append_null();
                 specifications.append_null();
                 substitutes.append_null();
             }
@@ -249,6 +314,12 @@ impl Versions {
             ],
         )?)
     }
+}
+
+fn unknown(block: u64) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "runtime_history cannot establish the runtime at block {block}"
+    ))
 }
 
 /// Whether the runtime `selected` over `range` is new, given the `previous` run's code hash, or

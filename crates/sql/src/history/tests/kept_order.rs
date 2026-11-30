@@ -1,7 +1,7 @@
 use crate::history::tests::runtimes::{append, collect, setup};
 use crate::history::tests::{code, context, fields, prepared, session, statement, store};
 use crate::{block, history};
-use arrow::array::{ArrayRef, Int64Array, RecordBatch, UInt32Array, UInt64Array};
+use arrow::array::{ArrayRef, Decimal128Array, Int64Array, RecordBatch, UInt32Array};
 use arrow::compute::{SortColumn, SortOptions, lexsort_to_indices, take_record_batch};
 use datafusion::catalog::MemTable;
 use datafusion::prelude::SessionContext;
@@ -16,7 +16,7 @@ async fn kept_history_ordered_limits_match_full_scan() {
     let (_directory, store, _, _) = store(16, None);
     let session = session(&store, 64 << 20).await;
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let (_, table) = history::table(
+    let (_, table) = history::tests::table(
         &statement(&session),
         entry.clone(),
         4093..=4095,
@@ -83,7 +83,7 @@ async fn kept_history_orders_the_rows_an_inner_limit_kept() {
     let (_directory, store, _, _) = store(16, None);
     let session = session(&store, 64 << 20).await;
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let (_, table) = history::table(
+    let (_, table) = history::tests::table(
         &statement(&session),
         entry.clone(),
         4093..=4095,
@@ -266,7 +266,9 @@ async fn offsets_over_memory_match_sorted_slices() {
             vec![
                 Arc::new(UInt32Array::from(vec![1, 2, 3])),
                 Arc::new(Int64Array::from(vec![2; 3])),
-                Arc::new(UInt64Array::from(vec![2, 4, 6])),
+                Arc::new(
+                    Decimal128Array::from(vec![2, 4, 6]).with_precision_and_scale(38, 0).unwrap(),
+                ),
             ],
         )
         .unwrap();
@@ -280,7 +282,7 @@ async fn offsets_over_history_match_sorted_slices() {
     let (_directory, store, _, _) = store(16, None);
     let session = session(&store, 64 << 20).await;
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let (_, table) = history::table(
+    let (_, table) = history::tests::table(
         &statement(&session),
         entry.clone(),
         4093..=4095,

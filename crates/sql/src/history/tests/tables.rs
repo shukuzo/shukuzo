@@ -43,7 +43,7 @@ async fn generated_surface_has_no_stubs() {
         .collect();
     let default_schema = session.state().config_options().catalog.default_schema.clone();
     let mut tables: BTreeSet<_> =
-        ["blocks", "chains", "extrinsics", "runtimes", "runtime_history", "state"]
+        ["blocks", "chains", "events", "extrinsics", "runtimes", "runtime_history", "state"]
             .into_iter()
             .map(|name| TableReference::partial(default_schema.clone(), name))
             .collect();
@@ -54,10 +54,6 @@ async fn generated_surface_has_no_stubs() {
                 entries += 1;
                 let _ =
                     tables.insert(TableReference::partial(pallet.name.clone(), entry.name.clone()));
-                let _ = tables.insert(TableReference::partial(
-                    pallet.name.clone(),
-                    format!("{}_history", entry.name),
-                ));
             }
         }
     }
@@ -71,8 +67,8 @@ async fn generated_surface_has_no_stubs() {
         BTreeSet::from(["generate_series".to_owned(), "range".to_owned()])
     );
     for sql in [
-        "SELECT * FROM runtime_call(0, 'Core', 'version')",
-        "SELECT * FROM view_function(0, 'Proxy', 'is_superset', 0, 0)",
+        "SELECT * FROM runtime_call('Core', 'version', block => 0)",
+        "SELECT * FROM view_function('Proxy', 'is_superset', 0, 0, block => 0)",
     ] {
         let error = session
             .prepare(sql, ParamValues::List(Vec::new()), false)
@@ -121,11 +117,11 @@ async fn generated_storage_names_preserve_metadata() {
     let mut session = tests::session(&store, 64 << 20).await;
     for sql in [
         "SELECT value FROM \"Visible\".\"value.dot\"",
-        "SELECT value FROM entry_at('\"Visible\".\"value.dot\"', 4095)",
-        "SELECT value FROM entry_at('datafusion.\"Visible\".\"value.dot\"', 4095)",
-        "WITH r AS (SELECT value FROM entry_at('\"Visible\".\"value.dot\"', 4095)) SELECT value FROM r",
-        "SELECT a.value FROM entry_at('\"Visible\".\"value.dot\"', 4095) a JOIN entry_at('\"Visible\".\"value.dot\"', 4094) b ON a.value = b.value + 1",
-        "SELECT value FROM \"Visible\".\"value.dot_history\" WHERE block = 4095",
+        "SELECT value FROM \"Visible\".\"value.dot\" VERSION AS OF 4095",
+        "SELECT value FROM datafusion.\"Visible\".\"value.dot\" VERSION AS OF 4095",
+        "WITH r AS (SELECT value FROM \"Visible\".\"value.dot\" VERSION AS OF 4095) SELECT value FROM r",
+        "SELECT a.value FROM \"Visible\".\"value.dot\" VERSION AS OF 4095 a JOIN \"Visible\".\"value.dot\" VERSION AS OF 4094 b ON a.value = b.value + 1",
+        "SELECT value FROM table_changes('Visible.\"value.dot\"', 4095, 4095) WHERE block = 4095",
     ] {
         let rows = tests::rows(&mut session, sql).await;
         assert_eq!(rows.num_rows(), 1, "{sql}");
@@ -134,14 +130,18 @@ async fn generated_storage_names_preserve_metadata() {
     for sql in [
         "SELECT * FROM visible.\"value.dot\"",
         "SELECT * FROM \"Physical\".\"value.dot\"",
-        "SELECT * FROM entry_at('other.\"Visible\".\"value.dot\"', 4095)",
+        "SELECT * FROM other.\"Visible\".\"value.dot\" VERSION AS OF 4095",
     ] {
         let error = session
             .prepare(sql, ParamValues::List(Vec::new()), false)
             .await
             .map(|(plan, _)| plan)
             .unwrap_err();
-        assert!(shukuzo_core::error::report(&error).contains("not found"), "{sql}: {error}");
+        let message = shukuzo_core::error::report(&error);
+        assert!(
+            message.contains("not found") || message.contains("unsupported table version"),
+            "{sql}: {error}"
+        );
     }
 }
 
@@ -155,7 +155,7 @@ async fn refuse_collisions_without_partial_registration() {
     let RuntimeMetadata::V16(metadata) = &metadata.original().1 else {
         panic!("unexpected metadata version")
     };
-    for case in ["entry", "history", "pallet", "public", "information_schema"] {
+    for case in ["entry", "pallet", "public", "information_schema"] {
         let mut metadata = metadata.clone();
         let pallet = metadata
             .pallets
@@ -165,17 +165,9 @@ async fn refuse_collisions_without_partial_registration() {
             })
             .unwrap();
         let expected = match case {
-            "entry" | "history" => {
+            "entry" => {
                 let storage = metadata.pallets[pallet].storage.as_mut().unwrap();
-                let mut duplicate = storage.entries[0].clone();
-                duplicate.name = format!(
-                    "{}{}",
-                    duplicate.name,
-                    match case {
-                        "history" => "_history",
-                        _ => "",
-                    }
-                );
+                let duplicate = storage.entries[0].clone();
                 let expected = TableReference::partial(
                     metadata.pallets[pallet].name.clone(),
                     duplicate.name.clone(),
@@ -248,18 +240,15 @@ async fn storage_history_omits_an_unwritten_block_between_writes() {
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
-    let metadata = store.runtime(&code).unwrap().metadata().unwrap().identity();
     for close in [false, true] {
         if close {
             store.close_all().unwrap();
         }
         let mut session = tests::session(&store, 64 << 20).await;
-        let storage = |from, to| {
-            format!("storage('Visible', 'Value', X'{}', {from}, {to})", hex::encode(metadata))
-        };
+        let changes = |from, to| format!("table_changes('Visible.Value', {from}, {to})");
         let rows = tests::rows(
             &mut session,
-            &format!("SELECT block, value FROM {} ORDER BY block", storage(1, 3)),
+            &format!("SELECT block, value FROM {} ORDER BY block", changes(1, 3)),
         )
         .await;
         assert_eq!(
@@ -272,10 +261,10 @@ async fn storage_history_omits_an_unwritten_block_between_writes() {
             [(1, 10), (3, 12)]
         );
         let unwritten =
-            tests::rows(&mut session, &format!("SELECT block, value FROM {}", storage(2, 2))).await;
+            tests::rows(&mut session, &format!("SELECT block, value FROM {}", changes(2, 2))).await;
         assert_eq!(unwritten.num_rows(), 0);
         let point =
-            tests::rows(&mut session, r#"SELECT value FROM entry_at('"Visible"."Value"', 2)"#)
+            tests::rows(&mut session, r#"SELECT value FROM "Visible"."Value" VERSION AS OF 2"#)
                 .await;
         assert_eq!(point.num_rows(), 1);
         assert_eq!(point.column(0).as_primitive::<UInt32Type>().value(0), 10);
@@ -305,7 +294,7 @@ async fn keep_the_captured_metadata() {
 }
 
 #[tokio::test]
-async fn generated_points_stop_at_the_head_schema_range() {
+async fn versioned_reads_use_the_queried_declaration() {
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
     let integer = code(vec![pallet("Visible", meta_type::<u32>())]);
     let boolean = code(vec![pallet("Visible", meta_type::<bool>())]);
@@ -323,29 +312,26 @@ async fn generated_points_stop_at_the_head_schema_range() {
         &tests::Setup { format: None, equal: true, snapshots: &[], aliases: &[], close: true },
     );
     let mut session = tests::session(&store, 64 << 20).await;
-    for block in [4093, 4094] {
-        let error = session
-            .prepare(
-                &format!("SELECT * FROM entry_at('\"Visible\".\"Value\"', {block})"),
-                ParamValues::List(Vec::new()),
-                false,
-            )
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap_err();
-        assert!(
-            shukuzo_core::error::report(&error).contains("differs from the declared one"),
-            "{error}"
-        );
+    for (block, datatype) in
+        [(4093, arrow::datatypes::DataType::UInt32), (4094, arrow::datatypes::DataType::Boolean)]
+    {
+        let sql = format!("SELECT value FROM Visible.Value VERSION AS OF {block}");
+        let batch = tests::rows(&mut session, &sql).await;
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(*batch.column(0).data_type(), datatype);
     }
-    for sql in [
-        "SELECT value FROM entry_at('\"Visible\".\"Value\"', 4095)",
-        "SELECT value FROM \"Visible\".\"Value_history\"",
-    ] {
-        let rows = tests::rows(&mut session, sql).await;
-        assert_eq!(rows.num_rows(), 1, "{sql}");
-        assert_eq!(rows.column(0).as_primitive::<UInt32Type>().value(0), 12, "{sql}");
-    }
+    let batch =
+        tests::rows(&mut session, "SELECT value FROM Visible.Value VERSION AS OF 4095").await;
+    assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[12]);
+    let sql = "SELECT value FROM table_changes('Visible.Value', 4094, 4095)";
+    let error = session
+        .prepare(sql, ParamValues::List(Vec::new()), false)
+        .await
+        .map(|(plan, _)| plan)
+        .unwrap_err();
+    let message = shukuzo_core::error::report(&error);
+    assert!(message.contains("Visible.Value.value over blocks 4094 to 4095"), "{message}");
+    assert!(message.contains("at block 4095"), "{message}");
 }
 
 #[tokio::test]
@@ -387,11 +373,13 @@ async fn typed_points_keep_unwritten_rows_after_upgrade() {
         &tests::Setup { format: None, equal: false, snapshots: &[], aliases: &[], close: true },
     );
     let mut session = tests::session(&store, 64 << 20).await;
-    // reason: schema changes do not create storage snapshots, so the unwritten key keeps
-    // its last write at 4093.
-    for relation in ["\"Visible\".\"Value\"", "entry_at('\"Visible\".\"Value\"', 4095)"] {
-        let sql = format!("SELECT key_0, block, value FROM {relation} ORDER BY key_0");
-        assert_eq!(points(&mut session, &sql).await, [(0, 4093, 37), (1, 4095, 12)], "{relation}");
+    for relation in ["Visible.Value", "Visible.Value VERSION AS OF 4095"] {
+        let sql = format!("SELECT key_0, value FROM {relation} ORDER BY key_0");
+        let batch = tests::rows(&mut session, &sql).await;
+        assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[0, 1]);
+        assert_eq!(batch.column(1).as_primitive::<UInt32Type>().values(), &[37, 12]);
+        let sql = format!("SELECT key_0, block, value FROM {relation} WHERE key_0 = 1");
+        assert_eq!(points(&mut session, &sql).await, [(1, 4095, 12)], "{relation}");
     }
 }
 
@@ -435,12 +423,14 @@ async fn typed_points_report_the_selected_version() {
     );
     let mut session = tests::session(&store, 64 << 20).await;
     for (relation, expected) in [
-        ("\"Visible\".\"Value\"", [(0, 4093, 37), (1, 4094, 11), (2, 4095, 2)]),
-        ("entry_at('\"Visible\".\"Value\"', 4095)", [(0, 4093, 37), (1, 4094, 11), (2, 4095, 2)]),
-        ("entry_at('\"Visible\".\"Value\"', 4094)", [(0, 4093, 37), (1, 4094, 11), (2, 4093, 1)]),
+        ("Visible.Value", [(0, 0, 37), (1, 4094, 11), (2, 4095, 2)]),
+        ("Visible.Value VERSION AS OF 4095", [(0, 0, 37), (1, 4094, 11), (2, 4095, 2)]),
+        ("Visible.Value VERSION AS OF 4094", [(0, 0, 37), (1, 4094, 11), (2, 0, 1)]),
     ] {
-        let sql = format!("SELECT key_0, block, value FROM {relation} ORDER BY key_0");
-        assert_eq!(points(&mut session, &sql).await, expected, "{relation}");
+        let sql = format!("SELECT key_0, block, value FROM {relation} WHERE key_0 = 0");
+        let plan = session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap().0;
+        let error = DataFrame::new(session.state().clone(), plan).collect().await.unwrap_err();
+        assert!(error.to_string().contains("writes are held from block 4093"), "{error}");
         let sql = format!("SELECT key_0, value FROM {relation} ORDER BY key_0");
         let batch = tests::rows(&mut session, &sql).await;
         let values: Vec<_> = (0..batch.num_rows())
@@ -449,11 +439,15 @@ async fn typed_points_report_the_selected_version() {
             })
             .collect();
         assert_eq!(values, expected.map(|(key, _, value)| [key, value]), "{relation}");
+        for (key, block, value) in expected.into_iter().filter(|(_, block, _)| *block != 0) {
+            let sql = format!("SELECT key_0, block, value FROM {relation} WHERE key_0 = {key}");
+            assert_eq!(points(&mut session, &sql).await, [(key, block, value)]);
+        }
     }
 }
 
 #[tokio::test]
-async fn generated_history_preserves_compatible_metadata() {
+async fn changes_preserve_compatible_metadata() {
     #[derive(Encode, TypeInfo)]
     struct NestedBefore {
         amount: u32,
@@ -491,13 +485,13 @@ async fn generated_history_preserves_compatible_metadata() {
         closed(states, Default::default(), None, true, &[], &[]);
     let session = tests::session(&store, 64 << 20).await;
     for (relation, expected) in [
-        ("\"Visible\".\"Value_history\"", vec![10, 11, 12]),
-        ("entry_at('\"Visible\".\"Value\"', 4093)", vec![10]),
+        ("table_changes('Visible.Value', 4094, 4095)", vec![11, 12]),
+        ("\"Visible\".\"Value\" VERSION AS OF 4093", vec![10]),
         ("\"Visible\".\"Value\"", vec![12]),
     ] {
         let plan = session
             .prepare(
-                &format!("SELECT value FROM {relation} ORDER BY block"),
+                &format!("SELECT value FROM {relation} ORDER BY value.nested.amount"),
                 ParamValues::List(Vec::new()),
                 false,
             )
@@ -508,10 +502,10 @@ async fn generated_history_preserves_compatible_metadata() {
         let arrow::datatypes::DataType::Struct(fields) = plan.schema().field(0).data_type() else {
             panic!("record fields")
         };
-        assert_eq!(
-            fields[0].metadata()["scale_path"],
-            NestedAfter::type_info().path.segments.join("::")
-        );
+        let arrow::datatypes::DataType::Struct(nested) = fields[0].data_type() else {
+            panic!("nested fields")
+        };
+        assert_eq!(nested[0].name(), "amount");
         let batches = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
         let values: Vec<_> = batches
             .iter()
@@ -533,6 +527,398 @@ async fn generated_history_preserves_compatible_metadata() {
 }
 
 #[tokio::test]
+async fn a_member_projection_ignores_a_changed_sibling() {
+    #[derive(Encode, TypeInfo)]
+    struct Before {
+        amount: u16,
+        other: u16,
+    }
+    #[derive(Encode, TypeInfo)]
+    struct After {
+        amount: u32,
+        other: bool,
+    }
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let before = code(vec![pallet("Visible", meta_type::<Before>())]);
+    let after = code(vec![pallet("Visible", meta_type::<After>())]);
+    let states = vec![
+        BTreeMap::from([
+            (CODE.to_vec(), before),
+            (key.clone(), Before { amount: 10, other: 1 }.encode()),
+        ]),
+        BTreeMap::from([
+            (CODE.to_vec(), after.clone()),
+            (key.clone(), Before { amount: 11, other: 2 }.encode()),
+        ]),
+        BTreeMap::from([
+            (CODE.to_vec(), after),
+            (key, After { amount: 70_000, other: true }.encode()),
+        ]),
+    ];
+    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    for projection in ["value.amount", "value['amount']", "get_field(value, 'amount')"] {
+        let sql = format!(
+            "SELECT {projection} FROM table_changes('Visible.Value', 4094, 4095) ORDER BY block"
+        );
+        let rows = tests::rows(&mut session, &sql).await;
+        assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[11, 70_000], "{sql}");
+    }
+    for sql in [
+        "SELECT GET_FIELD(value, 'amount') FROM table_changes('Visible.Value', 4094, 4095) ORDER BY block",
+        "SELECT x.v.amount FROM (SELECT value AS v, block FROM table_changes('Visible.Value', 4094, 4095)) x ORDER BY x.block",
+    ] {
+        let rows = tests::rows(&mut session, sql).await;
+        assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[11, 70_000], "{sql}");
+    }
+    let error = session
+        .prepare(
+            "SELECT value FROM table_changes('Visible.Value', 4094, 4095)",
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .err()
+        .expect("reading the changed sibling fails planning");
+    let message = shukuzo_core::error::report(&error);
+    assert!(message.contains("Visible.Value.value.other") && message.contains("4095"), "{message}");
+}
+
+#[tokio::test]
+async fn refusal_names_the_actual_earlier_declaration_through_a_bare_value() {
+    #[derive(TypeInfo)]
+    #[expect(dead_code, reason = "the fixture compares only the declarations")]
+    struct First(u32);
+    #[derive(TypeInfo)]
+    #[expect(dead_code, reason = "the fixture compares only the declarations")]
+    struct Third(u32);
+    let declare = |spec, ty| {
+        let layout = vec![pallet("Visible", ty)];
+        metadata_code(spec, 1, shukuzo_test_support::runtime::pallets_metadata(layout))
+    };
+    let first = declare(1, meta_type::<First>());
+    let bare = declare(2, meta_type::<u32>());
+    let third = declare(3, meta_type::<Third>());
+    let states =
+        [first, bare, third.clone(), third].map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, json!({}), json!({}), 4093);
+    for (position, header) in headers.iter().enumerate().skip(1) {
+        runtimes::append(&store, &mut authority, header, &states[position - 1], &states[position]);
+    }
+    let session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT value FROM table_changes('Visible.Value', 4094, 4096)";
+    let error = session
+        .prepare(sql, ParamValues::List(Vec::new()), false)
+        .await
+        .err()
+        .expect("both named wrappers participate in the refusal");
+    let report = shukuzo_core::error::report(&error);
+    for expected in ["Visible.Value.value", "4096", "First", "(spec 1)", "Third", "(spec 3)"] {
+        assert!(report.contains(expected), "{report}");
+    }
+}
+
+#[tokio::test]
+async fn an_enum_tag_does_not_require_its_payloads_to_align() {
+    #[derive(TypeInfo)]
+    #[expect(dead_code, reason = "the fixture declares the literal SCALE shape")]
+    enum Before {
+        Reading(u16),
+    }
+    #[derive(TypeInfo)]
+    #[expect(dead_code, reason = "the fixture declares the literal SCALE shape")]
+    enum After {
+        Reading(bool),
+    }
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let before = code(vec![pallet("Visible", meta_type::<Before>())]);
+    let after = code(vec![pallet("Visible", meta_type::<After>())]);
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), before), (key.clone(), (0_u8, 10_u16).encode())]),
+        BTreeMap::from([(CODE.to_vec(), after.clone()), (key.clone(), (0_u8, 11_u16).encode())]),
+        BTreeMap::from([(CODE.to_vec(), after), (key, (0_u8, true).encode())]),
+    ];
+    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT value.tag FROM table_changes('Visible.Value', 4094, 4095) ORDER BY block",
+    )
+    .await;
+    let tags = rows.column(0).as_string_view();
+    assert_eq!(tags.iter().collect::<Vec<_>>(), [Some("Reading"), Some("Reading")]);
+    let sql = "SELECT value.tag FROM Visible.Value";
+    let point = tests::rows(&mut session, sql).await;
+    let discovered = tests::session(&store, 64 << 20)
+        .await
+        .schema(sql, ParamValues::List(Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(discovered.fields(), &point.schema());
+}
+
+#[tokio::test]
+async fn value_projection_does_not_use_the_changed_key_arity() {
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
+    let second = [prefix.as_slice(), &(1_u32, 2_u32).encode()].concat();
+    let mut older = pallet("Visible", meta_type::<u16>());
+    older.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
+        hashers: vec![v14::StorageHasher::Identity],
+        key: meta_type::<(u32, u32)>(),
+        value: meta_type::<u16>(),
+    };
+    let before = code(vec![older]);
+    let mut changed = pallet("Visible", meta_type::<u16>());
+    changed.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
+        hashers: vec![v14::StorageHasher::Identity; 2],
+        key: meta_type::<(u32, u32)>(),
+        value: meta_type::<u16>(),
+    };
+    let after = code(vec![changed]);
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), before), (second.clone(), 7_u16.encode())]),
+        BTreeMap::from([(CODE.to_vec(), after.clone()), (second.clone(), 8_u16.encode())]),
+        BTreeMap::from([(CODE.to_vec(), after), (second, 9_u16.encode())]),
+    ];
+    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let row = tests::rows(
+        &mut session,
+        "SELECT value FROM table_changes('Visible.Value', 4094, 4095) WHERE hashed IS NOT NULL ORDER BY block",
+    )
+    .await;
+    assert_eq!(row.column(0).as_primitive::<arrow::datatypes::UInt16Type>().values(), &[8, 9]);
+}
+
+#[tokio::test]
+async fn a_key_equality_encodes_the_literal_under_each_runtime() {
+    #[derive(TypeInfo)]
+    #[expect(dead_code, reason = "the fixture declares the literal SCALE shape")]
+    enum Before {
+        Amount(parity_scale_codec::Compact<u16>),
+    }
+    #[derive(TypeInfo)]
+    #[expect(dead_code, reason = "the fixture declares the literal SCALE shape")]
+    enum After {
+        Amount(u32),
+        Extra,
+    }
+    let declaration = |key| {
+        let mut entry = pallet("Visible", meta_type::<u32>());
+        entry.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Twox64Concat],
+            key,
+            value: meta_type::<u32>(),
+        };
+        code(vec![entry])
+    };
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
+    let key =
+        |encoded: Vec<u8>| [prefix.as_slice(), &sp_core::twox_64(&encoded), &encoded].concat();
+    let old_key = key((0_u8, parity_scale_codec::Compact(7_u16)).encode());
+    let before = declaration(meta_type::<Before>());
+    let after = declaration(meta_type::<After>());
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), before)]),
+        BTreeMap::from([(CODE.to_vec(), after.clone()), (old_key.clone(), 1_u32.encode())]),
+        BTreeMap::from([
+            (CODE.to_vec(), after),
+            (old_key, 1_u32.encode()),
+            (key((0_u8, 7_u32).encode()), 2_u32.encode()),
+            (key((0_u8, 65_536_u32).encode()), 3_u32.encode()),
+            (key(vec![1_u8]), 4_u32.encode()),
+        ]),
+    ];
+    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let keys = tests::rows(
+        &mut session,
+        "SELECT key_0 FROM table_changes('Visible.Value', 4094, 4095) ORDER BY value",
+    )
+    .await;
+    assert_eq!(keys.num_rows(), 4);
+    for (row, expected) in [(1, vec![1_u32, 2]), (2, vec![3]), (3, vec![4])] {
+        let argument = ScalarValue::try_from_array(keys.column(0), row).unwrap();
+        let (plan, _) = session
+            .prepare(
+                "SELECT value FROM table_changes('Visible.Value', 4094, 4095) WHERE key_0 = $1 ORDER BY block",
+                vec![argument].into(),
+                false,
+            )
+            .await
+            .unwrap();
+        let values: Vec<_> = DataFrame::new(session.state().clone(), plan)
+            .collect()
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|batch| batch.column(0).as_primitive::<UInt32Type>().values().to_vec())
+            .collect();
+        assert_eq!(values, expected);
+    }
+}
+
+#[tokio::test]
+async fn storage_point_interprets_carried_bytes_under_its_current_declaration() {
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let before = code(vec![pallet("Visible", meta_type::<u16>())]);
+    let after = code(vec![pallet("Visible", meta_type::<i16>())]);
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), before.clone()), (key.clone(), 7_u16.encode())]),
+        BTreeMap::from([(CODE.to_vec(), after.clone()), (key.clone(), u16::MAX.encode())]),
+        BTreeMap::from([(CODE.to_vec(), after), (key, u16::MAX.encode())]),
+    ];
+    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows =
+        tests::rows(&mut session, "SELECT block, value FROM Visible.Value VERSION AS OF 4095")
+            .await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
+    assert_eq!(rows.column(1).as_primitive::<arrow::datatypes::Int16Type>().values(), &[-1]);
+}
+
+#[tokio::test]
+async fn only_deletes_belong_to_the_last_declaration_of_a_removed_prefix() {
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let before = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let after = code(Vec::new());
+    for delete in [true, false] {
+        let mut end = BTreeMap::from([(CODE.to_vec(), after.clone())]);
+        if !delete {
+            let _ = end.insert(key.clone(), 11_u32.encode());
+        }
+        let states = vec![
+            BTreeMap::from([(CODE.to_vec(), before.clone()), (key.clone(), 7_u32.encode())]),
+            BTreeMap::from([(CODE.to_vec(), after.clone()), (key.clone(), 8_u32.encode())]),
+            end,
+        ];
+        let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+        let mut session = tests::session(&store, 64 << 20).await;
+        let sql = "SELECT block, hashed, value FROM table_changes('Visible.Value', 4095, 4095)";
+        if delete {
+            let rows = tests::rows(&mut session, sql).await;
+            assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4095]);
+            assert!(rows.column(1).is_null(0));
+            assert!(rows.column(2).is_null(0));
+        } else {
+            use futures::TryStreamExt as _;
+            let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
+            let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
+            let report = shukuzo_core::error::report(&error);
+            assert!(
+                report.contains("4095") && report.contains("undeclared prefix of Visible.Value"),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_delete_under_the_previous_prefix_belongs_to_the_same_exact_name() {
+    let old_key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let new_key = frame_decode::storage::encode_storage_key_prefix("Moved", "Value").to_vec();
+    let before = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let mut moved = pallet("Visible", meta_type::<bool>());
+    moved.storage.as_mut().unwrap().prefix = "Moved";
+    let after = code(vec![moved]);
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), before), (old_key.clone(), 7_u32.encode())]),
+        BTreeMap::from([(CODE.to_vec(), after.clone()), (old_key, 8_u32.encode())]),
+        BTreeMap::from([(CODE.to_vec(), after), (new_key, true.encode())]),
+    ];
+    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT block, value FROM table_changes('Visible.Value', 4095, 4095) ORDER BY value NULLS FIRST",
+    )
+    .await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4095, 4095]);
+    assert!(rows.column(1).is_null(0));
+    assert!(rows.column(1).as_boolean().value(1));
+}
+
+#[tokio::test]
+async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
+    #[derive(Encode, TypeInfo)]
+    struct Item {
+        amount: u32,
+    }
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let runtime = code(vec![pallet("Visible", meta_type::<Vec<Item>>())]);
+    let states = vec![
+        BTreeMap::from([
+            (CODE.to_vec(), runtime.clone()),
+            (key.clone(), vec![Item { amount: 10 }].encode()),
+        ]),
+        BTreeMap::from([
+            (CODE.to_vec(), runtime.clone()),
+            (key.clone(), vec![Item { amount: 11 }].encode()),
+        ]),
+        BTreeMap::from([(CODE.to_vec(), runtime), (key, vec![Item { amount: 12 }].encode())]),
+    ];
+    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let sql = "SELECT value FROM table_changes('Visible.Value', 4094, 4095)";
+
+    let session = tests::session(&store, 64 << 20).await;
+    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
+    let schema = session.schema(sql, ParamValues::List(Vec::new())).await.unwrap();
+    let schema_only = Arc::clone(schema.fields());
+    assert!(pool.reserved() > 0);
+    let ipc = arrow_flight::SchemaResult::try_from(arrow_flight::SchemaAsIpc::new(
+        &schema_only,
+        &arrow::ipc::writer::IpcWriteOptions::default(),
+    ))
+    .unwrap();
+    assert!(!ipc.schema.is_empty());
+    drop((schema_only, schema));
+    assert_eq!(pool.reserved(), 0);
+
+    let session = tests::session(&store, 64 << 20).await;
+    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
+    let reader = session.execute(sql, ParamValues::List(Vec::new())).await.unwrap();
+    let caller_schema = reader.schema();
+    let batch = tokio::task::spawn_blocking(move || reader.into_iter().next().unwrap().unwrap())
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&batch.schema(), &caller_schema));
+    let detached = caller_schema.field(0).data_type();
+    let actual = batch.column(0).data_type();
+    let arrow::datatypes::DataType::List(schema_item) = detached else {
+        panic!("list in the result schema")
+    };
+    let arrow::datatypes::DataType::List(array_item) = actual else {
+        panic!("list in the result batch")
+    };
+    assert!(Arc::ptr_eq(schema_item, array_item));
+    assert_eq!(
+        batch
+            .column(0)
+            .as_list::<i32>()
+            .values()
+            .as_struct()
+            .column(0)
+            .as_primitive::<UInt32Type>()
+            .value(0),
+        11
+    );
+    assert!(pool.reserved() > 0, "the batch retains the native data reservation");
+    drop(batch);
+    tokio::time::timeout(core::time::Duration::from_secs(5), async {
+        while pool.reserved() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        caller_schema.field(0).metadata().get("modifier").map(String::as_str),
+        Some("Optional")
+    );
+}
+
+#[tokio::test]
 async fn table_columns_do_not_read_history() {
     let code = code(vec![pallet("Visible", meta_type::<u32>())]);
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
@@ -548,7 +934,7 @@ async fn table_columns_do_not_read_history() {
             .collect();
         assert_eq!(
             columns,
-            ["Value", "Value_history"]
+            ["Value"]
                 .into_iter()
                 .flat_map(|table| ["block", "hashed", "value"]
                     .map(|column| (table.to_owned(), column.to_owned())))
@@ -565,12 +951,9 @@ async fn table_columns_do_not_read_history() {
             .await
             .unwrap();
         let owners = Arc::strong_count(&store);
-        for sql in [
-            r#"SELECT * FROM "Visible"."Value""#,
-            r#"SELECT * FROM "Visible"."Value_history""#,
-            "SELECT * FROM state",
-            "SELECT body FROM blocks",
-        ] {
+        for sql in
+            [r#"SELECT * FROM "Visible"."Value""#, "SELECT * FROM state", "SELECT body FROM blocks"]
+        {
             let command = CommandStatementQuery { query: sql.into(), transaction_id: None };
             let result = server
                 .get_schema(attached(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
@@ -599,11 +982,9 @@ async fn table_columns_do_not_read_history() {
             before_server,
             "the template catalogue ends with its server"
         );
-        for sql in [
-            r#"DESCRIBE "Visible"."Value""#,
-            r#"DESC "Visible"."Value_history""#,
-            r#"DESCRIBE SELECT value FROM "Visible"."Value""#,
-        ] {
+        for sql in
+            [r#"DESCRIBE "Visible"."Value""#, r#"DESCRIBE SELECT value FROM "Visible"."Value""#]
+        {
             assert_eq!(
                 tests::rows(&mut session, sql).await.num_rows(),
                 if sql.contains("SELECT") { 1 } else { 3 },
@@ -612,16 +993,18 @@ async fn table_columns_do_not_read_history() {
         }
         for sql in [
             r#"SELECT * FROM "Visible"."Value" LIMIT 0"#,
-            r#"SELECT * FROM "Visible"."Value_history" WHERE false"#,
+            "SELECT * FROM Visible.Value WHERE false",
             r#"WITH selected AS (SELECT * FROM "Visible"."Value") SELECT count(*) FROM selected"#,
             r#"SELECT 1 WHERE EXISTS (SELECT 1 FROM "Visible"."Value")"#,
-            r#"SELECT (SELECT count(*) FROM "Visible"."Value_history") AS total"#,
+            "SELECT (SELECT count(*) FROM Visible.Value) AS total",
         ] {
             let _ = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
         }
     }
-    let (_directory, store, _, _document) =
-        closed(vec![state; 3], Default::default(), None, true, &[], &[]);
+    let states = vec![state; 3];
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let session = tests::session(&store, 64 << 20).await;
     let tables = session.state().catalog_list().catalog("datafusion").unwrap();
     for schema in ["public", "Visible"] {
@@ -629,16 +1012,30 @@ async fn table_columns_do_not_read_history() {
         for name in declarations.table_names() {
             let fields = declarations.table(&name).await.unwrap().unwrap().schema();
             let relation = TableReference::partial(schema, name.as_str()).to_quoted_string();
+            let (columns, filter, expected) = match name.as_str() {
+                "extrinsics" => {
+                    let body: arrow::datatypes::Fields = fields
+                        .fields()
+                        .iter()
+                        .filter(|field| !crate::outcome::is_outcome(field.name()))
+                        .cloned()
+                        .collect();
+                    let columns: Vec<_> = body.iter().map(|field| field.name().as_str()).collect();
+                    (columns.join(", "), " WHERE block BETWEEN 1 AND 2", body)
+                }
+                "events" => (String::from("*"), " WHERE block < 0", fields.fields().clone()),
+                _ => (String::from("*"), "", fields.fields().clone()),
+            };
             let plan = session
                 .prepare(
-                    &format!("SELECT * FROM {relation} LIMIT 0"),
+                    &format!("SELECT {columns} FROM {relation}{filter} LIMIT 0"),
                     ParamValues::List(Vec::new()),
                     false,
                 )
                 .await
                 .map(|(plan, _)| plan)
                 .unwrap();
-            assert_eq!(fields.fields(), plan.schema().fields(), "{relation}");
+            assert_eq!(&expected, plan.schema().fields(), "{relation}");
         }
     }
 }
@@ -648,8 +1045,6 @@ async fn recursive_values_read_as_their_bytes_at_each_block() {
     let code = code(vec![pallet("Visible", meta_type::<Tree>())]);
     let identity = Code::new(&code, &tests::executor()).unwrap().metadata().unwrap().identity();
     let upgraded = tests::code(vec![pallet("Visible", meta_type::<bool>())]);
-    let upgraded_identity =
-        Code::new(&upgraded, &tests::executor()).unwrap().metadata().unwrap().identity();
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     for case in ["all", "absent", "deleted", "upgraded", "open"] {
         let mut states = [11, 12, 13].map(|value| {
@@ -681,57 +1076,40 @@ async fn recursive_values_read_as_their_bytes_at_each_block() {
         };
         let mut session = tests::session(&store, 64 << 20).await;
         for block in [4093, 4094, 4095] {
-            // reason: the head metadata types every block but the upgraded case's, whose blocks
-            // each read under the metadata that typed them.
-            let sql = if case == "upgraded" {
-                let metadata = if block < 4095 { identity } else { upgraded_identity };
-                format!(
-                    "SELECT block, value FROM storage('Visible', 'Value', X'{}', {block}, {block})",
-                    hex::encode(metadata)
-                )
-            } else {
-                format!("SELECT block, value FROM entry_at('\"Visible\".\"Value\"', {block})")
-            };
+            let sql = format!("SELECT value FROM Visible.Value VERSION AS OF {block}");
             let row = tests::rows(&mut session, &sql).await;
             if case == "absent" || case == "deleted" && block > 4093 {
                 assert_eq!(row.num_rows(), 0, "{case}: {block}");
                 continue;
             }
             assert_eq!(row.num_rows(), 1, "{case}: {block}");
-            assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), block, "{case}");
             if case == "upgraded" && block == 4095 {
-                assert!(row.column(1).as_boolean().value(0));
+                assert!(row.column(0).as_boolean().value(0));
                 continue;
             }
             assert_eq!(
-                tests::opaque(row.column(1)),
+                tests::opaque(row.column(0)),
                 [(Tree::Next(Box::new(Tree::Leaf(11 + block - 4093))).encode(), identity)],
                 "{case}: {block}"
             );
         }
         if case == "upgraded" {
-            let sql = format!(
-                "SELECT * FROM storage('Visible', 'Value', X'{}', 4095, 4095)",
-                hex::encode(identity)
-            );
+            let sql = "SELECT * FROM table_changes('Visible.Value', 4094, 4095)";
             let error = session
-                .prepare(&sql, ParamValues::List(Vec::new()), false)
+                .prepare(sql, ParamValues::List(Vec::new()), false)
                 .await
                 .map(|(plan, _)| plan)
                 .unwrap_err();
-            let error = shukuzo_core::error::report(&error);
-            assert!(error.contains("metadata identity is not selected"), "{error}");
+            assert!(shukuzo_core::error::report(&error).contains("at block 4095"), "{error}");
         }
         if case == "deleted" {
             // reason: the range form keeps the authenticated deletion as a row without a value.
-            let sql = format!(
-                "SELECT block, value FROM storage('Visible', 'Value', X'{}', 4093, 4095) ORDER BY block",
-                hex::encode(identity)
-            );
-            let rows = tests::rows(&mut session, &sql).await;
-            assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4093, 4094]);
+            let rows = tests::rows(&mut session,
+                "SELECT block, hashed, value FROM table_changes('Visible.Value', 4094, 4095) ORDER BY block",
+            ).await;
+            assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
             assert_eq!(rows.column(1).null_count(), 1);
-            assert!(rows.column(1).is_null(1));
+            assert_eq!(rows.column(2).null_count(), 1);
         }
     }
 }
@@ -739,7 +1117,6 @@ async fn recursive_values_read_as_their_bytes_at_each_block() {
 #[tokio::test]
 async fn blocks_after_the_head_refuse_points_and_ranges() {
     let code = code(vec![pallet("Visible", meta_type::<u32>())]);
-    let identity = Code::new(&code, &tests::executor()).unwrap().metadata().unwrap().identity();
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     let states = [11_u32, 12, 13].map(|value| {
         BTreeMap::from([(CODE.to_vec(), code.clone()), (key.to_vec(), value.encode())])
@@ -747,26 +1124,17 @@ async fn blocks_after_the_head_refuse_points_and_ranges() {
     let (_directory, store, _, _document) =
         closed(states.into(), Default::default(), None, true, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
-    let row = tests::rows(
-        &mut session,
-        "SELECT block, value FROM entry_at('\"Visible\".\"Value\"', 4093)",
-    )
-    .await;
+    let row =
+        tests::rows(&mut session, "SELECT value FROM \"Visible\".\"Value\" VERSION AS OF 4093")
+            .await;
     assert_eq!(row.num_rows(), 1);
-    assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), 4093);
-    assert_eq!(row.column(1).as_primitive::<UInt32Type>().value(0), 11);
+    assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), 11);
     for (sql, message) in [
         (
-            "SELECT * FROM entry_at('\"Visible\".\"Value\"', 4096)".to_owned(),
-            "no history is kept at block 4096",
+            "SELECT * FROM \"Visible\".\"Value\" VERSION AS OF 4096".to_owned(),
+            "requested block 4096 above session block 4095",
         ),
-        (
-            format!(
-                "SELECT * FROM storage('Visible', 'Value', X'{}', 4096, 4096)",
-                hex::encode(identity)
-            ),
-            "4096",
-        ),
+        ("SELECT * FROM table_changes('Visible.Value', 4096, 4096)".to_owned(), "4096"),
     ] {
         let error =
             session.prepare(&sql, ParamValues::List(Vec::new()), false).await.map(|(plan, _)| plan);
@@ -803,8 +1171,6 @@ async fn empty_declared_entry_is_absent() {
         error: None,
         index: 8,
     }]);
-    let metadata = Code::new(&code, &tests::executor()).unwrap().metadata().unwrap();
-    let identity = metadata.identity();
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Empty");
     let entry =
         shukuzo_core::merkle::Entry::Main(shukuzo_core::merkle::Entry::of(&prefix).into_owned());
@@ -832,12 +1198,8 @@ async fn empty_declared_entry_is_absent() {
     }
     for sql in [
         r#"SELECT * FROM "Visible"."Empty""#.to_owned(),
-        r#"SELECT * FROM entry_at('"Visible"."Empty"', 4094)"#.to_owned(),
-        r#"SELECT * FROM "Visible"."Empty_history""#.to_owned(),
-        format!(
-            "SELECT * FROM storage('Visible', 'Empty', X'{}', 4093, 4095)",
-            hex::encode(identity)
-        ),
+        r#"SELECT * FROM "Visible"."Empty" VERSION AS OF 4094"#.to_owned(),
+        "SELECT * FROM table_changes('Visible.Empty', 4094, 4095)".to_owned(),
     ] {
         for suffix in ["", " LIMIT 0"] {
             let rows = tests::rows(&mut session, &format!("{sql}{suffix}")).await;
@@ -853,8 +1215,6 @@ async fn empty_declared_entry_is_absent() {
 #[tokio::test]
 async fn schema_bindings_use_parameters() {
     let code = code(vec![pallet("Visible", meta_type::<u32>())]);
-    let metadata = Code::new(&code, &tests::executor()).unwrap().metadata().unwrap();
-    let identity = metadata.identity();
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     let states = (10..13_u32)
         .map(|value| {
@@ -865,12 +1225,12 @@ async fn schema_bindings_use_parameters() {
         closed(states, Default::default(), None, true, &[], &[]);
     let session = tests::session(&store, 64 << 20).await;
     let parameters: ParamValues = vec![ScalarValue::UInt32(Some(2))].into();
-    let sql = r#"WITH selected AS (SELECT value FROM entry_at('"Visible"."Value"', 4093 + 2)), again AS (SELECT value FROM selected) SELECT a.value FROM again a JOIN entry_at('"Visible"."Value"', 4093) b ON a.value = b.value + $1"#;
+    let sql = r#"WITH selected AS (SELECT value FROM Visible.Value VERSION AS OF 4095), again AS (SELECT value FROM selected) SELECT a.value FROM again a JOIN "Visible"."Value" VERSION AS OF 4093 b ON a.value = b.value + $1"#;
     let first =
         session.prepare(sql, parameters.clone(), false).await.map(|(plan, _)| plan).unwrap();
     let second = session
         .prepare(
-            r#"SELECT value FROM entry_at('"Visible"."Value"', 4094) WHERE value = $expected"#,
+            r#"SELECT value FROM "Visible"."Value" VERSION AS OF 4094 WHERE value = $expected"#,
             ParamValues::Map(std::collections::HashMap::from([(
                 "expected".into(),
                 ScalarValue::UInt32(Some(11)).into(),
@@ -882,8 +1242,9 @@ async fn schema_bindings_use_parameters() {
         .unwrap();
     let repeated = session.prepare(sql, parameters, false).await.map(|(plan, _)| plan).unwrap();
     let historical = session.prepare(
-        &format!("SELECT value FROM storage('Visible', 'Value', {}, 4093, 4093 + 2) WHERE block = $1 + 2", tests::constant(&ScalarValue::Binary(Some(identity.to_vec())))),
-        vec![ScalarValue::UInt32(Some(4093))].into(), false,
+        "SELECT value FROM table_changes(source => $1, block_start => 4094, block_end => 4093 + 2) WHERE block = $2 + 2",
+        vec![ScalarValue::Utf8(Some("Visible.Value".into())), ScalarValue::UInt32(Some(4093))].into(),
+        false,
     ).await.map(|(plan, _)| plan).unwrap();
     for (plan, expected) in [(first, 12), (second, 11), (repeated, 12), (historical, 12)] {
         let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
@@ -896,30 +1257,27 @@ async fn schema_bindings_use_parameters() {
     for (sql, diagnostic) in [
         ("SELECT * FROM generate_series(start := 1, stop := 2)", "Unsupported function argument"),
         (
-            r#"SELECT * FROM entry_at('"Visible"."Value"', n := 4093)"#,
+            "SELECT * FROM table_changes('Visible.Value', block_start := 4093)",
+            "Unsupported function argument",
+        ),
+        ("SELECT * FROM table_changes('Visible.Value', BLOCK_START => 4093)", "unknown argument"),
+        (
+            "SELECT * FROM LATERAL table_changes('Visible.Value', block_start := 4094)",
             "Unsupported function argument",
         ),
         (
-            r#"SELECT * FROM entry_at('"Visible"."Value"', N => 4093)"#,
-            "Unsupported function argument",
+            "SELECT * FROM table_changes('Visible.Value', 4094, block_start => 4095)",
+            "repeated argument",
         ),
+        ("SELECT * FROM Visible.table_changes(4094)", "must use a bare name"),
+        ("SELECT * FROM table_changes()", "invalid arguments"),
+        ("SELECT * FROM Visible.Value VERSION AS OF -1", "Expected: a value"),
+        ("SELECT * FROM Visible.Value VERSION AS OF value", "Expected: a concrete value"),
         (
-            r#"SELECT * FROM LATERAL entry_at('"Visible"."Value"', "n" := 4093)"#,
-            "Unsupported function argument",
+            "SELECT * FROM table_changes('Visible.Value', 4095, 4094)",
+            "invalid table_changes range 4095..=4094",
         ),
-        (
-            r#"SELECT * FROM entry_at('"Visible"."Value"', 4093, n := 4095)"#,
-            "Unsupported function argument",
-        ),
-        (r#"SELECT * FROM "Visible"."Value_at"(4093)"#, "must use a bare name"),
-        (
-            "SELECT * FROM datafusion.public.storage('Visible', 'Value', NULL, 4093, 4095)",
-            "must use a bare name",
-        ),
-        ("SELECT * FROM entry_at()", "invalid arguments"),
-        (r#"SELECT * FROM entry_at('"Visible"."Value"', -1)"#, "nonnegative integer"),
-        (r#"SELECT * FROM entry_at('"Visible"."Value"', value)"#, "bound constants"),
-        ("SELECT * FROM storage('Visible', 'Value', X'00', 4093, 4095)", "metadata identity"),
+        ("SELECT * FROM table_changes('Visible.Value', NULL)", "invalid table_changes range"),
     ] {
         let error = session
             .prepare(sql, ParamValues::List(Vec::new()), false)
@@ -928,28 +1286,32 @@ async fn schema_bindings_use_parameters() {
             .unwrap_err();
         assert!(shukuzo_core::error::report(&error).contains(diagnostic), "{sql}: {error}");
     }
-    for (sql, parameters) in [
+    let sql = r#"SELECT * FROM "Visible"."Value" VERSION AS OF $missing"#;
+    let error = session
+        .prepare(sql, ParamValues::Map(std::collections::HashMap::new()), false)
+        .await
+        .map(|(plan, _)| plan)
+        .unwrap_err();
+    assert!(
+        shukuzo_core::error::report(&error).contains("No value found for placeholder"),
+        "{sql}: {error}"
+    );
+    for (sql, parameters, expected) in [
         (
-            r#"SELECT * FROM entry_at('"Visible"."Value"', $missing)"#,
-            ParamValues::Map(std::collections::HashMap::new()),
-        ),
-        (
-            r#"SELECT * FROM entry_at('"Visible"."Value"', $1)"#,
+            "SELECT value FROM Visible.Value VERSION AS OF $1",
             vec![ScalarValue::UInt32(Some(4093))].into(),
+            10,
         ),
         (
-            "SELECT * FROM storage($1, $2, $3, 4093, 4095)",
-            vec![
-                ScalarValue::Utf8(Some("Visible".into())),
-                ScalarValue::Utf8(Some("Value".into())),
-                ScalarValue::Binary(Some(identity.to_vec())),
-            ]
-            .into(),
+            r#"SELECT value FROM "table_changes"($1, $2, $2)"#,
+            vec![ScalarValue::Utf8(Some("Visible.Value".into())), ScalarValue::UInt32(Some(4094))]
+                .into(),
+            11,
         ),
     ] {
-        let error =
-            session.prepare(sql, parameters, false).await.map(|(plan, _)| plan).unwrap_err();
-        assert!(shukuzo_core::error::report(&error).contains("bound constants"), "{sql}: {error}");
+        let plan = session.prepare(sql, parameters, false).await.map(|(plan, _)| plan).unwrap();
+        let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
+        assert_eq!(rows[0].column(0).as_primitive::<UInt32Type>().values(), &[expected]);
     }
     let plan = session
         .prepare(
@@ -962,6 +1324,72 @@ async fn schema_bindings_use_parameters() {
         .unwrap();
     let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
     assert_eq!(rows[0].column(0).as_string::<i32>().value(0), "native parameter");
+}
+
+#[tokio::test]
+async fn table_arguments_are_bound_before_source_resolution() {
+    let (_directory, store) = super::point_read::stored(4);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        r#"SELECT * FROM GENERATE_SERIES(1, 2) a JOIN "generate_series"(2, 3) b USING (value)"#,
+    )
+    .await;
+    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().values(), &[2]);
+    let sql = "SELECT count(*) FROM STORAGE_DIFF(b => $2, a => $1)";
+    let plan = session
+        .prepare(
+            sql,
+            vec![ScalarValue::UInt32(Some(4094)), ScalarValue::UInt32(Some(4095))].into(),
+            false,
+        )
+        .await
+        .map(|(plan, _)| plan)
+        .unwrap();
+    let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
+    assert_eq!(rows[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 1);
+    for (sql, message) in [
+        (
+            "SELECT * FROM unknown JOIN STORAGE_DIFF(4094, b => $1) ON true",
+            "No value found for placeholder",
+        ),
+        ("SELECT * FROM STORAGE_DIFF(4094, a => 4095)", "repeated argument"),
+        ("SELECT * FROM STORAGE_DIFF(b => 4094)", "missing argument"),
+        ("SELECT * FROM STORAGE_DIFF(c => 4094)", "unknown argument"),
+    ] {
+        let error = session
+            .prepare(sql, ParamValues::List(Vec::new()), false)
+            .await
+            .map(|(plan, _)| plan)
+            .unwrap_err();
+        assert!(shukuzo_core::error::report(&error).contains(message), "{sql}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn unsupported_versions_fail_before_table_resolution() {
+    let (_directory, store) = super::point_read::stored(2);
+    let session = tests::session(&store, 64 << 20).await;
+    for version in [
+        "FOR SYSTEM_TIME AS OF 4093",
+        "AT (TIMESTAMP => '2026-01-01')",
+        "BEFORE (OFFSET => 3)",
+        "TIMESTAMP AS OF now()",
+        "CHANGES (INFORMATION => DEFAULT) AT (TIMESTAMP => '2026-01-01')",
+    ] {
+        let sql = format!("SELECT * FROM unknown, Measure.Map {version}");
+        let error = session
+            .prepare(&sql, ParamValues::List(Vec::new()), false)
+            .await
+            .map(|(plan, _)| plan)
+            .unwrap_err();
+        let expected = if version.starts_with("TIMESTAMP AS OF") {
+            "TIMESTAMP AS OF on Measure.Map requires an RFC 3339 literal"
+        } else {
+            "unsupported table version on Measure.Map"
+        };
+        assert!(shukuzo_core::error::report(&error).contains(expected), "{sql}: {error}");
+    }
 }
 
 #[derive(Clone, Encode, TypeInfo)]
@@ -1033,7 +1461,7 @@ async fn saved_examples_execute() {
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
-        "SELECT key_0, block, value FROM \"Types\".\"Nodes_history\" ORDER BY block, key_0",
+        "SELECT key_0, block, value FROM table_changes('Types.Nodes', 4094, 4095) ORDER BY block, key_0",
     )
     .await;
     let values = tests::opaque(rows.column(2));
@@ -1046,8 +1474,6 @@ async fn saved_examples_execute() {
             ))
             .collect::<Vec<_>>(),
         [
-            (1, 4093, chain(7, 9)),
-            (2, 4093, chain(5, 6)),
             (1, 4094, chain(7, 9)),
             (2, 4094, chain(5, 8)),
             (1, 4095, chain(7, 10)),
@@ -1058,7 +1484,7 @@ async fn saved_examples_execute() {
     let rows =
         tests::rows(&mut session, include_str!("../../../../../docs/types/options.sql")).await;
     let absent = rows.column(1).as_boolean();
-    let tags = rows.column(2).as_primitive::<arrow::datatypes::UInt8Type>();
+    let tags = rows.column(2).as_string_view();
     let none = rows.column(3).as_boolean();
     let some = rows.column(4).as_primitive::<arrow::datatypes::UInt64Type>();
     assert_eq!(
@@ -1073,8 +1499,8 @@ async fn saved_examples_execute() {
             .collect::<Vec<_>>(),
         [
             (4093, true, None, None, None),
-            (4094, false, Some(0), Some(true), None),
-            (4095, false, Some(1), None, Some(u64::MAX)),
+            (4094, false, Some("None"), Some(true), None),
+            (4095, false, Some("Some"), None, Some(u64::MAX)),
         ]
     );
 }
@@ -1092,16 +1518,24 @@ async fn heads_before_the_first_history_point_have_no_typed_relations() {
         let mut session =
             Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
         let storage = session
-            .prepare(
-                r#"SELECT * FROM "Visible"."Value_history""#,
-                ParamValues::List(Vec::new()),
-                false,
-            )
+            .prepare("SELECT * FROM Visible.Value", ParamValues::List(Vec::new()), false)
             .await
             .map(|(plan, _)| plan);
         assert_eq!(storage.is_ok(), typed, "{storage:?}");
-        let extrinsics = tests::rows(&mut session, "SELECT count(*) FROM extrinsics").await;
-        assert_eq!(extrinsics.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 0);
+        let result = session
+            .prepare("SELECT count(*) FROM extrinsics", ParamValues::List(Vec::new()), false)
+            .await;
+        let report = match result {
+            Ok(_) => panic!("bootstrap leaves the preceding bodies unheld"),
+            Err(error) => shukuzo_core::error::report(&error),
+        };
+        assert!(report.contains("block 1") && report.contains("held intervals"), "{report}");
+        if typed {
+            let rows =
+                tests::rows(&mut session, "SELECT count(*) FROM extrinsics WHERE block = 4093")
+                    .await;
+            assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 0);
+        }
     }
 }
 
@@ -1112,7 +1546,8 @@ async fn history_code_sources_start_at_first_history_point() {
     let (_directory, store, _, _document) =
         closed(vec![state; 3], Default::default(), None, true, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
-    let rows = tests::rows(&mut session, r#"SELECT * FROM "Visible"."Value_history""#).await;
+    let rows =
+        tests::rows(&mut session, "SELECT * FROM table_changes('Visible.Value', 4094, 4095)").await;
     assert_eq!(rows.num_rows(), 0);
 }
 
@@ -1252,4 +1687,134 @@ fn attached<T>(message: T) -> Request<T> {
     let mut request = Request::new(message);
     let _ = request.extensions_mut().insert(Arc::new(crate::flight::Connection::new(16 << 20)));
     request
+}
+
+#[tokio::test]
+async fn whole_rows_check_key_arity_even_when_the_last_entry_is_keyless() {
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
+    let keyed = [prefix.as_slice(), &1_u32.encode()].concat();
+    let mut older = pallet("Visible", meta_type::<u16>());
+    older.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
+        hashers: vec![v14::StorageHasher::Identity],
+        key: meta_type::<u32>(),
+        value: meta_type::<u16>(),
+    };
+    let before = code(vec![older]);
+    let after = code(vec![pallet("Visible", meta_type::<u16>())]);
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), before), (keyed.clone(), 7_u16.encode())]),
+        BTreeMap::from([(CODE.to_vec(), after.clone()), (keyed.clone(), 8_u16.encode())]),
+        BTreeMap::from([
+            (CODE.to_vec(), after),
+            (keyed, 8_u16.encode()),
+            (prefix.to_vec(), 9_u16.encode()),
+        ]),
+    ];
+    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let error = session
+        .prepare(
+            "SELECT * FROM table_changes('Visible.Value', 4094, 4095)",
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .err()
+        .expect("the key shape changes");
+    let message = shukuzo_core::error::report(&error);
+    assert!(message.contains("key_0") && message.contains("4095"), "{message}");
+    let rows = tests::rows(
+        &mut session,
+        "SELECT value FROM table_changes('Visible.Value', 4094, 4095) WHERE hashed IS NOT NULL ORDER BY block",
+    ).await;
+    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt16Type>().values(), &[8, 9]);
+}
+
+#[tokio::test]
+async fn aligned_schema_drops_registry_local_type_numbers() {
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let before = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let mut changed = pallet("Visible", meta_type::<u32>());
+    changed.storage.as_mut().unwrap().entries[0].docs.push("different registry");
+    let after = code(vec![changed]);
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), before), (prefix.clone(), 7_u32.encode())]),
+        BTreeMap::from([(CODE.to_vec(), after.clone()), (prefix.clone(), 8_u32.encode())]),
+        BTreeMap::from([(CODE.to_vec(), after), (prefix, 9_u32.encode())]),
+    ];
+    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let point = tests::rows(&mut session, "SELECT value FROM Visible.Value").await;
+    assert!(point.schema().field(0).metadata().contains_key("scale_type"));
+    let range = tests::rows(
+        &mut session,
+        "SELECT value FROM table_changes('Visible.Value', 4094, 4095) ORDER BY block",
+    )
+    .await;
+    assert_eq!(range.column(0).as_primitive::<UInt32Type>().values(), &[8, 9]);
+    assert!(!range.schema().field(0).metadata().contains_key("scale_type"));
+}
+
+#[tokio::test]
+async fn a_missing_runtime_leaves_an_old_prefix_owner_uncertain() {
+    let old = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let new = frame_decode::storage::encode_storage_key_prefix("Moved", "Value").to_vec();
+    let before = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let mut moved = pallet("Visible", meta_type::<bool>());
+    moved.storage.as_mut().unwrap().prefix = "Moved";
+    let after = code(vec![moved]);
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), before.clone()), (old.clone(), 7_u32.encode())]),
+        BTreeMap::from([(old.clone(), 8_u32.encode())]),
+        BTreeMap::from([(CODE.to_vec(), after.clone()), (old, 8_u32.encode())]),
+        BTreeMap::from([(CODE.to_vec(), after), (new, true.encode())]),
+    ];
+    let (_directory, store, _, _) = tests::bootstrapped(
+        before,
+        states,
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        &tests::Setup { format: None, equal: false, snapshots: &[], aliases: &[], close: false },
+    );
+    let session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT value FROM table_changes('Visible.Value', 4096, 4096)";
+    let error = session
+        .prepare(sql, ParamValues::List(Vec::new()), false)
+        .await
+        .err()
+        .expect("the owner before the move cannot be determined");
+    let message = shukuzo_core::error::report(&error);
+    for expected in ["Visible.Value", "4095", "last owner"] {
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn an_unused_positional_member_does_not_participate_in_alignment() {
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let before = code(vec![pallet("Visible", meta_type::<(u16, u16)>())]);
+    let after = code(vec![pallet("Visible", meta_type::<(u32, bool)>())]);
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), before), (prefix.clone(), (7_u16, 1_u16).encode())]),
+        BTreeMap::from([(CODE.to_vec(), after.clone()), (prefix.clone(), (8_u16, 2_u16).encode())]),
+        BTreeMap::from([(CODE.to_vec(), after), (prefix, (70_000_u32, true).encode())]),
+    ];
+    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT value._0 FROM table_changes('Visible.Value', 4094, 4095) ORDER BY block",
+    )
+    .await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[8, 70_000]);
+    let error = session
+        .prepare(
+            "SELECT value FROM table_changes('Visible.Value', 4094, 4095)",
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .err()
+        .expect("the whole tuple requires its incompatible member");
+    let message = shukuzo_core::error::report(&error);
+    assert!(message.contains("_1") && message.contains("4095"), "{message}");
 }

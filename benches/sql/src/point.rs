@@ -41,10 +41,10 @@ pub(crate) fn run() {
     };
     bench("answer SELECT 1", 50, || answer("SELECT 1"));
     for (tier, block) in [("head", last), ("open", open), ("closed", closed), ("oldest", oldest)] {
-        let number = format!(r#"SELECT value FROM entry_at('"System"."Number"', {block})"#);
+        let number = format!(r#"SELECT value FROM "System"."Number" VERSION AS OF {block}"#);
         bench(&format!("answer Number {tier}"), 50, || answer(&number));
         let account = format!(
-            r#"SELECT value FROM entry_at('"System"."Account"', {block}, named_struct('key_0', X'{account}'))"#
+            r#"SELECT value FROM System.Account VERSION AS OF {block} WHERE key_0 = X'{account}'"#
         );
         bench(&format!("answer Account {tier}"), 50, || answer(&account));
     }

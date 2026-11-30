@@ -1,23 +1,31 @@
 use crate::decode::program::{CompileError, Program};
 use crate::decode::{DecodeError, Depth};
 use crate::error::ErrorKind;
+use crate::memory::{Budget, Charge, MemoryError};
 use crate::scale::MAX_DEPTH;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use core::{error, fmt};
 use frame_decode::storage::{StorageHasher, StorageInfo};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
+use parking_lot::Mutex;
 use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use scale_bits::scale::format::Format;
 use scale_info::form::PortableForm;
 use scale_info::{PortableRegistry, Type, TypeDef, TypeDefPrimitive};
 use scale_type_resolver::portable_registry;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync;
 use std::sync::Arc;
 
+/// Aligned logical values and deterministic keys of portable declarations.
+pub mod alignment;
+
 /// Arrow field metadata key for a portable type's path.
 pub(crate) const TYPE_PATH: &str = "scale_path";
+
+/// Field metadata identifying a value decoded from an `AccountId32` declaration.
+pub const ACCOUNT: &str = "shukuzo.account";
 
 /// Reasons runtime metadata gives no schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,17 +201,6 @@ enum Place {
     Member,
     /// A root of the schema.
     Root,
-    /// The element of a sequence that is a root, with the nested Option depth of its declaration.
-    Element,
-}
-
-/// Which roots `Schema::selected` expects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Selection {
-    /// Every root is a column.
-    Columns,
-    /// The last root is a storage value, whose top-level sequence becomes element rows.
-    Storage,
 }
 
 /// How `Schema::new` maps one accepted portable type to Arrow and back to SCALE.
@@ -258,10 +255,11 @@ pub struct Schema {
     /// The call enum and the event enum, where the metadata declares them.
     outer: [Option<u32>; 2],
     mappings: Arc<[Slot<Mapping, SchemaError>]>,
+    local: Option<Arc<LocalMappings>>,
     /// Whether each type belongs to a recursive group: its values are opaque.
     recursive: Arc<[bool]>,
     columns: Vec<(u32, FieldRef)>,
-    programs: Arc<[Slot<Program, CompileError>]>,
+    programs: Arc<Programs>,
 }
 
 /// A storage declaration that [`Schema::storage`] selected.
@@ -271,8 +269,6 @@ pub struct SelectedStorage {
     pub schema: Schema,
     /// The declaration's key hashers, in key order.
     pub hashers: Vec<StorageHasher>,
-    /// The depth of sequence newtypes around a value that is expanded into element rows.
-    pub sequence: Option<usize>,
 }
 
 impl Schema {
@@ -327,9 +323,10 @@ impl Schema {
             identity: *identity,
             outer,
             mappings,
+            local: None,
             recursive: Arc::from(recursive),
             columns: Vec::new(),
-            programs: Arc::default(),
+            programs: Arc::new(Programs::new(0, None)),
         }
         .select(roots)
     }
@@ -337,14 +334,6 @@ impl Schema {
     /// Select roots while sharing the runtime's derived portable mappings and recursive groups.
     /// Only declarations reachable from these roots are validated.
     pub fn select(&self, roots: &[(&str, u32)]) -> Result<Self, SchemaError> {
-        self.selected(roots, Selection::Columns).map(|(schema, _)| schema)
-    }
-
-    fn selected(
-        &self,
-        roots: &[(&str, u32)],
-        selection: Selection,
-    ) -> Result<(Self, Option<usize>), SchemaError> {
         let mut names = BTreeSet::new();
         for (index, &(name, _)) in roots.iter().enumerate() {
             if !names.insert(name) {
@@ -352,66 +341,29 @@ impl Schema {
             }
         }
         let registry = self.registry();
-        for (id, ty) in reachable(registry, roots)? {
+        let reached = reachable(registry, roots)?;
+        for (id, ty) in reached {
             let slot =
                 self.mappings.get(as_index(id)).expect("a reachable type is in the registry");
             let _ = slot.filled(|| mapping(registry, &self.recursive, self.outer, id, ty))?;
         }
-        let types = Types { registry, recursive: &self.recursive, mappings: &self.mappings };
+        let types = Types { schema: self, registry };
         let mut columns = Vec::new();
-        let mut sequence = None;
-        for (index, &(name, root)) in roots.iter().enumerate() {
-            let tail = if selection == Selection::Storage && index + 1 == roots.len() {
-                self.sequence_root(root)?
-            } else {
-                None
-            };
-            let (id, construction_depth, place) = match tail {
-                Some((target, depth)) => {
-                    sequence = Some(depth);
-                    (target, depth + 2, Place::Element)
-                }
-                None => (root, 1, Place::Root),
-            };
-            let mut depth = COLUMN;
-            for _ in 0..construction_depth {
-                depth = deeper(id, depth)?;
-            }
-            columns.push((id, Arc::new(types.projected(id, name, place, depth)?)));
+        for &(name, id) in roots {
+            let depth = deeper(id, COLUMN)?;
+            columns.push((id, Arc::new(types.projected(id, name, Place::Root, depth)?)));
         }
-        let programs = slots(columns.len());
-        Ok((
-            Self {
-                metadata: Arc::clone(&self.metadata),
-                identity: self.identity,
-                outer: self.outer,
-                mappings: Arc::clone(&self.mappings),
-                recursive: Arc::clone(&self.recursive),
-                columns,
-                programs,
-            },
-            sequence,
-        ))
-    }
-
-    /// The element type of the sequence that `id` reaches through newtypes, with the number of
-    /// newtypes passed; none where it reaches another type or a recursive one.
-    fn sequence_root(&self, id: u32) -> Result<Option<(u32, usize)>, SchemaError> {
-        let mut depth = 0;
-        let mut budget = COLUMN;
-        let mut item = id;
-        loop {
-            budget = deeper(item, budget)?;
-            if self.recursive(item) {
-                return Ok(None);
-            }
-            if let Mapping::List { element: target, length: None } = self.mapping(item) {
-                return Ok(Some((*target, depth)));
-            }
-            let Mapping::Newtype(target) = self.mapping(item) else { return Ok(None) };
-            item = *target;
-            depth += 1;
-        }
+        let programs = Arc::new(Programs::new(columns.len(), None));
+        Ok(Self {
+            metadata: Arc::clone(&self.metadata),
+            identity: self.identity,
+            outer: self.outer,
+            mappings: Arc::clone(&self.mappings),
+            local: self.local.clone(),
+            recursive: Arc::clone(&self.recursive),
+            columns,
+            programs,
+        })
     }
 
     /// Whether another clone or root selection shares this runtime's dense mapping owner.
@@ -426,13 +378,15 @@ impl Schema {
         registry(&self.metadata.1).expect("accepted metadata has a portable registry")
     }
 
+    pub(crate) fn wide_limbs(&self, id: u32) -> Option<u32> {
+        let registry = self.registry();
+        unsigned_256(registry, registry.resolve(id)?)
+    }
+
     pub(crate) fn mapping(&self, id: u32) -> &Mapping {
         // reason: Schema::new maps every root and every type it reaches, and decoding and
         // encoding visit no other.
-        self.mappings
-            .get(as_index(id))
-            .and_then(Slot::get)
-            .expect("every reached portable type is mapped")
+        self.mapped(id).expect("every reached portable type is mapped")
     }
 
     /// Each root's portable type and Arrow field, in root order.
@@ -446,27 +400,179 @@ impl Schema {
         Ok(root)
     }
 
+    fn mapped(&self, id: u32) -> Option<&Mapping> {
+        let mut local = self.local.as_deref();
+        while let Some(layer) = local {
+            if let Some(mapping) = layer.entries.get(&id) {
+                return Some(mapping);
+            }
+            local = layer.parent.as_deref();
+        }
+        self.mappings.get(as_index(id)).and_then(Slot::get)
+    }
+
+    /// Selects one root under the supplied budget. Its fields and cold programs belong to this
+    /// selection. Mappings warmed in the source are shared. Missing mappings belong to the
+    /// selection, leaving the source's shared memo alone.
+    pub fn select_charged(
+        &self,
+        name: &str,
+        id: u32,
+        charge: &mut Charge,
+    ) -> Result<Self, alignment::AlignmentError> {
+        use alignment::AlignmentError;
+
+        let registry = self.registry();
+        let mut workspace = charge.split(0);
+        workspace.grow(reachability_bytes(registry)?)?;
+        let reachable = reachable(registry, &[(name, id)])?;
+
+        let mut local_charge = charge.split(0);
+        let mut entries = BTreeMap::new();
+        for (reached_id, ty) in reachable {
+            if self.mapped(reached_id).is_some() {
+                continue;
+            }
+            let mut build = charge.split(0);
+            build.grow(mapping_build_bytes(ty)?)?;
+            let mapped = mapping(registry, &self.recursive, self.outer, reached_id, ty)?;
+            // Each entry needs index storage and, on a split, room alongside its previous node.
+            let node = 12 * (size_of::<(u32, Mapping)>() + 2 * size_of::<usize>());
+            local_charge.grow(if entries.is_empty() { node } else { node / 3 })?;
+            let retained = mapping_owned_bytes(&mapped);
+            if retained > build.bytes() {
+                return Err(AlignmentError::Memory(MemoryError::Overflow));
+            }
+            local_charge.absorb(build.split(retained));
+            let _ = entries.insert(reached_id, mapped);
+        }
+        drop(workspace);
+        let local = if entries.is_empty() {
+            self.local.clone()
+        } else {
+            local_charge.grow(size_of::<LocalMappings>() + 2 * size_of::<usize>())?;
+            Some(Arc::new(LocalMappings {
+                entries,
+                parent: self.local.clone(),
+                _allocation: local_charge,
+            }))
+        };
+
+        let mut projected = charge.split(0);
+        let mut schema = self.mapped_root(id, None, &mut projected, None)?;
+        schema.local = local;
+        let depth = deeper(id, COLUMN)?;
+        let types = Types { schema: &schema, registry };
+        let mut build = charge.split(0);
+        build.grow(types.projected_bytes(id, name, Place::Root, depth)?)?;
+        let field = Arc::new(types.projected(id, name, Place::Root, depth)?);
+        let retained = field
+            .size()
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(size_of::<Charge>() + 2 * size_of::<usize>()))
+            .ok_or(MemoryError::Overflow)?;
+        if retained > build.bytes() {
+            return Err(AlignmentError::Memory(MemoryError::Overflow));
+        }
+        schema.columns.push((id, field));
+        let programs = Arc::get_mut(&mut schema.programs).expect("a new root owns its slots");
+        programs.projection = Some(Arc::new(build.split(retained)));
+        programs.allocation = projected;
+        Ok(schema)
+    }
+
     pub(crate) fn program(&self, column: usize) -> Result<&Program, DecodeError> {
         let root = self.column(column)?;
-        let slot = self.programs.get(column).expect("every column has a program slot");
-        slot.filled(|| Program::build(self, root, Arc::clone(&root.1), &BTreeSet::new()))
+        let slot = self.programs.slots.get(column).expect("every column has a program slot");
+        if let Some(program) = slot.value.get() {
+            return program.as_ref().map_err(|error| error.decode());
+        }
+        let fill_guard = self.programs.fill.lock();
+        if let Some(program) = slot.value.get() {
+            return program.as_ref().map_err(|error| error.decode());
+        }
+        let mut allocation = match self.programs.budget() {
+            Some(budget) => budget.charge(0).map_err(DecodeError::Memory)?,
+            None => Charge::default(),
+        };
+        if allocation.budget().is_some() {
+            Program::reserve_build(self, &root.1, &mut allocation)?;
+        }
+        let program = slot.filled(|| {
+            Program::build(self, root, Arc::clone(&root.1), &BTreeSet::new())
+                .map(|program| program.own_build(allocation))
+        });
+        drop(fill_guard);
+        program.map_err(CompileError::decode)
+    }
+
+    /// Reuses warm programs. An operation with a budget may compile a private program from a
+    /// cold legacy schema. A budget owned by the schema is used for all fills of its memo.
+    pub(crate) fn charged_program(
+        &self,
+        column: usize,
+        charge: &mut Charge,
+    ) -> Result<Program, DecodeError> {
+        if self.programs.budget().is_some() || charge.budget().is_none() {
+            return self.program(column).cloned();
+        }
+        let root = self.column(column)?;
+        let slot = self.programs.slots.get(column).expect("every column has a program slot");
+        if let Some(program) = slot.value.get() {
+            return program.clone().map_err(CompileError::decode);
+        }
+        let mut allocation = charge.split(0);
+        Program::reserve_build(self, &root.1, &mut allocation)?;
+        Program::build(self, root, Arc::clone(&root.1), &BTreeSet::new())
+            .map(|program| program.own_build(allocation))
             .map_err(CompileError::decode)
     }
 
-    /// Selects one storage declaration, with its ordered hashers and top-level sequence shape.
-    /// Sequence newtypes count toward compatibility; only a direct List through newtypes is
-    /// expanded into element rows. No intermediate value-list Arrow field is constructed.
+    pub(crate) fn program_fields(&self) -> Option<&Arc<Charge>> {
+        self.programs.projection.as_ref()
+    }
+
+    /// One root whose mappings and Arrow field have already been accepted by this schema.
+    fn mapped_root(
+        &self,
+        id: u32,
+        field: Option<&FieldRef>,
+        charge: &mut Charge,
+        projection: Option<Arc<Charge>>,
+    ) -> Result<Self, MemoryError> {
+        let arc_header = 2 * size_of::<usize>();
+        charge.grow(
+            size_of::<(u32, FieldRef)>()
+                + size_of::<Programs>()
+                + 2 * arc_header
+                + size_of::<Slot<Program, CompileError>>(),
+        )?;
+        let mut columns = Vec::with_capacity(1);
+        if let Some(field) = field {
+            columns.push((id, Arc::clone(field)));
+        }
+        Ok(Self {
+            metadata: Arc::clone(&self.metadata),
+            identity: self.identity,
+            outer: self.outer,
+            mappings: Arc::clone(&self.mappings),
+            local: self.local.clone(),
+            recursive: Arc::clone(&self.recursive),
+            columns,
+            programs: Arc::new(Programs::new(1, projection)),
+        })
+    }
+
+    /// Selects one storage declaration with its ordered hashers and whole value.
     pub fn storage(self, info: &StorageInfo<'_, u32>) -> Result<SelectedStorage, SchemaError> {
         let names: Vec<String> = (0..info.keys.len()).map(|index| format!("key_{index}")).collect();
-        // reason: `names` holds one name for each key.
+        // reason: names hold one name for each key.
         let mut roots: Vec<(&str, u32)> =
             info.keys.iter().zip(&names).map(|(key, name)| (name.as_str(), key.key_id)).collect();
         roots.push(("value", info.value_id));
-        let (schema, sequence) = self.selected(&roots, Selection::Storage)?;
         Ok(SelectedStorage {
-            schema,
+            schema: self.select(&roots)?,
             hashers: info.keys.iter().map(|key| key.hasher).collect(),
-            sequence,
         })
     }
 
@@ -557,6 +663,14 @@ impl Schema {
             .iter()
             .find(|(_, variant, _)| variant == name)
             .map(|(_, _, members)| members.as_slice())
+    }
+
+    /// Whether all payload members of this declared arm have names.
+    pub fn variant_is_named(&self, column: usize, name: &str) -> Option<bool> {
+        let (id, _) = self.columns.get(column)?;
+        let arms = variants(self.registry(), *id)?;
+        let arm = arms.iter().find(|variant| variant.name == name)?;
+        Some(arm.fields.iter().all(|member| member.name.is_some()))
     }
 
     /// Whether every pair in `pending`, this schema's type and `other`'s, maps and reconstructs
@@ -666,6 +780,115 @@ fn reachable<'registry>(
         }
     }
     Ok(found)
+}
+
+/// A visited bit and the growth of the work queue per type, plus one type's child vector.
+fn reachability_bytes(registry: &PortableRegistry) -> Result<usize, MemoryError> {
+    let mut widest = 4;
+    for portable in &registry.types {
+        let width = match &portable.ty.type_def {
+            TypeDef::Composite(record) => record.fields.len(),
+            TypeDef::Tuple(tuple) => tuple.fields.len(),
+            TypeDef::Variant(declaration) => {
+                let mut width = 0_usize;
+                for arm in &declaration.variants {
+                    width = width.checked_add(arm.fields.len()).ok_or(MemoryError::Overflow)?;
+                }
+                width
+            }
+            TypeDef::Array(_) | TypeDef::Sequence(_) | TypeDef::Compact(_) => 1,
+            TypeDef::Primitive(_) | TypeDef::BitSequence(_) => 0,
+        };
+        widest = widest.max(width);
+    }
+    let queue = registry
+        .types
+        .len()
+        .checked_mul(1 + 3 * size_of::<(u32, &Type<PortableForm>)>())
+        .ok_or(MemoryError::Overflow)?;
+    queue
+        .checked_add(widest.checked_mul(3 * size_of::<u32>()).ok_or(MemoryError::Overflow)?)
+        .ok_or(MemoryError::Overflow)
+}
+
+/// Each field and arm may grow a vector and a name-validation tree at once.
+const MAPPING_MEMBER_GROWTH: usize = 8 * size_of::<(String, u32)>();
+const MAPPING_ARM_GROWTH: usize = 8 * size_of::<(u8, String, Members)>();
+
+fn mapping_members_bytes(
+    members: &[scale_info::Field<PortableForm>],
+) -> Result<usize, MemoryError> {
+    // Each member can allocate its name and entries in both the mapping and duplicate-name set.
+    let entry = MAPPING_MEMBER_GROWTH;
+    let mut bytes = 0_usize;
+    for member in members {
+        let name = member.name.as_ref().map(String::len).unwrap_or(0).max(24);
+        bytes = bytes.checked_add(entry + name).ok_or(MemoryError::Overflow)?;
+    }
+    Ok(bytes)
+}
+
+fn mapping_build_bytes(ty: &Type<PortableForm>) -> Result<usize, MemoryError> {
+    let mut bytes = 1024_usize;
+    match &ty.type_def {
+        TypeDef::Composite(record) => {
+            bytes = bytes
+                .checked_add(mapping_members_bytes(&record.fields)?)
+                .ok_or(MemoryError::Overflow)?;
+        }
+        TypeDef::Tuple(tuple) => {
+            let entry = MAPPING_MEMBER_GROWTH + 24;
+            let slots = tuple.fields.len().checked_mul(entry).ok_or(MemoryError::Overflow)?;
+            bytes = bytes.checked_add(slots).ok_or(MemoryError::Overflow)?;
+        }
+        TypeDef::Variant(declaration) => {
+            for arm in &declaration.variants {
+                let names = mapping_members_bytes(&arm.fields)?;
+                bytes = bytes
+                    .checked_add(MAPPING_ARM_GROWTH)
+                    .and_then(|sum| sum.checked_add(arm.name.len()))
+                    .and_then(|sum| sum.checked_add(names))
+                    .ok_or(MemoryError::Overflow)?;
+            }
+        }
+        TypeDef::Array(_)
+        | TypeDef::Sequence(_)
+        | TypeDef::Compact(_)
+        | TypeDef::Primitive(_)
+        | TypeDef::BitSequence(_) => {}
+    }
+    Ok(bytes)
+}
+
+fn members_owned_bytes(members: &Members) -> usize {
+    members.capacity() * size_of::<(String, u32)>()
+        + members.iter().map(|(name, _)| name.capacity()).sum::<usize>()
+}
+
+fn mapping_owned_bytes(mapping: &Mapping) -> usize {
+    match mapping {
+        Mapping::Struct(fields) => members_owned_bytes(fields),
+        Mapping::Variant { variants, positions, option: _ } => {
+            size_of_val(positions.as_ref())
+                + variants.capacity() * size_of::<(u8, String, Members)>()
+                + variants
+                    .iter()
+                    .map(|(_, name, fields)| name.capacity() + members_owned_bytes(fields))
+                    .sum::<usize>()
+        }
+        Mapping::Outer { pallets, positions, event: _ } => {
+            size_of_val(positions.as_ref())
+                + pallets.capacity() * size_of::<(u8, String, Option<u32>)>()
+                + pallets.iter().map(|(_, name, _)| name.capacity()).sum::<usize>()
+        }
+        Mapping::Primitive(_)
+        | Mapping::Unit
+        | Mapping::Bits(_)
+        | Mapping::Compact { target: _, unit: _ }
+        | Mapping::Newtype(_)
+        | Mapping::Bytes { element: _, length: _ }
+        | Mapping::List { element: _, length: _ } => 0,
+    }
 }
 
 /// Appends the type `id` to `found` unless `seen` has it.
@@ -832,6 +1055,29 @@ fn wrapped_enum(
     Ok(if matches!(ty.type_def, TypeDef::Variant(_)) { Some(field.ty.id) } else { None })
 }
 
+const WIDE_LIMBS: u32 = 4;
+
+fn unsigned_256(registry: &PortableRegistry, ty: &Type<PortableForm>) -> Option<u32> {
+    if !ty.path.segments.iter().map(String::as_str).eq(["primitive_types", "U256"]) {
+        return None;
+    }
+    let TypeDef::Composite(record) = &ty.type_def else { return None };
+    let [field] = record.fields.as_slice() else { return None };
+    if field.name.is_some() {
+        return None;
+    }
+    let TypeDef::Array(array) = &registry.resolve(field.ty.id)?.type_def else { return None };
+    if array.len == WIDE_LIMBS
+        && registry
+            .resolve(array.type_param.id)
+            .is_some_and(|limb| limb.type_def == TypeDef::Primitive(TypeDefPrimitive::U64))
+    {
+        Some(field.ty.id)
+    } else {
+        None
+    }
+}
+
 fn mapping(
     registry: &PortableRegistry,
     recursive: &[bool],
@@ -841,6 +1087,9 @@ fn mapping(
 ) -> Result<Mapping, SchemaError> {
     if let Some(kind) = outer.iter().position(|outer| *outer == Some(id)) {
         return outer_mapping(registry, outer, kind, id, ty);
+    }
+    if unsigned_256(registry, ty).is_some() {
+        return Ok(Mapping::Primitive(TypeDefPrimitive::U256));
     }
     Ok(match &ty.type_def {
         TypeDef::Primitive(primitive) => Mapping::Primitive(primitive.clone()),
@@ -1007,6 +1256,37 @@ fn deeper(id: u32, depth: Depth) -> Result<Depth, SchemaError> {
     depth.descend().ok_or(SchemaError::NestingTooDeep { ty: id })
 }
 
+/// A selection's cold program fills are serialized so admission failure leaves a vacant slot.
+#[derive(Debug)]
+struct Programs {
+    slots: Arc<[Slot<Program, CompileError>]>,
+    fill: Mutex<()>,
+    projection: Option<Arc<Charge>>,
+    allocation: Charge,
+}
+
+impl Programs {
+    fn new(count: usize, projection: Option<Arc<Charge>>) -> Self {
+        Self {
+            slots: slots(count),
+            fill: Mutex::new(()),
+            projection,
+            allocation: Charge::default(),
+        }
+    }
+
+    fn budget(&self) -> Option<&Arc<Budget>> {
+        self.projection.as_deref()?.budget()
+    }
+}
+
+#[derive(Debug)]
+struct LocalMappings {
+    entries: BTreeMap<u32, Mapping>,
+    parent: Option<Arc<Self>>,
+    _allocation: Charge,
+}
+
 /// A value computed on first use and kept, failure included, for as long as the slot lives: one
 /// caller computes it while the others wait, and the computation is a pure function of the
 /// registry, so a retry would fail the same way.
@@ -1041,9 +1321,8 @@ fn slots<T, E>(count: usize) -> Arc<[Slot<T, E>]> {
 
 /// The accepted declarations Arrow fields derive from.
 struct Types<'registry> {
+    schema: &'registry Schema,
     registry: &'registry PortableRegistry,
-    recursive: &'registry [bool],
-    mappings: &'registry [Slot<Mapping, SchemaError>],
 }
 
 fn bytes_field(name: &str, length: Option<u32>) -> Field {
@@ -1078,6 +1357,69 @@ fn list_field(name: &str, item: FieldRef, length: Option<u32>) -> Field {
 }
 
 impl Types<'_> {
+    /// An Arrow field, its member list and small metadata map, including transient growth.
+    fn projected_bytes(
+        &self,
+        id: u32,
+        name: &str,
+        place: Place,
+        depth: Depth,
+    ) -> Result<usize, alignment::AlignmentError> {
+        const FIELD: usize = 1024 + 4 * size_of::<Field>();
+        let next = deeper(id, depth)?;
+        let Some(ty) = self.registry.resolve(id) else {
+            return Err(alignment::AlignmentError::Schema(absent(id)));
+        };
+        let mut bytes = FIELD + name.len();
+        for part in &ty.path.segments {
+            bytes = bytes.checked_add(2 * (part.len() + 2)).ok_or(MemoryError::Overflow)?;
+        }
+        let children = match self.schema.mapping(id) {
+            _ if self.schema.recursive(id) => 3 * FIELD,
+            Mapping::Compact { target, unit: _ } | Mapping::Newtype(target) => {
+                self.projected_bytes(*target, name, place, next)?
+            }
+            Mapping::Struct(members) => self.projected_members_bytes(members, next)?,
+            Mapping::List { element, length: _ } => {
+                self.projected_bytes(*element, "item", Place::Member, next)?
+            }
+            Mapping::Bits(_) => FIELD,
+            Mapping::Outer { event: _, pallets: _, positions: _ } => 5 * FIELD,
+            Mapping::Variant { option: Some(some), variants: _, positions: _ }
+                if place == Place::Root =>
+            {
+                self.projected_bytes(*some, name, Place::Member, next)?
+            }
+            Mapping::Variant { variants, option: _, positions: _ } => {
+                let arm_depth = deeper(id, deeper(id, next)?)?;
+                let mut arms = 2 * FIELD;
+                for (_, arm_name, members) in variants {
+                    let body = self.projected_members_bytes(members, arm_depth)?;
+                    arms = arms
+                        .checked_add(FIELD + arm_name.len())
+                        .and_then(|sum| sum.checked_add(body))
+                        .ok_or(MemoryError::Overflow)?;
+                }
+                arms
+            }
+            Mapping::Primitive(_) | Mapping::Unit | Mapping::Bytes { element: _, length: _ } => 0,
+        };
+        Ok(bytes.checked_add(children).ok_or(MemoryError::Overflow)?)
+    }
+
+    fn projected_members_bytes(
+        &self,
+        members: &Members,
+        depth: Depth,
+    ) -> Result<usize, alignment::AlignmentError> {
+        let mut bytes = 0_usize;
+        for (name, id) in members {
+            let member = self.projected_bytes(*id, name, Place::Member, depth)?;
+            bytes = bytes.checked_add(member).ok_or(MemoryError::Overflow)?;
+        }
+        Ok(bytes)
+    }
+
     fn path(&self, id: u32) -> Result<String, SchemaError> {
         let Some(ty) = self.registry.resolve(id) else { return Err(absent(id)) };
         Ok(ty.path.segments.join("::"))
@@ -1091,12 +1433,9 @@ impl Types<'_> {
         place: Place,
         depth: Depth,
     ) -> Result<Field, SchemaError> {
-        let Some(mapping) = self.mappings.get(as_index(id)).and_then(Slot::get) else {
-            return Err(absent(id));
-        };
-        let recursive = self.recursive.get(as_index(id)).expect("a mapped type is in the registry");
+        let Some(mapping) = self.schema.mapped(id) else { return Err(absent(id)) };
         let mut output = match mapping {
-            _ if *recursive => {
+            _ if self.schema.recursive(id) => {
                 let _ = deeper(id, depth)?;
                 self.opaque(id, name, None)?
             }
@@ -1131,19 +1470,53 @@ impl Types<'_> {
                 output
             }
             Mapping::Variant { option: Some(some), variants: _, positions: _ }
-                if place != Place::Member =>
+                if place == Place::Root =>
             {
-                let option_depth =
-                    if place == Place::Root { depth } else { deeper(id, deeper(id, depth)?)? };
-                self.member(*some, name, deeper(*some, option_depth)?)?.with_nullable(true)
+                self.member(*some, name, deeper(*some, depth)?)?.with_nullable(true)
             }
             Mapping::Variant { variants, option: _, positions: _ } => {
                 self.tagged_variants(id, name, variants, depth)?
             }
         };
         output.set_nullable(place == Place::Member || output.is_nullable());
+        self.projected_metadata(id, mapping, output)
+    }
+
+    fn projected_metadata(
+        &self,
+        id: u32,
+        mapping: &Mapping,
+        mut output: Field,
+    ) -> Result<Field, SchemaError> {
         let _ = output.metadata_mut().insert(String::from("scale_type"), format!("{id}"));
-        let _ = output.metadata_mut().insert(String::from(TYPE_PATH), self.path(id)?);
+        let path = self.path(id)?;
+        if path == "sp_core::crypto::AccountId32"
+            && let Mapping::Newtype(target) = mapping
+            && matches!(
+                self.schema.mapping(*target),
+                Mapping::Bytes { element: _, length: Some(32) }
+            )
+            && self.registry.resolve(id).is_some_and(|ty| ty.type_params.is_empty())
+        {
+            let _ = output.metadata_mut().insert(String::from(ACCOUNT), String::from("true"));
+        }
+        let fixed = path.starts_with("substrate_fixed::");
+        let _ = output.metadata_mut().insert(String::from(TYPE_PATH), path);
+        if fixed
+            && let Some(ty) = self.registry.resolve(id)
+            && let Some(bits) = alignment::fixed_bits(self.registry, ty)
+            && let DataType::Struct(fields) = output.data_type()
+            && let [member] = fields.as_ref()
+        {
+            let mut member = member.as_ref().clone();
+            let metadata = member.metadata_mut();
+            let _ =
+                metadata.insert(String::from("fractional_bits"), format!("{}", bits.fractional));
+            let _ = metadata
+                .insert(String::from("width"), format!("{}", u16::from(bits.number.bytes) * 8));
+            let _ = metadata.insert(String::from("signed"), format!("{}", bits.number.signed));
+            output = output.with_data_type(DataType::Struct(Fields::from(vec![member])));
+        }
         Ok(output)
     }
 

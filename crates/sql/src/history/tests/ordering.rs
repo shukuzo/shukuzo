@@ -32,7 +32,7 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
     let input = |blocks| history::Input {
         typed: None,
         read: history::Read::File {
-            view: history::FileView { history: Arc::clone(&captured), index: None },
+            view: Arc::clone(&captured),
             kind: Storage::Changes(entry.clone()),
             blocks,
             _allocation: None,
@@ -45,10 +45,11 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         SortOptions { descending: true, nulls_first: false },
     )];
     let ordered = history::HistoryTable {
+        outcomes: None,
         inputs: vec![input(4093..=4094), input(4095..=4095)],
-        index: None,
         schema: Arc::clone(&schema),
         selection: None,
+        block_shares: 0,
         pool: Arc::clone(&session.state().runtime_env().memory_pool),
     };
     let plan = ordered.scan(session.state(), None, &[], None).await.unwrap();
@@ -61,10 +62,11 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         shukuzo_store::import::Direction::Reverse
     );
     let overlap = history::HistoryTable {
+        outcomes: None,
         inputs: vec![input(4093..=4095), input(4094..=4095)],
-        index: None,
         schema,
         selection: None,
+        block_shares: 0,
         pool: Arc::clone(&session.state().runtime_env().memory_pool),
     };
     let plan = overlap.scan(session.state(), None, &[], None).await.unwrap();

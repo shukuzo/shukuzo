@@ -30,7 +30,7 @@ fn encoded(ty: scale_info::MetaType, values: Vec<Vec<u8>>) -> RecordBatch {
     let storage = Arc::new(
         Storage::new(
             ([1; 32], Arc::new(shukuzo_test_support::runtime::registry_metadata(registry.into()))),
-            StorageInfo {
+            &StorageInfo {
                 keys: Vec::new().into(),
                 value_id,
                 default_value: None,
@@ -477,15 +477,15 @@ fn export_parquet_preserves_accepted_types() {
         .unwrap();
         roundtrip(&RecordBatch::try_from_iter([("value", array)]).unwrap());
     }
-    let duplicate = RecordBatch::try_new(
+    let scalars = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
-            Field::new("same", DataType::Int64, true),
-            Field::new("same", DataType::Utf8, true),
+            Field::new("integer", DataType::Int64, true),
+            Field::new("text", DataType::Utf8, true),
         ])),
         vec![integers, Arc::new(strings)],
     )
     .unwrap();
-    roundtrip(&duplicate);
+    roundtrip(&scalars);
     let zero = RecordBatch::try_new_with_options(
         Arc::new(Schema::empty()),
         Vec::new(),

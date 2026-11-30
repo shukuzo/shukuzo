@@ -90,11 +90,11 @@ fn block_timestamps_are_exact() {
         (TypeDefPrimitive::I128, 5_i128.encode()),
         (TypeDefPrimitive::I256, U256::from(5).encode()),
     ] {
-        assert_eq!(timestamp(&primitive, Payload::Plain, &bytes, 7).unwrap(), 5_000);
+        assert_eq!(timestamp(&primitive, Payload::Plain, &bytes, 7).unwrap(), 5);
         assert!(refused(timestamp(&primitive, Payload::Hashed, &bytes, 7), 7));
         assert!(matches!(
             timestamp(&primitive, Payload::Plain, &bytes[..bytes.len() - 1], 7),
-            Err(error @ SqlError::MalformedTimestamp(_)) if error.kind() == ErrorKind::Source
+            Err(error @ SqlError::MalformedTimestamp { block: 7, error: _ }) if error.kind() == ErrorKind::Source
         ));
         let mut trailing = bytes;
         trailing.push(0);
@@ -110,7 +110,6 @@ fn block_timestamps_are_exact() {
         (TypeDefPrimitive::I64, (-1_i64).encode()),
         (TypeDefPrimitive::I128, (-1_i128).encode()),
         (TypeDefPrimitive::I256, U256::MAX.encode()),
-        (TypeDefPrimitive::I64, i64::MAX.encode()),
         (TypeDefPrimitive::I128, i128::MAX.encode()),
         (TypeDefPrimitive::Bool, true.encode()),
         (TypeDefPrimitive::Str, "5".encode()),
@@ -118,10 +117,10 @@ fn block_timestamps_are_exact() {
     ] {
         assert!(refused(timestamp(&primitive, Payload::Plain, &bytes, 9), 9));
     }
-    let maximum = i64::MAX / 1_000;
+    let maximum = i64::MAX;
     assert_eq!(
         timestamp(&TypeDefPrimitive::U64, Payload::Plain, &(maximum as u64).encode(), 0).unwrap(),
-        maximum * 1_000
+        maximum
     );
     assert!(refused(
         timestamp(&TypeDefPrimitive::U64, Payload::Plain, &(maximum as u64 + 1).encode(), 0),
@@ -182,7 +181,7 @@ fn blocks_push_only_exact_number_filters() {
         state: Arc::clone(preparation.source()),
         execution: Some(Arc::clone(preparation.source())),
         columns: BlocksColumn::ALL.to_vec(),
-        schema: crate::block::source_fields(),
+        schema: crate::block::fields(),
         reverse: false,
         limit: None,
     };
@@ -194,7 +193,7 @@ fn blocks_push_only_exact_number_filters() {
             TableProviderFilterPushDown::Unsupported,
         ),
         (col("number").gt(lit(0.5_f64)), TableProviderFilterPushDown::Unsupported),
-        (col("canonical"), TableProviderFilterPushDown::Unsupported),
+        (col("timestamp"), TableProviderFilterPushDown::Unsupported),
     ] {
         assert_eq!(source.supports_filters_pushdown(&[&filter]).unwrap(), [expected], "{filter}");
     }

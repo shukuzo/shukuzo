@@ -2,6 +2,7 @@
 
 use crate::block::Key;
 use crate::file::Kind;
+use crate::import::Direction;
 use crate::import::history::point::Catalogued;
 use crate::store::{Committed, Published};
 use crate::{StoreError, file};
@@ -80,9 +81,9 @@ impl Holding<'_> {
         let published = &self.committed.published;
         let range = number / blocks_per_file;
         let files =
-            crate::import::history::point::sources(&published.ranges, &Entry::Extrinsics, range);
+            crate::import::history::point::sources(&published.catalogue, &Entry::Extrinsics, range);
         let selected =
-            files.iter().rev().find(|file| file.row().1.record().range.blocks().contains(&number));
+            files.rev().find(|file| file.row().1.record().range.blocks().contains(&number));
         if let Some(file) = selected {
             return Ok(Some(either::Either::Left(FiledBody::Changes(file))));
         }
@@ -167,8 +168,7 @@ pub(crate) fn latest<'catalogue>(
     counted();
     let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
     catalogue
-        .range((kind.clone(), 0)..=(kind, block))
-        .next_back()
+        .nearest(&((kind.clone(), 0)..=(kind, block)), Direction::Reverse)
         .map(|(key, held)| Catalogued { key, held })
 }
 
@@ -215,8 +215,7 @@ pub(crate) fn merkle_source(published: &Published, at: u32) -> Option<MerkleSour
     // reason: a merkle file answers only its own blocks, as for single values.
     published
         .catalogue
-        .range((kind.clone(), 0)..=(kind, at))
-        .next_back()
+        .nearest(&((kind.clone(), 0)..=(kind, at)), Direction::Reverse)
         .filter(|(_, record)| *record.record().range.blocks().end() >= at)
         .map(|(_, record)| MerkleSource::File(record))
 }
@@ -256,5 +255,7 @@ pub(crate) fn warp(published: &Published) -> Option<u32> {
 pub(crate) fn history(catalogue: &crate::store::Catalogue, block: u32) -> Option<u32> {
     let code = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
     let start = Kind::Storage(file::Storage::Snapshot(code));
-    catalogue.range((start.clone(), 0)..=(start, block)).next().map(|((_, at), _)| *at)
+    catalogue
+        .nearest(&((start.clone(), 0)..=(start, block)), Direction::Forward)
+        .map(|((_, at), _)| *at)
 }

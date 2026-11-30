@@ -64,14 +64,13 @@ fn v14() -> Vec<Runtime> {
         .collect()
 }
 
-/// `variant` typed by `head`, reading every metadata of `runtimes`.
-fn variant(head: &Schema, runtimes: &[&Runtime]) -> Variant {
+/// `variant` reading every declaration in `runtimes`.
+fn variant(runtimes: &[&Runtime]) -> Variant {
     let schemas: HashMap<_, _> = runtimes
         .iter()
         .map(|runtime| (runtime.schema.identity(), runtime.schema.clone()))
         .collect();
-    Variant::new(
-        Some(head.clone()),
+    let mut variant = Variant::new(
         Arc::new(move |identity| {
             schemas
                 .get(&identity)
@@ -79,7 +78,25 @@ fn variant(head: &Schema, runtimes: &[&Runtime]) -> Variant {
                 .ok_or_else(|| DataFusionError::Plan("unrecorded metadata".into()))
         }),
         Arc::new(UnboundedMemoryPool::default()),
-    )
+    );
+    let runs = runtimes
+        .iter()
+        .enumerate()
+        .map(|(position, runtime)| super::Run {
+            start: u32::try_from(position).unwrap(),
+            spec: u32::try_from(position).unwrap(),
+            schema: runtime.schema.clone(),
+        })
+        .collect();
+    scope(&mut variant, runs);
+    variant
+}
+
+fn scope(variant: &mut Variant, runs: Vec<super::Run>) {
+    variant.scope(
+        vec![super::Input { runs: Arc::from(runs), path: None }],
+        crate::tables::FieldOwners::default(),
+    );
 }
 
 fn invoke(
@@ -135,7 +152,7 @@ fn encoded(schema: &Schema, id: u32, column: &dyn Array, row: usize) -> Vec<u8> 
         let TypeDef::Variant(option) = &ty.type_def else { panic!("prelude option") };
         let value = column.as_struct();
         let tag = value.column_by_name("tag").unwrap();
-        if tag.as_primitive::<arrow::datatypes::UInt8Type>().value(row) == 0 {
+        if tag.as_string::<i32>().value(row) == "None" {
             return vec![0];
         }
         let some = option.variants.iter().find(|variant| variant.name == "Some").unwrap();
@@ -148,7 +165,14 @@ fn encoded(schema: &Schema, id: u32, column: &dyn Array, row: usize) -> Vec<u8> 
         .concat();
     }
     let schema = schema.select(&[("value", id)]).unwrap();
-    shukuzo_core::encode::rows(&schema, 0, column).unwrap().row(row).unwrap()
+    let bytes = shukuzo_core::encode::rows(&schema, 0, column).unwrap_or_else(|error| {
+        panic!(
+            "{error}: expected {:?}, got {:?}",
+            schema.columns()[0].1.data_type(),
+            column.data_type()
+        )
+    });
+    bytes.row(row).unwrap()
 }
 
 /// Holds the opaque value at `row` of `values` to the registry of `schema`: its pallet and name
@@ -245,7 +269,7 @@ fn calls(runtime: &Runtime) -> usize {
         Table::new(Arc::clone(&runtime.metadata), &runtime.schema.identity()).unwrap().unwrap();
     let DataType::Struct(members) = table.field().data_type() else { panic!("extrinsic fields") };
     let (position, field) = members.find("call").unwrap();
-    let variant = variant(&runtime.schema, &[runtime]);
+    let variant = variant(&[runtime]);
     let mut checked = 0;
     for (index, extrinsic) in runtime.extrinsics.iter().enumerate() {
         let at = format!("spec {} extrinsic {index}", runtime.spec);
@@ -330,18 +354,12 @@ fn conformance_finney_calls_and_events_match_their_registry() {
     let frame_metadata::v14::StorageEntryType::Plain(ty) = events.ty else {
         panic!("event vector declaration")
     };
-    let shukuzo_core::schema::SelectedStorage { schema: records, hashers: _, sequence: _ } =
-        runtime
-            .schema
-            .clone()
-            .storage(&frame_decode::storage::StorageInfo {
-                keys: Vec::new().into(),
-                value_id: ty.id,
-                default_value: None,
-                use_old_v9_storage_hashers: false,
-            })
-            .unwrap();
-    let variant = variant(&runtime.schema, &[&runtime]);
+    let TypeDef::Sequence(sequence) = &runtime.schema.registry().resolve(ty.id).unwrap().type_def
+    else {
+        panic!("event vector declaration")
+    };
+    let records = runtime.schema.select(&[("record", sequence.type_param.id)]).unwrap();
+    let variant = variant(&[&runtime]);
     let (mut events, mut calls_checked) = (0, 0);
     for number in [8_870_129, 8_870_204, 8_874_603] {
         let at = format!("block {number}");
@@ -401,7 +419,7 @@ fn variant_is_null_for_null_values_other_variants_and_undeclared_pairs() {
     // Row 0 is the pair; every other row is another variant or null.
     let validity: Vec<bool> = (0..calls.len()).map(|row| row % 2 == 0).collect();
     let values = StructArray::new(fields.clone(), columns.clone(), Some(validity.clone().into()));
-    let variant = variant(&newest.schema, &[oldest, newest]);
+    let variant = variant(&[oldest, newest]);
     let payload = invoke(&variant, field, Arc::new(values), &pallet, &name).unwrap();
     for (row, &valid) in validity.iter().enumerate() {
         let expected =
@@ -472,14 +490,8 @@ fn variant_decodes_a_batch_of_many_metadata_row_by_row() {
                 continue;
             }
             let value: ArrayRef = Arc::new(value);
-            let own = invoke(
-                &variant(&runtime.schema, &[runtime]),
-                &field,
-                Arc::clone(&value),
-                &pallet,
-                &name,
-            )
-            .unwrap();
+            let own =
+                invoke(&variant(&[runtime]), &field, Arc::clone(&value), &pallet, &name).unwrap();
             expected.push(Some(array_value_to_string(&own, 0).unwrap()));
             parts.push(cast(&value, head.data_type()).unwrap());
             expected.push(None);
@@ -493,7 +505,7 @@ fn variant_decodes_a_batch_of_many_metadata_row_by_row() {
     let batch =
         arrow::compute::concat(&parts.iter().map(AsRef::as_ref).collect::<Vec<_>>()).unwrap();
     let all: Vec<_> = runtimes.iter().collect();
-    let variant = variant(&newest.schema, &all);
+    let variant = variant(&all);
     let payload = invoke(&variant, &head, batch, &pallet, &name).unwrap();
     for (row, expected) in expected.iter().enumerate() {
         match expected {
@@ -506,11 +518,9 @@ fn variant_decodes_a_batch_of_many_metadata_row_by_row() {
     assert_eq!(variant.decodes.load(Ordering::Relaxed), identities.len());
 }
 
-/// A payload member whose SCALE type differs from the head's is NULL even where both map to one
-/// Arrow type: a unit and a bool are both Boolean, and an enum whose variant moved to another
-/// index keeps its names and shape. Members of the head's own type keep their values.
+/// A unit and a boolean cannot align even though they share an Arrow datatype.
 #[test]
-fn variant_members_of_another_scale_type_are_null() {
+fn variant_refuses_a_changed_payload_member_type() {
     let declaring = |event: scale_info::MetaType, identity: [u8; 32]| {
         let unit = scale_info::meta_type::<()>();
         let metadata = Arc::new(RuntimeMetadataPrefixed(
@@ -570,26 +580,21 @@ fn variant_members_of_another_scale_type_are_null() {
         ],
         None,
     ));
-    let schemas = HashMap::from([([1; 32], before), ([2; 32], head.clone())]);
-    let variant = Variant::new(
-        Some(head),
-        Arc::new(move |identity| {
-            schemas
-                .get(&identity)
-                .cloned()
-                .ok_or_else(|| DataFusionError::Plan("unrecorded metadata".into()))
-        }),
+    let mut variant = Variant::new(
+        Arc::new(|_| panic!("the declaration is refused before reading a row")),
         Arc::new(UnboundedMemoryPool::default()),
     );
-    let changed = invoke(&variant, &field, values, "Pallet", "Changed").unwrap();
-    let changed = changed.as_struct();
-    let (flag, reason) = (changed.column(0), changed.column(1));
-    assert!(changed.is_valid(0) && changed.is_valid(1));
-    assert!(flag.is_null(0), "a unit read as a bool");
-    assert!(reason.is_null(0), "a variant tagged by the index its own metadata gave it");
-    assert!(flag.is_valid(1) && !flag.as_boolean().value(1));
-    let tag = reason.as_struct().column(0);
-    assert_eq!(tag.as_primitive::<arrow::datatypes::UInt8Type>().value(1), 1);
+    scope(
+        &mut variant,
+        vec![
+            super::Run { start: 1, spec: 1, schema: before },
+            super::Run { start: 2, spec: 2, schema: head },
+        ],
+    );
+    let report = invoke(&variant, &field, values, "Pallet", "Changed").unwrap_err().to_string();
+    for expected in ["Pallet.Changed.flag", "block 2", "spec 1", "spec 2"] {
+        assert!(report.contains(expected), "{report}");
+    }
 }
 
 #[test]
@@ -651,16 +656,19 @@ fn variant_decoder_refuses_and_refunds_a_finite_pool_then_retries() {
     });
     let query_pool: Arc<dyn MemoryPool> = pool.clone();
     let competing = MemoryConsumer::new("other query").register(&query_pool);
-    competing.try_grow((64 << 10) - size_of::<&[u8]>()).unwrap();
     let head = schema.clone();
-    let variant = Variant::new(
-        Some(head),
+    let mut variant = Variant::new(
         Arc::new(move |identity| {
             assert_eq!(identity, schema.identity());
             Ok(schema.clone())
         }),
         query_pool,
     );
+    scope(&mut variant, vec![super::Run { start: 1, spec: 1, schema: head }]);
+    let named = super::Named { event: false, pallet: "Ledger", name: "Store" };
+    let planned = variant.aligned(0, &named).unwrap();
+    let fields = pool.reserved();
+    competing.try_grow((64 << 10) - fields - size_of::<&[u8]>()).unwrap();
     let error = invoke(&variant, &field, Arc::clone(&values), "Ledger", "Store").unwrap_err();
     let DataFusionError::Context(operation, error) = error else {
         panic!("variant decoder error lacks its operation");
@@ -671,9 +679,9 @@ fn variant_decoder_refuses_and_refunds_a_finite_pool_then_retries() {
     };
     assert!(message.contains("variant"), "{message}");
     assert_eq!(pool.refused.load(Ordering::Relaxed), 1);
-    assert_eq!(pool.reserved(), competing.size());
+    assert_eq!(pool.reserved(), fields + competing.size());
     drop(competing);
-    assert_eq!(pool.reserved(), 0);
+    assert_eq!(pool.reserved(), fields);
     let calls = pool.calls.load(Ordering::Relaxed);
     let output = invoke(&variant, &field, values, "Ledger", "Store").unwrap();
     assert_eq!(output.len(), 1);
@@ -685,7 +693,7 @@ fn variant_decoder_refuses_and_refunds_a_finite_pool_then_retries() {
     assert!(pool.calls.load(Ordering::Relaxed) > calls);
     assert_eq!(pool.refused.load(Ordering::Relaxed), 1);
     let child = Arc::clone(output.as_struct().column(0));
-    drop((output, variant));
+    drop((output, planned, variant));
     assert!(pool.reserved() > 0);
     drop(child);
     assert_eq!(pool.reserved(), 0);
@@ -748,8 +756,8 @@ fn variant_refuses_trailing_bytes_truncated_fields_and_failed_metadata_lookup() 
     let valid =
         Arc::clone(decoder.finish(&mut shukuzo_core::memory::Charge::default()).unwrap().value());
     let pool = Arc::new(GreedyMemoryPool::new(64 << 10));
-    let variant = Variant::new(
-        Some(schema.clone()),
+    let declared = schema.clone();
+    let mut variant = Variant::new(
         Arc::new(move |identity| {
             if identity == schema.identity() {
                 Ok(schema.clone())
@@ -759,6 +767,10 @@ fn variant_refuses_trailing_bytes_truncated_fields_and_failed_metadata_lookup() 
         }),
         pool.clone(),
     );
+    scope(&mut variant, vec![super::Run { start: 1, spec: 1, schema: declared }]);
+    let named = super::Named { event: false, pallet: "Ledger", name: "Store" };
+    let _planned = variant.aligned(0, &named).unwrap();
+    let retained = pool.reserved();
     for (bytes, identity, message) in [
         (
             [encoded.as_slice(), &[0xAA]].concat(),
@@ -798,11 +810,11 @@ fn variant_refuses_trailing_bytes_truncated_fields_and_failed_metadata_lookup() 
                 );
             }
         }
-        assert_eq!(pool.reserved(), 0);
+        assert_eq!(pool.reserved(), retained);
         let output = invoke(&variant, &field, Arc::clone(&valid), "Ledger", "Store").unwrap();
         assert_eq!(output.len(), 1);
         assert!(output.is_valid(0));
         drop(output);
-        assert_eq!(pool.reserved(), 0);
+        assert_eq!(pool.reserved(), retained);
     }
 }

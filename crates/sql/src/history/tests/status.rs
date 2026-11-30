@@ -103,9 +103,9 @@ async fn result_status_pinned() {
     let head = authority.head().unwrap().clone();
     let mut range_status = None;
     for (sql, rows) in [
-        ("SELECT value FROM entry_at('\"Ledger\".\"Count\"', 4094)", 1),
-        ("SELECT value FROM \"Ledger\".\"Count_history\" ORDER BY block", 3),
-        ("SELECT count(*) AS count FROM \"Ledger\".\"Count_history\"", 1),
+        ("SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4094", 1),
+        ("SELECT value FROM table_changes('Ledger.Count', 4094, 4095) ORDER BY block", 2),
+        ("SELECT count(*) AS count FROM table_changes('Ledger.Count', 4094, 4095)", 1),
     ] {
         let reader = execute(&store, &head, sql).await;
         let expected_schema = reader.schema();
@@ -133,7 +133,7 @@ async fn result_status_pinned() {
         assert!(!input.as_object().unwrap().contains_key("availability"));
         // reason: ranges stand for their blocks; the head hash fixes each covered header.
         assert!(!input.as_object().unwrap().contains_key("blocks"));
-        if sql.contains("entry_at") {
+        if sql.contains("VERSION AS OF") {
             assert_eq!(batches[0].column(0).as_primitive::<UInt32Type>().value(0), 14);
             assert_eq!(input["from_block"], 4094);
             assert_eq!(input["to_block"], 4095);
@@ -150,24 +150,23 @@ async fn result_status_pinned() {
                 ])
             );
         } else {
-            assert_eq!(input["from_block"], 4093);
+            assert_eq!(input["from_block"], 4094);
             assert_eq!(input["to_block"], 4096);
             assert_eq!(
                 input["state_code"],
                 serde_json::json!([
-                    {"from_block":4093,"to_block":4094,"hash":old_hash,"spec_version":1,"substitute_from_block":null},
                     {"from_block":4094,"to_block":4096,"hash":new_hash,"spec_version":2,"substitute_from_block":null},
                 ])
             );
             assert_eq!(
                 input["execution_code"],
                 serde_json::json!([
-                    {"from_block":4093,"to_block":4095,"hash":old_hash,"spec_version":1,"substitute_from_block":null},
+                    {"from_block":4094,"to_block":4095,"hash":old_hash,"spec_version":1,"substitute_from_block":null},
                     {"from_block":4095,"to_block":4096,"hash":new_hash,"spec_version":2,"substitute_from_block":null},
                 ])
             );
             if sql.contains("count(*)") {
-                assert_eq!(batches[0].column(0).as_primitive::<Int64Type>().value(0), 3);
+                assert_eq!(batches[0].column(0).as_primitive::<Int64Type>().value(0), 2);
                 assert_eq!(Some(value), range_status);
             } else {
                 range_status = Some(value);
@@ -183,15 +182,18 @@ async fn result_status_pinned() {
     assert_eq!(batches[0].column(0).as_primitive::<UInt32Type>().value(0), 14);
     assert_eq!(store.head().unwrap().0, 4095);
 
-    let reader = execute(&store, &head, "SELECT count(*) FROM state").await;
-    let batches = drain(reader).await;
-    let input = &status(&batches[0])["inputs"][0];
-    assert_eq!(input["from_block"], 0);
-    assert_eq!(input["to_block"], 4096);
+    let (_directory, complete) = tests::genesis_store(1);
+    let complete_head = complete.authority_set().head().unwrap().clone();
+    let raw_reader =
+        Box::pin(execute(&complete, &complete_head, "SELECT count(*) FROM state")).await;
+    let raw_batches = drain(raw_reader).await;
+    let input = &status(&raw_batches[0])["inputs"][0];
+    assert_eq!(input["from_block"], 0_u64);
+    assert_eq!(input["to_block"], 3_u64);
     assert!(!input.as_object().unwrap().contains_key("availability"));
 
     for suffix in ["LIMIT 0", "WHERE false"] {
-        let sql = format!("SELECT value FROM entry_at('\"Ledger\".\"Count\"', 4094) {suffix}");
+        let sql = format!("SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4094 {suffix}");
         let reader = execute(&store, &head, &sql).await;
         let value: Value =
             serde_json::from_str(reader.schema().metadata().get("shukuzo.status").unwrap())
@@ -228,7 +230,7 @@ async fn result_status_pinned() {
     .await
     .unwrap();
 
-    let reader = execute(&store, &head, "SELECT value FROM entry_at('\"Ledger\".\"Count\"', 4094) UNION ALL SELECT value FROM entry_at('\"Ledger\".\"Count\"', 4095)").await;
+    let reader = execute(&store, &head, "SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4094 UNION ALL SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4095").await;
     let description: Value =
         serde_json::from_str(reader.schema().metadata().get("shukuzo.status").unwrap()).unwrap();
     assert_eq!(
@@ -244,8 +246,8 @@ async fn result_status_pinned() {
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
     assert!(batches.iter().all(|batch| status(batch) == description));
     for sql in [
-        "SELECT h.value FROM blocks b JOIN \"Ledger\".\"Count_history\" h ON b.number = h.block",
-        "SELECT value FROM \"Ledger\".\"Count_history\" WHERE block BETWEEN 4094 AND 4095",
+        "SELECT h.value FROM blocks b JOIN table_changes('Ledger.Count', 4094, 4095) h ON b.number = h.block WHERE b.number BETWEEN 4094 AND 4095",
+        "SELECT value FROM table_changes('Ledger.Count', 4094, 4095) WHERE block BETWEEN 4094 AND 4095",
         "SELECT number FROM blocks WHERE number BETWEEN 4094 AND 4095",
     ] {
         let session =
@@ -297,9 +299,12 @@ async fn result_status_pinned() {
         store.pin(&Kind::Storage(file::Storage::Changes(entry.clone())), 4093).unwrap().file();
     drop(store);
     let store = tests::reopen(directory.path(), &document);
-    let reader =
-        execute(&store, &head, "SELECT value FROM \"Ledger\".\"Count_history\" ORDER BY block")
-            .await;
+    let reader = execute(
+        &store,
+        &head,
+        "SELECT value FROM table_changes('Ledger.Count', 4094, 4095) ORDER BY block",
+    )
+    .await;
     let captured = reader.schema();
     append(&store, &mut authority, &headers[3], &states[2], &states[3]);
     assert_eq!(store.head().unwrap().0, 4096);
@@ -309,7 +314,7 @@ async fn result_status_pinned() {
     let _ = store.prune().unwrap();
     assert!(directory.path().join(file.name()).exists());
     let batches = drain(reader).await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
     assert!(batches.iter().all(|batch| batch.schema() == captured));
 }
 
@@ -334,8 +339,8 @@ async fn result_status_is_constant_size() {
     let head = authority.head().unwrap().clone();
     let mut sizes = Vec::new();
     for sql in [
-        "SELECT value FROM entry_at('\"Ledger\".\"Count\"', 4096)",
-        "SELECT value FROM \"Ledger\".\"Count_history\"",
+        "SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4096",
+        "SELECT value FROM table_changes('Ledger.Count', 4094)",
     ] {
         let reader = execute(&store, &head, sql).await;
         let status = reader.schema().metadata()["shukuzo.status"].clone();
@@ -352,7 +357,7 @@ async fn result_status_is_constant_size() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_status_follows_native_view_sources() {
-    let (_directory, store, _, _) = tests::store(2, None);
+    let (_directory, store) = tests::genesis_store(2);
     let session = tests::session(&store, 64 << 20).await;
     for (sql, count) in [
         ("WITH unused AS (SELECT * FROM blocks) SELECT 1", 0),
@@ -389,35 +394,48 @@ async fn empty_history_preserves_status_inputs() {
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let session = tests::session(&store, 64 << 20).await;
     let (_, statement) = session
-        .prepare("SELECT * FROM \"Ledger\".\"Count_history\"", ParamValues::List(Vec::new()), false)
+        .prepare(
+            "SELECT * FROM table_changes('Ledger.Count', 4094, 4095)",
+            ParamValues::List(Vec::new()),
+            false,
+        )
         .await
         .unwrap();
     let selected =
         crate::history::sources(&statement.captured(), &entry, 4093..=4095, 4093).unwrap();
     assert!(selected.files.is_empty());
-    assert!(selected.occurrences.is_none());
     assert!(selected.open.is_none());
     let expected = serde_json::json!({
-        "from_block": 4093,
+        "from_block": 4094,
         "to_block": 4096,
         "requested_entries": [hex::encode(entry.encode())],
-        "state_code": [{"from_block":4093,"to_block":4096,"hash":code_hash,"spec_version":1,"substitute_from_block":null}],
-        "execution_code": [{"from_block":4093,"to_block":4096,"hash":code_hash,"spec_version":1,"substitute_from_block":null}],
+        "state_code": [{"from_block":4094,"to_block":4096,"hash":code_hash,"spec_version":1,"substitute_from_block":null}],
+        "execution_code": [{"from_block":4094,"to_block":4096,"hash":code_hash,"spec_version":1,"substitute_from_block":null}],
     });
     for (sql, count, history, rows) in [
-        ("SELECT * FROM \"Ledger\".\"Count_history\"", 1, true, 0),
-        ("SELECT * FROM \"Ledger\".\"Count_history\" LIMIT 0", 1, true, 0),
-        ("SELECT count(*) FROM \"Ledger\".\"Count_history\"", 1, true, 1),
+        ("SELECT * FROM table_changes('Ledger.Count', 4094, 4095)", 1, true, 0),
+        ("SELECT * FROM table_changes('Ledger.Count', 4094, 4095) LIMIT 0", 1, true, 0),
+        ("SELECT count(*) FROM table_changes('Ledger.Count', 4094, 4095)", 1, true, 1),
         (
-            "WITH used AS (SELECT * FROM \"Ledger\".\"Count_history\") SELECT a.block FROM used a CROSS JOIN used b",
+            "WITH used AS (SELECT * FROM table_changes('Ledger.Count', 4094, 4095)) SELECT a.block FROM used a CROSS JOIN used b",
             1,
             true,
             0,
         ),
-        ("SELECT h.block FROM \"Ledger\".\"Count_history\" h CROSS JOIN blocks b", 2, true, 0),
-        ("WITH unused AS (SELECT * FROM \"Ledger\".\"Count_history\") SELECT 1", 0, false, 1),
         (
-            "WITH unused AS (SELECT * FROM \"Ledger\".\"Count_history\") SELECT number FROM blocks LIMIT 0",
+            "SELECT h.block FROM table_changes('Ledger.Count', 4094, 4095) h CROSS JOIN blocks b WHERE b.number BETWEEN 4094 AND 4095",
+            2,
+            true,
+            0,
+        ),
+        (
+            "WITH unused AS (SELECT * FROM table_changes('Ledger.Count', 4094, 4095)) SELECT 1",
+            0,
+            false,
+            1,
+        ),
+        (
+            "WITH unused AS (SELECT * FROM table_changes('Ledger.Count', 4094, 4095)) SELECT number FROM blocks WHERE number=4095 LIMIT 0",
             1,
             false,
             0,
@@ -474,7 +492,7 @@ async fn result_status_preserves_substitutes_and_the_execution_parent() {
     for (point, state_substitute, execution_substitute) in
         [(11, false, false), (12, true, false), (13, true, true)]
     {
-        let sql = format!("SELECT value FROM entry_at('\"Ledger\".\"Count\"', {point})");
+        let sql = format!("SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF {point}");
         let batches = drain(execute(&store, &head, &sql).await).await;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         let value = status(&batches[0]);
@@ -490,17 +508,21 @@ async fn result_status_preserves_substitutes_and_the_execution_parent() {
         );
     }
     let batches = drain(
-        execute(&store, &head, "SELECT value FROM \"Ledger\".\"Count_history\" ORDER BY block")
-            .await,
+        execute(
+            &store,
+            &head,
+            "SELECT value FROM table_changes('Ledger.Count', 11, 13) ORDER BY block",
+        )
+        .await,
     )
     .await;
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     let value = status(&batches[0]);
     let inputs = value["inputs"].as_array().unwrap();
     assert_eq!(inputs.len(), 1);
-    assert_eq!(inputs[0]["state_code"], serde_json::json!([run(10, 12, false), run(12, 14, true)]));
+    assert_eq!(inputs[0]["state_code"], serde_json::json!([run(11, 12, false), run(12, 14, true)]));
     assert_eq!(
         inputs[0]["execution_code"],
-        serde_json::json!([run(10, 13, false), run(13, 14, true)])
+        serde_json::json!([run(11, 13, false), run(13, 14, true)])
     );
 }

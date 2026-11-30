@@ -132,7 +132,8 @@ fn block_row_allocation_slope() {
             let headers = rows
                 .into_iter()
                 .map(|row| {
-                    super::decoded_row_at(row.block, row.into_payload(), 0, &mut charge).unwrap()
+                    super::decoded_row_at(row.block, row.into_payload(), Some(0), &mut charge)
+                        .unwrap()
                 })
                 .collect::<Vec<_>>();
             (headers, native_calls)
@@ -229,7 +230,7 @@ fn selected_header_rows_keep_checks() {
                 .map(|number| {
                     let (payload, _working) =
                         super::pinned_header_payload(&pin, number, Some(&budget), None)?.unwrap();
-                    super::decoded_row_at(number, payload, 0, &mut charge)
+                    super::decoded_row_at(number, payload, Some(0), &mut charge)
                 })
                 .collect::<Result<Vec<_>, _>>()
         };

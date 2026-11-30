@@ -551,31 +551,31 @@ fn schema_depth_limit_counts_root() {
 }
 
 #[test]
-fn sequence_roots_preserve_the_element_contract() {
+fn storage_values_keep_whole_sequences() {
     #[derive(Encode, TypeInfo)]
     struct Nested(Vec<Vec<u8>>);
     #[derive(Encode, TypeInfo)]
     struct Recursive(Vec<Self>);
 
-    for (registry, root, depth, expected) in [
+    for (registry, root, expected) in [
         {
             let (registry, root) = registry::<Vec<u8>>();
-            (registry, root, None, DataType::Binary)
+            (registry, root, Some(DataType::Binary))
         },
         {
             let (registry, root) = registry::<Nested>();
-            (registry, root, Some(1), DataType::Binary)
+            (registry, root, None)
         },
         {
             let (registry, root) = registry::<[u8; 4]>();
-            (registry, root, None, DataType::FixedSizeBinary(4))
+            (registry, root, Some(DataType::FixedSizeBinary(4)))
         },
         {
             let (registry, root) = registry::<Option<Vec<u8>>>();
-            (registry, root, None, DataType::Binary)
+            (registry, root, Some(DataType::Binary))
         },
     ] {
-        let shukuzo_core::schema::SelectedStorage { schema, hashers, sequence } = Schema::new(
+        let shukuzo_core::schema::SelectedStorage { schema, hashers } = Schema::new(
             crate::support::schema::metadata::metadata(Arc::new(registry)),
             &crate::support::schema::IDENTITY,
             &[],
@@ -589,8 +589,13 @@ fn sequence_roots_preserve_the_element_contract() {
         })
         .unwrap();
         assert_eq!(hashers, []);
-        assert_eq!(sequence, depth);
-        assert_eq!(schema.columns()[0].1.data_type(), &expected);
+        let actual = schema.columns()[0].1.data_type();
+        if let Some(expected) = expected {
+            assert_eq!(actual, &expected);
+        } else {
+            let DataType::List(element) = actual else { panic!("nested byte lists") };
+            assert_eq!(element.data_type(), &DataType::Binary);
+        }
     }
     let (registry, root) = registry::<Recursive>();
     let owner = Schema::new(
@@ -599,7 +604,7 @@ fn sequence_roots_preserve_the_element_contract() {
         &[],
     )
     .unwrap();
-    let shukuzo_core::schema::SelectedStorage { schema, hashers: _, sequence } = owner
+    let shukuzo_core::schema::SelectedStorage { schema, hashers: _ } = owner
         .storage(&frame_decode::storage::StorageInfo {
             keys: Vec::new().into(),
             value_id: root,
@@ -607,7 +612,6 @@ fn sequence_roots_preserve_the_element_contract() {
             use_old_v9_storage_hashers: false,
         })
         .unwrap();
-    assert_eq!(sequence, None);
     assert_eq!(schema.columns()[0].0, root);
     assert_eq!(opaque(&schema.columns()[0].1), root);
     let value = Recursive(vec![Recursive(Vec::new())]).encode();

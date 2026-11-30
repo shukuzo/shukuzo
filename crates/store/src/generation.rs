@@ -278,6 +278,24 @@ pub(crate) fn lineage_next<T>(
     direction: Direction,
     receive: impl FnOnce(&[u8], u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
 ) -> Result<Option<T>, StoreError> {
+    let Some((changes, index)) = lineage_start(indexed, entry, prefix, blocks, after, direction)
+    else {
+        return Ok(None);
+    };
+    let key = match key(changes, index) {
+        KeyRef::Storage { child: _, key } | KeyRef::Merkle(key) => key,
+    };
+    receive(key, changes.number(), value(changes, index)).map(Some)
+}
+
+fn lineage_start<'held>(
+    indexed: &'held [Arc<Changes>],
+    entry: Option<&merkle::Entry>,
+    prefix: Option<&[u8]>,
+    blocks: RangeInclusive<u32>,
+    after: Option<&Resume<'_>>,
+    direction: Direction,
+) -> Option<(&'held Changes, u32)> {
     let selected = match (direction, after) {
         (Direction::Reverse, Some(&Resume { block, key: _ })) => {
             *blocks.start()..=block.min(*blocks.end())
@@ -288,7 +306,7 @@ pub(crate) fn lineage_next<T>(
         (_, None) => blocks.clone(),
     };
     if selected.is_empty() {
-        return Ok(None);
+        return None;
     }
     let first = indexed.partition_point(|changes| changes.number() < *selected.start());
     let last = indexed.partition_point(|changes| changes.number() <= *selected.end());
@@ -296,7 +314,7 @@ pub(crate) fn lineage_next<T>(
         .get(first..last)
         .expect("the selected blocks are a nonempty range, so the partition points are ordered")
         .iter();
-    let found: Option<(&Changes, u32)> = if direction == Direction::Reverse {
+    if direction == Direction::Reverse {
         range.rev().find_map(|changes| {
             find_row(changes, entry, prefix, after, direction).map(|index| (&**changes, index))
         })
@@ -304,12 +322,76 @@ pub(crate) fn lineage_next<T>(
         range.find_map(|changes| {
             find_row(changes, entry, prefix, after, direction).map(|index| (&**changes, index))
         })
+    }
+}
+
+/// The next bounded group of versions from one captured block, in the cursor's order.
+pub(crate) fn lineage_storage<'held>(
+    indexed: &'held [Arc<Changes>],
+    entry: &merkle::Entry,
+    prefix: &[u8],
+    blocks: RangeInclusive<u32>,
+    after: Option<&Resume<'_>>,
+    direction: Direction,
+    limits: (usize, usize),
+) -> Option<(
+    (u32, &'held [u8]),
+    impl ExactSizeIterator<Item = crate::file::Version<'held>> + use<'held>,
+)> {
+    let (limit, bytes) = limits;
+    let (changes, item) =
+        lineage_start(indexed, Some(entry), Some(prefix), blocks, after, direction)?;
+    let rows = match entry {
+        merkle::Entry::Main(_) => changes.main(),
+        merkle::Entry::Child(child) => namespace(changes, Some(child))?,
+        merkle::Entry::Extrinsics | merkle::Entry::Index(_) => return None,
     };
-    let Some((changes, index)) = found else { return Ok(None) };
-    let key = match key(changes, index) {
-        KeyRef::Storage { child: _, key } | KeyRef::Merkle(key) => key,
+    let at = usize::try_from(item - rows.item(0)).expect("an item position fits usize");
+    let extent = if matches!(entry, merkle::Entry::Main(merkle::Key::Short(_))) {
+        at..at + 1
+    } else if direction == Direction::Reverse {
+        let first = rows.partition_point(|key| key < prefix);
+        first.max((at + 1).saturating_sub(limit))..at + 1
+    } else {
+        let end = rows.partition_point(|key| key < prefix || key.starts_with(prefix));
+        at..end.min(at.saturating_add(limit))
     };
-    receive(key, changes.number(), value(changes, index)).map(Some)
+    let indices = crate::import::cursor::ordered(extent, direction);
+    let mut used = 0_usize;
+    let mut count = 0;
+    let mut last = None;
+    for index in indices.clone() {
+        let (key, value) = rows.row(index);
+        let value_bytes = match value {
+            Some(value) => value.len(),
+            None => 0,
+        };
+        used = used.saturating_add(key.len() + value_bytes);
+        if count != 0 && used > bytes {
+            break;
+        }
+        last = Some(key);
+        count += 1;
+    }
+    let last = last?;
+    let versions = indices.take(count).map(move |index| storage_version(changes, &rows, index));
+    Some(((changes.number(), last), versions))
+}
+
+fn storage_version<'held>(
+    changes: &'held Changes,
+    rows: &crate::changes::StorageRows<'held>,
+    index: usize,
+) -> crate::file::Version<'held> {
+    let (key, value) = rows.row(index);
+    crate::file::Version {
+        key,
+        block: changes.number(),
+        value: value.map(|bytes| StorageBytes {
+            hashed: crate::state::hashed(changes.version(), bytes.len()),
+            bytes,
+        }),
+    }
 }
 
 pub(crate) struct Rows {

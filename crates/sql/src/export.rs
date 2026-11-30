@@ -64,15 +64,15 @@ impl<W: Write + Send> Writer<W> {
                 "Parquet and CSV exports require at least one selected column",
             )));
         }
-        let mut names = BTreeSet::new();
+        if let Some(name) = duplicate_name(schema.fields()) {
+            let message = if format == Format::Json {
+                format!("JSON has duplicate object key {name:?} at row; use unique field names")
+            } else {
+                format!("duplicate export field {name:?} at row; use unique field names")
+            };
+            return Err(ArrowError::SchemaError(message));
+        }
         for field in schema.fields() {
-            if format == Format::Json && !names.insert(field.name()) {
-                return Err(ArrowError::SchemaError(format!(
-                    "JSON has duplicate object key {:?} at row; use unique field names",
-                    field.name()
-                )));
-            }
-
             if format == Format::Parquet {
                 parquet(field.data_type(), field.name(), Depth::new(MAX_DEPTH))?;
             } else {
@@ -358,10 +358,25 @@ fn members(fields: &Fields, kind: &DataType, path: &str, depth: Depth) -> Result
     if fields.is_empty() {
         return reject(path, kind, "select a supported scalar field");
     }
+    if let Some(name) = duplicate_name(fields) {
+        return Err(ArrowError::SchemaError(format!(
+            "duplicate export field {name:?} at {path}; use unique field names"
+        )));
+    }
     for child in fields {
         parquet(child.data_type(), &format!("{path}.{}", child.name()), depth)?;
     }
     Ok(())
+}
+
+fn duplicate_name(fields: &Fields) -> Option<&str> {
+    let mut names = BTreeSet::new();
+    for field in fields {
+        if !names.insert(field.name()) {
+            return Some(field.name());
+        }
+    }
+    None
 }
 
 fn dictionary(

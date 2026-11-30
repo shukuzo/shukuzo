@@ -1,15 +1,9 @@
-//! Complete map points with and without requested defaults, beside native key encoding,
-//! point reads, key/value decoding and Arrow construction. Generated Optional and Default
-//! entries contain ordinary values, stored nulls and keys deleted at the queried block;
-//! another key set was never written. Raw metadata defaults stay opaque and never replace
-//! a stored null. SDK roots authenticate every generated state, and complete native rows
-//! and all answers must stay equal across closing the same range at the same head.
-//! Importing, metadata, SQL strings and one Tokio worker are shared. Each operation starts
-//! with a fresh 64 MiB query pool. Native output omits SQL planning, joins and stream handoff.
+//! Versioned point reads of present, absent and nullable values, with their declaration
+//! metadata held in the result schema.
 use crate::{memory, query, small};
 
-use arrow::array::{ArrayRef, BinaryArray, Int64Array, StringArray, UInt32Array, new_null_array};
-use arrow::compute::{cast, concat_batches};
+use arrow::array::{ArrayRef, Int64Array, UInt32Array};
+use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use core::num::NonZeroU32;
@@ -19,11 +13,10 @@ use frame_metadata::v14;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::meta_type;
 use shukuzo_core::merkle::{Entry, StorageBytes};
-use shukuzo_core::storage::KeyBatch;
 use shukuzo_sql::session::Head;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::runtime::HostFunctions;
-use shukuzo_store::schema::{Pallet, Storage};
+use shukuzo_store::schema::Storage;
 use shukuzo_store::{Store, Unfinalized};
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::bench::bench;
@@ -192,58 +185,44 @@ fn build() -> (Scratch, Arc<Store>, BTreeMap<Vec<u8>, Vec<u8>>) {
     (directory, store, expected)
 }
 
-fn fields(defaults: bool) -> SchemaRef {
-    let mut fields = vec![
-        Field::new("point", DataType::Int64, false),
-        Field::new("key_0", DataType::UInt32, false),
-        Field::new("value", DataType::UInt32, true),
-    ];
-    if defaults {
-        fields.extend([
-            Field::new("modifier", DataType::Utf8, false),
-            Field::new("default", DataType::Binary, true),
-        ]);
-    }
-    Arc::new(Schema::new(fields))
-}
-
-fn expected(
-    name: &str,
-    ids: &[u32],
-    state: &BTreeMap<Vec<u8>, Vec<u8>>,
-    defaults: bool,
-) -> RecordBatch {
-    let (modifier, bytes) = declaration(name);
+fn fields(name: &str) -> SchemaRef {
+    let (modifier, default) = declaration(name);
     let modifier = match modifier {
         v14::StorageEntryModifier::Optional => "Optional",
         v14::StorageEntryModifier::Default => "Default",
     };
+    let value = Field::new("value", DataType::UInt32, true).with_metadata(
+        [
+            (String::from("modifier"), String::from(modifier)),
+            (String::from("default"), format!("0x{}", hex::encode(default))),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    Arc::new(Schema::new(vec![
+        Field::new("point", DataType::Int64, false),
+        Field::new("key_0", DataType::UInt32, false),
+        value,
+    ]))
+}
+
+fn expected(name: &str, ids: &[u32], state: &BTreeMap<Vec<u8>, Vec<u8>>) -> RecordBatch {
     let mut points = Vec::new();
     let mut keys = Vec::new();
     let mut values = Vec::new();
-    let mut omitted = Vec::new();
     for (point, id) in ids.iter().enumerate() {
-        let value = state.get(&key(name, *id));
-        if defaults || value.is_some() {
+        if let Some(value) = state.get(&key(name, *id)) {
             points.push(i64::try_from(point).unwrap());
             keys.push(*id);
-            values.push(
-                value.and_then(|value| Option::<u32>::decode_all(&mut value.as_slice()).unwrap()),
-            );
-            omitted.push(if value.is_none() { Some(bytes.as_slice()) } else { None });
+            values.push(Option::<u32>::decode_all(&mut value.as_slice()).unwrap());
         }
     }
-    let count = keys.len();
-    let mut columns: Vec<ArrayRef> = vec![
+    let columns: Vec<ArrayRef> = vec![
         Arc::new(Int64Array::from(points)),
         Arc::new(UInt32Array::from(keys)),
         Arc::new(UInt32Array::from(values)),
     ];
-    if defaults {
-        let modifiers: ArrayRef = Arc::new(StringArray::from(vec![modifier; count]));
-        columns.extend([modifiers, Arc::new(BinaryArray::from(omitted))]);
-    }
-    RecordBatch::try_new(fields(defaults), columns).unwrap()
+    RecordBatch::try_new(fields(name), columns).unwrap()
 }
 
 fn verify(
@@ -281,15 +260,13 @@ fn direct(
     store: &Store,
     head: &Finalized,
     storage: &Arc<Storage>,
-    pallet: &Pallet,
     name: &str,
     ids: &[u32],
-    defaults: bool,
 ) -> RecordBatch {
     let pool = memory::pool();
-    let input = MemoryConsumer::new("default point inputs").register(&pool);
+    let input = MemoryConsumer::new("versioned point inputs").register(&pool);
     input.try_grow(ids.len() * 256).unwrap();
-    let mut admit = memory::admission("default point columns", &pool);
+    let mut admit = memory::admission("versioned point columns", &pool);
     let prefix = encode_storage_key_prefix("Measure", name);
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
     let native_fields = storage.fields();
@@ -297,7 +274,7 @@ fn direct(
         native_fields.index_of("key_0").unwrap(),
         native_fields.index_of("value").unwrap(),
     ]);
-    let schema = fields(defaults);
+    let schema = fields(name);
     let mut batches = Vec::new();
     for (point, id) in ids.iter().enumerate() {
         let key_array = UInt32Array::from(vec![*id]);
@@ -307,15 +284,6 @@ fn direct(
                 .row(0)
                 .unwrap();
         let key = [prefix.as_slice(), &suffix].concat();
-        let requested = if defaults {
-            let keys =
-                KeyBatch::new(storage.keys(), storage.hashers(), &[&suffix], &mut admit).unwrap();
-            let (_, column) = keys.columns().next().unwrap();
-            let key = cast(column.as_ref(), &DataType::UInt32).unwrap();
-            Some((key, pallet.default(&entry).unwrap()))
-        } else {
-            None
-        };
         let mut reading = admit.split(0);
         let row = store
             .require_point(head, &entry, AT)
@@ -324,44 +292,19 @@ fn direct(
             .0
             .unwrap()
             .filter(|row| row.payload() != [0]);
-        let present = row.is_some();
-        let values = row.map(|row| {
-            let mut batches = storage
-                .decode_rows(
-                    vec![row],
-                    &entry,
-                    Some(Arc::clone(&columns)),
-                    None,
-                    None,
-                    admit.split(0),
-                )
-                .unwrap();
-            let batch = batches.next().unwrap().unwrap();
-            assert_eq!(batch.num_rows(), 1);
-            assert!(batches.next().is_none());
-            batch
-        });
-        let (key, value) = match &values {
-            Some(batch) => (Arc::clone(batch.column(0)), Arc::clone(batch.column(1))),
-            None => match &requested {
-                Some((key, _)) => (Arc::clone(key), new_null_array(&DataType::UInt32, 1)),
-                None => continue,
-            },
-        };
+        let Some(row) = row else { continue };
+        let mut decoded = storage
+            .decode_rows(vec![row], &entry, Some(Arc::clone(&columns)), None, None, admit.split(0))
+            .unwrap();
+        let batch = decoded.next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert!(decoded.next().is_none());
         admit.grow(1024).unwrap();
-        let mut output: Vec<ArrayRef> =
-            vec![Arc::new(Int64Array::from(vec![i64::try_from(point).unwrap()])), key, value];
-        if let Some((_, (modifier, bytes))) = requested {
-            let modifier = match modifier {
-                v14::StorageEntryModifier::Optional => "Optional",
-                v14::StorageEntryModifier::Default => "Default",
-            };
-            let modifier: ArrayRef = Arc::new(StringArray::from(vec![modifier]));
-            output.extend([
-                modifier,
-                Arc::new(BinaryArray::from(vec![(!present).then_some(bytes.as_slice())])),
-            ]);
-        }
+        let output: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![i64::try_from(point).unwrap()])),
+            Arc::clone(batch.column(0)),
+            Arc::clone(batch.column(1)),
+        ];
         batches.push(RecordBatch::try_new(Arc::clone(&schema), output).unwrap());
     }
     admit.grow(batches.iter().map(RecordBatch::get_array_memory_size).sum()).unwrap();
@@ -375,8 +318,6 @@ pub(crate) fn run() {
     let range = store.unclosed().unwrap().unwrap();
     assert_eq!(range, WIDTH..=LAST);
     let metadata = small::metadata(&store, &head, CallContext::Offchain);
-    let facts = store.facts(&metadata).unwrap().unwrap();
-    let pallet = facts.pallets().unwrap().iter().find(|pallet| pallet.name() == "Measure").unwrap();
     let runtime = query::runtime();
     let owner = Head::new(Arc::clone(&store));
     let answer = |sql: &str| query::batch(&runtime, &owner, &head, sql);
@@ -384,7 +325,6 @@ pub(crate) fn run() {
     for name in ["Optional", "Default"] {
         let prefix = encode_storage_key_prefix("Measure", name);
         let entry = Entry::Main(Entry::of(&prefix).into_owned());
-        assert_eq!(pallet.default(&entry).unwrap(), declaration(name));
         let storage = store.storage(&metadata, &entry).unwrap().unwrap();
         for (presence, start) in
             [("stored", 0), ("null", KEYS), ("deleted", 2 * KEYS), ("unwritten", 3 * KEYS)]
@@ -392,38 +332,20 @@ pub(crate) fn run() {
             for count in [1, 4, KEYS] {
                 let ids = (start..start + count).collect::<Vec<_>>();
                 let rows = verify(&store, &head, name, &ids, &state);
-                for defaults in [false, true] {
-                    let projection = if defaults {
-                        "key_0, value, modifier, \"default\""
-                    } else {
-                        "key_0, value"
-                    };
-                    let points = ids.iter().enumerate().map(|(point, id)| {
-                        format!(
-                            "SELECT {point} AS point, {projection} FROM entry_at('\"Measure\".\"{name}\"', {AT}, named_struct('key_0', {id}), {defaults})"
-                        )
-                    }).collect::<Vec<_>>().join(" UNION ALL ");
-                    let sql = format!("SELECT * FROM ({points}) AS points ORDER BY point");
-                    let expected = expected(name, &ids, &state, defaults);
-                    cases.push((
-                        name,
-                        presence,
-                        Arc::clone(&storage),
-                        ids.clone(),
-                        rows.clone(),
-                        defaults,
-                        sql,
-                        expected,
-                    ));
-                }
+                let points = ids.iter().enumerate().map(|(point, id)| {
+                    format!("SELECT {point} AS point, key_0, value FROM Measure.{name} VERSION AS OF {AT} WHERE key_0 = {id}")
+                }).collect::<Vec<_>>().join(" UNION ALL ");
+                let sql = format!("SELECT * FROM ({points}) AS points ORDER BY point");
+                let expected = expected(name, &ids, &state);
+                cases.push((name, presence, Arc::clone(&storage), ids, rows, sql, expected));
             }
         }
     }
     let run = |place: &str| {
         assert_eq!(store.head(), Some((LAST, head.hash())));
-        for (name, presence, storage, ids, rows, defaults, sql, expected) in &cases {
+        for (name, presence, storage, ids, rows, sql, expected) in &cases {
             assert_eq!(verify(&store, &head, name, ids, &state), *rows);
-            let native = || direct(&store, &head, storage, pallet, name, ids, *defaults);
+            let native = || direct(&store, &head, storage, name, ids);
             for actual in [answer(sql), native()] {
                 assert_eq!(actual.num_rows(), expected.num_rows());
                 assert_eq!(actual.columns(), expected.columns());
@@ -433,19 +355,21 @@ pub(crate) fn run() {
                 {
                     assert_eq!(actual.name(), expected.name());
                     assert_eq!(actual.data_type(), expected.data_type());
+                    for (name, value) in expected.metadata() {
+                        assert_eq!(actual.metadata().get(name), Some(value));
+                    }
                 }
             }
             let count = ids.len();
-            let mode = if *defaults { "with" } else { "without" };
-            bench(
-                &format!("answer {count} {presence} {name} points {mode} defaults {place}"),
-                ITERATIONS,
-                || answer(sql),
+            println!(
+                "{count} {presence} {name} points {place} yielded {} rows",
+                expected.num_rows()
             );
+            bench(&format!("answer {count} {presence} {name} points {place}"), ITERATIONS, || {
+                answer(sql)
+            });
             bench(
-                &format!(
-                    "read and decode {count} {presence} {name} points {mode} defaults {place}"
-                ),
+                &format!("read and decode {count} {presence} {name} points {place}"),
                 ITERATIONS,
                 native,
             );

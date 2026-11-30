@@ -1,7 +1,9 @@
 use crate::history::tests::bodies;
 use crate::history::{Scan, tests};
+use arrow::array::AsArray as _;
 use arrow::compute::concat_batches;
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, UInt32Type};
+use core::time::Duration;
 use datafusion::common::ParamValues;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::datasource::MemTable;
@@ -41,7 +43,7 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
     let encoded: Vec<_> = [
         Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Bare(4),
         Preamble::Signed(MultiAddress::Id(AccountId32::new([3; 32])), [9; 64], ()),
-        Preamble::Signed(MultiAddress::Index(3), [9; 64], ()),
+        Preamble::Signed(MultiAddress::Raw(vec![4; 33]), [9; 64], ()),
     ]
     .into_iter()
     .enumerate()
@@ -72,8 +74,11 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
             let _ = tests::close(&store).unwrap();
         }
         let mut session = tests::session(&store, 64 << 20).await;
-        let full =
-            tests::rows(&mut session, "SELECT * FROM extrinsics ORDER BY block, index").await;
+        let full = tests::rows(
+            &mut session,
+            "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
+        )
+        .await;
         let context = tests::context(&session);
         let _ = context
             .register_table(
@@ -85,7 +90,7 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
             ("block, index, signed_account", false),
             ("index, block", false),
             ("call.name AS amount, signed_account, index", true),
-            ("*", true),
+            ("block, index, preamble, address, signature, call, extensions, signed_account", true),
         ] {
             let suffix = "WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index";
             let sql = format!("SELECT {columns} FROM extrinsics {suffix}");
@@ -102,8 +107,12 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
                         matches!(field.data_type(), DataType::Struct(fields) if fields.iter().any(|field| field.name() == "call"))
                     });
                     for input in &scan.source.inputs {
-                        let typed = &input.typed;
-                        let typed = typed.as_ref().unwrap();
+                        let Some(typed) = &input.typed else {
+                            assert_eq!(columns, "index, block");
+                            assert!(scan.source.selection.is_none());
+                            observations.push((sql.clone(), !has_call && !calls));
+                            continue;
+                        };
                         let table = typed.extrinsics.as_ref().unwrap();
                         let empty;
                         let held;
@@ -209,10 +218,11 @@ fn ledger<const N: usize>(
 async fn value_paths_compile_once_per_metadata_identity() {
     async fn compiled<const N: usize>(upgrade: Option<usize>) -> usize {
         let (_directory, store) = ledger::<N>(upgrade);
-        let session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store, 64 << 20).await;
+        session.state_mut().config_mut().options_mut().execution.target_partitions = 8;
         let (logical, _) = session
             .prepare(
-                "SELECT block, index, call.name AS name FROM extrinsics ORDER BY block, index",
+                "SELECT block, index, call.name AS name FROM extrinsics WHERE block > 4093 ORDER BY block, index",
                 ParamValues::List(Vec::new()),
                 false,
             )
@@ -224,6 +234,8 @@ async fn value_paths_compile_once_per_metadata_identity() {
             .apply(|plan| {
                 if let Some(scan) = plan.downcast_ref::<Scan>() {
                     programs += scan.source.selection.as_ref().unwrap().programs.len();
+                    let count = scan.properties().output_partitioning().partition_count();
+                    assert_eq!(count, if N > 64 { 8 } else { 1 });
                 }
                 Ok(TreeNodeRecursion::Continue)
             })
@@ -232,10 +244,67 @@ async fn value_paths_compile_once_per_metadata_identity() {
         let rows = concat_batches(&batches[0].schema(), &batches).unwrap();
         assert_eq!(rows.num_rows(), N - 1);
         assert_eq!(rows.column(2).null_count(), 0);
+        let blocks = rows.column(0).as_primitive::<UInt32Type>();
+        assert!(blocks.values().iter().copied().eq(4094..4093 + u32::try_from(N).unwrap()));
         programs
     }
     assert_eq!(compiled::<2>(None).await, 1);
     assert_eq!(compiled::<17>(None).await, 1);
     assert_eq!(compiled::<33>(None).await, 1);
     assert_eq!(compiled::<33>(Some(16)).await, 2);
+    assert_eq!(compiled::<129>(Some(64)).await, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wide_body_buffers_keep_their_statement_after_cancellation() {
+    let (_directory, store) = ledger::<5>(None);
+    let left = tests::session(&store, 64 << 20).await;
+    let right = tests::session(&store, 64 << 20).await;
+    let left_pool = Arc::clone(&left.state().runtime_env().memory_pool);
+    let right_pool = Arc::clone(&right.state().runtime_env().memory_pool);
+    let sql = "SELECT block, index, preamble, address, signature, call, extensions, signed_account
+               FROM extrinsics WHERE block BETWEEN 4094 AND 4097 ORDER BY block";
+    let (left, right) = futures::try_join!(
+        left.execute(sql, ParamValues::List(Vec::new())),
+        right.execute(sql, ParamValues::List(Vec::new())),
+    )
+    .unwrap();
+    let one = tokio::task::spawn_blocking(move || {
+        let mut reader = left;
+        let fields = reader.schema();
+        let first = reader.next().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&fields, &first.schema()));
+        let call = first.column_by_name("call").unwrap().as_struct();
+        let bytes = call.column_by_name("encoded").unwrap().as_binary_view();
+        let expected = bodies::Call::Ledger(bodies::Ledger::Store(1)).encode();
+        assert_eq!(bytes.value(0), expected);
+        let retained = bytes.views().inner().clone();
+        (fields, retained)
+    });
+    let all = tokio::task::spawn_blocking(move || {
+        let mut expected = 4094;
+        for batch in right {
+            let batch = batch.unwrap();
+            let blocks = batch.column(0).as_primitive::<UInt32Type>();
+            for &block in blocks.values() {
+                assert_eq!(block, expected);
+                expected += 1;
+            }
+        }
+        assert_eq!(expected, 4098);
+    });
+    let (schema, retained) = one.await.unwrap();
+    all.await.unwrap();
+    assert_eq!(right_pool.reserved(), 0);
+    assert!(!retained.is_empty());
+    assert!(left_pool.reserved() >= retained.len());
+    drop(retained);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while left_pool.reserved() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(schema.field_with_name("call").unwrap().data_type(), DataType::Struct(_)));
 }

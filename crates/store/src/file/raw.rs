@@ -91,7 +91,9 @@ pub(crate) fn read_shared(file: &File, at: u64, count: usize) -> Result<Arc<[u8]
 /// Reserves the required capacity for a writer buffer, doubling its old capacity when it grows.
 pub(crate) fn reserve<T>(out: &mut Vec<T>, capacity: usize) -> Result<(), StoreError> {
     if capacity > out.capacity() {
-        let grown = out.capacity().checked_mul(2).ok_or(StoreError::InvalidExtent)?;
+        let Some(grown) = out.capacity().checked_mul(2) else {
+            return Err(StoreError::InvalidExtent);
+        };
         exact(out, capacity.max(grown))?;
     }
     Ok(())
@@ -105,7 +107,9 @@ pub(crate) fn exact<T>(out: &mut Vec<T>, capacity: usize) -> Result<(), StoreErr
 }
 
 pub(crate) fn spare<T>(out: &mut Vec<T>, additional: usize) -> Result<(), StoreError> {
-    let capacity = out.len().checked_add(additional).ok_or(StoreError::InvalidExtent)?;
+    let Some(capacity) = out.len().checked_add(additional) else {
+        return Err(StoreError::InvalidExtent);
+    };
     reserve(out, capacity)
 }
 
@@ -316,7 +320,7 @@ pub(crate) fn key_order(
 }
 
 /// One raw row, owned by the source iterator and accepted against its allocation budget.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 #[expect(
     clippy::partial_pub_fields,
     reason = "the block takes any value and is read as a field across the crate; the buffer and its key end keep the invariant"
@@ -326,6 +330,13 @@ pub struct Row {
     key_end: usize,
     /// The block the row belongs to.
     pub block: u32,
+    seed: bool,
+}
+
+impl PartialEq for Row {
+    fn eq(&self, other: &Self) -> bool {
+        self.block == other.block && self.key_end == other.key_end && self.bytes == other.bytes
+    }
 }
 
 impl Row {
@@ -340,7 +351,12 @@ impl Row {
         let mut bytes = buffer(allowed(key.len(), payload.len(), allowance)?)?;
         bytes.extend_from_slice(key);
         bytes.extend_from_slice(payload);
-        Ok(Self { bytes, key_end: key.len(), block })
+        Ok(Self { bytes, key_end: key.len(), block, seed: false })
+    }
+
+    /// The block the retained version records, if it records the write.
+    pub const fn write_block(&self) -> Option<u32> {
+        if self.seed { None } else { Some(self.block) }
     }
 
     /// The row's key.
@@ -459,6 +475,11 @@ pub trait StorageRow: RowFacts + Clone {
         allowance: usize,
         fill: F,
     ) -> Result<Self, StoreError>;
+    /// Whether the row carries state without its write block.
+    fn seed(self) -> Self {
+        self
+    }
+
     /// The key and value of a present version, `None` for a deletion.
     fn into_value(self) -> Result<Present<Self::Value>, StoreError>;
     /// The value of a present version read into `value`, which a key projection drops unread.
@@ -511,8 +532,13 @@ impl StorageRow for Row {
         let mut bytes = buffer(allowed(key.len(), payload, allowance)?)?;
         bytes.extend_from_slice(key);
         fill(&mut bytes)?;
-        Ok(Self { bytes, key_end: key.len(), block })
+        Ok(Self { bytes, key_end: key.len(), block, seed: false })
     }
+    fn seed(mut self) -> Self {
+        self.seed = self.block != 0;
+        self
+    }
+
     fn into_value(mut self) -> Result<Option<(Vec<u8>, Self::Value)>, StoreError> {
         let Some(StorageBytes { hashed, bytes: value }) = crate::file::storage(self.payload())?
         else {
@@ -647,7 +673,7 @@ pub(crate) fn storage(
             blob(&mut payload, bytes)?;
         }
     }
-    Ok(Row { bytes: payload, key_end, block })
+    Ok(Row { bytes: payload, key_end, block, seed: false })
 }
 
 /// Copies authenticated header and justification bytes without re-encoding them.
@@ -676,7 +702,7 @@ pub(crate) fn block(
             blob(&mut payload, value)?;
         }
     }
-    Ok(Row { bytes: payload, key_end: 4, block: number })
+    Ok(Row { bytes: payload, key_end: 4, block: number, seed: false })
 }
 
 /// A block's body row: its number, then the tag of its extrinsics root's state version (1 V0, 2
@@ -701,7 +727,7 @@ pub(crate) fn body(
     for part in encoded {
         bytes.extend_from_slice(part);
     }
-    Ok(Row { bytes, key_end: 4, block: number })
+    Ok(Row { bytes, key_end: 4, block: number, seed: false })
 }
 
 /// One writer's zstd compression context at [`LEVEL`] and the output it writes each frame into,
@@ -780,7 +806,7 @@ pub(crate) mod tests {
                 reason = "the payload was just extended by the key, so the distance is within its length"
             )]
             payload.rotate_right(key.len());
-            Ok(Self { bytes: payload, key_end: key.len(), block })
+            Ok(Self { bytes: payload, key_end: key.len(), block, seed: false })
         }
     }
 

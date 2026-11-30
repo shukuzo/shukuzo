@@ -372,6 +372,17 @@ impl Store {
         Ok(held)
     }
 
+    /// Pins the certified changes region beginning at `from` for a logical occurrence.
+    pub fn pin_lookup_changes(
+        self: &Arc<Self>,
+        entry: &Entry,
+        occurrence: import::Occurrence,
+        from: u32,
+    ) -> Result<pin::Pin<'static>, StoreError> {
+        let physical = self.core.interpretation.entry(occurrence, entry)?;
+        self.pin(&Kind::Storage(file::Storage::Changes(physical)), from)
+    }
+
     /// Computes available history over files kept against closing and pruning.
     pub fn availability(
         self: &Arc<Self>,

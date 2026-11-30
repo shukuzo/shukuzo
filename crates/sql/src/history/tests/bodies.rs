@@ -21,7 +21,10 @@ use std::sync::Arc;
 
 mod admission;
 mod arguments;
+mod extensions;
 mod index;
+#[expect(trivial_numeric_casts, reason = "the derived encoder casts a discriminant")]
+mod outcome;
 mod selection;
 mod variant;
 mod vectors;
@@ -134,8 +137,14 @@ async fn raw_extrinsics_preserve_sql_bytes() {
         &[],
         &[],
     );
-    let session = tests::session(&store, 64 << 20).await;
-    let (_, source) = history::table(
+    let mut session = tests::session(&store, 64 << 20).await;
+    let found = tests::rows(
+        &mut session,
+        "SELECT block, index FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block, index",
+    ).await;
+    assert_eq!(found.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4094]);
+    assert_eq!(found.column(1).as_primitive::<UInt32Type>().values(), &[0, 1]);
+    let (_, source) = tests::table(
         &tests::statement(&session),
         Entry::Extrinsics,
         4093..=4094,
@@ -222,7 +231,7 @@ async fn events_and_extrinsics_preserve_values() {
     let mut bodies: Vec<_> = [
         Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Bare(4),
         Preamble::Signed(MultiAddress::Id(AccountId32::new([3; 32])), [9_u8; 64], ()),
-        Preamble::Signed(MultiAddress::<AccountId32, u32>::Index(3), [9_u8; 64], ()),
+        Preamble::Signed(MultiAddress::Raw(vec![5; 33]), [9_u8; 64], ()),
     ]
     .into_iter()
     .map(|preamble| {
@@ -236,13 +245,70 @@ async fn events_and_extrinsics_preserve_values() {
     bodies.push(OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&payload)).unwrap());
     let (_directory, store, _, _document) =
         tests::imported(states, [Vec::new(), bodies, Vec::new()], None, true, &[], &[], false);
-    let opened = tests::session(&store, 64 << 20).await;
-    // reason: the Events value's three rows and the body's four extrinsics cross a batch of two;
-    // the literal projection reads no column, so its scan emits count-only batches.
-    for sql in [
-        r#"SELECT * FROM "Ledger"."Events_history""#,
-        "SELECT * FROM extrinsics",
-        r#"SELECT 1 FROM "Ledger"."Events_history""#,
+    let mut opened = tests::session(&store, 64 << 20).await;
+    let events = tests::rows(
+        &mut opened,
+        "SELECT block, index, extrinsic_index, event.pallet, event.name FROM events          WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
+    )
+    .await;
+    assert_eq!(events.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4094, 4094]);
+    assert_eq!(events.column(1).as_primitive::<UInt32Type>().values(), &[0, 1, 2]);
+    assert_eq!(
+        events.column(2).as_primitive::<UInt32Type>().iter().collect::<Vec<_>>(),
+        [Some(0), None, None]
+    );
+    assert_eq!(
+        events.column(3).as_string_view().iter().collect::<Vec<_>>(),
+        [Some("Ledger"), Some("Other"), Some("Ledger")]
+    );
+    assert_eq!(
+        events.column(4).as_string_view().iter().collect::<Vec<_>>(),
+        [Some("Stored"), Some("Empty"), Some("Nested")]
+    );
+    let shadowed = tests::rows(
+        &mut opened,
+        "WITH extrinsics AS (SELECT 42 AS answer) SELECT answer FROM extrinsics",
+    )
+    .await;
+    assert_eq!(shadowed.num_rows(), 1);
+    let bounded = tests::rows(
+        &mut opened,
+        "SELECT index FROM extrinsics WHERE 4094 = block ORDER BY call.name, index",
+    )
+    .await;
+    assert_eq!(bounded.num_rows(), 4);
+    let through_projection = tests::rows(
+        &mut opened,
+        "SELECT x.index FROM (SELECT block, index FROM extrinsics) x WHERE x.block = 4094",
+    )
+    .await;
+    assert_eq!(through_projection.num_rows(), 4);
+    let refused = match opened
+        .prepare(
+            "SELECT count(*) FROM extrinsics",
+            datafusion::common::ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+    {
+        Ok(_) => panic!("the partial history has no body at block 1"),
+        Err(error) => shukuzo_core::error::report(&error),
+    };
+    assert!(
+        refused.contains("extrinsics")
+            && refused.contains("block 1")
+            && refused.contains("held intervals"),
+        "{refused}"
+    );
+    // reason: the body's four extrinsics cross a batch of two. The whole-value scan emits
+    // one row for the events list, including when a literal projects no columns.
+    for (sql, crosses) in [
+        ("SELECT * FROM table_changes('Ledger.Events', 4094, 4095)", false),
+        (
+            "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
+            true,
+        ),
+        ("SELECT 1 FROM table_changes('Ledger.Events', 4094, 4095)", false),
     ] {
         let plan = opened
             .prepare(sql, datafusion::common::ParamValues::List(Vec::new()), false)
@@ -259,7 +325,7 @@ async fn events_and_extrinsics_preserve_values() {
             datafusion::dataframe::DataFrame::new(state, plan.clone()).collect()
         };
         let unbounded = collect(8192).await.unwrap();
-        assert!(unbounded.iter().any(|batch| batch.num_rows() > 2), "{sql}");
+        assert_eq!(unbounded.iter().any(|batch| batch.num_rows() > 2), crosses, "{sql}");
         let bounded = collect(2).await.unwrap();
         assert!(bounded.iter().all(|batch| batch.num_rows() <= 2), "{sql}");
         let schema = Arc::new(plan.schema().as_arrow().clone());
@@ -268,10 +334,16 @@ async fn events_and_extrinsics_preserve_values() {
         assert_eq!(bounded, unbounded, "{sql}");
     }
     let mut queries = vec![
-        ("SELECT * FROM extrinsics ORDER BY block, index".into(), None),
-        (r#"SELECT * FROM "Ledger"."Events_history" ORDER BY block, index"#.into(), None),
+        ("SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index".into(), None),
+        (r#"SELECT * FROM (SELECT block, CAST(row_number() OVER (PARTITION BY block ORDER BY block) - 1 AS INT UNSIGNED) AS index, value FROM (SELECT block, unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095))) ORDER BY block, index"#.into(), None),
     ];
-    for (table, rows) in [("extrinsics", 4), (r#""Ledger"."Events_history""#, 3)] {
+    for (table, rows) in [
+        ("(SELECT block, index FROM extrinsics WHERE block BETWEEN 4093 AND 4095)", 4),
+        (
+            r#"(SELECT block, CAST(row_number() OVER (PARTITION BY block ORDER BY block) - 1 AS INT UNSIGNED) AS index, value FROM (SELECT block, unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095)))"#,
+            3,
+        ),
+    ] {
         for (filter, expected) in [
             ("", rows),
             (" WHERE block = 4094", rows),
@@ -355,17 +427,17 @@ async fn events_and_extrinsics_preserve_values() {
         tests::fields(session.tables(), Entry::Main(Entry::of(&key).into_owned()), 4094..=4094)
             .fields()
             .len(),
-        4
+        3
     );
     assert_eq!(
         tests::fields(session.tables(), Entry::Main(Entry::of(&key).into_owned()), 4095..=4095)
             .fields()
             .len(),
-        4
+        3
     );
     drop(files);
     let events = session.tables().code.as_ref().unwrap().metadata.events().unwrap().clone();
-    let (_, source) = history::table(
+    let (_, source) = tests::table(
         &tests::statement(&session),
         events.clone(),
         4094..=4095,
@@ -373,7 +445,7 @@ async fn events_and_extrinsics_preserve_values() {
     )
     .unwrap();
     let _ = context.register_table("event_history", Arc::new(source)).unwrap();
-    let view = context.sql("SELECT block, index, value.phase AS phase, value.event AS event, value.topics AS topics FROM event_history WHERE index IS NOT NULL AND value.event.pallet = 'Ledger'").await.unwrap();
+    let view = context.sql("SELECT block, CAST(row_number() OVER (PARTITION BY block ORDER BY block) - 1 AS INT UNSIGNED) AS index, record.phase AS phase, record.event AS event, record.topics AS topics FROM (SELECT block, unnest(value) AS record FROM event_history) WHERE record.event.pallet = 'Ledger'").await.unwrap();
     let _ = context
         .register_table(
             "ledger_events",
@@ -412,7 +484,7 @@ async fn events_and_extrinsics_preserve_values() {
             ),
         ]
     );
-    let (_, history) = history::table(
+    let (_, history) = tests::table(
         &tests::statement(&session),
         Entry::Extrinsics,
         4094..=4095,
@@ -432,12 +504,19 @@ async fn events_and_extrinsics_preserve_values() {
     assert_eq!(rows.num_rows(), 4);
     assert_eq!(rows.schema().field(2).data_type(), &DataType::FixedSizeBinary(32));
     assert_eq!(rows.schema().field(2).metadata(), types.account().unwrap().0.metadata());
-    // reason: the rows are bare, signed by `Id`, signed by `Index`, which names no account, and bare.
+    // reason: the middle rows have `Id` and `Raw` signers.
     for row in 0..4 {
         for (column, expected) in [
             ScalarValue::UInt32(Some(4094)),
             ScalarValue::UInt32(Some(row as u32)),
-            ScalarValue::FixedSizeBinary(32, if row == 1 { Some(vec![3; 32]) } else { None }),
+            ScalarValue::FixedSizeBinary(
+                32,
+                match row {
+                    1 => Some(vec![3; 32]),
+                    2 => Some(vec![5; 32]),
+                    _ => None,
+                },
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -447,7 +526,7 @@ async fn events_and_extrinsics_preserve_values() {
     }
     for direction in ["ASC", "DESC"] {
         let sql = format!(
-            "SELECT block, index, encode(signed_account, 'hex') AS signer FROM extrinsics ORDER BY block {direction} LIMIT 200"
+            "SELECT block, index, encode(signed_account, 'hex') AS signer FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block {direction} LIMIT 200"
         );
         let (plan, _statement) = session
             .prepare(&sql, datafusion::common::ParamValues::List(Vec::new()), false)
@@ -469,7 +548,11 @@ async fn events_and_extrinsics_preserve_values() {
             assert_eq!(limited.column(0).as_primitive::<UInt32Type>().value(row), 4094);
             assert_eq!(
                 ScalarValue::try_from_array(limited.column(2), row).unwrap(),
-                ScalarValue::Utf8((index == 1).then(|| hex::encode([3; 32])))
+                ScalarValue::Utf8(match index {
+                    1 => Some(hex::encode([3; 32])),
+                    2 => Some(hex::encode([5; 32])),
+                    _ => None,
+                })
             );
         }
     }
@@ -477,9 +560,9 @@ async fn events_and_extrinsics_preserve_values() {
     // The events source drops the absent vectors of 4094's neighbours and serves the order and
     // fetch; each statement equals itself over the collected relation, rows tied within a block
     // compared by their per-block counts.
-    let events = r#""Ledger"."Events_history""#;
+    let events = r#"(SELECT block, CAST(row_number() OVER (PARTITION BY block ORDER BY block) - 1 AS INT UNSIGNED) AS index, value FROM (SELECT block, unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095)))"#;
     let collected = tests::rows(&mut session, &format!("SELECT * FROM {events}")).await;
-    assert!(collected.column_by_name("index").unwrap().null_count() > 0);
+    assert_eq!(collected.column_by_name("index").unwrap().null_count(), 0);
     let reference = datafusion::prelude::SessionContext::new();
     let _ = reference.register_batch("events", collected).unwrap();
     let differential = async |session: &mut Session, sql: &str, rows_only: bool| {
@@ -530,7 +613,7 @@ async fn events_and_extrinsics_preserve_values() {
             }
         }
         let sql = format!(
-            "SELECT block, index, value.event.pallet AS pallet FROM {events} WHERE index IS NOT NULL ORDER BY block {direction} LIMIT 2"
+            "SELECT block, value FROM table_changes('Ledger.Events', 4094, 4095) ORDER BY block {direction} LIMIT 2"
         );
         let (plan, _statement) = session
             .prepare(&sql, datafusion::common::ParamValues::List(Vec::new()), false)
@@ -559,7 +642,9 @@ async fn events_and_extrinsics_preserve_values() {
     // User statements over both relations answer as over their collected rows; a scan's value
     // is narrowed only where a projection directly above the scan reads it by path, never where
     // it is read whole or read by an operator between them, and each side of a join apart.
-    let extrinsics = tests::rows(&mut session, "SELECT * FROM extrinsics").await;
+    let extrinsics =
+        tests::rows(&mut session, "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095")
+            .await;
     let _ = reference.register_batch("extrinsics", extrinsics).unwrap();
     let amount = "call.name";
     let mut narrowings = Vec::new();
@@ -574,9 +659,8 @@ async fn events_and_extrinsics_preserve_values() {
             format!(
                 "SELECT block, index FROM {events} WHERE index IS NOT NULL AND value.phase.tag IS NOT NULL ORDER BY block, index"
             ),
-            // reason: the scan reads only the paths the projection and the filters pushed into
-            // the scan name.
-            vec![true],
+            // reason: unnesting reads the complete value before filtering individual records.
+            vec![false],
         ),
         (
             format!(
@@ -584,17 +668,22 @@ async fn events_and_extrinsics_preserve_values() {
             ),
             vec![false],
         ),
-        ("SELECT * FROM extrinsics ORDER BY block, index".into(), vec![false]),
+        (
+            "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index"
+                .into(),
+            // reason: all columns still need the per-run programs for the shared shape.
+            vec![true],
+        ),
         (
             format!(
                 "SELECT a.block, a.index, a.value.event.pallet AS pallet, b.value.phase.tag AS phase FROM {events} a JOIN {events} b ON a.block = b.block AND a.index = b.index WHERE a.index IS NOT NULL ORDER BY a.block, a.index"
             ),
-            // reason: each side's scan reads only the path its projection names.
-            vec![true, true],
+            // reason: each side unnests a whole list before the join consumes member paths.
+            vec![false, false],
         ),
         (
             format!(
-                "SELECT x.block, x.index, x.{amount} AS amount, e.index AS event, e.value FROM extrinsics x JOIN {events} e ON x.block = e.block WHERE e.index IS NOT NULL ORDER BY x.block, x.index, e.index"
+                "SELECT x.block, x.index, x.{amount} AS amount, e.index AS event, e.value FROM extrinsics x JOIN {events} e ON x.block = e.block WHERE e.index IS NOT NULL AND x.block BETWEEN 4094 AND 4095 ORDER BY x.block, x.index, e.index"
             ),
             vec![true, false],
         ),
@@ -602,12 +691,11 @@ async fn events_and_extrinsics_preserve_values() {
             format!(
                 "SELECT value.event.pallet AS pallet, count(*) AS events FROM {events} WHERE index IS NOT NULL GROUP BY value.event.pallet ORDER BY pallet"
             ),
-            // reason: the scan reads only the grouped path.
-            vec![true],
+            vec![false],
         ),
         (
             format!(
-                "SELECT signed_account, count(*) AS calls, max({amount}) AS amount FROM extrinsics GROUP BY signed_account ORDER BY signed_account"
+                "SELECT signed_account, count(*) AS calls, max({amount}) AS amount FROM extrinsics WHERE block BETWEEN 4094 AND 4095 GROUP BY signed_account ORDER BY signed_account"
             ),
             vec![true],
         ),
@@ -633,7 +721,7 @@ async fn events_and_extrinsics_preserve_values() {
     }
     assert!(narrowings.iter().all(|(_, matches, _)| *matches), "{narrowings:#?}");
     let plan = session
-        .prepare("SELECT block, index, signed_account, encode(signed_account, 'hex') AS signer, encode(address.variants.\"Id\"._0, 'hex') AS address, call.encoded AS amount FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND signed_account IS NOT NULL AND call.name = 'Store' ORDER BY amount DESC LIMIT 10", datafusion::common::ParamValues::List(Vec::new()), false)
+        .prepare("SELECT block, index, signed_account, encode(signed_account, 'hex') AS signer, encode(address.variants.\"Id\"._0, 'hex') AS address, call.encoded AS amount FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND signed_account IS NOT NULL AND address.variants.\"Id\"._0 IS NOT NULL AND call.name = 'Store' ORDER BY amount DESC LIMIT 10", datafusion::common::ParamValues::List(Vec::new()), false)
         .await.map(|(plan, _)| plan)
         .unwrap();
     let selected = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
@@ -675,9 +763,9 @@ async fn events_and_extrinsics_preserve_values() {
     for (sql, expected) in [
         ("SELECT count(*) FROM items", 4),
         ("SELECT count(*) FROM items WHERE block = 4095", 0),
-        ("SELECT count(signed_account) FROM items", 1),
-        ("SELECT count(*) FROM items a JOIN items b USING (signed_account)", 1),
-        ("SELECT count(*) FROM items WHERE signed_account IS NULL", 3),
+        ("SELECT count(signed_account) FROM items", 2),
+        ("SELECT count(*) FROM items a JOIN items b USING (signed_account)", 2),
+        ("SELECT count(*) FROM items WHERE signed_account IS NULL", 2),
         ("SELECT count(*) FROM items WHERE address.variants.\"Id\"._0 = signed_account", 1),
         ("SELECT count(extensions) FROM items", 2),
         ("SELECT count(address) FROM items", 2),
@@ -687,16 +775,20 @@ async fn events_and_extrinsics_preserve_values() {
     }
     for (sql, expected) in [
         (
-            "SELECT count(*) FROM \"Ledger\".\"Events_history\" WHERE index IS NOT NULL AND value.event.pallet = 'Ledger'",
+            "SELECT count(*) FROM (SELECT unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095)) WHERE value.event.pallet = 'Ledger'",
             2,
         ),
         (
-            "SELECT count(*) FROM \"Ledger\".\"Events_history\" WHERE index IS NOT NULL AND value.event.pallet = 'Other'",
+            "SELECT count(*) FROM (SELECT unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095)) WHERE value.event.pallet = 'Other'",
             1,
         ),
-        ("SELECT count(*) FROM extrinsics", 4),
-        ("SELECT count(*) FROM \"Ledger\".\"Events\" WHERE index IS NULL", 1),
-        ("SELECT count(*) FROM entry_at('\"Ledger\".\"Events\"', 4094)", 3),
+        ("SELECT count(*) FROM extrinsics WHERE block BETWEEN 4094 AND 4095", 4),
+        ("SELECT count(*) FROM \"Ledger\".\"Events\" WHERE array_length(value) = 0", 1),
+        ("SELECT count(*) FROM \"Ledger\".\"Events\" VERSION AS OF 4094", 1),
+        (
+            "SELECT CAST(array_length(value) AS BIGINT) FROM \"Ledger\".\"Events\" VERSION AS OF 4094",
+            3,
+        ),
     ] {
         let rows = tests::rows(&mut session, sql).await;
         assert_eq!(rows.column(0).as_primitive::<Int64Type>().value(0), expected, "{sql}");
@@ -760,8 +852,7 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
         let expected = 2;
         for from in [4094, 4095] {
             let sql = format!(
-                "SELECT block, value.event.encoded AS value FROM storage('Ledger', 'Events', X'{identity}', {from}, 4095) ORDER BY block",
-                identity = hex::encode(identity)
+                "SELECT block, event.event.encoded AS value FROM (SELECT block, unnest(value) AS event FROM table_changes('Ledger.Events', {from}, 4095)) ORDER BY block"
             );
             let rows = tests::rows(&mut session, &sql).await;
             assert_eq!(rows.schema().field(1).data_type(), &DataType::BinaryView);
@@ -781,24 +872,21 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
             );
         }
         for sql in [
-            "SELECT block, value.event.encoded AS value FROM \"Ledger\".\"Events_history\" WHERE index IS NOT NULL AND value.event.pallet = 'Ledger' ORDER BY block",
-            "SELECT block, call.encoded AS value FROM extrinsics ORDER BY block",
+            "SELECT block, value.event.encoded AS value FROM (SELECT block, unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095)) WHERE value.event.pallet = 'Ledger' ORDER BY block",
+            "SELECT block, call.encoded AS value FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
         ] {
             let rows = tests::rows(&mut session, sql).await;
             assert_eq!(rows.schema().field(1).data_type(), &DataType::BinaryView);
             assert_eq!(rows.num_rows(), expected, "{sql}");
         }
         for sql in [
-            "SELECT * FROM \"Ledger\".\"Events\"",
-            "SELECT * FROM entry_at('\"Ledger\".\"Events\"', 4095)",
+            "SELECT block, hashed, unnest(value) AS value FROM Ledger.Events",
+            "SELECT block, hashed, unnest(value) AS value FROM Ledger.Events VERSION AS OF 4095",
         ] {
             let rows = tests::rows(&mut session, sql).await;
             assert_eq!(rows.num_rows(), 1, "{sql}");
-            for (name, expected) in [("block", 4095), ("index", 0)] {
-                let values = rows.column_by_name(name).unwrap().as_primitive::<UInt32Type>();
-                assert!(values.is_valid(0), "{sql}: {name}");
-                assert_eq!(values.value(0), expected, "{sql}: {name}");
-            }
+            let block = rows.column_by_name("block").unwrap().as_primitive::<UInt32Type>();
+            assert_eq!(block.value(0), 4095, "{sql}");
             let hashed = rows.column_by_name("hashed").unwrap().as_boolean();
             assert!(hashed.is_valid(0) && !hashed.value(0), "{sql}");
             let record = rows.column_by_name("value").unwrap().as_struct();
@@ -806,8 +894,8 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
             let phase = record.column_by_name("phase").unwrap().as_struct();
             assert!(phase.is_valid(0), "{sql}");
             assert_eq!(
-                phase.column_by_name("tag").unwrap().as_primitive::<UInt8Type>().value(0),
-                0
+                phase.column_by_name("tag").unwrap().as_string_view().value(0),
+                "ApplyExtrinsic"
             );
             let variants = phase.column_by_name("variants").unwrap().as_struct();
             let applied = variants.column_by_name("ApplyExtrinsic").unwrap().as_struct();
@@ -837,19 +925,19 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
     let (_directory, mut session) = genesis(state).await;
     for (sql, expected) in [
         (
-            "SELECT count(*) FROM \"Ledger\".\"Events_history\" WHERE index IS NOT NULL AND value.event.pallet = 'Ledger'",
+            "SELECT count(*) FROM (SELECT unnest(value) AS value FROM table_changes('Ledger.Events', 0, 0)) WHERE value.event.pallet = 'Ledger'",
             0,
         ),
         ("SELECT count(*) FROM extrinsics", 0),
         (
-            &format!(
-                "SELECT count(*) FROM storage('Ledger', 'Events', X'{}', 0, 0) WHERE index IS NULL AND value IS NULL",
-                hex::encode(identity)
-            ),
+            "SELECT count(*) FROM table_changes('Ledger.Events', 0, 0) WHERE array_length(value) = 0",
             1,
         ),
-        ("SELECT count(*) FROM \"Ledger\".\"Events\" WHERE index IS NULL", 1),
-        ("SELECT count(*) FROM entry_at('\"Ledger\".\"Events\"', 0) WHERE index IS NULL", 1),
+        ("SELECT count(*) FROM \"Ledger\".\"Events\" WHERE array_length(value) = 0", 1),
+        (
+            "SELECT count(*) FROM \"Ledger\".\"Events\" VERSION AS OF 0 WHERE array_length(value) = 0",
+            1,
+        ),
     ] {
         let rows = tests::rows(&mut session, sql).await;
         assert_eq!(rows.column(0).as_primitive::<Int64Type>().value(0), expected, "{sql}");
@@ -863,8 +951,6 @@ async fn historical_events_follow_the_selected_prefix() {
     let old = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
     let mut new = old.clone();
     new.pallets[0].storage.as_mut().unwrap().prefix = "Moved".into();
-    let identities =
-        [old.clone(), new.clone()].map(|metadata| tests::decoded(metadata.into()).identity());
     let old = metadata_code(1, 1, old.into());
     let new = metadata_code(1, 1, new.into());
     let records = |value| {
@@ -882,10 +968,9 @@ async fn historical_events_follow_the_selected_prefix() {
     ];
     let (_directory, store, _, _) = closed(states, Default::default(), None, true, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
-    for (identity, block, expected) in [(identities[0], 4094, 2), (identities[1], 4095, 3)] {
+    for (block, expected) in [(4094, 2), (4095, 3)] {
         let sql = format!(
-            "SELECT value.event.encoded AS value FROM storage('Ledger', 'Events', X'{}', {block}, {block}) WHERE index IS NOT NULL",
-            hex::encode(identity)
+            "SELECT event.event.encoded AS value FROM (SELECT unnest(value) AS event FROM table_changes('Ledger.Events', {block}, {block}))"
         );
         let rows = tests::rows(&mut session, &sql).await;
         assert_eq!(
@@ -895,7 +980,7 @@ async fn historical_events_follow_the_selected_prefix() {
     }
     let rows = tests::rows(
         &mut session,
-        "SELECT count(*) FROM \"Ledger\".\"Events_history\" WHERE index IS NOT NULL",
+        "SELECT count(*) FROM (SELECT unnest(value) AS value FROM table_changes('Ledger.Events', 4095, 4095))",
     )
     .await;
     assert_eq!(rows.column(0).as_primitive::<Int64Type>().value(0), 1);
@@ -976,8 +1061,11 @@ async fn extrinsics_block_filter_decodes_only_the_located_units() {
         .unwrap();
         let _ = store.pin(&kind, 4096).unwrap();
         let mut session = tests::session(&store, 64 << 20).await;
-        let full =
-            tests::rows(&mut session, "EXPLAIN ANALYZE SELECT count(*) FROM extrinsics").await;
+        let full = tests::rows(
+            &mut session,
+            "EXPLAIN ANALYZE SELECT count(*) FROM extrinsics WHERE block BETWEEN 4094 AND 4096",
+        )
+        .await;
         // reason: pages are shared through the store's cache, so a page another read decoded
         // counts as cached.
         let full = ["payloads_read", "payloads_cached"]
@@ -1005,7 +1093,7 @@ async fn extrinsics_block_filter_decodes_only_the_located_units() {
         assert_eq!(selected, 1.0, "the located block reads only its own page");
         assert!(selected < full);
         for (filter, expected) in [
-            ("", 4098),
+            (" WHERE block BETWEEN 4094 AND 4096", 4098),
             (" WHERE block = 4094", 4096),
             (" WHERE block = 4095", 1),
             (" WHERE block = 4096", 1),
@@ -1211,7 +1299,11 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
         .unwrap();
     for (relation, value, filter) in [
         ("extrinsics", "call.encoded", ""),
-        (r#""Ledger"."Events_history""#, "value.event.encoded", " AND index IS NOT NULL"),
+        (
+            r#"(SELECT block, CAST(0 AS INT UNSIGNED) AS index, unnest(value) AS value FROM table_changes('Ledger.Events', 4096, 4098))"#,
+            "value.event.encoded",
+            "",
+        ),
     ] {
         let base = format!(
             "SELECT block, index, {value} AS value FROM {relation} WHERE block BETWEEN 4096 AND 4098{filter}"
@@ -1283,10 +1375,10 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
                 let display = datafusion::physical_plan::displayable(physical.as_ref())
                     .indent(true)
                     .to_string();
-                assert!(
-                    !display.contains("SortExec") && !display.contains("FilterExec"),
-                    "{sql}: {display}"
-                );
+                assert!(!display.contains("FilterExec"), "{sql}: {display}");
+                if relation == "extrinsics" {
+                    assert!(!display.contains("SortExec"), "{sql}: {display}");
+                }
                 let batches =
                     datafusion::physical_plan::collect(physical, session.state().task_ctx())
                         .await

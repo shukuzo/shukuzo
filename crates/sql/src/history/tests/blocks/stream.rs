@@ -4,7 +4,7 @@ use crate::history::tests::{blocks, code};
 use crate::session::{Head, Session};
 use crate::{block, table};
 use arrow::array::{Array as _, AsArray as _, UInt32Array};
-use arrow::datatypes::{TimestampMicrosecondType, UInt32Type};
+use arrow::datatypes::{TimestampMillisecondType, UInt32Type};
 use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use datafusion::common::Result;
@@ -282,8 +282,8 @@ async fn block_chunks_preserve_bodies_and_timestamps() {
         assert_eq!(batch.num_rows(), 1);
         assert_eq!(batch.column(0).as_primitive::<UInt32Type>().value(0), 4093 + index as u32);
         assert_eq!(
-            batch.column(1).as_primitive::<TimestampMicrosecondType>().value(0),
-            times[index] as i64 * 1000
+            batch.column(1).as_primitive::<TimestampMillisecondType>().value(0),
+            i64::try_from(times[index]).unwrap()
         );
     }
     let captured =

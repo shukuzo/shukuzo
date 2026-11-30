@@ -363,7 +363,7 @@ pub(crate) fn run() {
                 let columns: Arc<[usize]> =
                     names.iter().map(|name| typed.fields().index_of(name).unwrap()).collect();
                 let sql = format!(
-                    "SELECT {} FROM entry_at('\"Measure\".\"Map\"', {AT}) ORDER BY key_0",
+                    "SELECT {} FROM \"Measure\".\"Map\" VERSION AS OF {AT} ORDER BY key_0",
                     names.join(", ")
                 );
                 let expected = expected(&typed, &input, &columns);

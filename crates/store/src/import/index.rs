@@ -1,5 +1,12 @@
+pub(crate) mod boundary;
 pub(crate) mod closing;
+pub(crate) mod domain;
+mod encoding;
+pub use encoding::LookupEncoding;
+pub(crate) mod extract;
 pub(crate) mod fold;
+pub(crate) mod identity;
+pub(crate) mod membership;
 pub(crate) mod prepare;
 pub(crate) mod snapshot;
 pub(crate) mod stream;
@@ -190,12 +197,6 @@ pub(crate) fn first_point(metadata: &redb::ReadOnlyTable<u8, u32>) -> Result<u32
     Ok(point)
 }
 
-/// The index whose file `kind` is.
-fn of(kind: &file::Storage) -> &Entry {
-    let (file::Storage::Changes(entry) | file::Storage::Snapshot(entry)) = kind;
-    entry
-}
-
 /// The state an index file's storage rows derive after, `parent` being its first block's parent
 /// state, or the snapshot block. The index's membership at the first history point `history` is
 /// its snapshot there, so a changes file starting at that point derives storage presence changes
@@ -264,7 +265,15 @@ impl<'held> SnapshotMode<'held> {
         match self {
             Self::Full(declarations) => {
                 let builder = RunBuilder::new_in(writing.scratch()?, end, None, Arc::clone(lease))?;
-                snapshot_from_state(builder, state, entry, declarations, end, None)
+                snapshot_from_state(
+                    builder,
+                    state,
+                    entry,
+                    declarations,
+                    end,
+                    writing.extension(),
+                    None,
+                )
             }
             Self::Merged { previous, files, excluded } => Ok(close::snapshot::merged(
                 &close::snapshot::Merging { writing, files, lease },
@@ -352,7 +361,7 @@ pub(crate) fn snapshot_from<B: sp_state_machine::Backend<sp_runtime::traits::Bla
     active: Option<&dyn Fn() -> bool>,
 ) -> Result<Snapshot, StoreError> {
     import::require_active(active)?;
-    let (Selection { runs, required }, _metadata) =
+    let (Selection { runs, required }, mut metadata) =
         snapshot_declarations(index, schemas, point, budget)?;
     // reason: the publication is loaded under the lease, and the reads it admits resolve their
     // files through it, which the lease keeps until it drops.
@@ -371,7 +380,8 @@ pub(crate) fn snapshot_from<B: sp_state_machine::Backend<sp_runtime::traits::Bla
     };
     let builder = RunBuilder::new(store, point, budget, Arc::new(lease))?;
     let declared = runs.first().expect("a selection holds at least one declaration").sources;
-    snapshot_keys(builder, declared, budget, active, |entry, prefix, append| match state {
+    let domain = snapshot_domain(index, declared, store.chain().extension(), &mut metadata)?;
+    snapshot_keys(builder, declared, &domain, budget, active, |entry, prefix, append| match state {
         Some(state) => snapshot_state_keys(state, prefix, append),
         None => {
             let mut input = stream::Input::new(
@@ -417,14 +427,33 @@ fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo
     index: &Entry,
     declarations: &[(RangeInclusive<u32>, Option<Sources>)],
     point: u32,
+    extension: &Extension,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
 ) -> Result<Snapshot, StoreError> {
-    let (Selection { runs, required: _ }, _metadata) =
+    let (Selection { runs, required: _ }, mut metadata) =
         snapshot_declarations(index, declarations, point, budget)?;
     let declared = runs.first().expect("a selection holds at least one declaration").sources;
-    snapshot_keys(builder, declared, budget, None, |_, prefix, append| {
+    let domain = snapshot_domain(index, declared, extension, &mut metadata)?;
+    snapshot_keys(builder, declared, &domain, budget, None, |_, prefix, append| {
         snapshot_state_keys(state, prefix, append)
     })
+}
+
+fn snapshot_domain(
+    index: &Entry,
+    sources: Option<&Sources>,
+    extension: &Extension,
+    admit: &mut Charge,
+) -> Result<domain::TypeDomain, StoreError> {
+    let Entry::Index(path) = index else { return Err(StoreError::UnsupportedEntry) };
+    let (source, _) = sources
+        .into_iter()
+        .flatten()
+        .map(|(_, declared)| declared)
+        .find(|(_, positions)| !positions.is_empty())
+        .ok_or(StoreError::UnsupportedMetadata)?;
+    domain::TypeDomain::new(source.types(), extension, path, admit)
+        .map_err(extract::alignment_error)
 }
 
 fn snapshot_state_keys<B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>>(
@@ -477,6 +506,7 @@ fn push_row(
 fn snapshot_keys(
     mut snapshot: RunBuilder,
     sources: Option<&Sources>,
+    domain: &domain::TypeDomain,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     active: Option<&dyn Fn() -> bool>,
     mut scan: impl FnMut(
@@ -487,7 +517,11 @@ fn snapshot_keys(
 ) -> Result<Snapshot, StoreError> {
     let mut rows = Vec::<Vec<u8>>::new();
     let mut charge = import::charge(budget, 0)?;
+    let point = snapshot.point();
     for (entry, (schema, positions)) in sources.into_iter().flatten() {
+        if positions.is_empty() {
+            continue;
+        }
         import::require_active(active)?;
         // reason: pruning's candidates contain only FRAME storage prefixes and Extrinsics, which schema omits.
         let Entry::Main(Key::Prefix(prefix)) = entry else { unreachable!("index storage source") };
@@ -495,8 +529,27 @@ fn snapshot_keys(
             let suffix = key.get(prefix.len()..).expect("a scanned key starts with its prefix");
             import::require_active(active)?;
             let mut scratch = import::charge(budget, 0)?;
-            for (_, member) in members_in(schema, positions, key, &mut scratch)? {
-                let term = (member, entry, suffix);
+            let projected = extract::storage_members(
+                schema,
+                positions,
+                entry,
+                key,
+                point,
+                domain,
+                &mut scratch,
+            )?;
+            let mut members = BTreeSet::new();
+            scratch.grow(availability::tree_bytes::<std::borrow::Cow<'_, [u8]>>(
+                projected.len() * 2,
+            )?)?;
+            for member in projected {
+                let bytes = domain
+                    .encoded(member.declaration, member.bytes, &mut scratch)
+                    .map_err(extract::alignment_error)?;
+                let _ = members.insert(bytes);
+            }
+            for member in members {
+                let term = (member.as_ref(), entry, suffix);
                 push_row(&mut snapshot, &mut rows, &mut charge, &term)?;
             }
             Ok(())
@@ -511,6 +564,8 @@ fn snapshot_keys(
 pub(crate) struct Wanted<'index> {
     /// The index the file belongs to.
     index: &'index Entry,
+    /// The kind of occurrence this physical region certifies.
+    occurrence: Option<identity::Occurrence>,
     /// The index's declarations over the closing's blocks.
     declarations: &'index [(RangeInclusive<u32>, Option<Sources>)],
     /// The blocks the file covers.
@@ -523,7 +578,29 @@ impl<'index> Wanted<'index> {
         declarations: &'index [(RangeInclusive<u32>, Option<Sources>)],
         blocks: RangeInclusive<u32>,
     ) -> Self {
-        Self { index, declarations, blocks }
+        Self { index, occurrence: None, declarations, blocks }
+    }
+
+    pub(crate) const fn kind(mut self, occurrence: identity::Occurrence) -> Self {
+        self.occurrence = Some(occurrence);
+        self
+    }
+
+    pub(crate) const fn occurrence(&self) -> Option<identity::Occurrence> {
+        self.occurrence
+    }
+
+    fn derives(&self, requested: identity::Occurrence) -> bool {
+        self.occurrence.is_none_or(|occurrence| occurrence == requested)
+    }
+
+    pub(crate) fn within(&self, blocks: RangeInclusive<u32>) -> Self {
+        Self {
+            index: self.index,
+            occurrence: self.occurrence,
+            declarations: self.declarations,
+            blocks,
+        }
     }
 
     pub(crate) const fn index(&self) -> &'index Entry {
@@ -591,14 +668,15 @@ fn declarations<'schemas>(
         point
     };
     let points = range.clone();
-    admit.grow(3 * schemas.len() * size_of::<Declaration<'_>>())?;
+    let from = schemas.partition_point(|(run, _)| *run.end() < point);
+    let to = schemas.partition_point(|(run, _)| run.start() <= points.end());
+    let selected = schemas.get(from..to).ok_or(StoreError::MissingMetadata { block: point })?;
     let mut runs = Vec::new();
-    for (run, schema) in schemas {
+    admit.reserve(&mut runs, selected.len())?;
+    for (run, schema) in selected {
         let start = (*run.start()).max(point);
         let end = (*run.end()).min(*points.end());
-        if start <= end {
-            runs.push(Declaration { blocks: start..=end, sources: schema.as_ref() });
-        }
+        runs.push(Declaration { blocks: start..=end, sources: schema.as_ref() });
     }
     let mut end: Option<u32> = None;
     let mut required = BTreeSet::new();
@@ -615,7 +693,11 @@ fn declarations<'schemas>(
         if source.end() >= points.start() && declaration.is_none() {
             return Err(StoreError::UnknownIndex { block: (*source.start()).max(*points.start()) });
         }
-        for declared in declaration.iter().flat_map(|sources| sources.keys()) {
+        for (declared, _) in declaration
+            .iter()
+            .flat_map(|sources| sources.iter())
+            .filter(|(_, (_, positions))| !positions.is_empty())
+        {
             if !required.contains(declared) {
                 admit.grow(declared.encoded_size() + availability::tree_bytes::<Entry>(2)?)?;
                 let _ = required.insert(declared.clone());
@@ -630,7 +712,7 @@ fn declarations<'schemas>(
 }
 
 /// A block range and the sources declared over it.
-struct Declaration<'sources> {
+pub(crate) struct Declaration<'sources> {
     blocks: RangeInclusive<u32>,
     sources: Option<&'sources Sources>,
 }
@@ -667,6 +749,8 @@ struct KeyFold<'fold, 'sources> {
     output: &'fold mut Vec<Row>,
     /// Admits the bytes the rows and the workspace grow by.
     admit: &'fold mut Charge,
+    /// The representative domains of the declaration runs and their boundary comparisons.
+    domains: Option<&'fold membership::Domains>,
 }
 
 /// One key's membership fold in one plan: its presence after the folded blocks, the latest
@@ -746,7 +830,7 @@ impl Folded {
         write: Option<bool>,
         fold: &mut KeyFold<'_, '_>,
     ) -> Result<(), StoreError> {
-        let KeyFold { schemas, entry: source, key, admit, points: _, output } = fold;
+        let KeyFold { schemas, entry: source, key, admit, points: _, output, domains } = fold;
         let entry = *source;
         // reason: the caller derives membership only from main storage entries.
         let Entry::Main(prefix) = entry else {
@@ -766,6 +850,24 @@ impl Folded {
                 break;
             }
             self.selected += 1;
+        }
+        if let Some(domains) = domains {
+            let before_declared = declared_at(schemas, previous, entry);
+            let after_declared = declared_at(schemas, self.selected, entry);
+            let before = if before { Presence::Present } else { Presence::Absent };
+            let after = if self.present { Presence::Present } else { Presence::Absent };
+            let boundary =
+                if previous != self.selected { domains.boundary(self.selected) } else { None };
+            let transition = membership::Transition {
+                entry,
+                key,
+                block,
+                before: domains.state(previous, before_declared, before),
+                after: domains.state(self.selected, after_declared, after),
+                boundary,
+                written: write.is_some(),
+            };
+            return transition.rows(admit, output);
         }
         if before == self.present && previous == self.selected {
             return Ok(());
@@ -942,7 +1044,11 @@ fn events<'declarations>(
 ) -> Result<Events<'declarations>, StoreError> {
     let Entry::Index(path) = index else { return Err(StoreError::UnsupportedEntry) };
     let mut events = Vec::new();
-    for (range, sources) in declarations {
+    let from = declarations.partition_point(|(range, _)| range.end() < blocks.start());
+    let to = declarations.partition_point(|(range, _)| range.start() <= blocks.end());
+    let selected =
+        declarations.get(from..to).ok_or(StoreError::MissingMetadata { block: *blocks.start() })?;
+    for (range, sources) in selected {
         let range = (*range.start()).max(*blocks.start())..=(*range.end()).min(*blocks.end());
         let Some((entry, (storage, _))) =
             sources.iter().flatten().find(|(_, (_, positions))| positions.is_empty())
@@ -956,10 +1062,8 @@ fn events<'declarations>(
                 let _ = types.insert(ty.id);
             }
         }
-        if !range.is_empty() && !types.is_empty() {
-            admit.grow(3 * size_of::<Event<'_>>())?;
-            events.push(Event { blocks: range, entry, storage: storage.as_ref(), types });
-        }
+        admit.grow(3 * size_of::<Event<'_>>())?;
+        events.push(Event { blocks: range, entry, storage: storage.as_ref(), types });
     }
     Ok(events)
 }
@@ -999,7 +1103,8 @@ impl<'declarations> Occurrences<'declarations> {
                 }
                 // reason: reported types can expand packed bytes and compact newtypes into walks
                 // absent from the whole-root program.
-                let program = Program::scanner(storage.types(), 0, &reported, &mut compilation)?;
+                let program =
+                    Program::scanner_item(storage.types(), 0, &reported, &mut compilation)?;
                 let node = availability::tree_bytes::<(
                     [u8; METADATA_HASH_LEN],
                     (Program, [bool; PALLET_COUNT]),

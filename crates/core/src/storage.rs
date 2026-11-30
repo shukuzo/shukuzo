@@ -112,7 +112,7 @@ impl error::Error for StorageError {
 ///
 #[derive(Debug)]
 pub struct KeyBatch<'programs> {
-    parts: Vec<Part<'programs>>,
+    parts: Vec<Option<Part<'programs>>>,
 }
 
 #[derive(Debug)]
@@ -129,9 +129,26 @@ impl<'programs> KeyBatch<'programs> {
         suffixes: &[&[u8]],
         admit: &mut Charge,
     ) -> Result<Self, StorageError> {
+        Self::selected(keys, hashers, suffixes, None, admit)
+    }
+
+    /// Validates every suffix while building only the selected parts. No mask keeps every part.
+    pub fn selected(
+        keys: &'programs [Program],
+        hashers: &[StorageHasher],
+        suffixes: &[&[u8]],
+        keep: Option<&[bool]>,
+        admit: &mut Charge,
+    ) -> Result<Self, StorageError> {
+        if hashers.is_empty() {
+            return match suffixes.iter().find(|suffix| !suffix.is_empty()) {
+                Some(suffix) => Err(StorageError::UnexpectedBytes { count: suffix.len() }),
+                None => Ok(Self { parts: Vec::new() }),
+            };
+        }
         let count = admission::multiply(suffixes.len(), 2)?;
         admission::vector::<&[u8]>(admit, count)?;
-        admission::vector::<Part<'_>>(admit, hashers.len())?;
+        admission::vector::<Option<Part<'_>>>(admit, hashers.len())?;
         let mut scratch = Vec::with_capacity(count);
         scratch.resize(suffixes.len(), &[][..]);
         scratch.extend_from_slice(suffixes);
@@ -155,20 +172,24 @@ impl<'programs> KeyBatch<'programs> {
                 };
                 *cursor = rest;
             }
-            parts.push(match reversible(hasher) {
+            let selected = keep.is_none_or(|mask| mask.get(index) == Some(&true));
+            let part = match reversible(hasher) {
                 Some(reversible) => {
-                    let bytes = cursors.iter().map(|cursor| cursor.len()).sum();
-                    let column = program
-                        .decoder(cursors.len(), bytes, admit)?
-                        .extend(cursors, admit)?
-                        .finish(admit)?;
+                    let decoded = if selected {
+                        Some(reversible_part(program, cursors, admit)?)
+                    } else {
+                        skip_part(program, cursors, admit)?;
+                        None
+                    };
                     if width != 0 {
                         check_prefixes(reversible, width, index, starts, cursors)?;
                     }
-                    Part::Value { column }
+                    decoded
                 }
-                None => hash_part(program, width, starts, admit)?,
-            });
+                None if selected => Some(hash_part(program, width, starts, admit)?),
+                None => None,
+            };
+            parts.push(part);
         }
         for cursor in cursors {
             if !cursor.is_empty() {
@@ -178,23 +199,54 @@ impl<'programs> KeyBatch<'programs> {
         Ok(Self { parts })
     }
 
-    /// Each key part's field and column: decoded values for reversible hashers, hashes otherwise.
+    /// The array of a selected part in the declaration's key order.
+    pub fn column(&self, part: usize) -> Option<&ArrayRef> {
+        match self.parts.get(part)?.as_ref()? {
+            Part::Value { column } => Some(column.value()),
+            Part::Hash { field: _, value } => Some(value),
+        }
+    }
+
+    /// Each selected key part's field and column: decoded values for reversible hashers, hashes otherwise.
     pub fn columns(&self) -> Columns<'_, 'programs> {
         Columns { parts: self.parts.iter() }
     }
 }
 
+fn reversible_part<'program>(
+    program: &'program Program,
+    cursors: &mut [&[u8]],
+    admit: &mut Charge,
+) -> Result<Part<'program>, StorageError> {
+    let bytes = cursors.iter().map(|cursor| cursor.len()).sum();
+    let column =
+        program.decoder(cursors.len(), bytes, admit)?.extend(cursors, admit)?.finish(admit)?;
+    Ok(Part::Value { column })
+}
+
+fn skip_part(
+    program: &Program,
+    cursors: &mut [&[u8]],
+    admit: &mut Charge,
+) -> Result<(), StorageError> {
+    for cursor in cursors {
+        program.pass_checked(cursor, &mut admit.split(0))?;
+    }
+    Ok(())
+}
+
 /// The key parts of a [`KeyBatch`], in key order.
 #[derive(Debug)]
 pub struct Columns<'batch, 'programs> {
-    parts: core::slice::Iter<'batch, Part<'programs>>,
+    parts: core::slice::Iter<'batch, Option<Part<'programs>>>,
 }
 
 impl<'batch> Iterator for Columns<'batch, '_> {
     type Item = (&'batch FieldRef, &'batch ArrayRef);
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.parts.next().map(|part| match part {
+        let part = self.parts.by_ref().flatten().next()?;
+        Some(match part {
             Part::Value { column } => (column.field(), column.value()),
             Part::Hash { field, value } => (field, value),
         })
@@ -244,6 +296,38 @@ fn hash_bytes<const WIDTH: usize>(starts: &[&[u8]]) -> Vec<u8> {
     hashes.into_flattened()
 }
 
+/// Validates one storage suffix, visiting the SCALE bytes of each reversible part in order.
+/// The caller accepts the visited values only after the whole suffix has been checked.
+pub fn key_parts<'key, Each: FnMut(usize, &'key [u8])>(
+    keys: &[Program],
+    hashers: &[StorageHasher],
+    mut suffix: &'key [u8],
+    admit: &mut Charge,
+    mut each: Each,
+) -> Result<(), StorageError> {
+    for (part, &hasher) in hashers.iter().enumerate() {
+        let Some(program) = keys.get(part) else {
+            return Err(StorageError::MissingProgram { part });
+        };
+        let width = hasher.len_excluding_key();
+        let start = suffix;
+        let Some(rest) = start.get(width..) else {
+            return Err(StorageError::UnexpectedEnd { part, available: start.len() });
+        };
+        suffix = rest;
+        if let Some(reversible) = reversible(hasher) {
+            let mut scratch = admit.split(0);
+            program.pass_checked(&mut suffix, &mut scratch)?;
+            let value = hash_value(reversible, width, part, start, suffix)?;
+            each(part, value);
+        }
+    }
+    if !suffix.is_empty() {
+        return Err(StorageError::UnexpectedBytes { count: suffix.len() });
+    }
+    Ok(())
+}
+
 /// Checks that each reversible key's hash prefix matches the bytes it hashes.
 fn check_prefixes(
     reversible: Prefix,
@@ -254,12 +338,25 @@ fn check_prefixes(
 ) -> Result<(), StorageError> {
     // reason: `starts` and `cursors` are the two halves of one scratch and have one length.
     for (start, rest) in starts.iter().zip(cursors) {
-        let expected = start.get(width..start.len() - rest.len()).map(reversible);
-        if expected.as_ref().and_then(|prefix| prefix.get(..width)) != start.get(..width) {
-            return Err(StorageError::HashMismatch { part: index });
-        }
+        let _ = hash_value(reversible, width, index, start, rest)?;
     }
     Ok(())
+}
+
+fn hash_value<'key>(
+    reversible: Prefix,
+    width: usize,
+    part: usize,
+    start: &'key [u8],
+    rest: &[u8],
+) -> Result<&'key [u8], StorageError> {
+    let value = start
+        .get(width..start.len() - rest.len())
+        .expect("a decoded part starts after its hash and ends at its remaining suffix");
+    if width != 0 && reversible(value).get(..width) != start.get(..width) {
+        return Err(StorageError::HashMismatch { part });
+    }
+    Ok(value)
 }
 
 /// The hash a reversible hasher writes before a key's SCALE bytes.
@@ -287,6 +384,22 @@ fn reversible(hasher: StorageHasher) -> Option<Prefix> {
         | StorageHasher::Twox128
         | StorageHasher::Twox256 => None,
     }
+}
+
+/// Appends a locally encoded key part and its reversible hash prefix.
+pub fn append_reversible_key(
+    hasher: StorageHasher,
+    encoded: &[u8],
+    key: &mut Vec<u8>,
+) -> Result<(), StorageError> {
+    let Some(hash) = reversible(hasher) else { return Err(StorageError::MissingHash) };
+    let width = hasher.len_excluding_key();
+    if width != 0 {
+        let prefix = hash(encoded);
+        key.extend_from_slice(prefix.get(..width).expect("the prefix has the hasher's width"));
+    }
+    key.extend_from_slice(encoded);
+    Ok(())
 }
 
 #[expect(

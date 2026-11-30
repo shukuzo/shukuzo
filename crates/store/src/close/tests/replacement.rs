@@ -129,6 +129,7 @@ fn resolved(
                 block,
                 None,
                 crate::import::history::point::Absent::Captured(None),
+                crate::availability::Provenance::Reported,
                 &mut shukuzo_core::memory::Charge::default(),
                 &mut reads,
                 None,

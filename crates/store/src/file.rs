@@ -17,7 +17,7 @@ use crate::StoreError;
 use crate::store::{Stored, named, regular};
 
 /// The version of the index files this binary derives, carried in their files-table kind.
-pub(crate) const INDEX_VERSION: u8 = 1;
+pub(crate) const INDEX_VERSION: u8 = 2;
 
 /// The rows one batch of a history read holds at most.
 pub const PAGE_ROWS: u32 = 512;
@@ -565,6 +565,27 @@ pub use raw::{Reads, Row};
 /// Fixed Rust page and metadata workspace admitted before a raw cursor is opened.
 pub const READ_BYTES: usize = 384 << 10;
 
+/// One stored version borrowed while its reader holds the bytes.
+#[derive(Debug)]
+pub struct Version<'row> {
+    /// The complete stored key.
+    pub key: &'row [u8],
+    /// The block of this version.
+    pub block: u32,
+    /// The checked native value, absent for a deletion.
+    pub value: Option<StorageBytes<&'row [u8]>>,
+}
+
+impl<'row> Version<'row> {
+    pub(crate) fn checked(
+        key: &'row [u8],
+        block: u32,
+        payload: &'row [u8],
+    ) -> Result<Self, StoreError> {
+        Ok(Self { key, block, value: storage(payload)? })
+    }
+}
+
 /// A native storage value, borrowed without allocating.
 pub fn storage(payload: &[u8]) -> Result<Option<StorageBytes<&[u8]>>, StoreError> {
     let Some((&tag, bytes)) = payload.split_first() else {
@@ -641,6 +662,10 @@ impl fmt::Debug for Extrinsics<'_> {
 }
 
 impl Extrinsics<'_> {
+    pub(crate) fn offset(&self) -> usize {
+        self.walk.offset() + 1
+    }
+
     /// The extrinsics the walk has left to yield, the empty body's one item counted.
     pub(crate) fn left(&self) -> u32 {
         self.walk.left() + u32::from(self.empty)

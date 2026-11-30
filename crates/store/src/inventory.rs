@@ -217,23 +217,39 @@ fn normalized_first(
     value: &[u8],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Vec<u8>>, StoreError> {
+    let Some(depth) = base_depth(pin, workspace, first, key, &mut unreserved, cancelled)? else {
+        return Ok(None);
+    };
+    let closest = merkle::closest_descendant(key, depth, key.len() * 2, value)?;
+    Ok(Some(closest.0.into_boxed_slice().into_vec()))
+}
+
+/// The depth of a native boundary node, using the keys present at its source's first block.
+pub(crate) fn base_depth(
+    pin: &crate::pin::Pin<'_>,
+    workspace: usize,
+    first: u32,
+    key: &[u8],
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<usize>, StoreError> {
     let window = first..=first;
     let mut keys = pin.scan_keys(workspace, first..=first, None)?;
-    let ControlFlow::Continue(before) = preceding(&mut keys, &window, key, cancelled)? else {
+    let ControlFlow::Continue(before) = preceding(&mut keys, &window, key, reserve, cancelled)?
+    else {
         return Ok(None);
     };
     if cancelled() {
         return Ok(None);
     }
+    reserve(key.len())?;
     keys.seek_key(Bound::Excluded(Vec::from(key)));
     let after =
-        keys.key_in(core::slice::from_ref(&window), &Bound::Unbounded, &mut unreserved, &|| false)?;
+        keys.key_in(core::slice::from_ref(&window), &Bound::Unbounded, reserve, &|| false)?;
     let neighbours = [before.as_deref(), Some(key), after.as_deref()];
+    reserve(4 * size_of::<usize>())?;
     let depths = merkle::descendant_depths(neighbours.into_iter().flatten());
-    let depth =
-        *depths.get(usize::from(before.is_some())).expect("every listed neighbour has a depth");
-    let closest = merkle::closest_descendant(key, depth, key.len() * 2, value)?;
-    Ok(Some(closest.0.into_boxed_slice().into_vec()))
+    Ok(depths.get(usize::from(before.is_some())).copied())
 }
 
 /// Finds a smaller key with the longest shared nibble prefix at the source's base block.
@@ -241,6 +257,7 @@ fn preceding(
     keys: &mut file::raw::paged::rows::KeyRows<'_>,
     window: &RangeInclusive<u32>,
     key: &[u8],
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ControlFlow<(), Option<Vec<u8>>>, StoreError> {
     let mut before = None;
@@ -251,18 +268,15 @@ fn preceding(
         }
         let middle = possible.start.midpoint(possible.end);
         let prefix = key.get(..middle.div_ceil(2)).expect("the prefix cannot exceed the key");
+        reserve(prefix.len())?;
         let mut from = Vec::from(prefix);
         if !middle.is_multiple_of(2) {
             let last = from.last_mut().expect("an odd prefix holds at least one byte");
             *last &= 0xF0;
         }
         keys.seek_key(Bound::Included(from));
-        let found = keys.key_in(
-            core::slice::from_ref(window),
-            &Bound::Unbounded,
-            &mut unreserved,
-            &|| false,
-        )?;
+        let found =
+            keys.key_in(core::slice::from_ref(window), &Bound::Unbounded, reserve, &|| false)?;
         if let Some(found) = found.filter(|found| found.as_slice() < key) {
             // The lexicographic interval from this lower prefix through the key shares the prefix.
             before = Some(found);
@@ -697,7 +711,7 @@ pub(crate) mod tests {
         let pin = held.held(&store.chain().genesis_hash(), &kind);
         let mut keys = pin.scan_keys(pin.read_bytes().unwrap(), 1..=1, None).unwrap();
         assert_eq!(
-            preceding(&mut keys, &(1..=1), &[0x40, 0x19], &|| false)
+            preceding(&mut keys, &(1..=1), &[0x40, 0x19], &mut unreserved, &|| false)
                 .unwrap()
                 .continue_value()
                 .unwrap()
@@ -705,7 +719,7 @@ pub(crate) mod tests {
             Some([0x40, 0x17].as_slice()),
         );
         assert_eq!(
-            preceding(&mut keys, &(1..=1), &[0x12], &|| false).unwrap(),
+            preceding(&mut keys, &(1..=1), &[0x12], &mut unreserved, &|| false).unwrap(),
             ControlFlow::Continue(None),
         );
     }

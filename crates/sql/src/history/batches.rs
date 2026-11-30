@@ -8,6 +8,7 @@ use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use shukuzo_core::memory::Charge;
 use shukuzo_store::file::{Row, Storage};
 use shukuzo_store::import::Direction;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ struct Projection {
     scan: Option<Scan>,
     blocks: Option<RangeInclusive<u32>>,
     counters: Option<Counters>,
-    output: shukuzo_core::memory::Charge,
+    output: Charge,
     active: Arc<dyn Fn() -> bool + Send + Sync>,
     batch_size: NonZeroUsize,
     remaining: Option<usize>,
@@ -26,7 +27,7 @@ struct Projection {
     reverse: Direction,
     next_input: usize,
     latest: bool,
-    rows: Option<native::Rows>,
+    rows: Option<native::Source>,
     decoder: Option<decode::Batches>,
     memory: MemoryReservation,
 }
@@ -76,7 +77,6 @@ impl Projection {
                 prefix: _,
                 exact: _,
                 provenance: _,
-                _allocation: _,
                 _inputs: _,
             }
             | Read::Latest {
@@ -103,7 +103,7 @@ impl Projection {
         )
     }
 
-    fn next_native(&mut self, bound: NonZeroUsize) -> Result<Option<native::Rows>> {
+    fn next_native(&mut self, bound: NonZeroUsize) -> Result<Option<native::Source>> {
         loop {
             let count = self.source.inputs.len();
             if self.next_input >= count {
@@ -118,6 +118,12 @@ impl Projection {
             let Some(input) = self.source.inputs.get(index) else {
                 unreachable!("the index is below the input count")
             };
+            if let Some(span) = &self.blocks
+                && let Some(blocks) = input.blocks()
+                && (span.end() < blocks.start() || blocks.end() < span.start())
+            {
+                continue;
+            }
             let admitting = match &self.scan {
                 Some(scan) => admitting(&scan.pruning)?,
                 None => Vec::new(),
@@ -142,6 +148,40 @@ impl Projection {
         }
     }
 
+    fn borrowed(
+        rows: &mut native::FileRows,
+        source: &HistoryTable,
+        fields: &SchemaRef,
+        bound: NonZeroUsize,
+        output: &mut Charge,
+    ) -> Result<Option<RecordBatch>> {
+        let Some(input) = source.inputs.get(rows.index()) else {
+            unreachable!("the cursor indexes a source input")
+        };
+        let Read::File {
+            kind: Storage::Changes(entry) | Storage::Snapshot(entry),
+            view: _,
+            blocks: _,
+            _allocation: _,
+        } = &input.read
+        else {
+            unreachable!("borrowed rows read storage files")
+        };
+        let Some(typed) = &input.typed else { unreachable!("borrowed rows are typed") };
+        let limit = shukuzo_store::schema::batch_rows(fields);
+        let limit = NonZeroUsize::new(limit).expect("storage decodes a nonempty window");
+        rows.visit(bound.min(limit), |rows| {
+            decode::versions(
+                rows,
+                entry,
+                typed,
+                fields,
+                source.selection.as_ref().map(|selection| &selection.programs),
+                output.split(0),
+            )
+        })
+    }
+
     fn advance(&mut self) -> Result<Option<RecordBatch>> {
         loop {
             if !(self.active)() {
@@ -161,22 +201,41 @@ impl Projection {
                 continue;
             }
             self.decoder = None;
-            if let Some(next) = self.rows.as_mut().and_then(Iterator::next) {
-                let (index, native) = next?;
-                self.decoder = Some(self.decoded(index, native, bound)?);
-                continue;
+            match &mut self.rows {
+                Some(native::Source::Owned(rows)) => {
+                    if let Some(next) = rows.next() {
+                        let (index, native) = next?;
+                        self.decoder = Some(self.decoded(index, native, bound)?);
+                        continue;
+                    }
+                }
+                Some(native::Source::Borrowed(rows)) if self.fields.fields().is_empty() => {
+                    if let Some(count) = rows.count_versions(bound)? {
+                        self.decoder =
+                            Some(decode::counted(count, Arc::clone(&self.fields), bound));
+                        continue;
+                    }
+                }
+                Some(native::Source::Borrowed(rows)) => {
+                    if let Some(batch) =
+                        Self::borrowed(rows, &self.source, &self.fields, bound, &mut self.output)?
+                    {
+                        return Ok(self.limited(batch));
+                    }
+                }
+                None => {}
             }
             self.rows = None;
             if self.latest {
                 self.latest = false;
                 self.next_input = self.source.inputs.len();
-                self.rows = Some(latest::rows(
+                self.rows = Some(native::Source::Owned(latest::rows(
                     Arc::clone(&self.source),
                     &self.context,
                     bound,
                     self.counters.clone(),
                     Arc::clone(&self.active),
-                )?);
+                )?));
                 continue;
             }
             self.rows = self.next_native(bound)?;
@@ -205,14 +264,20 @@ pub(crate) fn batches(
     scan: Option<Scan>,
     blocks: Option<RangeInclusive<u32>>,
     counters: Option<Counters>,
-    output: Arc<MemoryReservation>,
+    output: Charge,
     active: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<impl Iterator<Item = Result<RecordBatch>> + Send> {
     let configured = NonZeroUsize::new(context.session_config().batch_size());
     let Some(batch_size) = configured else { return Err(empty_batch_size()) };
     let remaining = scan.as_ref().and_then(|scan| scan.fetch);
     let fields = match &scan {
-        Some(scan) => Arc::clone(scan.properties.eq_properties.schema()),
+        Some(scan) => {
+            let schema = match &scan.outcomes {
+                Some(outcomes) => outcomes.body(),
+                None => scan.properties.eq_properties.schema(),
+            };
+            Arc::clone(schema)
+        }
         None => Arc::clone(&source.schema),
     };
     let reverse = scan.as_ref().map(|scan| scan.reverse).unwrap_or(Direction::Forward);
@@ -229,7 +294,7 @@ pub(crate) fn batches(
         scan,
         blocks,
         counters,
-        output: crate::table::charge(output)?,
+        output,
         active,
         batch_size,
         remaining,

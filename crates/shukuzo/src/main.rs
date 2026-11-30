@@ -1232,9 +1232,17 @@ async fn shell_statement(
         String::from(line)
     };
     query.sql = sql;
-    if let Err(error) = Box::pin(query_run(query, connection, at.as_ref(), stdout)).await {
-        // reason: standard error is the last channel; a failed write has nowhere to be reported.
-        writeln!(stderr, "{}", shukuzo_core::error::report(&error)).unwrap_or(());
+    match Box::pin(query_run(query, connection, at.as_ref(), stdout)).await {
+        Ok(()) => {
+            // reason: stdout has no further destination if the completion line cannot be written.
+            writeln!(stdout, "Success.").unwrap_or(());
+        }
+        Err(error) => {
+            // reason: the shell reports the statement error even if stdout has already failed.
+            writeln!(stdout, "Incomplete.").unwrap_or(());
+            // reason: standard error is the last channel; a failed write has nowhere to be reported.
+            writeln!(stderr, "{}", shukuzo_core::error::report(&error)).unwrap_or(());
+        }
     }
     false
 }

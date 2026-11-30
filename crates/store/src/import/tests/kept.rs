@@ -692,7 +692,7 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
         });
         store.core().cache.clear();
         let (value, reads) =
-            captured.point_row(&entry, block, query, Provenance::Reported, &mut admit);
+            captured.point_row(&entry, block, query, Provenance::Applied, &mut admit);
         assert!(value.unwrap().is_some());
         assert!(reads.iter().any(
             |crate::import::cursor::FileReads {
@@ -727,7 +727,7 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
                     calls.fetch_add(1, Ordering::Relaxed) + 1 != refusal
                 });
                 let (value, reads) =
-                    captured.point_row(&entry, block, query, Provenance::Reported, &mut admit);
+                    captured.point_row(&entry, block, query, Provenance::Applied, &mut admit);
                 let error = value.unwrap_err();
                 assert_eq!(error.kind(), ErrorKind::Exhausted);
                 assert!(matches!(error, StoreError::InsufficientMemory), "{error:?}");
@@ -768,7 +768,7 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
                 prefix,
                 8,
                 1 << 20,
-                Provenance::Reported,
+                Provenance::Applied,
                 shukuzo_core::memory::Charge::default(),
             )
             .unwrap();
@@ -998,7 +998,7 @@ fn open_row_count_decodes_nothing() {
             )
             .unwrap();
             if columns.is_some_and(<[usize]>::is_empty) {
-                count += crate::close::changes::tests::count_rows(&batch, &storage).unwrap();
+                count += crate::schema::Storage::count_native_rows(&rows).unwrap();
             } else {
                 let admit = shukuzo_core::memory::Charge::default();
                 count += storage

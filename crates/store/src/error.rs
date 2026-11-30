@@ -66,6 +66,34 @@ impl fmt::Display for VersionedArtifact {
     }
 }
 
+/// The position of an input in a block's derived index.
+#[derive(Debug)]
+pub enum IndexInput {
+    /// The block's event vector or the event at its zero-based position.
+    Event(Option<u32>),
+    /// The signer of the extrinsic at its zero-based position.
+    Signer(u32),
+    /// A full storage key, including its entry prefix.
+    Key(Box<[u8]>),
+}
+
+impl fmt::Display for IndexInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Event(None) => f.write_str("event record"),
+            Self::Event(Some(position)) => write!(f, "event {position}"),
+            Self::Signer(position) => write!(f, "signer of extrinsic {position}"),
+            Self::Key(key) => {
+                f.write_str("storage key 0x")?;
+                for byte in key {
+                    write!(f, "{byte:02x}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Reasons a store operation fails. Every module of the store returns it: the modules call each
 /// other in cycles, so the crate is one module with one enum.
 #[derive(Debug)]
@@ -182,6 +210,8 @@ pub enum StoreError {
         /// The failed check.
         cause: Arc<Self>,
     },
+    /// The executing runtime does not declare a unique block event record.
+    MissingEventDeclaration,
     /// The body of `block` has the extrinsics root `found`, another than its header's.
     ExtrinsicsRootMismatch {
         /// The block number.
@@ -240,6 +270,8 @@ pub enum StoreError {
     InvalidExtent,
     /// An extrinsic does not decode; the inner error says why.
     InvalidExtrinsic(ExtrinsicError),
+    /// The declarations of one index type do not share a key domain.
+    InvalidIndexDomain(Arc<shukuzo_core::schema::alignment::AlignmentError>),
     /// The configured hard forks are empty, unordered, or do not start at genesis.
     InvalidHardForks,
     /// A header path is not contiguous, does not fill its range or does not end where required.
@@ -272,6 +304,15 @@ pub enum StoreError {
     InvalidValue(DecodeError),
     /// A key exceeds the length its encoding holds.
     KeyTooLong,
+    /// The input of a derived index cannot be read.
+    InvalidIndexInput {
+        /// The block of the failed derivation.
+        block: u32,
+        /// The source within the block.
+        input: IndexInput,
+        /// The original source failure.
+        cause: Arc<Self>,
+    },
     /// The operating system refused to lock a file.
     Lock(io::Error),
     /// A block body does not decode.
@@ -568,6 +609,8 @@ pub enum StoreError {
     /// The store records its pruning as an earlier development layout did, one window with a
     /// selection of items, which this release does not open.
     UnsupportedPruning,
+    /// The event's outer variant does not wrap one pallet event.
+    UnsupportedEventShape,
     /// The store serves no such request.
     UnsupportedRequest,
     /// The database records store version `found`, or none, and not the version this release
@@ -705,6 +748,7 @@ impl StoreError {
             | Self::DuplicateCheckpoint
             | Self::DuplicateCodeSubstitute { block: _ }
             | Self::DuplicateSpecVersion { version: _ }
+            | Self::MissingEventDeclaration
             | Self::ExtrinsicsRootMismatch { block: _, found: _ }
             | Self::GenesisMismatch { found: _ }
             | Self::InvalidAliases
@@ -748,6 +792,7 @@ impl StoreError {
             | Self::UnsupportedGenesis
             | Self::UnsupportedHardFork
             | Self::UnsupportedMetadata
+            | Self::UnsupportedEventShape
             | Self::UnsupportedProofVersion { version: _ } => ErrorKind::Source,
             Self::MissingAncestry
             | Self::MissingAuthoritySet
@@ -786,12 +831,14 @@ impl StoreError {
             }
             Self::InvalidArrays(source) => kind(source.kind()),
             Self::InvalidExtrinsic(source) => kind(source.kind()),
+            Self::InvalidIndexDomain(_) => ErrorKind::Source,
             Self::InvalidMerkle(source) => kind(source.kind()),
             Self::InvalidScale(source) => kind(source.kind()),
             Self::InvalidSchema(source) => kind(source.kind()),
             Self::InvalidStorageKey(source) => kind(source.kind()),
             Self::InvalidValue(source) => kind(source.kind()),
             Self::ExecutionEntry { path: _, cause: _ }
+            | Self::InvalidIndexInput { block: _, input: _, cause: _ }
             | Self::ProgressClosed(_)
             | Self::UnreadSource(_) => {
                 unreachable!("innermost() returns a failure that wraps no other")
@@ -803,6 +850,7 @@ impl StoreError {
     fn innermost(&self) -> &Self {
         let mut error = self;
         while let Self::ExecutionEntry { path: _, cause: inner }
+        | Self::InvalidIndexInput { block: _, input: _, cause: inner }
         | Self::ProgressClosed(inner)
         | Self::UnreadSource(inner) = error
         {
@@ -816,6 +864,7 @@ impl StoreError {
     pub fn file(&self) -> Option<File> {
         match self.innermost() {
             Self::ExecutionEntry { path: _, cause: _ }
+            | Self::InvalidIndexInput { block: _, input: _, cause: _ }
             | Self::ProgressClosed(_)
             | Self::UnreadSource(_) => {
                 unreachable!("innermost() returns a failure that wraps no other")
@@ -859,6 +908,7 @@ impl StoreError {
             | Self::DuplicatePool
             | Self::DuplicateScratch { block: _ }
             | Self::DuplicateSpecVersion { version: _ }
+            | Self::MissingEventDeclaration
             | Self::ExtrinsicsRootMismatch { block: _, found: _ }
             | Self::FileTooLarge
             | Self::GenesisMismatch { found: _ }
@@ -879,6 +929,7 @@ impl StoreError {
             | Self::InvalidCursor
             | Self::InvalidExtent
             | Self::InvalidExtrinsic(_)
+            | Self::InvalidIndexDomain(_)
             | Self::InvalidHardForks
             | Self::InvalidHeaderPath
             | Self::InvalidLimit
@@ -976,6 +1027,7 @@ impl StoreError {
             | Self::UnsupportedHardFork
             | Self::UnsupportedJustification
             | Self::UnsupportedMetadata
+            | Self::UnsupportedEventShape
             | Self::UnsupportedProofVersion { version: _ }
             | Self::UnsupportedPruning
             | Self::UnsupportedRequest
@@ -1065,6 +1117,7 @@ impl fmt::Display for StoreError {
             Self::DuplicateSpecVersion { version } => {
                 write!(f, "more than one runtime has spec_version {version}")
             }
+            Self::MissingEventDeclaration => f.write_str("the runtime does not declare a unique event record"),
             Self::ExecutionEntry { path, cause: _ } => {
                 write!(f, "execution entry {} is refused", path.display())
             }
@@ -1104,6 +1157,7 @@ impl fmt::Display for StoreError {
             Self::InvalidCursor => f.write_str("cursor is read out of order"),
             Self::InvalidExtent => f.write_str("kept file extent lies outside its bounds"),
             Self::InvalidExtrinsic(_) => f.write_str("extrinsic does not decode"),
+            Self::InvalidIndexDomain(cause) => cause.fmt(f),
             Self::InvalidHardForks => f.write_str("configured hard forks are invalid"),
             Self::InvalidHeaderPath => f.write_str("header path is not contiguous"),
             Self::InvalidLimit => f.write_str("limit is zero"),
@@ -1121,6 +1175,15 @@ impl fmt::Display for StoreError {
             Self::InvalidStorageKey(_) => f.write_str("storage key does not encode"),
             Self::InvalidTag => f.write_str("tag names no kind this release reads"),
             Self::InvalidValue(_) => f.write_str("SCALE value does not decode into Arrow"),
+            Self::InvalidIndexInput { block, input, cause } => {
+                write!(f, "{input} at block {block} cannot be indexed because {cause}")?;
+                let mut source = error::Error::source(cause.as_ref());
+                while let Some(inner) = source {
+                    write!(f, " ({inner})")?;
+                    source = inner.source();
+                }
+                Ok(())
+            }
             Self::KeyTooLong => f.write_str("key exceeds its encoded length"),
             Self::Lock(_) => f.write_str("file is not locked"),
             Self::MalformedBody => f.write_str("block body does not decode"),
@@ -1305,6 +1368,7 @@ impl fmt::Display for StoreError {
             Self::UnsupportedProofVersion { version } => {
                 write!(f, "proof version {version} is unsupported, expected 1")
             }
+            Self::UnsupportedEventShape => f.write_str("the outer variant does not wrap one pallet event"),
             Self::UnsupportedRequest => f.write_str("the store serves no such request"),
             Self::UnsupportedVersion { found: None } => {
                 f.write_str("the database records no store version; keep it and sync or import into a new base path")
@@ -1348,6 +1412,7 @@ impl error::Error for StoreError {
             Self::Decompress(source) => Some(source),
             Self::InvalidArrays(source) => Some(source),
             Self::InvalidExtrinsic(source) => Some(source),
+            Self::InvalidIndexDomain(source) => Some(source.as_ref()),
             Self::InvalidMerkle(source) => Some(source),
             Self::InvalidScale(source) => Some(source),
             Self::InvalidSchema(source) => Some(source),
@@ -1358,6 +1423,7 @@ impl error::Error for StoreError {
             Self::ParseChainSpec(source) => Some(source),
             Self::MemoryAdmission(source) => Some(source.as_ref()),
             Self::ExecutionEntry { path: _, cause: source }
+            | Self::InvalidIndexInput { block: _, input: _, cause: source }
             | Self::ProgressClosed(source)
             | Self::UnreadSource(source) => Some(source.as_ref()),
             Self::ReadMetadata(source) => Some(source),
@@ -1388,6 +1454,7 @@ impl error::Error for StoreError {
             | Self::DuplicatePool
             | Self::DuplicateScratch { block: _ }
             | Self::DuplicateSpecVersion { version: _ }
+            | Self::MissingEventDeclaration
             | Self::ExtrinsicsRootMismatch { block: _, found: _ }
             | Self::FileLengthMismatch { file: _ }
             | Self::FileTooLarge
@@ -1487,6 +1554,7 @@ impl error::Error for StoreError {
             | Self::UnsupportedHardFork
             | Self::UnsupportedJustification
             | Self::UnsupportedMetadata
+            | Self::UnsupportedEventShape
             | Self::UnsupportedProofVersion { version: _ }
             | Self::UnsupportedPruning
             | Self::UnsupportedRequest

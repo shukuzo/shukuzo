@@ -12,6 +12,7 @@ use arrow::datatypes::{DataType, Field, SchemaRef};
 use frame_decode::storage::{StorageHasher, StorageInfo, StorageKeyInfo};
 use parity_scale_codec::Encode;
 use scale_info::{Registry, TypeInfo, meta_type};
+use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 
 use std::sync::Arc;
@@ -20,21 +21,14 @@ mod decodes;
 
 pub(crate) use decodes::DECODES;
 
-pub(crate) fn count_rows(
-    batch: &RecordBatch,
-    storage: &Storage,
-) -> Result<usize, crate::StoreError> {
-    super::count(batch.num_rows(), |row| super::batch_unit(batch, row, storage))
-}
-
 #[test]
-fn native_storage_batch_bound_keeps_every_sequence_element() {
+fn native_storage_batch_bound_keeps_whole_lists() {
     let mut registry = Registry::new();
     let value_id = registry.register_type(&meta_type::<Vec<u32>>()).id;
     let storage = Arc::new(
         Storage::new(
             ([7; 32], Arc::new(shukuzo_test_support::runtime::registry_metadata(registry.into()))),
-            StorageInfo {
+            &StorageInfo {
                 keys: Vec::new().into(),
                 value_id,
                 default_value: None,
@@ -82,7 +76,7 @@ fn native_storage_batch_bound_keeps_every_sequence_element() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let limit = 8 << 20;
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(limit).unwrap());
+    let budget = Arc::new(Budget::new(limit).unwrap());
     let larger = storage
         .decode_rows(
             rows,
@@ -96,7 +90,7 @@ fn native_storage_batch_bound_keeps_every_sequence_element() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert!(whole.iter().any(|batch| batch.num_rows() > 1));
-    assert!(whole.len() > 1);
+    assert_eq!(whole.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     assert!(bounded.iter().all(|batch| batch.num_rows() == 1));
     assert_eq!(larger, whole);
     let fields = whole[0].schema();
@@ -114,7 +108,6 @@ fn native_storage_batch_bound_keeps_every_sequence_element() {
 #[test]
 fn declared_schema_maps_refuse_and_release_query_admission() {
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use shukuzo_core::memory::Budget;
     use std::collections::BTreeSet;
 
     let directory = shukuzo_test_utils::directory::scratch();
@@ -292,7 +285,7 @@ fn typed_rows_are_independent_of_input_batching() {
                         [7; 32],
                         Arc::new(shukuzo_test_support::runtime::registry_metadata(registry.into())),
                     ),
-                    StorageInfo {
+                    &StorageInfo {
                         keys: vec![StorageKeyInfo { hasher: StorageHasher::Identity, key_id }]
                             .into(),
                         value_id,
@@ -382,7 +375,7 @@ fn typed_rows_are_independent_of_input_batching() {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(storage.count_native_rows(&native).unwrap(), expected.num_rows());
+            assert_eq!(Storage::count_native_rows(&native).unwrap(), expected.num_rows());
             drop(native);
             assert_eq!(arrow::compute::concat_batches(&views, &actual).unwrap(), expected);
         }
@@ -420,7 +413,7 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
     let storage = Arc::new(
         Storage::new(
             ([7; 32], Arc::new(shukuzo_test_support::runtime::registry_metadata(registry.into()))),
-            StorageInfo {
+            &StorageInfo {
                 keys: Vec::new().into(),
                 value_id,
                 default_value: None,
@@ -495,7 +488,7 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
         }
         native
     };
-    let refusal = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap()).charge(0).unwrap();
+    let refusal = Arc::new(Budget::new(1).unwrap()).charge(0).unwrap();
     let native =
         [crate::file::raw::storage(&[], 1, Some(StorageBytes::inline(&encoded)), usize::MAX)
             .unwrap()];
@@ -509,8 +502,8 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
                 None,
                 refusal
             )
-            .err()
-            .unwrap()
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .unwrap_err()
             .kind(),
         crate::ErrorKind::Exhausted
     );
@@ -660,6 +653,51 @@ fn selected_extrinsic_bridge_preserves_envelopes_and_omits_call_fields() {
     let envelope = read(vec![1], None);
     assert_eq!(envelope[0].num_columns(), 1);
     assert_eq!(envelope[0].column(0).to_data(), full[0].column(1).to_data());
+    native_body_projection(&table, &bare, &signed, selected);
+}
+
+fn native_body_projection(
+    table: &Arc<shukuzo_core::extrinsic::table::Table>,
+    bare: &[u8],
+    signed: &[u8],
+    selected: &RecordBatch,
+) {
+    use crate::file::Row;
+    use crate::import::Empty;
+
+    let paths = [vec![0], vec![1]];
+    let value = Arc::new(crate::schema::Selected::extrinsics(table, &paths).unwrap());
+    let projection = crate::schema::body_projection(
+        table,
+        Some(Arc::from([1, 0, 3])),
+        Some(value),
+        shukuzo_core::memory::Charge::default(),
+    )
+    .unwrap();
+    let mut body = vec![1];
+    body.extend(parity_scale_codec::Compact(2_u32).encode());
+    body.extend_from_slice(bare);
+    body.extend_from_slice(signed);
+    let row = Row::new(&1_u32.to_be_bytes(), 1, &body, usize::MAX).unwrap();
+    let marker = Row::new(&2_u32.to_be_bytes(), 2, &[1, 0], usize::MAX).unwrap();
+    let actual = projection
+        .native(vec![row.clone(), marker], Empty::Include, shukuzo_core::memory::Charge::default())
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(actual.as_slice(), core::slice::from_ref(selected));
+
+    let budget = Arc::new(Budget::new(1).unwrap());
+    let refused = projection.native(vec![row], Empty::Exclude, budget.charge(0).unwrap());
+    assert_eq!(refused.unwrap_err().kind(), crate::ErrorKind::Exhausted);
+    assert_eq!(budget.remaining_shared(), 1);
+
+    body.push(0);
+    let malformed = Row::new(&1_u32.to_be_bytes(), 1, &body, usize::MAX).unwrap();
+    let error = projection
+        .native(vec![malformed], Empty::Exclude, shukuzo_core::memory::Charge::default())
+        .unwrap_err();
+    assert!(matches!(error, crate::StoreError::MalformedBody), "{error:?}");
 }
 
 #[test]
@@ -670,7 +708,7 @@ fn typed_storage_rows_match_their_literal_envelopes() {
     let storage = Arc::new(
         Storage::new(
             ([7; 32], Arc::new(shukuzo_test_support::runtime::registry_metadata(registry.into()))),
-            StorageInfo {
+            &StorageInfo {
                 keys: vec![StorageKeyInfo { hasher: StorageHasher::Identity, key_id }].into(),
                 value_id,
                 default_value: None,
@@ -701,22 +739,24 @@ fn typed_storage_rows_match_their_literal_envelopes() {
     let fields = storage.fields();
     assert_eq!(
         fields.fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>(),
-        ["key_0", "index", "block", "hashed", "value"]
+        ["key_0", "block", "hashed", "value"]
+    );
+    let DataType::List(item) = fields.field(3).data_type() else {
+        panic!("the whole storage value is a list");
+    };
+    let list = arrow::array::ListArray::new(
+        Arc::clone(item),
+        arrow::buffer::OffsetBuffer::new(vec![0, 2, 3, 3, 3].into()),
+        Arc::new(UInt32Array::from(vec![101, 102, 201])),
+        Some(arrow::buffer::NullBuffer::from(vec![true, true, false, true])),
     );
     let expected = RecordBatch::try_new(
         Arc::clone(&fields),
         vec![
-            Arc::new(UInt32Array::from(vec![11, 11, 22, 33, 44])),
-            Arc::new(UInt32Array::from(vec![Some(0), Some(1), Some(0), None, None])),
-            Arc::new(UInt32Array::from(vec![7, 7, 11, 13, 17])),
-            Arc::new(BooleanArray::from(vec![
-                Some(false),
-                Some(false),
-                Some(true),
-                None,
-                Some(false),
-            ])),
-            Arc::new(UInt32Array::from(vec![Some(101), Some(102), Some(201), None, None])),
+            Arc::new(UInt32Array::from(vec![11, 22, 33, 44])),
+            Arc::new(UInt32Array::from(blocks.to_vec())),
+            Arc::new(BooleanArray::from(hashed.to_vec())),
+            Arc::new(list),
         ],
     )
     .unwrap();
@@ -767,7 +807,7 @@ fn raw_batch_decoders_refuse_invalid_schemas_and_nulls() {
     let storage = Arc::new(
         Storage::new(
             ([7; 32], Arc::clone(&metadata)),
-            StorageInfo {
+            &StorageInfo {
                 keys: vec![StorageKeyInfo { hasher: StorageHasher::Identity, key_id: scalar }]
                     .into(),
                 value_id: scalar,

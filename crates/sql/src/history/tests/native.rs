@@ -51,11 +51,11 @@ async fn reader_preserves_pool_and_logical_lease() {
     let block = schema.index_of("block").unwrap();
     let remaining = file::READ_BYTES / 2;
     let source = history::HistoryTable {
-        index: None,
+        outcomes: None,
         inputs: vec![history::Input {
             typed: None,
             read: history::Read::File {
-                view: history::FileView { history: Arc::new(captured), index: None },
+                view: Arc::new(captured),
                 kind: files.remove(0).0,
                 blocks: 4093..=4093,
                 _allocation: None,
@@ -63,6 +63,7 @@ async fn reader_preserves_pool_and_logical_lease() {
         }],
         schema: Arc::clone(&schema),
         selection: None,
+        block_shares: 0,
         pool: Arc::clone(&session.state().runtime_env().memory_pool),
     };
     let native = source.scan(session.state(), Some(&vec![block]), &[], None).await.unwrap();

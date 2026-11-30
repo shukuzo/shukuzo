@@ -662,6 +662,29 @@ fn bit_rows_reject_noncanonical_padding() {
 }
 
 #[test]
+fn a_storage_key_part_must_decode_its_text() {
+    let schema = schema::<String>();
+    let programs = decode::programs(&schema);
+    let hashers = [StorageHasher::Identity];
+    let invalid = [4, 0xFF];
+    let typed = KeyBatch::new(&programs, &hashers, &[&invalid], &mut Charge::default());
+    assert!(matches!(typed, Err(StorageError::InvalidKey(_))));
+    let projected = KeyBatch::selected(
+        &programs,
+        &hashers,
+        &[&invalid],
+        Some(&[false]),
+        &mut Charge::default(),
+    );
+    assert!(matches!(projected, Err(StorageError::InvalidKey(_))));
+    let result =
+        storage::key_parts(&programs, &hashers, &invalid, &mut Charge::default(), |_, _| {
+            panic!("invalid key has no reversible part");
+        });
+    assert!(matches!(result, Err(StorageError::InvalidKey(_))));
+}
+
+#[test]
 fn storage_key_reconstructs_hashers() {
     let mut registry = Registry::new();
     let id = registry.register_type(&meta_type::<u32>()).id;
@@ -700,6 +723,12 @@ fn storage_key_reconstructs_hashers() {
     suffix.extend_from_slice(&sp_crypto_hashing::blake2_256(&value));
 
     let programs = decode::programs(&schema);
+    let mut parts = Vec::new();
+    storage::key_parts(&programs, &hashers, &suffix, &mut Charge::default(), |part, bytes| {
+        parts.push((part, bytes));
+    })
+    .unwrap();
+    assert_eq!(parts, [(0, value.as_slice()), (1, &value), (2, &value)]);
     let key = KeyBatch::new(&programs, &hashers, &[&suffix], &mut Charge::default()).unwrap();
     assert_eq!(reencoded(&key, &schema, &hashers, 0), suffix);
     for (index, (field, value)) in key.columns().enumerate() {
@@ -711,14 +740,41 @@ fn storage_key_reconstructs_hashers() {
         assert_eq!(field.data_type(), &expected);
         assert_eq!(value.data_type(), &expected);
     }
-    for offset in [4, 16] {
+    for (part, offset) in [(1, 4), (2, 16)] {
         let mut bad = suffix.clone();
         bad[offset] ^= 1;
         assert!(matches!(
             KeyBatch::new(&decode::programs(&schema), &hashers, &[&bad], &mut Charge::default()),
-            Err(StorageError::HashMismatch { .. })
+            Err(StorageError::HashMismatch { part: found }) if found == part
+        ));
+        assert!(matches!(
+            storage::key_parts(&programs, &hashers, &bad, &mut Charge::default(), |_, _| {}),
+            Err(StorageError::HashMismatch { part: found }) if found == part
         ));
     }
+    let selected = KeyBatch::selected(
+        &programs,
+        &hashers,
+        &[&suffix],
+        Some(&[false, false, true]),
+        &mut Charge::default(),
+    )
+    .unwrap();
+    assert_eq!(selected.columns().count(), 1);
+    assert!(selected.column(0).is_none());
+    assert_eq!(selected.column(2).unwrap().as_ref(), key.column(2).unwrap().as_ref());
+    let mut tampered = suffix.clone();
+    tampered[4] ^= 1;
+    assert!(matches!(
+        KeyBatch::selected(
+            &programs,
+            &hashers,
+            &[&tampered],
+            Some(&[false, false, true]),
+            &mut Charge::default()
+        ),
+        Err(StorageError::HashMismatch { part: 1 })
+    ));
     let mut extra = suffix.clone();
     extra.push(0);
     assert!(matches!(

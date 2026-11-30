@@ -17,6 +17,7 @@ datafusion = { workspace = true, features = ["sql", "nested_expressions", "encod
 shukuzo-core = { path = "../core" }
 shukuzo-store = { path = "../store" }
 arrow.workspace = true
+chrono.workspace = true
 arrow-flight.workspace = true
 flatbuffers.workspace = true
 tonic.workspace = true

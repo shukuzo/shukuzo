@@ -12,7 +12,7 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use futures::TryStreamExt as _;
 use std::sync::Arc;
 
-const SQL: &str = "SELECT b.number, h.context FROM blocks b JOIN runtime_history h ON b.number >= h.from_block AND b.number < h.to_block WHERE b.number BETWEEN 4093 AND 4095 ORDER BY b.number, h.context";
+const SQL: &str = "SELECT b.number, h.context FROM blocks b JOIN runtime_history h ON b.number >= h.from_block AND b.number < h.to_block WHERE b.number BETWEEN 1 AND 3 ORDER BY b.number, h.context";
 
 fn captures(future: impl Future<Output = ()>) -> usize {
     let previous = CAPTURES.replace(0);
@@ -44,7 +44,7 @@ async fn rows(stream: SendableRecordBatchStream) -> RecordBatch {
     assert_eq!(batch.num_rows(), 6);
     let numbers = batch.column(0).as_primitive::<UInt32Type>();
     let contexts = batch.column(1).as_string::<i32>();
-    for (row, number) in [4093, 4093, 4094, 4094, 4095, 4095].into_iter().enumerate() {
+    for (row, number) in [1, 1, 2, 2, 3, 3].into_iter().enumerate() {
         assert_eq!(numbers.value(row), number);
         assert_eq!(contexts.value(row), if row % 2 == 0 { "execution" } else { "state" });
     }
@@ -53,7 +53,7 @@ async fn rows(stream: SendableRecordBatchStream) -> RecordBatch {
 
 #[test]
 fn prepared_statement_reuses_capture_through_status_and_streams() {
-    let (_directory, store, _, _) = tests::store(2, None);
+    let (_directory, store) = tests::genesis_store_at(2, 3);
     let count = captures(async {
         let session = tests::session(&store, 64 << 20).await;
         let (plan, statement) =
@@ -76,7 +76,7 @@ fn prepared_statement_reuses_capture_through_status_and_streams() {
 
 #[test]
 fn fresh_statements_keep_distinct() {
-    let (_directory, store, _, _) = tests::store(2, None);
+    let (_directory, store) = tests::genesis_store_at(2, 3);
     let count = captures(async {
         let session = tests::session(&store, 64 << 20).await;
         let (first_plan, first) =
@@ -99,7 +99,7 @@ fn fresh_statements_keep_distinct() {
 
 #[test]
 fn session_stream_shares_capture_with_result_status() {
-    let (_directory, store, _, _) = tests::store(2, None);
+    let (_directory, store) = tests::genesis_store_at(2, 3);
     let count = captures(async {
         let session = tests::session(&store, 64 << 20).await;
         let stream = session.stream(SQL, ParamValues::List(Vec::new())).await.unwrap();

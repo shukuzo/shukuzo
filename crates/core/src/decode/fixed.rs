@@ -36,6 +36,13 @@ impl Column {
 }
 
 impl Fixed {
+    pub(crate) fn owned_bytes(&self) -> usize {
+        size_of::<Self>()
+            + size_of_val(self.columns.as_ref())
+            + self.validity.as_deref().map(size_of_val).unwrap_or(0)
+            + self.columns.iter().map(|column| size_of_val(column.path.as_ref())).sum::<usize>()
+    }
+
     pub(crate) const fn validate(&self) -> bool {
         self.validate
     }
@@ -114,7 +121,7 @@ pub(crate) fn leaf_width(leaf: Leaf) -> Option<(usize, bool)> {
         Leaf::U32 | Leaf::I32 => (4, false),
         Leaf::U64 | Leaf::I64 => (8, false),
         Leaf::U128 | Leaf::I128 => (16, true),
-        Leaf::Wide => (32, false),
+        Leaf::Wide { codec: _ } => (32, false),
         Leaf::Char => (4, true),
         Leaf::Bytes(Some(size)) => (usize::try_from(size).ok()?, size == 0),
         Leaf::Str | Leaf::Bytes(None) | Leaf::Compact(_) => return None,

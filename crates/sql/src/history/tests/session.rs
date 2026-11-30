@@ -18,7 +18,7 @@ fn registry_definitions(state: &SessionState) -> BTreeSet<usize> {
         .iter()
         // DataFusion binds the time functions to the session's configuration at registration.
         .filter(|(name, definition)| {
-            name.as_str() != "variant"
+            !matches!(name.as_str(), "variant" | "range" | "generate_series")
                 && definition.inner().with_updated_config(state.config_options()).is_none()
         })
         .map(|(_, definition)| Arc::as_ptr(definition).addr())
@@ -90,7 +90,7 @@ async fn sessions_share_configuration_independent_definitions_and_execution_omit
         assert_eq!(actual.len(), expected.len());
         for (name, definition) in expected {
             let installed = actual.get(name).unwrap();
-            if name == "variant" {
+            if matches!(name.as_str(), "variant" | "range" | "generate_series") {
                 assert!(!Arc::ptr_eq(installed, definition));
             } else {
                 assert_eq!(installed, definition, "{name}");
@@ -107,7 +107,7 @@ async fn sessions_share_configuration_independent_definitions_and_execution_omit
 
 #[tokio::test]
 async fn runtime_services_preserve_query_pools_and_answers() {
-    let (_directory, store, _, _) = store(1, None);
+    let (_directory, store) = super::genesis_store(1);
     let finalized = store.authority_set().head().unwrap().clone();
     let owner = Head::new(Arc::clone(&store));
     let mut session = Session::new(&owner, finalized.clone(), 64 << 20).await.unwrap();
@@ -132,7 +132,8 @@ async fn runtime_services_preserve_query_pools_and_answers() {
             let pool = Arc::clone(&session.state().runtime_env().memory_pool);
             let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
             let batches: Vec<_> = stream.try_collect().await.unwrap();
-            let expected = collect(&reference, sql).await;
+            let oracle = sql.replace("sum(number)", "sum(CAST(number AS DECIMAL(28, 0)))");
+            let expected = collect(&reference, &oracle).await;
             assert_eq!(
                 arrow::compute::concat_batches(&expected.schema(), &batches).unwrap(),
                 expected
@@ -156,7 +157,8 @@ async fn native_session_reuse_requires_release_of_the_previous_runtime() {
     assert!(Arc::ptr_eq(&definition, &describing.state().scalar_functions()["to_timestamp"]));
     let schema =
         describing.schema("SELECT 1 AS value", ParamValues::List(Vec::new())).await.unwrap();
-    assert_eq!(schema.field(0).name(), "value");
+    assert_eq!(schema.fields().field(0).name(), "value");
+    drop(schema);
 
     let reused = Session::new(&owner, finalized.clone(), 64 << 20).await.unwrap();
     assert!(Arc::ptr_eq(&definition, &reused.state().scalar_functions()["to_timestamp"]));
@@ -184,7 +186,7 @@ async fn complete_task_context_preserves_information_schema_functions() {
     let (_directory, store, _, _) = store(1, None);
     let session = session(&store, 64 << 20).await;
     let mut stream = session.stream(
-        "SELECT (SELECT count(*)=3 FROM information_schema.routines WHERE routine_name IN ('ss58','count','row_number')) AND (SELECT count(*)>0 FROM information_schema.parameters WHERE specific_name='ss58')",
+        "SELECT (SELECT count(*)=3 FROM information_schema.routines WHERE routine_name IN ('ss58','count','row_number')) AND (SELECT count(*)>0 FROM information_schema.parameters WHERE specific_name='ss58') AND (SELECT count(*)>0 FROM information_schema.parameters WHERE specific_name='sum')",
         ParamValues::List(Vec::new()),
     ).await.unwrap();
     let batch = stream.next().await.unwrap().unwrap();
@@ -220,7 +222,7 @@ async fn prepared_relations_need_one_catalog_lookup() {
         }
     }
 
-    let (_directory, store, _, _) = store(1, None);
+    let (_directory, store) = super::genesis_store(1);
     let mut session = session(&store, 64 << 20).await;
     let catalogs = Arc::new(Catalogs {
         declared: Arc::clone(session.state().catalog_list()),
@@ -238,12 +240,12 @@ async fn prepared_relations_need_one_catalog_lookup() {
         assert_eq!(catalogs.reads.load(Ordering::Relaxed), 1, "{sql}");
     }
     let mut stream = session.stream(
-        "SELECT (SELECT count(*) FROM blocks) AS blocks, (SELECT count(*) FROM information_schema.routines WHERE function_type='TABLE' AND routine_name IN ('entry_at','storage_diff','storage','index')) AS functions",
+        "SELECT (SELECT count(*) FROM blocks) AS blocks, (SELECT count(*) FROM information_schema.routines WHERE function_type='TABLE' AND routine_name IN ('table_changes','storage_diff','index')) AS functions",
         ParamValues::List(Vec::new()),
     ).await.unwrap();
     let batch = stream.next().await.unwrap().unwrap();
     assert!(batch.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0) > 0);
-    assert_eq!(batch.column(1).as_primitive::<arrow::datatypes::Int64Type>().value(0), 4);
+    assert_eq!(batch.column(1).as_primitive::<arrow::datatypes::Int64Type>().value(0), 3);
 }
 
 #[tokio::test]
@@ -251,12 +253,14 @@ async fn unbound_table_functions_in_bound_constants_are_refused() {
     let (_directory, store, _, _) = store(1, None);
     let session = session(&store, 64 << 20).await;
     let result = session.prepare(
-        "SELECT * FROM entry_at('System.Number', (SELECT value FROM entry_at('System.Number',4094)))",
+        "SELECT * FROM table_changes('System.Number', (SELECT value FROM System.Number VERSION AS OF 4094))",
         ParamValues::List(Vec::new()),
         false,
     ).await;
+    let error = result.map(|(plan, _)| plan).unwrap_err();
     assert!(
-        matches!(result, Err(error) if error.to_string().contains("table function 'entry_at' not found"))
+        error.to_string().contains("subquer") || error.to_string().contains("bound constants"),
+        "{error}"
     );
 }
 
@@ -304,8 +308,10 @@ async fn sessions_register_only_bounded_scalar_functions() {
     let session = session(&store, 64 << 20).await;
     let registered: BTreeSet<&str> =
         session.state().scalar_functions().values().map(|function| function.name()).collect();
-    let admitted: BTreeSet<&str> =
-        crate::session::SCALARS.into_iter().chain(["ss58", "from_ss58", "variant"]).collect();
+    let admitted: BTreeSet<&str> = crate::session::SCALARS
+        .into_iter()
+        .chain(["ss58", "from_ss58", "variant", "range", "generate_series"])
+        .collect();
     assert_eq!(registered, admitted);
     for sql in [
         "SELECT array_length(array_repeat(1, 2147483647))",
@@ -320,8 +326,6 @@ async fn sessions_register_only_bounded_scalar_functions() {
         "SELECT array_resize(make_array(1), 2147483647)",
         "SELECT array_replace_all(make_array(1), 1, 2)",
         "SELECT array_to_string(make_array(1, 2), '-')",
-        "SELECT range(0, 2147483647)",
-        "SELECT generate_series(0, 2147483647)",
     ] {
         let error = session
             .prepare(sql, ParamValues::List(Vec::new()), false)
@@ -335,7 +339,7 @@ async fn sessions_register_only_bounded_scalar_functions() {
         "SELECT TRY_CAST(NULL AS INT[2][2147483647])",
         "SELECT 1 WHERE EXISTS (SELECT CAST(NULL AS INT[2]))",
         "SELECT * FROM (VALUES (NULL), (CAST(NULL AS INT[2147483647])))",
-        "SELECT * FROM entry_at('System.Account', CAST(NULL AS INT[2147483647]))",
+        "SELECT * FROM table_changes('System.Account', CAST(NULL AS INT[2147483647]))",
         "PREPARE widths(INT[2]) AS SELECT $1",
         "CREATE TABLE widths (v INT[2]) AS VALUES (NULL)",
     ] {
@@ -412,14 +416,13 @@ async fn repeated_statement_preparation_preserves_function_registries() {
 
 #[tokio::test]
 async fn pushed_block_ranges_match_filtering_a_materialized_table() {
-    let (_directory, store, _, _) = store(7, None);
+    let (_directory, store) = super::genesis_store(7);
     let mut session = session(&store, 64 << 20).await;
     let copied = SessionContext::new();
     let all = rows(&mut session, "SELECT number, hash FROM blocks").await;
     let _ = copied.register_batch("blocks", all).unwrap();
 
-    for (low, high) in [(0_u32, 0_u32), (0, 4093), (4092, 4095), (4095, 4094), (u32::MAX, u32::MAX)]
-    {
+    for (low, high) in [(0_u32, 0_u32), (0, 1), (1, 2), (2, 1), (u32::MAX, u32::MAX)] {
         for predicate in [
             format!("number BETWEEN {low} AND {high}"),
             format!("{low} <= number AND number < {high}"),

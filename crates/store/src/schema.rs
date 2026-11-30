@@ -1,5 +1,5 @@
 use core::fmt;
-use core::ops::RangeInclusive;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{AsArray as _, RecordBatch};
@@ -101,12 +101,13 @@ impl Pallet {
         Entries(self.storage.iter())
     }
 
-    /// The modifier and raw default of `entry`, if this pallet declares it.
-    pub fn default(&self, entry: &Entry) -> Option<(StorageEntryModifier, Vec<u8>)> {
-        self.storage
-            .iter()
-            .find(|declaration| &declaration.entry == entry)
-            .map(|declaration| (declaration.modifier.clone(), declaration.default.clone()))
+    pub(crate) fn schema(
+        &self,
+        entry: &Entry,
+        types: &schema::Schema,
+    ) -> Option<Result<Storage, StoreError>> {
+        let declaration = self.storage.iter().find(|declaration| &declaration.entry == entry)?;
+        Some(Storage::prepared(types, &declaration.info, Some(declaration)))
     }
 }
 
@@ -178,7 +179,7 @@ pub(crate) fn declarations(metadata: &RuntimeMetadata) -> Option<Declarations> {
                                 entry,
                                 modifier: raw.modifier.clone(),
                                 default: raw.default.clone(),
-                                info: info.into_owned(),
+                                info: info.clone().into_owned(),
                             }),
                             Err(error) => pallets = Err(error.into_owned()),
                         }
@@ -207,72 +208,10 @@ pub(crate) fn declarations(metadata: &RuntimeMetadata) -> Option<Declarations> {
         _ => None,
     }
 }
-
 /// The pallets `metadata` declares; `None` when its version has no portable types.
 #[cfg(any(test, feature = "testing"))]
 pub fn pallets(metadata: &RuntimeMetadata) -> Result<Option<Vec<Arc<Pallet>>>, StoreError> {
     declarations(metadata).map(|declared| declared.pallets.map_err(StoreError::from)).transpose()
-}
-
-/// A storage entry's declaration over one run of blocks.
-#[derive(Debug)]
-pub enum Declaration {
-    /// The run's metadata is unavailable at this source state.
-    Unavailable(u32),
-    /// The run's metadata does not declare the entry.
-    Absent,
-    /// The run's metadata declares the entry with this schema.
-    Storage(Arc<Storage>),
-}
-
-/// Which runs [`compatible`] accepts, and which runs it refuses.
-#[derive(Debug, Clone, Copy)]
-pub enum Ranges {
-    /// Every run, refusing any schema change.
-    Explicit,
-    /// A read at this block, refusing a schema other than the head's.
-    Point(u32),
-    /// The compatible runs before the first run that is not; newest-first runs give the head's
-    /// schema range.
-    Contiguous,
-}
-
-/// The runs, in start order, whose declaration is compatible with `selected`, as `mode` selects.
-pub fn compatible<Runs: Iterator<Item = Result<(RangeInclusive<u32>, Declaration), StoreError>>>(
-    selected: Arc<Storage>,
-    runs: Runs,
-    mode: Ranges,
-) -> Result<(Arc<Storage>, Vec<RangeInclusive<u32>>), StoreError> {
-    let mut ranges = Vec::new();
-    for run in runs {
-        let (range, current) = run?;
-        match current {
-            Declaration::Storage(current) if selected.compatible(&current) => ranges.push(range),
-            Declaration::Storage(_) => match mode {
-                Ranges::Contiguous => break,
-                Ranges::Point(block) => {
-                    return Err(StoreError::SchemaMismatch { block });
-                }
-                Ranges::Explicit => {
-                    return Err(StoreError::SchemaMismatch { block: *range.start() });
-                }
-            },
-            Declaration::Unavailable(state) => match mode {
-                Ranges::Contiguous if !ranges.is_empty() => break,
-                Ranges::Explicit | Ranges::Point(_) | Ranges::Contiguous => {
-                    return Err(StoreError::MissingMetadata { block: state });
-                }
-            },
-            Declaration::Absent => match mode {
-                Ranges::Contiguous => break,
-                Ranges::Explicit | Ranges::Point(_) => {
-                    return Err(StoreError::UnknownEntry { block: *range.start() });
-                }
-            },
-        }
-    }
-    ranges.sort_unstable_by_key(|range| *range.start());
-    Ok((selected, ranges))
 }
 
 /// The fields of raw storage rows: `key`, block, whether hashed, and `value`.
@@ -342,6 +281,13 @@ impl Selected {
         Ok(Self::Extrinsics { selection: table.selection(paths)? })
     }
 
+    pub(crate) fn size(&self) -> usize {
+        match self {
+            Self::Storage { program } => program.size(),
+            Self::Extrinsics { selection } => selection.size(),
+        }
+    }
+
     /// The decoded root field, after selection.
     pub fn field(&self) -> &arrow::datatypes::FieldRef {
         match self {
@@ -378,6 +324,14 @@ impl ExtrinsicBatches {
         Self { windows, charge }
     }
 
+    /// Checks stored extrinsics in order, with their block, ordinal and encoded bytes.
+    pub fn validate<E, Check: FnMut(u32, u32, &[u8]) -> Result<(), E>>(
+        &self,
+        check: Check,
+    ) -> Result<(), E> {
+        self.windows.validate(check)
+    }
+
     /// Decodes one batch into its caller's output charge. The caller retains that charge
     /// across any projection sharing the batch's buffers.
     pub fn read(&mut self, output: &mut Charge) -> Result<Option<RecordBatch>, StoreError> {
@@ -402,6 +356,16 @@ impl Iterator for ExtrinsicBatches {
             Err(error) => Some(Err(error)),
         }
     }
+}
+
+/// Compiles the native output shape of one extrinsic declaration.
+pub fn body_projection(
+    table: &Arc<shukuzo_core::extrinsic::table::Table>,
+    columns: Option<Arc<[usize]>>,
+    value: Option<Arc<Selected>>,
+    charge: Charge,
+) -> Result<Arc<BodyProjection>, StoreError> {
+    BodyProjection::new(table, columns, value, charge)
 }
 
 /// Decodes the selected body columns directly, skipping unselected value fields by type.
@@ -477,21 +441,22 @@ pub struct Storage {
     types: schema::Schema,
     info: StorageInfo<'static, u32>,
     hashers: Vec<StorageHasher>,
-    sequence: Option<usize>,
     fields: SchemaRef,
     /// One whole program per key part and the value, built with the schema.
     programs: Vec<Program>,
 }
 
+pub use crate::close::changes::{BodyProjection, StorageProjection};
+
 /// Iterator over the typed batches of storage rows, returned by [`Storage::decode_batches`] and
 /// [`Storage::decode_rows`].
 pub struct Batches {
-    typed: changes::Typed,
+    typed: changes::Typed<'static>,
     charge: Charge,
 }
 
 impl Batches {
-    pub(crate) const fn new(typed: changes::Typed, charge: Charge) -> Self {
+    pub(crate) const fn new(typed: changes::Typed<'static>, charge: Charge) -> Self {
         Self { typed, charge }
     }
 
@@ -523,10 +488,7 @@ impl Iterator for Batches {
 
 impl fmt::Debug for Storage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Storage")
-            .field("metadata", &self.metadata())
-            .field("sequence", &self.sequence)
-            .finish_non_exhaustive()
+        f.debug_struct("Storage").field("metadata", &self.metadata()).finish_non_exhaustive()
     }
 }
 
@@ -535,19 +497,19 @@ impl Storage {
     #[cfg(any(test, feature = "testing"))]
     pub fn new(
         runtime: ([u8; IDENTITY_BYTES], Arc<frame_metadata::RuntimeMetadataPrefixed>),
-        info: StorageInfo<'_, u32>,
+        info: &StorageInfo<'_, u32>,
     ) -> Result<Self, StoreError> {
         let (identity, metadata) = runtime;
         let types = schema::Schema::new(metadata, &identity, &[])?;
-        Self::prepared(&types, info)
+        Self::prepared(&types, info, None)
     }
 
-    pub(crate) fn prepared(
+    fn prepared(
         owner: &schema::Schema,
-        info: StorageInfo<'_, u32>,
+        info: &StorageInfo<'_, u32>,
+        declaration: Option<&Declared>,
     ) -> Result<Self, StoreError> {
-        let schema::SelectedStorage { schema: types, hashers, sequence } =
-            owner.clone().storage(&info)?;
+        let schema::SelectedStorage { schema: types, hashers } = owner.clone().storage(info)?;
         let mut fields = Vec::new();
         // reason: the columns hold one per hasher and then the value, so the hashers bound the loop.
         for (&hasher, column) in hashers.iter().zip(types.columns()) {
@@ -558,16 +520,13 @@ impl Storage {
                 let length = i32::try_from(hasher.len_excluding_key())
                     .expect("a hasher's digest length fits in i32");
                 Arc::new(
-                    field
-                        .as_ref()
-                        .clone()
-                        .with_data_type(DataType::FixedSizeBinary(length))
-                        .with_nullable(false),
+                    Field::new(field.name(), DataType::FixedSizeBinary(length), false)
+                        .with_metadata(HashMap::from([(
+                            String::from("hasher"),
+                            format!("{hasher:?}"),
+                        )])),
                 )
             });
-        }
-        if sequence.is_some() {
-            fields.push(Arc::new(Field::new("index", DataType::UInt32, true)));
         }
         fields.push(Arc::new(Field::new("block", DataType::UInt32, false)));
         fields.push(Arc::new(Field::new("hashed", DataType::Boolean, true)));
@@ -576,12 +535,24 @@ impl Storage {
             .get(hashers.len())
             .expect("a storage schema has a value column after its key columns")
             .1;
-        fields.push(Arc::new(value.as_ref().clone().with_nullable(true)));
+        let mut value = value.as_ref().clone().with_nullable(true);
+        if let Some(declaration) = declaration {
+            let modifier = match &declaration.modifier {
+                StorageEntryModifier::Optional => "Optional",
+                StorageEntryModifier::Default => "Default",
+            };
+            let _ = value.metadata_mut().insert(String::from("modifier"), String::from(modifier));
+            let _ = value.metadata_mut().insert(
+                String::from("default"),
+                format!("0x{}", hex::encode(&declaration.default)),
+            );
+        }
+        fields.push(Arc::new(value));
         let fields = Arc::new(arrow::datatypes::Schema::new(fields));
         let programs: Result<Vec<Program>, _> =
             (0..types.columns().len()).map(|column| Program::new(&types, column)).collect();
         let programs = programs?;
-        Ok(Self { types, info: info.into_owned(), hashers, sequence, fields, programs })
+        Ok(Self { types, info: info.clone().into_owned(), hashers, fields, programs })
     }
 
     pub(crate) fn metadata(&self) -> [u8; IDENTITY_BYTES] {
@@ -607,9 +578,32 @@ impl Storage {
         columns: Option<Arc<[usize]>>,
         value: Option<Arc<Selected>>,
         limit: Option<core::num::NonZeroUsize>,
-        charge: Charge,
+        mut charge: Charge,
     ) -> Result<Batches, StoreError> {
-        changes::storage_rows(rows, entry, self, columns, value, limit, charge)
+        self.projection(columns.as_deref(), value, charge.split(0))?
+            .rows(rows, entry, limit, charge)
+    }
+
+    /// Decodes one bounded delivery of borrowed versions into the caller's charge.
+    pub fn decode_versions(
+        self: &Arc<Self>,
+        rows: &[crate::file::Version<'_>],
+        entry: &Entry,
+        columns: Option<Arc<[usize]>>,
+        value: Option<Arc<Selected>>,
+        charge: &mut Charge,
+    ) -> Result<Option<RecordBatch>, StoreError> {
+        self.projection(columns.as_deref(), value, charge.split(0))?.versions(rows, entry, charge)
+    }
+
+    /// Compiles the native output shape of a declaration and its selected value.
+    pub fn projection(
+        self: &Arc<Self>,
+        columns: Option<&[usize]>,
+        value: Option<Arc<Selected>>,
+        charge: Charge,
+    ) -> Result<Arc<StorageProjection>, StoreError> {
+        StorageProjection::new(self, columns, value, changes::ArrowShape::Views, charge)
     }
 
     /// The fields a decode of the selected `columns` and value returns; every field when
@@ -624,13 +618,17 @@ impl Storage {
         }
         let mut fields = Vec::from(&**self.fields.fields());
         let at = self.fields.index_of("value")?;
-        if columns.is_none_or(|columns| columns.contains(&at)) {
+        if columns.is_none_or(|columns| columns.contains(&at))
+            && let Some(value) = value
+        {
             let slot = fields.get_mut(at).expect("index_of names a field of the schema");
-            let field = match value {
-                Some(value) => Arc::clone(value.field()),
-                None => Arc::clone(slot),
-            };
-            *slot = Arc::new(field.as_ref().clone().with_nullable(true));
+            let mut field = value.field().as_ref().clone().with_nullable(true);
+            for name in ["modifier", "default"] {
+                if let Some(annotation) = slot.metadata().get(name) {
+                    let _ = field.metadata_mut().insert(String::from(name), annotation.clone());
+                }
+            }
+            *slot = Arc::new(field);
         }
         let fields = arrow::datatypes::Schema::new(fields);
         Ok(Arc::new(match columns {
@@ -639,9 +637,9 @@ impl Storage {
         }))
     }
 
-    /// The rows decoding `rows` yields: one per scalar value or sequence element.
-    pub fn count_native_rows(&self, rows: &[crate::file::Row]) -> Result<usize, StoreError> {
-        changes::count_native_rows(rows, self)
+    /// The rows decoding `rows` yields: one per storage item.
+    pub fn count_native_rows(rows: &[crate::file::Row]) -> Result<usize, StoreError> {
+        changes::count_native_rows(rows)
     }
 
     fn validate(batch: &RecordBatch) -> Result<(), StoreError> {
@@ -692,6 +690,11 @@ impl Storage {
             .expect("a storage schema has one program per key part")
     }
 
+    /// The encoded default, when an absent key has a declared value.
+    pub fn default_value(&self) -> Option<&[u8]> {
+        self.info.default_value.as_deref()
+    }
+
     /// The whole value's program.
     pub fn value(&self) -> &Program {
         self.programs
@@ -709,15 +712,9 @@ impl Storage {
         &self.hashers
     }
 
-    pub(crate) fn sequence(&self) -> Option<usize> {
-        self.sequence
-    }
-
     /// Whether rows of both schemas decode to the same columns.
     pub fn compatible(&self, other: &Self) -> bool {
-        self.sequence == other.sequence
-            && self.hashers == other.hashers
-            && self.types.compatible(&other.types)
+        self.hashers == other.hashers && self.types.compatible(&other.types)
     }
 
     /// Every field a decode returns.

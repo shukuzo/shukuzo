@@ -162,8 +162,8 @@ async fn open_index_batches_refuse_and_release_query_memory() {
                     name,
                     modifier: v14::StorageEntryModifier::Optional,
                     ty: v14::StorageEntryType::Map {
-                        hashers: vec![v14::StorageHasher::Identity],
-                        key: meta_type::<AccountId32>(),
+                        hashers: vec![v14::StorageHasher::Identity; 2],
+                        key: meta_type::<(AccountId32, u32)>(),
                         value: meta_type::<u32>(),
                     },
                     default: Vec::new(),
@@ -181,8 +181,7 @@ async fn open_index_batches_refuse_and_release_query_memory() {
     let mut after = before.clone();
     let prefix = key("Map");
     for account in 0..128_u32 {
-        let mut suffix = [0; 32];
-        suffix[..4].copy_from_slice(&account.to_le_bytes());
+        let suffix = (AccountId32::new([0; 32]), account).encode();
         let _ = after.insert([prefix.as_slice(), &suffix].concat(), account.encode());
     }
     let states = [before, after];
@@ -194,53 +193,7 @@ async fn open_index_batches_refuse_and_release_query_memory() {
     let index = Entry::Index(scale_info::Path {
         segments: AccountId32::type_info().path.segments.into_iter().map(str::to_owned).collect(),
     });
-    let Entry::Index(path) = &index else { unreachable!() };
-    let mut planning = tests::statement(&session);
-    let planning_pool = Arc::new(GreedyMemoryPool::new(64 << 20));
-    planning.pool = planning_pool.clone();
-    let value = ScalarValue::Binary(Some(vec![0; 32]));
-    assert_eq!(
-        crate::index::argument(
-            &planning,
-            path,
-            planning.tables.store.chain().extension().index_path(path),
-            &value,
-            4094..=4094
-        )
-        .unwrap(),
-        vec![0; 32],
-    );
-    assert_eq!(planning_pool.reserved(), 0);
-    let planning_refused = Arc::new(GreedyMemoryPool::new(1024));
-    planning.pool = planning_refused.clone();
-    let error = crate::index::argument(
-        &planning,
-        path,
-        planning.tables.store.chain().extension().index_path(path),
-        &value,
-        4094..=4094,
-    )
-    .unwrap_err();
-    assert!(
-        shukuzo_core::error::report(&error).contains("index candidates"),
-        "{}",
-        shukuzo_core::error::report(&error)
-    );
-    assert_eq!(planning_refused.reserved(), 0);
-    planning.pool = planning_pool.clone();
-    assert_eq!(
-        crate::index::argument(
-            &planning,
-            path,
-            planning.tables.store.chain().extension().index_path(path),
-            &value,
-            4094..=4094
-        )
-        .unwrap(),
-        vec![0; 32],
-    );
-    assert_eq!(planning_pool.reserved(), 0);
-    let selected = crate::tables::Statement::capture(
+    let mut planning = crate::tables::Statement::capture(
         session.tables(),
         &session.state().runtime_env().memory_pool,
         &[shukuzo_store::import::Requested {
@@ -248,8 +201,23 @@ async fn open_index_batches_refuse_and_release_query_memory() {
             blocks: 4094..=4094,
         }],
     );
-    let (_, plan) =
-        history::read(&selected, index, 4094..=4094, 4094, &Relation::Raw, None).unwrap();
+    let planning_pool = Arc::new(GreedyMemoryPool::new(64 << 20));
+    planning.pool = planning_pool.clone();
+    let value = ScalarValue::Binary(Some(vec![0; 32]));
+    let table = || crate::index::table(&planning, index.clone(), &value, 4094..=4094);
+    let first = table().unwrap();
+    assert!(planning_pool.reserved() > 0);
+    drop(first);
+    planning.inputs.lock().clear();
+    assert_eq!(planning_pool.reserved(), 0);
+    let planning_refused = Arc::new(GreedyMemoryPool::new(1024));
+    planning.pool = planning_refused.clone();
+    let error = crate::index::table(&planning, index.clone(), &value, 4094..=4094).unwrap_err();
+    assert!(shukuzo_core::error::report(&error).contains("memory"), "{error}");
+    assert_eq!(planning_refused.reserved(), 0);
+    planning.pool = planning_pool.clone();
+    let plan =
+        crate::index::table(&planning, index, &value, 4094..=4094).unwrap().logical_plan().clone();
     let frame = |pool: Arc<GreedyMemoryPool>| {
         DataFrame::new(
             SessionStateBuilder::new_from_existing(session.state().clone())
@@ -271,7 +239,7 @@ async fn open_index_batches_refuse_and_release_query_memory() {
     let refused = Arc::new(GreedyMemoryPool::new(1024));
     let error = frame(refused.clone()).collect().await.unwrap_err();
     assert!(
-        shukuzo_core::error::report(&error).contains("history input"),
+        shukuzo_core::error::report(&error).contains("memory"),
         "{}",
         shukuzo_core::error::report(&error)
     );
@@ -378,10 +346,10 @@ async fn bounded_open_history_survives_append_and_closing() {
             blocks: 4094..=4094,
         }],
     );
-    let (_, indexed) = crate::index::table(
+    let indexed = crate::index::table(
         &selected,
-        selected.tables.store.chain().extension().index_path(&index).clone(),
-        &[8; 32],
+        Entry::Index(selected.tables.store.chain().extension().index_path(&index).clone()),
+        &ScalarValue::Binary(Some(vec![8; 32])),
         4094..=4094,
     )
     .unwrap();
@@ -953,16 +921,9 @@ async fn storage_diff_reads_change_rows_only() {
     for (block, expected) in [(4093, before), (4095, after)] {
         let mut actual = BTreeMap::new();
         for entry in &entries {
-            let rows = history::point(
-                &tests::statement(&session),
-                entry.clone(),
-                block,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
+            let rows =
+                history::point(&tests::statement(&session), entry.clone(), block, None, None, None)
+                    .unwrap();
             let rows = collect(DataFrame::new(session.state().clone(), rows), &executions).await;
             for batch in rows {
                 for row in 0..batch.num_rows() {
@@ -978,7 +939,8 @@ async fn storage_diff_reads_change_rows_only() {
     // reason: the diff is one native fold; each endpoint visits an entry's inputs in one producer.
     assert_eq!((single, endpoints), (1, 2 * entries.len()));
 
-    let (_, state) = state::table(&tests::statement(&session)).unwrap();
+    let (_, state) =
+        state::table(&tests::statement(&session), 4092..=session.head().header().number).unwrap();
     let _ = context.register_table("state", Arc::new(state)).unwrap();
     let frame = context
         .table("state")
@@ -1015,9 +977,10 @@ async fn storage_diff_reads_change_rows_only() {
         Session::new(&Head::new(Arc::clone(&store)), proven.blocks()[2].1.clone(), 64 << 20)
             .await
             .unwrap();
-    let (_, state) = state::table(&tests::statement(&earlier)).unwrap();
+    let (_, earlier_state) =
+        state::table(&tests::statement(&earlier), 4092..=earlier.head().header().number).unwrap();
     let context = tests::context(&earlier);
-    let _ = context.register_table("state", Arc::new(state)).unwrap();
+    let _ = context.register_table("state", Arc::new(earlier_state)).unwrap();
     let rows =
         context.sql("SELECT max(to_block) FROM state").await.unwrap().collect().await.unwrap();
     assert_eq!(rows[0].column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 4095);
@@ -1068,9 +1031,11 @@ async fn storage_diff_reads_change_rows_only() {
             .contains("no history is kept at block 4096")
     );
     // reason: the store keeps nothing before its bootstrap block 4092, which keeps `:code`.
-    assert_eq!(
-        state::diff(&tests::statement(&session), 0..=4091).err().map(|error| error.to_string()),
-        Some("Error during planning: storage_diff has no kept storage over 0..=4091".into())
+    assert!(
+        state::diff(&tests::statement(&session), 0..=4091)
+            .err()
+            .map(|error| shukuzo_core::error::report(&error))
+            .is_some_and(|error| error.contains("no history is kept at block 0"))
     );
 
     for (name, entry, ordered) in [
@@ -1159,11 +1124,11 @@ async fn storage_diff_reads_change_rows_only() {
             .into_iter()
             .map(|(kind, blocks)| -> Arc<dyn PartitionStream> {
                 Arc::new(history::HistoryTable {
-                    index: None,
+                    outcomes: None,
                     inputs: vec![history::Input {
                         typed: None,
                         read: history::Read::File {
-                            view: history::FileView { history: Arc::clone(&captured), index: None },
+                            view: Arc::clone(&captured),
                             kind,
                             blocks,
                             _allocation: None,
@@ -1171,6 +1136,7 @@ async fn storage_diff_reads_change_rows_only() {
                     }],
                     schema: Arc::clone(&schema),
                     selection: None,
+                    block_shares: 0,
                     pool: Arc::clone(&session.state().runtime_env().memory_pool),
                 })
             })
@@ -1310,7 +1276,7 @@ async fn history_preserves_authenticated_absence() {
         .unwrap();
     assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
     for end in [4094, 4095] {
-        let (_, rows) = history::table(
+        let (_, rows) = tests::table(
             &tests::statement(&session),
             Entry::Main(Entry::of(&key("Trees")).into_owned()),
             4094..=end,
@@ -1336,7 +1302,6 @@ async fn history_preserves_authenticated_absence() {
                     4094
                 );
                 assert!(batch.column_by_name("hashed").unwrap().is_null(row));
-                assert!(batch.column_by_name("index").unwrap().is_null(row));
             }
         }
     }
@@ -1367,21 +1332,22 @@ async fn history_preserves_authenticated_absence() {
         [1, 2].map(|leaf| (Tree::Next(Box::new(Tree::Leaf(leaf))).encode(), identity))
     );
     assert_eq!(rows.column(1).null_count(), 2);
-    let (_, rows) = state::table(&tests::statement(&session)).unwrap();
-    let _ = context.register_table("state", Arc::new(rows)).unwrap();
-    let rows = context.sql("SELECT from_block, to_block, value FROM state WHERE key = decode('64656c65746564', 'hex') ORDER BY from_block").await.unwrap().collect().await.unwrap();
-    let rows = arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap();
-    assert_eq!(rows.num_rows(), 2);
+    let (_, raw) =
+        state::table(&tests::statement(&session), 4092..=session.head().header().number).unwrap();
+    let _ = context.register_table("state", Arc::new(raw)).unwrap();
+    let raw_batches = context.sql("SELECT from_block, to_block, value FROM state WHERE key = decode('64656c65746564', 'hex') ORDER BY from_block").await.unwrap().collect().await.unwrap();
+    let raw_rows = arrow::compute::concat_batches(&raw_batches[0].schema(), &raw_batches).unwrap();
+    assert_eq!(raw_rows.num_rows(), 2);
     assert_eq!(
-        rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values().as_ref(),
+        raw_rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values().as_ref(),
         [4092, 4094]
     );
     assert_eq!(
-        rows.column(1).as_primitive::<arrow::datatypes::UInt64Type>().values().as_ref(),
+        raw_rows.column(1).as_primitive::<arrow::datatypes::UInt64Type>().values().as_ref(),
         [4094, 4096]
     );
-    assert_eq!(rows.column(2).as_binary::<i32>().value(0), [7]);
-    assert!(rows.column(2).is_null(1));
+    assert_eq!(raw_rows.column(2).as_binary::<i32>().value(0), [7]);
+    assert!(raw_rows.column(2).is_null(1));
 }
 
 #[tokio::test]
@@ -1614,7 +1580,8 @@ async fn history_preserves_child_tries() {
         assert!(!executions.is_empty());
         assert_eq!(executions.len(), executions.iter().collect::<BTreeSet<_>>().len());
     }
-    let (_, state) = state::table(&tests::statement(&session)).unwrap();
+    let (_, state) =
+        state::table(&tests::statement(&session), 4092..=session.head().header().number).unwrap();
     let _ = context.register_table("state", Arc::new(state)).unwrap();
     let rows = context
         .sql("SELECT count(DISTINCT child_trie_key) FROM state WHERE key = decode('73616d65', 'hex')")
@@ -1709,7 +1676,8 @@ async fn state_and_diff_complete_in_pool() {
     let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
     let session = tests::session(&store, 8 << 20).await;
     let context = tests::context(&session);
-    let (_, table) = state::table(&tests::statement(&session)).unwrap();
+    let (_, table) =
+        state::table(&tests::statement(&session), 4092..=session.head().header().number).unwrap();
     let _ = context.register_table("state", Arc::new(table)).unwrap();
     // reason: an unwritten key has one interval and a rewritten key two, each from the bootstrap
     // block whose snapshots keep its state.
@@ -1784,11 +1752,13 @@ async fn remaining_state_intervals_follow_storage_keys() {
     let mut state = BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]);
     state.extend(expected.iter().cloned().map(|key| (key, vec![1])));
     let states = vec![state.clone(), state.clone(), state];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let (_directory, store, headers, mut authority, _) =
+        tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let mut session = tests::session(&store, 8 << 20).await;
     let batch = tests::rows(
         &mut session,
-        "SELECT key FROM state WHERE key >= X'07' AND key < X'08' AND to_block = 4096",
+        "SELECT key FROM state WHERE key >= X'07' AND key < X'08' AND to_block = 3",
     )
     .await;
     let actual: Vec<_> = batch.column(0).as_binary::<i32>().iter().map(Option::unwrap).collect();
@@ -1867,7 +1837,9 @@ async fn relations_match_sdk_trie_reads() {
         );
         let session = tests::session(&store, 64 << 20).await;
         let context = tests::context(&session);
-        let (_, table) = state::table(&tests::statement(&session)).unwrap();
+        let (_, table) =
+            state::table(&tests::statement(&session), 4092..=session.head().header().number)
+                .unwrap();
         let _ = context.register_table("state", Arc::new(table)).unwrap();
         let intervals = context
             .sql("SELECT key, from_block, to_block, value FROM state")
@@ -1931,7 +1903,6 @@ async fn relations_match_sdk_trie_reads() {
                     None,
                     None,
                     None,
-                    None,
                 )
                 .unwrap();
                 let batches =
@@ -1955,9 +1926,8 @@ async fn relations_match_sdk_trie_reads() {
                     Entry::Main(Entry::of(key).into_owned()),
                     block,
                     None,
+                    None,
                     Some((*key).clone()),
-                    None,
-                    None,
                 )
                 .unwrap();
                 let actual: Vec<_> = DataFrame::new(session.state().clone(), rows)

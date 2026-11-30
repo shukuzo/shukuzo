@@ -1,5 +1,5 @@
 use crate::finality::Finalized;
-use crate::{StoreError, file, finality, import};
+use crate::{StoreError, finality, import};
 use core::ops::RangeInclusive;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{MerkleValues, StorageBytes};
@@ -270,49 +270,6 @@ pub(crate) fn trie_workspace(
     })();
     let Some(workspace) = workspace else { return Err(StoreError::SizeOverflow) };
     Ok(workspace)
-}
-
-/// Native boundary rows grouped by block.
-pub(crate) type Grouped = BTreeMap<u32, BTreeMap<Vec<u8>, Option<StorageBytes<Vec<u8>>>>>;
-
-/// Native boundary rows selected before any payload allocation.
-pub(crate) fn grouped(
-    mut rows: file::raw::paged::rows::BlockRows<'_>,
-    admit: &mut shukuzo_core::memory::Charge,
-) -> Result<Grouped, StoreError> {
-    let mut output = Grouped::new();
-    let mut capacity = rows.block_scan_bytes()?;
-    finality::admission(admit, capacity)?;
-    while let Some(required) = rows.required()? {
-        if required > capacity {
-            finality::admission(admit, required - capacity)?;
-            capacity = required;
-        }
-        let Some(page) = rows.read(required)? else { break };
-        for row in page {
-            let value = file::storage(row.payload())?;
-            let value_bytes = match value {
-                Some(StorageBytes { hashed: _, bytes }) => bytes.len(),
-                None => 0,
-            };
-            finality::admission(
-                admit,
-                2 * (11 * size_of::<(Vec<u8>, Option<StorageBytes<Vec<u8>>>)>()
-                    + 16 * size_of::<usize>())
-                    + row.key().len()
-                    + value_bytes,
-            )?;
-            if output
-                .entry(row.block)
-                .or_insert(BTreeMap::new())
-                .insert(Vec::from(row.key()), value.map(StorageBytes::into_owned))
-                .is_some()
-            {
-                return Err(StoreError::InvalidProof);
-            }
-        }
-    }
-    Ok(output)
 }
 
 /// Admits a successor's immutable arrays and boundary repositioning before applying native Open deltas.

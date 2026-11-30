@@ -100,9 +100,9 @@ async fn and_entry_at_read_as_a_closed_block() {
         let (_directory, store) = stored(size);
         let mut session = session(&store, 64 << 20).await;
         for (name, head, closed) in [
-            ("Number", r#"SELECT * FROM "System"."Number""#.to_owned(), r#"SELECT * FROM entry_at('"System"."Number"',4094)"#.to_owned()),
-            ("SubnetTAO count", r#"SELECT count(*) FROM "SubtensorModule"."SubnetTAO""#.to_owned(), r#"SELECT count(*) FROM entry_at('"SubtensorModule"."SubnetTAO"',4094)"#.to_owned()),
-            ("entry_at", r#"SELECT key_0,value FROM entry_at('"SubtensorModule"."SubnetTAO"',4096) ORDER BY key_0"#.to_owned(), r#"SELECT key_0,value FROM entry_at('"SubtensorModule"."SubnetTAO"',4094) ORDER BY key_0"#.to_owned()),
+            ("Number", r#"SELECT * FROM "System"."Number""#.to_owned(), r#"SELECT * FROM "System"."Number" VERSION AS OF 4094"#.to_owned()),
+            ("SubnetTAO count", r#"SELECT count(*) FROM "SubtensorModule"."SubnetTAO""#.to_owned(), r#"SELECT count(*) FROM "SubtensorModule"."SubnetTAO" VERSION AS OF 4094"#.to_owned()),
+            ("entry_at", r#"SELECT key_0,value FROM "SubtensorModule"."SubnetTAO" VERSION AS OF 4096 ORDER BY key_0"#.to_owned(), r#"SELECT key_0,value FROM "SubtensorModule"."SubnetTAO" VERSION AS OF 4094 ORDER BY key_0"#.to_owned()),
         ] {
             let actual = values(&rows(&mut session, &head).await);
             let expected = values(&rows(&mut session, &closed).await);

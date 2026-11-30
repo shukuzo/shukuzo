@@ -4,6 +4,7 @@ use crate::history::Inputs;
 use crate::state::intervals::Ranges;
 use crate::state::read::{Read, Window};
 use crate::state::{payload_len, reserve};
+use core::num::NonZeroUsize;
 use core::ops::{ControlFlow, RangeInclusive};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
@@ -20,6 +21,32 @@ struct Written {
     value: Option<Box<[u8]>>,
     /// The value at the first block, once resolved.
     old: Predecessor,
+}
+
+impl Written {
+    fn replace(
+        &mut self,
+        block: u32,
+        value: Option<&[u8]>,
+        working: &MemoryReservation,
+    ) -> Result<()> {
+        match (self.value.as_deref_mut(), value) {
+            (Some(held), Some(value)) if held.len() == value.len() => {
+                // reason: equal lengths make both sides end together.
+                for (destination, byte) in held.iter_mut().zip(value) {
+                    *destination = *byte;
+                }
+            }
+            (held, value) => {
+                working.try_grow(payload_len(value))?;
+                let released = payload_len(held.as_deref());
+                self.value = value.map(Box::from);
+                working.shrink(released);
+            }
+        }
+        self.block = block;
+        Ok(())
+    }
 }
 
 enum Predecessor {
@@ -65,7 +92,7 @@ impl Changes {
         working: MemoryReservation,
         active: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Self> {
-        let Ranges { blocks, read: read_blocks, counters } = ranges;
+        let Ranges { blocks, read: read_blocks, counters, pool } = ranges;
         let first = *blocks.start();
         let last = *read_blocks.end();
         let mut sources = open(history, entry, read_blocks.clone(), first, &working)?;
@@ -75,7 +102,13 @@ impl Changes {
             Arc::clone(history),
             entry.clone(),
             sources,
-            Window { blocks: read_blocks, from: first + 1, prefix: Arc::clone(prefix), counters },
+            Window {
+                blocks: read_blocks,
+                from: first + 1,
+                prefix: Arc::clone(prefix),
+                counters,
+                pool,
+            },
             working.new_empty(),
             Arc::clone(active),
         )?;
@@ -84,7 +117,7 @@ impl Changes {
             reason = "keys are collected by lookup and sorted before predecessor reads"
         )]
         let mut written = HashMap::<Box<[u8]>, Written>::new();
-        collect(read, &mut written, &working, first + 1..=*blocks.end())?;
+        collect(read, &mut written, &working)?;
         // reason: an inventory-proven empty entry ends every value it held without writing its keys.
         if absent.iter().any(|point| (first + 1..=last).contains(point)) {
             hold_first(history, entry, first, prefix, &mut written, &working, active)?;
@@ -124,7 +157,6 @@ fn open(
         working.try_grow(size_of::<Charge>() + 2 * size_of::<usize>())?;
         Ok(Inputs {
             files: Vec::new(),
-            occurrences: None,
             open: Some(first + 1),
             absent: Vec::new(),
             allocation: Arc::new(history::charge(history, 0).map_err(external("state"))?),
@@ -138,33 +170,32 @@ fn collect(
     mut read: Read,
     written: &mut HashMap<Box<[u8]>, Written>,
     working: &MemoryReservation,
-    blocks: RangeInclusive<u32>,
 ) -> Result<()> {
-    loop {
-        let next = read.next_batch()?;
-        let Some(batch) = next else { break };
-        let payload = batch.payload_bytes();
-        working.try_grow(payload)?;
-        reserve(written, batch.len(), working)?;
-        let mut released = payload;
-        for (key, block, value) in batch.rows().filter(|(_, block, _)| blocks.contains(block)) {
-            released -= payload_len(value);
-            if let Some(previous) = written.get_mut(key) {
-                let old = core::mem::replace(&mut previous.value, value.map(Box::from));
-                previous.block = block;
-                released += payload_len(old.as_deref());
+    let limit = NonZeroUsize::new(
+        usize::try_from(shukuzo_store::file::PAGE_ROWS).expect("a page size fits usize"),
+    )
+    .expect("a storage page contains rows");
+    while read.visit(limit, |rows| {
+        for row in rows {
+            let row = row.map_err(external("state"))?;
+            let value = row.value.map(|value| value.bytes);
+            if let Some(previous) = written.get_mut(row.key) {
+                previous.replace(row.block, value, working)?;
             } else {
-                released -= key.len();
+                working.try_grow(row.key.len() + payload_len(value))?;
+                reserve(written, 1, working)?;
                 let _ = written.insert(
-                    Box::from(key),
-                    Written { block, value: value.map(Box::from), old: Predecessor::Pending },
+                    Box::from(row.key),
+                    Written {
+                        block: row.block,
+                        value: value.map(Box::from),
+                        old: Predecessor::Pending,
+                    },
                 );
             }
         }
-        if released > 0 {
-            working.shrink(released);
-        }
-    }
+        Ok(())
+    })? {}
     Ok(())
 }
 

@@ -1,9 +1,13 @@
+#[cfg(target_os = "linux")]
+use crate::state::intervals::{Intervals, Ranges};
 use crate::state::{Keys, payload_len, reserve};
 use core::hash::BuildHasherDefault;
 use datafusion::common::DataFusionError;
 use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
 };
+#[cfg(target_os = "linux")]
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use std::collections::HashMap;
 use std::hash::DefaultHasher;
 use std::sync::Arc;
@@ -156,8 +160,6 @@ fn close_difference_fixture(
 fn closed_difference_repeats_its_read_count() {
     use crate::history::tests;
     use crate::state::differences::Changes;
-    use crate::state::intervals::Ranges;
-    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use shukuzo_core::merkle::{Entry, Key};
     use shukuzo_store::chain::Request;
     use shukuzo_store::import::Requested;
@@ -188,7 +190,7 @@ fn closed_difference_repeats_its_read_count() {
         )
         .unwrap();
         let head = store.finalized(None).unwrap().unwrap();
-        let (_pool, working) = reservation(64 << 20);
+        let (pool, working) = reservation(64 << 20);
         let budget = crate::table::budget(Arc::new(working.new_empty())).unwrap();
         let history = Arc::new(
             store
@@ -203,13 +205,59 @@ fn closed_difference_repeats_its_read_count() {
             blocks: blocks.clone(),
             read: blocks.clone(),
             counters: Arc::new(crate::state::Counters::new(&ExecutionPlanMetricsSet::new(), 0)),
+            pool,
         };
         let before = thread_read_calls();
         let changes = Changes::new(&history, &entry, ranges, &prefix, working, &active).unwrap();
         // reason: the first /proc sample itself is the one extra read between snapshots.
         *calls = thread_read_calls() - before - 1;
         assert_eq!(u32::try_from(changes.map(Result::unwrap).count()).unwrap(), KEYS);
+        assert_window_refund(&history, &entry, &prefix, blocks.clone(), &active);
     }
     assert!(reads[0] > 0);
     assert_eq!(reads[0], reads[1], "two cold reads of the same difference");
+}
+
+#[cfg(target_os = "linux")]
+fn assert_window_refund(
+    history: &Arc<shukuzo_store::import::History>,
+    entry: &shukuzo_core::merkle::Entry,
+    prefix: &Arc<[u8]>,
+    blocks: core::ops::RangeInclusive<u32>,
+    active: &Arc<dyn Fn() -> bool + Send + Sync>,
+) {
+    const BYTES: usize = 64 << 20;
+    let (pool, reserve) = reservation(BYTES);
+    let open = || {
+        Intervals::new(
+            Arc::clone(history),
+            entry.clone(),
+            Ranges {
+                blocks: blocks.clone(),
+                read: blocks.clone(),
+                counters: Arc::new(crate::state::Counters::new(&ExecutionPlanMetricsSet::new(), 0)),
+                pool: Arc::clone(&pool),
+            },
+            Arc::clone(prefix),
+            reserve.new_empty(),
+            Arc::clone(active),
+        )
+        .unwrap()
+    };
+    let mut intervals = open();
+    reserve.try_grow(BYTES - pool.reserved()).unwrap();
+    let Some(Err(error)) = intervals.next(1) else {
+        panic!("the checked interval window must refuse a full pool");
+    };
+    assert!(shukuzo_core::error::report(&error).contains("Failed to allocate additional"));
+    drop(intervals);
+    assert_eq!(pool.reserved(), reserve.size());
+    let _ = reserve.free();
+
+    let mut retried = open();
+    let row = retried.next(1).unwrap().unwrap();
+    assert_eq!(row.from(), *blocks.start());
+    drop(row);
+    drop(retried);
+    assert_eq!(pool.reserved(), 0);
 }

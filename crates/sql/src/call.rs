@@ -1,33 +1,35 @@
 use crate::error::{SqlError, external};
 use crate::tables::Statement;
 use crate::{arguments, status, table};
-use arrow::array::{ArrayRef, RecordBatch};
-use arrow::datatypes::SchemaRef;
+use arrow::array::{ArrayRef, NullArray, RecordBatch, UInt32Array};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use core::ops::RangeInclusive;
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::datasource::provider_as_source;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::LogicalPlanBuilder;
 use datafusion::physical_plan::streaming::PartitionStream;
-use frame_decode::runtime_apis::RuntimeApiTypeInfo as _;
-use frame_decode::view_functions::ViewFunctionTypeInfo as _;
-use frame_metadata::RuntimeMetadata;
-use parity_scale_codec::{Decode, DecodeAll as _, Encode as _};
+use parity_scale_codec::{Compact, Decode, DecodeAll as _};
 use sc_client_api::CallExecutor;
 use sc_client_api::backend::Backend as _;
 use shukuzo_core::block::Block;
+use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
-use shukuzo_core::encode;
 use shukuzo_core::memory::Charge;
-use shukuzo_store::Store;
-use shukuzo_store::runtime::Metadata;
+use shukuzo_core::schema::alignment::Domain;
+use shukuzo_store::finality::Finalized;
+use shukuzo_store::{Store, StoreError, schema};
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_runtime::generic::BlockId;
 use std::fmt;
 use std::sync::Arc;
 
+mod declared;
+mod projection;
 #[cfg(test)]
 mod tests;
 
@@ -64,258 +66,124 @@ impl Decode for ViewFunctionDispatchError {
     }
 }
 
-/// The executing node's call executor, its client's `ExecutorProvider::Executor`, which answers
-/// `state_call` at a block's own state.
+/// The executing node's call executor, also used by `state_call`.
 pub(crate) type Executor =
     dyn CallExecutor<Block, Error = sc_executor::error::Error, Backend = Store> + Send + Sync;
 
-/// The runtime API method `api`, `method` of the code at `block`, its inputs encoded from `values`
-/// and its result decoded, both by the runtime API declaration of that code's metadata. The call
-/// executes when the relation is read, never when it is planned.
-pub(crate) fn runtime_call(
-    statement: &Statement,
-    executor: Arc<Executor>,
-    block: u32,
-    api: &str,
-    method: &str,
-    values: &[ScalarValue],
-) -> Result<ViewTable> {
-    let (hash, metadata) = at(statement, block)?;
-    let store = Arc::clone(&statement.tables.store);
-    #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-    let info = match &metadata.original().1 {
-        RuntimeMetadata::V15(declared) => declared.runtime_api_info(api, method),
-        RuntimeMetadata::V16(declared) => declared.runtime_api_info(api, method),
-        declared => {
-            return Err(DataFusionError::Plan(format!(
-                "metadata V{} at block {block} declares no runtime API",
-                declared.version()
-            )));
-        }
-    }
-    .map_err(|error| DataFusionError::Plan(format!("{error}")))?;
-    let roots: Vec<_> = info.inputs.iter().map(|input| (&*input.name, input.id)).collect();
-    let input = encode(&store, &metadata, &roots, values)?;
-    table(
-        statement,
-        Call::new(
-            store,
-            executor,
-            &hash,
-            frame_decode::runtime_apis::encode_runtime_api_name(api, method),
-            input,
-            None,
-            Output { metadata: &metadata, id: info.output_id },
-        )?,
-        block,
-    )
-}
-
-/// `pallet.name`, a view function of the metadata at `block`, through the `RuntimeViewFunction`
-/// runtime API of the code at that block; a code without that API refuses with the executor's
-/// error when the relation is read.
-pub(crate) fn view_function(
-    statement: &Statement,
-    executor: Arc<Executor>,
-    block: u32,
-    pallet: &str,
-    name: &str,
-    values: &[ScalarValue],
-) -> Result<ViewTable> {
-    let (hash, metadata) = at(statement, block)?;
-    let store = Arc::clone(&statement.tables.store);
-    let RuntimeMetadata::V16(declared) = &metadata.original().1 else {
-        return Err(DataFusionError::Plan(format!(
-            "metadata V{} at block {block} declares no view function",
-            metadata.original().1.version()
-        )));
-    };
-    let info = declared
-        .view_function_info(pallet, name)
-        .map_err(|error| DataFusionError::Plan(format!("{error}")))?;
-    let roots: Vec<_> = info.inputs.iter().map(|input| (&*input.name, input.id)).collect();
-    let input = encode(&store, &metadata, &roots, values)?;
-    table(
-        statement,
-        Call::new(
-            store,
-            executor,
-            &hash,
-            String::from(frame_decode::view_functions::RUNTIME_API_NAME),
-            (info.query_id, input).encode(),
-            Some(format!("{pallet}.{name}")),
-            Output { metadata: &metadata, id: info.output_id },
-        )?,
-        block,
-    )
-}
-
-/// The hash of kept block `block` and the metadata of the code at its state.
-fn at(statement: &Statement, block: u32) -> Result<(H256, Metadata)> {
-    let head = statement.tables.head.header().number;
-    if block > head {
-        return Err(DataFusionError::Plan(format!(
-            "requested block {block} exceeds captured head {head}"
-        )));
-    }
-    let kept = statement
-        .tables
-        .store
-        .finalized(Some(&BlockId::Number(block)))
-        .map_err(external("runtime call"))?;
-    let Some(finalized) = kept else {
-        return Err(DataFusionError::Plan(format!("block {block} is not kept")));
-    };
-    let metadata = statement.metadata(block, CallContext::Offchain)?;
-    Ok((finalized.hash(), metadata))
-}
-
-/// The SCALE encoding of `values` as the declared inputs `roots`, in order.
-fn encode(
-    store: &Store,
-    metadata: &Metadata,
-    roots: &[(&str, u32)],
-    values: &[ScalarValue],
-) -> Result<Vec<u8>> {
-    if values.len() != roots.len() {
-        return Err(DataFusionError::Plan(format!(
-            "the call declares {} inputs, got {}",
-            roots.len(),
-            values.len()
-        )));
-    }
-    let invalid = external::<SqlError>("runtime call input");
-    let Some(facts) = store.facts(metadata).map_err(external("runtime call input"))? else {
-        return Err(DataFusionError::Plan(String::from(
-            "runtime call metadata has no portable registry",
-        )));
-    };
-    let schema =
-        facts.types().select(roots).map_err(|error| invalid(SqlError::InvalidSchema(error)))?;
-    let mut bytes = Vec::new();
-    for (column, value) in values.iter().enumerate() {
-        let field = schema
-            .columns()
-            .get(column)
-            .expect("the schema has one column for each declared input");
-        let array = arguments::array(value, &field.1)?;
-        let rows = encode::rows(&schema, column, array.as_ref())
-            .map_err(|error| invalid(SqlError::InvalidArrays(error)))?;
-        bytes.extend(rows.row(0).map_err(|error| invalid(SqlError::InvalidArrays(error)))?);
-    }
-    Ok(bytes)
-}
-
-/// One call at a block's state, as `state_call` executes it, and the portable type whose
-/// one-row relation its result decodes into: `value`.
-/// The block is pinned in the store from planning until the call is dropped, as `chainHead_v1`
-/// pins a block, so pruning keeps its state for the scan.
-#[clippy::has_significant_drop]
-struct Call {
-    store: Arc<Store>,
-    executor: Arc<Executor>,
-    hash: H256,
-    method: String,
-    input: Vec<u8>,
-    /// The view function whose `RuntimeViewFunction` result wraps the output.
-    view: Option<String>,
-    program: Arc<Program>,
-    fields: SchemaRef,
-}
-
-/// The portable type a call's result decodes as.
 #[derive(Clone, Copy)]
-struct Output<'metadata> {
-    /// The metadata whose registry declares the type.
-    metadata: &'metadata Metadata,
-    /// The type's id in that registry.
-    id: u32,
+pub(crate) enum Function {
+    Api,
+    View,
 }
 
-impl fmt::Debug for Call {
+impl Function {
+    const fn kind(self) -> &'static str {
+        match self {
+            Self::Api => "runtime API",
+            Self::View => "view function",
+        }
+    }
+}
+
+pub(crate) struct Request {
+    pub function: Function,
+    pub owner: String,
+    pub name: String,
+    pub blocks: RangeInclusive<u32>,
+    pub inputs: Vec<ScalarValue>,
+}
+
+impl fmt::Display for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Call")
-            .field("hash", &self.hash)
-            .field("method", &self.method)
-            .finish_non_exhaustive()
+        write!(f, "{} {}.{}", self.function.kind(), self.owner, self.name)
     }
 }
 
-impl Call {
-    /// The call's relation fields come from the metadata alone, so planning executes nothing; a
-    /// block whose state the store does not keep refuses with `sc-client-db`'s words.
-    fn new(
-        store: Arc<Store>,
-        executor: Arc<Executor>,
-        hash: &H256,
-        method: String,
-        input: Vec<u8>,
-        view: Option<String>,
-        result: Output<'_>,
-    ) -> Result<Self> {
-        let Output { metadata, id: output } = result;
-        let Some(facts) = store.facts(metadata).map_err(external("runtime call result"))? else {
-            return Err(DataFusionError::Plan(String::from(
-                "runtime call metadata has no portable registry",
-            )));
-        };
-        let types =
-            facts.types().select(&[("value", output)]).map_err(external("runtime call result"))?;
-        let program = Arc::new(Program::new(&types, 0).map_err(external("runtime call result"))?);
-        let value = types.columns().first().expect("a one-root schema has one column");
-        let fields = Arc::new(arrow::datatypes::Schema::new(vec![Arc::clone(&value.1)]));
-        // reason: the pin is the last fallible step, so the value whose drop unpins exists as
-        // soon as the block is pinned and a refused plan holds no pin.
-        store.pin_block(*hash).map_err(pinned)?;
-        Ok(Self { store, executor, hash: *hash, method, input, view, program, fields })
-    }
-
-    /// Executes the call and decodes its result into the relation's one row.
-    fn row(&self, charge: &mut Charge) -> Result<RecordBatch> {
-        let output = self
-            .executor
-            .call(self.hash, &self.method, &self.input, CallContext::Offchain)
-            .map_err(external("runtime call"))?;
-        let output = match &self.view {
-            None => output,
-            Some(view) => {
-                Result::<Vec<u8>, ViewFunctionDispatchError>::decode_all(&mut output.as_slice())
-                    .map_err(external("view function"))?
-                    .map_err(|error| {
-                        DataFusionError::Execution(format!("view function {view}: {error:?}"))
-                    })?
-            }
-        };
-        let column = self.decode(&output, charge)?;
-        Ok(RecordBatch::try_new(Arc::clone(&self.fields), vec![column])?)
-    }
-
-    /// The column that `output` decodes to, each allocation first admitted by `admit`.
-    fn decode(&self, output: &[u8], charge: &mut Charge) -> Result<ArrayRef> {
-        let (builder, rest) = self
-            .program
-            .decoder(1, output.len(), charge)
-            .and_then(|builder| builder.append(output, charge))
-            .map_err(shukuzo_store::StoreError::from)
-            .map_err(external("runtime call result"))?;
-        if !rest.is_empty() {
-            return Err(DataFusionError::Execution(format!(
-                "runtime call result leaves {} undecoded bytes",
-                rest.len()
+/// Decodes the three block arguments normalized by the binder.
+pub(crate) fn blocks(
+    name: &str,
+    point: &ScalarValue,
+    first: &ScalarValue,
+    last: &ScalarValue,
+    head: u32,
+) -> Result<RangeInclusive<u32>> {
+    let (ScalarValue::UInt32(point), ScalarValue::UInt32(first), ScalarValue::UInt32(last)) =
+        (point, first, last)
+    else {
+        return Err(DataFusionError::Internal(String::from(
+            "unbound runtime call block arguments",
+        )));
+    };
+    let range = match (point, first, last) {
+        (Some(block), None, None) => *block..=*block,
+        (None, Some(first), Some(last)) => *first..=*last,
+        (None, Some(first), None) => *first..=head,
+        (None, None, None) => head..=head,
+        (Some(_), _, _) => {
+            return Err(DataFusionError::Plan(format!(
+                "{name} cannot combine block with block_start or block_end"
             )));
         }
-        let column = builder
-            .finish(charge)
-            .map_err(shukuzo_store::StoreError::from)
-            .map_err(external("runtime call result"))?;
-        Ok(Arc::clone(column.value()))
+        (None, None, Some(_)) => {
+            return Err(DataFusionError::Plan(format!(
+                "{name} needs block_start before block_end"
+            )));
+        }
+    };
+    if range.is_empty() || *range.end() > head {
+        return Err(DataFusionError::Plan(format!(
+            "invalid {name} range {}..={} at session block {head}",
+            range.start(),
+            range.end()
+        )));
+    }
+    Ok(range)
+}
+
+/// Holds the range's lowest finalized state. Pruning preserves states above the lowest pin.
+#[clippy::has_significant_drop]
+struct Pin {
+    store: Arc<Store>,
+    hash: H256,
+}
+
+impl Pin {
+    fn new(statement: &Statement, request: &Request) -> Result<Self> {
+        let tables = &statement.tables;
+        statement
+            .view
+            .require_state_range(&tables.head, &request.blocks)
+            .map_err(external("runtime call state coverage"))
+            .map_err(|error| {
+                error.context(format!("{request} over blocks {:?}", request.blocks))
+            })?;
+        let first = *request.blocks.start();
+        let finalized = statement
+            .view
+            .finalized(Some(&BlockId::Number(first)))
+            .map_err(external("runtime call"))?;
+        let hash = finalized_hash(finalized.as_ref(), first)?;
+        tables
+            .store
+            .pin_block(hash)
+            .map_err(pinned)
+            .map_err(|error| error.context(format!("{request} at block {first}")))?;
+        let pin = Self { store: Arc::clone(&tables.store), hash };
+        Ok(pin)
     }
 }
 
-impl Drop for Call {
+impl Drop for Pin {
     fn drop(&mut self) {
         self.store.unpin_block(self.hash);
     }
+}
+
+fn finalized_hash(kept: Option<&Finalized>, block: u32) -> Result<H256> {
+    let Some(kept) = kept else {
+        return Err(DataFusionError::Execution(format!("block {block} is not kept")));
+    };
+    Ok(kept.hash())
 }
 
 /// A refused pin: `sc-client-db` refuses a block whose state it does not hold with
@@ -325,45 +193,238 @@ fn pinned(error: sc_client_api::blockchain::Error) -> DataFusionError {
     DataFusionError::External(Box::new(SqlError::PinBlock(Box::new(error))))
 }
 
-/// The call's relation in view types, which executes the call when it is read.
-struct Relation {
-    call: Arc<Call>,
+struct Series {
+    pin: Pin,
+    executor: Arc<Executor>,
+    export: String,
+    name: String,
+    view: Option<String>,
+    runs: Vec<declared::Call>,
+    domain: Option<Domain>,
     views: SchemaRef,
+    _allocation: Charge,
 }
+
+impl Series {
+    fn row(
+        &self,
+        block: u32,
+        run: &declared::Call,
+        charge: &mut Charge,
+        limit: usize,
+    ) -> Result<RecordBatch> {
+        let hash =
+            if block == *self.runs.first().expect("the series has a declaration").blocks.start() {
+                self.pin.hash
+            } else {
+                let finalized = self
+                    .pin
+                    .store
+                    .finalized(Some(&BlockId::Number(block)))
+                    .map_err(external("runtime call"))?;
+                finalized_hash(finalized.as_ref(), block)?
+            };
+        let output = self
+            .executor
+            .call(hash, &self.export, &run.input, CallContext::Offchain)
+            .map_err(external("runtime call"))?;
+        let bytes = output.capacity();
+        let encoded = output.len();
+        charge
+            .grow(bytes)
+            .map_err(StoreError::from)
+            .map_err(external("runtime call decode"))
+            .map_err(|error| {
+                error.context(format!(
+                    "runtime call result has {encoded} bytes, query memory limit is {limit} bytes"
+                ))
+            })?;
+        let raw = match &self.view {
+            Some(view) => unwrap_view(view, &output)?,
+            None => &output,
+        };
+        let value = decode(&run.program, raw, charge)?;
+        drop(output);
+        charge.shrink(bytes);
+        let value = match &self.domain {
+            Some(domain) => projection::array(domain, &value, charge)?,
+            None => Arc::new(NullArray::new(1)),
+        };
+        self.batch(block, &value, charge)
+    }
+
+    fn batch(&self, block: u32, value: &ArrayRef, charge: &mut Charge) -> Result<RecordBatch> {
+        let Some(target) = self.views.fields().get(1) else {
+            return Err(DataFusionError::Internal(String::from("call result has no value field")));
+        };
+        let converted =
+            schema::view_bytes(value.as_ref()).map_err(external("runtime call result"))?;
+        charge
+            .grow(converted)
+            .map_err(StoreError::from)
+            .map_err(external("runtime call decode"))?;
+        let value = arrow::compute::cast(value, target.data_type())?;
+        let block = Arc::new(UInt32Array::from(vec![block]));
+        Ok(RecordBatch::try_new(Arc::clone(&self.views), vec![block, value])?)
+    }
+}
+
+fn unwrap_view<'output>(name: &str, mut output: &'output [u8]) -> Result<&'output [u8]> {
+    let invalid = external("view function");
+    match u8::decode(&mut output).map_err(invalid)? {
+        0 => {
+            let len = Compact::<u32>::decode(&mut output).map_err(invalid)?.0;
+            if usize::try_from(len) != Ok(output.len()) {
+                return Err(DataFusionError::Execution(format!(
+                    "view function {name}: result length {len} differs from {} remaining bytes",
+                    output.len()
+                )));
+            }
+            Ok(output)
+        }
+        1 => {
+            let error = ViewFunctionDispatchError::decode_all(&mut output).map_err(invalid)?;
+            Err(DataFusionError::Execution(format!("view function {name}: {error:?}")))
+        }
+        _ => Err(DataFusionError::Execution(format!("view function {name}: unknown result tag"))),
+    }
+}
+
+fn decode(program: &Program, output: &[u8], charge: &mut Charge) -> Result<ArrayRef> {
+    let (builder, rest) = program
+        .decoder(1, output.len(), charge)
+        .and_then(|builder| builder.append(output, charge))
+        .map_err(invalid_result)?;
+    if !rest.is_empty() {
+        return Err(DataFusionError::Execution(format!(
+            "runtime call result leaves {} undecoded bytes",
+            rest.len()
+        )));
+    }
+    let column = builder.finish(charge).map_err(invalid_result)?;
+    Ok(Arc::clone(column.value()))
+}
+
+fn invalid_result(error: DecodeError) -> DataFusionError {
+    external("runtime call result")(StoreError::from(error))
+}
+
+struct Relation(Arc<Series>);
 
 impl fmt::Debug for Relation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.call.fmt(f)
+        f.debug_struct("Call").field("name", &self.0.name).finish_non_exhaustive()
     }
 }
 
 impl PartitionStream for Relation {
     fn schema(&self) -> &SchemaRef {
-        &self.views
+        &self.0.views
     }
 
     fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let source = Arc::clone(&self.call);
-        let views = Arc::clone(&self.views);
-        table::stream("runtime call decode", Arc::clone(&views), ctx, move |output, _active| {
-            let mut charge = table::charge(Arc::clone(output))?;
-            let mut pending = Some(source);
-            Ok(core::iter::from_fn(move || {
-                let call = pending.take()?;
-                Some(call.row(&mut charge).and_then(|batch| table::view(&batch, &views)))
-            }))
-        })
+        let source = Arc::clone(&self.0);
+        let limit = ctx.memory_pool().memory_limit();
+        table::published_stream(
+            "runtime call decode",
+            Arc::clone(&source.views),
+            ctx,
+            move |output, _active| {
+                let MemoryLimit::Finite(limit) = limit else {
+                    return Err(DataFusionError::ResourcesExhausted(String::from(
+                        "runtime calls require a finite query memory limit",
+                    )));
+                };
+                let mut charge = table::charge(Arc::clone(output))?;
+                let mut position = source.runs.first().map(|run| (0, *run.blocks.start()));
+                Ok(core::iter::from_fn(move || {
+                    let (index, block) = position?;
+                    let run = source.runs.get(index).expect("the cursor refers to its source run");
+                    position = if block < *run.blocks.end() {
+                        Some((index, block + 1))
+                    } else {
+                        source.runs.get(index + 1).map(|next| (index + 1, *next.blocks.start()))
+                    };
+                    let result =
+                        publish(&source, block, run, &mut charge, limit).map_err(|error| {
+                            error.context(format!("{} at block {block}", source.name))
+                        });
+                    Some(result)
+                }))
+            },
+        )
     }
 }
 
-/// The relation of `call` at `block`, with its status.
-fn table(statement: &Statement, call: Call, block: u32) -> Result<ViewTable> {
-    let views = table::views(&call.fields);
-    let relation = StreamingTable::try_new(
-        Arc::clone(&views),
-        vec![Arc::new(Relation { call: Arc::new(call), views })],
-    )?;
+fn publish(
+    series: &Series,
+    block: u32,
+    run: &declared::Call,
+    charge: &mut Charge,
+    limit: usize,
+) -> Result<RecordBatch> {
+    let mut allocation = charge.split(0);
+    let batch = series.row(block, run, &mut allocation, limit)?;
+    let bytes = table::batch_bytes(&batch);
+    allocation.resize(bytes).map_err(StoreError::from).map_err(external("runtime call decode"))?;
+    schema::output::owned(batch, allocation).map_err(external("runtime call result"))
+}
+
+pub(crate) fn table(
+    statement: &Statement,
+    executor: Arc<Executor>,
+    request: &Request,
+    columns: &arguments::Columns,
+    layout_block: u32,
+) -> Result<ViewTable> {
+    let (pin, declarations) = if request.blocks.is_empty() {
+        // The authored end supplies fields for an empty intersection.
+        (None, layout_block..=layout_block)
+    } else {
+        (Some(Pin::new(statement, request)?), request.blocks.clone())
+    };
+    let prepared = statement.preparation()?;
+    let (runs, _runs) = prepared
+        .selected(declarations, CallContext::Offchain, Some)
+        .map_err(external("runtime call declarations"))?;
+    let allocation = MemoryConsumer::new("runtime call declarations").register(&statement.pool);
+    let mut charge = table::charge(Arc::new(allocation))?;
+    let (runs, domain) =
+        declared::compile(&statement.tables.store, request, runs, columns, &mut charge)?;
+    let value = if let Some(domain) = &domain {
+        let (field, owner) = domain.field_with_owner();
+        statement.retain_field(owner);
+        field
+    } else {
+        Arc::new(Field::new("value", DataType::Null, true))
+    };
+    let fields =
+        Arc::new(Schema::new(vec![Arc::new(Field::new("block", DataType::UInt32, false)), value]));
+    let views = table::views(&fields);
+    let Some(pin) = pin else { return Ok(ViewTable::new(table::empty(views)?, None)) };
+    let export = match request.function {
+        Function::Api => {
+            frame_decode::runtime_apis::encode_runtime_api_name(&request.owner, &request.name)
+        }
+        Function::View => String::from(frame_decode::view_functions::RUNTIME_API_NAME),
+    };
+    let view = match request.function {
+        Function::Api => None,
+        Function::View => Some(format!("{}.{}", request.owner, request.name)),
+    };
+    let series = Series {
+        pin,
+        executor,
+        export,
+        name: format!("{request}"),
+        view,
+        runs,
+        domain,
+        views: Arc::clone(&views),
+        _allocation: charge,
+    };
+    let relation = StreamingTable::try_new(views, vec![Arc::new(Relation(Arc::new(series)))])?;
     let plan =
         LogicalPlanBuilder::scan("call", provider_as_source(Arc::new(relation)), None)?.build()?;
-    status::table(statement, plan, None, block..=block)
+    status::table(statement, plan, None, request.blocks.clone())
 }

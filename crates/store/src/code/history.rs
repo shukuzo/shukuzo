@@ -408,7 +408,9 @@ pub(crate) fn sources(
     budget: Option<&Arc<Budget>>,
 ) -> Result<(Vec<(RangeInclusive<u32>, Option<Source>)>, Charge), StoreError> {
     let lease = store.core().lease(*states.start());
-    let (sources, charge, _reader) = leased_sources(store, states, proven, budget, lease)?;
+    let current = store.core().published.load_full();
+    let (sources, charge, _reader) =
+        leased_sources(store, &current, states, proven, budget, lease, code::Headers::Live)?;
     Ok((sources, charge))
 }
 
@@ -417,13 +419,14 @@ pub(crate) fn sources(
 #[expect(clippy::disallowed_types, reason = "a source reads its kept header on first preparation")]
 pub(crate) fn leased_sources(
     store: &Store,
+    current: &Arc<crate::store::Committed>,
     states: RangeInclusive<u32>,
     proven: Option<&Proven>,
     budget: Option<&Arc<Budget>>,
     lease: crate::store::Lease,
+    headers: code::Headers,
 ) -> Result<(Vec<(RangeInclusive<u32>, Option<Source>)>, Charge, Arc<code::Reader>), StoreError> {
-    let current = store.core().published.load_full();
-    let (resolved, _resolved) = resolve_in(store, &current, states, proven, budget)?;
+    let (resolved, _resolved) = resolve_in(store, current, states, proven, budget)?;
     let mut charge = crate::import::charge(budget, 0)?;
     let reader = Arc::new(code::Reader {
         core: Arc::clone(store.core()),
@@ -433,18 +436,46 @@ pub(crate) fn leased_sources(
     });
     let mut sources = Vec::new();
     for Resolved { range, release: value, answer: answered } in resolved {
+        let Some(value) = value else {
+            push(&mut sources, (range, None), &mut charge)?;
+            continue;
+        };
         let state = *range.start();
         let header = match (proven, answered) {
             (Some(proven), Answer::Proof) => {
                 code::Header::Proven { header: proven_hash(proven, state) }
             }
+            _ if matches!(headers, code::Headers::Captured)
+                && !holds_header(store.chain(), current, state)? =>
+            {
+                code::Header::Missing
+            }
             _ => code::Header::Kept { kept: OnceLock::default() },
         };
-        let source =
-            value.map(|value| Source { state, header, value, reader: Arc::clone(&reader) });
-        push(&mut sources, (range, source), &mut charge)?;
+        let source = Source { state, header, value, reader: Arc::clone(&reader) };
+        push(&mut sources, (range, Some(source)), &mut charge)?;
     }
     Ok((sources, charge, reader))
+}
+
+/// Checks logical header coverage without opening file payloads. A later physical relocation
+/// may supply the same authenticated header; a newly backfilled header was not held here.
+fn holds_header(
+    chain: &crate::chain::Chain,
+    current: &crate::store::Committed,
+    number: u32,
+) -> Result<bool, StoreError> {
+    if number == 0 {
+        return Ok(true);
+    }
+    Ok(crate::finality::capture(
+        &chain.genesis_hash(),
+        current.blocks()?,
+        &current.published.catalogue,
+        number,
+        current.published.finalized.map(|(head, _)| head),
+    )?
+    .is_some())
 }
 
 /// The code bytes at one captured state if its authenticated identity matches `hash`.

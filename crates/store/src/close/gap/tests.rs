@@ -236,8 +236,10 @@ fn sql_capture_preserves_its_header_identity() {
     let (_, old) = block_file(&store, headers[0].number);
     let identity = store.core().pins.lock().get(&old.hash()).unwrap().clone();
     let owners = identity.strong_count();
+    let before_capture = store.identity_clones();
     let captured = store.blocks(&head, range.clone(), None).unwrap();
-    assert_eq!(identity.strong_count(), owners + 1);
+    assert_eq!(identity.strong_count(), owners, "the capture shares the existing owner");
+    assert_eq!(store.identity_clones(), before_capture);
     let old_path = store.core().directory.join(old.name());
     store.append_justification(headers[0].hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
     assert_ne!(block_file(&store, headers[0].number).1, old);
@@ -258,6 +260,7 @@ fn sql_capture_preserves_its_header_identity() {
     assert_eq!(reading.next().unwrap().unwrap().header, headers[1]);
     assert!(reading.next().is_none());
     assert_eq!(store.identity_clones(), clones, "reads clone no identity");
+    assert_eq!(identity.strong_count(), 1, "reads keep only the captured owner");
     kept(&store, &headers, Some(&captured), &proof);
     drop(captured);
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
@@ -1012,8 +1015,19 @@ fn index_closes_after_backfill_without_pre_warp_metadata() {
     let mut closed = Vec::new();
     store.close_each(|| (), |(), blocks| closed.push(blocks)).unwrap();
     assert!(closed.iter().any(|range| range.contains(&last.number)));
-    let index = Kind::Storage(file::Storage::Changes(crate::close::tests::kept_account_index()));
-    assert_eq!(store.pin(&index, first.number).unwrap().range(), first.number..=last.number);
+    let logical = crate::close::tests::kept_account_index();
+    let kind = |occurrence| {
+        let entry = store.core().interpretation.entry(occurrence, &logical).unwrap();
+        Kind::Storage(file::Storage::Changes(entry))
+    };
+    let signers = kind(crate::import::Occurrence::Signers);
+    assert_eq!(store.pin(&signers, first.number).unwrap().range(), first.number..=last.number);
+    let keys = kind(crate::import::Occurrence::Keys);
+    assert!(matches!(
+        store.pin(&keys, first.number),
+        Err(crate::StoreError::MissingHistory { .. })
+    ));
+    assert_eq!(store.pin(&keys, first.number + 1).unwrap().range(), first.number + 1..=last.number);
     assert!(store.ended().is_none());
     assert_eq!(store.head(), Some((last.number, last.hash())));
     assert_eq!(sp_blockchain::Backend::body(&*store, before.hash()).unwrap(), Some(Vec::new()));

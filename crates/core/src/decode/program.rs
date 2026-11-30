@@ -19,7 +19,7 @@ use arrow::array::{
     StringViewBuilder, StructArray, UInt8Builder, UInt16Builder, UInt32Array, UInt32Builder,
     UInt64Builder, new_null_array,
 };
-use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{ArrowPrimitiveType, ByteArrayType, DataType, FieldRef, i256};
 use core::ops::{ControlFlow, Range};
 use parity_scale_codec::{Compact, Decode as _};
@@ -50,7 +50,7 @@ const MAX_COMPACT_DOUBLE: u32 = 0b0011_1111_1111_1111;
 const CHAR_UTF8_BYTES: usize = 4;
 
 /// The width a compact integer decodes at, which is also its column's type.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Width {
     U8,
     U16,
@@ -75,7 +75,9 @@ pub(crate) enum Leaf {
     Char,
     Str,
     /// A 256-bit integer's 32 bytes.
-    Wide,
+    Wide {
+        codec: bool,
+    },
     /// A byte sequence (`None`) or a byte array of its length.
     Bytes(Option<u32>),
     Compact(Width),
@@ -108,8 +110,10 @@ enum Walk {
     },
     Bool,
     Char,
-    /// A length-prefixed run of bytes: `str` (unvalidated when skipped) and `Vec<u8>`.
-    Prefixed,
+    /// A length-prefixed run of bytes, validating UTF-8 for text in a checked pass.
+    Prefixed {
+        text: bool,
+    },
     Compact(Width),
     Fields(Box<[Skip]>),
     Sequence {
@@ -130,6 +134,7 @@ enum Walk {
     Report {
         ty: u32,
         inner: Skip,
+        compact: Option<Width>,
     },
     /// An opaque member of a list's items, walked by the list's cut: the input left after it is
     /// kept in the list's marks, so its op takes the value's bytes without walking it again.
@@ -149,12 +154,12 @@ impl Walk {
             | Self::Repeat { size: _, exact: _, length: _ }
             | Self::Bool
             | Self::Char
-            | Self::Prefixed
+            | Self::Prefixed { text: _ }
             | Self::Compact(_)
             | Self::Sequence { item: _, length: _ }
             | Self::Bits(_)
             | Self::Nested { recursive: _, inner: _ }
-            | Self::Report { ty: _, inner: _ }
+            | Self::Report { ty: _, inner: _, compact: _ }
             | Self::Mark { scratch: _, inner: _ } => 0,
         }
     }
@@ -221,6 +226,47 @@ pub(crate) enum Op {
     },
     Variant(Box<Variant>),
     Outer(Box<Outer>),
+}
+
+impl Op {
+    fn owned_bytes(&self) -> usize {
+        match self {
+            Self::Struct { members, node: _, ty: _ } => size_of_val(members.as_ref()),
+            Self::List(sequence) => {
+                sequence.fixed.as_deref().map(crate::decode::fixed::Fixed::owned_bytes).unwrap_or(0)
+            }
+            Self::Variant(variant) => {
+                size_of_val(variant.as_ref())
+                    + size_of_val(variant.positions.as_ref())
+                    + size_of_val(variant.arms.as_ref())
+                    + variant.arms.iter().map(|arm| size_of_val(arm.fields.as_ref())).sum::<usize>()
+            }
+            Self::Outer(outer) => {
+                size_of_val(outer.as_ref())
+                    + size_of_val(outer.positions.as_ref())
+                    + size_of_val(outer.pallets.as_ref())
+                    + size_of_val(outer.firsts.as_ref())
+                    + size_of_val(outer.keys.as_ref())
+                    + outer.pallets.iter().map(pallet_owned_bytes).sum::<usize>()
+            }
+            Self::Skip(_)
+            | Self::Null(_)
+            | Self::Leaf { node: _, leaf: _, ty: _ }
+            | Self::Unit { node: _, ty: _ }
+            | Self::Constant { node: _, ty: _ }
+            | Self::Bits { node: _, ty: _, format: _ }
+            | Self::Option { some: _, scratch: _ } => 0,
+        }
+    }
+}
+
+fn pallet_owned_bytes(pallet: &(String, Option<Names>)) -> usize {
+    let (name, variants) = pallet;
+    let Some(variants) = variants else { return name.capacity() };
+    name.capacity()
+        + size_of_val(variants.positions.as_ref())
+        + size_of_val(variants.names.as_ref())
+        + variants.names.iter().map(String::capacity).sum::<usize>()
 }
 
 pub(crate) struct Sequence {
@@ -398,6 +444,8 @@ struct Layout {
     copies: ByteColumns,
     /// How the root type is passed over unselected.
     pass: Skip,
+    allocation: Charge,
+    _projection: Option<Arc<Charge>>,
 }
 
 enum ByteColumns {
@@ -476,7 +524,34 @@ impl Program {
         reported: &BTreeSet<u32>,
         admit: &mut Charge,
     ) -> Result<Self, DecodeError> {
-        let root = schema.column(column)?;
+        Self::scan_root(schema, schema.column(column)?, reported, admit)
+    }
+
+    /// Scans one item of a list root using that root's cached field and type mappings.
+    pub fn scanner_item(
+        schema: &Schema,
+        column: usize,
+        reported: &BTreeSet<u32>,
+        admit: &mut Charge,
+    ) -> Result<Self, DecodeError> {
+        let (id, root) = schema.column(column)?;
+        let DataType::List(item) = root.data_type() else {
+            return Err(DecodeError::InvalidPath { depth: 0 });
+        };
+        let Some(TypeDef::Sequence(sequence)) =
+            schema.registry().resolve(*id).map(|ty| &ty.type_def)
+        else {
+            return Err(DecodeError::InvalidPath { depth: 0 });
+        };
+        Self::scan_root(schema, &(sequence.type_param.id, Arc::clone(item)), reported, admit)
+    }
+
+    fn scan_root(
+        schema: &Schema,
+        root: &(u32, FieldRef),
+        reported: &BTreeSet<u32>,
+        admit: &mut Charge,
+    ) -> Result<Self, DecodeError> {
         let full = &root.1;
         let requested = scanner_workspace(schema, full, reported.len())
             .ok_or(DecodeError::AllocationOverflow)?;
@@ -527,6 +602,29 @@ impl Program {
         field: FieldRef,
         reported: &BTreeSet<u32>,
     ) -> Result<Self, CompileError> {
+        Self::build_position(schema, column, field, reported, RootPosition::Column)
+    }
+
+    pub(crate) fn build_member(
+        schema: &Schema,
+        column: &(u32, FieldRef),
+    ) -> Result<Self, CompileError> {
+        Self::build_position(
+            schema,
+            column,
+            Arc::clone(&column.1),
+            &BTreeSet::new(),
+            RootPosition::Member,
+        )
+    }
+
+    fn build_position(
+        schema: &Schema,
+        column: &(u32, FieldRef),
+        field: FieldRef,
+        reported: &BTreeSet<u32>,
+        position: RootPosition,
+    ) -> Result<Self, CompileError> {
         let mut compiler = Compiler::new(schema, reported);
         let (id, full) = column;
         let root = compiler.position(&Position {
@@ -535,7 +633,7 @@ impl Program {
             out: Some(&field),
             node: None,
             rows: Some(1),
-            outer: true,
+            outer: position == RootPosition::Column,
             compact: Form::Plain,
         });
         let pass = compiler.skip(*id, Form::Plain);
@@ -566,8 +664,49 @@ impl Program {
             recursive,
             copies,
             pass,
+            allocation: Charge::default(),
+            _projection: schema.program_fields().cloned(),
         };
         Ok(Self { layout: Arc::new(program) })
+    }
+
+    /// Admits the width of the walk compiler and every occurrence of a selected field.
+    pub(crate) fn reserve_build(
+        schema: &Schema,
+        field: &FieldRef,
+        charge: &mut Charge,
+    ) -> Result<(), DecodeError> {
+        let walks = scanner_workspace(schema, field, 0).ok_or(DecodeError::AllocationOverflow)?;
+        let positions = whole_workspace(schema, field).ok_or(DecodeError::AllocationOverflow)?;
+        let bytes = walks.checked_add(positions).ok_or(DecodeError::AllocationOverflow)?;
+        charge.grow(bytes).map_err(DecodeError::Memory)
+    }
+
+    /// The allocation follows the Arc layout. The field tree was already owned by the schema.
+    pub(crate) fn own_build(mut self, mut allocation: Charge) -> Self {
+        if allocation.budget().is_some() {
+            let layout = Arc::get_mut(&mut self.layout).expect("a fresh program owns its layout");
+            let bytes = size_of::<Layout>()
+                + 2 * size_of::<usize>()
+                + layout.ops.capacity() * size_of::<Op>()
+                + layout.walks.capacity() * size_of::<Walk>()
+                + layout.nodes.capacity() * size_of::<Node>()
+                + layout.ops.iter().map(Op::owned_bytes).sum::<usize>()
+                + layout.walks.iter().map(Walk::owned_bytes).sum::<usize>()
+                + layout
+                    .nodes
+                    .iter()
+                    .map(|node| node.children.capacity() * size_of::<u32>())
+                    .sum::<usize>();
+            allocation.shrink(
+                allocation
+                    .bytes()
+                    .checked_sub(bytes)
+                    .expect("the compiler bound covers its layout"),
+            );
+            layout.allocation = allocation;
+        }
+        self
     }
 
     /// About the bytes this program holds: itself, its field and its op, walk and column tables.
@@ -578,6 +717,19 @@ impl Program {
 
     /// Passes over one value of the root type, validated as an unselected value is.
     pub fn pass(&self, input: &mut &[u8], admit: &mut Charge) -> Result<(), DecodeError> {
+        self.pass_value::<false>(input, admit)
+    }
+
+    /// Validates one value of the root type without building its column.
+    pub fn pass_checked(&self, input: &mut &[u8], admit: &mut Charge) -> Result<(), DecodeError> {
+        self.pass_value::<true>(input, admit)
+    }
+
+    fn pass_value<const CHECKED: bool>(
+        &self,
+        input: &mut &[u8],
+        admit: &mut Charge,
+    ) -> Result<(), DecodeError> {
         admission::vector::<usize>(admit, self.layout.recursive)?;
         Run {
             program: &self.layout,
@@ -588,6 +740,7 @@ impl Program {
             depths: &mut vec![0; self.layout.recursive],
             scratch: &mut [],
             frames: &mut [],
+            checked: CHECKED,
             found: None,
         }
         .skip(self.layout.pass, input, NESTED_TYPES)
@@ -632,6 +785,7 @@ impl Program {
             depths,
             scratch: &mut [],
             frames: &mut [],
+            checked: false,
             found: None,
         }
         .skip(skip, input, NESTED_TYPES)
@@ -653,14 +807,46 @@ impl Program {
         admit: &mut Charge,
         mut each: Each,
     ) -> Result<ControlFlow<Stop>, DecodeError> {
+        self.scan_values(input, count, admit, Reports::Ranges(Vec::new()), |at, value, reports| {
+            let Reports::Ranges(ranges) = reports else { unreachable!("range scan") };
+            each(at, value, ranges)
+        })
+    }
+
+    /// Validates each value and reports the encoding of each selected member.
+    pub fn scan_members<
+        'input,
+        Stop,
+        Each: FnMut(u32, &'input [u8], &[ScannedMember]) -> ControlFlow<Stop>,
+    >(
+        &self,
+        input: &mut &'input [u8],
+        count: u32,
+        admit: &mut Charge,
+        mut each: Each,
+    ) -> Result<ControlFlow<Stop>, DecodeError> {
+        self.scan_values(input, count, admit, Reports::Members(Vec::new()), |at, value, reports| {
+            let Reports::Members(members) = reports else { unreachable!("member scan") };
+            each(at, value, members)
+        })
+    }
+
+    fn scan_values<'input, Stop>(
+        &self,
+        input: &mut &'input [u8],
+        count: u32,
+        admit: &mut Charge,
+        mut reports: Reports,
+        mut each: impl FnMut(u32, &'input [u8], &Reports) -> ControlFlow<Stop>,
+    ) -> Result<ControlFlow<Stop>, DecodeError> {
         // reason: zero-sized values consume no input, so their count bounds the work.
         admission::reserve(admit, to_usize(count))?;
         admission::vector::<usize>(admit, self.layout.recursive)?;
         let mut depths = vec![0; self.layout.recursive];
-        let mut values = Vec::new();
+        let checked = matches!(&reports, Reports::Members(_));
         for position in 0..count {
             let start = *input;
-            values.clear();
+            reports.clear();
             Run {
                 program: &self.layout,
                 admit,
@@ -670,13 +856,14 @@ impl Program {
                 depths: &mut depths,
                 scratch: &mut [],
                 frames: &mut [],
-                found: Some(Found { values: &mut values, length: start.len() }),
+                checked,
+                found: Some(Found { reports: &mut reports, length: start.len() }),
             }
             .skip(self.layout.pass, input, NESTED_TYPES)?;
             let (value, _) = start
                 .split_at_checked(start.len() - input.len())
                 .expect("a walk consumes a prefix of its input");
-            if let ControlFlow::Break(stop) = each(position, value, &values) {
+            if let ControlFlow::Break(stop) = each(position, value, &reports) {
                 return Ok(ControlFlow::Break(stop));
             }
         }
@@ -774,6 +961,53 @@ fn scanner_workspace(schema: &Schema, field: &FieldRef, reported: usize) -> Opti
         bytes = bytes.checked_add(fields.checked_mul(SCANNER_FIELD_BYTES)?)?;
     }
     Some(bytes)
+}
+
+/// One selected occurrence can compile ops and derive a fixed item's column paths. An opaque
+/// outer occurrence also copies names and slot tables; the same portable type may occur twice.
+fn whole_workspace(schema: &Schema, field: &FieldRef) -> Option<usize> {
+    const ARM_WORDS: usize = 8;
+    const ARM_WORKSPACE: usize = 3 * size_of::<String>() + size_of::<[usize; ARM_WORDS]>();
+    let mut opaque = 0_usize;
+    for portable in &schema.registry().types {
+        if let TypeDef::Variant(declaration) = &portable.ty.type_def {
+            opaque = opaque.checked_add(SCANNER_TYPE_BYTES)?;
+            for arm in &declaration.variants {
+                opaque = opaque.checked_add(arm.name.len())?.checked_add(ARM_WORKSPACE)?;
+            }
+        }
+    }
+    selected_workspace(field, opaque, Depth::ROOT)
+}
+
+fn selected_workspace(field: &FieldRef, opaque: usize, depth: Depth) -> Option<usize> {
+    let below = depth.descend()?;
+    let mut bytes = SCANNER_TYPE_BYTES + MAX_RECURSION * (2 * size_of::<usize>());
+    if field.metadata().contains_key("scale_outer") {
+        bytes = bytes.checked_add(opaque)?;
+    }
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the schema's nested Arrow types hold children"
+    )]
+    match field.data_type() {
+        DataType::Struct(children) => {
+            for child in children {
+                bytes = bytes.checked_add(selected_workspace(child, opaque, below)?)?;
+            }
+        }
+        DataType::List(child) | DataType::FixedSizeList(child, _) => {
+            bytes = bytes.checked_add(selected_workspace(child, opaque, below)?)?;
+        }
+        _ => {}
+    }
+    Some(bytes)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootPosition {
+    Column,
+    Member,
 }
 
 struct Position<'field> {
@@ -1006,7 +1240,9 @@ impl<'schema> Compiler<'schema> {
                         TypeDefPrimitive::I32 => Leaf::I32,
                         TypeDefPrimitive::I64 => Leaf::I64,
                         TypeDefPrimitive::I128 => Leaf::I128,
-                        TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => Leaf::Wide,
+                        TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => {
+                            Leaf::Wide { codec: schema.wide_limbs(id).is_some() }
+                        }
                     }
                 };
                 self.push(Op::Leaf { node, leaf, ty: id })
@@ -1373,7 +1609,7 @@ impl<'schema> Compiler<'schema> {
         let recursive = self.schema.recursive(id);
         let _ = self.heights.insert((id, Form::Plain), usize::from(!recursive) + below);
         let inner = self.assemble(shape);
-        let inner = self.report(id, inner);
+        let inner = self.report(id, inner, None);
         self.acyclic -= usize::from(!recursive);
         let skip = match self.compiling.remove(&id).flatten() {
             Some(slot) => {
@@ -1409,19 +1645,23 @@ impl<'schema> Compiler<'schema> {
         if compact == Form::Compact {
             let mut through = Vec::new();
             let width = compact_width(schema, id, &mut through);
-            let mut skip = match width {
-                Ok(Some(width)) => self.walk(Walk::Compact(width)),
-                Ok(None) => self.fixed(0),
+            let (mut skip, encoding) = match width {
+                Ok(Some(width)) => (self.walk(Walk::Compact(width)), Some(width)),
+                Ok(None) => (self.fixed(0), None),
                 Err(error) => {
                     let _ = self.refused.get_or_insert(error);
-                    self.fixed(0)
+                    (self.fixed(0), None)
                 }
             };
             // The types a compact is encoded through are each reported at the compact's range,
             // the outermost first.
             let reports = through.iter().filter(|&&ty| self.reported.contains(&ty)).count();
+            let mut plain = encoding;
             for &ty in through.iter().rev() {
-                skip = self.report(ty, skip);
+                if matches!(schema.mapping(ty), Mapping::Compact { target: _, unit: _ }) {
+                    plain = None;
+                }
+                skip = self.report(ty, skip, plain);
             }
             let _ = self.heights.insert((id, compact), reports);
             self.nests(id, reports);
@@ -1475,9 +1715,9 @@ impl<'schema> Compiler<'schema> {
     }
 
     /// `skip` as the walk of a value of `id`, which reports its range where a scan reports `id`.
-    fn report(&mut self, id: u32, skip: Skip) -> Skip {
+    fn report(&mut self, id: u32, skip: Skip, compact: Option<Width>) -> Skip {
         if self.reported.contains(&id) {
-            self.walk(Walk::Report { ty: id, inner: skip })
+            self.walk(Walk::Report { ty: id, inner: skip, compact })
         } else {
             skip
         }
@@ -1498,7 +1738,7 @@ impl<'schema> Compiler<'schema> {
         match primitive {
             TypeDefPrimitive::Bool => self.walk(Walk::Bool),
             TypeDefPrimitive::Char => self.walk(Walk::Char),
-            TypeDefPrimitive::Str => self.walk(Walk::Prefixed),
+            TypeDefPrimitive::Str => self.walk(Walk::Prefixed { text: true }),
             TypeDefPrimitive::U8 | TypeDefPrimitive::I8 => self.fixed_codec(1),
             TypeDefPrimitive::U16 | TypeDefPrimitive::I16 => self.fixed_codec(2),
             TypeDefPrimitive::U32 | TypeDefPrimitive::I32 => self.fixed_codec(4),
@@ -1516,6 +1756,10 @@ impl<'schema> Compiler<'schema> {
     fn shape(&mut self, id: u32) -> Shape {
         let schema = self.schema;
         match schema.mapping(id) {
+            Mapping::Primitive(TypeDefPrimitive::U256) => match schema.wide_limbs(id) {
+                Some(array) => Shape::Part { id: array, compact: Form::Plain },
+                None => Shape::Walk(self.fixed(WIDE_BYTES)),
+            },
             Mapping::Primitive(primitive) => Shape::Walk(self.primitive(primitive)),
             // Bytes whose element a scan reports are walked byte by byte, each reported.
             Mapping::Bytes { element, length: None } if self.reported.contains(element) => {
@@ -1524,7 +1768,9 @@ impl<'schema> Compiler<'schema> {
             Mapping::Bytes { element, length: Some(length) } if self.reported.contains(element) => {
                 Shape::Array { item: *element, length: *length }
             }
-            Mapping::Bytes { element: _, length: None } => Shape::Walk(self.walk(Walk::Prefixed)),
+            Mapping::Bytes { element: _, length: None } => {
+                Shape::Walk(self.walk(Walk::Prefixed { text: false }))
+            }
             Mapping::Bytes { element: _, length: Some(length) } => {
                 Shape::Walk(self.fixed(to_usize(*length)))
             }
@@ -1653,7 +1899,7 @@ impl<'schema> Compiler<'schema> {
             Skip::Walk(walk)
                 if matches!(
                     entry(&self.walks, walk),
-                    Walk::Report { inner: Skip::Bytes { size: _, exact: _ }, ty: _ }
+                    Walk::Report { inner: Skip::Bytes { size: _, exact: _ }, ty: _, compact: _ }
                 ) =>
             {
                 Branch::Report(walk)
@@ -1686,13 +1932,13 @@ impl<'schema> Compiler<'schema> {
                     | Walk::Repeat { size: _, exact: _, length: _ }
                     | Walk::Bool
                     | Walk::Char
-                    | Walk::Prefixed
+                    | Walk::Prefixed { text: _ }
                     | Walk::Compact(_)
                     | Walk::Sequence { item: _, length: _ }
                     | Walk::Variant { positions: _, arms: _ }
                     | Walk::Bits(_)
                     | Walk::Nested { recursive: _, inner: _ }
-                    | Walk::Report { ty: _, inner: _ }
+                    | Walk::Report { ty: _, inner: _, compact: _ }
                     | Walk::Mark { scratch: _, inner: _ } => [Some(skip), None],
                 },
                 Skip::Bytes { size: _, exact: _ } => [Some(skip), None],
@@ -1767,13 +2013,13 @@ fn continuations(walks: &[Walk], ops: &[Op]) -> usize {
                     }
                 })
                 .fold(0, usize::max),
-            Walk::Report { inner, ty: _ } => cut_depth(&depths, *inner),
+            Walk::Report { inner, ty: _, compact: _ } => cut_depth(&depths, *inner),
             Walk::Mark { inner, scratch: _ } => 1 + cut_depth(&depths, *inner),
             Walk::Leaf { size: _, codec: _ }
             | Walk::Repeat { size: _, exact: _, length: _ }
             | Walk::Bool
             | Walk::Char
-            | Walk::Prefixed
+            | Walk::Prefixed { text: _ }
             | Walk::Compact(_)
             | Walk::Sequence { item: _, length: _ }
             | Walk::Bits(_)
@@ -1969,12 +2215,18 @@ fn compact_width(
     }
 }
 
+/// Several long names can share one small view payload block.
+const NAME_BLOCK_BYTES: u32 = 256;
+/// The pinned Arrow view's inline byte width.
+const INLINE_NAME_BYTES: usize = 12;
+
 /// A name column of a batch: each row's position among the batch's distinct names, which are
 /// written once each.
 struct NameColumn {
     rows: Vec<u32>,
     nulls: NullBufferBuilder,
     distinct: StringViewBuilder,
+    space: usize,
     /// Each of the program's names' position in `distinct`, `u32::MAX` until the batch writes it;
     /// empty until the batch writes its second distinct name, as one name needs no table.
     seen: Vec<u32>,
@@ -2035,7 +2287,9 @@ impl Values {
             DataType::Utf8View => Self::Names(Box::new(NameColumn {
                 rows: Vec::with_capacity(rows),
                 nulls: NullBufferBuilder::new(rows),
-                distinct: StringViewBuilder::with_capacity(0),
+                distinct: StringViewBuilder::with_capacity(0)
+                    .with_fixed_block_size(NAME_BLOCK_BYTES),
+                space: 0,
                 seen: Vec::new(),
                 last: None,
             })),
@@ -2293,6 +2547,24 @@ fn fields(
     });
 }
 
+const WIDE_BYTES: usize = 32;
+
+fn wide_values(
+    values: &mut FixedSizeBinaryBuilder,
+    grouped: &Grouped<'_>,
+    column: &crate::decode::fixed::Column,
+) {
+    groups(values, grouped, |out, encoded, _| {
+        for bytes in whole_items(encoded, grouped.size) {
+            let bytes = field_bytes(bytes, column.offset(), column.size());
+            let mut value =
+                <[u8; WIDE_BYTES]>::try_from(bytes).expect("a wide integer has 32 bytes");
+            value.reverse();
+            out.append_value(value).expect("a wide column is 32 bytes wide");
+        }
+    });
+}
+
 /// Appends an empty value for each grouped item to a byte column.
 fn empties(values: &mut BinaryBuilder, grouped: &Grouped<'_>) {
     groups(values, grouped, |out, _, items| {
@@ -2462,6 +2734,7 @@ impl<'program, 'input> Decoder<'program, 'input> {
             depths: &mut self.depths,
             scratch: &mut self.scratch,
             frames: &mut self.frames,
+            checked: false,
             found: None,
         }
     }
@@ -2586,7 +2859,8 @@ fn build(
         Values::Binary(mut values) => Arc::new(values.finish()),
         Values::Utf8(mut values) => Arc::new(values.finish()),
         Values::Names(names) => {
-            let NameColumn { rows: positions, mut nulls, mut distinct, seen: _, last: _ } = *names;
+            let NameColumn { rows: positions, mut nulls, mut distinct, space: _, seen: _, last: _ } =
+                *names;
             // reason: the array takes each row's sixteen-byte view from the distinct names.
             admission::reserve(admit, admission::multiply(rows, size_of::<u128>())?)?;
             let positions = UInt32Array::new(ScalarBuffer::from(positions), nulls.finish());
@@ -2854,8 +3128,9 @@ impl NameColumn {
         at: At<'_>,
         count: usize,
         values: &[&[u8]],
+        admit: &mut Charge,
         named: impl Fn(&[u8]) -> Option<(usize, &'name str)>,
-    ) {
+    ) -> Result<(), DecodeError> {
         for (index, value) in values.iter().enumerate() {
             if matches!(at, At::Each(_)) {
                 self.pad(at.row(index).saturating_sub(self.rows.len()));
@@ -2867,26 +3142,44 @@ impl NameColumn {
             let position = match (self.last, self.seen.get(key)) {
                 (Some((last, position)), _) if last == key => position,
                 (_, Some(&position)) if position != u32::MAX => position,
-                _ => self.insert(count, key, text),
+                _ => self.insert(count, key, text, admit)?,
             };
             self.last = Some((key, position));
             self.rows.push(position);
             self.nulls.append_non_null();
         }
+        Ok(())
     }
 
     /// Writes the name `text` of `key` to the distinct names and returns its position.
-    fn insert(&mut self, count: usize, key: usize, text: &str) -> u32 {
+    fn insert(
+        &mut self,
+        count: usize,
+        key: usize,
+        text: &str,
+        admit: &mut Charge,
+    ) -> Result<u32, DecodeError> {
         if let (Some((last, position)), true) = (self.last, self.seen.is_empty()) {
+            admission::vector::<u32>(admit, count)?;
             self.seen.resize(count, u32::MAX);
             *self.seen.get_mut(last).expect("a key is below the count of names") = position;
+        }
+        admission::vector::<u128>(admit, 1)?;
+        if text.len() > INLINE_NAME_BYTES {
+            if self.space < text.len() {
+                let bytes = text.len().max(to_usize(NAME_BLOCK_BYTES));
+                // The completed payload stays in the view; the builder also grows its list of blocks.
+                admission::reserve(admit, bytes + 3 * size_of::<Buffer>())?;
+                self.space = bytes;
+            }
+            self.space -= text.len();
         }
         let position = to_id(self.distinct.len());
         self.distinct.append_value(text);
         if let Some(seen) = self.seen.get_mut(key) {
             *seen = position;
         }
-        position
+        Ok(position)
     }
 }
 
@@ -2910,6 +3203,8 @@ struct Run<'run, 'program, 'input> {
     scratch: &'run mut [Scratch<'input>],
     /// Outer continuations of a list's cut; passing and scanning use the native stack.
     frames: &'run mut [Entered],
+    /// Validates text while passing over unselected values.
+    checked: bool,
     /// A scan's reports of the value it walks; a decode reports nothing.
     found: Option<Found<'run>>,
 }
@@ -2917,13 +3212,105 @@ struct Run<'run, 'program, 'input> {
 /// The values a scan has reported in one value so far, each with its range, and the length of the
 /// input at the value's start.
 struct Found<'run> {
-    values: &'run mut Vec<(u32, Range<usize>)>,
+    reports: &'run mut Reports,
     length: usize,
+}
+
+/// One value reported by a scan, with its declared type and encoding.
+#[derive(Debug)]
+pub struct ScannedMember {
+    ty: u32,
+    range: Range<usize>,
+    compact: Option<Width>,
+}
+
+impl ScannedMember {
+    /// The type lying at this position in the decoded value.
+    pub const fn ty(&self) -> u32 {
+        self.ty
+    }
+
+    /// The member's range, relative to the bytes of the root value.
+    pub const fn range(&self) -> &Range<usize> {
+        &self.range
+    }
+
+    /// The member in the encoding of the declaration with type id [`Self::ty`].
+    /// It uses `integer` when a compact supplied a type normally encoded as a plain integer.
+    pub fn plain<'value>(
+        &self,
+        record: &'value [u8],
+        integer: &'value mut [u8; size_of::<u128>()],
+    ) -> Result<&'value [u8], DecodeError> {
+        let mut input = record.get(self.range.clone()).ok_or(DecodeError::UnexpectedEnd)?;
+        let Some(width) = self.compact else { return Ok(input) };
+        *integer = small(width, &mut input)?.to_le_bytes();
+        let bytes = match width {
+            Width::U8 => 1,
+            Width::U16 => 2,
+            Width::U32 => 4,
+            Width::U64 => 8,
+            Width::U128 => 16,
+        };
+        Ok(integer.get(..bytes).expect("each compact width fits in the integer buffer"))
+    }
+}
+
+enum Reports {
+    Ranges(Vec<(u32, Range<usize>)>),
+    Members(Vec<ScannedMember>),
+}
+
+impl Reports {
+    fn clear(&mut self) {
+        match self {
+            Self::Ranges(values) => values.clear(),
+            Self::Members(values) => values.clear(),
+        }
+    }
+
+    fn push(&mut self, member: ScannedMember, admit: &mut Charge) -> Result<usize, DecodeError> {
+        match self {
+            Self::Ranges(values) => report(values, (member.ty, member.range), admit),
+            Self::Members(values) => report(values, member, admit),
+        }
+    }
+
+    fn finish(&mut self, position: usize, end: usize) {
+        let range = match self {
+            Self::Ranges(values) => {
+                &mut values.get_mut(position).expect("the report was inserted above").1
+            }
+            Self::Members(values) => {
+                &mut values.get_mut(position).expect("the report was inserted above").range
+            }
+        };
+        range.end = end;
+    }
+}
+
+fn report<T>(values: &mut Vec<T>, value: T, admit: &mut Charge) -> Result<usize, DecodeError> {
+    let position = values.len();
+    if position == values.capacity() {
+        let additional = position.max(8);
+        admission::vector::<T>(admit, additional)?;
+        values.reserve_exact(additional);
+    }
+    values.push(value);
+    Ok(position)
 }
 
 impl<'input> Run<'_, '_, 'input> {
     /// The column of `node`, created on first use and extended with nulls to row `at`.
     fn column(&mut self, node: u32, at: usize) -> Result<&mut Values, DecodeError> {
+        self.charged_column(node, at).map(|(column, _)| column)
+    }
+
+    fn charged_column(
+        &mut self,
+        node: u32,
+        at: usize,
+    ) -> Result<(&mut Values, &mut Charge), DecodeError> {
         let slot = entry_mut(self.columns, node);
         if slot.is_none() {
             let described = entry(&self.program.nodes, node);
@@ -2939,7 +3326,7 @@ impl<'input> Run<'_, '_, 'input> {
         // reason: the slot was filled above.
         let values = slot.as_mut().expect("the slot was filled above");
         values.pad(at);
-        Ok(values)
+        Ok((values, self.admit))
     }
 
     /// Writes `count` rows valid from `at`.
@@ -3344,7 +3731,10 @@ impl<'input> Run<'_, '_, 'input> {
                         (Leaf::U128 | Leaf::I128, Values::Decimal(values)) => {
                             decimals(values, &grouped, column, *leaf);
                         }
-                        (Leaf::Wide | Leaf::Bytes(Some(1..)), Values::Fixed(values)) => {
+                        (Leaf::Wide { codec: _ }, Values::Fixed(values)) => {
+                            wide_values(values, &grouped, column);
+                        }
+                        (Leaf::Bytes(Some(1..)), Values::Fixed(values)) => {
                             fields(values, &grouped, column);
                         }
                         (Leaf::Bytes(Some(0)), Values::Binary(values)) => {
@@ -3602,15 +3992,16 @@ impl<'input> Run<'_, '_, 'input> {
     fn members(&mut self, outer: &Outer, values: &[&[u8]], at: At<'_>) -> Result<(), DecodeError> {
         for (slot, node) in outer.members.iter().enumerate() {
             let Some(node) = *node else { continue };
-            match (slot, self.column(node, at.row(0))?) {
+            let (column, admit) = self.charged_column(node, at.row(0))?;
+            match (slot, column) {
                 (0, Values::Names(names)) => {
-                    names.write(at, outer.pallets.len(), values, |value| {
+                    names.write(at, outer.pallets.len(), values, admit, |value| {
                         pallet_of(outer, value)
                             .map(|(position, (name, _))| (position, name.as_str()))
-                    });
+                    })?;
                 }
                 (1, Values::Names(names)) => {
-                    names.write(at, to_usize(outer.variants), values, |value| {
+                    names.write(at, to_usize(outer.variants), values, admit, |value| {
                         let (position, (_, wrapped)) = pallet_of(outer, value)?;
                         let wrapped = wrapped.as_ref()?;
                         let index = usize::from(*value.get(1)?);
@@ -3622,7 +4013,7 @@ impl<'input> Run<'_, '_, 'input> {
                             to_usize(*outer.firsts.get(position).expect("a first per pallet"));
                         let key = *outer.keys.get(first + variant).expect("a key per variant");
                         Some((to_usize(key), name.as_str()))
-                    });
+                    })?;
                 }
                 (2, Values::Binary(column)) => {
                     for (index, value) in values.iter().enumerate() {
@@ -3803,9 +4194,16 @@ impl<'input> Run<'_, '_, 'input> {
                     Ok(())
                 })?
             }
-            (Leaf::Wide, Values::Fixed(values)) => {
+            (Leaf::Wide { codec }, Values::Fixed(values)) => {
                 each(inputs, at, keep, values, |column, input| {
-                    column.append_value(take(input, 32)?).expect("a wide column is 32 bytes wide");
+                    let mut value = if codec {
+                        array::<WIDE_BYTES>(input)?
+                    } else {
+                        <[u8; WIDE_BYTES]>::try_from(take(input, WIDE_BYTES)?)
+                            .expect("a wide integer has 32 bytes")
+                    };
+                    value.reverse();
+                    column.append_value(value).expect("a wide column is 32 bytes wide");
                     Ok(())
                 })?
             }
@@ -3970,10 +4368,13 @@ impl<'input> Run<'_, '_, 'input> {
                         let _ = char::from_u32(code).ok_or(DecodeError::InvalidChar { code })?;
                         None
                     }
-                    Walk::Prefixed => {
+                    Walk::Prefixed { text } => {
                         let length = usize::try_from(small(Width::U32, input)?)
                             .expect("a compact of 32 bits fits a length");
-                        let _ = take(input, length)?;
+                        let bytes = take(input, length)?;
+                        if self.checked && *text {
+                            let _ = core::str::from_utf8(bytes)?;
+                        }
                         None
                     }
                     Walk::Compact(width) => {
@@ -4027,7 +4428,9 @@ impl<'input> Run<'_, '_, 'input> {
                         self.nested(*recursive, *inner, input, nesting)?;
                         None
                     }
-                    Walk::Report { ty, inner } => self.reported(*ty, *inner, input, nesting)?,
+                    Walk::Report { ty, inner, compact } => {
+                        self.reported(*ty, *inner, *compact, input, nesting)?
+                    }
                     Walk::Mark { scratch, inner } if !CUT => {
                         self.skip(*inner, input, nesting)?;
                         entry_mut(self.scratch, *scratch).marks.push(input.len());
@@ -4104,23 +4507,19 @@ impl<'input> Run<'_, '_, 'input> {
         &mut self,
         ty: u32,
         inner: Skip,
+        compact: Option<Width>,
         input: &mut &[u8],
         depth: Depth,
     ) -> Result<Option<Skip>, DecodeError> {
         let Some(found) = &mut self.found else { return Ok(Some(inner)) };
-        let position = found.values.len();
-        if position == found.values.capacity() {
-            let additional = position.max(8);
-            admission::vector::<(u32, Range<usize>)>(self.admit, additional)?;
-            found.values.reserve_exact(additional);
-        }
         let start = found.length - input.len();
-        found.values.push((ty, start..start));
+        let position =
+            found.reports.push(ScannedMember { ty, range: start..start, compact }, self.admit)?;
         self.skip(inner, input, depth)?;
         // reason: a scan retains its reports throughout the value's walk.
         let retained = self.found.as_mut().expect("a scan retains its reports");
         let end = retained.length - input.len();
-        retained.values.get_mut(position).expect("the report was pushed above").1.end = end;
+        retained.reports.finish(position, end);
         Ok(None)
     }
 
@@ -4145,12 +4544,12 @@ impl<'input> Run<'_, '_, 'input> {
             | Walk::Repeat { size: _, exact: _, length: _ }
             | Walk::Bool
             | Walk::Char
-            | Walk::Prefixed
+            | Walk::Prefixed { text: _ }
             | Walk::Compact(_)
             | Walk::Variant { positions: _, arms: _ }
             | Walk::Bits(_)
             | Walk::Nested { recursive: _, inner: _ }
-            | Walk::Report { ty: _, inner: _ } => {
+            | Walk::Report { ty: _, inner: _, compact: _ } => {
                 unreachable!("only composite layouts have continuations")
             }
         }
@@ -4198,28 +4597,26 @@ impl<'input> Run<'_, '_, 'input> {
             }
             Branch::Report(walk) => {
                 // reason: compilation classifies only reports of fixed regions here.
-                let Walk::Report { ty, inner: Skip::Bytes { size, exact } } =
+                let Walk::Report { ty, inner: Skip::Bytes { size, exact }, compact } =
                     entry(&self.program.walks, walk)
                 else {
                     unreachable!("fixed-width report")
                 };
                 let (ty, size, exact) = (*ty, *size, *exact);
+                let encoding = *compact;
                 let Some(found) = &mut self.found else {
                     return self.fixed_items(size, exact, count, input, depth);
                 };
                 for _ in 0..count {
-                    let position = found.values.len();
-                    if position == found.values.capacity() {
-                        let additional = position.max(8);
-                        admission::vector::<(u32, Range<usize>)>(self.admit, additional)?;
-                        found.values.reserve_exact(additional);
-                    }
                     let Some(rest) = input.get(size..) else {
                         return self.bump(size, exact, input, depth);
                     };
                     let start = found.length - input.len();
                     let end = found.length - rest.len();
-                    found.values.push((ty, start..end));
+                    let _ = found.reports.push(
+                        ScannedMember { ty, range: start..end, compact: encoding },
+                        self.admit,
+                    )?;
                     *input = rest;
                 }
                 Ok(())
@@ -4252,15 +4649,18 @@ impl<'input> Run<'_, '_, 'input> {
 
 #[cfg(test)]
 mod tests {
-    use crate::memory::Charge;
+    use crate::memory::{Budget, Charge};
+    use arrow::array::ArrayBuilder as _;
+    use arrow::datatypes::DataType;
     use core::ops::ControlFlow;
     use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     use parity_scale_codec::{Decode as _, Encode};
     use scale_info::{Registry, meta_type};
 
     use crate::decode::DecodeError;
-    use crate::decode::program::Program;
+    use crate::decode::program::{Program, Values};
     use crate::schema::Schema;
     use crate::schema::tests::{IDENTITY, metadata};
 
@@ -4274,6 +4674,28 @@ mod tests {
             Program::scanner(&schema, 0, &BTreeSet::from([root, element]), &mut Charge::default())
                 .unwrap();
         (program, root, element)
+    }
+
+    #[test]
+    fn long_column_names_admit_their_backing_block_before_append() {
+        let Values::Names(mut names) = Values::new(&DataType::Utf8View, 1, 0) else {
+            unreachable!("a text view uses distinct names");
+        };
+        let mut limit = Arc::new(Budget::new(128).unwrap());
+        let mut charge = limit.charge(0).unwrap();
+        let name = "return_to_ledger_with_a_wide_name";
+        let error = names.insert(1, 0, name, &mut charge).unwrap_err();
+        assert!(matches!(error, DecodeError::InsufficientMemory { requested: _ }));
+        assert_eq!(names.distinct.len(), 0);
+        drop(charge);
+        let limit = Arc::get_mut(&mut limit).unwrap();
+        assert_eq!(limit.remaining(), limit.limit());
+
+        let mut admitted = Charge::default();
+        assert_eq!(names.insert(1, 0, name, &mut admitted).unwrap(), 0);
+        let values = names.distinct.finish();
+        assert_eq!(values.value(0), name);
+        assert!(admitted.bytes() >= values.data_buffers()[0].capacity());
     }
 
     #[test]

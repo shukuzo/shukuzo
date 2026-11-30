@@ -160,7 +160,7 @@ pub(crate) struct BlockScan {
 
 /// One block-order pass while it fills: the blocks it can deliver, the rows it keeps and the
 /// least order it dropped, which every kept row precedes and after which no row is kept.
-struct Pass {
+struct Pass<'active> {
     reverse: bool,
     capacity: usize,
     limit: usize,
@@ -170,9 +170,39 @@ struct Pass {
     kept: std::collections::BinaryHeap<Selected>,
     bytes: usize,
     cut: Option<Delivery>,
+    counted: Option<Counting<'active>>,
 }
 
-impl Pass {
+struct Counting<'active> {
+    count: usize,
+    payload: Vec<u8>,
+    exact: Option<&'active [u8]>,
+    active: Option<&'active dyn Fn() -> bool>,
+}
+
+impl Counting<'_> {
+    fn version(
+        &mut self,
+        pages: &mut Pages<'_>,
+        run: &Loaded,
+        version: Version,
+        length: usize,
+    ) -> Result<(), StoreError> {
+        crate::import::require_active(self.active)?;
+        self.payload.clear();
+        if length > self.payload.capacity() {
+            return Err(StoreError::MalformedPage);
+        }
+        pages.native_into(run, version, &mut self.payload)?;
+        if self.exact.is_none_or(|exact| exact == run.key()) {
+            let _ = crate::file::storage(&self.payload)?;
+            self.count = self.count.checked_add(1).ok_or(StoreError::CountOverflow)?;
+        }
+        Ok(())
+    }
+}
+
+impl Pass<'_> {
     /// The block of a delivery order.
     fn block_of(&self, order: Delivery) -> u32 {
         if self.reverse { !order.block } else { order.block }
@@ -907,7 +937,46 @@ impl<'file> BlockRows<'file> {
             kept: std::collections::BinaryHeap::from(kept),
             bytes: 0,
             cut: None,
+            counted: None,
         };
+        self.walk::<false>(&mut pass)?;
+        self.chrono.batch = pass.kept.into_sorted_vec();
+        self.chrono.minor = 0;
+        self.chrono.last = pass.cut.is_none();
+        self.chrono.after = pass.after;
+        Ok(())
+    }
+
+    pub(crate) fn count_storage(
+        &mut self,
+        exact: Option<&[u8]>,
+        active: Option<&dyn Fn() -> bool>,
+    ) -> Result<usize, StoreError> {
+        if self.chrono.started || self.chrono.after.is_some() {
+            return Err(StoreError::InvalidCursor);
+        }
+        let (_, _, largest) = batch(&self.pages)?;
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(largest).map_err(exhausted)?;
+        let domain = self.pages.descriptor().domain;
+        let mut pass = Pass {
+            reverse: self.reverse,
+            capacity: 0,
+            limit: 0,
+            start: (*self.blocks.start()).max(domain.first),
+            end: (*self.blocks.end()).min(domain.last),
+            after: None,
+            kept: std::collections::BinaryHeap::new(),
+            bytes: 0,
+            cut: None,
+            counted: Some(Counting { count: 0, payload, exact, active }),
+        };
+        self.walk::<true>(&mut pass)?;
+        Ok(pass.counted.expect("a checked pass keeps its count").count)
+    }
+
+    fn walk<const COUNT: bool>(&mut self, pass: &mut Pass<'_>) -> Result<(), StoreError> {
+        let (start, end, reverse) = (pass.start, pass.end, pass.reverse);
         let mut segment = if start > end {
             None
         } else if reverse {
@@ -916,7 +985,7 @@ impl<'file> BlockRows<'file> {
             Some(start / SEGMENT)
         };
         while let Some(current) = segment {
-            self.fill_segment(&mut pass, current)?;
+            self.fill_segment::<COUNT>(pass, current)?;
             let (from, to) = (current * SEGMENT, current * SEGMENT + (SEGMENT - 1));
             // A full pass ends at its cut; later segments hold only rows after it.
             segment = match (pass.cut, reverse) {
@@ -937,15 +1006,15 @@ impl<'file> BlockRows<'file> {
                 }
             };
         }
-        self.chrono.batch = pass.kept.into_sorted_vec();
-        self.chrono.minor = 0;
-        self.chrono.last = pass.cut.is_none();
-        self.chrono.after = pass.after;
         Ok(())
     }
 
     /// Keeps the rows of every run of one segment that the pass has room for.
-    fn fill_segment(&mut self, pass: &mut Pass, current: u32) -> Result<(), StoreError> {
+    fn fill_segment<const COUNT: bool>(
+        &mut self,
+        pass: &mut Pass<'_>,
+        current: u32,
+    ) -> Result<(), StoreError> {
         let first = self.pages.descriptor().domain.first;
         let (from, to) = (current * SEGMENT, current * SEGMENT + (SEGMENT - 1));
         // The segment's index among the region's, which names its arrays.
@@ -963,6 +1032,10 @@ impl<'file> BlockRows<'file> {
             None => Some(index.first_fenced()),
         };
         'pages: while let Some(at) = page {
+            if COUNT {
+                let active = pass.counted.as_ref().and_then(|counted| counted.active);
+                crate::import::require_active(active)?;
+            }
             let fences = self.pages.index();
             page = fences.next_fenced(at);
             // The blocks a kept row can still be in: the pass's within the segment, before
@@ -994,7 +1067,7 @@ impl<'file> BlockRows<'file> {
                     Some(prefix) if !loaded.key().starts_with(prefix) => continue,
                     Some(_) | None => {}
                 }
-                self.keep_run(pass, loaded, relative, from, low, high)?;
+                self.keep_run::<COUNT>(pass, loaded, relative, from, low, high)?;
             }
         }
         Ok(())
@@ -1002,9 +1075,9 @@ impl<'file> BlockRows<'file> {
 
     /// Keeps the versions of one run inside the blocks `low` to `high` of segment `relative`
     /// that begins at block `from`, in delivery order, until the pass is full.
-    fn keep_run(
+    fn keep_run<const COUNT: bool>(
         &mut self,
-        pass: &mut Pass,
+        pass: &mut Pass<'_>,
         mut loaded: Loaded,
         relative: u32,
         from: u32,
@@ -1054,6 +1127,11 @@ impl<'file> BlockRows<'file> {
             }
             let version = version_of(array, version);
             let length = size(native_len(kind, loaded.len(version)))?;
+            if COUNT {
+                let counted = pass.counted.as_mut().expect("a count has payload workspace");
+                counted.version(&mut self.pages, &loaded, version, length)?;
+                continue;
+            }
             let cost = key.len() + length;
             // The rows after this one leave the pass before its row is built, until it
             // fits beside those left or is kept alone; a full pass whose last row
@@ -1112,6 +1190,38 @@ impl<'file> BlockRows<'file> {
         self.chrono.minor = 0;
         self.chrono.last = false;
         self.chrono.started = false;
+    }
+
+    pub(crate) fn visit_storage(
+        &mut self,
+        limit: usize,
+        bytes: usize,
+        exact: Option<&[u8]>,
+        receive: &mut crate::import::cursor::Receive<'_>,
+    ) -> Result<(), StoreError> {
+        let start = self.chrono.minor;
+        let end = start.saturating_add(limit).min(self.chrono.batch.len());
+        let selected = self.chrono.batch.get(start..end).ok_or(StoreError::MalformedPage)?;
+        let mut used = 0_usize;
+        let mut count = 0;
+        for row in selected {
+            used += row.row.len();
+            if count != 0 && used > bytes {
+                break;
+            }
+            count += 1;
+        }
+        let selected = selected.get(..count).expect("the delivery fits its selection");
+        let Some(last) = selected.last() else { return Err(StoreError::MalformedPage) };
+        let mut rows = selected
+            .iter()
+            .filter(|row| exact.is_none_or(|key| key == row.key()))
+            .map(|row| crate::file::Version::checked(row.key(), row.block, row.payload()));
+        let read = if start == 0 { self.chrono.batch.len() } else { 0 };
+        receive(&mut rows, read)?;
+        self.scanned = Some((last.block, Vec::from(last.key())));
+        self.chrono.minor = start + count;
+        Ok(())
     }
 
     fn read_block<R: StorageRow>(&mut self, allowance: usize) -> Result<Vec<R>, StoreError> {

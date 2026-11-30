@@ -1,17 +1,21 @@
 use crate::flight::{Connection, Server, execution, representable};
+use crate::history::tests::runtimes::{append, setup};
 use crate::session::{Depth, Head, MAX_STATEMENT_TOKENS};
 use arrow::array::{
-    Array as _, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, FixedSizeListArray,
-    Int8Array, ListArray, RecordBatch, StringArray, StringViewArray, StructArray, UInt32Array,
+    Array as _, ArrayRef, AsArray as _, BinaryArray, BinaryViewArray, DictionaryArray,
+    FixedSizeListArray, Int8Array, ListArray, RecordBatch, StringArray, StringViewArray,
+    StructArray, UInt32Array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
-use arrow::datatypes::{DataType, Field, Int8Type, Schema, SchemaRef, UnionFields, UnionMode};
+use arrow::datatypes::{
+    DataType, Field, Int8Type, Schema, SchemaRef, UInt32Type, UInt64Type, UnionFields, UnionMode,
+};
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow_flight::decode::{DecodedPayload, FlightDataDecoder, FlightRecordBatchStream};
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{
-    Command, CommandGetTableTypes, CommandPreparedStatementQuery, CommandStatementQuery,
-    ProstMessageExt as _, TicketStatementQuery,
+    Command, CommandGetTableTypes, CommandGetTables, CommandPreparedStatementQuery,
+    CommandStatementQuery, ProstMessageExt as _, TicketStatementQuery,
 };
 use arrow_flight::{FlightData, FlightDescriptor, Ticket};
 use core::assert_matches;
@@ -19,7 +23,7 @@ use core::pin::Pin;
 use core::sync::atomic::AtomicU64;
 use core::task::Poll;
 use core::time::Duration;
-use datafusion::common::DataFusionError;
+use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -27,9 +31,11 @@ use datafusion::sql::parser::DFParserBuilder;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::ParserError;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+use frame_metadata::{RuntimeMetadata, v14};
 use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _, stream};
 use prost::Message;
-use std::collections::HashMap;
+use sp_storage::well_known_keys::CODE;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::sync::Semaphore;
@@ -103,10 +109,8 @@ async fn session_charges_its_supplied_pool() {
     let session = head.served(&declared, Arc::clone(&pool), Vec::new()).unwrap();
     assert!(Arc::ptr_eq(&pool, &session.state().runtime_env().memory_pool));
     assert_eq!(pool.reserved(), 0);
-    let mut batches = session
-        .stream("SELECT 7 AS value", datafusion::common::ParamValues::List(Vec::new()))
-        .await
-        .unwrap();
+    let mut batches =
+        session.stream("SELECT 7 AS value", ParamValues::List(Vec::new())).await.unwrap();
     let batch = tokio::time::timeout(Duration::from_secs(3), batches.try_next())
         .await
         .unwrap()
@@ -271,12 +275,7 @@ async fn flight_completed_reader_returns_capacity_and_preserves_rows() {
     let connection = Arc::new(Connection::new(16 << 20));
     let session = server.head.session(None, server.bytes).await.unwrap().unwrap();
     let definition = Arc::clone(&session.state().scalar_functions()["to_timestamp"]);
-    drop(
-        session
-            .schema("SELECT 7 AS value", datafusion::common::ParamValues::List(Vec::new()))
-            .await
-            .unwrap(),
-    );
+    drop(session.schema("SELECT 7 AS value", ParamValues::List(Vec::new())).await.unwrap());
     let info = server
         .get_flight_info(describe(&connection, "SELECT 7 AS value"))
         .await
@@ -382,7 +381,7 @@ async fn flight_encoder_and_producer_share_one_serving_permit() {
 
 #[tokio::test]
 async fn flight_one_serving_permit_preserves_two_source_rows() {
-    let (_scratch, store, _, _) = crate::history::tests::store(1, None);
+    let (_scratch, store) = crate::history::tests::genesis_store_at(1, 4);
     let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None)
         .with_serving(Arc::new(Semaphore::new(1)), TARGET);
     let connection = Arc::new(Connection::new(16 << 20));
@@ -404,15 +403,13 @@ async fn flight_one_serving_permit_preserves_two_source_rows() {
     let rows: Vec<_> = batches
         .iter()
         .flat_map(|batch| {
-            arrow::array::as_primitive_array::<arrow::datatypes::UInt32Type>(
-                batch.column(0).as_ref(),
-            )
-            .values()
-            .iter()
-            .copied()
+            arrow::array::as_primitive_array::<UInt32Type>(batch.column(0).as_ref())
+                .values()
+                .iter()
+                .copied()
         })
         .collect();
-    assert_eq!(rows, vec![0, 0, 4092, 4092, 4093, 4093, 4094, 4094, 4095, 4095]);
+    assert_eq!(rows, vec![0, 0, 1, 1, 2, 2, 3, 3, 4, 4]);
     assert_eq!(server.queries.available_permits(), 1);
     assert_eq!(connection.executing.available_permits(), 1);
     assert_eq!(server.pools.available_permits(), 1);
@@ -451,9 +448,7 @@ fn flight_prepared_binding_preserves_old_values_on_refusal() {
     assert!(connection.bind(number, &batch("x".repeat(32 << 10))).is_err());
     assert_eq!(pool.reserved(), held);
     let (sql, parameters, memory) = connection.statement(&id).unwrap();
-    let datafusion::common::ParamValues::List(values) = &parameters else {
-        panic!("list parameters")
-    };
+    let ParamValues::List(values) = &parameters else { panic!("list parameters") };
     assert_eq!(values[0].value, datafusion::common::ScalarValue::Utf8(Some("before".into())));
     drop(connection);
     assert!(pool.reserved() > 0);
@@ -478,7 +473,7 @@ async fn flight_ticket_expiration_uses_its_advertised_absolute_deadline() {
         if expired {
             let refusal = result.err().unwrap();
             assert_eq!(refusal.code(), tonic::Code::NotFound);
-            assert_eq!(refusal.message(), "result ticket has expired");
+            assert_eq!(refusal.message(), "unused result ticket expired after 30 seconds");
         } else {
             drop(result.unwrap());
         }
@@ -716,7 +711,7 @@ async fn flight_compacts_storage_value_views() {
     let mut registry = scale_info::Registry::new();
     let id = registry.register_type(&scale_info::meta_type::<Stored>()).id;
     let metadata = Arc::new(shukuzo_test_support::runtime::registry_metadata(registry.into()));
-    let shukuzo_core::schema::SelectedStorage { schema, hashers: _, sequence: _ } =
+    let shukuzo_core::schema::SelectedStorage { schema, hashers: _ } =
         shukuzo_core::schema::Schema::new(metadata, &[0; 32], &[])
             .unwrap()
             .storage(&frame_decode::storage::StorageInfo {
@@ -1053,11 +1048,7 @@ async fn declarations_reuse_across_blocks() {
         1,
         shukuzo_test_support::runtime::pallets_metadata(Vec::new()),
     );
-    let states =
-        vec![
-            std::collections::BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), code)]);
-            3
-        ];
+    let states = vec![BTreeMap::from([(Vec::from(CODE), code)]); 3];
     let (_scratch, store, _, _) =
         crate::history::tests::imported(states, Default::default(), None, true, &[], &[], false);
     let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, 2, None);
@@ -1116,23 +1107,18 @@ async fn declarations_change_with_metadata() {
     let new = shukuzo_test_support::runtime::metadata_code(
         2,
         1,
-        shukuzo_test_support::runtime::pallets_metadata(vec![
-            frame_metadata::v14::PalletMetadata {
-                name: "AnotherPallet",
-                storage: None,
-                calls: None,
-                event: None,
-                constants: Vec::new(),
-                error: None,
-                index: 7,
-            },
-        ]),
+        shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
+            name: "AnotherPallet",
+            storage: None,
+            calls: None,
+            event: None,
+            constants: Vec::new(),
+            error: None,
+            index: 7,
+        }]),
     );
-    let states = [old, new.clone(), new]
-        .map(|code| {
-            std::collections::BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), code)])
-        })
-        .to_vec();
+    let states =
+        Vec::from([old, new.clone(), new].map(|code| BTreeMap::from([(Vec::from(CODE), code)])));
     let (_scratch, store, _, _) =
         crate::history::tests::imported(states, Default::default(), None, false, &[], &[], true);
     let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 2, None);
@@ -1403,7 +1389,7 @@ async fn ticket_lives_from_its_result_and_says_when_it_expired() {
         tickets.push(info.endpoint[0].ticket.clone().unwrap());
     }
     assert_eq!(connection.deadline().0, Some(expires));
-    let expired = (tonic::Code::NotFound, "result ticket has expired");
+    let expired = (tonic::Code::NotFound, "unused result ticket expired after 30 seconds");
     let Command::TicketStatementQuery(held) = crate::flight::command(&tickets[0].ticket).unwrap()
     else {
         panic!("a result ticket")
@@ -1450,7 +1436,7 @@ async fn declarations_bootstrap_none() {
 /// request releases its hold, and none declares again.
 #[tokio::test]
 async fn flight_paths_share_the_held_declarations() {
-    let (_scratch, store, _, _) = crate::history::tests::store(4, None);
+    let (_scratch, store) = crate::history::tests::genesis_store(4);
     let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 4, None);
     let connection = Arc::new(Connection::new(16 << 20));
     let latest = || server.declared(None, Vec::new());
@@ -1784,7 +1770,7 @@ fn deepest(tokens: usize) -> Vec<String> {
             ")",
             "",
         ),
-        ("SELECT key FROM storage_diff(4094", "+0", ",4095) d", ""),
+        ("SELECT key FROM storage_diff(1", "+0", ",2) d", ""),
     ];
     let nestings = [("SELECT ", "- ", "0", "", "+0", " v"), ("SELECT ", "(", "0", ")", "+0", " v")];
     let mut statements: Vec<String> = chains
@@ -1820,7 +1806,7 @@ fn flight_statements_at_the_token_bound_complete_on_a_serving_stack() {
                     .build()
                     .unwrap()
                     .block_on(async {
-                        let (_scratch, store, _, _) = crate::history::tests::store(4, None);
+                        let (_scratch, store) = crate::history::tests::genesis_store(4);
                         let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
                         let connection = Arc::new(Connection::new(16 << 20));
                         let mut statements = deepest(MAX_STATEMENT_TOKENS);
@@ -1906,5 +1892,353 @@ async fn flight_ticket_expiry_is_classified_after_admission() {
     drop(held);
     let refused = fetching.await.err().unwrap();
     assert_eq!(refused.code(), tonic::Code::NotFound);
-    assert_eq!(refused.message(), "result ticket has expired");
+    assert_eq!(refused.message(), "unused result ticket expired after 30 seconds");
+}
+
+#[tokio::test]
+async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
+    let code = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        shukuzo_test_support::runtime::pallets_metadata(Vec::new()),
+    );
+    let state = BTreeMap::from([(Vec::from(CODE), code)]);
+    let (_directory, store, headers, mut authority, _) =
+        setup(&[state.clone(), state.clone()], serde_json::json!({}), serde_json::json!({}), 0);
+    let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, 2, None);
+    let connection = Arc::new(Connection::new(16 << 20));
+    let sql = "SELECT max(number) AS head, $1 AS marker FROM blocks";
+    let id = connection.prepare(&server.sequence, String::from(sql)).unwrap();
+    let id_number = crate::flight::handle(&id).unwrap();
+    let bind = |values: ArrayRef| {
+        let batch = RecordBatch::try_from_iter([("marker", values)]).unwrap();
+        connection.bind(id_number, &batch).unwrap();
+    };
+    let request = || {
+        let command = CommandPreparedStatementQuery {
+            prepared_statement_handle: prost::bytes::Bytes::from(id.clone()),
+        };
+        clocked(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()), &connection)
+    };
+    bind(Arc::new(StringArray::from(vec!["old"])));
+    let old_schema =
+        Schema::try_from(server.get_schema(request()).await.unwrap().into_inner()).unwrap();
+    assert!(connection.handles.lock().queries.is_empty());
+    let old = server.get_flight_info(request()).await.unwrap().into_inner();
+    assert_eq!(old.clone().try_decode_schema().unwrap(), old_schema);
+    append(&store, &mut authority, &headers[1], &state, &state);
+    bind(Arc::new(UInt32Array::from(vec![33])));
+    let new_schema =
+        Schema::try_from(server.get_schema(request()).await.unwrap().into_inner()).unwrap();
+    assert_eq!(new_schema.field(1).data_type(), &DataType::UInt32);
+    assert_eq!(connection.handles.lock().queries.len(), 1);
+    let new = server.get_flight_info(request()).await.unwrap().into_inner();
+    assert_eq!(new.clone().try_decode_schema().unwrap(), new_schema);
+    drop(connection.handles.lock().statements.remove(&id_number));
+    for (info, expected) in [(old, 0), (new, 1)] {
+        let status: serde_json::Value = serde_json::from_slice(&info.app_metadata).unwrap();
+        assert_eq!(status["head"]["number"], expected);
+        let schema = info.clone().try_decode_schema().unwrap();
+        let mut batches = FlightRecordBatchStream::new_from_flight_data(
+            server
+                .do_get(clocked(info.endpoint[0].ticket.clone().unwrap(), &connection))
+                .await
+                .unwrap()
+                .into_inner()
+                .map_err(arrow_flight::error::FlightError::from),
+        );
+        let row = batches.try_next().await.unwrap().unwrap();
+        assert_eq!(row.schema().fields(), schema.fields());
+        assert_eq!(
+            arrow::array::as_primitive_array::<UInt32Type>(row.column(0)).value(0),
+            expected
+        );
+        assert!(batches.try_next().await.unwrap().is_none());
+    }
+}
+
+#[test]
+fn temporal_parameter_limit_counts_wire_and_decoded_bytes_together() {
+    let limit = crate::flight::MAX_MESSAGE_BYTES;
+    crate::flight::parameter_budget(limit / 2, limit / 2).unwrap();
+    let error = crate::flight::parameter_budget(limit / 2, limit / 2 + 1).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(
+        error.message(),
+        format!("prepared parameters exceed {limit} bytes of wire and decoded buffers combined")
+    );
+}
+
+struct BackfillFixture {
+    source: shukuzo_test_utils::directory::Scratch,
+    target: shukuzo_test_utils::directory::Scratch,
+    sender: Arc<shukuzo_store::Store>,
+    receiver: Arc<shukuzo_store::Store>,
+    proven: shukuzo_store::verify::Proven,
+    body: sp_runtime::OpaqueExtrinsic,
+}
+
+fn backfill_fixture() -> BackfillFixture {
+    use crate::history::tests;
+    use parity_scale_codec::Encode;
+    use shukuzo_store::pruning::Pruning;
+    use sp_runtime::OpaqueExtrinsic;
+
+    let metadata = shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
+        name: "Measure",
+        storage: Some(v14::PalletStorageMetadata {
+            prefix: "Measure",
+            entries: vec![v14::StorageEntryMetadata {
+                name: "Reading",
+                modifier: v14::StorageEntryModifier::Optional,
+                ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u64>()),
+                default: Vec::new(),
+                docs: Vec::new(),
+            }],
+        }),
+        calls: None,
+        event: None,
+        constants: Vec::new(),
+        error: None,
+        index: 1,
+    }]);
+    let key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Measure", "Reading"));
+    let state = BTreeMap::from([
+        (Vec::from(CODE), shukuzo_test_support::runtime::metadata_code(1, 1, metadata)),
+        (key, Encode::encode(&73_u64)),
+    ]);
+    let body = OpaqueExtrinsic::from_bytes(&Encode::encode(&vec![4_u8, 1, 2, 3])).unwrap();
+    let states = vec![state; 4];
+    let bodies = [Vec::new(), Vec::new(), vec![body.clone()], Vec::new()];
+    let (source, sender, proven, document) = tests::closed(
+        Vec::from(&states[1..]),
+        [bodies[1].clone(), bodies[2].clone(), bodies[3].clone()],
+        None,
+        false,
+        &[],
+        &[],
+    );
+    let headers =
+        proven.blocks().iter().map(|(_, block)| block.header().clone()).collect::<Vec<_>>();
+    let (target, receiver) =
+        tests::peer(&document, &headers, &states, &bodies, 2, |_| Pruning::default());
+    BackfillFixture { source, target, sender, receiver, proven, body }
+}
+
+#[tokio::test]
+async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
+    use shukuzo_core::merkle::Entry;
+    use shukuzo_store::file::{Kind, Storage};
+    let BackfillFixture { source: _source, target: _target, sender, receiver, proven, body } =
+        backfill_fixture();
+    let at = sp_runtime::generic::BlockId::Number(4095);
+    let mut head = Head::new(Arc::clone(&receiver));
+    let sql = "SELECT b.number, b.body, p.value FROM blocks b CROSS JOIN Measure.Reading VERSION AS OF 4095 p WHERE b.number = 4094";
+    let fixed = head.session(Some(&at), 64 << 20).await.unwrap().unwrap();
+    let before = fixed.stream(sql, ParamValues::List(Vec::new())).await.err().unwrap();
+    assert!(shukuzo_core::error::report(&before).contains("block 4094"), "{before}");
+    let initial = receiver.head();
+    let revision = receiver.revision();
+    let target = Arc::clone(&receiver);
+    let hook = Arc::new(crate::tables::tests::BeforeHistory(parking_lot::Mutex::new(Some(
+        Box::new(move |code_captured| {
+            assert!(code_captured, "the authored point prepares code before the history capture");
+            assert_eq!(target.revision(), revision);
+            let _ = shukuzo_store::close::testing::copy_test(
+                &sender,
+                &target,
+                &Kind::Storage(Storage::Changes(Entry::Extrinsics)),
+                4093,
+                proven.budget().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(target.head(), initial);
+            assert!(target.revision() > revision);
+        }),
+    ))));
+    let config = head.template_mut().config().take().unwrap();
+    *head.template_mut().config() = Some(config.with_extension(Arc::clone(&hook)));
+    let server = Server::new(Arc::new(head), 64 << 20, 2, None);
+    let connection = Arc::new(Connection::new(16 << 20));
+    let request = || {
+        let mut request = describe(&connection, sql);
+        let _ = request
+            .metadata_mut()
+            .insert("shukuzo-at", tonic::metadata::MetadataValue::from_static("4095"));
+        request
+    };
+    let schema =
+        Schema::try_from(server.get_schema(request()).await.unwrap().into_inner()).unwrap();
+    assert_eq!(schema.field(2).data_type(), &DataType::UInt64);
+    assert!(hook.0.lock().is_some());
+    assert!(connection.handles.lock().queries.is_empty());
+    let during = server.get_flight_info(request()).await;
+    assert!(hook.0.lock().is_none());
+    let error = during.expect_err("the statement started before the body was held");
+    assert!(error.message().contains("block 4094"), "{error}");
+    assert!(connection.handles.lock().queries.is_empty());
+
+    read_backfilled_ticket(&server, &connection, request(), &schema, &body).await;
+}
+
+async fn read_backfilled_ticket(
+    server: &Server,
+    connection: &Arc<Connection>,
+    request: Request<FlightDescriptor>,
+    schema: &Schema,
+    body: &sp_runtime::OpaqueExtrinsic,
+) {
+    let after = server.get_flight_info(request).await.unwrap().into_inner();
+    assert_eq!(&after.clone().try_decode_schema().unwrap(), schema);
+    let status: serde_json::Value = serde_json::from_slice(&after.app_metadata).unwrap();
+    assert_eq!(status["head"]["number"], 4095_u32);
+    let mut batches = FlightRecordBatchStream::new_from_flight_data(
+        server
+            .do_get(clocked(after.endpoint[0].ticket.clone().unwrap(), connection))
+            .await
+            .unwrap()
+            .into_inner()
+            .map_err(arrow_flight::error::FlightError::from),
+    );
+    let row = batches.try_next().await.unwrap().unwrap();
+    assert_eq!(row.schema().fields(), schema.fields());
+    assert_eq!(row.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
+    let returned_bodies = row.column(1).as_list::<i32>();
+    assert_eq!(
+        returned_bodies.value(0).as_binary::<i32>().value(0),
+        parity_scale_codec::Encode::encode(body)
+    );
+    assert_eq!(row.column(2).as_primitive::<UInt64Type>().values(), &[73]);
+    assert!(batches.try_next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn temporal_flight_names_parser_recursion_limit() {
+    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
+    let connection = Arc::new(Connection::new(16 << 20));
+    let sql = format!("SELECT {}0{}", "(".repeat(64), ")".repeat(64));
+    let refusal = server.get_schema(describe(&connection, &sql)).await.unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::InvalidArgument);
+    assert!(refusal.message().contains("SQL parser recursion depth limit 50"), "{refusal}");
+}
+
+#[tokio::test]
+async fn temporal_flight_names_query_slot_limit() {
+    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
+    let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
+    let connection = Arc::new(Connection::new(16 << 20));
+    let _held = server.pools.acquire().await.unwrap();
+    let refusal = server.get_schema(describe(&connection, "SELECT 1")).await.unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::ResourceExhausted);
+    assert!(refusal.message().contains("Flight query slot limit 1"), "{refusal}");
+}
+
+#[tokio::test]
+async fn discovery_filters_names_before_building_fields() {
+    use scale_info::{TypeDef, TypeInfo, meta_type};
+    use shukuzo_test_support::runtime::{metadata_code, pallets_metadata};
+
+    #[derive(TypeInfo)]
+    #[expect(dead_code, reason = "only this declared type is selected")]
+    struct Invalid {
+        first: u32,
+        second: u32,
+    }
+
+    let mut document = pallets_metadata(vec![v14::PalletMetadata {
+        name: "Pallet",
+        storage: Some(v14::PalletStorageMetadata {
+            prefix: "Pallet",
+            entries: vec![
+                v14::StorageEntryMetadata {
+                    name: "Broken",
+                    modifier: v14::StorageEntryModifier::Optional,
+                    ty: v14::StorageEntryType::Plain(meta_type::<Invalid>()),
+                    default: Vec::new(),
+                    docs: Vec::new(),
+                },
+                v14::StorageEntryMetadata {
+                    name: "Good",
+                    modifier: v14::StorageEntryModifier::Optional,
+                    ty: v14::StorageEntryType::Plain(meta_type::<u32>()),
+                    default: Vec::new(),
+                    docs: Vec::new(),
+                },
+            ],
+        }),
+        calls: None,
+        event: None,
+        constants: Vec::new(),
+        error: None,
+        index: 7,
+    }]);
+    let RuntimeMetadata::V14(metadata) = &mut document.1 else { panic!("V14 declaration") };
+    let invalid = metadata
+        .types
+        .types
+        .iter_mut()
+        .find(|entry| entry.ty.path.segments.last().is_some_and(|name| name == "Invalid"))
+        .unwrap();
+    let TypeDef::Composite(invalid) = &mut invalid.ty.type_def else { panic!("struct") };
+    invalid.fields[1].name = Some(String::from("first"));
+
+    let state = BTreeMap::from([(Vec::from(CODE), metadata_code(1, 1, document))]);
+    let states = [state.clone(), state];
+    let (_scratch, store, headers, mut authority, _) =
+        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    let head = Arc::new(Head::new(store));
+    let session = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let mut columns = session.stream(
+        "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'Pallet' AND (table_name LIKE 'G_od' OR table_name = 'Missing') ORDER BY ordinal_position",
+        ParamValues::List(Vec::new()),
+    ).await.unwrap();
+    let result = columns.try_next().await.unwrap().unwrap();
+    assert!(columns.try_next().await.unwrap().is_none());
+    drop(columns);
+    let columns = result;
+    assert_eq!(
+        columns.column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
+        [Some("Good"), Some("Good"), Some("Good")]
+    );
+    assert_eq!(
+        columns.column(1).as_string::<i32>().iter().collect::<Vec<_>>(),
+        [Some("block"), Some("hashed"), Some("value")]
+    );
+
+    let server = Server::new(head, 64 << 20, 1, None);
+    let connection = Arc::new(Connection::new(16 << 20));
+    for (schema, table, names) in [
+        ("Pallet", "G_od", vec![Some("Good")]),
+        ("Pallet", "GOOD", Vec::new()),
+        ("information_schema", "tables", vec![Some("tables")]),
+    ] {
+        let descriptor = FlightDescriptor::new_cmd(
+            CommandGetTables {
+                catalog: None,
+                db_schema_filter_pattern: Some(String::from(schema)),
+                table_name_filter_pattern: Some(String::from(table)),
+                table_types: vec![String::from("VIEW")],
+                include_schema: true,
+            }
+            .as_any()
+            .encode_to_vec(),
+        );
+        let info =
+            server.get_flight_info(clocked(descriptor, &connection)).await.unwrap().into_inner();
+        let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
+        let stream = server.do_get(clocked(ticket, &connection)).await.unwrap().into_inner();
+        let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+            stream.map_err(arrow_flight::error::FlightError::from),
+        )
+        .try_collect()
+        .await
+        .unwrap();
+        let actual = batches
+            .iter()
+            .flat_map(|batch| batch.column(2).as_string::<i32>().iter())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, names, "{schema}.{table}");
+    }
 }

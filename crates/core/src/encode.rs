@@ -228,12 +228,38 @@ pub(crate) fn prefixed<'root>(
     value: &'root dyn Array,
     prefix: usize,
 ) -> Result<Rows<'root>, EncodeError> {
-    let (root_ty, field) = schema.column(column)?;
-    if value.data_type() != field.data_type() && !view(value.data_type(), field.data_type()) {
-        return Err(EncodeError::ShapeMismatch { ty: *root_ty });
+    let (ty, field) = schema.column(column)?;
+    check_type(*ty, field.data_type(), value)?;
+    Ok(compiled(schema.program(column).map_err(EncodeError::InvalidProgram)?, *ty, value, prefix))
+}
+
+fn check_type(ty: u32, datatype: &DataType, value: &dyn Array) -> Result<(), EncodeError> {
+    if !accepts_input(value.data_type(), datatype) {
+        return Err(EncodeError::ShapeMismatch { ty });
     }
-    let root = bind(schema.program(column).map_err(EncodeError::InvalidProgram)?, value);
-    Ok(Rows { root, root_ty: *root_ty, nulls: value.nulls(), prefix })
+    Ok(())
+}
+
+pub(crate) fn charged_row(
+    schema: &Schema,
+    value: &dyn Array,
+    index: usize,
+    charge: &mut crate::memory::Charge,
+) -> Result<Vec<u8>, EncodeError> {
+    let (ty, field) = schema.column(0)?;
+    check_type(*ty, field.data_type(), value)?;
+    let program = schema.charged_program(0, charge).map_err(EncodeError::InvalidProgram)?;
+    compiled(&program, *ty, value, 0).row(index)
+}
+
+fn compiled<'root>(
+    program: &'root Program,
+    root_ty: u32,
+    value: &'root dyn Array,
+    prefix: usize,
+) -> Rows<'root> {
+    let root = bind(program, value);
+    Rows { root, root_ty, nulls: value.nulls(), prefix }
 }
 
 /// One Arrow column bound to its schema, returned by [`rows`]: it encodes any of its rows.
@@ -474,7 +500,7 @@ impl<'array> Integer<'array> {
             | Leaf::Char
             | Leaf::U128
             | Leaf::I128
-            | Leaf::Wide
+            | Leaf::Wide { codec: _ }
             | Leaf::Compact(_)
             | Leaf::Bytes(_)
             | Leaf::Str => return None,
@@ -840,12 +866,18 @@ fn encode_variant(
     depth: Depth,
 ) -> Result<(), EncodeError> {
     let array = cast::<StructArray>(array);
-    let tags = cast::<UInt8Array>(array.column(0).as_ref());
+    let tags = array.column(0).as_ref();
     if tags.is_null(index) {
         return Err(EncodeError::UnexpectedNull { ty: variant.ty() });
     }
-    let tag = tags.value(index);
-    let position = position(variant.positions(), tag);
+    let numeric = tags.as_any().downcast_ref::<UInt8Array>();
+    let (tag, position) = match numeric {
+        Some(numeric) => {
+            let tag = numeric.value(index);
+            (tag, position(variant.positions(), tag))
+        }
+        None => named_variant(program, variant, text(tags, index))?,
+    };
     let Some(arm) = variant.arms().get(position) else {
         return Err(EncodeError::UnknownVariant { ty: variant.ty() });
     };
@@ -859,7 +891,15 @@ fn encode_variant(
         .filter(|column| column.nulls().is_none_or(|nulls| !nulls.is_null(index)))
         .take(2)
         .count();
-    let payload = payloads.column(position);
+    let payload = if numeric.is_some() {
+        payloads.column(position)
+    } else {
+        let field = program.node(arm.payload().expect("a whole variant has its payload")).field();
+        let Some(payload) = payloads.column_by_name(field.name()) else {
+            return Err(EncodeError::InvalidPayload { ty: variant.ty() });
+        };
+        payload
+    };
     if selected != 1 || payload.nulls().is_some_and(|nulls| nulls.is_null(index)) {
         return Err(EncodeError::InvalidPayload { ty: variant.ty() });
     }
@@ -880,6 +920,25 @@ fn encode_variant(
         encode(program, field_op, field_node, column.as_ref(), index, output, depths, depth)?;
     }
     Ok(())
+}
+
+fn named_variant(
+    program: &Program,
+    variant: &Variant,
+    name: &str,
+) -> Result<(u8, usize), EncodeError> {
+    for (position, arm) in variant.arms().iter().enumerate() {
+        let Some(payload) = arm.payload() else { continue };
+        let field = program.node(payload).field();
+        if field.name() == name {
+            let tag = variant.positions().iter().position(|&at| usize::from(at) == position);
+            if let Some(tag) = tag {
+                let tag = u8::try_from(tag).expect("the variant index table has 256 slots");
+                return Ok((tag, position));
+            }
+        }
+    }
+    Err(EncodeError::UnknownVariant { ty: variant.ty() })
 }
 
 fn constant(
@@ -976,7 +1035,10 @@ fn encode_leaf(
             compact(value.len()).encode_to(output);
             output.extend_from_slice(value);
         }
-        Leaf::Wide => output.extend_from_slice(cast::<FixedSizeBinaryArray>(array).value(index)),
+        Leaf::Wide { codec: _ } => {
+            let value = cast::<FixedSizeBinaryArray>(array).value(index);
+            output.extend(value.iter().rev().copied());
+        }
         Leaf::Bytes(count) => {
             let value = bytes(array, index);
             match count {
@@ -1163,7 +1225,15 @@ fn write_fixed_leaf(
                 values.value(index).using_encoded(|value| store(row, column, value));
             }
         }
-        Leaf::Wide | Leaf::Bytes(Some(1..)) => {
+        Leaf::Wide { codec: _ } => {
+            let values = cast::<FixedSizeBinaryArray>(array);
+            // reason: the output holds one row for each index of the range.
+            for (index, row) in range.zip(strides(output, stride)) {
+                store(row, column, values.value(index));
+                cell(row, column).reverse();
+            }
+        }
+        Leaf::Bytes(Some(1..)) => {
             let values = cast::<FixedSizeBinaryArray>(array);
             // reason: the output holds one row for each index of the range.
             for (index, row) in range.zip(strides(output, stride)) {
@@ -1384,6 +1454,15 @@ fn store(row: &mut [u8], column: &Column, value: &[u8]) {
     slot.copy_from_slice(value);
 }
 
+/// Whether an Arrow input can be encoded with the declared layout, including enum arm names.
+pub fn accepts_input(actual: &DataType, declared: &DataType) -> bool {
+    if actual == declared || view(actual, declared) {
+        return true;
+    }
+    let mut named = false;
+    named_type(actual, declared, Depth::ROOT, &mut named) && named
+}
+
 pub(crate) fn view(actual: &DataType, declared: &DataType) -> bool {
     match (actual, declared) {
         (DataType::BinaryView, DataType::Binary) | (DataType::Utf8View, DataType::Utf8) => true,
@@ -1399,6 +1478,69 @@ pub(crate) fn view(actual: &DataType, declared: &DataType) -> bool {
             DataType::FixedSizeList(declared, declared_len),
         ) => actual_len == declared_len && field(actual, declared),
         _ => actual == declared,
+    }
+}
+
+fn named_layout(
+    actual: &arrow::datatypes::Fields,
+    declared: &arrow::datatypes::Fields,
+    depth: Depth,
+    named: &mut bool,
+) -> Option<bool> {
+    let [tag, value] = actual.as_ref() else { return None };
+    let [declared_tag, declared_value] = declared.as_ref() else { return None };
+    if tag.name() != "tag" || !matches!(tag.data_type(), DataType::Utf8 | DataType::Utf8View) {
+        return None;
+    }
+    if declared_tag.name() != "tag" || declared_tag.data_type() != &DataType::UInt8 {
+        return None;
+    }
+    if value.name() != "variants" || declared_value.name() != "variants" {
+        return None;
+    }
+    let (DataType::Struct(actual_arms), DataType::Struct(declared_arms)) =
+        (value.data_type(), declared_value.data_type())
+    else {
+        return Some(false);
+    };
+    if declared_arms.is_empty()
+        || !declared_arms.iter().all(|field| field.metadata().contains_key("scale_variant_index"))
+    {
+        return None;
+    }
+    *named = true;
+    Some(actual_arms.iter().all(|field| {
+        declared_arms.find(field.name()).is_none_or(|(_, target)| {
+            named_type(field.data_type(), target.data_type(), depth, named)
+        })
+    }))
+}
+
+fn named_type(actual: &DataType, declared: &DataType, depth: Depth, named: &mut bool) -> bool {
+    let Some(below) = depth.descend() else { return false };
+    match (actual, declared) {
+        (DataType::Struct(actual), DataType::Struct(declared)) => {
+            if let Some(valid) = named_layout(actual, declared, below, named) {
+                return valid;
+            }
+            // reason: both structs must have the same count before comparing each field.
+            actual.len() == declared.len()
+                && actual.iter().zip(declared).all(|(actual, expected)| {
+                    actual.name() == expected.name()
+                        && named_type(actual.data_type(), expected.data_type(), below, named)
+                })
+        }
+        (DataType::List(actual), DataType::List(declared)) => {
+            named_type(actual.data_type(), declared.data_type(), below, named)
+        }
+        (
+            DataType::FixedSizeList(actual, actual_len),
+            DataType::FixedSizeList(declared, declared_len),
+        ) => {
+            actual_len == declared_len
+                && named_type(actual.data_type(), declared.data_type(), below, named)
+        }
+        _ => actual == declared || view(actual, declared),
     }
 }
 

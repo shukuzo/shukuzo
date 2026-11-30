@@ -65,6 +65,7 @@ pub(crate) fn builder(
             }
         }
         DataType::Binary
+        | DataType::BinaryView
         | DataType::Utf8
         | DataType::Utf8View
         | DataType::Null
@@ -175,7 +176,7 @@ pub(crate) fn width(data: &DataType) -> usize {
         | DataType::Binary
         | DataType::Utf8
         | DataType::List(_) => 5,
-        DataType::Utf8View => 17,
+        DataType::BinaryView | DataType::Utf8View => 17,
         DataType::Boolean | DataType::Struct(_) | DataType::FixedSizeList(_, _) => 1,
         // reason: Schema admits only these Arrow datatypes.
         _ => unreachable!("accepted SCALE Arrow mapping"),

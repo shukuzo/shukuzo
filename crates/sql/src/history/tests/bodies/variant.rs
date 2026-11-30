@@ -84,12 +84,32 @@ async fn types_one_call_variant_and_is_null_for_others() {
     .await;
     assert_eq!(rows.num_rows(), 3);
     assert_eq!(decodes(&session), 0, "selecting pallet and name decodes no variant");
-    let rows = tests::rows(
-        &mut session,
-        "SELECT index, variant(call, 'Ledger', 'Store') AS stored, variant(call, 'Ledger', 'Empty') AS empty \
-         FROM extrinsics WHERE block = 4094 ORDER BY index",
-    )
-    .await;
+    let (plan, _statement) = session.prepare(
+        "SELECT index, variant(call, 'Ledger', 'Store') AS stored, variant(call, 'Ledger', 'Empty') AS empty FROM extrinsics WHERE block = 4094 ORDER BY index",
+        ParamValues::List(Vec::new()), false,
+    ).await.unwrap();
+    let mut implementation = None;
+    let _ = plan
+        .apply(|node| {
+            node.apply_expressions(|expression| {
+                expression.apply(|part| {
+                    if let datafusion::logical_expr::Expr::ScalarFunction(call) = part
+                        && call.func.inner().is::<Variant>()
+                    {
+                        implementation = Some(call.func.clone());
+                        return Ok(TreeNodeRecursion::Stop);
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })
+        .unwrap();
+    let implementation = implementation.unwrap();
+    let batches = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
+        .collect()
+        .await
+        .unwrap();
+    let rows = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
     let (stored, empty) = (rows.column(1), rows.column(2));
     assert_eq!((0..3).map(|row| stored.is_null(row)).collect::<Vec<_>>(), [true, false, false]);
     assert_eq!((0..3).map(|row| empty.is_null(row)).collect::<Vec<_>>(), [false, true, true]);
@@ -97,7 +117,8 @@ async fn types_one_call_variant_and_is_null_for_others() {
         assert!(array_value_to_string(stored, row).unwrap().contains(&u64::MAX.to_string()));
     }
     // One metadata identity in one batch: one decode for each of the two calls.
-    assert_eq!(decodes(&session), 2);
+    let variant = implementation.inner().downcast_ref::<Variant>().unwrap();
+    assert_eq!(variant.decodes(), 2);
 }
 
 #[tokio::test]
@@ -105,20 +126,20 @@ async fn refuses_what_planning_cannot_type() {
     let (_directory, session) = ledger().await;
     for (sql, message) in [
         (
-            "SELECT variant(call, call.pallet, 'Store') FROM extrinsics",
+            "SELECT variant(call, call.pallet, 'Store') FROM extrinsics WHERE block = 4094",
             "variant: the pallet and the variant name are string literals",
         ),
         (
-            "SELECT variant(signed_account, 'Ledger', 'Store') FROM extrinsics",
+            "SELECT variant(signed_account, 'Ledger', 'Store') FROM extrinsics WHERE block = 4094",
             "variant: the first argument is not a call or event value",
         ),
         (
-            "SELECT variant(call, 'Ledger', 'Missing') FROM extrinsics",
-            "variant: the head's runtime declares no call Ledger.Missing",
+            "SELECT variant(call, 'Ledger', 'Missing') FROM extrinsics WHERE block = 4094",
+            "variant: no runtime of the requested blocks declares Ledger.Missing",
         ),
         (
-            "SELECT variant(call, 'Staking', 'Store') FROM extrinsics",
-            "variant: the head's runtime declares no call Staking.Store",
+            "SELECT variant(call, 'Staking', 'Store') FROM extrinsics WHERE block = 4094",
+            "variant: no runtime of the requested blocks declares Staking.Store",
         ),
     ] {
         let report = refusal(&session, sql).await;
@@ -192,8 +213,8 @@ async fn a_batch_spanning_two_metadata_decodes_each_run_under_its_own() {
         .unwrap();
     assert_eq!(
         runs,
-        [4093..=4094, 4095..=4095],
-        "one range holds both runs, the first from the state before it"
+        [4094..=4094, 4095..=4095],
+        "one range holds both execution declarations within the written bounds"
     );
     let batches = collect(physical, session.state().task_ctx()).await.unwrap();
     let rows = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
@@ -255,19 +276,26 @@ fn upgraded_ledger() -> (impl Sized, std::sync::Arc<shukuzo_store::Store>, Vec<u
     (directory, store, older, newer)
 }
 
-/// Block 4094 stores under a runtime whose `Ledger.Store` has one field and block 4095 under
-/// the head's, which added a second: the head's fields type the result, the older row supplies
-/// the field both declare alike and leaves the other NULL, and its encoded bytes stay readable.
+/// Positional payloads of different arity refuse before a row is read.
 #[tokio::test]
-async fn types_by_the_heads_fields_and_leaves_fields_a_rows_runtime_lacks_null() {
+async fn variant_refuses_a_change_of_positional_arity() {
     let (_directory, store, older, newer) = upgraded_ledger();
     let mut session = tests::session(&store, 64 << 20).await;
+    for sql in [
+        "SELECT variant(call, 'Ledger', 'Store') FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
+        "SELECT variant(CASE WHEN earlier.index = later.index THEN earlier.call ELSE later.call END, 'Ledger', 'Store') \
+         FROM extrinsics earlier CROSS JOIN extrinsics later \
+         WHERE earlier.block = 4094 AND later.block = 4095",
+    ] {
+        let report = refusal(&session, sql).await;
+        for expected in ["Ledger.Store", "4095", "spec 1", "spec 2"] {
+            assert!(report.contains(expected), "{report}");
+        }
+    }
     let rows = tests::rows(
         &mut session,
-        "SELECT block, call.encoded AS encoded, variant(call, 'Ledger', 'Store') AS stored \
-         FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
-    )
-    .await;
+        "SELECT block, call.encoded AS encoded FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
+    ).await;
     assert_eq!(rows.num_rows(), 2);
     let encoded =
         arrow::compute::cast(rows.column(1), &arrow::datatypes::DataType::Binary).unwrap();
@@ -277,16 +305,82 @@ async fn types_by_the_heads_fields_and_leaves_fields_a_rows_runtime_lacks_null()
         (&older[..], &newer[..]),
         "every row keeps its encoded bytes"
     );
-    let stored = rows.column(2).as_struct();
-    assert_eq!(stored.num_columns(), 2, "the head's fields type the result");
-    assert_eq!(stored.null_count(), 0, "both rows declare Ledger.Store");
-    let amount =
-        arrow::compute::cast(stored.column(0), &arrow::datatypes::DataType::UInt64).unwrap();
-    let amount = amount.as_primitive::<arrow::datatypes::UInt64Type>();
-    assert_eq!((amount.value(0), amount.value(1)), (1, 2));
-    let flag = stored.column(1);
-    assert!(flag.is_null(0), "the older runtime declares no second field, so it is NULL");
-    assert!(flag.is_valid(1));
+}
+
+#[tokio::test]
+async fn a_body_position_source_does_not_contribute_variant_declarations() {
+    let (_directory, store, _, _) = upgraded_ledger();
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT get_field(variant(earlier.call, 'Ledger', 'Store'), '_0') \
+         FROM (SELECT call FROM extrinsics WHERE block = 4094) earlier \
+         CROSS JOIN (SELECT index FROM extrinsics WHERE block = 4095) later",
+    )
+    .await;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 1);
+}
+
+#[tokio::test]
+async fn a_variant_uses_its_input_occurrence() {
+    let (_directory, store, _, _) = upgraded_ledger();
+    let mut session = tests::session(&store, 64 << 20).await;
+    for sql in [
+        "SELECT variant(earlier.payload, 'Ledger', 'Store') AS first_call, \
+                variant(later.call, 'Ledger', 'Store') AS second_call \
+         FROM (SELECT call AS payload FROM extrinsics WHERE block = 4094) earlier \
+         CROSS JOIN (SELECT call FROM extrinsics WHERE block = 4095) later",
+        "SELECT variant(earlier.call, 'Ledger', 'Store'), variant(later.call, 'Ledger', 'Store') \
+         FROM extrinsics earlier CROSS JOIN extrinsics later \
+         WHERE earlier.block = 4094 AND later.block = 4095",
+        "SELECT variant(earlier.call, 'Ledger', 'Store'), variant(later.call, 'Ledger', 'Store') \
+         FROM extrinsics earlier CROSS JOIN (extrinsics later CROSS JOIN (SELECT 1 AS padding) k) \
+         WHERE earlier.block = 4094 AND later.block = 4095",
+        "WITH earlier AS (SELECT call AS payload FROM extrinsics WHERE block = 4094), \
+              later AS (SELECT call FROM extrinsics WHERE block = 4095) \
+         SELECT variant(payload, 'Ledger', 'Store'), variant(later.call, 'Ledger', 'Store') \
+         FROM earlier CROSS JOIN later",
+        "SELECT variant((SELECT call FROM extrinsics WHERE block = 4094), 'Ledger', 'Store') AS first_call, \
+                variant((SELECT call FROM extrinsics WHERE block = 4095), 'Ledger', 'Store') AS second_call",
+        "SELECT variant(CASE WHEN later.block = 4095 THEN earlier.call ELSE NULL END, 'Ledger', 'Store'), \
+                variant(later.call, 'Ledger', 'Store') \
+         FROM extrinsics earlier CROSS JOIN extrinsics later \
+         WHERE earlier.block = 4094 AND later.block = 4095",
+    ] {
+        let rows = tests::rows(&mut session, sql).await;
+        assert_eq!(rows.num_rows(), 1);
+        let first = rows.column(0).as_struct();
+        let second = rows.column(1).as_struct();
+        assert_eq!(first.num_columns(), 1);
+        assert_eq!(first.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 1);
+        assert_eq!(second.num_columns(), 2);
+        assert_eq!(second.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 2);
+        assert!(second.column(1).as_boolean().value(0));
+    }
+}
+
+#[tokio::test]
+async fn variant_binding_keeps_its_public_signature_and_name() {
+    let (_directory, store, _, _) = upgraded_ledger();
+    let mut session = tests::session(&store, 64 << 20).await;
+    let report = refusal(
+        &session,
+        "SELECT variant(call, 'Ledger', 'Store'), variant(call, 'Ledger', 'Store', 0) \
+         FROM extrinsics WHERE block = 4094",
+    )
+    .await;
+    assert!(report.contains("variant requires three positional arguments"), "{report}");
+    let rows = tests::rows(
+        &mut session,
+        "SELECT variant(earlier.call, 'Ledger', 'Store') FROM extrinsics earlier WHERE block = 4094",
+    )
+    .await;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(
+        rows.schema().field(0).name(),
+        r#"variant(earlier.call,Utf8("Ledger"),Utf8("Store"))"#
+    );
 }
 
 #[expect(trivial_numeric_casts, reason = "the derived encoder casts a discriminant")]

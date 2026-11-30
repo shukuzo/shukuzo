@@ -103,6 +103,100 @@ impl Rows {
     }
 }
 
+/// Page-index rows and fences staged separately so neither grows in memory with the region.
+struct PageSpill<'query> {
+    rows: std::fs::File,
+    fences: std::fs::File,
+    pages: u32,
+    fence_end: u32,
+    owner: u32,
+    first_unowned: Option<u32>,
+    encoded: Vec<u8>,
+    active: &'query dyn Fn() -> bool,
+}
+
+impl<'query> PageSpill<'query> {
+    fn new(
+        scratch: &std::path::Path,
+        active: &'query dyn Fn() -> bool,
+    ) -> Result<Self, StoreError> {
+        Ok(Self {
+            rows: tempfile::tempfile_in(scratch).map_err(StoreError::Create)?,
+            fences: tempfile::tempfile_in(scratch).map_err(StoreError::Create)?,
+            pages: 0,
+            fence_end: 0,
+            owner: 0,
+            first_unowned: None,
+            encoded: Vec::with_capacity(super::ROW),
+            active,
+        })
+    }
+
+    fn push(&mut self, page: &Emitted<'_>, frame: &Frame) -> Result<(), StoreError> {
+        crate::import::require_active(Some(self.active))?;
+        if let Some(fence) = page.fence {
+            self.fences.write_all(fence).map_err(StoreError::Write)?;
+            self.fence_end =
+                self.fence_end.checked_add(length(fence.len())?).ok_or(StoreError::SizeOverflow)?;
+        }
+        let at = self.pages;
+        let owner = match page.part {
+            Part::Runs | Part::Header => at,
+            Part::More => self.owner,
+            Part::Values => {
+                let _ = self.first_unowned.get_or_insert(at);
+                u32::MAX
+            }
+        };
+        if page.part == Part::Header
+            && let Some(first) = self.first_unowned.take()
+        {
+            let owner_at = wide(super::ROW - 3 * size_of::<u32>());
+            for position in first..at {
+                crate::import::require_active(Some(self.active))?;
+                let offset = u64::from(position) * wide(super::ROW) + owner_at;
+                self.rows.write_all_at(&at.to_le_bytes(), offset).map_err(StoreError::Write)?;
+            }
+        }
+        self.encoded.clear();
+        encode_index_row(
+            &mut self.encoded,
+            &IndexRow {
+                part: page.part,
+                raw: page.raw,
+                frame: *frame,
+                blocks: page.blocks,
+                owner,
+                fence_end: self.fence_end,
+                ordinal: page.ordinal,
+            },
+        );
+        self.rows.write_all(&self.encoded).map_err(StoreError::Write)?;
+        self.owner = owner;
+        self.pages = at.checked_add(1).ok_or(StoreError::CountOverflow)?;
+        Ok(())
+    }
+
+    fn write(self, last: &[u8], output: &mut Output<'_>) -> Result<(), StoreError> {
+        if self.pages == 0 {
+            return Ok(());
+        }
+        let mut buffer = vec![0; PAGE];
+        for mut file in [self.rows, self.fences] {
+            file.rewind().map_err(StoreError::Read)?;
+            loop {
+                crate::import::require_active(Some(self.active))?;
+                let bytes = file.read(&mut buffer).map_err(StoreError::Read)?;
+                if bytes == 0 {
+                    break;
+                }
+                output.write(buffer.get(..bytes).expect("read returns a buffer extent"))?;
+            }
+        }
+        output.write(last)
+    }
+}
+
 /// Where the paginator's pages go.
 trait Emit {
     fn page(&mut self, page: Emitted<'_>) -> Result<(), StoreError>;
@@ -1078,6 +1172,7 @@ struct Compressor<'compress, 'out> {
     encoder: &'compress mut Encoder,
     output: &'compress mut Output<'out>,
     rows: Rows,
+    page_spill: Option<PageSpill<'compress>>,
     scratch: &'compress std::path::Path,
     staged: Staged,
 }
@@ -1092,7 +1187,10 @@ impl Emit for Compressor<'_, '_> {
             crc: checksum(page.bytes),
         };
         self.output.write(stored)?;
-        self.rows.push(&page, &frame)
+        match &mut self.page_spill {
+            Some(spilled) => spilled.push(&page, &frame),
+            None => self.rows.push(&page, &frame),
+        }
     }
 
     fn array_page(&mut self, page: &[u8], segment: u32, first: u32) -> Result<(), StoreError> {
@@ -1229,6 +1327,10 @@ impl Sample {
     }
 }
 
+/// Fixed workspace for writing an Index region with staged page rows and no arrays.
+pub(crate) const INDEX_WORKSPACE: usize =
+    2 * (1 << super::WINDOW_LOG) + 2 * 4 * (1 << super::TABLE_LOG) + 10 * PAGE;
+
 /// A paged region's writing: its payload kind and domain, whether it forms arrays and the file's
 /// Keys dictionary its pages compress with, empty for none.
 pub(crate) struct Writing<'dictionary> {
@@ -1236,6 +1338,7 @@ pub(crate) struct Writing<'dictionary> {
     pub domain: Domain,
     pub arrays: bool,
     pub dictionary: &'dictionary [u8],
+    pub active: Option<&'dictionary dyn Fn() -> bool>,
 }
 
 /// The writer's compression context with the region's dictionary loaded.
@@ -1285,24 +1388,7 @@ fn page_index(rows: &Rows, last: &[u8], count: u32) -> Result<Vec<u8>, StoreErro
     let mut index = Vec::new();
     reserve(&mut index, rows.rows.len() * super::ROW + rows.fences.len() + last.len())?;
     for row in &rows.rows {
-        let Frame { at, stored, decoded, crc } = row.frame;
-        let (first, final_block) = row.blocks;
-        PageIndex::encode_row(
-            &mut index,
-            &PageRow {
-                part: row.part,
-                raw: row.raw,
-                at,
-                len: stored,
-                decoded,
-                crc,
-                first,
-                last: final_block,
-                owner: row.owner,
-                fence_end: row.fence_end,
-                ordinal: row.ordinal,
-            },
-        );
+        encode_index_row(&mut index, row);
     }
     index.extend_from_slice(&rows.fences);
     index.extend_from_slice(last);
@@ -1312,6 +1398,26 @@ fn page_index(rows: &Rows, last: &[u8], count: u32) -> Result<Vec<u8>, StoreErro
     Ok(index)
 }
 
+fn encode_index_row(index: &mut Vec<u8>, row: &IndexRow) {
+    let Frame { at, stored, decoded, crc } = row.frame;
+    let (first, final_block) = row.blocks;
+    PageIndex::encode_row(
+        index,
+        &PageRow {
+            part: row.part,
+            raw: row.raw,
+            at,
+            len: stored,
+            decoded,
+            crc,
+            first,
+            last: final_block,
+            owner: row.owner,
+            fence_end: row.fence_end,
+            ordinal: row.ordinal,
+        },
+    );
+}
 /// Writes the `left` bytes of the staged array pages to `output`; returns the buffer it read
 /// them through, empty when nothing was staged.
 fn replay(
@@ -1354,6 +1460,7 @@ pub(crate) fn write(
         encoder: &mut encoder,
         output: &mut output,
         rows: Rows::default(),
+        page_spill: layout.active.map(|active| PageSpill::new(scratch, active)).transpose()?,
         scratch,
         staged: Staged { file: None, at: 0, index: Vec::new() },
     };
@@ -1362,17 +1469,20 @@ pub(crate) fn write(
         &mut source,
         &mut compressor,
     )?;
-    let Compressor { encoder: _, output: _, rows, scratch: _, mut staged } = compressor;
+    let Compressor { encoder: _, output: destination, rows, page_spill, scratch: _, mut staged } =
+        compressor;
     let Paginated { pages: count, mut counts, mut maxima, last, logical } = paginated;
-    let pages_section = output.section();
-    let index = page_index(&rows, &last, count)?;
-    output.write(&index)?;
-    let index_section = output.section();
-    let buffer = replay(&mut staged.file, staged.at, &mut output)?;
+    let pages_section = destination.section();
+    match page_spill {
+        Some(spill) => spill.write(&last, destination)?,
+        None => destination.write(&page_index(&rows, &last, count)?)?,
+    }
+    let index_section = destination.section();
+    let buffer = replay(&mut staged.file, staged.at, destination)?;
     let mut array_index = staged.index;
     if let Source::Merged(merged) = &mut source {
         let mut copying = Copying {
-            output: &mut output,
+            output: destination,
             domain,
             index: &mut array_index,
             pages: 0,
@@ -1383,9 +1493,9 @@ pub(crate) fn write(
         counts.array_pages = copying.pages;
         maxima.value = maxima.value.max(copying.value);
     }
-    let arrays_section = output.section();
-    output.write(&array_index)?;
-    let array_index_section = output.section();
+    let arrays_section = destination.section();
+    destination.write(&array_index)?;
+    let array_index_section = destination.section();
     let mut sections = [(0, 0); SECTIONS];
     sections[PAGES] = pages_section;
     sections[INDEX] = index_section;

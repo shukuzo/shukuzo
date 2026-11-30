@@ -1,10 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{
-    Array as _, BinaryArray, BooleanArray, ListArray, RecordBatch, StructArray, UInt8Array,
-    UInt32Array,
-};
+use arrow::array::{Array as _, BooleanArray, ListArray, RecordBatch, UInt32Array};
 use frame_metadata::{RuntimeMetadataPrefixed, v14, v15};
 use parity_scale_codec::Encode;
 use scale_info::{TypeInfo, meta_type};
@@ -173,9 +170,7 @@ fn metadata_version_keeps_schema_range() {
         ))),
         first + 4,
     );
-    for (bytes, expected) in
-        [(snapshot, vec![0, 1]), (&changes, vec![0, 1, 0, 1, 0, 1]), (&latest, vec![0, 1])]
-    {
+    for (bytes, expected) in [(snapshot, vec![2]), (&changes, vec![2, 2, 2]), (&latest, vec![2])] {
         let shukuzo_store::file::ReadFile { kind: _, range: _, rows: native, charge: _charge } =
             crate::code::read_file(&source, bytes);
         for row in &native {
@@ -189,18 +184,17 @@ fn metadata_version_keeps_schema_range() {
         }
         let rows = batches(&source, bytes);
         assert_eq!(rows.len(), 1);
-        let indices = rows[0]
-            .column_by_name("index")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .unwrap();
-        assert_eq!(indices.values().as_ref(), expected);
+        let values =
+            rows[0].column_by_name("value").unwrap().as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(
+            (0..values.len()).map(|row| values.value_length(row)).collect::<Vec<_>>(),
+            expected
+        );
     }
 }
 
 #[test]
-fn indexed_values_decode_by_block_and_index() {
+fn list_and_binary_values_decode_by_block() {
     let cases = [
         (
             meta_type::<Vec<Item>>(),
@@ -261,142 +255,27 @@ fn indexed_values_decode_by_block_and_index() {
         }
         let received = written::held(&source, &bytes);
         let decoded = crate::code::typed_batches(&source, &received).unwrap();
-        let batch = &decoded[0];
-        if shape == meta_type::<Vec<u8>>() {
-            assert_eq!(batch.num_rows(), 3);
-            assert_eq!(
-                batch.column_by_name("value").unwrap().data_type(),
-                &arrow::datatypes::DataType::Binary
-            );
-        } else {
-            let positions = batch
-                .column_by_name("index")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .unwrap();
-            let blocks = batch
-                .column_by_name("block")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .unwrap();
-            for (number, value) in values[1..].iter().enumerate() {
-                let count = if shape == meta_type::<Vec<Item>>() {
-                    [3, 0, 2][number]
-                } else {
-                    [2, 0, 2][number]
-                };
-                let actual: Vec<_> =
-                    (0..batch.num_rows())
-                        .filter(|&row| blocks.value(row) == bootstrap + 2 + number as u32)
-                        .map(|row| {
-                            if positions.is_valid(row) { Some(positions.value(row)) } else { None }
-                        })
-                        .collect();
-                assert_eq!(
-                    actual,
-                    if count == 0 { vec![None] } else { (0..count).map(Some).collect() }
-                );
-                assert_ne!(value, b"");
-            }
-        }
-        let all = arrow::compute::concat_batches(&decoded[0].schema(), &decoded).unwrap();
+        let batch = arrow::compute::concat_batches(&decoded[0].schema(), &decoded).unwrap();
+        assert_eq!(batch.num_rows(), 3);
         let blocks =
-            all.column_by_name("block").unwrap().as_any().downcast_ref::<UInt32Array>().unwrap();
-        let value = all.column_by_name("value").unwrap();
-        let expected_blocks = if shape == meta_type::<Vec<Item>>() {
-            let items = value.as_any().downcast_ref::<StructArray>().unwrap();
-            let tags =
-                items.column_by_name("tag").unwrap().as_any().downcast_ref::<UInt8Array>().unwrap();
-            let variants = items
-                .column_by_name("variants")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .unwrap();
-            let leaves = variants
-                .column_by_name("Leaf")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .unwrap();
-            let leaf_values = leaves.column(0).as_any().downcast_ref::<UInt32Array>().unwrap();
-            let branches = variants
-                .column_by_name("Branch")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .unwrap();
-            let branch_values = branches.column(0).as_any().downcast_ref::<ListArray>().unwrap();
-            let actual = (0..items.len())
-                .map(|row| {
-                    if items.is_null(row) {
-                        return None;
-                    }
-                    assert!(tags.is_valid(row));
-                    assert!(variants.is_valid(row));
-                    let value = match tags.value(row) {
-                        0 => {
-                            assert!(leaves.is_valid(row));
-                            assert!(leaf_values.is_valid(row));
-                            vec![leaf_values.value(row)]
-                        }
-                        7 => {
-                            assert!(branches.is_valid(row));
-                            assert!(branch_values.is_valid(row));
-                            let values = branch_values.value(row);
-                            let values = values.as_any().downcast_ref::<UInt32Array>().unwrap();
-                            assert_eq!(values.null_count(), 0);
-                            values.values().to_vec()
-                        }
-                        tag => panic!("unexpected Item tag {tag}"),
-                    };
-                    Some((tags.value(row), value))
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                actual,
-                [
-                    Some((0, vec![5])),
-                    Some((7, vec![])),
-                    Some((0, vec![7])),
-                    None,
-                    Some((0, vec![9])),
-                    Some((7, vec![13])),
-                ]
-            );
-            vec![2, 2, 2, 3, 4, 4]
-        } else if shape == meta_type::<Vec<Vec<u32>>>() {
-            let lists = value.as_any().downcast_ref::<ListArray>().unwrap();
-            let actual = lists
-                .iter()
-                .map(|values| {
-                    values.map(|values| {
-                        let values = values.as_any().downcast_ref::<UInt32Array>().unwrap();
-                        assert_eq!(values.null_count(), 0);
-                        values.values().to_vec()
-                    })
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                actual,
-                [Some(vec![]), Some(vec![7, 9]), None, Some(vec![13]), Some(vec![])]
-            );
-            vec![2, 2, 3, 4, 4]
+            batch.column_by_name("block").unwrap().as_any().downcast_ref::<UInt32Array>().unwrap();
+        assert_eq!(blocks.values().as_ref(), &[2, 3, 4].map(|block| bootstrap + block));
+        let value = batch.column_by_name("value").unwrap();
+        assert_eq!(value.null_count(), 0);
+        if shape == meta_type::<Vec<u8>>() {
+            assert_eq!(value.data_type(), &arrow::datatypes::DataType::Binary);
         } else {
-            assert_eq!(shape, meta_type::<Vec<u8>>());
-            let bytes = value.as_any().downcast_ref::<BinaryArray>().unwrap();
-            assert_eq!(
-                bytes.iter().collect::<Vec<_>>(),
-                [Some(&[7, 9, 11][..]), Some(&[][..]), Some(&[13, 17][..])]
-            );
-            vec![2, 3, 4]
-        };
-        assert_eq!(
-            blocks.values().as_ref(),
-            expected_blocks.into_iter().map(|number| bootstrap + number).collect::<Vec<_>>()
-        );
+            assert!(matches!(value.data_type(), arrow::datatypes::DataType::List(_)));
+            let lists = value.as_any().downcast_ref::<ListArray>().unwrap();
+            assert_eq!(lists.value_length(1), 0);
+        }
+        let metadata = crate::code::declaration(&source, bootstrap + 2).unwrap().unwrap();
+        let storage =
+            source.storage(&metadata, &Entry::Main(Entry::of(&key).into_owned())).unwrap().unwrap();
+        let encode = shukuzo_core::encode::rows(storage.types(), 0, value.as_ref()).unwrap();
+        for (row, expected) in values[1..].iter().enumerate() {
+            assert_eq!(encode.row(row).unwrap(), *expected);
+        }
     }
 }
 
@@ -477,46 +356,49 @@ fn indexed_empty_values_are_distinct() {
         first + 9,
     );
     for (bytes, blocks, expected) in [
-        (snapshot.clone(), first + 1..=first + 1, vec![(None, first + 1, Some(false), None)]),
-        (changes.clone(), first + 2..=first + 2, vec![(None, first + 2, Some(false), None)]),
+        (snapshot.clone(), first + 1..=first + 1, vec![(first + 1, Some(false), Some(0))]),
+        (changes.clone(), first + 2..=first + 2, vec![(first + 2, Some(false), Some(0))]),
         (changes.clone(), first + 3..=first + 3, vec![]),
-        (changes.clone(), first + 6..=first + 6, vec![(None, first + 6, None, None)]),
-        (changes.clone(), first + 7..=first + 7, vec![]),
+        (changes.clone(), first + 6..=first + 6, vec![(first + 6, None, None)]),
         (
             changes.clone(),
             first + 8..=first + 9,
-            vec![(None, first + 8, Some(false), None), (None, first + 9, Some(false), None)],
+            vec![(first + 8, Some(false), Some(0)), (first + 9, Some(false), Some(0))],
         ),
-        (latest, first + 9..=first + 9, vec![(None, first + 9, Some(false), None)]),
+        (latest, first + 9..=first + 9, vec![(first + 9, Some(false), Some(0))]),
     ] {
         let mut actual = Vec::new();
         for batch in batches(&source, &bytes) {
-            let indices = batch.column(0).as_any().downcast_ref::<UInt32Array>().unwrap();
-            let blocks = batch.column(1).as_any().downcast_ref::<UInt32Array>().unwrap();
-            let hashed = batch.column(2).as_any().downcast_ref::<BooleanArray>().unwrap();
-            let values = batch.column(3).as_any().downcast_ref::<UInt32Array>().unwrap();
-            actual.extend((0..batch.num_rows()).map(|row| {
-                (
-                    indices.iter().nth(row).unwrap(),
-                    blocks.value(row),
-                    hashed.iter().nth(row).unwrap(),
-                    values.iter().nth(row).unwrap(),
-                )
-            }));
+            let numbers = batch.column(0).as_any().downcast_ref::<UInt32Array>().unwrap();
+            let hashed = batch.column(1).as_any().downcast_ref::<BooleanArray>().unwrap();
+            let values = batch.column(2).as_any().downcast_ref::<ListArray>().unwrap();
+            for (row, hashed) in hashed.iter().enumerate() {
+                let number = numbers.value(row);
+                if blocks.contains(&number) {
+                    actual.push((
+                        number,
+                        hashed,
+                        values.is_valid(row).then(|| values.value_length(row)),
+                    ));
+                }
+            }
         }
-        actual.retain(|(_, block, _, _)| blocks.contains(block));
         assert_eq!(actual, expected);
     }
     let rows = batches(&source, &changes);
     assert_eq!(rows.len(), 1);
     let batch = &rows[0];
-    assert_eq!(batch.num_rows(), 7);
-    let blocks = batch.column(1).as_any().downcast_ref::<UInt32Array>().unwrap();
-    assert_eq!(blocks.values().as_ref(), [2, 4, 4, 5, 6, 8, 9].map(|block| first + block));
-    let values = batch.column(3).as_any().downcast_ref::<UInt32Array>().unwrap();
-    assert!(values.is_null(1));
-    assert_eq!(values, &UInt32Array::from(vec![None, None, Some(7), None, None, None, None]));
-    assert_eq!(batch.column(0).as_any().downcast_ref::<UInt32Array>().unwrap().value(1), 0);
+    assert_eq!(batch.num_rows(), 6);
+    let blocks = batch.column(0).as_any().downcast_ref::<UInt32Array>().unwrap();
+    assert_eq!(blocks.values().as_ref(), [2, 4, 5, 6, 8, 9].map(|block| first + block));
+    let values = batch.column(2).as_any().downcast_ref::<ListArray>().unwrap();
+    assert_eq!(values.value_offsets(), &[0, 0, 2, 2, 2, 2, 2]);
+    assert!(values.is_null(3));
+    let metadata = crate::code::declaration(&source, first + 4).unwrap().unwrap();
+    let entry = Entry::Main(Entry::of(&key).into_owned());
+    let storage = source.storage(&metadata, &entry).unwrap().unwrap();
+    let encode = shukuzo_core::encode::rows(storage.types(), 0, values).unwrap();
+    assert_eq!(encode.row(1).unwrap(), vec![None, Some(7_u32)].encode());
     let received = written::held(&source, &changes);
     let imported = crate::code::typed_batches(&source, &received).unwrap();
     assert_eq!(imported[0], *batch);

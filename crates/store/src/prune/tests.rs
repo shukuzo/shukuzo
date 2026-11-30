@@ -1132,9 +1132,14 @@ fn code_pruning_uses_the_kept_blocks_and_their_parent() {
     let _ = store.prune().unwrap();
     assert!(has(&store, &unchanged, 4000));
     assert!(has(&store, &code, 8193));
-    for at in [4000, 8096] {
-        assert!(!has(&store, &code, at), "code source below the execution parent: {at}");
-    }
+    assert!(!has(&store, &code, 4000));
+    let published = store.core().published.load_full();
+    let raw = published.file_catalogue(crate::store::FileAccess::Physical).unwrap();
+    let public = published.file_catalogue(crate::store::FileAccess::Public).unwrap();
+    // The preceding declaration needs the last code anchor before the execution parent.
+    let key = (code, 8096);
+    let anchor = raw.row(&key).unwrap();
+    assert!(!public.permits(&key, anchor).unwrap());
 }
 
 /// A catalogue change retries selection; repeated changes cannot own closing indefinitely, and
@@ -2102,6 +2107,60 @@ fn captured_body_releases_only_its_selected_identity() {
     drop(captured);
     super::retired(&store, &store.core().files.write()).unwrap();
     assert!(!directory.path().join(selected.name()).exists());
+}
+
+/// Two history captures survive retirement of their selected state file. The unrelated file
+/// leaves on the same pass, and the selected file leaves only after the last capture drops.
+#[test]
+fn a_history_keeps_only_its_selected_native_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = keeping(directory.path(), Pruning::default());
+    let head = store.finalized(None).unwrap().unwrap();
+    let kind = changes_of_a();
+    let entry = Entry::Main(Entry::of(b"a").into_owned());
+    let blocks = 4000..=4000;
+    let inputs = [crate::import::Requested {
+        entries: Some(std::collections::BTreeSet::from([entry])),
+        blocks: blocks.clone(),
+    }];
+    let first = store.history(&head, &inputs, None).unwrap();
+    let last = store.history(&head, &inputs, None).unwrap();
+    let read = |view: &crate::import::History| {
+        let mut rows = view.scan(&kind, blocks.clone(), READ_BYTES).unwrap();
+        let required = rows.required().unwrap().expect("the changes file holds a row");
+        rows.read(required).unwrap().unwrap()
+    };
+    let expected = read(&first);
+    assert_eq!(expected.len(), 1);
+    let files = store.core().files.write();
+    let write = store.core().db.begin_write().unwrap();
+    let mut catalogue = crate::store::tests::advance(&write, FILES).unwrap();
+    let mut published = store.core().facts();
+    let retired = [4000, 8000].map(|from| {
+        let key = (kind.clone(), from);
+        let file = catalogue.remove(&key).unwrap().unwrap().value().file;
+        let identity = crate::pin::identity(store.core(), &key, &file).unwrap();
+        published.remove(&key);
+        (directory.path().join(file.name()), identity)
+    });
+    drop(catalogue);
+    store.commit_flushed(write, published).unwrap();
+    let [(selected, selected_identity), (other, other_identity)] = retired;
+    selected_identity.retire();
+    other_identity.retire();
+    drop((selected_identity, other_identity));
+    super::retired(&store, &files).unwrap();
+    drop(files);
+    assert!(!other.exists());
+    assert!(selected.exists());
+    assert_eq!(read(&first), expected);
+    drop(first);
+    super::retired(&store, &store.core().files.write()).unwrap();
+    assert!(selected.exists());
+    assert_eq!(read(&last), expected);
+    drop(last);
+    super::retired(&store, &store.core().files.write()).unwrap();
+    assert!(!selected.exists());
 }
 
 /// A body a reader leases stays below the count of bodies and leaves once the lease drops, and a

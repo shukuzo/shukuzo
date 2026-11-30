@@ -59,7 +59,7 @@ pub(crate) fn written<'pages>(
 pub(crate) fn forget(
     core: &crate::store::Core,
     tables: &mut crate::state::flat::Tables<'_>,
-    ranges: &crate::store::Ranges,
+    catalogue: &crate::store::Catalogue,
     entry: &Entry,
     mut removed: Vec<ChangesKeys<'_>>,
 ) -> Result<(), StoreError> {
@@ -67,7 +67,7 @@ pub(crate) fn forget(
     let Some(first) = removed.first() else { return Ok(()) };
     let range = first.from / core.chain.blocks_per_file();
     let mut kept = Vec::new();
-    for file in crate::import::history::point::sources(ranges, entry, range) {
+    for file in crate::import::history::point::sources(catalogue, entry, range) {
         let ((kind, _), held) = file.row();
         let pin = held.held(&core.chain.genesis_hash(), kind);
         let bytes = pin.read_bytes()?;

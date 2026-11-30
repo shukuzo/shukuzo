@@ -340,10 +340,11 @@ pub(crate) enum Source<'catalogue> {
 impl Source<'_> {
     /// The header at `number` with the proof a read at appended count `appended` holds: the
     /// count of the publication the source came from, or the earlier one a capture holds.
+    /// No appended count means this projection reads only the header.
     pub(crate) fn row(
         self,
         number: u32,
-        appended: u64,
+        appended: Option<u64>,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
         admit: &mut shukuzo_core::memory::Charge,
         reads: Option<&mut file::Reads>,
@@ -359,7 +360,12 @@ impl Source<'_> {
             }
             Self::Row(row) => {
                 let crate::block::Row { header, proofs: proof, body: _, revision: _ } = row.value();
-                decoded_header(header, appended, proof, admit)
+                decoded_header(
+                    header,
+                    appended.unwrap_or(0),
+                    proof.filter(|_| appended.is_some()),
+                    admit,
+                )
             }
         }
     }
@@ -395,8 +401,13 @@ impl Source<'_> {
     }
 
     pub(crate) fn finalized(self, number: u32, appended: u64) -> Result<Finalized, StoreError> {
-        let Row { header, proof, encoded: _ } =
-            self.row(number, appended, None, &mut shukuzo_core::memory::Charge::default(), None)?;
+        let Row { header, proof, encoded: _ } = self.row(
+            number,
+            Some(appended),
+            None,
+            &mut shukuzo_core::memory::Charge::default(),
+            None,
+        )?;
         Finalized::retained(&header, &header.hash(), proof.as_deref(), None)
     }
 }
@@ -489,7 +500,13 @@ pub(crate) fn read_at(
         };
         source
             .map(|held| {
-                held.row(number, appended, None, &mut shukuzo_core::memory::Charge::default(), None)
+                held.row(
+                    number,
+                    Some(appended),
+                    None,
+                    &mut shukuzo_core::memory::Charge::default(),
+                    None,
+                )
             })
             .transpose()?
     };
@@ -559,7 +576,7 @@ pub(crate) fn header_from_at(
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Option<Row>, StoreError> {
     capture(chain, tables.blocks, &tables.published.catalogue, number, finalized)?
-        .map(|held| held.row(number, appended, budget, admit, None))
+        .map(|held| held.row(number, Some(appended), budget, admit, None))
         .transpose()
 }
 
@@ -1677,14 +1694,19 @@ pub(crate) mod tests;
 pub(crate) fn decoded_row_at(
     number: u32,
     mut payload: Vec<u8>,
-    appended: u64,
+    appended: Option<u64>,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Row, StoreError> {
     let (encoded, proofs) = file::block_payload(&payload)?;
     let start = encoded.as_ptr().addr() - payload.as_ptr().addr();
     let end = start + encoded.len();
     admission(admit, payload.capacity())?;
-    let (header, proof) = decoded_parts(encoded, appended, proofs, admit)?;
+    let (header, proof) = decoded_parts(
+        encoded,
+        appended.unwrap_or(0),
+        proofs.filter(|_| appended.is_some()),
+        admit,
+    )?;
     let header = header_number(header, number)?;
     assert!(end <= payload.len(), "the header lies within the payload it was cut from");
     #[expect(

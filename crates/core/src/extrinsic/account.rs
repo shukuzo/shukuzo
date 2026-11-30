@@ -7,6 +7,8 @@ use scale_info::{Path, Type, TypeDef, TypeInfo as _};
 /// An accepted account declaration.
 #[derive(Debug)]
 pub(crate) struct Account {
+    /// The exact account type in the extrinsic declaration's portable registry.
+    pub id: u32,
     /// The path of the `Id` field below the address root.
     pub fields: Vec<usize>,
     /// The account's type path.
@@ -58,7 +60,7 @@ fn native(schema: &Schema, id: u32, ty: &Type<PortableForm>) -> Option<Account> 
     if !ty.type_params.is_empty() {
         return None;
     }
-    Some(Account { fields: Vec::new(), path: ty.path.clone(), encoding: Encoding::Fixed(32) })
+    Some(Account { id, fields: Vec::new(), path: ty.path.clone(), encoding: Encoding::Fixed(32) })
 }
 
 fn multi_address(schema: &Schema, ty: &Type<PortableForm>) -> Option<Account> {
@@ -114,6 +116,7 @@ fn multi_address(schema: &Schema, ty: &Type<PortableForm>) -> Option<Account> {
     };
     // reason: Schema orders variants by SCALE index, and SDK Id is index zero.
     Some(Account {
+        id: account.id,
         fields: vec![1, 0, 0],
         path: schema.registry().resolve(account.id)?.path.clone(),
         encoding,

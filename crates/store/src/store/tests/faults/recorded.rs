@@ -893,13 +893,9 @@ fn history(
     assert!(indexed(&source), "the workload must derive real account indices");
     // A query prepares the account index over the open range's kept segments, as SQL and RPC
     // lookups do, which publishes its files.
-    let index = rows(&source)
-        .into_iter()
-        .find_map(|((kind, _), _)| match kind {
-            Kind::Storage(file::Storage::Changes(entry @ Entry::Index(_))) => Some(entry),
-            Kind::Storage(_) | Kind::Chain(_) => None,
-        })
-        .expect("an account index");
+    let index = Entry::Index(scale_info::Path {
+        segments: vec!["sp_core".into(), "crypto".into(), "AccountId32".into()],
+    });
     let open = end + 1..=headers.last().unwrap().number;
     let prepared = prepared_index(&source, &index, &open);
     let (first, last) = (prepared.first().unwrap(), prepared.last().unwrap());
@@ -930,11 +926,25 @@ fn prepared_index(
 ) -> Vec<(file::Storage, core::ops::RangeInclusive<u32>)> {
     let head = store.finalized(None).unwrap().unwrap();
     let captured = store
-        .history(&head, &[crate::import::Requested { entries: None, blocks: blocks.clone() }], None)
+        .history(
+            &head,
+            &[crate::import::Requested {
+                entries: Some(BTreeSet::from([index.clone()])),
+                blocks: blocks.clone(),
+            }],
+            None,
+        )
         .unwrap();
     let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 26).unwrap());
     let prepared = store
-        .prepare_index(Arc::new(captured), index.clone(), blocks.clone(), &budget, &|| true)
+        .prepare_lookup(
+            Arc::new(captured),
+            index.clone(),
+            crate::import::Occurrence::Keys,
+            blocks.clone(),
+            &budget,
+            &|| true,
+        )
         .unwrap();
     assert_eq!(prepared.blocks(), *blocks);
     prepared.files().map(|(kind, served)| (kind.clone(), served)).collect()

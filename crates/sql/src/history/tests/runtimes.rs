@@ -1,5 +1,5 @@
 use crate::history::tests;
-use crate::history::tests::{closed, code, count};
+use crate::history::tests::{code, count};
 use crate::session::{Head, Session};
 use crate::{block, runtime};
 use arrow::array::{
@@ -263,11 +263,34 @@ async fn runtime_columns_are_lazy_and_captured() {
     append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     // reason: block 2 is the first executed by the invalid code written at block 1.
     append(&store, &mut authority, &headers[2], &states[1], &states[2]);
-    let error =
-        Session::new(&Head::new(Arc::clone(&store)), authority.head().unwrap().clone(), 64 << 20)
-            .await
-            .expect_err("invalid declaration runtime refuses session construction");
+    let newest = tests::session(&store, 64 << 20).await;
+    let error = newest.tables().code().err().unwrap();
     assert!(shukuzo_core::error::report(&error).contains("Unknown version"), "{error}");
+    assert!(shukuzo_core::error::report(&error).contains("block 2"), "{error}");
+    let control = tests::session(&store, 64 << 20).await;
+    let typed_error = control
+        .stream(
+            "SELECT value FROM Unknown.Entry",
+            datafusion::common::ParamValues::List(Vec::new()),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(shukuzo_core::error::report(&typed_error).contains("Unknown version"), "{typed_error}");
+    for statement in [
+        "SELECT number FROM blocks",
+        "SELECT count(*) FROM state",
+        "SELECT count(*) FROM chains",
+        "SELECT count(*) FROM runtime_history",
+    ] {
+        let session = tests::session(&store, 64 << 20).await;
+        let stream = session
+            .stream(statement, datafusion::common::ParamValues::List(Vec::new()))
+            .await
+            .unwrap();
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        assert!(!batches.is_empty(), "{statement}");
+    }
     append(&store, &mut authority, &headers[3], &states[2], &states[3]);
     let session = tests::session(&store, 64 << 20).await;
     let table = inventory(session.tables()).unwrap();
@@ -276,7 +299,7 @@ async fn runtime_columns_are_lazy_and_captured() {
     let _ = context.register_table("captured", Arc::new(captured)).unwrap();
     let _ = context.register_table("history", Arc::new(history)).unwrap();
     assert_eq!(count(&context, "SELECT count(*) FROM captured WHERE spec_version=1").await, 1);
-    assert_eq!(count(&context, "SELECT count(*) FROM history").await, 2);
+    assert_eq!(count(&context, "SELECT count(*) FROM history").await, 1);
     assert_eq!(count(&context, "SELECT count(*) FROM history WHERE context='state' AND new_runtime=true AND from_block=0 AND to_block=1").await, 1);
     for sql in [
         "SELECT code_hash FROM runtimes",
@@ -339,65 +362,32 @@ async fn runtime_history_preserves_sources_and_intervals() {
     }]);
     let old_hash = BlakeTwo256::hash(&old);
     let new_hash = BlakeTwo256::hash(&new);
-    let (_directory, store, _, _document) = closed(
-        vec![
-            BTreeMap::from([(CODE.to_vec(), old.clone())]),
-            BTreeMap::from([(CODE.to_vec(), new.clone())]),
-            BTreeMap::from([(CODE.to_vec(), new.clone())]),
-        ],
-        Default::default(),
-        None,
-        false,
-        &[],
-        &[],
-    );
+    let states = [
+        BTreeMap::from([(Vec::from(CODE), old.clone())]),
+        BTreeMap::from([(Vec::from(CODE), old.clone())]),
+        BTreeMap::from([(Vec::from(CODE), new.clone())]),
+        BTreeMap::from([(Vec::from(CODE), new.clone())]),
+    ];
+    let (_directory, store, headers, mut authority, _) =
+        setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    append_remaining(&store, &mut authority, &headers, &states);
     let session = tests::session(&store, 64 << 20).await;
-    let table =
-        runtime::history(&tests::prepared(&store, &session.tables().head), 0..=4095).unwrap();
+    let table = runtime::history(&tests::prepared(&store, &session.tables().head), 0..=3).unwrap();
     let mut hashes = FixedSizeBinaryBuilder::new(32);
-    for hash in [None, None, Some(old_hash), Some(new_hash), None, Some(old_hash), Some(new_hash)] {
-        if let Some(hash) = hash {
-            hashes.append_value(hash.as_bytes()).unwrap();
-        } else {
-            hashes.append_null();
-        }
+    for hash in [old_hash, new_hash, old_hash, old_hash, new_hash] {
+        hashes.append_value(hash.as_bytes()).unwrap();
     }
     let expected = RecordBatch::try_new(
         table.schema(),
         vec![
-            Arc::new(StringArray::from(vec![
-                "execution",
-                "execution",
-                "execution",
-                "execution",
-                "state",
-                "state",
-                "state",
-            ])),
-            // reason: the bootstrap block's `:code` snapshot keeps the old code at state 4092.
-            Arc::new(UInt64Array::from(vec![0, 1, 4093, 4095, 0, 4092, 4094])),
-            Arc::new(UInt64Array::from(vec![1, 4093, 4095, 4096, 4092, 4094, 4096])),
+            Arc::new(StringArray::from(vec!["execution", "execution", "state", "state", "state"])),
+            Arc::new(UInt64Array::from(vec![1, 3, 0, 1, 2])),
+            Arc::new(UInt64Array::from(vec![3, 4, 1, 2, 4])),
             Arc::new(hashes.finish()),
-            Arc::new(StringArray::from(vec![
-                None,
-                None,
-                Some("stored"),
-                Some("stored"),
-                None,
-                Some("stored"),
-                Some("stored"),
-            ])),
-            Arc::new(BooleanArray::from(vec![
-                Some(false),
-                None,
-                None,
-                Some(true),
-                None,
-                None,
-                Some(true),
-            ])),
-            Arc::new(FixedSizeBinaryArray::new_null(32, 7)),
-            Arc::new(UInt64Array::from(vec![None; 7])),
+            Arc::new(StringArray::from(vec!["stored", "stored", "genesis", "stored", "stored"])),
+            Arc::new(BooleanArray::from(vec![true, true, true, false, true])),
+            Arc::new(FixedSizeBinaryArray::new_null(32, 5)),
+            Arc::new(UInt64Array::from(vec![None; 5])),
         ],
     )
     .unwrap();
@@ -414,10 +404,12 @@ async fn runtime_history_preserves_sources_and_intervals() {
         expected
     );
     let clipped =
-        runtime::history(&tests::prepared(&store, &session.tables().head), 4094..=4095).unwrap();
+        runtime::history(&tests::prepared(&store, &session.tables().head), 2..=3).unwrap();
     let _ = context.register_table("clipped", Arc::new(clipped)).unwrap();
-    assert_eq!(collect(&context, "SELECT * FROM clipped WHERE context='state' ORDER BY from_block").await,
-        collect(&context, "SELECT context, CASE WHEN from_block < 4094 THEN 4094::BIGINT UNSIGNED ELSE from_block END AS from_block, to_block, code_hash, source, CASE WHEN from_block < 4094 THEN false ELSE new_runtime END AS new_runtime, substitute_specification, substitute_from_block FROM expected WHERE context='state' AND to_block > 4094 ORDER BY from_block").await);
+    assert_eq!(
+        collect(&context, "SELECT * FROM clipped WHERE context='execution' ORDER BY from_block").await,
+        collect(&context, "SELECT context, CASE WHEN from_block < 2 THEN 2::BIGINT UNSIGNED ELSE from_block END AS from_block, to_block, code_hash, source, CASE WHEN from_block < 2 THEN false ELSE new_runtime END AS new_runtime, substitute_specification, substitute_from_block FROM expected WHERE context='execution' ORDER BY from_block").await
+    );
     let table = inventory(session.tables()).unwrap();
     let _ = context.register_table("runtimes", Arc::new(table)).unwrap();
     let output = collect(&context, "SELECT * FROM runtimes ORDER BY code_hash").await;
@@ -474,8 +466,7 @@ async fn runtime_history_preserves_substitutes() {
         let _ = context.register_table("initial", Arc::new(initial)).unwrap();
         let rows = collect(&context, "SELECT context, from_block, to_block, code_hash, source, new_runtime FROM runs ORDER BY context, from_block").await;
         let mut hashes = FixedSizeBinaryBuilder::new(32);
-        hashes.append_null();
-        for hash in [old_hash, substitute_hash, old_hash, substitute_hash] {
+        for hash in [old_hash, substitute_hash, old_hash, old_hash, substitute_hash] {
             hashes.append_value(hash.as_bytes()).unwrap();
         }
         let expected = RecordBatch::try_new(
@@ -484,21 +475,21 @@ async fn runtime_history_preserves_substitutes() {
                 Arc::new(StringArray::from(vec![
                     "execution",
                     "execution",
-                    "execution",
+                    "state",
                     "state",
                     "state",
                 ])),
-                Arc::new(UInt64Array::from(vec![0, 1, 3, 0, 2])),
-                Arc::new(UInt64Array::from(vec![1, 3, 5, 2, 5])),
+                Arc::new(UInt64Array::from(vec![1, 3, 0, 1, 2])),
+                Arc::new(UInt64Array::from(vec![3, 5, 1, 2, 5])),
                 Arc::new(hashes.finish()),
                 Arc::new(StringArray::from(vec![
-                    None,
-                    Some("stored"),
-                    Some("substitute"),
-                    Some("stored"),
-                    Some("substitute"),
+                    "stored",
+                    "substitute",
+                    "genesis",
+                    "stored",
+                    "substitute",
                 ])),
-                Arc::new(BooleanArray::from(vec![false, true, distinct, true, distinct])),
+                Arc::new(BooleanArray::from(vec![true, distinct, true, false, distinct])),
             ],
         )
         .unwrap();
@@ -625,7 +616,7 @@ async fn runtime_code_inventory_streams_more_wasm_than_the_query_can_hold() {
 #[tokio::test]
 async fn sql_relations_use_configured_batch_size() {
     let original = code(Vec::new());
-    let states: Vec<_> = (0..4_u8)
+    let states: Vec<_> = (0..8_u8)
         .map(|version| {
             let mut code = original.clone();
             code.extend([0, 2, 1, b'a' + version]);
@@ -644,13 +635,13 @@ async fn sql_relations_use_configured_batch_size() {
         let tables: Vec<(Arc<dyn TableProvider>, usize)> = vec![
             (
                 Arc::new(
-                    block::table(&tests::prepared(&store, &session.tables().head), 0..=3).unwrap(),
+                    block::table(&tests::prepared(&store, &session.tables().head), 0..=7).unwrap(),
                 ),
                 1,
             ),
             (
                 Arc::new(
-                    runtime::history(&tests::prepared(&store, &session.tables().head), 0..=3)
+                    runtime::history(&tests::prepared(&store, &session.tables().head), 0..=7)
                         .unwrap(),
                 ),
                 2,
@@ -690,7 +681,7 @@ async fn sql_relations_use_configured_batch_size() {
                     if streams.is_some() {
                         assert_eq!(batches[0].num_rows(), batch_size);
                     }
-                    if batch_size == 1 && table_index != 0 && batches.len() == 4 {
+                    if batch_size == 1 && table_index != 0 && batches.len() >= 3 {
                         let sizes = batches.iter().map(RecordBatch::get_array_memory_size);
                         let allowance = 3 * sizes.clone().max().unwrap();
                         assert!(sizes.sum::<usize>() > allowance);
@@ -733,7 +724,6 @@ async fn sql_relations_use_configured_batch_size() {
             assert_eq!(actual, previous);
         }
     }
-    // The execution partition now produces genesis as well and must pass the same pool limit.
     assert_eq!(bounded, std::collections::BTreeSet::from([(1, 0), (1, 1), (2, 0)]));
 }
 

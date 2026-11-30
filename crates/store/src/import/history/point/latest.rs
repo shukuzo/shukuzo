@@ -86,7 +86,7 @@ struct Descriptor {
 /// The immutable inputs to all batches after the first read binds the recipes.
 struct CapturedSources {
     resolved: Vec<Resolved>,
-    flat: Option<(Arc<View>, Option<u32>)>,
+    flat: Option<Arc<View>>,
 }
 
 type ResolvedSource = either::Either<crate::pin::Pin<'static>, StateSource>;
@@ -457,10 +457,7 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
             .iter()
             .any(|part| matches!(part.source, either::Either::Right(StateSource::Flat)))
         {
-            Some((
-                Arc::clone(&tables.published.view),
-                point::flat_snapshot(&tables.published, &self.entry, tables.published.drained),
-            ))
+            Some(Arc::clone(&tables.published.view))
         } else {
             None
         };
@@ -522,7 +519,7 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
 
 /// The reader fields one merge pass reads and updates while the reservation holds the rest.
 struct Merge<'reader, 'published> {
-    flat: Option<&'published (Arc<View>, Option<u32>)>,
+    flat: Option<&'published Arc<View>>,
     entry: &'reader Entry,
     prefix: &'reader [u8],
     from: &'reader mut Bound<Vec<u8>>,
@@ -582,11 +579,10 @@ impl<'published> Merge<'_, 'published> {
     ) -> Result<(Native<'published>, Option<file::Row>), StoreError> {
         match source {
             either::Either::Right(StateSource::Flat) => {
-                let (view, snapshot) = self.flat.expect("a flat source has a captured view");
+                let view = self.flat.expect("a flat source has a captured view");
                 let flat = flat_rows(
                     view,
                     self.entry,
-                    *snapshot,
                     self.prefix,
                     &self.from.as_ref().map(Vec::as_slice),
                     &Bound::Unbounded,
@@ -1401,7 +1397,7 @@ fn add_snapshot(
     let snapshot = boundary.filter(|_| !flat).and_then(|at| {
         published
             .catalogue
-            .get_key_value(&(Kind::Storage(Storage::Snapshot(entry.clone())), at))
+            .row(&(Kind::Storage(Storage::Snapshot(entry.clone())), at))
             .map(|(key, held)| point::Catalogued { key, held })
     });
     files(

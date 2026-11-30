@@ -403,7 +403,6 @@ impl<F: FnMut() -> bool> Iterator for Versions<'_, F> {
 
 struct VersionCursor {
     catalogue: crate::store::Catalogue,
-    ranges: crate::store::Ranges,
     indexes: crate::state::index::Indexes,
     flat: Option<crate::import::history::point::FlatRow>,
     entry: Entry,
@@ -446,7 +445,6 @@ impl VersionCursor {
         )?;
         Ok(Self {
             catalogue: published.published.catalogue.clone(),
-            ranges: published.published.ranges.clone(),
             indexes: published.published.indexes.clone(),
             flat,
             entry: entry.clone(),
@@ -482,15 +480,15 @@ impl VersionCursor {
                 .and_then(|next| row.value().next(next))
                 .filter(|range| *range <= last);
         }
-        let indexed = self
-            .indexes
-            .range(first * self.blocks_per_file..=*self.blocks.end())
-            .find_map(|(first, index)| {
+        let indexed = self.indexes.find_in(
+            first * self.blocks_per_file..=*self.blocks.end(),
+            |first, index| {
                 index
                     .keys(&self.entry)
                     .and_then(|keys| keys.get(self.key.as_slice()))
                     .map(|_| first / self.blocks_per_file)
-            });
+            },
+        );
         [flat, indexed].into_iter().flatten().min()
     }
 
@@ -531,7 +529,7 @@ impl VersionCursor {
         cancelled: &mut impl FnMut() -> bool,
     ) -> ControlFlow<(), Vec<Pending>> {
         let mut files = Vec::new();
-        for file in crate::import::history::point::sources(&self.ranges, &self.entry, interval) {
+        for file in crate::import::history::point::sources(&self.catalogue, &self.entry, interval) {
             if cancelled() {
                 return ControlFlow::Break(());
             }

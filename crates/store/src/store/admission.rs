@@ -17,9 +17,11 @@ use redb::{
 
 use crate::StoreError;
 use crate::chain::Persisted;
-use crate::file::{self, Kind, Range};
+use crate::file::{self, Kind, Range, Storage};
+use crate::import::index::identity::{self, Interpretation};
 use crate::pruning::Pruning;
 use crate::state::{CHILDREN, STATE, flat};
+use crate::store::block_times::BlockTimeOrder;
 use crate::store::{
     CHAIN, DRAINED, FLAT_ROWS, KEY_LOOKUP, Lock, METADATA, PRUNING, RAW_FILES, RAW_PENDING,
     RAW_REPLAY_FILES, STORE_ID, Stored, builder, catalogue_record, database, lock, named,
@@ -27,6 +29,9 @@ use crate::store::{
 };
 
 pub(crate) const CREATING: &str = "creating-v3";
+
+/// The published Index revision whose records a writable open retires.
+const LEGACY_INDEX_VERSION: u8 = 1;
 
 /// A store inspected before opening it for writing.
 ///
@@ -408,15 +413,24 @@ fn kept_files(
         for row in files.iter()? {
             let (key, record) = row?;
             let (encoded, first) = key.value();
-            let kind = catalogue_kind(encoded)?;
+            let (kind, revision) = catalogue_kind(encoded)?;
             let file::RecordOf { file, range, crc, mut writes } = catalogue_record(record.value())?;
             let _ = file::LogicalWrites::decode_all(&mut writes)?;
             if range.blocks().is_empty() {
                 return Err(StoreError::InvalidExtent);
             }
-            let binding = packed_binding(directory, &mut packed, &file, crc, chain)?;
-            let physical = binding.domain();
             let region = file::domain(&kind, &range);
+            let binding = match revision {
+                Some(revision) => admit_binding(
+                    directory,
+                    &file,
+                    crc,
+                    chain,
+                    Some(&(revision, file::packed::RegionKey::of(&kind, &range), region)),
+                )?,
+                None => packed_binding(directory, &mut packed, &file, crc, chain)?,
+            };
+            let physical = binding.domain();
             let covered = physical.first <= region.first && region.last <= physical.last;
             if binding.kind != file::packed::Kind::of(&kind)
                 || !covered
@@ -443,41 +457,58 @@ fn kept_files(
     node_files(directory, journals, applied, drained)
 }
 
-fn packed_binding<'map>(
+struct AdmittedBinding {
+    file: file::File,
+    crc: u32,
+    binding: file::packed::Binding,
+}
+
+fn packed_binding(
     directory: &Path,
-    packed: &'map mut BTreeMap<H256, (file::File, u32, file::packed::Binding)>,
+    packed: &mut BTreeMap<H256, AdmittedBinding>,
     file: &file::File,
     crc: u32,
     chain: &Persisted,
-) -> Result<&'map file::packed::Binding, StoreError> {
+) -> Result<file::packed::Binding, StoreError> {
     use std::collections::btree_map::Entry;
 
-    let (named, checksum, binding) = match packed.entry(file.hash()) {
+    let admitted = match packed.entry(file.hash()) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => {
-            let input = match regular(&directory.join(file.name()), OFlags::RDONLY) {
-                Ok(Some((input, _))) => input,
-                Ok(None) => return Err(StoreError::MalformedFile { file: *file }),
-                Err(StoreError::Open(error)) if error.kind() == ErrorKind::NotFound => {
-                    return Err(StoreError::MissingFile { file: *file });
-                }
-                Err(error) => return Err(error),
-            };
-            let binding = file::packed::Directory::admit(
-                &input,
-                file,
-                crc,
-                chain.genesis(),
-                chain.blocks_per_file(),
-            )
-            .map_err(|error| file::raw::local_error(file, None, error))?;
-            entry.insert((*file, crc, binding))
+            let binding = admit_binding(directory, file, crc, chain, None)?;
+            entry.insert(AdmittedBinding { file: *file, crc, binding })
         }
     };
-    if named != file || *checksum != crc {
+    if admitted.file != *file || admitted.crc != crc {
         return Err(StoreError::RecordMismatch);
     }
-    Ok(binding)
+    Ok(admitted.binding.clone())
+}
+
+fn admit_binding(
+    directory: &Path,
+    file: &file::File,
+    crc: u32,
+    chain: &Persisted,
+    index: Option<&(u8, file::packed::RegionKey, file::Domain)>,
+) -> Result<file::packed::Binding, StoreError> {
+    let input = match regular(&directory.join(file.name()), OFlags::RDONLY) {
+        Ok(Some((input, _))) => input,
+        Ok(None) => return Err(StoreError::MalformedFile { file: *file }),
+        Err(StoreError::Open(error)) if error.kind() == ErrorKind::NotFound => {
+            return Err(StoreError::MissingFile { file: *file });
+        }
+        Err(error) => return Err(error),
+    };
+    file::packed::Directory::admit(
+        &input,
+        file,
+        crc,
+        chain.genesis(),
+        chain.blocks_per_file(),
+        index,
+    )
+    .map_err(|error| file::raw::local_error(file, None, error))
 }
 
 /// The recorded generations drained after the applied block, each beginning where the one
@@ -539,23 +570,89 @@ fn node_names(
     Ok(())
 }
 
-/// The kind `encoded` names in a catalogue, refusing an index kind of another version by the
-/// version it records.
-fn catalogue_kind(encoded: &[u8]) -> Result<Kind, StoreError> {
-    let error = match Kind::decode_all(&mut &*encoded) {
-        Ok(kind) => return Ok(kind),
-        Err(error) => error,
-    };
+/// The kind a catalogue names, including the revision of a derived Index record.
+fn catalogue_kind(encoded: &[u8]) -> Result<(Kind, Option<u8>), StoreError> {
     let mut input = encoded;
-    let index = matches!(u8::decode(&mut input), Ok(0 | 1))
-        && matches!(Entry::decode(&mut input), Ok(Entry::Index(_)));
-    match input {
-        [found] if index => Err(StoreError::UnsupportedArtifactVersion {
-            artifact: crate::error::VersionedArtifact::IndexKind,
-            found: Some(u32::from(*found)),
-            expected: u32::from(file::INDEX_VERSION),
-        }),
-        _ => Err(StoreError::from(error)),
+    if matches!(input.first(), Some(0 | 1)) {
+        let storage = Storage::decode(&mut input)?;
+        let (Storage::Changes(entry) | Storage::Snapshot(entry)) = &storage;
+        if matches!(entry, Entry::Index(_)) {
+            let revision = u8::decode_all(&mut input)?;
+            match revision {
+                LEGACY_INDEX_VERSION => {}
+                file::INDEX_VERSION => {
+                    let _ = identity::decode(entry)?;
+                }
+                _ => {
+                    return Err(StoreError::UnsupportedArtifactVersion {
+                        artifact: crate::error::VersionedArtifact::IndexKind,
+                        found: Some(u32::from(revision)),
+                        expected: u32::from(file::INDEX_VERSION),
+                    });
+                }
+            }
+            return Ok((Kind::Storage(storage), Some(revision)));
+        }
+    }
+    Ok((Kind::decode_all(&mut &*encoded)?, None))
+}
+
+fn obsolete(encoded: &[u8], interpretation: &Interpretation) -> Result<bool, StoreError> {
+    let (kind, revision) = catalogue_kind(encoded)?;
+    let Some(revision) = revision else { return Ok(false) };
+    let Kind::Storage(Storage::Changes(entry) | Storage::Snapshot(entry)) = kind else {
+        unreachable!("only a derived storage kind names a revision")
+    };
+    Ok(revision == LEGACY_INDEX_VERSION || !interpretation.accepts(&entry)?)
+}
+
+/// Retires derived indexes and timestamp checks that this open cannot reuse.
+pub(crate) fn retire_derived_records(
+    db: &redb::Database,
+    interpretation: &Interpretation,
+    writes: &crate::metrics::Writes,
+) -> Result<(), StoreError> {
+    let write = db.begin_write()?;
+    let files = retire_from(&write, RAW_FILES, interpretation)?;
+    let pending = retire_from(&write, RAW_PENDING, interpretation)?;
+    let replay = retire_from(&write, RAW_REPLAY_FILES, interpretation)?;
+    let indexes = files || pending || replay;
+    let mut metadata = write.open_table(METADATA)?;
+    let times = BlockTimeOrder::retire(&mut metadata, interpretation)?;
+    if indexes {
+        crate::store::files_changed(
+            &mut metadata,
+            &mut write.open_table(crate::store::CATALOGUE_REVISION)?,
+        )?;
+    }
+    drop(metadata);
+    if indexes || times {
+        crate::sync::commit(write, writes)?;
+    }
+    Ok(())
+}
+
+fn retire_from<V: redb::Value + 'static>(
+    write: &redb::WriteTransaction,
+    table: TableDefinition<'_, (Stored<Kind>, u32), V>,
+    interpretation: &Interpretation,
+) -> Result<bool, StoreError> {
+    let mut table = write.open_table(table)?;
+    let mut refusal = None;
+    let mut changed = false;
+    for row in table.extract_if(|(encoded, _), _| match obsolete(encoded, interpretation) {
+        Ok(remove) => remove,
+        Err(error) => {
+            refusal = Some(error);
+            false
+        }
+    })? {
+        let _ = row?;
+        changed = true;
+    }
+    match refusal {
+        Some(error) => Err(error),
+        None => Ok(changed),
     }
 }
 

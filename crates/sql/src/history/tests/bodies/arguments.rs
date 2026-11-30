@@ -1,7 +1,7 @@
 use crate::arguments;
 use crate::history::tests;
 use crate::history::tests::{bodies, closed};
-use arrow::array::AsArray as _;
+use arrow::array::{Array as _, AsArray as _};
 use datafusion::common::ScalarValue;
 use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::v15;
@@ -98,6 +98,13 @@ async fn query_arguments_reencode_exactly() {
             bytes.extend(bodies::Call::Ledger(bodies::Ledger::Empty).encode());
             OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
         };
+        let (_genesis_directory, genesis, _, _, _) = tests::runtimes::setup(
+            &[state.clone()],
+            serde_json::json!({}),
+            serde_json::json!({}),
+            0,
+        );
+        let mut index_session = tests::session(&genesis, 64 << 20).await;
         let (_directory, store, _, _document) = closed(
             vec![state.clone(), state.clone(), state],
             [Vec::new(), vec![body(3), body(5)], Vec::new()],
@@ -139,12 +146,15 @@ async fn query_arguments_reencode_exactly() {
             for row in 0..2 {
                 let parameter = ScalarValue::try_from_array(value, row).unwrap();
                 let query = format!(
-                    "SELECT value FROM index('{path}', {}, 4093, 4093)",
+                    "SELECT key FROM index('{path}', {}, 0, 0)",
                     tests::constant(&parameter)
                 );
-                let result = tests::rows(&mut session, &query).await;
+                let result = tests::rows(&mut index_session, &query).await;
                 assert_eq!(result.num_rows(), 1, "index");
-                assert_eq!(result.column(0).as_binary::<i32>().value(0), encoded([3, 5][row]));
+                assert_eq!(
+                    result.column(0).as_binary_view().value(0),
+                    [prefix.clone(), encoded([3, 5][row])].concat()
+                );
                 let field = &index_types.columns()[0].1;
                 let array = arguments::array(&parameter, field).unwrap();
                 let bytes = shukuzo_core::encode::rows(&index_types, 0, array.as_ref())
@@ -154,4 +164,65 @@ async fn query_arguments_reencode_exactly() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
+    use datafusion::dataframe::DataFrame;
+
+    let metadata = bodies::metadata(
+        meta_type::<MultiAddress<sp_core::crypto::AccountId32, u32>>(),
+        vec![v15::StorageEntryMetadata {
+            name: "Bytes",
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key: meta_type::<[u8; 32]>(),
+                value: meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        }],
+    );
+    let key = [encode_storage_key_prefix("Storage", "Bytes").as_slice(), &[7; 32]].concat();
+    let state = BTreeMap::from([
+        (CODE.to_vec(), metadata_code(1, 1, metadata.into())),
+        (key, 23_u32.encode()),
+    ]);
+    let (_directory, store, _, _) = closed(
+        vec![state.clone(), state.clone(), state],
+        [Vec::new(), Vec::new(), Vec::new()],
+        None,
+        true,
+        &[],
+        &[],
+    );
+    let session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT value FROM Ledger.Bytes WHERE key_0 = $1";
+    for (key, expected) in [
+        (ScalarValue::Binary(Some(vec![7; 32])), 1),
+        (ScalarValue::LargeBinary(Some(vec![7; 32])), 1),
+        (ScalarValue::FixedSizeBinary(32, Some(vec![7; 32])), 1),
+        (ScalarValue::Binary(Some(vec![7; 31])), 0),
+        (ScalarValue::Null, 0),
+    ] {
+        let written = if matches!(key, ScalarValue::LargeBinary(_)) {
+            "SELECT value FROM Ledger.Bytes WHERE key_0 = CAST($1 AS BYTEA)"
+        } else {
+            sql
+        };
+        let (plan, _) = session.prepare(written, vec![key].into(), false).await.unwrap();
+        let data = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
+        assert_eq!(data.iter().map(|batch| batch.num_rows()).sum::<usize>(), expected);
+        for batch in data.iter().filter(|batch| batch.num_rows() != 0) {
+            let value = batch.column(0).as_primitive::<arrow::datatypes::UInt32Type>();
+            assert_eq!(value.null_count(), 0);
+            assert_eq!(value.value(0), 23);
+        }
+    }
+    let text = session
+        .prepare(sql, vec![ScalarValue::Utf8(Some(String::from("text")))].into(), false)
+        .await;
+    let error = text.err().expect("a text value does not bind a binary key");
+    assert!(error.to_string().contains("argument"), "{error}");
 }

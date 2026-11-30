@@ -1,7 +1,8 @@
 use crate::history::tests;
 use crate::history::tests::point_read;
 use crate::table;
-use arrow::array::{ArrayRef, RecordBatch, UInt32Array};
+use arrow::array::{ArrayRef, AsArray as _, RecordBatch, UInt32Array};
+use arrow::datatypes::{Int64Type, UInt32Type};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use datafusion::catalog::MemTable;
@@ -9,7 +10,15 @@ use datafusion::common::ParamValues;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::execution::TaskContext;
 use datafusion::execution::context::SessionConfig;
+use frame_metadata::v14::{StorageEntryType, StorageHasher};
 use futures::StreamExt as _;
+use parity_scale_codec::Encode as _;
+use scale_info::{MetaType, meta_type};
+use shukuzo_store::Store;
+use shukuzo_test_support::runtime::{metadata_code, storage_metadata};
+use shukuzo_test_utils::directory::Scratch;
+use sp_storage::well_known_keys::CODE;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 async fn finished(observations: &table::tests::Observations) {
@@ -25,7 +34,7 @@ async fn finished(observations: &table::tests::Observations) {
 }
 
 fn unread(statements: &[&str]) {
-    let (_directory, store, _, _) = tests::store(64, None);
+    let (_directory, store) = tests::genesis_store(64);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
         .enable_all()
@@ -72,7 +81,7 @@ fn unread_blocks_and_runtimes_start_no_producers() {
 
 #[test]
 fn unread_storage_diff_starts_no_producer() {
-    unread(&["SELECT * FROM storage_diff(4093, 4095) LIMIT 1"]);
+    unread(&["SELECT * FROM storage_diff(0, 2) LIMIT 1"]);
 }
 
 #[test]
@@ -85,9 +94,9 @@ fn history_batches_leave_the_next_native_row_unread() {
         .unwrap();
     runtime.block_on(async {
         for sql in [
-            "SELECT * FROM \"Measure\".\"Map\"",
-            "SELECT * FROM \"Measure\".\"Map_history\"",
-            "SELECT * FROM entry_at('\"Measure\".\"Map\"', 4094)",
+            "SELECT key_0, value FROM \"Measure\".\"Map\"",
+            "SELECT * FROM table_changes('Measure.Map', 4094, 4095)",
+            "SELECT key_0, value FROM \"Measure\".\"Map\" VERSION AS OF 4094",
         ] {
             let mut session = tests::session(&store, 64 << 20).await;
             let observations = Arc::new(table::tests::Observations::default());
@@ -114,7 +123,7 @@ fn history_batches_leave_the_next_native_row_unread() {
             assert_eq!(observations.rows.load(Ordering::SeqCst), 1, "{sql}");
             assert_eq!(tests::metric(&plan, "rows_read").iter().sum::<usize>(), native, "{sql}");
             assert!(native > 0, "{sql}");
-            if !sql.contains("_history") {
+            if !sql.contains("table_changes") {
                 assert_eq!(native, 1, "{sql}");
             }
         }
@@ -155,7 +164,7 @@ fn a_paused_stream_starts_no_next_batch() {
 
 #[tokio::test]
 async fn state_limit_one_bounds_native_and_output_rows() {
-    let (_directory, store, _, _) = tests::store(64, None);
+    let (_directory, store) = tests::genesis_store(64);
     let mut session = tests::session(&store, 64 << 20).await;
     let full = tests::rows(&mut session, "SELECT * FROM state").await;
     let context = tests::context(&session);
@@ -187,7 +196,7 @@ async fn state_limit_one_bounds_native_and_output_rows() {
 async fn head_limit_one_reads_one_native_row() {
     let (_directory, store) = point_read::stored(64);
     let mut session = tests::session(&store, 64 << 20).await;
-    let full = tests::rows(&mut session, "SELECT * FROM \"Measure\".\"Map\"").await;
+    let full = tests::rows(&mut session, "SELECT key_0, value FROM \"Measure\".\"Map\"").await;
     let context = tests::context(&session);
     let _ = context
         .register_table(
@@ -200,7 +209,7 @@ async fn head_limit_one_reads_one_native_row() {
     *session.state_mut().config_mut() =
         session.state().config().clone().with_extension(Arc::clone(&observations));
     let (plan, mut stream) =
-        tests::executed(&session, "SELECT * FROM \"Measure\".\"Map\" LIMIT 1").await;
+        tests::executed(&session, "SELECT key_0, value FROM \"Measure\".\"Map\" LIMIT 1").await;
     let batch = stream.next().await.unwrap().unwrap();
     drop(stream);
     finished(&observations).await;
@@ -211,6 +220,169 @@ async fn head_limit_one_reads_one_native_row() {
     );
     assert_eq!(observations.rows.load(Ordering::SeqCst), 1);
     assert_eq!(tests::metric(&plan, "rows_read").iter().sum::<usize>(), 1);
+}
+
+fn closed_history(
+    value: &MetaType,
+    values: impl IntoIterator<Item = Vec<u8>>,
+) -> (Scratch, Arc<Store>) {
+    let metadata = storage_metadata(
+        ("Measure", 7),
+        "Measure",
+        "Writes",
+        StorageEntryType::Map {
+            hashers: vec![StorageHasher::Identity],
+            key: meta_type::<u32>(),
+            value: *value,
+        },
+    );
+    let first = BTreeMap::from([(Vec::from(CODE), metadata_code(1, 1, metadata))]);
+    let mut written = first.clone();
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Writes");
+    for (number, bytes) in values.into_iter().enumerate() {
+        let key = u32::try_from(number).unwrap().encode();
+        let _ = written.insert([prefix.as_slice(), key.as_slice()].concat(), bytes);
+    }
+    let (directory, store, _, _) = tests::closed(
+        vec![first, written.clone(), written],
+        [Vec::new(), Vec::new(), Vec::new()],
+        None,
+        false,
+        &[],
+        &[],
+    );
+    (directory, store)
+}
+
+#[tokio::test]
+async fn limited_closed_history_preserves_native_admission() {
+    let (_directory, store) =
+        closed_history(&meta_type::<u32>(), (0..64_u32).map(|id| id.encode()));
+    let session = tests::session(&store, 2 << 20).await;
+    let (plan, mut stream) = tests::executed(
+        &session,
+        "SELECT value FROM table_changes('Measure.Writes', 4094, 4095) LIMIT 1",
+    )
+    .await;
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(first.column(0).as_primitive::<UInt32Type>().values(), &[0]);
+    assert!(stream.next().await.is_none());
+    assert_eq!(tests::metric(&plan, "rows_read").iter().sum::<usize>(), 1);
+}
+
+#[tokio::test]
+async fn closed_history_admits_a_large_row_only_within_the_pool() {
+    let bytes = vec![37_u8; 9 << 20];
+    let (_directory, store) = closed_history(&meta_type::<Vec<u8>>(), [bytes.encode()]);
+    let sql = "SELECT value FROM table_changes('Measure.Writes', 4094, 4095)";
+    let admitted = tests::session(&store, 128 << 20).await;
+    let (_, mut first) = tests::executed(&admitted, sql).await;
+    let batch = first.next().await.unwrap().unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(batch.column(0).as_binary_view().value(0), bytes);
+    assert!(first.next().await.is_none());
+
+    let refused = tests::session(&store, 2 << 20).await;
+    let (_, mut second) = tests::executed(&refused, sql).await;
+    let error = second.next().await.unwrap().unwrap_err();
+    let message = shukuzo_core::error::report(&error);
+    assert!(message.contains("memory") || message.contains("allocate"), "{message}");
+}
+
+#[tokio::test]
+async fn closed_history_delivers_batches_and_refunds_a_paused_scan() {
+    let (_directory, store) =
+        closed_history(&meta_type::<u32>(), (0..64_u32).map(|id| id.encode()));
+    let mut session = tests::session(&store, 64 << 20).await;
+    let observations = Arc::new(table::tests::Observations::default());
+    *session.state_mut().config_mut() = session
+        .state()
+        .config()
+        .clone()
+        .with_batch_size(4)
+        .with_extension(Arc::clone(&observations));
+    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
+    let initial = pool.reserved();
+    let (plan, mut stream) =
+        tests::executed(&session, "SELECT value FROM table_changes('Measure.Writes', 4094, 4095)")
+            .await;
+    let batch = stream.next().await.unwrap().unwrap();
+    assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[0, 1, 2, 3]);
+    let reads = tests::metric(&plan, "rows_read").iter().sum::<usize>();
+    assert!(reads > batch.num_rows(), "a native delivery leaves charged rows pending");
+    drop(batch);
+    drop(stream);
+    finished(&observations).await;
+    assert_eq!(tests::metric(&plan, "rows_read").iter().sum::<usize>(), reads);
+    drop(plan);
+    assert_eq!(pool.reserved(), initial);
+}
+
+#[tokio::test]
+async fn changes_count_genesis_lists_and_deletes_once() {
+    let metadata = storage_metadata(
+        ("Measure", 7),
+        "Measure",
+        "Lists",
+        StorageEntryType::Map {
+            hashers: vec![StorageHasher::Identity],
+            key: meta_type::<u32>(),
+            value: meta_type::<Vec<u32>>(),
+        },
+    );
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Lists");
+    let key = |id: u32| [prefix.as_slice(), &id.encode()].concat();
+    let genesis = BTreeMap::from([
+        (Vec::from(CODE), metadata_code(1, 1, metadata)),
+        (key(0), Vec::<u32>::new().encode()),
+        (key(1), vec![4_u32, 5].encode()),
+    ]);
+    let mut changed = genesis.clone();
+    let _ = changed.remove(&key(1));
+    let _ = changed.insert(key(2), vec![6_u32].encode());
+    let states = [genesis, changed.clone(), changed];
+    let (_directory, store, headers, mut authority, _) =
+        tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    for closed in [false, true] {
+        if closed {
+            while tests::close(&store).is_some() {}
+        }
+        let mut session = tests::session(&store, 16 << 20).await;
+        let cases: [(u32, u32, &str, i64, i64); 5] = [
+            (0, 2, "", 4, 3),
+            (0, 0, "", 2, 2),
+            (1, 1, "", 2, 1),
+            (0, 2, "WHERE key_0 = 1", 2, 1),
+            (0, 2, "WHERE block = 1 AND key_0 = 1", 1, 0),
+        ];
+        for (first, last, predicate, count, present) in cases {
+            let sql = format!(
+                "SELECT COUNT(*), COUNT(value) FROM table_changes('Measure.Lists', {first}, {last}) {predicate}"
+            );
+            let rows = tests::rows(&mut session, &sql).await;
+            assert_eq!(rows.column(0).as_primitive::<Int64Type>().value(0), count, "{sql}");
+            assert_eq!(rows.column(1).as_primitive::<Int64Type>().value(0), present, "{sql}");
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM table_changes('Measure.Lists', {first}, {last}) {predicate}"
+            );
+            let counted = tests::rows(&mut session, &count_sql).await;
+            assert_eq!(
+                counted.column(0).as_primitive::<Int64Type>().value(0),
+                count,
+                "{count_sql}"
+            );
+        }
+        let rows = tests::rows(
+            &mut session,
+            "SELECT value FROM table_changes('Measure.Lists', 0, 2) WHERE key_0 = 0",
+        )
+        .await;
+        let values = rows.column(0).as_list::<i32>();
+        assert_eq!(rows.num_rows(), 1);
+        assert!(arrow::array::Array::is_valid(values, 0));
+        assert_eq!(values.value_length(0), 0_i32);
+    }
 }
 
 #[tokio::test]

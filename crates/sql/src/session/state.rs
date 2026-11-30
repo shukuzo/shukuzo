@@ -49,6 +49,9 @@ impl Reuse {
             return;
         }
         drop(state.deregister_udf("variant"));
+        for name in super::series::NAMES {
+            drop(state.deregister_udf(name));
+        }
         let pool = &state.runtime_env().memory_pool;
         if Arc::strong_count(pool) != 1 || Arc::weak_count(pool) != 0 || pool.reserved() != 0 {
             return;

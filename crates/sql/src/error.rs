@@ -19,14 +19,25 @@ pub(crate) enum SqlError {
     InvalidRange,
     /// Call inputs do not select a schema; the inner error says why.
     InvalidSchema(SchemaError),
-    /// The timestamp at `block` is not an integer Unix millisecond timestamp representable in
-    /// microseconds.
+    /// The timestamp at `block` is not an integer Unix millisecond timestamp.
     InvalidTimestamp {
         /// The block whose timestamp is rejected.
         block: u32,
     },
     /// The timestamp's SCALE bytes do not decode.
-    MalformedTimestamp(parity_scale_codec::Error),
+    MalformedTimestamp {
+        /// The block whose timestamp is rejected.
+        block: u32,
+        /// The SCALE decoder's failure.
+        error: parity_scale_codec::Error,
+    },
+    /// The executing runtime's timestamp declaration could not be read.
+    TimestampSource {
+        /// The first block whose declaration could not be read.
+        block: u32,
+        /// The metadata reader's failure.
+        error: Box<StoreError>,
+    },
     /// The requested history lies past the imported head `head`.
     MissingHistory {
         /// The imported head.
@@ -69,7 +80,8 @@ impl SqlError {
             Self::InvalidArrays(source) => core_kind(source.kind()),
             Self::InvalidRange
             | Self::InvalidTimestamp { block: _ }
-            | Self::MalformedTimestamp(_) => ErrorKind::Source,
+            | Self::MalformedTimestamp { block: _, error: _ } => ErrorKind::Source,
+            Self::TimestampSource { block: _, error } => error.kind(),
             Self::InvalidSchema(source) => core_kind(source.kind()),
             Self::MissingHistory { head: _ } => ErrorKind::Unavailable,
             Self::PinBlock(source) => {
@@ -94,9 +106,14 @@ impl fmt::Display for SqlError {
             Self::InvalidSchema(_) => f.write_str("call inputs do not select a schema"),
             Self::InvalidTimestamp { block } => write!(
                 f,
-                "timestamp at block {block}: value is not an integer Unix millisecond timestamp representable in microseconds"
+                "timestamp at block {block}: value is not an integer Unix millisecond timestamp representable as Int64"
             ),
-            Self::MalformedTimestamp(_) => f.write_str("timestamp does not decode"),
+            Self::MalformedTimestamp { block, error: _ } => {
+                write!(f, "timestamp at block {block} does not decode")
+            }
+            Self::TimestampSource { block, error: _ } => {
+                write!(f, "timestamp declaration at block {block} could not be read")
+            }
             Self::MissingHistory { head } => {
                 write!(f, "requested history exceeds imported head {head}")
             }
@@ -117,7 +134,8 @@ impl error::Error for SqlError {
             Self::BuildBatch(source) => Some(source),
             Self::InvalidArrays(source) => Some(source),
             Self::InvalidSchema(source) => Some(source),
-            Self::MalformedTimestamp(source) => Some(source),
+            Self::MalformedTimestamp { block: _, error } => Some(error),
+            Self::TimestampSource { block: _, error } => Some(error.as_ref()),
             Self::PinBlock(source) => Some(source.as_ref()),
             Self::Read(source) => Some(source),
             Self::Reserve(source) => Some(source.as_ref()),
@@ -135,12 +153,6 @@ impl error::Error for SqlError {
 impl From<arrow::error::ArrowError> for SqlError {
     fn from(source: arrow::error::ArrowError) -> Self {
         Self::BuildBatch(source)
-    }
-}
-
-impl From<parity_scale_codec::Error> for SqlError {
-    fn from(source: parity_scale_codec::Error) -> Self {
-        Self::MalformedTimestamp(source)
     }
 }
 

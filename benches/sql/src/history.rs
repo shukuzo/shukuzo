@@ -1,9 +1,6 @@
-//! Typed scalar history, event positions and counts beside native cursors and schema decoding
-//! or counting. Event positions include one null index for an empty vector or deletion, as
-//! COUNT(*) includes those markers. Event payload decoding is outside this projection. The
-//! same recorded changes, metadata-compatible projected fields and finalized head are kept
-//! across closing. Importing, schema preparation and a one-worker Tokio runtime are shared;
-//! each operation captures sources, reads and constructs its output under a fresh 64 MiB pool.
+//! Storage changes beside native cursors and schema decoding or counting.
+//! The same committed writes and finalized head are kept across closing.
+//! Each operation captures sources, reads and constructs output under its own pool.
 use crate::{memory, query, slice, small};
 
 use arrow::array::{ArrayRef, Int64Array, UInt32Array};
@@ -13,7 +10,7 @@ use arrow::record_batch::RecordBatch;
 use core::ops::RangeInclusive;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use frame_decode::storage::encode_storage_key_prefix;
-use parity_scale_codec::{Compact, Decode as _, DecodeAll as _};
+use parity_scale_codec::DecodeAll as _;
 use shukuzo_core::merkle::Entry;
 use shukuzo_sql::session::Head;
 use shukuzo_store::finality::Finalized;
@@ -47,31 +44,18 @@ fn recorded(prefix: &[u8], blocks: &RangeInclusive<u32>) -> Vec<(u32, Option<Vec
 }
 
 fn expected(rows: &[(u32, Option<Vec<u8>>)], fields: SchemaRef, sequence: bool) -> RecordBatch {
-    let mut blocks = Vec::new();
-    let mut values = Vec::new();
-    for (block, value) in rows {
-        if sequence {
-            let count = match value {
-                Some(bytes) => Compact::<u32>::decode(&mut bytes.as_slice()).unwrap().0,
-                None => {
-                    blocks.push(*block);
-                    values.push(None);
-                    continue;
-                }
-            };
-            for index in 0..count.max(1) {
-                blocks.push(*block);
-                values.push(if count != 0 { Some(index) } else { None });
-            }
-        } else {
-            blocks.push(*block);
-            values
-                .push(value.as_ref().map(|bytes| u32::decode_all(&mut bytes.as_slice()).unwrap()));
-        }
+    let blocks: ArrayRef =
+        Arc::new(UInt32Array::from_iter_values(rows.iter().map(|(block, _)| *block)));
+    let mut columns = vec![blocks];
+    if !sequence {
+        let values = rows
+            .iter()
+            .map(|(_, value)| {
+                value.as_ref().map(|bytes| u32::decode_all(&mut bytes.as_slice()).unwrap())
+            })
+            .collect::<UInt32Array>();
+        columns.push(Arc::new(values));
     }
-    let blocks: ArrayRef = Arc::new(UInt32Array::from(blocks));
-    let values: ArrayRef = Arc::new(UInt32Array::from(values));
-    let columns = if sequence { vec![values, blocks] } else { vec![blocks, values] };
     RecordBatch::try_new(fields, columns).unwrap()
 }
 
@@ -184,7 +168,7 @@ fn direct(
                     .unwrap()
                     .map(Result::unwrap),
             ),
-            None => total += typed.count_native_rows(&rows).unwrap(),
+            None => total += Storage::count_native_rows(&rows).unwrap(),
         }
     }
     if columns.is_none() {
@@ -209,7 +193,7 @@ pub(crate) fn run() {
     let answer = |sql: &str| query::answer(&runtime, &owner, &head, sql);
     let mut declarations = Vec::new();
     for (name, sequence, names) in
-        [("Number", false, ["block", "value"]), ("Events", true, ["index", "block"])]
+        [("Number", false, &["block", "value"][..]), ("Events", true, &["block"][..])]
     {
         let prefix = encode_storage_key_prefix("System", name);
         let entry = Entry::Main(Entry::of(&prefix).into_owned());
@@ -242,13 +226,16 @@ pub(crate) fn run() {
                 let reference =
                     expected(&recorded(prefix, &blocks_range), Arc::clone(fields), *sequence);
                 assert!(reference.num_rows() > 0);
-                let selection = if *sequence { "index, block" } else { "block, value" };
-                let order = if *sequence { "block, index NULLS FIRST" } else { "block" };
+                println!(
+                    "System.{name} {blocks} blocks {place} yielded {} rows",
+                    reference.num_rows()
+                );
+                let selection = if *sequence { "block" } else { "block, value" };
                 for count_only in [false, true] {
                     let sql = format!(
-                        "SELECT {} FROM \"System\".\"{name}_history\" WHERE block BETWEEN {from} AND {end}{}",
+                        "SELECT {} FROM table_changes('System.{name}', {from}, {end}){}",
                         if count_only { "COUNT(*) AS count" } else { selection },
-                        if count_only { String::new() } else { format!(" ORDER BY {order}") },
+                        if count_only { String::new() } else { String::from(" ORDER BY block") },
                     );
                     let selected = if !count_only { Some(Arc::clone(columns)) } else { None };
                     let native = || {

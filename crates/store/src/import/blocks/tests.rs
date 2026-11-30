@@ -365,6 +365,62 @@ fn timestamps_keep_canonical_parent_values_and_apply_suffix_deltas() {
 }
 
 #[test]
+fn kept_timestamps_fit_without_materializing_unrelated_merkle_rows() {
+    let key = H256::repeat_byte(0x17);
+    let (_directory, store, head) = setup(Some(key), 4);
+    let mut publication = store.core().facts();
+    publication.drained = 4;
+    publication.complete = Some(1);
+    store.core().install(store.core().opened(publication).unwrap());
+
+    let leaf = |node_key: &[u8], depth, value: u64| {
+        let partial = NibbleSlice::new_offset(node_key, depth);
+        sp_trie::NodeCodec::<BlakeTwo256>::leaf_node(
+            partial.right_iter(),
+            partial.len(),
+            Value::Inline(&value.encode()),
+        )
+    };
+    let row = |row_key: &[u8], block, node: Option<&[u8]>| {
+        crate::file::raw::storage(
+            row_key,
+            block,
+            node.map(StorageBytes::inline),
+            crate::file::READ_BYTES,
+        )
+        .unwrap()
+    };
+    let mut rows = Vec::new();
+    for number in 0..8192_u16 {
+        let mut unrelated = [0x16; 32];
+        let [high, low] = number.to_be_bytes();
+        unrelated[1] = high;
+        unrelated[2] = low;
+        rows.push(row(&unrelated, 1, Some(&leaf(&unrelated, 6, u64::from(number)))));
+    }
+    rows.push(row(key.as_bytes(), 1, Some(&leaf(key.as_bytes(), 2, 10))));
+    rows.push(row(key.as_bytes(), 3, Some(&leaf(key.as_bytes(), 64, 20))));
+    rows.push(row(&[0x20; 32], 1, Some(&leaf(&[0x20; 32], 1, 30))));
+    crate::close::tests::snapshot(
+        &store,
+        crate::file::Kind::Chain(crate::file::Chain::Merkle),
+        crate::file::Range::Changes(2..=4),
+        rows,
+    );
+
+    let budget = Arc::new(Budget::new(4 << 20).unwrap());
+    let captured = store.blocks(&head, 2..=3, Some(&budget)).unwrap();
+    let mut charge = budget.charge(0).unwrap();
+    assert_eq!(
+        captured.timestamps(2..=3, &mut charge).unwrap(),
+        vec![
+            (2..=2, Some(StorageBytes::inline(10_u64.encode()))),
+            (3..=3, Some(StorageBytes::inline(20_u64.encode()))),
+        ]
+    );
+}
+
+#[test]
 fn body_batches_stop_before_the_following_open_body() {
     let directory = scratch();
     let store = crate::close::tests::open(directory.path(), &[spec::small_genesis()]);

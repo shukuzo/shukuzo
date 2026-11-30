@@ -506,6 +506,7 @@ impl Snapshot {
 
 pub(crate) struct RunBuilder {
     runs: Vec<Run>,
+    refusal: Option<StoreError>,
     directory: tempfile::TempDir,
     charge: Charge,
     lease: Arc<crate::store::Lease>,
@@ -537,6 +538,7 @@ impl RunBuilder {
         let charge = crate::import::charge(budget, 0)?;
         Ok(Self {
             runs: Vec::new(),
+            refusal: None,
             directory,
             charge,
             lease,
@@ -547,7 +549,24 @@ impl RunBuilder {
         })
     }
 
+    pub(crate) const fn point(&self) -> u32 {
+        self.point
+    }
+
+    pub(crate) fn refuse(&mut self, error: StoreError) {
+        if self.refusal.is_none() {
+            self.refusal = Some(error);
+        }
+    }
+
+    pub(crate) const fn refused(&self) -> bool {
+        self.refusal.is_some()
+    }
+
     pub(crate) fn finish(mut self) -> Result<Runs, StoreError> {
+        if let Some(error) = self.refusal.take() {
+            return Err(error);
+        }
         let budget = self.charge.budget().cloned();
         let runs = finish_runs(
             self.runs,
@@ -573,6 +592,9 @@ impl RunBuilder {
     }
 
     pub(crate) fn insert_rows(&mut self, rows: &[crate::file::Row]) -> Result<(), StoreError> {
+        if self.refused() {
+            return Ok(());
+        }
         self.insert_terms(rows.len(), rows.iter().map(row_term))
     }
 

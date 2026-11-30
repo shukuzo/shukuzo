@@ -172,6 +172,11 @@ impl Table {
         Some((field, &account.path))
     }
 
+    /// The account's exact portable type, when the address declares one.
+    pub fn account_type(&self) -> Option<u32> {
+        self.account.as_ref().map(|account| account.id)
+    }
+
     /// Whether rows of both tables share one Arrow mapping and envelope.
     pub fn compatible(&self, other: &Self) -> bool {
         let same_account = self.account.as_ref().map(|account| &account.fields)
@@ -534,11 +539,48 @@ impl Table {
         admit: &mut Charge,
     ) -> Result<Option<&'encoded [u8]>, ExtrinsicError> {
         let mut input = crate::extrinsic::payload(encoded)?;
-        let (Preamble::Signed(..), Some(declared)) =
-            (Preamble::<(), (), ()>::decode(&mut input)?, &self.account)
-        else {
+        if !matches!(Preamble::<(), (), ()>::decode(&mut input)?, Preamble::Signed(..)) {
             return Ok(None);
-        };
+        }
+        self.account_bytes::<false>(input, admit)
+    }
+
+    /// Resolves the declared account of a signed extrinsic, refusing an address that names none.
+    /// An envelope carrying no address has no signed account.
+    pub fn strict_signed_account<'encoded>(
+        &self,
+        encoded: &'encoded [u8],
+        admit: &mut Charge,
+    ) -> Result<Option<&'encoded [u8]>, ExtrinsicError> {
+        let mut input = crate::extrinsic::payload(encoded)?;
+        match Preamble::<(), (), ()>::decode(&mut input)? {
+            Preamble::Bare(_) => Ok(None),
+            Preamble::General(version, ()) => {
+                if !self.general || !self.extensions.contains_key(&version) {
+                    return Err(ExtrinsicError::UnknownVersion { version });
+                }
+                Ok(None)
+            }
+            Preamble::Signed(..) => {
+                if !self.extensions.contains_key(&0) {
+                    return Err(ExtrinsicError::UnknownVersion { version: 0 });
+                }
+                if let Some(account) = self.account_bytes::<true>(input, admit)? {
+                    return Ok(Some(account));
+                }
+                let program = self.programs.first().expect("the first root is the address");
+                program.pass_checked(&mut input, admit)?;
+                Err(ExtrinsicError::UnsupportedSignedAddress)
+            }
+        }
+    }
+
+    fn account_bytes<'encoded, const CHECKED: bool>(
+        &self,
+        mut input: &'encoded [u8],
+        admit: &mut Charge,
+    ) -> Result<Option<&'encoded [u8]>, ExtrinsicError> {
+        let Some(declared) = &self.account else { return Ok(None) };
         let width = match &declared.encoding {
             Encoding::Fixed(width) => Some(*width),
             Encoding::Walked(_) => None,
@@ -552,7 +594,11 @@ impl Table {
                 }
                 Encoding::Walked(program) => {
                     let start = input;
-                    program.pass(&mut input, admit)?;
+                    if CHECKED {
+                        program.pass_checked(&mut input, admit)?;
+                    } else {
+                        program.pass(&mut input, admit)?;
+                    }
                     // reason: the pass consumed a prefix of the account's input.
                     start.get(..start.len() - input.len())
                 }

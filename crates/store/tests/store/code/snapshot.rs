@@ -150,7 +150,7 @@ fn snapshot_counts_logical_writes() {
                         .iter()
                         .map(arrow::array::RecordBatch::num_rows)
                         .sum::<usize>(),
-                    12
+                    4
                 );
                 // reason: the bootstrap state's `:code` types the snapshot at 28 as it types the
                 // changes from 28, so no schema starts within the file range.

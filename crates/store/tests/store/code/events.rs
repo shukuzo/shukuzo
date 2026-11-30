@@ -7,7 +7,7 @@ use arrow::array::AsArray as _;
 use arrow::datatypes::{DataType, Field};
 use frame_decode::storage::{StorageTypeInfo as _, encode_storage_key_prefix};
 use frame_metadata::RuntimeMetadata;
-use parity_scale_codec::{Compact, Encode as _};
+use parity_scale_codec::Encode as _;
 use serde_json::json;
 use shukuzo_core::encode;
 use shukuzo_core::merkle::Entry;
@@ -27,19 +27,19 @@ fn events_are_the_system_changes() {
     };
     let key = encode_storage_key_prefix("System", "Events");
     let info = portable.storage_info("System", "Events").unwrap();
-    let SelectedStorage { schema, hashers, sequence } =
+    let SelectedStorage { schema, hashers } =
         Schema::new(Arc::clone(metadata.original()), &metadata.identity(), &[])
             .unwrap()
             .storage(&info)
             .unwrap();
     assert_eq!(hashers, []);
-    assert_eq!(sequence, Some(0));
-    let field = Arc::new(schema.columns()[0].1.as_ref().clone().with_nullable(true));
+    let mut field = schema.columns()[0].1.as_ref().clone().with_nullable(true);
+    let _ = field.metadata_mut().insert(String::from("modifier"), String::from("Default"));
+    let _ = field.metadata_mut().insert(String::from("default"), String::from("0x00"));
     let fields = Arc::new(arrow::datatypes::Schema::new(vec![
-        Arc::new(Field::new("index", DataType::UInt32, true)),
         Arc::new(Field::new("block", DataType::UInt32, false)),
         Arc::new(Field::new("hashed", DataType::Boolean, true)),
-        field,
+        Arc::new(field),
     ]));
     // reason: one recorded block shows the receive path; the SQL test
     // `kept_events_and_extrinsics_reencode_from_sql` and core's decode tests re-encode all three.
@@ -102,18 +102,13 @@ fn events_are_the_system_changes() {
         let rows = crate::code::typed_batches(&source, &imported).unwrap();
         assert_eq!(rows[0].schema().fields(), fields.fields());
         assert_eq!(rows.len(), 1);
-        let indices = rows[0].column(0).as_primitive::<arrow::datatypes::UInt32Type>();
-        let encode = encode::rows(&schema, 0, rows[0].column(3).as_ref()).unwrap();
-        // The vector index identifies each event independently of the decoder batch order.
-        let mut events: Vec<_> = (0..rows[0].num_rows())
-            .map(|row| (indices.value(row), encode.row(row).unwrap()))
-            .collect();
-        events.sort();
-        let mut actual = Compact(events.len() as u32).encode();
-        for (_, event) in events {
-            actual.extend(event);
-        }
-        assert_eq!(actual, bytes, "{number}");
+        assert_eq!(rows[0].num_rows(), 1);
+        assert_eq!(
+            rows[0].column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(0),
+            block
+        );
+        let encode = encode::rows(&schema, 0, rows[0].column(2).as_ref()).unwrap();
+        assert_eq!(encode.row(0).unwrap(), bytes, "{number}");
     }
 }
 

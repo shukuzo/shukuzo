@@ -1,6 +1,13 @@
 mod admission;
+mod block_times;
+mod catalogue;
+mod read_view;
+pub(crate) mod tree;
 pub use admission::Admission;
 pub(crate) use admission::Roots;
+pub use block_times::BlockTimeOrder;
+pub(crate) use catalogue::Catalogue;
+pub use read_view::{BlockTimes, ReadView};
 pub(crate) mod counts;
 pub(crate) mod drain;
 pub(crate) mod view;
@@ -23,7 +30,6 @@ use redb::{
     ReadableTable, ReadableTableMetadata as _, Table, TableDefinition, TableHandle as _,
     WriteTransaction,
 };
-use rpds::RedBlackTreeMapSync;
 use rustix::fs::OFlags;
 use schnellru::{ByLength, LruMap};
 use shukuzo_core::block::Header;
@@ -41,6 +47,7 @@ use crate::code::history::{Family as _, HeapPages};
 use crate::file::{Kind, Record};
 use crate::finality::{AuthoritySet, Finalized};
 use crate::import::Changes;
+use crate::import::index::identity::Interpretation;
 use crate::metrics::Metrics;
 use crate::nodes::SharedCache;
 use crate::pruning::Pruning;
@@ -286,9 +293,6 @@ type ChangesEntry<'guard> = Result<
 
 pub(crate) type IndexedRanges = Vec<(u32, RangeInclusive<u32>, Arc<crate::state::Lineage>)>;
 
-/// Each kept file's row by kind and first block.
-pub(crate) type Catalogue = RedBlackTreeMapSync<(Kind, u32), pin::Kept>;
-
 /// Which native rows a reader is allowed to use.
 #[derive(Clone, Copy)]
 pub(crate) enum FileAccess {
@@ -334,26 +338,32 @@ impl<'published> FileCatalogue<'published> {
     }
 
     /// The latest visible snapshot at or below the requested point.
+    pub(crate) fn first_visible<R: core::ops::RangeBounds<(Kind, u32)> + Clone>(
+        &self,
+        bounds: R,
+    ) -> Option<(&(Kind, u32), &pin::Kept)> {
+        if self.retired.is_some() {
+            self.rows.first_public(bounds)
+        } else {
+            self.rows.nearest(&bounds, import::Direction::Forward)
+        }
+    }
+
     pub(crate) fn latest(
         &self,
         entry: &Entry,
         point: u32,
-    ) -> Result<Option<import::history::point::Catalogued<'published>>, StoreError> {
+    ) -> Option<import::history::point::Catalogued<'published>> {
         let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
-        let mut candidates = self.rows.range((kind.clone(), 0)..=(kind, point));
-        while let Some((key, held)) = candidates.next_back() {
-            if self.permits(key, held)? {
-                return Ok(Some(import::history::point::Catalogued { key, held }));
-            }
-        }
-        Ok(None)
+        let keys = (kind.clone(), 0)..=(kind, point);
+        let latest = if self.retired.is_some() {
+            self.rows.last_public(keys)
+        } else {
+            self.rows.nearest(&keys, import::Direction::Reverse)
+        };
+        latest.map(|(key, held)| import::history::point::Catalogued { key, held })
     }
 }
-
-/// The catalogue's changes files by file range and entry: each entry's files starting in the
-/// range, oldest first.
-pub(crate) type Ranges =
-    RedBlackTreeMapSync<u32, RedBlackTreeMapSync<Entry, Vec<Arc<pin::RangeFile>>>>;
 
 /// The finalized block's merkle values with the block and root they were checked against.
 pub(crate) struct Reconstructed {
@@ -373,9 +383,6 @@ pub(crate) struct Published {
     /// The [`APPENDED`] count of this commit: the proofs this publication's reads select.
     pub appended: u32,
     pub catalogue: Catalogue,
-    /// `catalogue`'s changes files, found by file range number: a point read's files in its
-    /// block's range.
-    pub ranges: Ranges,
     /// The key indexes of the file ranges whose kept segments `catalogue` holds, those after
     /// `view.applied`.
     pub indexes: crate::state::index::Indexes,
@@ -446,10 +453,9 @@ impl Published {
             drained: 0,
             revision,
             appended,
-            catalogue: RedBlackTreeMapSync::new_sync(),
-            ranges: RedBlackTreeMapSync::new_sync(),
-            indexes: RedBlackTreeMapSync::new_sync(),
-            nodes: RedBlackTreeMapSync::new_sync(),
+            catalogue: Catalogue::new_sync(),
+            indexes: crate::state::index::Indexes::new_sync(),
+            nodes: crate::nodes::file::NodeRanges::new_sync(),
             view,
             validated: None,
             unvalidated: None,
@@ -488,6 +494,17 @@ impl Published {
         kept
     }
 
+    /// The first retained write in the connected component that serves `block`.
+    pub(crate) fn first_write(&self, block: u32) -> u32 {
+        let base = crate::state::kept::base(self, block)
+            .or_else(|| crate::state::kept::history(&self.catalogue, block));
+        let first = match base {
+            Some(base) if base != 0 => base.saturating_add(1),
+            Some(_) | None => 0,
+        };
+        self.first_kept.max(first)
+    }
+
     /// Refuses `blocks` unless [`Self::states`] through `head` holds every one of them.
     pub(crate) fn require_states(
         &self,
@@ -505,14 +522,6 @@ impl Published {
         record: &Record,
     ) -> Result<(), StoreError> {
         let kept = pin::Kept::new(core, key, record.clone())?;
-        if let Kind::Storage(file::Storage::Changes(entry)) = &key.0 {
-            let file = Arc::new(pin::RangeFile::new(key.clone(), kept.clone()));
-            self.range_files(entry, kept.range(key.1), |files| {
-                files.retain(|held| held.row().0.1 != key.1);
-                files.push(file);
-                files.sort_unstable_by_key(|held| held.row().0.1);
-            });
-        }
         self.catalogue.insert_mut(key.clone(), kept);
         Ok(())
     }
@@ -522,43 +531,8 @@ impl Published {
     pub(crate) fn remove(&mut self, key: &(Kind, u32)) {
         if let Kind::Storage(file::Storage::Changes(entry)) = &key.0 {
             crate::state::index::forget(&mut self.indexes, entry, key.1);
-            if let Some(kept) = self.catalogue.get(key) {
-                self.range_files(entry, kept.range(key.1), |files| {
-                    files.retain(|held| held.row().0.1 != key.1);
-                });
-            }
         }
         let _ = self.catalogue.remove_mut(key);
-    }
-
-    /// Applies `change` to `entry`'s changes files in file range `range`; an entry left with
-    /// none leaves the range, and a range left with no entry leaves `ranges`.
-    fn range_files(
-        &mut self,
-        entry: &Entry,
-        range: u32,
-        change: impl FnOnce(&mut Vec<Arc<pin::RangeFile>>),
-    ) {
-        // reason: a range and an entry with no changes file have no record yet.
-        let mut entries = match self.ranges.get(&range) {
-            Some(entries) => entries.clone(),
-            None => RedBlackTreeMapSync::new_sync(),
-        };
-        let mut files = match entries.get(entry) {
-            Some(files) => files.clone(),
-            None => Vec::new(),
-        };
-        change(&mut files);
-        if files.is_empty() {
-            let _ = entries.remove_mut(entry);
-        } else {
-            entries.insert_mut(entry.clone(), files);
-        }
-        if entries.is_empty() {
-            let _ = self.ranges.remove_mut(&range);
-        } else {
-            self.ranges.insert_mut(range, entries);
-        }
     }
 }
 
@@ -739,23 +713,13 @@ impl Committed {
         blocks: &RangeInclusive<u32>,
         blocks_per_file: u32,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-        catalogue: &FileCatalogue<'_>,
     ) -> Result<Self, StoreError> {
         let mut charge = import::charge(budget, 0)?;
         let mut facts = self.published.clone();
         facts.merkle = MerkleValues::new(Vec::new())?;
         facts.nodes = crate::nodes::file::NodeRanges::new_sync();
-        // An all-entry capture can share the immutable maps when it selects every file.
-        if entries.is_some()
-            || catalogue.retired.is_some()
-            || self
-                .published
-                .catalogue
-                .iter()
-                .any(|((kind, _), record)| !Self::history_overlaps(kind, record, blocks))
-        {
-            self.history_files(&mut facts, entries, blocks, &mut charge, catalogue)?;
-        }
+        facts.catalogue = self.published.catalogue.history(entries, blocks);
+        charge.grow(facts.catalogue.slice_bytes()?)?;
         let kept = self.sources.partition_point(|(_, range, _)| range.start() <= blocks.end());
         let mut sources = Vec::new();
         charge.reserve(&mut sources, kept)?;
@@ -769,11 +733,8 @@ impl Committed {
             facts.generations = Arc::new(generations);
         }
         let first_range = *blocks.start() / blocks_per_file * blocks_per_file;
-        facts.indexes = crate::state::index::Indexes::new_sync();
-        for (first, index) in self.published.indexes.range(first_range..=*blocks.end()) {
-            charge.grow(availability::tree_bytes::<(u32, crate::state::index::Index)>(1)?)?;
-            facts.indexes.insert_mut(*first, index.clone());
-        }
+        facts.indexes = self.published.indexes.select(first_range..=*blocks.end(), None);
+        charge.grow(facts.indexes.slice_bytes()?)?;
         charge.grow(
             size_of::<Self>() + size_of::<shukuzo_core::memory::Charge>() + 2 * size_of::<usize>(),
         )?;
@@ -790,112 +751,6 @@ impl Committed {
             captured.source_charge = Some(Box::new(charge));
         }
         Ok(captured)
-    }
-
-    /// Binds the files of a capture that covers a proper subset of the catalogue.
-    fn history_files(
-        &self,
-        facts: &mut Published,
-        entries: Option<&[Entry]>,
-        blocks: &RangeInclusive<u32>,
-        charge: &mut shukuzo_core::memory::Charge,
-        catalogue: &FileCatalogue<'_>,
-    ) -> Result<(), StoreError> {
-        facts.catalogue = Catalogue::new_sync();
-        facts.ranges = Ranges::new_sync();
-        if let Some(entries) = entries
-            .filter(|entries| availability::selection::seek(&self.published.catalogue, entries))
-        {
-            for entry in entries {
-                self.capture_entry(facts, entry, blocks, charge, catalogue)?;
-            }
-            let merkle = Kind::Chain(file::Chain::Merkle);
-            // reason: a native commitment includes its predecessor before the file's row.
-            let end = blocks.end().saturating_add(1);
-            for (key, record) in self.published.catalogue.range((merkle.clone(), 0)..=(merkle, end))
-            {
-                self.capture_file(facts, key, record, blocks, charge, catalogue)?;
-            }
-        } else {
-            for (key, record) in self.published.catalogue.iter() {
-                let selected = match &key.0 {
-                    Kind::Storage(
-                        file::Storage::Snapshot(entry) | file::Storage::Changes(entry),
-                    ) => entries.is_none_or(|entries| entries.binary_search(entry).is_ok()),
-                    Kind::Chain(file::Chain::Merkle) => true,
-                    Kind::Chain(file::Chain::Block) => entries.is_none(),
-                };
-                if selected {
-                    self.capture_file(facts, key, record, blocks, charge, catalogue)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn capture_file(
-        &self,
-        facts: &mut Published,
-        key: &(Kind, u32),
-        record: &pin::Kept,
-        blocks: &RangeInclusive<u32>,
-        charge: &mut shukuzo_core::memory::Charge,
-        catalogue: &FileCatalogue<'_>,
-    ) -> Result<(), StoreError> {
-        if !Self::history_overlaps(&key.0, record, blocks) || !catalogue.permits(key, record)? {
-            return Ok(());
-        }
-        let item = availability::tree_bytes::<((Kind, u32), pin::Kept)>(1)?;
-        let owned = match &key.0 {
-            Kind::Chain(_) => 0,
-            Kind::Storage(file::Storage::Changes(entry) | file::Storage::Snapshot(entry)) => {
-                availability::entry_bytes(entry)?
-            }
-        };
-        charge.grow(item.checked_add(owned).ok_or(StoreError::SizeOverflow)?)?;
-        facts.catalogue.insert_mut(key.clone(), record.clone());
-        if let Kind::Storage(file::Storage::Changes(entry)) = &key.0 {
-            let range = record.range(key.1);
-            let held = import::history::point::sources(&self.published.ranges, entry, range);
-            let selected = held.iter().find(|file| file.row().0 == key);
-            if let Some(file) = selected {
-                charge.grow(
-                    availability::tree_bytes::<(Entry, Vec<Arc<pin::RangeFile>>)>(1)?
-                        + size_of::<Arc<pin::RangeFile>>()
-                        + owned,
-                )?;
-                facts.range_files(entry, range, |selected_files| {
-                    selected_files.push(Arc::clone(file))
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn history_overlaps(kind: &Kind, record: &pin::Kept, blocks: &RangeInclusive<u32>) -> bool {
-        let domain = file::domain(kind, &record.record().range);
-        domain.first <= *blocks.end() && *blocks.start() <= domain.last
-    }
-
-    fn capture_entry(
-        &self,
-        facts: &mut Published,
-        entry: &Entry,
-        blocks: &RangeInclusive<u32>,
-        charge: &mut shukuzo_core::memory::Charge,
-        catalogue: &FileCatalogue<'_>,
-    ) -> Result<(), StoreError> {
-        for kind in [
-            Kind::Storage(file::Storage::Snapshot(entry.clone())),
-            Kind::Storage(file::Storage::Changes(entry.clone())),
-        ] {
-            for (key, record) in
-                self.published.catalogue.range((kind.clone(), 0)..=(kind, *blocks.end()))
-            {
-                self.capture_file(facts, key, record, blocks, charge, catalogue)?;
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn lineage(
@@ -1198,6 +1053,7 @@ pub(crate) const fn test_counters() -> usize {
 #[clippy::has_significant_drop]
 pub(crate) struct Core {
     pub chain: Arc<Chain>,
+    pub interpretation: Interpretation,
     /// After files when nested. Serializes the first computation of an availability slot's
     /// timeline, which a reader waiting for it can cancel.
     pub db: Arc<Database>,
@@ -2997,9 +2853,16 @@ impl Accepted<'_> {
             state_cache: cache.redb - cache.redb / 2,
             writes: &writes,
         };
+        let fresh = matches!(&source, admission::Source::Fresh(_));
         let (lock, opened) =
             open_source(&directory, source, randomness, &databases, request, requested)?;
         let Opened { db, state, chain, pruning, generations } = opened;
+        let interpretation =
+            Interpretation::new(overrides.iter().map(|(&version, code)| (version, code.hash())))?;
+        // A new pair has just created empty catalogues.
+        if !fresh {
+            admission::retire_derived_records(&db, &interpretation, &writes)?;
+        }
         let nodes = directory.join(crate::nodes::file::DIRECTORY);
         if !nodes.try_exists().map_err(StoreError::Inspect)? {
             fs::create_dir_all(&nodes).map_err(StoreError::Create)?;
@@ -3013,7 +2876,17 @@ impl Accepted<'_> {
             fs::remove_dir_all(pending).map_err(StoreError::Remove)?;
         }
         Store::load(
-            CoreParts { directory, lock, db, state, writes, pruning, cache, open_files },
+            CoreParts {
+                interpretation,
+                directory,
+                lock,
+                db,
+                state,
+                writes,
+                pruning,
+                cache,
+                open_files,
+            },
             chain,
             overrides,
             pools,
@@ -3031,6 +2904,7 @@ impl fmt::Debug for Accepted<'_> {
 
 /// What `Store::open_core` builds the store's core from.
 struct CoreParts {
+    interpretation: Interpretation,
     /// The canonical store directory.
     directory: PathBuf,
     /// The exclusive lock on `directory`.
@@ -3268,7 +3142,17 @@ impl Store {
         chain: &Arc<Chain>,
         parts: CoreParts,
     ) -> Result<OpenedCore, StoreError> {
-        let CoreParts { directory, lock, db, state, writes, pruning, cache, open_files } = parts;
+        let CoreParts {
+            directory,
+            lock,
+            db,
+            state,
+            writes,
+            pruning,
+            cache,
+            open_files,
+            interpretation,
+        } = parts;
         let progress = progress::Progress::start();
         let nodes = Arc::new(SharedCache::new(cache.nodes));
         let held = Arc::new(crate::state::NonCanonicalOverlay::new(
@@ -3290,6 +3174,7 @@ impl Store {
         )?;
         let core = Arc::new(Core {
             chain: Arc::clone(chain),
+            interpretation,
             db: Arc::clone(&db),
             state,
             state_writes: writes.database("state"),
@@ -3398,6 +3283,14 @@ impl Store {
             }
         }
         drop(files);
+        if metadata(&read.open_table(METADATA)?, FIRST_KEPT)? != 0 {
+            let retirements = read.open_table(REPLAY_FILES)?;
+            let rows = retirements.iter()?;
+            for retired in rows {
+                let (key, hash) = retired?;
+                published.catalogue.retire(&key.value(), &hash.value());
+            }
+        }
         Ok(published)
     }
 
@@ -4615,55 +4508,7 @@ impl Store {
         self: &Arc<Self>,
         at: Option<&sp_runtime::generic::BlockId<shukuzo_core::block::Block>>,
     ) -> Result<Option<Finalized>, StoreError> {
-        let files = self.core.files.read();
-        let published = self.core.published.load_full();
-        let finalized = published.published.finalized.map(|(number, _)| number);
-        let authorities = Arc::clone(&published.published.authorities);
-        let head = finalized.or_else(|| authorities.head().map(|head| head.header().number));
-        // reason: KEY_LOOKUP keeps every authenticated header, including closed blocks.
-        let number = match at {
-            None => head,
-            Some(sp_runtime::generic::BlockId::Number(number)) => Some(*number),
-            Some(sp_runtime::generic::BlockId::Hash(hash)) => {
-                let numbers = published.key_lookup()?;
-                let found = numbers.get(hash.0)?;
-                match found {
-                    Some(number) => Some(number.value()),
-                    None if numbers.is_empty()? => return Ok(None),
-                    None => return Err(StoreError::UnknownBlock { hash: *hash }),
-                }
-            }
-        };
-        let (Some(number), Some(head)) = (number, head) else { return Ok(None) };
-        availability::requested(&(number..=number), head)?;
-        if number == 0 {
-            return Finalized::retained(
-                self.chain().genesis(),
-                &self.chain().genesis_hash(),
-                None,
-                None,
-            )
-            .map(Some);
-        }
-        if let Some(header) = authorities.head().filter(|header| header.header().number == number) {
-            return Ok(Some(header.clone()));
-        }
-        // reason: the source borrows its identity from the catalogue, which outlives the
-        // publication released after this lookup.
-        let (catalogue, appended) =
-            (published.published.catalogue.clone(), published.published.appended);
-        let source = finality::capture(
-            &self.chain().genesis_hash(),
-            published.blocks()?,
-            &catalogue,
-            number,
-            finalized,
-        )?;
-        drop((published, files));
-        let header = source.map(|source| source.finalized(number, u64::from(appended))).transpose()?
-            .filter(|header| !matches!(at, Some(sp_runtime::generic::BlockId::Hash(hash)) if header.hash() != *hash));
-        let Some(header) = header else { return Err(missing(at, number)) };
-        Ok(Some(header))
+        self.read_view().finalized(at)
     }
 
     /// The state at the current finalized head, for the node's own work.
@@ -4982,6 +4827,25 @@ impl Store {
         tempfile::tempdir_in(pending).map_err(StoreError::Create)
     }
 
+    /// Loads the publication a query's separate source captures share.
+    pub fn read_view(self: &Arc<Self>) -> ReadView {
+        ReadView::new(self)
+    }
+
+    /// Reads the last committed timestamp check from this store's metadata.
+    pub fn block_time_order(&self) -> Result<BlockTimeOrder, StoreError> {
+        BlockTimeOrder::read(self)
+    }
+
+    /// Extends the checked prefix or records its first reversal. The caller verified the
+    /// finalized timestamps against a single captured view.
+    pub fn record_block_time_order(
+        &self,
+        checked: BlockTimeOrder,
+    ) -> Result<BlockTimeOrder, StoreError> {
+        BlockTimeOrder::record(self, checked)
+    }
+
     /// Captures kept block sources without reading file payloads.
     pub fn blocks(
         self: &Arc<Self>,
@@ -4989,16 +4853,7 @@ impl Store {
         blocks: RangeInclusive<u32>,
         query: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<import::Blocks, StoreError> {
-        availability::requested(&blocks, head.header().number)?;
-        let lease = Hold::Read(self.core.lease(*blocks.start()));
-        let files = self.core.files.read();
-        let published = self.core.published.load_full();
-        let mut captured =
-            import::blocks::capture_view(self, head, blocks, &published, lease, query)?;
-        drop(files);
-        captured.prepare_bodies()?;
-        captured.head(published.blocks()?, &published)?;
-        Ok(captured)
+        self.read_view().blocks(head, blocks, query, BlockTimes::configured(self.chain()))
     }
 
     /// Captures authenticated code-history facts without compiling code.
@@ -5021,7 +4876,12 @@ impl Store {
         inputs: &[import::Requested],
         query: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<import::History, StoreError> {
-        import::history::capture(self, head, inputs, query)
+        self.read_view().history(head, inputs, query, BlockTimes::configured(self.chain()))
+    }
+
+    /// The connected ranges of retained writes through the finalized block.
+    pub fn write_ranges(&self, head: &Finalized) -> Vec<RangeInclusive<u32>> {
+        read_view::retained_writes(&self.core.published.load(), head)
     }
 
     /// The proof a point read of `entry` at `block` takes, refused where the store keeps no
@@ -5310,7 +5170,28 @@ impl Store {
         budget: &Arc<shukuzo_core::memory::Budget>,
         active: &dyn Fn() -> bool,
     ) -> Result<import::Index, StoreError> {
-        import::index::prepare::prepare(self, history, entry, blocks, budget, active)
+        import::index::prepare::prepare(
+            self,
+            history,
+            entry,
+            &import::Occurrence::ALL,
+            blocks,
+            budget,
+            active,
+        )
+    }
+
+    /// Prepares and pins complete coverage of one kind of typed occurrence.
+    pub fn prepare_lookup(
+        self: &Arc<Self>,
+        history: Arc<import::History>,
+        entry: Entry,
+        occurrence: import::Occurrence,
+        blocks: RangeInclusive<u32>,
+        budget: &Arc<shukuzo_core::memory::Budget>,
+        active: &dyn Fn() -> bool,
+    ) -> Result<import::Index, StoreError> {
+        import::index::prepare::prepare(self, history, entry, &[occurrence], blocks, budget, active)
     }
 
     /// Removes unpinned files outside pruning, committing each reference before unlinking, and

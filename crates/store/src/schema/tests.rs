@@ -45,12 +45,13 @@ fn schema_preparation_is_bounded() {
     for root in [scalar, 63, 64] {
         let result = crate::schema::Storage::prepared(
             &owner,
-            StorageInfo {
+            &StorageInfo {
                 keys: Vec::new().into(),
                 value_id: root,
                 default_value: None,
                 use_old_v9_storage_hashers: false,
             },
+            None,
         );
         if root == 64 {
             let error = result.unwrap_err();

@@ -9,7 +9,7 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::file::Row;
+use shukuzo_store::file::{Row, Version};
 use shukuzo_store::{StoreError, schema};
 use std::sync::Arc;
 
@@ -38,6 +38,93 @@ pub(crate) struct Decoding<'shape> {
     pub batch_size: NonZeroUsize,
     /// Whether the vectors that hold no value are decoded.
     pub empty: Emptiness,
+}
+
+#[derive(Clone)]
+pub(crate) enum Recipe {
+    Storage(Arc<schema::StorageProjection>),
+    Body { projection: Arc<schema::BodyProjection>, signed: bool },
+}
+
+pub(crate) enum Declaration {
+    Storage(Arc<schema::Storage>),
+    Body(Arc<shukuzo_core::extrinsic::table::Table>),
+}
+
+impl Declaration {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Storage(left), Self::Storage(right)) => Arc::ptr_eq(left, right),
+            (Self::Body(left), Self::Body(right)) => Arc::ptr_eq(left, right),
+            (Self::Storage(_), Self::Body(_)) | (Self::Body(_), Self::Storage(_)) => false,
+        }
+    }
+}
+
+struct Shape {
+    declaration: Declaration,
+    columns: Option<Arc<[usize]>>,
+    recipe: Recipe,
+}
+
+const _: () =
+    assert!(size_of::<Shape>() <= 96, "a shape is retained per declaration and projection");
+
+pub(crate) struct Shapes {
+    shapes: Vec<Shape>,
+    memory: Arc<MemoryReservation>,
+    charge: Option<Charge>,
+}
+
+impl Shapes {
+    pub(crate) const fn new(memory: Arc<MemoryReservation>) -> Self {
+        Self { shapes: Vec::new(), memory, charge: None }
+    }
+
+    pub(crate) fn recipe(
+        &mut self,
+        declaration: Declaration,
+        columns: Option<&Arc<[usize]>>,
+        metadata: &shukuzo_store::runtime::Metadata,
+        programs: Option<&Programs>,
+    ) -> Result<Recipe> {
+        let existing = self.shapes.iter().find(|shape| {
+            declaration.same(&shape.declaration) && columns == shape.columns.as_ref()
+        });
+        if let Some(shape) = existing {
+            return Ok(shape.recipe.clone());
+        }
+        let selected = programs.map(|programs| compiled(programs, metadata)).transpose()?;
+        if self.charge.is_none() {
+            self.charge = Some(table::charge(Arc::new(self.memory.new_empty()))?);
+        }
+        let charge = self.charge.as_mut().expect("a shape owns its preparation budget");
+        let recipe = match &declaration {
+            Declaration::Storage(storage) => {
+                let projection = storage
+                    .projection(columns.map(AsRef::as_ref), selected, charge.split(0))
+                    .map_err(external("history projection"))?;
+                Recipe::Storage(projection)
+            }
+            Declaration::Body(table) => {
+                let signed = crate::signers::reads_account(
+                    table,
+                    selected.as_deref(),
+                    columns.map(AsRef::as_ref),
+                );
+                let projection =
+                    schema::body_projection(table, columns.cloned(), selected, charge.split(0))
+                        .map_err(external("history projection"))?;
+                Recipe::Body { projection, signed }
+            }
+        };
+        charge
+            .grow(2 * size_of::<Shape>())
+            .map_err(StoreError::from)
+            .map_err(external("history projection"))?;
+        self.shapes.push(Shape { declaration, columns: columns.cloned(), recipe: recipe.clone() });
+        Ok(recipe)
+    }
 }
 
 struct Runs {
@@ -75,7 +162,10 @@ impl Iterator for Runs {
                 storage: run.storage.clone(),
                 extrinsics: run.extrinsics.clone(),
                 prefix: self.typed.prefix.clone(),
+                aligned: self.typed.aligned.clone(),
+                removed: self.typed.removed.clone(),
                 columns: self.typed.columns.clone(),
+                projection: run.projection.clone(),
                 runs: Arc::from([]),
             };
             let next = batches(
@@ -100,39 +190,24 @@ impl Iterator for Runs {
 }
 
 struct Stored {
+    aligned: Option<Arc<crate::storage::Aligned>>,
     batches: Option<schema::Batches>,
-    memory: MemoryReservation,
+    _memory: MemoryReservation,
     charge: Charge,
     fields: SchemaRef,
-    exclude_empty: bool,
 }
 
 impl Stored {
-    fn present(
-        memory: &MemoryReservation,
-        fields: &SchemaRef,
-        mut batch: RecordBatch,
-    ) -> Result<RecordBatch> {
-        let index = batch.schema().index_of("index")?;
-        let bytes = batch.get_array_memory_size().checked_mul(2);
-        let Some(bytes) = bytes else { return Err(exhausted("vector selection overflow")) };
-        memory.try_resize(bytes)?;
-        let present = arrow::compute::is_not_null(batch.column(index))?;
-        if fields.index_of("index").is_err() {
-            let _ = batch.remove_column(index);
-        }
-        Ok(arrow::compute::filter_record_batch(&batch, &present)?)
-    }
-
     fn advance(&mut self) -> Result<Option<RecordBatch>> {
         let Some(batches) = &mut self.batches else { return Ok(None) };
-        let Some(mut batch) = batches.read(&mut self.charge).map_err(external("history"))? else {
+        let Some(batch) = batches.read(&mut self.charge).map_err(external("history"))? else {
             self.batches = None;
             return Ok(None);
         };
-        if self.exclude_empty {
-            batch = Self::present(&self.memory, &self.fields, batch)?;
-        }
+        let batch = match &self.aligned {
+            Some(aligned) => aligned.project(batch, &self.fields)?,
+            None => batch,
+        };
         view(batch, &self.fields, &mut self.charge).map(Some)
     }
 }
@@ -146,6 +221,7 @@ impl Iterator for Stored {
 }
 
 struct Bodies {
+    aligned: Option<Arc<crate::storage::Aligned>>,
     batches: Option<schema::ExtrinsicBatches>,
     current: Option<RecordBatch>,
     offset: usize,
@@ -164,13 +240,32 @@ impl Bodies {
             }
             self.current = None;
             let Some(batches) = &mut self.batches else { return Ok(None) };
-            let Some(batch) = batches.read(&mut self.charge).map_err(external("history"))? else {
+            let mut charge = self.charge.split(0);
+            let Some(batch) = batches.read(&mut charge).map_err(external("history"))? else {
                 self.batches = None;
                 return Ok(None);
             };
-            self.current = Some(view(batch, &self.fields, &mut self.charge)?);
+            let batch = finish_body(batch, self.aligned.as_deref(), &self.fields, charge)?;
+            if batch.num_rows() <= self.batch_size.get() {
+                return Ok(Some(batch));
+            }
+            self.current = Some(batch);
             self.offset = 0;
         }
+    }
+}
+
+fn finish_body(
+    batch: RecordBatch,
+    aligned: Option<&crate::storage::Aligned>,
+    fields: &SchemaRef,
+    mut charge: Charge,
+) -> Result<RecordBatch> {
+    if let Some(aligned) = aligned {
+        let batch = aligned.project_charged(batch, fields, &mut charge)?;
+        schema::output::publish(batch, charge).map_err(external("history"))
+    } else {
+        view(batch, fields, &mut charge)
     }
 }
 
@@ -207,7 +302,8 @@ fn slice(batch: &RecordBatch, offset: &mut usize, batch_size: NonZeroUsize) -> O
     if length == 0 {
         return None;
     }
-    let rows = batch.slice(*offset, length);
+    let rows =
+        if length == batch.num_rows() { batch.clone() } else { batch.slice(*offset, length) };
     *offset += length;
     Some(rows)
 }
@@ -259,7 +355,48 @@ pub(crate) fn batches(
     {
         return stored(rows, entry, typed, storage, decoding);
     }
-    imported(&rows, entry, typed, decoding)
+    imported(rows, entry, typed, decoding)
+}
+
+pub(crate) fn versions(
+    rows: &mut dyn Iterator<Item = core::result::Result<Version<'_>, StoreError>>,
+    entry: &Entry,
+    typed: &Typed,
+    fields: &SchemaRef,
+    value_paths: Option<&Programs>,
+    mut decoded: Charge,
+) -> Result<Option<RecordBatch>> {
+    let Some(storage) = &typed.storage else { unreachable!("versions are typed storage") };
+    let columns = typed.columns.clone();
+    // Every source provides a finite upper bound for one synchronous delivery.
+    let (_, cap) = rows.size_hint();
+    let Some(cap) = cap else { return Err(exhausted("unbounded storage delivery")) };
+    let mut workspace = decoded.split(0);
+    workspace
+        .grow(cap * size_of::<Version<'_>>())
+        .map_err(StoreError::from)
+        .map_err(external("history"))?;
+    let mut versions = Vec::with_capacity(cap);
+    for row in rows {
+        versions.push(row.map_err(external("history"))?);
+    }
+    let batch = match &typed.projection {
+        Some(Recipe::Storage(projection)) => projection.versions(&versions, entry, &mut decoded),
+        Some(Recipe::Body { projection: _, signed: _ }) | None => storage.decode_versions(
+            &versions,
+            entry,
+            columns,
+            value_selection(value_paths, Some(typed))?,
+            &mut decoded,
+        ),
+    }
+    .map_err(external("history"))?;
+    let Some(batch) = batch else { return Ok(None) };
+    let batch = match &typed.aligned {
+        Some(aligned) => aligned.project(batch, fields)?,
+        None => batch,
+    };
+    view(batch, fields, &mut decoded).map(Some)
 }
 
 fn stored(
@@ -269,60 +406,69 @@ fn stored(
     storage: &Arc<schema::Storage>,
     decoding: Decoding<'_>,
 ) -> Result<Batches> {
-    let Decoding { fields, value_paths, memory, decoded, batch_size, empty } = decoding;
-    let exclude_empty = empty == Emptiness::Excluded;
-    // reason: excluding absent vectors needs index even when the query omits it.
-    let index = if exclude_empty { Some(storage.fields().index_of("index")?) } else { None };
-    let columns: Option<Arc<[usize]>> = match (typed.columns.as_ref(), index) {
-        (Some(columns), Some(index)) if !columns.contains(&index) => {
-            Some(columns.iter().copied().chain([index]).collect())
-        }
-        (columns, _) => columns.cloned(),
-    };
+    let Decoding { fields, value_paths, memory, decoded, batch_size, empty: _ } = decoding;
+    let columns = typed.columns.clone();
     if columns.as_ref().is_some_and(|columns| columns.is_empty()) {
-        let count = storage.count_native_rows(&rows).map_err(external("history"))?;
+        let count = schema::Storage::count_native_rows(&rows).map_err(external("history"))?;
         return Ok(counted(count, Arc::clone(fields), batch_size));
     }
     let mut charge = decoded;
-    let batches = storage
-        .decode_rows(
+    let batches = match &typed.projection {
+        Some(Recipe::Storage(projection)) => {
+            projection.rows(rows, entry, Some(batch_size), charge.split(0))
+        }
+        Some(Recipe::Body { projection: _, signed: _ }) | None => storage.decode_rows(
             rows,
             entry,
             columns,
             value_selection(value_paths, Some(typed))?,
             Some(batch_size),
             charge.split(0),
-        )
-        .map_err(external("history"))?;
+        ),
+    }
+    .map_err(external("history"))?;
     Ok(Box::new(Stored {
+        aligned: typed.aligned.clone(),
         batches: Some(batches),
-        memory,
+        _memory: memory,
         charge,
         fields: Arc::clone(fields),
-        exclude_empty,
     }))
 }
 
 fn imported(
-    rows: &[Row],
+    rows: Vec<Row>,
     entry: &Entry,
     typed: Option<&Typed>,
     decoding: Decoding<'_>,
 ) -> Result<Batches> {
     let Decoding { fields, value_paths, memory: _, decoded, batch_size, empty } = decoding;
-    let exclude_empty = empty == Emptiness::Excluded;
-    let columns = typed.and_then(|typed| typed.columns.as_ref());
-    let mode = if exclude_empty {
+    let mode = if empty == Emptiness::Excluded {
         shukuzo_store::import::Empty::Exclude
     } else {
         shukuzo_store::import::Empty::Include
     };
+    let columns = typed.and_then(|typed| typed.columns.as_ref());
     if columns.is_some_and(|columns| columns.is_empty()) {
-        let count = shukuzo_store::import::count(entry, rows, mode).map_err(external("history"))?;
+        let count =
+            shukuzo_store::import::count(entry, &rows, mode).map_err(external("history"))?;
         return Ok(counted(count, Arc::clone(fields), batch_size));
     }
     let mut raw = decoded;
-    let bytes = shukuzo_store::import::batch_bytes(entry, rows).map_err(external("history"))?;
+    if let Some(typed) = typed
+        && let Some(Recipe::Body { projection, signed }) = &typed.projection
+    {
+        let mut charge = raw.split(0);
+        let batches = projection.native(rows, mode, raw).map_err(external("history"))?;
+        if *signed {
+            let declaration = typed.extrinsics.as_ref().expect("the body recipe has a declaration");
+            batches.validate(|block, index, bytes| {
+                crate::signers::check(declaration, block, index, bytes, &mut charge)
+            })?;
+        }
+        return Ok(body_windows(batches, Some(typed), fields, batch_size, charge));
+    }
+    let bytes = shukuzo_store::import::batch_bytes(entry, &rows).map_err(external("history"))?;
     raw.grow(bytes).map_err(StoreError::from).map_err(external("history"))?;
     let keys = if typed.is_none() {
         shukuzo_store::import::Keys::Complete
@@ -330,40 +476,59 @@ fn imported(
         shukuzo_store::import::Keys::Suffix
     };
     let batch =
-        shukuzo_store::import::batch(entry, rows, keys, mode).map_err(external("history"))?;
+        shukuzo_store::import::batch(entry, &rows, keys, mode).map_err(external("history"))?;
     if let Some(extrinsics) = typed.and_then(|typed| typed.extrinsics.as_ref()) {
         let charge = raw.split(0);
-        let batches = schema::decode_extrinsics_selected(
-            batch,
+        let selected = value_selection(value_paths, typed)?;
+        crate::signers::strict(
+            &batch,
             extrinsics,
-            columns.cloned(),
-            value_selection(value_paths, typed)?,
-            raw,
-        )
-        .map_err(external("history"))?;
-        return Ok(Box::new(Bodies {
-            batches: Some(batches),
-            current: None,
-            offset: 0,
-            charge,
-            fields: Arc::clone(fields),
-            batch_size,
-        }));
+            selected.as_deref(),
+            columns.map(Arc::as_ref),
+            &mut raw,
+        )?;
+        let batches =
+            schema::decode_extrinsics_selected(batch, extrinsics, columns.cloned(), selected, raw)
+                .map_err(external("history"))?;
+        return Ok(body_windows(batches, typed, fields, batch_size, charge));
     }
     let batch = view(batch, fields, &mut raw)?;
     Ok(Box::new(Whole { batch: Some(batch), offset: 0, batch_size }))
 }
 
-fn counted(count: usize, fields: SchemaRef, batch_size: NonZeroUsize) -> Batches {
-    Box::new((0..count).step_by(batch_size.get()).map(move |offset| {
-        RecordBatch::try_new_with_options(
-            Arc::clone(&fields),
-            Vec::new(),
-            &arrow::array::RecordBatchOptions::new()
-                .with_row_count(Some((count - offset).min(batch_size.get()))),
-        )
-        .map_err(DataFusionError::from)
-    }))
+fn body_windows(
+    batches: schema::ExtrinsicBatches,
+    typed: Option<&Typed>,
+    fields: &SchemaRef,
+    batch_size: NonZeroUsize,
+    charge: Charge,
+) -> Batches {
+    Box::new(Bodies {
+        aligned: typed.and_then(|typed| typed.aligned.clone()),
+        batches: Some(batches),
+        current: None,
+        offset: 0,
+        charge,
+        fields: Arc::clone(fields),
+        batch_size,
+    })
+}
+
+pub(crate) fn counted(count: usize, fields: SchemaRef, batch_size: NonZeroUsize) -> Batches {
+    Box::new(
+        (0..count)
+            .step_by(batch_size.get())
+            .map(move |offset| counted_batch((count - offset).min(batch_size.get()), &fields)),
+    )
+}
+
+fn counted_batch(count: usize, fields: &SchemaRef) -> Result<RecordBatch> {
+    RecordBatch::try_new_with_options(
+        Arc::clone(fields),
+        Vec::new(),
+        &arrow::array::RecordBatchOptions::new().with_row_count(Some(count)),
+    )
+    .map_err(DataFusionError::from)
 }
 
 fn view(batch: RecordBatch, fields: &SchemaRef, charge: &mut Charge) -> Result<RecordBatch> {

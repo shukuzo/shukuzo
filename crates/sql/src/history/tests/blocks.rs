@@ -6,11 +6,10 @@ use crate::history::tests::runtimes::{append, collect, setup, setup_keeping};
 use crate::history::tests::{closed, code, count};
 use crate::session::{Head, Session};
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, BinaryArray, BinaryBuilder, BooleanArray,
-    FixedSizeBinaryArray, ListBuilder, RecordBatch, StringArray, TimestampMicrosecondArray,
-    UInt32Array,
+    Array as _, ArrayRef, AsArray as _, BinaryArray, BinaryBuilder, FixedSizeBinaryArray,
+    ListBuilder, RecordBatch, StringArray, TimestampMillisecondArray, UInt32Array,
 };
-use arrow::datatypes::{DataType, Field, TimestampMicrosecondType, UInt32Type};
+use arrow::datatypes::{DataType, Field, TimestampMillisecondType, UInt32Type};
 use datafusion::catalog::{MemTable, TableProvider as _};
 use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::physical_plan::ExecutionPlanProperties as _;
@@ -20,7 +19,7 @@ use futures::TryStreamExt as _;
 use parity_scale_codec::Encode;
 use scale_info::{MetaType, TypeDefPrimitive, meta_type};
 use serde_json::{Value, json};
-use shukuzo_store::{ErrorKind, Store};
+use shukuzo_store::{BlockTimeOrder, ErrorKind, Store};
 use shukuzo_test_support::runtime::metadata_code;
 
 use core::num::NonZeroU32;
@@ -111,17 +110,14 @@ async fn preserve_captured_values() {
     let expected = RecordBatch::try_new(
         schema,
         vec![
-            hash(vec![Some(store.chain().genesis().hash()); 3]),
             Arc::new(UInt32Array::from(vec![0, 1, 2])),
             hash(headers[..3].iter().map(|header| Some(header.hash())).collect()),
-            Arc::new(BooleanArray::from(vec![true; 3])),
-            Arc::new(BooleanArray::from(vec![true; 3])),
             hash(headers[..3].iter().map(|header| Some(header.parent_hash)).collect()),
             hash(headers[..3].iter().map(|header| Some(header.state_root)).collect()),
             hash(headers[..3].iter().map(|header| Some(header.extrinsics_root)).collect()),
             Arc::new(BinaryArray::from_iter_values(encoded.iter().map(Vec::as_slice))),
             Arc::new(bodies.finish()),
-            Arc::new(TimestampMicrosecondArray::from(vec![None; 3])),
+            Arc::new(TimestampMillisecondArray::from(vec![None; 3]).with_timezone("UTC")),
             hash(vec![Some(old_hash), Some(next_hash), Some(next_hash)]),
             hash(vec![Some(old_hash), Some(next_hash), Some(next_hash)]),
             hash(vec![None, Some(old_hash), Some(next_hash)]),
@@ -163,7 +159,6 @@ async fn preserve_captured_values() {
         "stored_code_hash<>execution_code_hash",
         "state_code_hash=execution_code_hash",
         "execution_code_source IS NULL",
-        "canonical AND finalized",
         "number BETWEEN 1 AND 2",
     ] {
         let actual =
@@ -427,7 +422,9 @@ async fn preserve_closed_bodies() {
             rows
         );
         register(&context, &session, "gap", 1..=4091);
-        assert_eq!(count(&context, "SELECT count(*) FROM gap").await, 0);
+        let error =
+            context.sql("SELECT count(*) FROM gap").await.unwrap().collect().await.unwrap_err();
+        assert!(shukuzo_core::error::report(&error).contains("no header is kept at block 1"));
     }
 }
 
@@ -500,17 +497,23 @@ async fn in_number_order_are_not_sorted() {
 }
 
 fn timestamp_code(ty: MetaType) -> (Vec<u8>, Value, Vec<u8>) {
-    let metadata = metadata(
+    timestamp_code_with_prefix(&ty, "Storage")
+}
+
+fn timestamp_code_with_prefix(ty: &MetaType, prefix: &str) -> (Vec<u8>, Value, Vec<u8>) {
+    let mut metadata = metadata(
         meta_type::<MultiAddress<AccountId32, u32>>(),
         vec![v15::StorageEntryMetadata {
-            name: "Clock",
+            name: "Now",
             modifier: v15::StorageEntryModifier::Optional,
-            ty: v15::StorageEntryType::Plain(ty),
+            ty: v15::StorageEntryType::Plain(*ty),
             default: Vec::new(),
             docs: Vec::new(),
         }],
     );
-    let key = encode_storage_key_prefix("Storage", "Clock").to_vec();
+    metadata.pallets[0].name = String::from("Timestamp");
+    metadata.pallets[0].storage.as_mut().unwrap().prefix = String::from(prefix);
+    let key = Vec::from(encode_storage_key_prefix(prefix, "Now"));
     let extension = json!({"timestamp": [H256::from_slice(&key), TypeDefPrimitive::U64]});
     (metadata_code(1, 1, metadata.into()), extension, key)
 }
@@ -540,8 +543,9 @@ async fn block_timestamps_follow_merkle_values() {
     register(&context, &session, "later", 0..=4);
     let expected = collect(&context, "SELECT number, timestamp FROM blocks ORDER BY number").await;
     assert_eq!(
-        expected.column(1).as_primitive::<TimestampMicrosecondType>(),
-        &TimestampMicrosecondArray::from(vec![10_000, 20_000, 20_000, 5_000, 30_000])
+        expected.column(1).as_primitive::<TimestampMillisecondType>(),
+        &TimestampMillisecondArray::from(vec![None, Some(20), Some(20), Some(5), Some(30)])
+            .with_timezone("UTC")
     );
     assert_eq!(
         collect(&context, "SELECT number, timestamp FROM later ORDER BY number").await,
@@ -553,7 +557,7 @@ async fn block_timestamps_follow_merkle_values() {
             "SELECT count(*) FROM blocks WHERE timestamp <= TIMESTAMP '1970-01-01 00:00:00.020000'"
         )
         .await,
-        4
+        3
     );
     for (target, expected) in [
         (-1, None),
@@ -564,7 +568,7 @@ async fn block_timestamps_follow_merkle_values() {
         (29_999, Some(3)),
         (30_000, Some(4)),
     ] {
-        let rows = collect(&context, &format!("SELECT max(number) FILTER (WHERE timestamp <= to_timestamp_micros({target})) AS number FROM blocks HAVING count(*) = 5 AND count(timestamp) = 5 AND count(*) FILTER (WHERE timestamp <= to_timestamp_micros({target})) > 0")).await;
+        let rows = collect(&context, &format!("SELECT max(number) FILTER (WHERE timestamp <= to_timestamp_micros({target})) AS number FROM blocks HAVING count(*) = 5 AND count(timestamp) = 4 AND count(*) FILTER (WHERE timestamp <= to_timestamp_micros({target})) > 0")).await;
         assert_eq!(
             rows.column(0).as_primitive::<UInt32Type>().iter().collect::<Vec<_>>(),
             expected.into_iter().map(Some).collect::<Vec<_>>(),
@@ -576,10 +580,10 @@ async fn block_timestamps_follow_merkle_values() {
         collect(&context, "SELECT timestamp FROM part")
             .await
             .column(0)
-            .as_primitive::<TimestampMicrosecondType>()
+            .as_primitive::<TimestampMillisecondType>()
             .values()
             .as_ref(),
-        &[20_000]
+        &[20]
     );
     refused(
         block::table(&tests::prepared(&store, &session.tables().head), RangeInclusive::new(2, 1)),
@@ -675,8 +679,8 @@ async fn block_timestamps_preserve_closed_sources() {
         let expected =
             collect(&context, "SELECT number, timestamp FROM captured ORDER BY number").await;
         assert_eq!(
-            expected.column(1).as_primitive::<TimestampMicrosecondType>(),
-            &TimestampMicrosecondArray::from(vec![10_000, 20_000, 5_000])
+            expected.column(1).as_primitive::<TimestampMillisecondType>(),
+            &TimestampMillisecondArray::from(vec![10, 20, 5]).with_timezone("UTC")
         );
         assert_eq!(
             collect(&context, "SELECT number, timestamp FROM closed ORDER BY number").await,
@@ -686,18 +690,18 @@ async fn block_timestamps_preserve_closed_sources() {
             collect(&context, "SELECT timestamp FROM initial")
                 .await
                 .column(0)
-                .as_primitive::<TimestampMicrosecondType>()
+                .as_primitive::<TimestampMillisecondType>()
                 .value(0),
-            10_000
+            10
         );
         register(&context, &session, "part", 4094..=4094);
         assert_eq!(
             collect(&context, "SELECT timestamp FROM part")
                 .await
                 .column(0)
-                .as_primitive::<TimestampMicrosecondType>()
+                .as_primitive::<TimestampMillisecondType>()
                 .value(0),
-            20_000
+            20
         );
     }
     drop(store);
@@ -731,9 +735,9 @@ async fn block_timestamps_preserve_closed_sources() {
         collect(&context, "SELECT timestamp FROM head")
             .await
             .column(0)
-            .as_primitive::<TimestampMicrosecondType>()
+            .as_primitive::<TimestampMillisecondType>()
             .value(0),
-        40_000
+        40
     );
     let (runtime, extension, key) = timestamp_code(meta_type::<u64>());
     let states = vec![BTreeMap::from([(CODE.to_vec(), runtime), (key, 40_u64.encode())]); 7];
@@ -868,9 +872,10 @@ async fn statement_captures_code_history_once() {
         crate::preparation::tests::CAPTURES.set(0);
         let (statement, _) = crate::tables::Statement::new(
             Arc::clone(session.tables()),
+            store.read_view(),
             None,
             session.state(),
-            references,
+            (references, crate::tables::Points::Rows),
             Vec::new(),
             crate::session::planning::Planning::statement(
                 &parsed,
@@ -939,9 +944,12 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
     let (_receiver_directory, receiver) =
         tests::peer(&document, &headers, &states, &bodies, 3, |_| Pruning::default());
     let session = tests::session(&receiver, 64 << 20).await;
-    let sql = "SELECT number, body FROM blocks WHERE number=4095 UNION ALL SELECT number, body FROM blocks WHERE number=4095";
-    let (logical, statement) =
-        session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let body_sql = "SELECT number, body FROM blocks WHERE number=4095";
+    let error =
+        session.prepare(body_sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+    assert!(shukuzo_core::error::report(&error).contains("block 4095"), "{error}");
+    let sql = "SELECT number, header FROM blocks WHERE number=4095 UNION ALL SELECT number, header FROM blocks WHERE number=4095";
+    let (logical, _) = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
     let physical = session.state().create_physical_plan(&logical).await.unwrap();
     assert_eq!(physical.output_partitioning().partition_count(), 2);
     let first = physical
@@ -951,8 +959,17 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
         .await
         .unwrap();
     assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    assert!(first[0].column(1).is_null(0));
-    let captured = statement.captured();
+    assert_eq!(first[0].column(1).as_binary::<i32>().value(0), headers[3].encode());
+    let captured = receiver
+        .history(
+            &session.tables().head,
+            &[shukuzo_store::import::Requested {
+                entries: Some(std::collections::BTreeSet::from([Entry::Extrinsics])),
+                blocks: 4095..=4095,
+            }],
+            None,
+        )
+        .unwrap();
     let available = captured
         .rows(&std::collections::BTreeSet::from([Entry::Extrinsics]), 4095..=4095, None)
         .unwrap();
@@ -977,14 +994,7 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
         .rows(&std::collections::BTreeSet::from([Entry::Extrinsics]), 4095..=4095, None)
         .unwrap();
     assert_eq!(unchanged, available);
-    let (fresh, _) = session
-        .prepare(
-            "SELECT number, body FROM blocks WHERE number=4095",
-            ParamValues::List(Vec::new()),
-            false,
-        )
-        .await
-        .unwrap();
+    let (fresh, _) = session.prepare(body_sql, ParamValues::List(Vec::new()), false).await.unwrap();
     let batches = datafusion::dataframe::DataFrame::new(session.state().clone(), fresh)
         .collect()
         .await
@@ -1449,4 +1459,265 @@ fn register(
     let prepared = tests::prepared(&session.tables().store, &session.tables().head);
     let _ =
         context.register_table(name, Arc::new(block::table(&prepared, blocks).unwrap())).unwrap();
+}
+
+#[tokio::test]
+async fn temporal_timestamp_comes_from_the_executing_declaration() {
+    let (old, _, key) = timestamp_code(meta_type::<u64>());
+    let new = code(Vec::new());
+    let mut states = [10_u64, 20, 30]
+        .map(|time| BTreeMap::from([(Vec::from(CODE), new.clone()), (key.clone(), time.encode())]));
+    assert!(states[0].insert(Vec::from(CODE), old).is_some());
+    let (_directory, store, headers, mut authority, _document) =
+        setup(&states, json!({}), json!({}), 0);
+    for point in 1..states.len() {
+        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+    }
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows =
+        tests::rows(&mut session, "SELECT number, timestamp FROM blocks ORDER BY number").await;
+    assert_eq!(rows.column(1).null_count(), 2);
+    let expected =
+        DataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, Some(Arc::from("UTC")));
+    assert_eq!(rows.column(1).data_type(), &expected);
+    assert_eq!(rows.column(1).as_primitive::<TimestampMillisecondType>().value(1), 20);
+}
+
+#[tokio::test]
+async fn temporal_version_keeps_the_certified_prefix_after_reopen() {
+    let (runtime, _, key) = timestamp_code(meta_type::<u64>());
+    let states = [10_u64, 20, 30, 29, 40].map(|time| {
+        BTreeMap::from([(Vec::from(CODE), runtime.clone()), (key.clone(), time.encode())])
+    });
+    let (directory, store, headers, mut authority, document) =
+        setup(&states, json!({}), json!({}), 0);
+    for point in 1..=2 {
+        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+    }
+    let head = Arc::new(Head::new(Arc::clone(&store)));
+    let sql = "SELECT value FROM Timestamp.Now TIMESTAMP AS OF '1970-01-01T01:00:00.029999+01:00'";
+    for query in
+        [sql, "SELECT value FROM Timestamp.Now TIMESTAMP AS OF TIMESTAMP '1970-01-01 00:00:00.020'"]
+    {
+        let mut session = head.session(None, 64 << 20).await.unwrap().unwrap();
+        let rows = tests::rows(&mut session, query).await;
+        assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[20]);
+    }
+    let session = head.session(None, 64 << 20).await.unwrap().unwrap();
+    timestamp_parameters(&session).await;
+    for (time, expected) in [
+        ("'1970-01-01T00:00:00.019Z'", "at or after block 1"),
+        ("'1970-01-01T00:00:00.030Z'", "before the session block 2"),
+        ("'1970-01-01T00:00:00.020'", "RFC 3339 literal with an offset"),
+        ("now()", "RFC 3339 literal with an offset"),
+    ] {
+        let query = format!("SELECT value FROM Timestamp.Now TIMESTAMP AS OF {time}");
+        let error =
+            session.prepare(&query, ParamValues::List(Vec::new()), false).await.err().unwrap();
+        assert!(shukuzo_core::error::report(&error).contains(expected), "{query}: {error}");
+    }
+    drop(session);
+    assert_eq!(store.block_time_order().unwrap(), BlockTimeOrder::Verified(2));
+    for point in 3..states.len() {
+        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+    }
+    let newest = head.session(None, 64 << 20).await.unwrap().unwrap();
+    let error = Box::pin(newest.execute(sql, ParamValues::List(Vec::new()))).await.err().unwrap();
+    assert!(shukuzo_core::error::report(&error).contains("blocks 2 and 3"), "{error}");
+    drop((head, store));
+    let reopened = tests::reopen(directory.path(), &document);
+    assert_eq!(reopened.block_time_order().unwrap(), BlockTimeOrder::FirstBad(3));
+    let reopened_head = Head::new(reopened);
+    let at = sp_runtime::generic::BlockId::Number(2);
+    let mut pinned = reopened_head.session(Some(&at), 64 << 20).await.unwrap().unwrap();
+    let fixed_rows = tests::rows(&mut pinned, sql).await;
+    assert_eq!(fixed_rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[20]);
+    let mut current = reopened_head.session(None, 64 << 20).await.unwrap().unwrap();
+    let versioned =
+        tests::rows(&mut current, "SELECT value FROM Timestamp.Now VERSION AS OF 3").await;
+    assert_eq!(versioned.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[29]);
+}
+
+#[derive(Clone, Copy)]
+enum TimeOrder {
+    Increasing,
+    Reversed,
+}
+
+impl TimeOrder {
+    const fn opposite(self) -> Self {
+        match self {
+            Self::Increasing => Self::Reversed,
+            Self::Reversed => Self::Increasing,
+        }
+    }
+}
+
+#[tokio::test]
+async fn temporal_override_rechecks_a_previously_verified_prefix() {
+    timestamp_override_order(TimeOrder::Increasing).await;
+}
+
+#[tokio::test]
+async fn temporal_override_rechecks_a_previously_refused_prefix() {
+    timestamp_override_order(TimeOrder::Reversed).await;
+}
+
+async fn timestamp_override_order(initial: TimeOrder) {
+    let changed = initial.opposite();
+    let (directory, document, alternative) = timestamp_override_history(initial);
+    let (fresh, fresh_document, _) = timestamp_override_history(initial);
+    let baseline = tests::reopen(directory.path(), &document);
+    check_timestamp_version(&baseline, initial).await;
+    let (old, new) = match initial {
+        TimeOrder::Increasing => (BlockTimeOrder::Verified(4), BlockTimeOrder::FirstBad(3)),
+        TimeOrder::Reversed => (BlockTimeOrder::FirstBad(3), BlockTimeOrder::Verified(4)),
+    };
+    assert_eq!(baseline.block_time_order().unwrap(), old);
+    drop(baseline);
+
+    let clean =
+        tests::reopen_overriding(fresh.path(), &fresh_document, 32, vec![alternative.clone()]);
+    assert_eq!(clean.block_time_order().unwrap(), BlockTimeOrder::Verified(0));
+    check_timestamp_version(&clean, changed).await;
+    assert_eq!(clean.block_time_order().unwrap(), new);
+
+    let reopened =
+        tests::reopen_overriding(directory.path(), &document, 32, vec![alternative.clone()]);
+    check_timestamp_version(&reopened, changed).await;
+    assert_eq!(reopened.block_time_order().unwrap(), new);
+    drop(reopened);
+    let identical = tests::reopen_overriding(directory.path(), &document, 32, vec![alternative]);
+    assert_eq!(identical.block_time_order().unwrap(), new);
+    check_timestamp_version(&identical, changed).await;
+}
+
+fn timestamp_override_history(order: TimeOrder) -> (Scratch, Vec<u8>, Vec<u8>) {
+    let (runtime, _, key) = timestamp_code(meta_type::<u64>());
+    let (alternative, _, other) = timestamp_code_with_prefix(&meta_type::<u64>(), "Alternative");
+    let ordered = [10_u64, 20, 30, 40, 50];
+    let reversed = [10_u64, 20, 40, 30, 50];
+    let (original, overridden) = match order {
+        TimeOrder::Increasing => (ordered, reversed),
+        TimeOrder::Reversed => (reversed, ordered),
+    };
+    let states: Vec<_> = original
+        .into_iter()
+        .zip(overridden)
+        .map(|(original, overridden)| {
+            BTreeMap::from([
+                (Vec::from(CODE), runtime.clone()),
+                (key.clone(), original.encode()),
+                (other.clone(), overridden.encode()),
+            ])
+        })
+        .collect();
+    let (directory, store, headers, mut authority, document) =
+        setup(&states, json!({}), json!({}), 0);
+    for point in 1..states.len() {
+        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+    }
+    drop(store);
+    (directory, document, alternative)
+}
+
+async fn check_timestamp_version(store: &Arc<Store>, order: TimeOrder) {
+    let mut session = tests::session(store, 64 << 20).await;
+    let sql = "SELECT value FROM Timestamp.Now TIMESTAMP AS OF '1970-01-01T00:00:00.025Z'";
+    if matches!(order, TimeOrder::Reversed) {
+        let result = Box::pin(session.execute(sql, ParamValues::List(Vec::new()))).await;
+        let error = result.err().expect("an interior reversal must refuse timestamp selection");
+        let report = shukuzo_core::error::report(&error);
+        assert!(report.contains("blocks 2 and 3 are out of order"), "{report}");
+    } else {
+        let rows = tests::rows(&mut session, sql).await;
+        assert_eq!(rows.schema().field(0).data_type(), &DataType::UInt64);
+        assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[20]);
+    }
+}
+
+#[tokio::test]
+async fn temporal_discards_existing_height_only_order() {
+    let (directory, document, _) = timestamp_override_history(TimeOrder::Reversed);
+    {
+        let database = redb::Database::open(directory.path().join("store.redb")).unwrap();
+        let write = database.begin_write().unwrap();
+        let _ = write
+            .open_table(redb::TableDefinition::<u8, u32>::new("metadata"))
+            .unwrap()
+            .insert(16, 4)
+            .unwrap();
+        write.commit().unwrap();
+    }
+    let store = tests::reopen(directory.path(), &document);
+    check_timestamp_version(&store, TimeOrder::Reversed).await;
+    assert_eq!(store.block_time_order().unwrap(), BlockTimeOrder::FirstBad(3));
+}
+
+async fn timestamp_parameters(session: &Session) {
+    let at_parameter = "SELECT value FROM Timestamp.Now TIMESTAMP AS OF $1";
+    for value in [
+        datafusion::common::ScalarValue::Utf8(Some(String::from("1970-01-01T00:00:00.020Z"))),
+        datafusion::common::ScalarValue::TimestampMillisecond(Some(20), Some(Arc::from("UTC"))),
+    ] {
+        let (logical, _) = session
+            .prepare(
+                at_parameter,
+                ParamValues::List(vec![datafusion::common::metadata::ScalarAndMetadata::from(
+                    value,
+                )]),
+                false,
+            )
+            .await
+            .unwrap();
+        let batches = datafusion::dataframe::DataFrame::new(session.state().clone(), logical)
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches[0].column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(),
+            &[20]
+        );
+    }
+}
+
+#[tokio::test]
+async fn temporal_block_coverage_follows_the_authored_number() {
+    let (_directory, store, _, _) = tests::store(1, None);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT count(*) FROM blocks LIMIT 0";
+    let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+    assert!(
+        shukuzo_core::error::report(&error).contains("no header is kept at block 1"),
+        "{error}"
+    );
+    let rows = tests::rows(
+        &mut session,
+        "WITH held AS (SELECT number AS height FROM blocks) SELECT height FROM held WHERE height BETWEEN 4093 AND 4094 ORDER BY height",
+    )
+    .await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4093, 4094]);
+}
+
+#[tokio::test]
+async fn temporal_timestamp_coverage_is_checked_before_limit_zero() {
+    let (runtime, _, key) = timestamp_code(meta_type::<String>());
+    let state = BTreeMap::from([
+        (Vec::from(CODE), runtime),
+        (key, String::from("not a timestamp").encode()),
+    ]);
+    let (_directory, store, headers, mut authority, _document) =
+        setup(&[state.clone(), state.clone()], json!({}), json!({}), 0);
+    append(&store, &mut authority, &headers[1], &state, &state);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(&mut session, "SELECT number FROM blocks WHERE number = 1").await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[1]);
+    let sql = "SELECT timestamp FROM blocks WHERE number = 1 LIMIT 0";
+    let error = session
+        .stream(sql, ParamValues::List(Vec::new()))
+        .await
+        .err()
+        .expect("the timestamp declaration is invalid before output admission");
+    let message = shukuzo_core::error::report(&error);
+    assert!(message.contains("timestamp") && message.contains("block 1"), "{message}");
 }

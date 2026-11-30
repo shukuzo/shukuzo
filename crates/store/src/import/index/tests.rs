@@ -175,6 +175,7 @@ pub(crate) fn storage(
                 present,
                 written[at..end].iter().map(|row| (row.1, row.2)),
                 &mut index::KeyFold {
+                    domains: None,
                     schemas: &schemas,
                     points: &points,
                     entry,
@@ -1125,6 +1126,17 @@ fn finalized_raw_address_signer_has_its_index_row() {
     for (position, Row { key, block, value }) in rows {
         let encoded = &extrinsics[position];
         let account = table.signed_account(encoded, &mut admission()).unwrap().unwrap();
+        assert_eq!(
+            extraction::signer(
+                Some(&table),
+                encoded,
+                raw_signer::NUMBER,
+                position as u32,
+                &mut admission()
+            )
+            .unwrap(),
+            Some(account)
+        );
         if position == raw_signer::RAW {
             assert_eq!(account, raw_signer::ACCOUNT);
         }
@@ -1571,6 +1583,7 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
         };
         let declarations = [(1..=end, None)];
         let wanted = [index::Wanted {
+            occurrence: None,
             index: &index,
             declarations: schemas.as_slice(),
             blocks: if birth { 3 } else { 2 }..=end,
@@ -1724,6 +1737,7 @@ fn membership_output_capacity_and_scratch_share_bounded_admission() {
                 true,
                 (2..BLOCKS_PER_FILE).map(|block| (block, block % 2 != 0)),
                 &mut index::KeyFold {
+                    domains: None,
                     schemas: &sources,
                     points: &(2..=BLOCKS_PER_FILE - 1),
                     entry: &entry("First"),
@@ -1807,12 +1821,26 @@ fn v14_bodies_resolve_their_signers() {
                     &declared.types,
                 )
                 .unwrap();
+                let signer = extraction::signer(
+                    table.as_deref(),
+                    encoded,
+                    number,
+                    position,
+                    &mut admission(),
+                )
+                .unwrap();
                 let Some(payload) = decoded.signature_payload() else {
                     assert!(row.is_none());
+                    assert!(signer.is_none());
                     continue;
                 };
                 // MultiAddress::Id is SCALE variant zero, one byte before the account.
                 let account = &encoded[payload.address_range()][1..];
+                assert_eq!(
+                    signer,
+                    Some(account),
+                    "spec {spec} block {number} extrinsic {position}"
+                );
                 assert_eq!(
                     row,
                     Some(Row {
@@ -2181,7 +2209,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
     let Entry::Main(absent) = entry("Repeated") else { unreachable!("main storage source") };
     assert!(inventory(4092).position(absent.bytes()).is_none());
     assert!(inventory(4093).position(absent.bytes()).is_some());
-    let derived: Vec<_> = published
+    let derived: BTreeMap<_, _> = published
         .published
         .catalogue
         .iter()
@@ -2193,10 +2221,10 @@ fn closing_and_kept_file_index_rows_are_equal() {
                 )
             )
         })
-        .map(|(_, record)| record.record().file)
+        .map(|(_, record)| (record.record().file.hash(), record.record().file))
         .collect();
     assert_ne!(derived.len(), 0);
-    for file in derived {
+    for (_, file) in derived {
         std::fs::remove_file(store.core().directory.join(file.name())).unwrap();
         store.core().readers.remove(&file.hash());
     }
@@ -2217,6 +2245,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
     )];
     let ranges = [4092..=4095, 4094..=4095];
     let wanted = ranges.clone().map(|blocks| index::Wanted {
+        occurrence: None,
         index: &index,
         declarations: schemas.as_slice(),
         blocks,
@@ -2307,6 +2336,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
             None,
             store.chain(),
             &index,
+            None,
             &schemas,
             &declarations,
             blocks,
@@ -2591,3 +2621,8 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
         assert_eq!(rows, expected[..2]);
     }
 }
+
+mod extraction;
+mod readiness;
+
+mod boundary;

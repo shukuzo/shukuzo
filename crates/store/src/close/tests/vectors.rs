@@ -73,7 +73,7 @@ fn typed_rows_follow_arrow_shape() {
             .collect(),
     )
     .unwrap();
-    for (entry, (_, value)) in &values {
+    for entry in values.keys() {
         let (typed, logical, physical) = file(
             &store,
             &Kind::Storage(Storage::Changes(entry.clone())),
@@ -82,7 +82,7 @@ fn typed_rows_follow_arrow_shape() {
         );
         assert!(typed, "{}", names[entry]);
         assert_eq!(logical, 1);
-        assert_eq!(physical, expected_rows(&names[entry], value), "{}", names[entry]);
+        assert_eq!(physical, 1, "{}", names[entry]);
     }
 }
 
@@ -107,22 +107,6 @@ fn open(directory: &std::path::Path) -> Arc<Store> {
         &crate::testing::RANDOMNESS,
     )
     .unwrap()
-}
-
-/// The physical rows a recorded value of the entry `name` closes into: one per event for the
-/// event list, one otherwise.
-fn expected_rows(name: &str, value: &[u8]) -> i64 {
-    if name == "System.Events" {
-        let mut input = value;
-        let count =
-            <parity_scale_codec::Compact<u32> as parity_scale_codec::Decode>::decode(&mut input)
-                .unwrap()
-                .0;
-        assert!(count > 1);
-        i64::from(count)
-    } else {
-        1
-    }
 }
 
 /// Writes `kind` over `blocks` raw and in its selected form, checks that both decode to the same

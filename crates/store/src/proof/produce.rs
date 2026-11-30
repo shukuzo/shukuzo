@@ -105,8 +105,16 @@ pub fn interval(
         pending: entries.iter().map(|entry| (entry.clone(), blocks.clone())).collect(),
     };
     while let Some((entry, span)) = gathered.pending.pop_front() {
-        availability::prerequisite(store, &published, &catalogue, &span, &entry)?;
-        let selected = chosen(&catalogue, &published.published, &entry, &span)?;
+        let physical;
+        let file_entry = if matches!(entry, Entry::Index(_)) {
+            physical =
+                store.core().interpretation.entry(crate::import::Occurrence::Keys, &entry)?;
+            &physical
+        } else {
+            &entry
+        };
+        availability::prerequisite(store, &published, &catalogue, &span, file_entry)?;
+        let selected = chosen(&catalogue, &published.published, file_entry, &span)?;
         follow(store, &published, &entry, selected, first, &mut gathered)?;
     }
     let Gathered { files, from, to, pending: _ } = gathered;
@@ -180,7 +188,7 @@ fn chosen(
             }
         }
     } else {
-        let latest = catalogue.latest(entry, start)?;
+        let latest = catalogue.latest(entry, start);
         let anchor = crate::state::kept::bounded(published, latest, start, None);
         if let Some(crate::import::history::point::Catalogued { key: (_, origin), held: record }) =
             anchor.snapshot()
@@ -260,7 +268,7 @@ fn follow(
             pending.push_back((Entry::Main(Entry::of(CODE).into_owned()), states));
         }
         if matches!(entry, Entry::Index(_)) {
-            index_sources(store, current, entry, point, &range, &file_kind, pending)?;
+            index_sources(store, current, entry, point, &range, pending)?;
         }
     }
     Ok(())
@@ -284,22 +292,14 @@ fn index_sources(
     entry: &Entry,
     point: u32,
     range: &RangeInclusive<u32>,
-    kind: &file::Storage,
     pending: &mut VecDeque<(Entry, RangeInclusive<u32>)>,
 ) -> Result<(), StoreError> {
-    let changes = matches!(kind, file::Storage::Changes(_));
     let (typed, _typed) = code::history::metadata(store, current, point..=*range.end(), None)?;
     for (blocks, metadata, _) in typed {
         let (candidates, _candidates_charge) = store.indices(&metadata, None, None)?;
-        for source in candidates.get(entry).into_iter().flat_map(BTreeMap::keys) {
-            let extrinsics = matches!(source, Entry::Extrinsics);
-            if extrinsics && !changes {
-                continue;
-            }
-            let start =
-                if extrinsics { (*blocks.start()).max(*range.start()) } else { *blocks.start() };
-            if start <= *blocks.end() {
-                pending.push_back((source.clone(), start..=*blocks.end()));
+        for (source, positions) in candidates.get(entry).into_iter().flatten() {
+            if !matches!(source, Entry::Extrinsics) && !positions.is_empty() {
+                pending.push_back((source.clone(), blocks.clone()));
             }
         }
         pending.push_back((Entry::Main(Entry::of(CODE).into_owned()), code::parents(&blocks)));

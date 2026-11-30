@@ -84,12 +84,12 @@ async fn query_output_renders_as_designed() {
         table(&schema, batches).await,
         (
             [
-                "block        hash           extrinsics    pallet",
-                "9,285,402    0x8c1f\u{2026}20ab            41    System",
-                "9,285,403    0x1b9e\u{2026}c402            17",
-                "1,009,285,404    0x5d07\u{2026}e19a         1,029    SubtensorModule",
-                "        7    0x0001\u{2026}0002             0    Aura",
-                "",
+                String::from("block        hash                                                                  extrinsics    pallet"),
+                format!("9,285,402    0x8c1f{}20ab            41    System", "55".repeat(28)),
+                format!("9,285,403    0x1b9e{}c402            17    NULL", "55".repeat(28)),
+                format!("1,009,285,404    0x5d07{}e19a         1,029    SubtensorModule", "55".repeat(28)),
+                format!("        7    0x0001{}0002             0    Aura", "55".repeat(28)),
+                String::new(),
             ]
             .join("\n"),
             4
@@ -186,4 +186,40 @@ async fn query_output_propagates_partial_write_and_final_flush_failures() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn table_distinguishes_empty_text_from_null_and_renders_accounts() {
+    use shukuzo_core::schema::ACCOUNT;
+    use shukuzo_sql::status::SS58_FORMAT;
+    use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
+    use std::collections::HashMap;
+
+    let schema = Arc::new(
+        Schema::new(vec![
+            Field::new("text", DataType::Utf8, true),
+            Field::new("address", DataType::FixedSizeBinary(32), false)
+                .with_metadata(HashMap::from([(String::from(ACCOUNT), String::from("true"))])),
+        ])
+        .with_metadata(HashMap::from([(String::from(SS58_FORMAT), String::from("105"))])),
+    );
+    let bytes = [11_u8; 32];
+    let address =
+        AccountId32::new(bytes).to_ss58check_with_version(Ss58AddressFormat::from(105_u16));
+    let records = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec![Some(""), Some("NULL"), None])),
+            Arc::new(FixedSizeBinaryArray::try_from_iter([bytes; 3].into_iter()).unwrap()),
+        ],
+    )
+    .unwrap();
+    let (lines, count) = table(&schema, vec![records]).await;
+    assert_eq!(count, 3);
+    assert_eq!(
+        lines,
+        format!(
+            "text      address\n          {address}\n\"NULL\"    {address}\nNULL      {address}\n"
+        )
+    );
 }

@@ -109,7 +109,11 @@ fn unexecuted(published: &crate::store::Published, start: u32) -> Option<RangeIn
 
 /// `window` from the lowest block the SDK client pins, where that is lower.
 pub(crate) fn pinned(store: &Store, window: RangeInclusive<u32>) -> RangeInclusive<u32> {
-    match store.pin_floor() {
+    pin_window(store.pin_floor(), window)
+}
+
+fn pin_window(floor: Option<u32>, window: RangeInclusive<u32>) -> RangeInclusive<u32> {
+    match floor {
         Some(pinned) => (*window.start()).min(pinned)..=*window.end(),
         None => window,
     }
@@ -128,9 +132,13 @@ pub(crate) fn first(head: u32, states: Option<core::num::NonZeroU32>, first_kept
 /// The blocks whose bodies and history the store keeps in `read`, as reads see them: the
 /// [`window`], or every block before the store's first finalized head, when pruning has removed
 /// nothing.
-pub(crate) fn kept(store: &Store, published: &crate::store::Published) -> RangeInclusive<u32> {
-    match window(store, published) {
-        Some(window) => window,
+pub(crate) fn kept(
+    store: &Store,
+    published: &crate::store::Published,
+    pin_floor: Option<u32>,
+) -> RangeInclusive<u32> {
+    match committed(published, store.pruning().states) {
+        Some(window) => pin_window(pin_floor, window),
         None => 0..=u32::MAX,
     }
 }
@@ -208,9 +216,25 @@ fn require_typed(
         let Some(metadata) = metadata else { continue };
         let (candidates, _) = store.indices(metadata, None, None)?;
         for (index, sources) in &candidates {
-            let Some(ranges) = indices.get(index) else { continue };
-            require_sources(ranges, sources, selected, required);
+            require_index(store, index, sources, indices, selected, required)?;
         }
+    }
+    Ok(())
+}
+
+/// Adds the physical occurrences' source requirements for one logical index.
+fn require_index(
+    store: &Store,
+    index: &Entry,
+    sources: &BTreeMap<Entry, Vec<usize>>,
+    indices: &Ranges,
+    selected: &RangeInclusive<u32>,
+    required: &mut Ranges,
+) -> Result<(), StoreError> {
+    for occurrence in crate::import::index::identity::Occurrence::ALL {
+        let physical = store.core().interpretation.entry(occurrence, index)?;
+        let Some(ranges) = indices.get(&physical) else { continue };
+        require_sources(ranges, sources, selected, required, occurrence);
     }
     Ok(())
 }
@@ -222,6 +246,7 @@ fn require_sources(
     sources: &BTreeMap<Entry, Vec<usize>>,
     selected: &RangeInclusive<u32>,
     required: &mut BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
+    occurrence: crate::import::index::identity::Occurrence,
 ) {
     let code = Entry::Main(Entry::of(CODE).into_owned());
     let children = Entry::Main(
@@ -236,10 +261,12 @@ fn require_sources(
         // Only the blocks this code types derive the index from these sources; the
         // range's first point is its snapshot, which reads no body.
         let end = (*range.end()).min(*selected.end());
-        for entry in sources
-            .keys()
-            .chain(if !sources.contains_key(&code) { Some(&code) } else { None })
-            .chain(if child_roots { Some(&children) } else { None })
+        let matching = sources
+            .iter()
+            .filter(|(entry, positions)| occurrence_of(entry, positions) == occurrence)
+            .map(|(entry, _)| entry);
+        for entry in
+            matching.chain(Some(&code)).chain(if child_roots { Some(&children) } else { None })
         {
             let start = if selected.start() > range.start() {
                 Some(*selected.start())
@@ -257,6 +284,14 @@ fn require_sources(
 /// Whether pruning leaves the file of `kind` at `from` with the blocks `range`, given the first
 /// block `start` its kind keeps, each entry's snapshot floor, the runtime code entries and the
 /// closing parent.
+fn occurrence_of(entry: &Entry, positions: &[usize]) -> crate::import::Occurrence {
+    use crate::import::Occurrence;
+    if matches!(entry, Entry::Extrinsics) {
+        return Occurrence::Signers;
+    }
+    if positions.is_empty() { Occurrence::Events } else { Occurrence::Keys }
+}
+
 fn retains(
     kind: &Kind,
     from: u32,
@@ -460,7 +495,14 @@ fn replay_floors(
         else {
             continue;
         };
-        let Some(((_, at), _)) = files.range((kind.clone(), 0)..=(kind.clone(), last)).next_back()
+        // A key transition compares two declarations. The private parent state uses the
+        // code that executed it, which comes from the state before that parent.
+        let at = if matches!(entry, Entry::Main(key) if key.bytes() == CODE) {
+            last.min(parent.saturating_sub(1))
+        } else {
+            last
+        };
+        let Some(((_, at), _)) = files.range((kind.clone(), 0)..=(kind.clone(), at)).next_back()
         else {
             continue;
         };
@@ -522,8 +564,10 @@ fn removals(
                 && index
             {
                 indices.entry(entry.clone()).or_insert(Vec::new()).push(
-                    (*from - u32::from(matches!(kind, Kind::Storage(file::Storage::Changes(_)))))
-                        ..=to,
+                    from.saturating_sub(u32::from(matches!(
+                        kind,
+                        Kind::Storage(file::Storage::Changes(_))
+                    )))..=to,
                 );
             }
         }
@@ -831,7 +875,7 @@ fn commit_removal(
     forget_removals(store, &mut next, &write, state, remaining)?;
     {
         let mut marked = write.open_table(REPLAY_FILES)?;
-        record_retirements(&mut marked, &hidden)?;
+        record_retirements(&mut marked, &mut next.catalogue, &hidden)?;
         marked.retain(|key, hash| {
             next.catalogue.get(&key).is_some_and(|row| row.record().file.hash().0 == hash)
         })?;
@@ -873,7 +917,7 @@ fn forget_removals<'removal>(
             if let (Kind::Storage(file::Storage::Changes(entry)), Some(point), Some(flat)) =
                 (kind, point, flat.as_mut())
             {
-                crate::point::forget(store.core(), flat, &next.ranges, entry, vec![point])?;
+                crate::point::forget(store.core(), flat, &next.catalogue, entry, vec![point])?;
             }
         }
     }
@@ -898,7 +942,7 @@ fn bound_retirements(
             bound.open_table(crate::store::METADATA)?.insert(crate::store::FIRST_KEPT, floor)?;
     }
     let mut marked = bound.open_table(REPLAY_FILES)?;
-    record_retirements(&mut marked, hidden)?;
+    record_retirements(&mut marked, &mut next.catalogue, hidden)?;
     let mut body_rows = None;
     for Removal { kind, from, range: _, file, previously_private } in remove {
         if holds_bodies(kind) {
@@ -919,7 +963,10 @@ fn bound_retirements(
             }
             next.remove(&key);
         } else if !previously_private {
-            let _ = marked.insert((kind.clone(), *from), file.hash().0)?;
+            let key = (kind.clone(), *from);
+            let hash = file.hash().0;
+            let _ = marked.insert(&key, &hash)?;
+            next.catalogue.retire(&key, &hash);
         }
     }
     drop((marked, body_rows));
@@ -931,10 +978,12 @@ fn bound_retirements(
 
 fn record_retirements(
     marked: &mut redb::Table<'_, (Kind, u32), [u8; crate::store::blockchain::HASH_LEN]>,
+    catalogue: &mut crate::store::Catalogue,
     hidden: &[ReplayFile],
 ) -> Result<(), StoreError> {
     for ReplayFile { key, hash } in hidden {
         let _ = marked.insert(key, hash)?;
+        catalogue.retire(key, hash);
     }
     Ok(())
 }

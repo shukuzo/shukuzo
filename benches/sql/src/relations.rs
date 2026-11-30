@@ -2,8 +2,8 @@
 //! built from the committed slice of recorded Finney blocks, as series on one input: a session at
 //! the head, at the other kept places and on a new head owner, whose first statement declares
 //! the head's relations; a head table at 1, 100 and all its rows and by one key; history over 1,
-//! 16 and 128 blocks, typed and through `storage`; the newest and the filtered extrinsics and
-//! events; an account's index; blocks; counts; and the shell's catalogue statements. Each answer
+//! 16 and 128 blocks and historical points; the newest and the filtered extrinsics and
+//! event writes; an account's index; blocks; counts; and the shell's catalogue statements. Each answer
 //! starts a session at the head from the one owner of its declarations, plans the statement and
 //! reads every batch.
 use crate::{memory, query, slice};
@@ -65,97 +65,84 @@ pub(crate) fn run() {
         assert_eq!(rows(&Head::new(Arc::clone(&store)), "SELECT 1"), 1);
     });
 
-    let window = format!("block BETWEEN {} AND {last}", first + 1);
-    let identity = {
-        let batches = query::answer(
-            &runtime,
-            &owner,
-            &head,
-            "SELECT encode(metadata_identity, 'hex') FROM runtimes WHERE spec_version = 447",
-        );
-        arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap()
-    };
+    let start = first + 1;
     let statements = [
-        ("answer System.Account LIMIT 1", r#"SELECT * FROM "System"."Account" LIMIT 1"#.to_owned()),
+        (
+            "answer System.Account LIMIT 1",
+            r#"SELECT key_0, hashed, value FROM "System"."Account" LIMIT 1"#.to_owned(),
+        ),
         (
             "answer System.Account LIMIT 100",
-            r#"SELECT * FROM "System"."Account" LIMIT 100"#.to_owned(),
+            r#"SELECT key_0, hashed, value FROM "System"."Account" LIMIT 100"#.to_owned(),
         ),
-        ("answer System.Account", r#"SELECT * FROM "System"."Account""#.to_owned()),
+        (
+            "answer System.Account",
+            r#"SELECT key_0, hashed, value FROM "System"."Account""#.to_owned(),
+        ),
         (
             "answer System.Account by key",
-            format!(r#"SELECT * FROM "System"."Account" WHERE key_0 = X'{account}'"#),
-        ),
-        (
-            "answer System.Number_history of 1 block",
-            format!(r#"SELECT * FROM "System"."Number_history" WHERE block = {last}"#),
-        ),
-        (
-            "answer System.Number_history of 16 blocks",
             format!(
-                r#"SELECT * FROM "System"."Number_history" WHERE block BETWEEN {} AND {last}"#,
-                last - 15
+                r#"SELECT key_0, hashed, value FROM "System"."Account" WHERE key_0 = X'{account}'"#
             ),
         ),
         (
-            "answer System.Number_history of 128 blocks",
-            format!(r#"SELECT * FROM "System"."Number_history" WHERE {window}"#),
+            "answer System.Number changes of 1 block",
+            format!("SELECT * FROM table_changes('System.Number', {last}, {last})"),
         ),
         (
-            "answer System.Events_history of 1 block",
-            format!(
-                r#"SELECT * FROM "System"."Events_history" WHERE block = {last} AND index IS NOT NULL"#
-            ),
+            "answer System.Number changes of 16 blocks",
+            format!("SELECT * FROM table_changes('System.Number', {}, {last})", last - 15),
         ),
         (
-            "answer System.Events_history of 16 blocks",
-            format!(
-                r#"SELECT * FROM "System"."Events_history" WHERE block BETWEEN {} AND {last} AND index IS NOT NULL"#,
-                last - 15
-            ),
+            "answer System.Number changes of 128 blocks",
+            format!("SELECT * FROM table_changes('System.Number', {start}, {last})"),
         ),
         (
-            "answer System.Events_history of 128 blocks",
-            format!(
-                r#"SELECT * FROM "System"."Events_history" WHERE {window} AND index IS NOT NULL"#
-            ),
+            "answer System.Events changes of 1 block",
+            format!("SELECT * FROM table_changes('System.Events', {last}, {last})"),
         ),
         (
-            "answer storage of 1 block",
-            format!("SELECT * FROM storage('System', 'Number', X'{identity}', {last}, {last})"),
+            "answer System.Events changes of 16 blocks",
+            format!("SELECT * FROM table_changes('System.Events', {}, {last})", last - 15),
         ),
         (
-            "answer storage of 16 blocks",
-            format!(
-                "SELECT * FROM storage('System', 'Number', X'{identity}', {}, {last})",
-                last - 15
-            ),
+            "answer System.Events changes of 128 blocks",
+            format!("SELECT * FROM table_changes('System.Events', {start}, {last})"),
         ),
         (
-            "answer storage of 128 blocks",
-            format!(
-                "SELECT * FROM storage('System', 'Number', X'{identity}', {}, {last})",
-                first + 1
-            ),
+            "answer System.Number version at last block",
+            format!("SELECT * FROM System.Number VERSION AS OF {last}"),
+        ),
+        (
+            "answer System.Number version 15 blocks before last",
+            format!("SELECT * FROM System.Number VERSION AS OF {}", last - 15),
+        ),
+        (
+            "answer System.Number version at start of the slice",
+            format!("SELECT * FROM System.Number VERSION AS OF {start}"),
         ),
         (
             "answer extrinsics newest 200",
-            "SELECT * FROM extrinsics ORDER BY block DESC, index DESC LIMIT 200".to_owned(),
+            format!(
+                "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN {start} AND {last} ORDER BY block DESC, index DESC LIMIT 200"
+            ),
         ),
         (
             "answer extrinsics of one signer",
-            format!("SELECT * FROM extrinsics WHERE signed_account = X'{signer}'"),
+            format!(
+                "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN {start} AND {last} AND signed_account = X'{signer}'"
+            ),
         ),
         (
-            "answer events newest 200",
+            "answer newest event lists",
             format!(
-                r#"SELECT * FROM "System"."Events_history" WHERE {window} AND index IS NOT NULL ORDER BY block DESC, index DESC LIMIT 200"#
+                "SELECT * FROM table_changes('System.Events', {start}, {last}) WHERE hashed IS NOT NULL ORDER BY block DESC LIMIT 200"
             ),
         ),
         (
             "answer events of one kind",
             format!(
-                r#"SELECT * FROM "System"."Events_history" WHERE {window} AND index IS NOT NULL AND value.event.pallet = 'TransactionPayment' AND value.event.name = 'TransactionFeePaid'"#
+                "SELECT block, event FROM (SELECT block, unnest(value) AS event FROM table_changes('System.Events', {start}, {last})) WHERE event.event.pallet = 'TransactionPayment' AND event.event.name = 'TransactionFeePaid'"
             ),
         ),
         (
@@ -168,11 +155,14 @@ pub(crate) fn run() {
         ("answer blocks", "SELECT * FROM blocks".to_owned()),
         ("answer blocks newest 1", "SELECT * FROM blocks ORDER BY number DESC LIMIT 1".to_owned()),
         ("count blocks", "SELECT count(*) FROM blocks".to_owned()),
-        ("count extrinsics", "SELECT count(*) FROM extrinsics".to_owned()),
+        (
+            "count extrinsics",
+            format!("SELECT count(*) FROM extrinsics WHERE block BETWEEN {start} AND {last}"),
+        ),
         ("count System.Account", r#"SELECT count(*) FROM "System"."Account""#.to_owned()),
         (
-            "count System.Events_history",
-            format!(r#"SELECT count(*) FROM "System"."Events_history" WHERE {window}"#),
+            "count System.Events changes",
+            format!("SELECT count(*) FROM table_changes('System.Events', {start}, {last})"),
         ),
         ("answer SHOW TABLES", "SHOW TABLES".to_owned()),
         ("answer DESCRIBE System.Account", r#"DESCRIBE "System"."Account""#.to_owned()),
@@ -180,7 +170,9 @@ pub(crate) fn run() {
     // reason: the newest extrinsics take a third of a second, so each statement runs twice after
     // its first answer, which warms it.
     for (name, sql) in statements {
-        assert!(rows(&owner, &sql) > 0, "{sql}");
+        let count = rows(&owner, &sql);
+        assert!(count > 0, "{sql}");
+        println!("{name} yielded {count} rows");
         bench(name, 2, || rows(&owner, &sql));
     }
     for (place, block) in [

@@ -170,6 +170,7 @@ pub(crate) fn rows(
     captured: Option<&Arc<crate::store::Committed>>,
     chain: &crate::chain::Chain,
     index: &Entry,
+    occurrence: Option<super::identity::Occurrence>,
     schemas: &[(RangeInclusive<u32>, Option<Sources>)],
     declarations: &[(RangeInclusive<u32>, Option<schema::FileSchema>)],
     blocks: RangeInclusive<u32>,
@@ -179,11 +180,13 @@ pub(crate) fn rows(
     active: Option<&dyn Fn() -> bool>,
     emit: &mut dyn FnMut(Vec<file::Row>, Charge) -> Result<bool, StoreError>,
 ) -> Result<(), StoreError> {
-    let Some(parent) = blocks.start().checked_sub(1) else {
-        return Err(StoreError::MissingParentState { block: *blocks.start() });
-    };
+    let parent = blocks.start().saturating_sub(1);
     let point = parent.max(history);
-    let wanted = [Wanted { index, declarations: schemas, blocks: blocks.clone() }];
+    let wanted = Wanted::new(index, schemas, blocks.clone());
+    let wanted = [match occurrence {
+        Some(occurrence) => wanted.kind(occurrence),
+        None => wanted,
+    }];
     let read = Read { core, genesis: chain.genesis_hash(), point, budget };
     derive(
         &read,
@@ -213,7 +216,10 @@ fn derive(
 ) -> Result<(), StoreError> {
     let Read { core, genesis, point, budget } = *read;
     let end = *blocks.end();
-    let emit = &mut |_, rows, charge| emit(rows, charge);
+    let emit = &mut |_, batch| match batch {
+        crate::import::index::fold::Batch::Rows { rows, charge } => emit(rows, charge),
+        crate::import::index::fold::Batch::Refused(error) => Err(error),
+    };
     // Every read goes through this one publication, loaded under the lease, so the parent
     // state's merkle values, base keys and carried event values, the changes and the bodies
     // answer one publication's view, whose files the lease keeps.
@@ -245,9 +251,14 @@ fn derive(
             }
         }
     }
-    let _ = fold.begin(&Entry::Extrinsics)?;
-    if !replay_bodies(read, blocks, published, &mut fold, emit, active)? {
-        return Ok(());
+    if fold.needs_bodies() {
+        let _ = fold.begin(&Entry::Extrinsics)?;
+        let body_blocks = (*blocks.start()).max(1)..=*blocks.end();
+        if !body_blocks.is_empty()
+            && !replay_bodies(read, body_blocks, published, &mut fold, emit, active)?
+        {
+            return Ok(());
+        }
     }
     let _ = fold.finish(emit)?;
     Ok(())
@@ -647,6 +658,7 @@ mod tests {
             None,
             store.chain(),
             &index,
+            None,
             &schemas,
             &[],
             1..=6,
@@ -751,6 +763,7 @@ mod tests {
                 None,
                 store.chain(),
                 &index,
+                None,
                 &schemas,
                 &[],
                 1..=end,
@@ -792,6 +805,7 @@ mod tests {
             None,
             store.chain(),
             &index,
+            None,
             &schemas,
             &[],
             1..=end,
@@ -964,6 +978,7 @@ mod tests {
             None,
             store.chain(),
             index,
+            None,
             schemas,
             &[],
             blocks,
@@ -1206,6 +1221,7 @@ mod tests {
             None,
             store.chain(),
             &index,
+            None,
             &schemas,
             &[],
             1..=1,
@@ -1252,6 +1268,7 @@ mod tests {
             None,
             store.chain(),
             &index,
+            None,
             &schemas,
             &[],
             1..=1,

@@ -121,17 +121,18 @@ async fn projection_metadata_lives_through_stream_and_refunds_each_delivery() {
     let selected = reservation.new_empty();
     selected.try_grow(1200).unwrap();
     let source = Arc::new(HistoryTable {
+        outcomes: None,
         inputs: Vec::new(),
-        index: None,
         schema: fields(),
         selection: Some(Selection { _memory: Arc::new(selected), programs: Arc::from([]) }),
+        block_shares: 0,
         pool: Arc::clone(&pool),
     });
     let plan = Arc::new(Scan {
-        properties: source.properties(),
+        outcomes: None,
+        properties: source.properties(&source.schema, None, 1),
         source,
         projection_memory: reservation,
-        prefix: None,
         metrics: ExecutionPlanMetricsSet::new(),
         fetch: None,
         exclude_empty: false,

@@ -49,7 +49,7 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -209,7 +209,7 @@ fn constant(value: &ScalarValue) -> String {
 
 #[tokio::test]
 async fn three_relations_plan_once() {
-    let (_directory, store, _, _document) = store(1, None);
+    let (_directory, store) = genesis_store(1);
     let mut session = session(&store, 64 << 20).await;
     let passes = Arc::new(core::sync::atomic::AtomicUsize::new(0));
     let mut planners = session.state().expr_planners().to_vec();
@@ -217,7 +217,7 @@ async fn three_relations_plan_once() {
     *session.state_mut() = SessionStateBuilder::new_from_existing(session.state().clone())
         .with_expr_planners(planners)
         .build();
-    let plan = session.prepare("SELECT 'A27-left' || 'A27-right' AS marker FROM blocks b CROSS JOIN extrinsics e CROSS JOIN state c LIMIT 0", ParamValues::List(Vec::new()), false).await.map(|(plan, _)| plan).unwrap();
+    let plan = session.prepare("SELECT 'A27-left' || 'A27-right' AS marker FROM blocks b CROSS JOIN extrinsics e CROSS JOIN state c WHERE e.block >= 1 LIMIT 0", ParamValues::List(Vec::new()), false).await.map(|(plan, _)| plan).unwrap();
     assert_eq!(passes.load(core::sync::atomic::Ordering::Relaxed), 1);
     let batches = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
@@ -304,7 +304,9 @@ async fn sessions_share_the_declarations_of_their_metadata() {
         assert!(Arc::ptr_eq(session.tables(), &tables.upgrade().unwrap()));
         assert!(Arc::ptr_eq(&declared(&session), &declarations));
         assert_eq!(
-            rows(&mut session, "SELECT max(number) AS head FROM blocks").await.num_rows(),
+            rows(&mut session, "SELECT max(number) AS head FROM blocks WHERE number >= 4092")
+                .await
+                .num_rows(),
             1
         );
     }
@@ -409,6 +411,15 @@ fn reopen_with_blocks_per_file(
     document: &[u8],
     blocks_per_file: u32,
 ) -> Arc<Store> {
+    reopen_overriding(directory, document, blocks_per_file, Vec::new())
+}
+
+fn reopen_overriding(
+    directory: &Path,
+    document: &[u8],
+    blocks_per_file: u32,
+    overrides: Vec<Vec<u8>>,
+) -> Arc<Store> {
     let chain = Request::new(
         document,
         &executor(),
@@ -420,7 +431,7 @@ fn reopen_with_blocks_per_file(
     Store::open(
         directory,
         chain,
-        Vec::new(),
+        overrides,
         None,
         shukuzo_store::Resources {
             pools,
@@ -522,8 +533,12 @@ fn stored(
     format: Option<u16>,
     snapshots: &[(Entry, u32)],
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
+    closed(raw_states(count, 2), Default::default(), format, true, snapshots, &[])
+}
+
+fn raw_states(count: u32, last: u32) -> Vec<BTreeMap<Vec<u8>, Vec<u8>>> {
     let code = code(Vec::new());
-    let states: Vec<BTreeMap<Vec<u8>, Vec<u8>>> = (0..3)
+    (0..=last)
         .map(|block| {
             let mut state = BTreeMap::from([(CODE.to_vec(), code.clone())]);
             for key in 0..count {
@@ -536,8 +551,19 @@ fn stored(
             }
             state
         })
-        .collect();
-    closed(states, Default::default(), format, true, snapshots, &[])
+        .collect()
+}
+
+pub(crate) fn genesis_store(count: u32) -> (Scratch, Arc<Store>) {
+    genesis_store_at(count, 2)
+}
+
+pub(crate) fn genesis_store_at(count: u32, last: u32) -> (Scratch, Arc<Store>) {
+    let states = raw_states(count, last);
+    let (directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    (directory, store)
 }
 
 pub(crate) fn closed(
@@ -839,7 +865,7 @@ async fn uncovered_range_is_refused() {
     let (_directory, store, _, _document) = store(2, None);
     let session = session(&store, 64 << 20).await;
     // reason: the bootstrap block 4092 keeps its state; the block before it is not kept.
-    let error = history::table(
+    let error = table(
         &statement(&session),
         Entry::Main(Entry::of(&[7; 32]).into_owned()),
         4091..=4095,
@@ -851,7 +877,7 @@ async fn uncovered_range_is_refused() {
         matches!(error.find_root(), DataFusionError::External(error) if matches!(error.downcast_ref::<shukuzo_store::StoreError>(), Some(error @ shukuzo_store::StoreError::MissingHistory { block: 4091 }) if error.kind() == ErrorKind::Unavailable)),
         "{error}"
     );
-    let error = history::table(
+    let error = table(
         &statement(&session),
         Entry::Main(Entry::of(&[7; 32]).into_owned()),
         4093..=4096,
@@ -871,7 +897,7 @@ async fn history_stream_owns_core_and_memory() {
     let store_owner = Arc::downgrade(&store);
     let session = session(&store, 64 << 20).await;
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let (_, table) = history::table(
+    let (_, table) = table(
         &statement(&session),
         Entry::Main(Entry::of(&[7; 32]).into_owned()),
         4093..=4095,
@@ -919,11 +945,11 @@ async fn dropped_stream_stops_producer() {
     let owner = Arc::downgrade(&history);
     let schema = shukuzo_store::schema::raw("key", "value");
     let source = history::HistoryTable {
-        index: None,
+        outcomes: None,
         inputs: vec![history::Input {
             typed: None,
             read: history::Read::File {
-                view: history::FileView { history, index: None },
+                view: history,
                 kind: file::Storage::Changes(Entry::Main(Entry::of(&[7; 32]).into_owned())),
                 blocks: 4093..=4095,
                 _allocation: None,
@@ -931,6 +957,7 @@ async fn dropped_stream_stops_producer() {
         }],
         schema,
         selection: None,
+        block_shares: 0,
         pool: Arc::clone(&pool),
     };
     let mut stream = PartitionStream::execute(&source, context.task_ctx());
@@ -961,7 +988,7 @@ async fn dropped_stream_stops_producer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_survives_dropped_query() {
     let count = 16_384;
-    let (_directory, store, _, _document) = store(count, None);
+    let (_directory, store) = genesis_store(count);
     let mut session = session(&store, 256 << 20).await;
     let head = session.head().header().clone();
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
@@ -982,10 +1009,10 @@ async fn session_survives_dropped_query() {
     .unwrap();
     for (sql, expected) in [
         (
-            "SELECT count(*) FROM state WHERE from_block <= 4095 AND to_block > 4095 AND value IS NOT NULL",
+            "SELECT count(*) FROM state WHERE from_block <= 2 AND to_block > 2 AND value IS NOT NULL",
             i64::from(count / 4 * 3 + 1),
         ),
-        ("SELECT count(*) FROM storage_diff(4093, 4095)", i64::from(count)),
+        ("SELECT count(*) FROM storage_diff(0, 2)", i64::from(count)),
         (
             "SELECT count(*) FROM state WHERE genesis_hash NOT IN (SELECT genesis_hash FROM chains)",
             0,
@@ -1023,7 +1050,7 @@ async fn history_reads_hold_bounded_native_batches() {
         closed(vec![state; 3], Default::default(), None, true, &[], &[]);
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let session = session(&store, POOL).await;
-    let (_, table) = history::table(
+    let (_, table) = table(
         &statement(&session),
         entry.clone(),
         4093..=4095,
@@ -1044,9 +1071,10 @@ async fn history_reads_hold_bounded_native_batches() {
     assert!(snapshot.file().bytes() > POOL as u64);
     drop(snapshot);
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let (_, table) = crate::state::table(&statement(&session)).unwrap();
+    let (_, limited_state) =
+        crate::state::table(&statement(&session), 4092..=session.head().header().number).unwrap();
     let context = tests::context(&session);
-    let _ = context.register_table("state", Arc::new(table)).unwrap();
+    let _ = context.register_table("state", Arc::new(limited_state)).unwrap();
     let result = context.sql("SELECT count(value) FROM state").await.unwrap().collect().await;
     let error = result.expect_err("raw state reconstruction must fit the query pool");
     let root = error.find_root();
@@ -1064,9 +1092,10 @@ async fn history_reads_hold_bounded_native_batches() {
     assert_eq!(pool.reserved(), 0);
 
     let session = tests::session(&store, 64 << 20).await;
-    let (_, table) = crate::state::table(&statement(&session)).unwrap();
+    let (_, complete_state) =
+        crate::state::table(&statement(&session), 4092..=session.head().header().number).unwrap();
     let context = tests::context(&session);
-    let _ = context.register_table("state", Arc::new(table)).unwrap();
+    let _ = context.register_table("state", Arc::new(complete_state)).unwrap();
     assert_eq!(
         count(&context, "SELECT count(*) FROM state WHERE from_block=4092").await,
         i64::from(keys) + 1
@@ -1115,11 +1144,13 @@ async fn open_typed_reads_hold_bounded_batches() {
     }
     // reason: the smaller pool holds only bounded batches; the larger allows several partitions,
     // across which DataFusion would repartition the filtered open rows.
-    for bytes in [24 << 20, 64 << 20] {
+    for bytes in [128 << 20, 256 << 20] {
         let mut session = session(&store, bytes).await;
+        let config = session.state().config().clone().with_batch_size(1);
+        *session.state_mut().config_mut() = config;
         let counted = rows(
             &mut session,
-            r#"SELECT count(value) FROM "Wide"."Items_history" WHERE block >= 1"#,
+            "SELECT count(item) FROM (SELECT unnest(value) AS item FROM table_changes('Wide.Items', 1, 4))",
         )
         .await;
         assert_eq!(counted.column(0).as_primitive::<Int64Type>().value(0), 4 * 1024);
@@ -1141,7 +1172,6 @@ async fn storage_points_apply_writes_and_tombstones() {
             &statement(&session),
             Entry::Main(Entry::of(&[7; 32]).into_owned()),
             block,
-            None,
             None,
             None,
             None,
@@ -1197,7 +1227,7 @@ async fn an_entry_before_its_first_file_reads_absent() {
         .history(
             session.head(),
             &[shukuzo_store::import::Requested {
-                entries: Some(std::collections::BTreeSet::from([entry.clone()])),
+                entries: Some(BTreeSet::from([entry.clone()])),
                 blocks: 4093..=4095,
             }],
             None,
@@ -1207,8 +1237,7 @@ async fn an_entry_before_its_first_file_reads_absent() {
     assert_eq!(captured.kept(&entry, 4093..=4095).unwrap(), [expected]);
     for (block, expected) in [(4093, 0), (4094, 0), (4095, 1)] {
         let plan =
-            history::point(&statement(&session), entry.clone(), block, None, None, None, None)
-                .unwrap();
+            history::point(&statement(&session), entry.clone(), block, None, None, None).unwrap();
         let _ = context.deregister_table("point").unwrap();
         let _ = context.register_table("point", Arc::new(ViewTable::new(plan, None))).unwrap();
         assert_eq!(count(&context, "SELECT count(*) FROM point").await, expected, "{block}");
@@ -1320,7 +1349,7 @@ async fn history_keeps_writes_at_snapshot_point() {
         &[],
     );
     let session = session(&store, 64 << 20).await;
-    let (_, table) = history::table(
+    let (_, table) = table(
         &statement(&session),
         entry.clone(),
         4095..=4095,
@@ -1560,31 +1589,18 @@ async fn typed_points_preserve_values() {
             .await
             .unwrap();
     let _ = context.register_table("nullable_latest", Arc::new(latest)).unwrap();
-    let batches = context
-        .sql("SELECT key_0, index, block, value FROM nullable_latest ORDER BY key_0, index")
-        .await
-        .unwrap()
-        .collect()
-        .await
-        .unwrap();
-    let rows = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
-    assert_eq!(rows.num_rows(), 3);
+    let rows =
+        collected(&context, "SELECT key_0, block, value FROM nullable_latest ORDER BY key_0").await;
+    assert_eq!(rows.num_rows(), 2);
     assert_eq!(
         rows.column(0).as_primitive::<UInt32Type>(),
-        &arrow::array::UInt32Array::from(vec![Some(8), Some(8), None])
+        &arrow::array::UInt32Array::from(vec![Some(8), None])
     );
-    assert_eq!(
-        rows.column(1).as_primitive::<UInt32Type>(),
-        &arrow::array::UInt32Array::from(vec![Some(0), Some(1), None])
-    );
-    assert_eq!(
-        rows.column(2).as_primitive::<UInt32Type>(),
-        &arrow::array::UInt32Array::from(vec![4094, 4094, 4094])
-    );
-    assert_eq!(
-        rows.column(3).as_primitive::<UInt32Type>(),
-        &arrow::array::UInt32Array::from(vec![Some(18), Some(19), None])
-    );
+    assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[4094, 4094]);
+    let values = rows.column(2).as_list::<i32>();
+    assert_eq!(values.value_length(0), 2);
+    assert_eq!(values.value_length(1), 0);
+    assert_eq!(values.null_count(), 0);
     let identity = shukuzo_store::runtime::Code::new(&code, &executor())
         .unwrap()
         .metadata()
@@ -1623,7 +1639,7 @@ async fn typed_points_preserve_values() {
         opaque(rows.column(0)),
         [(Tree::Next(Box::new(Tree::Next(Box::new(Tree::Leaf(21))))).encode(), identity)]
     );
-    for (block, rows, markers, nulls) in [(4093, 4, 0, 2), (4094, 2, 2, 2), (4095, 2, 0, 1)] {
+    for (block, rows, empty) in [(4093, 2, 0), (4094, 2, 2), (4095, 1, 0)] {
         let (_, table) =
             typed_point(&session, Entry::Main(Entry::of(&vectors).into_owned()), block)
                 .await
@@ -1632,16 +1648,13 @@ async fn typed_points_preserve_values() {
         let _ = context.register_table("vectors", Arc::new(table)).unwrap();
         assert_eq!(count(&context, "SELECT count(*) FROM vectors").await, rows);
         assert_eq!(
-            count(&context, "SELECT count(*) FROM vectors WHERE index IS NULL").await,
-            markers
+            count(&context, "SELECT count(*) FROM vectors WHERE array_length(value) = 0").await,
+            empty
         );
-        assert_eq!(
-            count(&context, "SELECT count(*) FROM vectors WHERE value IS NULL").await,
-            nulls
-        );
+        assert_eq!(count(&context, "SELECT count(*) FROM vectors WHERE value IS NULL").await, 0);
         assert_eq!(count(&context, "SELECT count(*) FROM vectors WHERE hashed IS NULL").await, 0);
     }
-    let (_, history) = history::table(
+    let (_, history) = tests::table(
         &statement(&session),
         Entry::Main(Entry::of(&vectors).into_owned()),
         4093..=4095,
@@ -1649,28 +1662,30 @@ async fn typed_points_preserve_values() {
     )
     .unwrap();
     let _ = context.register_table("vector_history", Arc::new(history)).unwrap();
-    assert_eq!(count(&context, "SELECT count(*) FROM vector_history").await, 9);
-    assert_eq!(count(&context, "SELECT count(*) FROM vector_history WHERE hashed IS NULL AND key_0 = 1 AND block = 4095 AND index IS NULL").await, 1);
+    assert_eq!(count(&context, "SELECT count(*) FROM vector_history").await, 6);
+    assert_eq!(count(&context, "SELECT count(*) FROM vector_history WHERE hashed IS NULL AND key_0 = 1 AND block = 4095 AND value IS NULL").await, 1);
     assert_eq!(
-        count(&context, "SELECT count(*) FROM vectors WHERE key_0 = 0 AND value = 9 AND index = 0")
-            .await,
+        count(
+            &context,
+            "SELECT count(*) FROM vectors WHERE key_0 = 0 AND get_field(get_field(get_field(value[1], 'variants'), 'Some'), '_0') = 9"
+        )
+        .await,
         1
     );
     let (_, table) =
         typed_point(&session, Entry::Main(Entry::of(&nested).into_owned()), 4095).await.unwrap();
     let _ = context.register_table("nested", Arc::new(table)).unwrap();
     assert_eq!(
-        count(&context, "SELECT count(*) FROM nested WHERE array_length(value) = 0").await,
+        count(&context, "SELECT count(*) FROM nested WHERE array_length(value[2]) = 0").await,
         1
     );
-    assert_eq!(count(&context, "SELECT count(*) FROM nested WHERE get_field(value[1], 'tag') = 0 AND get_field(value[2], 'tag') = 1 AND get_field(get_field(get_field(value[2], 'variants'), 'Some'), '_0') = 2").await, 1);
+    assert_eq!(count(&context, "SELECT count(*) FROM nested WHERE get_field(value[1][1], 'tag') = 0 AND get_field(value[1][2], 'tag') = 1 AND get_field(get_field(get_field(value[1][2], 'variants'), 'Some'), '_0') = 2").await, 1);
     let (_, table) =
         typed_point(&session, Entry::Main(Entry::of(&trees).into_owned()), 4095).await.unwrap();
     let _ = context.register_table("trees", Arc::new(table)).unwrap();
-    let rows = collected(&context, "SELECT index, value FROM trees ORDER BY index").await;
-    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[0, 1]);
+    let rows = collected(&context, "SELECT unnest(value) AS value FROM trees").await;
     assert_eq!(
-        opaque(rows.column(1)),
+        opaque(rows.column(0)),
         [Tree::Next(Box::new(Tree::Leaf(2))), Tree::Next(Box::new(Tree::Leaf(12))),]
             .map(|tree| (tree.encode(), identity))
     );
@@ -1879,7 +1894,7 @@ async fn typed_extremes_survive_native_sql() {
             .collect();
         assert_eq!(tags, (0..variants).map(|tag| tag as u8).collect::<Vec<_>>());
         assert_eq!(count(&context, "SELECT count(*) FROM choices WHERE value.variants.\"Some\"._0.variants.\"V0\" = true").await, 1);
-        let (_, table) = history::table(
+        let (_, table) = tests::table(
             &statement(&session),
             Entry::Main(Entry::of(&choices).into_owned()),
             4093..=4095,
@@ -1912,7 +1927,9 @@ async fn typed_point(
         let metadata = source.code().metadata().unwrap();
         session.tables().store.storage(&metadata, &entry).unwrap().unwrap()
     };
-    crate::storage::table(&statement(session), entry, block, &storage, None, None)
+    let plan = history::point(&statement(session), entry, block, Some(storage), None, None)?;
+    let view = ViewTable::new(plan, None);
+    Ok((block..=block, view))
 }
 
 mod native;
@@ -2049,7 +2066,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
     let storage = Arc::new(
         shukuzo_store::schema::Storage::new(
             (metadata.identity(), Arc::clone(metadata.original())),
-            frame_decode::storage::StorageInfo {
+            &frame_decode::storage::StorageInfo {
                 keys: Vec::new().into(),
                 value_id,
                 default_value: None,
@@ -2064,7 +2081,10 @@ async fn typed_output_releases_finished_decoder_workspace() {
         storage: Some(storage),
         extrinsics: None,
         prefix: Vec::new(),
+        aligned: None,
+        removed: None,
         columns: None,
+        projection: None,
         runs: Arc::from([]),
     });
     let values: Vec<_> = (0..4).map(|_| Wide::Eight([3; 512])).collect();
@@ -2103,7 +2123,14 @@ async fn typed_output_releases_finished_decoder_workspace() {
                 let batch = batch?;
                 assert_eq!(batch.num_rows(), 1);
                 assert_eq!(
-                    batch.column(3).as_struct().column(0).as_primitive::<UInt8Type>().value(0),
+                    batch
+                        .column(2)
+                        .as_list::<i32>()
+                        .values()
+                        .as_struct()
+                        .column(0)
+                        .as_primitive::<UInt8Type>()
+                        .value(0),
                     7
                 );
                 let bytes = crate::table::batch_bytes(&batch);
@@ -2119,9 +2146,9 @@ async fn typed_output_releases_finished_decoder_workspace() {
     .try_collect::<Vec<_>>()
     .await
     .unwrap();
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     assert!(pool.reserved() > 0);
-    let nested = batches[0].column(3).as_struct().column(0).slice(0, 1);
+    let nested = batches[0].column(2).as_list::<i32>().values().as_struct().column(0).slice(0, 1);
     drop(batches);
     assert!(pool.reserved() > 0);
     assert_eq!(nested.as_primitive::<UInt8Type>().value(0), 7);
@@ -2173,4 +2200,114 @@ fn storage_rows(batch: &RecordBatch) -> Vec<(String, u32, Option<bool>, Option<S
             )
         })
         .collect()
+}
+
+pub(crate) fn table(
+    statement: &crate::tables::Statement,
+    entry: Entry,
+    blocks: core::ops::RangeInclusive<u32>,
+    schema: arrow::datatypes::SchemaRef,
+) -> datafusion::common::Result<(core::ops::RangeInclusive<u32>, ViewTable)> {
+    let from = *blocks.start();
+    let (_, plan) = super::read(
+        statement,
+        entry.clone(),
+        blocks.clone(),
+        from,
+        &Relation::Typed(schema),
+        None,
+    )?;
+    let table =
+        crate::status::table(statement, plan, Some(BTreeSet::from([entry])), blocks.clone())?;
+    Ok((blocks, table))
+}
+
+#[tokio::test]
+async fn integer_arithmetic_reports_overflow_before_returning_values() {
+    let (_directory, store, _, _document) = store(1, None);
+    for sql in [
+        "SELECT CAST(18446744073709551615 AS BIGINT UNSIGNED) + CAST(1 AS BIGINT UNSIGNED)",
+        "SELECT CAST(0 AS BIGINT UNSIGNED) - CAST(1 AS BIGINT UNSIGNED)",
+        "SELECT CAST(18446744073709551615 AS BIGINT UNSIGNED) * CAST(2 AS BIGINT UNSIGNED)",
+        "SELECT v.x + CAST(1 AS BIGINT UNSIGNED) FROM (VALUES (CAST(18446744073709551615 AS BIGINT UNSIGNED))) v(x)",
+        "SELECT * FROM table_changes('Ledger.Pair', CAST(18446744073709551615 AS BIGINT UNSIGNED) + CAST(1 AS BIGINT UNSIGNED))",
+    ] {
+        let session = session(&store, 64 << 20).await;
+        let error = match session.execute(sql, ParamValues::List(Vec::new())).await {
+            Err(error) => format!("{error}"),
+            Ok(mut reader) => format!("{}", reader.find_map(|batch| batch.err()).unwrap()),
+        };
+        assert!(error.to_ascii_lowercase().contains("overflow"), "{sql}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn integer_sums_use_exact_decimals() {
+    let (_directory, store, _, _document) = store(1, None);
+    for (selection, suffix, expected) in [
+        ("sum(x)", "", 36_893_488_147_419_103_230_i128),
+        ("sum(distinct x)", " GROUP BY g", 18_446_744_073_709_551_615_i128),
+        ("sum(x) OVER (PARTITION BY g)", " LIMIT 1", 36_893_488_147_419_103_230_i128),
+        (
+            "sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)",
+            " LIMIT 1",
+            36_893_488_147_419_103_230_i128,
+        ),
+    ] {
+        let sql = format!(
+            "SELECT {selection} FROM (VALUES (1, CAST(18446744073709551615 AS BIGINT UNSIGNED)), (1, CAST(18446744073709551615 AS BIGINT UNSIGNED))) AS v(g, x){suffix}"
+        );
+        let session = session(&store, 64 << 20).await;
+        let mut reader = session.execute(&sql, ParamValues::List(Vec::new())).await.unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 1, "{sql}");
+        assert_eq!(
+            ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
+            ScalarValue::Decimal128(Some(expected), 38, 0),
+            "{sql}"
+        );
+        assert!(reader.next().is_none(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn sql_rejects_ambiguous_struct_member_names() {
+    let (_directory, store, _, _document) = store(1, None);
+    for sql in [
+        "SELECT named_struct('name', 1, 'name', 2)",
+        "SELECT {'name': 1, 'name': 2}",
+        "SELECT get_field(named_struct('name', 1, 'name', 2), 'name')",
+    ] {
+        let session = session(&store, 64 << 20).await;
+        let error = match session.execute(sql, ParamValues::List(Vec::new())).await {
+            Err(error) => format!("{error}"),
+            Ok(mut reader) => format!("{}", reader.find_map(|batch| batch.err()).unwrap()),
+        };
+        assert!(error.contains("duplicate struct member \"name\""), "{sql}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn integer_sums_preserve_decimal_inputs_and_refuse_sliding_distinct() {
+    let (_directory, store, _, _document) = store(1, None);
+    let statement = session(&store, 64 << 20).await;
+    let sql = "SELECT sum(x) FROM (VALUES (CAST(340282366920938463463374607431768211455 AS DECIMAL(39,0))), (CAST(340282366920938463463374607431768211455 AS DECIMAL(39,0)))) v(x)";
+    let mut reader = statement.execute(sql, ParamValues::List(Vec::new())).await.unwrap();
+    let batch = reader.next().unwrap().unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    let expected = "680564733841876926926749214863536422910".parse::<i256>().unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
+        ScalarValue::Decimal256(Some(expected), 49, 0)
+    );
+    assert!(reader.next().is_none());
+    drop(reader);
+
+    let statement = session(&store, 64 << 20).await;
+    let sql = "SELECT sum(DISTINCT x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1), (2), (3)) v(x)";
+    let error = match statement.execute(sql, ParamValues::List(Vec::new())).await {
+        Err(error) => format!("{error}"),
+        Ok(mut reader) => format!("{}", reader.find_map(|batch| batch.err()).unwrap()),
+    };
+    assert!(error.contains("SUM(DISTINCT) over sliding window frames"), "{error}");
 }

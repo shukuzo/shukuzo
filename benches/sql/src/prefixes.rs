@@ -269,7 +269,7 @@ pub(crate) fn run() {
                     }
                 };
                 let sql = format!(
-                    "SELECT key_0, key_1, value FROM entry_at('\"Measure\".\"Map\"', {AT}){predicate} ORDER BY key_0, key_1"
+                    "SELECT key_0, key_1, value FROM \"Measure\".\"Map\" VERSION AS OF {AT}{predicate} ORDER BY key_0, key_1"
                 );
                 cases.push((name, selected, sql, expected(&storage, &input, concat, selected)));
             }

@@ -1,3 +1,4 @@
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -196,19 +197,26 @@ fn selection(run: &Run) -> Result<Selected, StoreError> {
 fn wanted_files<'indices>(
     run: &Run,
     indices: &'indices changes::Indices,
-) -> Vec<index::Wanted<'indices>> {
+    history: u32,
+) -> Result<Vec<index::Wanted<'indices>>, StoreError> {
     let end = run.number();
     let mut wanted = Vec::new();
-    for (entry, sources) in indices {
-        for held in index::ranges(sources) {
-            let from = (*held.start()).max(run.parent + 1);
-            let to = (*held.end()).min(end);
-            if from <= to {
-                wanted.push(index::Wanted::new(entry, sources.as_slice(), from..=to));
-            }
+    for occurrence in index::identity::Occurrence::ALL {
+        let Some(from) = close::index_start(occurrence, run.parent + 1, history) else { continue };
+        for (entry, sources) in indices {
+            let applicable = index::ranges(sources);
+            close::wanted_ranges(
+                &mut wanted,
+                entry,
+                sources,
+                &applicable,
+                from..=end,
+                occurrence,
+                run.store.chain().extension(),
+            )?;
         }
     }
-    wanted
+    Ok(wanted)
 }
 
 /// The files of the run's closing, from its starting snapshot or its changes, in the order they
@@ -227,12 +235,18 @@ fn write_files<
     let store = &run.store;
     let Selected { mut entries, prepared, indices } = selected;
     let starting = matches!(range, file::Range::Snapshot(_));
-    let wanted = wanted_files(run, &indices);
     // reason: the starting state is complete, so the execution derives its first block as any
     // other, against it; its files are the same whether or not validation has joined it.
     let history =
         index::first_point(&store.core().db.begin_read()?.open_table(METADATA)?)?.min(run.starting);
+    let wanted = wanted_files(run, &indices, history)?;
     let published = own(store, run, run.number())?;
+    let wanted = close::missing_indices(
+        wanted,
+        &store.core().interpretation,
+        &published.published.catalogue,
+    )?;
+
     let writing = close::Writing::new(store)?;
     let lease = Arc::new({
         let _files_guard = store.core().files.read();
@@ -438,14 +452,25 @@ pub(crate) fn validate(
     let reach = Reach { next, imported };
     let (mut joining, waiting, identities) = admitted(store, recorded, reach);
     let own_files = joining.len();
-    let (joined, dropped) = join_pending(store, read, reach, &mut joining)?;
+    let (joined, mut dropped) = join_pending(store, read, reach, &mut joining)?;
     if identities.is_none() && next == previous && joined.is_empty() {
         return Ok(false);
     }
-    order_joining(&mut joining, own_files);
-    let first = joining.iter().map(|file| first_kept(&file.record.range)).min();
-    let removed = replaced(store, &current, &joining)?;
-    let snapshots = captured(store, &current, &joining, &removed)?;
+    let mut kept_own = 0;
+    let mut derived = BTreeMap::<Kind, Vec<RangeInclusive<u32>>>::new();
+    let mut accepted = Vec::with_capacity(joining.len());
+    for (position, file) in joining.into_iter().enumerate() {
+        if can_join_derived(&current.published.catalogue, &mut derived, &file) {
+            kept_own += usize::from(position < own_files);
+            accepted.push(file);
+        } else {
+            dropped.push(file.record.file.hash());
+        }
+    }
+    order_joining(&mut accepted, kept_own);
+    let first = accepted.iter().map(|file| first_kept(&file.record.range)).min();
+    let removed = replaced(store, &current, &accepted)?;
+    let snapshots = captured(store, &current, &accepted, &removed)?;
     drop(current);
     let transaction = store.core().db.begin_write()?;
     // reason: a received or genesis seed has no head import to record its authenticated code
@@ -456,7 +481,7 @@ pub(crate) fn validate(
     if !close::record(
         store,
         transaction,
-        joining,
+        accepted,
         removed,
         None,
         |transaction, _next, _files, metadata| {
@@ -483,7 +508,7 @@ pub(crate) fn validate(
     }
     drop(waiting);
     drop(writing_guard);
-    // reason: the commit dropped the waiting records the joining execution's own files stand
+    // reason: the commit dropped the waiting records the accepted execution's own files stand
     // for; a file another record still names stays.
     crate::prune::unlink(store, dropped)?;
     drop(files_guard);
@@ -558,6 +583,32 @@ fn join_pending(
         }
     }
     Ok((joined, dropped))
+}
+
+/// An incoming certificate is optional when its range touches one already held. Raw
+/// history is promoted independently and later lookup can fill the rest of the gap.
+fn can_join_derived(
+    catalogue: &crate::store::Catalogue,
+    incoming: &mut BTreeMap<Kind, Vec<RangeInclusive<u32>>>,
+    file: &Written,
+) -> bool {
+    if !matches!(file.kind, Kind::Storage(Storage::Changes(Entry::Index(_)))) {
+        return true;
+    }
+    let blocks = file.record.range.blocks();
+    let from = *blocks.start();
+    let kind = &file.kind;
+    if index::prepare::covered(catalogue, kind, from).is_some()
+        || catalogue.range((kind.clone(), from)..=(kind.clone(), *blocks.end())).next().is_some()
+    {
+        return false;
+    }
+    let spans = incoming.entry(kind.clone()).or_insert(Vec::new());
+    if spans.iter().any(|span| span.start() <= blocks.end() && blocks.start() <= span.end()) {
+        return false;
+    }
+    spans.push(blocks);
+    true
 }
 
 /// Orders `joining` as the view applies it: the waiting records first, and the files of one kind

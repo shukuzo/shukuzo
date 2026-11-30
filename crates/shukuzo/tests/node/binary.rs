@@ -82,6 +82,10 @@ fn values(text: &str) -> Vec<&str> {
     values
 }
 
+fn endings(text: &str) -> Vec<&str> {
+    text.lines().filter(|line| matches!(*line, "Success." | "Incomplete.")).collect()
+}
+
 fn shell(args: &[&str], input: &str) -> Output {
     let output = collected(command(&["shell"]).args(args), Some(input.as_bytes()), wait::START);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -210,6 +214,7 @@ fn binary_commands() {
     // it and so offers no typed relation.
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(values(&text) == ["20", "30"], "{text}");
+    assert_eq!(endings(&text), ["Incomplete.", "Success.", "Success."], "{text}");
     assert!(errors.contains("table 'datafusion.Public.Item' not found"), "{errors}");
     let (process, lines) =
         node_with(&chain, Some(&base), &["--no-prometheus", "--sync", "warp"], 32);
@@ -242,6 +247,7 @@ fn binary_commands() {
     let text = String::from_utf8(output.stdout).unwrap();
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(values(&text) == ["20", "30"], "{text}; {errors}");
+    assert_eq!(endings(&text), ["Incomplete.", "Success.", "Success."], "{text}");
     assert!(errors.contains("Public.Item"), "{errors}");
     assert!(process.stop("-INT", wait::STOP).success());
 }

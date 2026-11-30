@@ -1,6 +1,6 @@
 //! Availability boundaries derived from the files and writes one read captured.
 
-use core::ops::{ControlFlow, RangeInclusive};
+use core::ops::{Bound, ControlFlow, RangeInclusive};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -11,6 +11,8 @@ use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 use crate::StoreError;
 use crate::availability::{self, Report, Request, Rows};
 use crate::file::{Kind, Storage};
+use crate::import::Occurrence;
+use crate::import::index::identity;
 use crate::store::{Committed, Core, FileCatalogue, Published};
 use shukuzo_core::memory::{Budget, Charge};
 
@@ -27,67 +29,46 @@ pub(crate) fn files(
 ) -> Result<(Files, u32), StoreError> {
     let mut firsts = Vec::new();
     let mut start = from;
-    if let Some(requested) = requested.filter(|entries| seek(catalogue.candidates(), entries)) {
+    if let Some(requested) = requested {
         for entry in requested {
             first_file(catalogue, entry, through, &mut firsts, charge)?;
-            if let Some(snap) = catalogue.latest(entry, from)? {
+            if let Some(snap) = catalogue.latest(entry, from) {
                 start = start.min(snap.key.1);
             }
         }
     } else {
-        start = dense_files(catalogue, requested, from, through, &mut firsts, charge)?;
-        firsts.sort_unstable();
-        firsts.dedup_by(|later, earlier| later.0 == earlier.0);
+        start = all_files(catalogue, from, through, &mut firsts, charge)?;
     }
     Ok((firsts, start))
 }
 
-/// One pass over the catalogue replaces independent seeks when its size is bounded by the
-/// number of requested entries. A small selection never visits unrelated files.
-pub(crate) fn seek(catalogue: &crate::store::Catalogue, entries: &[Entry]) -> bool {
-    // reason: each name can seek two file kinds and a predecessor during each of two
-    // captures, then seek both kinds once more to bind their files.
-    entries.len().saturating_mul(8) < catalogue.size()
-}
-
-fn dense_files(
+fn all_files(
     catalogue: &FileCatalogue<'_>,
-    requested: Option<&[Entry]>,
     from: u32,
     through: u32,
     firsts: &mut Files,
     charge: &mut Charge,
 ) -> Result<u32, StoreError> {
+    let mut after = Bound::Unbounded;
     let mut start = from;
-    let mut prior = None::<(&Entry, u32)>;
-    let mut noted = None::<&Kind>;
-    for (key @ (kind, at), row) in catalogue.candidates().iter() {
+    while let Some(((kind, first), _)) = catalogue.first_visible((after.as_ref(), Bound::Unbounded))
+    {
         let Kind::Storage(Storage::Snapshot(entry) | Storage::Changes(entry)) = kind else {
-            continue;
+            break;
         };
-        if *at > through
-            || requested.is_some_and(|entries| entries.binary_search(entry).is_err())
-            || !catalogue.permits(key, row)?
-        {
+        after = Bound::Excluded((kind.clone(), u32::MAX));
+        if *first > through {
             continue;
         }
-        if noted != Some(kind) {
-            note(firsts, entry, *at, charge)?;
-            noted = Some(kind);
-        }
-        if !matches!(kind, Kind::Storage(Storage::Snapshot(_))) || *at > from {
-            continue;
-        }
-        if let Some((entry_before, latest)) = prior
-            && entry != entry_before
+        note(firsts, entry, *first, charge)?;
+        if matches!(kind, Kind::Storage(Storage::Snapshot(_)))
+            && let Some(snap) = catalogue.latest(entry, from)
         {
-            start = start.min(latest);
+            start = start.min(snap.key.1);
         }
-        prior = Some((entry, *at));
     }
-    if let Some((_, latest)) = prior {
-        start = start.min(latest);
-    }
+    firsts.sort_unstable();
+    firsts.dedup_by(|later, earlier| later.0 == earlier.0);
     Ok(start)
 }
 
@@ -101,13 +82,8 @@ fn first_file(
     let mut first = None::<u32>;
     for kind in [Storage::Changes(entry.clone()), Storage::Snapshot(entry.clone())] {
         let kind = Kind::Storage(kind);
-        for (key @ (_, at), row) in
-            catalogue.candidates().range((kind.clone(), 0)..=(kind, through))
-        {
-            if catalogue.permits(key, row)? {
-                first = Some(first.unwrap_or(*at).min(*at));
-                break;
-            }
+        if let Some(((_, at), _)) = catalogue.first_visible((kind.clone(), 0)..=(kind, through)) {
+            first = Some(first.unwrap_or(*at).min(*at));
         }
     }
     if let Some(first) = first {
@@ -149,7 +125,7 @@ pub(crate) fn project(
     let (start, end) = (*blocks.start(), *blocks.end());
     if request.report == Report::All {
         for (entry, _) in firsts {
-            availability::insert(&mut names, entry, &mut working)?;
+            name_filed(&mut names, entry, &mut working)?;
         }
         open_names(published, blocks, &mut names, &mut working, None)?;
     }
@@ -194,6 +170,24 @@ pub(crate) fn project(
     super::add_closed_bodies(&mut rows, tables, head.unwrap_or(end), blocks, request)?;
     super::bound(&mut rows, facts, end)?;
     Ok(rows)
+}
+
+/// Adds a filed name to public availability in its logical spelling.
+fn name_filed(
+    names: &mut BTreeSet<Entry>,
+    entry: &Entry,
+    working: &mut Charge,
+) -> Result<(), StoreError> {
+    if !matches!(entry, Entry::Index(_)) {
+        return availability::insert(names, entry, working);
+    }
+    let (occurrence, path, _) = identity::decode(entry)?;
+    if occurrence != Occurrence::Keys {
+        return Ok(());
+    }
+    let _entry_guard = crate::import::charge(working.budget(), availability::entry_bytes(entry)?)?;
+    let logical = Entry::Index(scale_info::Path { segments: Vec::from(path) });
+    availability::insert(names, &logical, working)
 }
 
 fn open_states(
@@ -285,12 +279,20 @@ fn windows(
     if matches!(entry, Entry::Extrinsics) {
         return Ok(Windows { held, empty: Vec::new() });
     }
-    for range in super::filed_ranges_from(&facts.catalogue, Storage::Snapshot(entry.clone()), end) {
+    let physical;
+    let index = matches!(entry, Entry::Index(_));
+    let filed = if index {
+        physical = core.interpretation.entry(Occurrence::Keys, entry)?;
+        &physical
+    } else {
+        entry
+    };
+    for range in super::filed_ranges_from(&facts.catalogue, Storage::Snapshot(filed.clone()), end) {
         append(&mut held, range, working)?;
     }
-    if matches!(entry, Entry::Index(_)) {
+    if index {
         let changes =
-            super::filed_ranges_from(&facts.catalogue, Storage::Changes(entry.clone()), end);
+            super::filed_ranges_from(&facts.catalogue, Storage::Changes(filed.clone()), end);
         return Ok(Windows { held: connected(held, changes), empty: Vec::new() });
     }
     let empty = empty_windows(core, published, entry, blocks, working)?;

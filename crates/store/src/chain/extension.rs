@@ -98,16 +98,19 @@ impl Extension {
         &self.index_aliases
     }
 
+    pub(crate) fn index_group(
+        &self,
+        path: &Path<PortableForm>,
+    ) -> Option<&BTreeSet<Path<PortableForm>>> {
+        self.index_aliases.iter().find(|aliases| aliases.contains(path))
+    }
+
     /// The first path of `path`'s alias group, or `path` itself when no group lists it.
     pub fn index_path<'call>(
         &'call self,
         path: &'call Path<PortableForm>,
     ) -> &'call Path<PortableForm> {
-        self.index_aliases
-            .iter()
-            .find(|aliases| aliases.contains(path))
-            .and_then(BTreeSet::first)
-            .unwrap_or(path)
+        self.index_group(path).and_then(BTreeSet::first).unwrap_or(path)
     }
 
     /// `entry` with an index type path named by its alias group, the one identity every declared

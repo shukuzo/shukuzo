@@ -1,6 +1,6 @@
 use crate::history::tests;
 use crate::history::tests::closed;
-use crate::{history, table};
+use crate::table;
 use arrow::array::{Array, ArrayRef, AsArray as _, StructArray};
 use arrow::datatypes::{DataType, UInt8Type, UInt32Type};
 use frame_metadata::RuntimeMetadata;
@@ -38,7 +38,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         .find(|entry| entry.name == "Events")
         .unwrap();
     let StorageEntryType::Plain(ty) = declaration.ty else { panic!("event vector declaration") };
-    let shukuzo_core::schema::SelectedStorage { schema, hashers, sequence } =
+    let shukuzo_core::schema::SelectedStorage { schema, hashers } =
         Schema::new(Arc::clone(metadata.original()), &metadata.identity(), &[])
             .unwrap()
             .storage(&frame_decode::storage::StorageInfo {
@@ -49,12 +49,8 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
             })
             .unwrap();
     assert_eq!(hashers, []);
-    assert_eq!(sequence, Some(0));
+    assert!(matches!(schema.columns()[0].1.data_type(), DataType::List(_)));
 
-    let native_record = shukuzo_core::schema::view(&schema.columns()[0].1);
-    let DataType::Struct(record_fields) = native_record.data_type() else {
-        panic!("EventRecord fields")
-    };
     let body_types =
         Table::new(Arc::clone(metadata.original()), &metadata.identity()).unwrap().unwrap();
     let native_body = shukuzo_core::schema::view(body_types.field());
@@ -90,7 +86,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         let session = tests::session(&store, 64 << 20).await;
         let context = tests::context(&session);
         let records = session.tables().code.as_ref().unwrap().metadata.events().unwrap().clone();
-        let (_, source) = history::table(
+        let (_, source) = tests::table(
             &tests::statement(&session),
             records.clone(),
             4094..=4095,
@@ -98,43 +94,20 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         )
         .unwrap();
         let _ = context.register_table("records", Arc::new(source)).unwrap();
-        let mut reconstructed = BTreeMap::new();
-        for pallet in portable.pallets.iter().filter(|pallet| pallet.event.is_some()) {
-            let batches = context
-                .sql(&format!("SELECT block, index, value.phase AS phase, value.event AS event, value.topics AS topics FROM records WHERE index IS NOT NULL AND value.event.pallet = '{}' ORDER BY block, index", pallet.name))
-                .await
-                .unwrap()
-                .collect()
-                .await
-                .unwrap();
-            for batch in batches {
-                let records = StructArray::try_new(
-                    record_fields.clone(),
-                    record_fields
-                        .iter()
-                        .map(|field| Arc::clone(batch.column_by_name(field.name()).unwrap()))
-                        .collect(),
-                    None,
-                )
-                .unwrap();
-                let blocks = batch.column_by_name("block").unwrap().as_primitive::<UInt32Type>();
-                let indices = batch.column_by_name("index").unwrap().as_primitive::<UInt32Type>();
-                for index in 0..records.len() {
-                    assert_eq!(blocks.value(index), 4094);
-                    let record = encode::rows(&schema, 0, &records.slice(index, 1))
-                        .and_then(|encode| encode.row(0))
-                        .unwrap();
-                    assert!(reconstructed.insert(indices.value(index), record).is_none());
-                }
-            }
-        }
-        assert!(reconstructed.keys().copied().eq(0..reconstructed.len() as u32));
-        let count = reconstructed.len();
-        let mut actual = Compact(count as u32).encode();
-        actual.extend(reconstructed.into_values().flatten());
-        assert_eq!(actual, events, "{number} event vector");
+        let batches = context
+            .sql("SELECT block, value FROM records WHERE block = 4094")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(batches[0].column(0).as_primitive::<UInt32Type>().value(0), 4094);
+        let rows = encode::rows(&schema, 0, batches[0].column(1).as_ref()).unwrap();
+        assert_eq!(rows.row(0).unwrap(), events, "{number} event vector");
 
-        let (_, source) = history::table(
+        let (_, source) = tests::table(
             &tests::statement(&session),
             Entry::Extrinsics,
             4094..=4095,

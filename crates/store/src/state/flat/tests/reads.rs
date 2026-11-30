@@ -307,8 +307,6 @@ fn point_reads_cost_the_same_by_class_at_every_block() {
     for Case { class, key, places } in cases {
         for Place { name: place, block, expected } in places {
             let (found, taken) = point(store, &entry, key, block);
-            let expected =
-                expected.map(|(written, value)| (reported(store, &entry, block, written), value));
             assert_eq!(found, expected, "{class} at {place}");
             costs.push((class, place, taken));
         }
@@ -418,16 +416,6 @@ fn class_writes(block: u32) -> Writes {
         main.push((key(0x31, 2), Some(value(block))));
     }
     Writes { main, children: Vec::new() }
-}
-
-/// The block a snapshot serves its own point as the version of `entry` at `block`, or `written`
-/// where no snapshot is older (SHUKUZO 3.7).
-fn reported(store: &crate::Store, entry: &Entry, block: u32, written: u32) -> u32 {
-    let published = store.core().published.load();
-    let snapshot = crate::file::Kind::Storage(crate::file::Storage::Snapshot(entry.clone()));
-    let latest =
-        published.published.catalogue.range((snapshot.clone(), 0)..=(snapshot, block)).next_back();
-    latest.map(|((_, from), _)| written.max(*from)).unwrap_or(written)
 }
 
 /// The cost measured for `class` at `place`.

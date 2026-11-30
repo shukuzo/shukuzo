@@ -31,6 +31,8 @@ pub enum ExtrinsicError {
     ReadSignature(Box<ExtrinsicInfoError<'static>>),
     /// The input ends inside a signed account.
     UnexpectedEnd,
+    /// A signed address does not name an account under this declaration.
+    UnsupportedSignedAddress,
     /// An extension version refers to a declaration the metadata does not hold.
     UnknownExtension {
         /// The extension version.
@@ -54,6 +56,7 @@ impl ExtrinsicError {
             | Self::MissingCall
             | Self::ReadSignature(_)
             | Self::UnexpectedEnd
+            | Self::UnsupportedSignedAddress
             | Self::UnknownExtension { version: _, index: _ }
             | Self::UnknownVersion { version: _ } => ErrorKind::Source,
             Self::InvalidComponent(source) => source.kind(),
@@ -92,6 +95,9 @@ impl fmt::Display for ExtrinsicError {
             Self::MissingCall => f.write_str("the extrinsic type declares no Call parameter"),
             Self::ReadSignature(_) => f.write_str("extrinsic signature metadata is not read"),
             Self::UnexpectedEnd => f.write_str("input ends inside a signed account"),
+            Self::UnsupportedSignedAddress => {
+                f.write_str("the signed address does not name an account")
+            }
             Self::UnknownExtension { version, index } => {
                 write!(f, "extension version {version} refers to absent declaration {index}")
             }
@@ -112,6 +118,7 @@ impl error::Error for ExtrinsicError {
             Self::LengthMismatch { declared: _, available: _ }
             | Self::MissingCall
             | Self::UnexpectedEnd
+            | Self::UnsupportedSignedAddress
             | Self::UnknownExtension { version: _, index: _ }
             | Self::UnknownVersion { version: _ } => None,
         }

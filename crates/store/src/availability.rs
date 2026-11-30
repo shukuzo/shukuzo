@@ -372,11 +372,26 @@ impl core::fmt::Debug for Sources {
 pub enum Provenance {
     /// The write the publication applied.
     Applied,
-    /// The write of the block the read selects, which the held files' version metadata name.
+    /// The version's recorded block, checked against the first held write by a typed read.
     Reported,
 }
 
 impl Sources {
+    /// The first retained write of the state component that serves this point.
+    pub fn first_write(&self) -> u32 {
+        self.published.published.first_write(self.block)
+    }
+
+    /// The oldest block the point reader needs to keep for its write provenance.
+    pub fn capture_start(&self) -> u32 {
+        let published = &self.published.published;
+        if crate::state::kept::flat_available(published, self.block) {
+            self.block
+        } else {
+            self.first_write().saturating_sub(1)
+        }
+    }
+
     /// The selected key's raw row, with its source reads and byte counts.
     pub fn row(
         &self,
@@ -422,13 +437,24 @@ pub(crate) fn sources(
         let _counting_guard = store.core().files.read_recursive();
         store.core().published.load_full()
     };
+    sources_in(store, entry, block, head, &published)
+}
+
+/// Resolves the point from a statement's publication.
+pub(crate) fn sources_in(
+    store: &Store,
+    entry: &Entry,
+    block: u32,
+    head: u32,
+    published: &Arc<crate::store::Committed>,
+) -> Result<Sources, StoreError> {
     published.published.require_states(&(block..=block), head)?;
     Ok(Sources {
         core: Arc::clone(store.core()),
         chain: store.chain().genesis_hash(),
         entry: entry.clone(),
         block,
-        published,
+        published: Arc::clone(published),
     })
 }
 
@@ -620,7 +646,7 @@ pub(crate) fn prerequisite(
             // history point.
             let last = closed(store.chain(), published)?;
             let mut refused = Vec::with_capacity(REFUSED_RANGES);
-            match floor(store, published, catalogue, entry, start)? {
+            match floor(store, published, catalogue, entry, start) {
                 Some(floor) if floor <= start => {}
                 Some(floor) => refused.push(start..=(floor - 1).min(end)),
                 None => refused.push(blocks.clone()),
@@ -783,17 +809,17 @@ fn floor(
     catalogue: &crate::store::FileCatalogue<'_>,
     entry: &Entry,
     block: u32,
-) -> Result<Option<u32>, StoreError> {
+) -> Option<u32> {
     let facts = &published.published;
-    let Some(start) = crate::state::kept::start(facts, block) else { return Ok(None) };
-    let Some(window) = crate::prune::window(store, facts) else { return Ok(Some(start)) };
+    let start = crate::state::kept::start(facts, block)?;
+    let Some(window) = crate::prune::window(store, facts) else { return Some(start) };
     let first = *window.start();
-    let anchor = crate::state::kept::bounded(facts, catalogue.latest(entry, first)?, first, None);
+    let anchor = crate::state::kept::bounded(facts, catalogue.latest(entry, first), first, None);
     let kept = match anchor.snapshot() {
         Some(crate::import::history::point::Catalogued { key: (_, from), held: _ }) => *from,
         None => first,
     };
-    Ok(Some(kept.max(start)))
+    Some(kept.max(start))
 }
 
 /// The block before the first identity row from `after` that no changes file of `written` holds.

@@ -84,9 +84,11 @@ impl fmt::Debug for Source {
 
 /// The header a source's state is bound to: the one its proof authenticated, or the kept header,
 /// read when the source is prepared, so a source no read selects opens no block file. A kept
-/// header is held once read; a missing one is read again, as a backfill may keep it later.
+/// header is held once read. An open reader may retry a missing header after backfill; a fixed
+/// reader excludes any header absent when it selected its sources.
 #[derive(Clone)]
 enum Header {
+    Missing,
     Proven {
         header: H256,
     },
@@ -111,11 +113,23 @@ impl Source {
         self.value.read(&publication, &reader.runtimes, budget)
     }
 
+    /// The authenticated hash of the state's stored code, even when its bytes are unavailable.
+    pub fn stored_hash(&self) -> H256 {
+        self.value.hash()
+    }
+
+    /// The selected code may differ from the stored code at this source.
+    pub fn replacement_possible(&self) -> bool {
+        !self.reader.runtimes.overrides().is_empty()
+            || self.reader.core.chain.substitutes().values().any(|(from, _)| *from <= self.state)
+    }
+
     /// The selection of this source under `context`; none where its code or its kept header is
     /// absent.
     pub fn prepare(&self, context: CallContext) -> Result<Option<Selection>, StoreError> {
         let Some(content) = self.content(self.reader.charge.budget())? else { return Ok(None) };
         let header = match &self.header {
+            Header::Missing => return Ok(None),
             Header::Proven { header } => *header,
             Header::Kept { kept } => match kept.get() {
                 Some(header) => *header,
@@ -458,36 +472,63 @@ impl Iterator for BlobRows {
     }
 }
 
+/// Whether a code capture can discover a missing header after it is built.
+#[derive(Clone, Copy)]
+pub(crate) enum Headers {
+    Live,
+    Captured,
+}
+
 impl Unchecked {
     pub(crate) fn check(self, store: &Store) -> Result<Capture, StoreError> {
+        let current = {
+            let _files_guard = store.core().files.read();
+            store.core().published.load_full()
+        };
+        self.check_in(store, &current, Headers::Live)
+    }
+
+    pub(crate) fn check_in(
+        self,
+        store: &Store,
+        current: &Arc<crate::store::Committed>,
+        headers: Headers,
+    ) -> Result<Capture, StoreError> {
         let Self { at, states, context, charge, lease } = self;
-        bound(store, &at)?;
-        let (sources, charge, reader) =
-            history::leased_sources(store, states.clone(), None, charge.budget(), lease)?;
+        if header_in(store.core(), current, at.0)? != Some(at.1) {
+            return Err(StoreError::MissingCode { block: at.0 });
+        }
+        let (sources, charge, reader) = history::leased_sources(
+            store,
+            current,
+            states.clone(),
+            None,
+            charge.budget(),
+            lease,
+            headers,
+        )?;
         Ok(Capture { at, states, context, reader, sources, charge })
     }
 }
 
 /// The hash of the kept header at `number`.
 fn header(core: &crate::store::Core, number: u32) -> Result<Option<H256>, StoreError> {
-    // reason: the header's Block file is named by a matched view's catalogue, and the files lock
-    // keeps it from being retired until it is read.
     let _files_guard = core.files.read();
-    let published = core.published.load_full();
+    header_in(core, &core.published.load(), number)
+}
+
+/// Resolves the header against the publication whose identities the caller is using.
+fn header_in(
+    core: &crate::store::Core,
+    published: &crate::store::Committed,
+    number: u32,
+) -> Result<Option<H256>, StoreError> {
     history::header(
         &core.chain.genesis_hash(),
-        &published,
+        published,
         number,
         published.published.finalized.map(|(finalized, _)| finalized),
     )
-}
-
-/// Refuses a capture whose head `at` is not the kept header at its number.
-fn bound(store: &Store, at: &(u32, H256)) -> Result<(), StoreError> {
-    if header(store.core(), at.0)? != Some(at.1) {
-        return Err(StoreError::MissingCode { block: at.0 });
-    }
-    Ok(())
 }
 
 /// The state whose `:code` executed block `number`: its parent's. Genesis was not executed.
@@ -628,6 +669,11 @@ impl Selection {
             Kind::Substitute { from, code: _ } => Some(from),
         }
     }
+    /// Whether an executor override replaced the on-chain code.
+    pub fn is_override(&self) -> bool {
+        matches!(self.kind, Kind::Override(_))
+    }
+
     pub(crate) fn new(
         chain: &Chain,
         runtimes: &runtime::Cache,

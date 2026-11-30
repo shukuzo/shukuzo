@@ -572,10 +572,20 @@ impl Directory {
         footer_crc: u32,
         chain: &sp_core::H256,
         blocks_per_file: u32,
+        index: Option<&(u8, RegionKey, Domain)>,
     ) -> Result<super::Binding, StoreError> {
-        let (_, binding) =
+        let (mut directory, bytes) =
             Self::read_declaration(file, identity, footer_crc, crate::file::READ_BYTES)?;
-        super::Binding::read(&binding, chain, blocks_per_file)
+        let Some((revision, key, domain)) = index else {
+            return super::Binding::read(&bytes, chain, blocks_per_file);
+        };
+        let binding = super::Binding::read_revision(&bytes, chain, blocks_per_file, *revision)?;
+        if directory.footer.domain != binding.domain()
+            || directory.get(file, key)?.is_none_or(|region| region.domain() != *domain)
+        {
+            return Err(StoreError::BindingMismatch);
+        }
+        Ok(binding)
     }
 
     fn read_declaration(

@@ -222,6 +222,10 @@ fn extrinsic_rows_match_bodies() {
     for version in [4, 5] {
         let mut payload = Preamble::<(), (), ()>::Bare(version).encode();
         payload.extend(empty().encode());
+        assert_eq!(
+            table.strict_signed_account(&payload.encode(), &mut Charge::default()).unwrap(),
+            None
+        );
         let _ = round_trip(&table, payload, false);
     }
     let (_, path) = table.account().unwrap();
@@ -247,6 +251,16 @@ fn extrinsic_rows_match_bodies() {
             table.signed_account(&bytes, &mut Charge::default()).unwrap().map(<[u8]>::to_vec),
             account
         );
+        match account {
+            Some(account) => assert_eq!(
+                table.strict_signed_account(&bytes, &mut Charge::default()).unwrap(),
+                Some(account.as_slice())
+            ),
+            None => assert!(matches!(
+                table.strict_signed_account(&bytes, &mut Charge::default()),
+                Err(ExtrinsicError::UnsupportedSignedAddress)
+            )),
+        }
     }
     let narrow = crate::extrinsic::table(metadata(meta_type::<MultiAddress<Account20, u32>>()));
     for (address, account) in [
@@ -263,6 +277,16 @@ fn extrinsic_rows_match_bodies() {
             narrow.signed_account(&bytes, &mut Charge::default()).unwrap().map(<[u8]>::to_vec),
             account
         );
+        match account {
+            Some(account) => assert_eq!(
+                narrow.strict_signed_account(&bytes, &mut Charge::default()).unwrap(),
+                Some(account.as_slice())
+            ),
+            None => assert!(matches!(
+                narrow.strict_signed_account(&bytes, &mut Charge::default()),
+                Err(ExtrinsicError::UnsupportedSignedAddress)
+            )),
+        }
     }
     for version in [0, 3, 7] {
         let mut payload = Preamble::<(), (), ()>::General(0, ()).encode();
@@ -274,6 +298,10 @@ fn extrinsic_rows_match_bodies() {
             payload.extend(43_u16.encode());
         }
         payload.extend(amount(47).encode());
+        assert_eq!(
+            table.strict_signed_account(&payload.encode(), &mut Charge::default()).unwrap(),
+            None
+        );
         let _ = round_trip(&table, payload, false);
     }
 }

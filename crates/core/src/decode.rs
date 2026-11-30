@@ -273,6 +273,17 @@ impl Column<'_> {
     }
 }
 
+/// An all-null Arrow column, admitted before its buffers are constructed.
+pub fn null_column(
+    data: &DataType,
+    rows: usize,
+    charge: &mut crate::memory::Charge,
+) -> Result<ArrayRef, DecodeError> {
+    admission::builder(charge, data, Depth::ROOT)?;
+    admission::growth(charge, data, rows, Depth::ROOT)?;
+    Ok(arrow::array::new_null_array(data, rows))
+}
+
 /// `field` narrowed to the Arrow field `paths` select, as
 /// [`program::Program::selected`] selects them.
 pub fn select(field: &FieldRef, paths: &[&[usize]]) -> Result<FieldRef, DecodeError> {

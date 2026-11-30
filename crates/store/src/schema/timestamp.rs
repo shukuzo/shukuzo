@@ -17,15 +17,20 @@ pub fn prepare(
     let Some(types) = shukuzo_core::schema::registry(metadata) else {
         return Err(StoreError::UnsupportedMetadata);
     };
-    select(types, declared.entries.iter().map(|(entry, plain)| (entry, *plain)), binding)
+    select(
+        types,
+        declared.entries.iter().map(|(entry, plain)| (entry, *plain)),
+        &binding.0,
+        Some(&binding.1),
+    )
 }
 
 pub(crate) fn select<'entries>(
     types: &PortableRegistry,
     entries: impl Iterator<Item = (&'entries [u8; PREFIX_BYTES], Option<u32>)>,
-    binding: &([u8; PREFIX_BYTES], TypeDefPrimitive),
+    key: &[u8; PREFIX_BYTES],
+    expected: Option<&TypeDefPrimitive>,
 ) -> Result<TypeDefPrimitive, StoreError> {
-    let (key, expected) = binding;
     let mut selected = None;
     for (prefix, plain) in entries {
         if prefix != key {
@@ -38,7 +43,9 @@ pub(crate) fn select<'entries>(
         let TypeDef::Primitive(primitive) = &resolved.type_def else {
             return Err(StoreError::UnsupportedMetadata);
         };
-        if primitive != expected || selected.replace(primitive.clone()).is_some() {
+        if expected.is_some_and(|expected| expected != primitive)
+            || selected.replace(primitive.clone()).is_some()
+        {
             return Err(StoreError::UnsupportedMetadata);
         }
     }

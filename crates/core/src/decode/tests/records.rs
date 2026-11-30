@@ -308,8 +308,26 @@ impl<'s> visitor::Visitor for Visitor<'_, 's, '_> {
                     .map(|()| None);
                 }
                 Mapping::Primitive(TypeDefPrimitive::U256 | TypeDefPrimitive::I256) => {
-                    return bytes(self.builder, input, id, Some(32), self.records.admit)
-                        .map(|()| None);
+                    let encoded = *input;
+                    if types
+                        .schema
+                        .registry()
+                        .resolve(id)
+                        .is_some_and(|ty| matches!(ty.type_def, scale_info::TypeDef::Composite(_)))
+                    {
+                        decode_with_visitor(
+                            input,
+                            id,
+                            types,
+                            Values::ignore(self.types, self.records.admit),
+                        )?;
+                    } else {
+                        *input = input.get(32..).ok_or(DecodeError::NotEnoughInput)?;
+                    }
+                    let mut big_endian = *encoded.first_chunk::<32>().unwrap();
+                    big_endian.reverse();
+                    cast::<FixedSizeBinaryBuilder>(self.builder).append_value(big_endian).unwrap();
+                    return Ok(None);
                 }
                 Mapping::Bytes { element: _, length } => {
                     return bytes(self.builder, input, id, *length, self.records.admit)

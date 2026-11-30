@@ -249,6 +249,7 @@ pub(crate) struct Packed<'writer> {
     facts_bytes: usize,
     reader_bytes: usize,
     budget: usize,
+    active: Option<&'writer dyn Fn() -> bool>,
     /// Where paged writers stage array pages.
     pending: &'writer Path,
     /// The file's Keys dictionary and where its region starts.
@@ -315,6 +316,7 @@ impl<'writer> Packed<'writer> {
             facts_bytes: 0,
             reader_bytes: 0,
             budget,
+            active: None,
             pending,
             keys: None,
             dictionary: (0, 0),
@@ -361,6 +363,11 @@ impl<'writer> Packed<'writer> {
     /// Appends the paged region `key` over `domain` from `source`, compressed with the file's
     /// Keys dictionary; a segment region forms arrays when `arrays` says so. Returns the writer
     /// and the region's logical row counts by block.
+    pub(crate) fn writing_index(mut self, active: &'writer dyn Fn() -> bool) -> Self {
+        self.active = Some(active);
+        self
+    }
+
     pub(crate) fn append(
         mut self,
         key: RegionKey,
@@ -385,6 +392,7 @@ impl<'writer> Packed<'writer> {
                 domain,
                 arrays: matches!(arrays, Arrays::Formed),
                 dictionary,
+                active: self.active,
             },
             source,
         )?;

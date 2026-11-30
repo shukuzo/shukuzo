@@ -1,7 +1,6 @@
 use crate::history::tests;
 use crate::history::tests::bodies::{Call, EventRecord, Ledger, metadata};
-use crate::history::tests::{closed, count, runtimes};
-use crate::index;
+use crate::history::tests::{closed, runtimes};
 use crate::session::{Head, Session};
 use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
@@ -9,8 +8,7 @@ use core::assert_matches;
 use core::iter::once;
 use core::ops::RangeInclusive;
 use core::time::Duration;
-use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, ParamValues};
+use datafusion::common::ParamValues;
 use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
 };
@@ -24,9 +22,10 @@ use shukuzo_test_support::runtime::metadata_code;
 use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{self, Kind};
+use shukuzo_store::import::Occurrence;
 use shukuzo_store::{ErrorKind, Store};
 use shukuzo_test_utils::directory::Scratch;
-use sp_core::crypto::AccountId32;
+use sp_core::crypto::{AccountId32, Ss58Codec as _};
 use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys::CODE;
@@ -123,12 +122,23 @@ fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
 async fn arguments_use_indexed_key_domains() {
     let (_directory, store, _document) = store();
     let mut session = tests::session(&store, 64 << 20).await;
+    let address = AccountId32::new([3; 32]).to_ss58check();
     for alias in [path(AccountId32::type_info()), path(Alias::type_info())] {
         let sql = format!(
-            "SELECT * FROM index('{}', X'0303030303030303030303030303030303030303030303030303030303030303', 4093, 4095)",
+            "SELECT * FROM index('{}', X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095) ORDER BY block, entry, key",
             alias.segments.join("::")
         );
-        assert_eq!(tests::rows(&mut session, &sql).await.num_rows(), 6);
+        let found = tests::rows(&mut session, &sql).await;
+        let text = sql.replace(
+            "X'0303030303030303030303030303030303030303030303030303030303030303'",
+            &format!("'{address}'"),
+        );
+        assert_eq!(tests::rows(&mut session, &text).await, found);
+        assert_eq!(found.num_rows(), 2);
+        assert_eq!(
+            found.column(2).as_string_view().iter().collect::<Vec<_>>(),
+            [Some("First"), Some("Second")]
+        );
     }
 
     let requested = path(Key::type_info());
@@ -183,95 +193,65 @@ async fn arguments_use_indexed_key_domains() {
                 state
             })
             .collect();
-        let (_directory, store, _, _document) =
-            closed(states, Default::default(), None, true, &[], &[]);
+        let states: Vec<_> = states;
+        let (_directory, store, headers, mut authority, _) =
+            runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+        assert_eq!(tests::close(&store), Some(0..=0));
+        for at in 1..states.len() {
+            runtimes::append(&store, &mut authority, &headers[at], &states[at - 1], &states[at]);
+        }
         let mut session = tests::session(&store, 64 << 20).await;
         let query = |value: &str, from: u32, to: u32| {
             format!(
-                "SELECT * FROM index('{}', {value}, {from}, {to})",
+                "SELECT block, pallet, entry, key, present FROM index('{}', {value}, {from}, {to}) ORDER BY block, entry, present",
                 requested.segments.join("::")
             )
         };
-        if case == "ambiguous" {
+        if matches!(case, "ambiguous" | "upgrade") {
             let error = session
                 .prepare(
-                    &format!("{} LIMIT 0", query("70000", 4093, 4095)),
+                    &format!("{} LIMIT 0", query("70000", 0, 2)),
                     ParamValues::List(Vec::new()),
                     false,
                 )
                 .await
                 .map(|(plan, _)| plan)
                 .unwrap_err();
-            assert!(
-                shukuzo_core::error::report(&error)
-                    .contains("incompatible index key domains at block 4093"),
-                "{error}"
-            );
+            let report = shukuzo_core::error::report(&error);
+            assert!(report.contains("different logical types"), "{report}");
             continue;
         }
-        let mut cases = vec![
-            ("70000", 4093, 4093, Key(70_000).encode(), vec![("First", true), ("Second", true)]),
-            (
-                "70000",
-                4094,
-                4095,
-                if case == "upgrade" { Signed(70_000).encode() } else { Key(70_000).encode() },
-                if case == "upgrade" { vec![("First", false)] } else { Vec::new() },
-            ),
+        let cases = [
+            ("70000", 0, 0, Key(70_000).encode(), vec![(0, "First", true), (0, "Second", true)]),
+            ("70000", 1, 2, Key(70_000).encode(), Vec::new()),
         ];
-        if case == "upgrade" {
-            cases.push(("-7", 4094, 4095, Signed(-7).encode(), vec![("First", true)]));
-        }
         for (value, from, to, encoded, entries) in cases {
             let rows = tests::rows(&mut session, &query(value, from, to)).await;
             assert!(rows.columns().iter().all(|column| column.null_count() == 0));
-            let mut actual: Vec<_> = (0..rows.num_rows())
+            let actual: Vec<_> = (0..rows.num_rows())
                 .map(|row| {
                     (
-                        rows.column(0).as_binary::<i32>().value(row).to_vec(),
-                        rows.column(1).as_binary::<i32>().value(row).to_vec(),
-                        rows.column(2).as_binary::<i32>().value(row).to_vec(),
-                        rows.column(3).as_primitive::<UInt32Type>().value(row),
+                        rows.column(0).as_primitive::<UInt32Type>().value(row),
+                        rows.column(1).as_string_view().value(row),
+                        rows.column(2).as_string_view().value(row),
+                        rows.column(3).as_binary_view().value(row).to_vec(),
                         rows.column(4).as_boolean().value(row),
                     )
                 })
                 .collect();
-            let mut expected: Vec<_> = entries
+            let expected: Vec<_> = entries
                 .into_iter()
-                .map(|(name, present)| {
-                    (
-                        encoded.clone(),
-                        Entry::Main(Entry::of(&prefix(name)).into_owned()).encode(),
-                        encoded.clone(),
-                        if from == 4093 { 4093 } else { 4095 },
-                        present,
-                    )
+                .map(|(block, name, present)| {
+                    (block, "Ledger", name, [prefix(name), encoded.clone()].concat(), present)
                 })
                 .collect();
-            actual.sort();
-            expected.sort();
             assert_eq!(actual, expected, "{case}: {value} in {from}..={to}");
         }
-        if case == "upgrade" {
-            let error = session
-                .prepare(
-                    &format!("{} WHERE false", query("70000", 4093, 4095)),
-                    ParamValues::List(Vec::new()),
-                    false,
-                )
-                .await
-                .map(|(plan, _)| plan)
-                .unwrap_err();
-            assert!(
-                shukuzo_core::error::report(&error)
-                    .contains("incompatible index key domains at block 4094"),
-                "{error}"
-            );
-        }
+
         for value in ["-1", "70000.0", "'70000'", "NULL", "4294967296"] {
             assert!(
                 session
-                    .prepare(&query(value, 4093, 4093), ParamValues::List(Vec::new()), false)
+                    .prepare(&query(value, 0, 0), ParamValues::List(Vec::new()), false)
                     .await
                     .map(|(plan, _)| plan)
                     .is_err(),
@@ -304,7 +284,6 @@ async fn prepared_unclosed_index_ranges_do_not_repeat_open_rows() {
         })
         .collect();
     let entry = Entry::Index(path(AccountId32::type_info()));
-    let kind = Kind::Storage(file::Storage::Changes(entry.clone()));
     let world = || {
         let (_directory, store, headers, mut authority, _document) =
             runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
@@ -315,10 +294,9 @@ async fn prepared_unclosed_index_ranges_do_not_repeat_open_rows() {
         (_directory, store)
     };
     let (_reference_directory, reference) = world();
-    let sql =
-        "SELECT value, entry, key_suffix, block, present FROM index('sp_core::crypto::AccountId32',
+    let sql = "SELECT block, pallet, entry, key, present FROM index('sp_core::crypto::AccountId32',
             X'0303030303030303030303030303030303030303030303030303030303030303', 2, 5)
-            ORDER BY block, entry, key_suffix";
+            ORDER BY block, entry, key";
     let mut session = tests::session(&reference, 64 << 20).await;
     let expected = tests::rows(&mut session, sql).await;
     assert_eq!(expected.num_rows(), 4);
@@ -334,12 +312,15 @@ async fn prepared_unclosed_index_ranges_do_not_repeat_open_rows() {
     ] {
         let (_directory, store) = world();
         for blocks in prepared {
-            let previous =
-                if blocks == (3..=4) { Some(store.pin(&kind, 2).unwrap().file()) } else { None };
+            let previous = if blocks == (3..=4) {
+                Some(store.pin_lookup_changes(&entry, Occurrence::Keys, 2).unwrap().file())
+            } else {
+                None
+            };
             prepare_index_range(&store, &entry, blocks);
             if let Some(previous) = previous {
                 assert_eq!(
-                    store.pin(&kind, 2).unwrap().file(),
+                    store.pin_lookup_changes(&entry, Occurrence::Keys, 2).unwrap().file(),
                     previous,
                     "nested preparation must reuse its complete native Index role"
                 );
@@ -375,7 +356,9 @@ fn prepare_index_range(store: &Arc<Store>, entry: &Entry, blocks: RangeInclusive
             )
             .unwrap(),
     );
-    let _ = store.prepare_index(history, entry.clone(), blocks, &budget, &|| true).unwrap();
+    let _ = store
+        .prepare_lookup(history, entry.clone(), Occurrence::Keys, blocks, &budget, &|| true)
+        .unwrap();
 }
 
 fn native_index_ranges(store: &Arc<Store>, entry: &Entry) -> Vec<RangeInclusive<u32>> {
@@ -405,164 +388,57 @@ fn native_index_ranges(store: &Arc<Store>, entry: &Entry) -> Vec<RangeInclusive<
 
 #[tokio::test]
 async fn needs_its_sources() {
-    {
-        let (_directory, store, _document) = store();
-        let session = tests::session(&store, 64 << 20).await;
-        let context = tests::context(&session);
-        for (alias, blocks, expected) in [
-            (path(AccountId32::type_info()), 4093..=4093, 3),
-            (path(Alias::type_info()), 4093..=4095, 6),
-            (path(AccountId32::type_info()), 4094..=4095, 3),
-        ] {
-            let (_, table) = index::table(
-                &tests::statement(&session),
-                session.tables().store.chain().extension().index_path(&alias).clone(),
-                &[3; 32],
-                blocks,
-            )
-            .unwrap();
-            assert_eq!(
-                table
-                    .logical_plan()
-                    .schema()
-                    .fields()
-                    .iter()
-                    .map(|field| field.name().as_str())
-                    .collect::<Vec<_>>(),
-                ["value", "entry", "key_suffix", "block", "present"]
-            );
-            let _ = context.register_table("members", Arc::new(table)).unwrap();
-            assert_eq!(count(&context, "SELECT count(*) FROM members").await, expected);
-            assert_eq!(
-                count(
-                    &context,
-                    "SELECT count(*) FROM members a JOIN members b USING(entry, key_suffix, block)"
-                )
-                .await,
-                expected
-            );
-            assert_eq!(count(&context, "SELECT count(*) FROM (VALUES (1)) a(id) LEFT JOIN members b ON false WHERE b.entry IS NULL").await, 1);
-            let rows = context
-                .sql("SELECT * FROM members ORDER BY block, entry, key_suffix")
-                .await
-                .unwrap()
-                .collect()
-                .await
-                .unwrap();
-            for batch in &rows {
-                for row in 0..batch.num_rows() {
-                    assert_eq!(batch.column(0).as_binary::<i32>().value(row), [3; 32]);
-                    let entry = batch.column(1).as_binary::<i32>().value(row);
-                    let key_suffix = batch.column(2).as_binary::<i32>().value(row);
-                    let block = batch.column(3).as_primitive::<UInt32Type>().value(row);
-                    let present = batch.column(4).as_boolean().value(row);
-                    if entry == Entry::Extrinsics.encode() {
-                        assert_eq!(
-                            (key_suffix, block, present),
-                            (Compact(0_u32).encode().as_slice(), 4094, true)
-                        );
-                    } else {
-                        assert_eq!(
-                            key_suffix,
-                            if entry
-                                == Entry::Main(Entry::of(&prefix("Pair")).into_owned()).encode()
-                            {
-                                &[3; 64][..]
-                            } else {
-                                &[3; 32][..]
-                            }
-                        );
-                        assert_eq!(
-                            present,
-                            !(block == 4095
-                                && entry
-                                    == Entry::Main(Entry::of(&prefix("First")).into_owned())
-                                        .encode())
-                        );
-                    }
-                }
-            }
-            let _ = context.deregister_table("members").unwrap();
-        }
-        let (_, table) = index::table(
-            &tests::statement(&session),
-            session
-                .tables()
-                .store
-                .chain()
-                .extension()
-                .index_path(&path(AccountId32::type_info()))
-                .clone(),
-            &[7; 32],
-            4093..=4095,
-        )
-        .unwrap();
-        let _ = context.register_table("absent", Arc::new(table)).unwrap();
-        assert_eq!(count(&context, "SELECT count(*) FROM absent").await, 0);
+    const QUERY: &str = "index('sp_core::crypto::AccountId32',
+        X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095)";
+    let (_directory, original, _document) = store();
+    let mut session = tests::session(&original, 64 << 20).await;
+    for (sql, expected) in [
+        (format!("SELECT count(*) FROM {QUERY}"), 2),
+        (format!("SELECT count(*) FROM {QUERY} a JOIN {QUERY} b USING(key, block)"), 2),
+        (
+            format!(
+                "SELECT count(*) FROM (VALUES (1)) a(id) LEFT JOIN {QUERY} b ON false WHERE b.entry IS NULL"
+            ),
+            1,
+        ),
+    ] {
+        let rows = tests::rows(&mut session, &sql).await;
+        assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), expected);
     }
-    for missing in [Entry::Main(Entry::of(&prefix("First")).into_owned()), Entry::Extrinsics] {
-        let (directory, store, document) = store();
-        let head = store.authority_set().head().unwrap().clone();
-        drop(store);
-        let kinds = [
-            Kind::Storage(file::Storage::Changes(missing.clone())),
-            Kind::Storage(file::Storage::Snapshot(missing.clone())),
-        ];
-        assert!(tests::forget(directory.path(), &kinds) > 0, "missing {missing:?}");
-        let store = tests::reopen(directory.path(), &document);
-        let session = Session::new(&Head::new(store), head, 64 << 20).await.unwrap();
-        let Err(error) = index::table(
-            &tests::statement(&session),
-            session
-                .tables()
-                .store
-                .chain()
-                .extension()
-                .index_path(&path(AccountId32::type_info()))
-                .clone(),
-            &[3; 32],
-            4094..=4095,
-        ) else {
-            panic!("index with missing source {missing:?} must refuse");
-        };
-        assert!(
-            matches!(error.find_root(), DataFusionError::External(error) if matches!(error.downcast_ref::<shukuzo_store::StoreError>(), Some(error @ shukuzo_store::StoreError::MissingHistory { block: 4094 }) if error.kind() == ErrorKind::Unavailable)),
-            "missing {missing:?}: {error}"
-        );
-        if missing == Entry::Extrinsics {
-            // reason: the index changes from the first history point 4093 with that block's body
-            // occurrences, as `Extrinsics` does, so its snapshot alone does not answer 4093.
-            let Err(error) = index::table(
-                &tests::statement(&session),
-                session
-                    .tables()
-                    .store
-                    .chain()
-                    .extension()
-                    .index_path(&path(AccountId32::type_info()))
-                    .clone(),
-                &[3; 32],
-                4093..=4093,
-            ) else {
-                panic!("index without {missing:?} at the first history point must refuse");
-            };
-            assert!(
-                matches!(error.find_root(), DataFusionError::External(error) if matches!(error.downcast_ref::<shukuzo_store::StoreError>(), Some(error @ shukuzo_store::StoreError::MissingHistory { block: 4093 }) if error.kind() == ErrorKind::Unavailable)),
-                "missing {missing:?}: {error}"
-            );
-        }
-    }
+    let (directory, store, document) = store();
+    let head = store.authority_set().head().unwrap().clone();
+    drop(store);
+    assert!(
+        tests::forget(
+            directory.path(),
+            &[
+                Kind::Storage(file::Storage::Changes(Entry::Extrinsics)),
+                Kind::Storage(file::Storage::Snapshot(Entry::Extrinsics)),
+            ]
+        ) > 0
+    );
+    let store = tests::reopen(directory.path(), &document);
+    let mut session = Session::new(&Head::new(store), head, 64 << 20).await.unwrap();
+    let keys = tests::rows(&mut session, &format!("SELECT * FROM {QUERY}")).await;
+    assert_eq!(keys.num_rows(), 2);
+    let error = session.prepare(
+        "SELECT index FROM extrinsics WHERE block = 4094 AND signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'",
+        ParamValues::List(Vec::new()), false,
+    ).await.map(|(plan, _)| plan).unwrap_err();
+    assert!(
+        shukuzo_core::error::report(&error).contains("extrinsics cannot read a body at block 4094")
+    );
 }
 
 #[tokio::test]
 async fn accepts_a_proven_empty_source_without_its_snapshot() {
     let (directory, original, document) = store();
     let sql = "SELECT * FROM index('sp_core::crypto::AccountId32',
-        X'0303030303030303030303030303030303030303030303030303030303030303', 4093, 4095)
-        ORDER BY block, entry, key_suffix";
+        X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095)
+        ORDER BY block, entry, key";
     let mut session = tests::session(&original, 64 << 20).await;
     let expected = tests::rows(&mut session, sql).await;
-    assert_eq!(expected.num_rows(), 6);
+    assert_eq!(expected.num_rows(), 2);
     drop((session, original));
     let empty = Entry::Main(Entry::of(&prefix("Third")).into_owned());
     assert!(
@@ -594,8 +470,12 @@ struct AccountRecord {
 /// A runtime whose `System.Events` records `Transfers` and whose `First` and `Second` maps are
 /// keyed by `AccountId32`.
 fn events_code() -> Vec<u8> {
+    events_runtime(1, "Events")
+}
+
+fn events_runtime(version: u32, event_entry: &'static str) -> Vec<u8> {
     let mut entries = vec![v15::StorageEntryMetadata {
-        name: "Events",
+        name: event_entry,
         modifier: v15::StorageEntryModifier::Default,
         ty: v15::StorageEntryType::Plain(meta_type::<Vec<AccountRecord>>()),
         default: Vec::<AccountRecord>::new().encode(),
@@ -615,7 +495,7 @@ fn events_code() -> Vec<u8> {
         });
     }
     metadata_code(
-        1,
+        version,
         1,
         v15::RuntimeMetadataV15::new(
             vec![v15::PalletMetadata {
@@ -649,37 +529,8 @@ fn events_code() -> Vec<u8> {
     )
 }
 
-async fn reads(context: &datafusion::prelude::SessionContext, sql: &str) -> ([usize; 3], usize) {
-    let plan = context.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
-    let rows =
-        datafusion::physical_plan::collect(Arc::clone(&plan), context.task_ctx()).await.unwrap();
-    let count = rows.iter().map(arrow::array::RecordBatch::num_rows).sum();
-    let mut totals = [0; 3];
-    let _ = plan
-        .apply(|node| {
-            if let Some(metrics) = node.metrics() {
-                // reason: a page another statement decoded is taken from the store's cache,
-                // and counts as this statement's payload read.
-                for (at, name) in [
-                    (0, "bytes_scanned"),
-                    (1, "payloads_read"),
-                    (1, "payloads_cached"),
-                    (2, "metadata_frames_read"),
-                ] {
-                    if let Some(value) = metrics.sum_by_name(name) {
-                        totals[at] += value.as_usize();
-                    }
-                }
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })
-        .unwrap();
-    eprintln!("{sql}: [bytes, payloads, metadata] = {totals:?}");
-    (totals, count)
-}
-
 #[tokio::test]
-async fn account_events_need_no_scan() {
+async fn indexed_events_read_the_certified_pinned_source() {
     let events = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
     let keys = |name| frame_decode::storage::encode_storage_key_prefix("System", name).to_vec();
     let code = events_code();
@@ -731,28 +582,20 @@ async fn account_events_need_no_scan() {
         let (directory, store, _, document) =
             tests::imported(states.clone(), Default::default(), None, true, &[], &[], closed);
         let entry = Entry::Main(Entry::of(&events).into_owned());
-        let lookup = format!(
-            "SELECT key_suffix, block, present FROM index('sp_core::crypto::AccountId32', X'{}', 4093, 4095) \
-             WHERE entry = X'{}' ORDER BY block, key_suffix",
-            hex::encode([3; 32]),
-            hex::encode(entry.encode())
-        );
+        let lookup = "SELECT block, index FROM events('sp_core::crypto::AccountId32',
+            X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095) ORDER BY block, index";
         let mut session = tests::session(&store, 64 << 20).await;
-        // reason: an unclosed store keeps 4094 and 4095 in generations, so its only kept
-        // events file at 4093 is the snapshot, and its Index is prepared from the events on
-        // first lookup; the lookup after damage reads only the prepared Index.
-        let kept = if closed {
-            0
-        } else {
-            let _ = tests::rows(&mut session, &lookup).await;
-            1
-        };
+        let rows = tests::rows(&mut session, lookup).await;
+        assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4094, 4095]);
+        assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0, 1, 1]);
+        if !closed {
+            continue;
+        }
         for kind in [
             Kind::Storage(file::Storage::Changes(entry.clone())),
             Kind::Storage(file::Storage::Snapshot(entry.clone())),
         ]
         .into_iter()
-        .skip(kept)
         {
             let from = 4093;
             let pin = store.pin(&kind, from).unwrap();
@@ -773,143 +616,25 @@ async fn account_events_need_no_scan() {
         drop(session);
         drop(store);
         let store = tests::reopen(directory.path(), &document);
-        let mut session =
-            Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
-        let plan = session
-            .prepare(
-                "SELECT count(*) FROM \"Balances\".\"Events_history\"",
-                ParamValues::List(Vec::new()),
-                false,
-            )
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap();
+        let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
+        let snapshot = Kind::Storage(file::Storage::Snapshot(entry.clone()));
         assert_matches!(
-            datafusion::dataframe::DataFrame::new(session.state().clone(), plan).collect().await,
+            store.changes(&snapshot, 4093).and_then(|input| {
+                let mut scan = input.scan_blocks(input.range(), None, 16 << 20)?;
+                scan.read(16 << 20)
+            }),
             Err(_)
         );
-        let rows = tests::rows(&mut session, &lookup).await;
-        let suffix =
-            |pallet: u8, variant: u8, index: u32| (pallet, variant, Compact(index)).encode();
-        let actual: Vec<_> = (0..rows.num_rows())
-            .map(|row| {
-                (
-                    rows.column(0).as_binary::<i32>().value(row).to_vec(),
-                    rows.column(1).as_primitive::<UInt32Type>().value(row),
-                    rows.column(2).as_boolean().value(row),
-                )
-            })
-            .collect();
-        assert_eq!(
-            actual,
-            [
-                (suffix(9, 4, 0), 4093, true),
-                (suffix(9, 4, 0), 4094, true),
-                (suffix(9, 5, 1), 4094, true),
-                (suffix(9, 4, 1), 4095, true),
-            ]
-        );
-
-        let context = tests::context(&session);
-        let statement = tests::statement(&session);
-        let (_, members) = index::table(
-            &statement,
-            session
-                .tables()
-                .store
-                .chain()
-                .extension()
-                .index_path(&path(AccountId32::type_info()))
-                .clone(),
-            &[3; 32],
-            4093..=4095,
-        )
-        .unwrap();
-        let mut provider = None;
-        let _ = members
-            .logical_plan()
-            .apply(|node| {
-                if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
-                    let source = datafusion::datasource::source_as_provider(&scan.source)?;
-                    if source.is::<crate::history::HistoryTable>() {
-                        provider = Some(source);
-                    }
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-            .unwrap();
-        let provider = provider.unwrap();
-        let raw = provider.downcast_ref::<crate::history::HistoryTable>().unwrap();
-        let predicate = raw.index.as_ref().unwrap().clone();
-        let _ = context.register_table("members", Arc::new(members)).unwrap();
-        let (_, all) = crate::history::read(
-            &statement,
-            Entry::Index(path(AccountId32::type_info())),
-            4093..=4095,
-            4093,
-            &crate::history::Relation::Index(predicate.clone()),
-            None,
-        )
-        .unwrap();
-        let foreign = datafusion::logical_expr::create_udf(
-            "index_value",
-            vec![arrow::datatypes::DataType::BinaryView; 2],
-            arrow::datatypes::DataType::Boolean,
-            datafusion::logical_expr::Volatility::Immutable,
-            Arc::new(|_| {
-                Ok(datafusion::logical_expr::ColumnarValue::Scalar(
-                    datafusion::common::ScalarValue::Boolean(Some(true)),
-                ))
-            }),
-        );
-        let foreign = datafusion::logical_expr::LogicalPlanBuilder::from(all.clone())
-            .filter(foreign.call(vec![
-                datafusion::prelude::col("suffix"),
-                datafusion::prelude::lit(datafusion::common::ScalarValue::BinaryView(Some(
-                    vec![3_u8; 32].encode(),
-                ))),
-            ]))
-            .unwrap()
-            .build()
-            .unwrap();
-        let _ = context
-            .register_table(
-                "foreign_predicate",
-                Arc::new(datafusion::catalog::view::ViewTable::new(foreign, None)),
-            )
-            .unwrap();
-        let _ = context
-            .register_table(
-                "all_members",
-                Arc::new(datafusion::catalog::view::ViewTable::new(all, None)),
-            )
-            .unwrap();
-        let (member, selected) = reads(&context, "SELECT * FROM members").await;
-        let (all, total) = reads(&context, "SELECT * FROM all_members").await;
-        assert_eq!(selected, 4);
-        assert!(total >= 8192);
-        assert!(member[1] > 0 && member[0] * 4 < all[0], "{member:?} {all:?}");
-        assert!(member[1] > 0 && member[1] * 4 < all[1], "{member:?} {all:?}");
-        assert!(member[2] <= all[2], "{member:?} {all:?}");
-        let (_, foreign) = reads(&context, "SELECT * FROM foreign_predicate").await;
-        assert_eq!(foreign, total, "a same-name function is not the member predicate");
-        let small = tests::session(&store, 1 << 20).await;
-        let pool = Arc::clone(&small.state().runtime_env().memory_pool);
-        let before = pool.reserved();
-        let large = predicate.call(vec![
-            datafusion::prelude::col("suffix"),
-            datafusion::prelude::lit(datafusion::common::ScalarValue::BinaryView(Some(
-                vec![9_u8; 4 << 20],
-            ))),
-        ]);
-        let error = match provider.scan(small.state(), None, &[large], None).await {
-            Err(error) => error,
-            Ok(_) => panic!("oversized Index prefix was admitted"),
-        };
-        assert!(matches!(error, DataFusionError::ResourcesExhausted(_)), "{error}");
-        assert_eq!(pool.reserved(), before);
+        let (plan, _capture) =
+            session.prepare(lookup, ParamValues::List(Vec::new()), false).await.unwrap();
+        let error = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
+            .collect()
+            .await
+            .unwrap_err();
+        assert!(shukuzo_core::error::report(&error).contains("events at block 4094"), "{error}");
     }
 }
+
 #[tokio::test]
 async fn due_snapshot_merges_previous_and_changes() {
     let events = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
@@ -963,18 +688,6 @@ async fn due_snapshot_merges_previous_and_changes() {
     let _ = store.prune().unwrap();
     let head = store.authority_set().head().unwrap().clone();
     drop(store);
-    // reason: the snapshot at 4095, the window's first block, is the index's floor, so pruning
-    // removes its snapshot at the first history point.
-    {
-        use redb::ReadableDatabase as _;
-        let database = redb::Database::open(directory.path().join("store.redb")).unwrap();
-        let read = database.begin_read().unwrap();
-        let kind =
-            Kind::Storage(file::Storage::Snapshot(Entry::Index(path(AccountId32::type_info()))));
-        let files = read.open_table(tests::FILES).unwrap();
-        assert!(files.get((kind.clone(), 4093)).unwrap().is_none());
-        assert!(files.get((kind, 4095)).unwrap().is_some());
-    }
     let store = tests::reopen(directory.path(), &document);
     let mut session = Session::new(&Head::new(store), head, 64 << 20).await.unwrap();
     let rows = tests::rows(
@@ -989,24 +702,13 @@ async fn due_snapshot_merges_previous_and_changes() {
     let actual: Vec<_> = (0..rows.num_rows())
         .map(|row| {
             (
-                rows.column(0).as_binary::<i32>().value(row).to_vec(),
+                rows.column(0).as_string_view().value(row),
                 rows.column(1).as_primitive::<UInt32Type>().value(row),
                 rows.column(2).as_boolean().value(row),
             )
         })
         .collect();
-    let [events, first] = [events, first[..32].to_vec()]
-        .map(|key| Entry::Main(Entry::of(&key).into_owned()).encode());
-    assert_eq!(
-        actual,
-        [
-            (events.clone(), 4095, true),
-            (first.clone(), 4095, true),
-            (events.clone(), 4096, true),
-            (first, 4096, false),
-            (events, 4097, true),
-        ]
-    );
+    assert_eq!(actual, [("First", 4095, true), ("First", 4096, false)]);
 }
 
 #[tokio::test]
@@ -1032,7 +734,6 @@ async fn unclosed_index_queries_publish_complete_sources_before_lookup() {
         })
         .collect();
     let entry = Entry::Index(path(AccountId32::type_info()));
-    let kind = Kind::Storage(file::Storage::Changes(entry.clone()));
     let (_directory, store, headers, mut authority, _document) = runtimes::setup_keeping(
         &states,
         serde_json::json!({}),
@@ -1044,10 +745,9 @@ async fn unclosed_index_queries_publish_complete_sources_before_lookup() {
     for at in 1..states.len() {
         runtimes::append(&store, &mut authority, &headers[at], &states[at - 1], &states[at]);
     }
-    let sql =
-        "SELECT value, entry, key_suffix, block, present FROM index('sp_core::crypto::AccountId32',
+    let sql = "SELECT block, pallet, entry, key, present FROM index('sp_core::crypto::AccountId32',
         X'0303030303030303030303030303030303030303030303030303030303030303', 2, 5)
-        ORDER BY block, entry, key_suffix";
+        ORDER BY block, entry, key";
     let session = tests::session(&store, 64 << 20).await;
     let (plan, capture) = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
     let schema = Arc::new(plan.schema().as_arrow().clone());
@@ -1064,10 +764,10 @@ async fn unclosed_index_queries_publish_complete_sources_before_lookup() {
     );
     drop(session);
     assert!(
-        store.pin(&kind, 2).is_ok(),
+        store.pin_lookup_changes(&entry, Occurrence::Keys, 2).is_ok(),
         "Index query must materialize complete native sources before lookup"
     );
-    let identity = store.pin(&kind, 2).unwrap().file();
+    let identity = store.pin_lookup_changes(&entry, Occurrence::Keys, 2).unwrap().file();
     let repeated = tests::session(&store, 64 << 20).await;
     let (plan, capture) =
         repeated.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
@@ -1077,7 +777,7 @@ async fn unclosed_index_queries_publish_complete_sources_before_lookup() {
         .unwrap();
     assert_eq!(arrow::compute::concat_batches(&schema, &later).unwrap(), expected);
     assert_eq!(
-        store.pin(&kind, 2).unwrap().file(),
+        store.pin_lookup_changes(&entry, Occurrence::Keys, 2).unwrap().file(),
         identity,
         "complete captured coverage must be reused by the next Index query"
     );
@@ -1114,7 +814,7 @@ async fn dropped_index_preparation_releases_its_work_without_publishing() {
             additional: usize,
         ) -> datafusion::common::Result<()> {
             self.inner.try_grow(reservation, additional)?;
-            if reservation.consumer().name() == "index preparation" {
+            if reservation.consumer().name() == "lookup preparation" {
                 let gate = self.gate.lock().take();
                 if let Some((entered, resume)) = gate {
                     entered.send(()).expect("waiting for Index construction");
@@ -1151,9 +851,9 @@ async fn dropped_index_preparation_releases_its_work_without_publishing() {
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     assert_eq!(tests::close(&store), Some(0..=0));
     runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    let kind = Kind::Storage(file::Storage::Changes(Entry::Index(path(AccountId32::type_info()))));
+    let entry = Entry::Index(path(AccountId32::type_info()));
     assert!(matches!(
-        store.pin(&kind, 1),
+        store.pin_lookup_changes(&entry, Occurrence::Keys, 1),
         Err(error) if error.kind() == ErrorKind::Unavailable
     ));
     let head = Head::new(Arc::clone(&store));
@@ -1190,7 +890,7 @@ async fn dropped_index_preparation_releases_its_work_without_publishing() {
     assert_eq!(pool.reserved(), 0);
     assert!(tables.upgrade().is_none());
     assert!(matches!(
-        store.pin(&kind, 1),
+        store.pin_lookup_changes(&entry, Occurrence::Keys, 1),
         Err(error) if error.kind() == ErrorKind::Unavailable
     ));
     let mut next = tests::session(&store, 64 << 20).await;
@@ -1200,5 +900,371 @@ async fn dropped_index_preparation_releases_its_work_without_publishing() {
     assert_eq!(rows.num_rows(), 1);
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().value(0), 1);
     assert!(!rows.column(1).as_boolean().value(0));
-    let _ = store.pin(&kind, 1).unwrap();
+    let _ = store.pin_lookup_changes(&entry, Occurrence::Keys, 1).unwrap();
+}
+
+#[tokio::test]
+async fn public_lookups_agree_with_events_and_report_whole_keys() {
+    let event_source =
+        frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let next_source =
+        frame_decode::storage::encode_storage_key_prefix("System", "Recorded").to_vec();
+    let first =
+        [frame_decode::storage::encode_storage_key_prefix("System", "First").as_slice(), &[3; 32]]
+            .concat();
+    let second =
+        [frame_decode::storage::encode_storage_key_prefix("System", "Second").as_slice(), &[3; 32]]
+            .concat();
+    let account = |byte| AccountId32::new([byte; 32]);
+    let event = |from, to, topics| AccountRecord {
+        phase: Phase::ApplyExtrinsic(0),
+        event: RuntimeEvent::Balances(Transfers::Transfer {
+            from: account(from),
+            to: account(to),
+            amount: 1,
+        }),
+        topics,
+    };
+    let initial = BTreeMap::from([
+        (CODE.to_vec(), events_code()),
+        (event_source.clone(), Vec::<AccountRecord>::new().encode()),
+        (first.clone(), 1_u32.encode()),
+    ]);
+    let mut block = initial.clone();
+    let _ = block.remove(&first);
+    let _ = block.insert(second.clone(), 7_u32.encode());
+    let _ = block.insert(
+        event_source.clone(),
+        vec![event(3, 3, Vec::new()), event(4, 4, vec![[3; 32]]), event(4, 3, Vec::new())].encode(),
+    );
+    let _ = block.insert(CODE.to_vec(), events_runtime(2, "Recorded"));
+    let mut after = block.clone();
+    let _ = after.remove(&event_source);
+    let _ = after.insert(next_source.clone(), vec![event(4, 3, Vec::new())].encode());
+    let _ = after.insert(second.clone(), 9_u32.encode());
+    let mut empty = after.clone();
+    let _ = empty.insert(next_source, Vec::<AccountRecord>::new().encode());
+    let states = [initial, block, after, empty];
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    assert_eq!(tests::close(&store), Some(0..=0));
+    for at in 1..states.len() {
+        runtimes::append(&store, &mut authority, &headers[at], &states[at - 1], &states[at]);
+    }
+
+    let mut session = tests::session(&store, 64 << 20).await;
+    let account = account(3).to_ss58check();
+    let path = "sp_core::crypto::AccountId32";
+    let indexed = tests::rows(
+        &mut session,
+        &format!(
+            "SELECT * FROM events('{path}', '{account}', block_start => 0, block_end => 3) ORDER BY block, index"
+        ),
+    )
+    .await;
+    let ordinary = tests::rows(&mut session,
+        "SELECT * FROM events WHERE block BETWEEN 0 AND 3 AND index IN (0, 2) ORDER BY block, index",
+    ).await;
+    assert_eq!(indexed, ordinary);
+    assert_eq!(indexed.column(1).as_primitive::<UInt32Type>().values(), &[0, 2, 0]);
+    let empty =
+        tests::rows(&mut session, &format!("SELECT * FROM events('{path}', '{account}', 3, 3)"))
+            .await;
+    assert_eq!(empty.num_rows(), 0);
+    let keys = tests::rows(
+        &mut session,
+        &format!("SELECT * FROM index('{path}', '{account}') ORDER BY block, entry"),
+    )
+    .await;
+    assert_eq!(
+        keys.schema().fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>(),
+        ["block", "pallet", "entry", "key", "present"]
+    );
+    assert_eq!(keys.column(0).as_primitive::<UInt32Type>().values(), &[0, 1, 1]);
+    assert_eq!(keys.column(1).as_string_view().iter().collect::<Vec<_>>(), [Some("Balances"); 3]);
+    assert_eq!(
+        keys.column(2).as_string_view().iter().collect::<Vec<_>>(),
+        [Some("First"), Some("First"), Some("Second")]
+    );
+    assert_eq!(
+        keys.column(3).as_binary_view().iter().collect::<Vec<_>>(),
+        [Some(first.as_slice()), Some(first.as_slice()), Some(second.as_slice())]
+    );
+    assert_eq!(
+        keys.column(4).as_boolean().iter().collect::<Vec<_>>(),
+        [Some(true), Some(false), Some(true)]
+    );
+}
+
+#[tokio::test]
+async fn public_event_lookup_refuses_a_late_bad_record_for_an_absent_value() {
+    let source = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let initial = BTreeMap::from([
+        (CODE.to_vec(), events_code()),
+        (source.clone(), Vec::<AccountRecord>::new().encode()),
+    ]);
+    let mut after = initial.clone();
+    let mut bytes = Compact(2_u32).encode();
+    AccountRecord {
+        phase: Phase::Finalization,
+        event: RuntimeEvent::Balances(Transfers::Transfer {
+            from: AccountId32::new([4; 32]),
+            to: AccountId32::new([4; 32]),
+            amount: 1,
+        }),
+        topics: Vec::new(),
+    }
+    .encode_to(&mut bytes);
+    bytes.push(255);
+    let _ = after.insert(source, bytes);
+    let states = [initial, after];
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    assert_eq!(tests::close(&store), Some(0..=0));
+    runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    let session = tests::session(&store, 64 << 20).await;
+    let error = session.prepare(
+        "SELECT * FROM events('sp_core::crypto::AccountId32', X'0303030303030303030303030303030303030303030303030303030303030303', 1, 1) LIMIT 0",
+        ParamValues::List(Vec::new()), false,
+    ).await.map(|(plan, _)| plan).unwrap_err();
+    let report = shukuzo_core::error::report(&error);
+    assert!(report.contains("event 1") && report.contains("block 1"), "{report}");
+}
+
+#[test]
+fn posting_suffix_borrows_and_checks_its_complete_term() {
+    let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
+    for size in [0, 1, 63, 64, 16_383, 16_384] {
+        let key = vec![5_u8; size];
+        let prefix = vec![3_u8; size].encode();
+        let mut term = prefix.clone();
+        (&entry, &key).encode_to(&mut term);
+        let row = file::Row::new(&term, 0, &[], usize::MAX).unwrap();
+        let (source, suffix) = crate::lookup::source(&row, &prefix).unwrap();
+        assert_eq!(source, entry);
+        assert_eq!(suffix, key);
+        assert!(row.key().as_ptr_range().start <= suffix.as_ptr());
+        assert!(suffix.as_ptr() <= row.key().as_ptr_range().end);
+        for cut in [0, term.len() / 2, term.len() - 1] {
+            let short = file::Row::new(&term[..cut], 0, &[], usize::MAX).unwrap();
+            let _ = crate::lookup::source(&short, &prefix).unwrap_err();
+        }
+        term.push(0);
+        let extra = file::Row::new(&term, 0, &[], usize::MAX).unwrap();
+        let _ = crate::lookup::source(&extra, &prefix).unwrap_err();
+    }
+}
+
+#[derive(Encode, TypeInfo)]
+struct Wide(u64);
+
+#[tokio::test]
+async fn public_key_boundary_seeks_both_encodings_and_names_their_sides() {
+    let path = path(Key::type_info());
+    let code = |wide| {
+        let maps = ["First", "Second"].map(|name| v15::StorageEntryMetadata {
+            name,
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key: if wide { meta_type::<Wide>() } else { meta_type::<Key>() },
+                value: meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        });
+        let mut declared = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::from(maps));
+        if wide {
+            declared.pallets[0].name = String::from("Renamed");
+            for ty in &mut declared.types.types {
+                if ty.ty.path.segments.last().is_some_and(|name| name == "Wide") {
+                    ty.ty.path = path.clone();
+                }
+            }
+        }
+        metadata_code(u32::from(wide) + 1, 1, declared.into())
+    };
+    let old = |entry| [prefix(entry), Key(7).encode()].concat();
+    let new = |entry, value| [prefix(entry), Wide(value).encode()].concat();
+    let initial = BTreeMap::from([
+        (CODE.to_vec(), code(false)),
+        (old("First"), 1_u32.encode()),
+        (old("Second"), 1_u32.encode()),
+    ]);
+    let mut upgraded = initial.clone();
+    let _ = upgraded.insert(CODE.to_vec(), code(true));
+    let mut after = upgraded.clone();
+    let _ = after.remove(&old("First"));
+    let _ = after.remove(&old("Second"));
+    let _ = after.insert(new("First", 7), 1_u32.encode());
+    let _ = after.insert(new("Second", 5_000_000_000), 1_u32.encode());
+    let states = [initial, upgraded, after];
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    assert_eq!(tests::close(&store), Some(0..=0));
+    for at in 1..states.len() {
+        runtimes::append(&store, &mut authority, &headers[at], &states[at - 1], &states[at]);
+    }
+    let mut session = tests::session(&store, 64 << 20).await;
+    let path = path.segments.join("::");
+    let rows = tests::rows(&mut session, &format!(
+        "SELECT pallet, entry, key, present FROM index('{path}', 7, 2, 2) ORDER BY pallet, entry"
+    )).await;
+    assert_eq!(rows.num_rows(), 3);
+    assert_eq!(
+        rows.column(0).as_string_view().iter().collect::<Vec<_>>(),
+        [Some("Ledger"), Some("Ledger"), Some("Renamed")]
+    );
+    assert_eq!(
+        rows.column(2).as_binary_view().iter().collect::<Vec<_>>(),
+        [
+            Some(old("First").as_slice()),
+            Some(old("Second").as_slice()),
+            Some(new("First", 7).as_slice())
+        ]
+    );
+    assert_eq!(
+        rows.column(3).as_boolean().iter().collect::<Vec<_>>(),
+        [Some(false), Some(false), Some(true)]
+    );
+    let wide =
+        tests::rows(&mut session, &format!("SELECT key FROM index('{path}', 5000000000, 2, 2)"))
+            .await;
+    assert_eq!(wide.num_rows(), 1);
+    assert_eq!(wide.column(0).as_binary_view().value(0), new("Second", 5_000_000_000));
+    let error = session
+        .prepare(
+            &format!("SELECT * FROM index('{path}', 5000000000, 0, 2) LIMIT 0"),
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .map(|(plan, _)| plan)
+        .unwrap_err();
+    assert!(shukuzo_core::error::report(&error).contains("block 0"));
+}
+
+#[tokio::test]
+async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
+    let code = |indexed| {
+        let mut maps = Vec::new();
+        for &name in if indexed { &["First", "Second"][..] } else { &["First"][..] } {
+            maps.push(v15::StorageEntryMetadata {
+                name,
+                modifier: v15::StorageEntryModifier::Optional,
+                ty: v15::StorageEntryType::Map {
+                    hashers: vec![v15::StorageHasher::Identity],
+                    key: meta_type::<AccountId32>(),
+                    value: meta_type::<u32>(),
+                },
+                default: Vec::new(),
+                docs: Vec::new(),
+            });
+        }
+        metadata_code(
+            1 + u32::from(!indexed),
+            1,
+            metadata(meta_type::<MultiAddress<AccountId32, u32>>(), maps).into(),
+        )
+    };
+    let body = |address| {
+        let mut bytes = Preamble::Signed(address, [9_u8; 64], ()).encode();
+        bytes.extend(Call::Ledger(Ledger::Empty).encode());
+        OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
+    };
+    let account = MultiAddress::<AccountId32, u32>::Id(AccountId32::new([3; 32]));
+    let raw = MultiAddress::Raw(vec![3_u8; 33]);
+    let invalid = MultiAddress::Index(7);
+    let before = BTreeMap::from([(CODE.to_vec(), code(true))]);
+    let after = BTreeMap::from([(CODE.to_vec(), code(false))]);
+    for malformed in [false, true] {
+        let (_directory, store, _, _) = tests::imported(
+            vec![before.clone(), after.clone(), after.clone()],
+            [
+                Vec::new(),
+                vec![body(account.clone())],
+                vec![body(if malformed { invalid.clone() } else { raw.clone() })],
+            ],
+            None,
+            true,
+            &[],
+            &[],
+            false,
+        );
+        let mut session = tests::session(&store, 64 << 20).await;
+        let query = "SELECT block, index FROM extrinsics WHERE block BETWEEN 4094 AND 4095
+            AND signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'
+            ORDER BY block, index";
+        if malformed {
+            let (plan, _statement) =
+                session.prepare(query, ParamValues::List(Vec::new()), false).await.unwrap();
+            let error = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
+                .collect()
+                .await
+                .unwrap_err();
+            assert!(
+                shukuzo_core::error::report(&error).contains("extrinsic 0 at block 4095"),
+                "{error}"
+            );
+            let positions = tests::rows(
+                &mut session,
+                "SELECT block, index FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
+            )
+            .await;
+            assert_eq!(positions.num_rows(), 2);
+        } else {
+            let rows = tests::rows(&mut session, query).await;
+            assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
+            assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0, 0]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn events_refuse_a_missing_or_ambiguous_declared_source() {
+    for duplicate in [false, true] {
+        let mut declared = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
+        let storage = declared.pallets[0].storage.as_mut().unwrap();
+        let selected = storage.entries.pop().unwrap();
+        if duplicate {
+            let mut copy = selected.clone();
+            copy.name = String::from("Different");
+            storage.entries.extend([selected, copy]);
+        }
+        let code = metadata_code(1, 1, declared.into());
+        let initial = BTreeMap::from([(CODE.to_vec(), code)]);
+        let (_directory, store, _, _) = tests::imported(
+            vec![initial.clone(), initial.clone(), initial],
+            Default::default(),
+            None,
+            true,
+            &[],
+            &[],
+            false,
+        );
+        let session = tests::session(&store, 64 << 20).await;
+        for sql in [
+            "SELECT * FROM events WHERE block = 4094 LIMIT 0",
+            "SELECT * FROM events('sp_core::crypto::AccountId32', X'00', 4094, 4094) LIMIT 0",
+        ] {
+            let error = session
+                .prepare(sql, ParamValues::List(Vec::new()), false)
+                .await
+                .map(|(plan, _)| plan)
+                .unwrap_err();
+            let message = shukuzo_core::error::report(&error);
+            assert!(
+                message.contains("block 4094") && message.contains("unique event record"),
+                "{message}"
+            );
+        }
+        let _ = session
+            .prepare(
+                "SELECT block, index FROM extrinsics WHERE block = 4094",
+                ParamValues::List(Vec::new()),
+                false,
+            )
+            .await
+            .unwrap();
+    }
 }

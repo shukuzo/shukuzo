@@ -3,8 +3,9 @@ use crate::session::{Declaration, Depth, Head, Session};
 use crate::{status, table};
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, FixedSizeListArray, GenericByteViewArray, ListArray,
-    RecordBatch, StructArray,
+    RecordBatch, StringArray, StructArray,
 };
+use arrow::compute::kernels::comparison::like;
 use arrow::datatypes::{ByteViewType, DataType, Field, Fields};
 use arrow::ipc::root_as_message_with_opts;
 use arrow::ipc::writer::IpcWriteOptions;
@@ -25,6 +26,11 @@ use arrow_flight::{
 };
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use datafusion::catalog::information_schema::InformationSchemaProvider;
+use datafusion::catalog::{
+    CatalogProvider, CatalogProviderList as _, MemoryCatalogProvider, MemoryCatalogProviderList,
+    SchemaProvider,
+};
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
 use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
 use datafusion::execution::memory_pool::{
@@ -32,6 +38,7 @@ use datafusion::execution::memory_pool::{
 };
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::sql::sqlparser::parser::ParserError;
 use either::Either;
 use flatbuffers::VerifierOptions;
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
@@ -67,7 +74,7 @@ pub const TICKET_EXPIRATION: core::time::Duration = core::time::Duration::from_s
 /// The node accepts a bounded share of connections per address, so one address holds at most half of
 /// `MAX_TICKETS` and of the query pools.
 pub const CONNECTION_QUERIES: usize = 2;
-/// The largest Flight message accepted or sent, and the largest decoded prepared parameters.
+/// The Flight message limit and the combined wire and decoded prepared parameter budget.
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 /// Declared per-statement bookkeeping allowance; the SQL string and Arrow batch are charged separately.
 const PREPARED_OVERHEAD: usize = 4096;
@@ -154,6 +161,7 @@ pub struct Server {
     metrics: Option<Metrics>,
     ipc_options: IpcWriteOptions,
     bytes: usize,
+    query_slots: usize,
     pools: Arc<Semaphore>,
     queries: Arc<Semaphore>,
     /// The admission sojourn bound; none refuses a request whose permits are not free.
@@ -308,6 +316,7 @@ impl Server {
             metrics,
             ipc_options: IpcWriteOptions::default(),
             bytes,
+            query_slots: queries,
             pools: Arc::new(Semaphore::new(queries)),
             queries: Arc::new(Semaphore::new(queries)),
             target: None,
@@ -373,7 +382,10 @@ impl Server {
     ) -> Result<Session, Status> {
         let held = held(connection)?;
         let Ok(slot) = Arc::clone(&self.pools).try_acquire_owned() else {
-            return Err(Status::resource_exhausted("every Flight query pool is in use"));
+            return Err(Status::resource_exhausted(format!(
+                "Flight query slot limit {} reached",
+                self.query_slots
+            )));
         };
         let capacity = [Arc::new(held), Arc::new(slot)];
         let mut permits = work.clone();
@@ -383,7 +395,7 @@ impl Server {
         self.head
             .served(&declared, pool, work)
             .map(|session| {
-                session.with_flight_options(capacity).with_control(
+                session.with_flight_options(capacity, at).with_control(
                     crate::session::control::StatementControl::new(Some((
                         Arc::clone(&self.queries),
                         Arc::clone(&connection.executing),
@@ -472,18 +484,14 @@ impl Server {
                     let mut template = self.head.template().clone();
                     // reason: DataFusion supplies SessionConfig::default for an absent builder configuration.
                     let options = &template.config().get_or_insert_default().options().catalog;
-                    (
-                        catalog(declared.catalog.as_ref(), &options.default_catalog, listing)
-                            .await?,
-                        declared,
-                    )
+                    (catalog(&declared.catalog, &options.default_catalog, listing).await?, declared)
                 }
                 _ => return Err(Status::unimplemented("unsupported Flight SQL command")),
             }
         };
         let batch = batch.map_err(|error| Status::internal(format!("{error}")))?;
         let status = status::value(&declared.tables, &declared.tables.head, &[]);
-        let schema = status::attach(&batch.schema(), &status);
+        let schema = status::attach(&batch.schema(), &status, None);
         let batch = batch
             .with_schema(Arc::clone(&schema))
             .map_err(|error| Status::internal(format!("{error}")))?;
@@ -504,7 +512,7 @@ fn held(connection: &Connection) -> Result<OwnedSemaphorePermit, Status> {
 /// The answer to a catalog `command` from the head's declarations.
 #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
 async fn catalog(
-    declared: &dyn datafusion::catalog::CatalogProvider,
+    declared: &Arc<MemoryCatalogProvider>,
     name: &str,
     command: Command,
 ) -> Result<Result<RecordBatch, FlightError>, Status> {
@@ -519,21 +527,56 @@ async fn catalog(
             for schema in declared.schema_names() {
                 builder.append(name, &schema);
             }
+            builder.append(name, "information_schema");
             builder.build()
         }
-        Command::CommandGetTables(command) => {
+        Command::CommandGetTables(mut command) => {
             // reason: every Shukuzo relation is a view over imported history, as
             // GetTableTypes states.
             let columns = if command.include_schema { Columns::Included } else { Columns::Omitted };
+            let catalog_matches = command.catalog.take().is_none_or(|catalog| catalog == name);
+            let views_match = command.table_types.is_empty()
+                || command.table_types.iter().any(|table| table == "VIEW");
+            let schema_pattern = command.db_schema_filter_pattern.take();
+            let table_pattern = command.table_name_filter_pattern.take();
             let mut builder = command.into_builder();
-            for schema_name in declared.schema_names() {
-                let Some(schema) = declared.schema(&schema_name) else { continue };
-                append_tables(&mut builder, name, &schema_name, schema.as_ref(), columns).await?;
+            if catalog_matches && views_match {
+                let mut names = declared.schema_names();
+                names.push(String::from("information_schema"));
+                let names = matching(names, schema_pattern.as_deref())?;
+                list_tables(&mut builder, declared, name, names, columns, table_pattern.as_deref())
+                    .await?;
             }
             builder.build()
         }
         _ => return Err(Status::unimplemented("unsupported Flight SQL command")),
     })
+}
+
+async fn list_tables(
+    builder: &mut GetTablesBuilder,
+    declared: &Arc<MemoryCatalogProvider>,
+    catalog_name: &str,
+    schema_names: Vec<String>,
+    columns: Columns,
+    pattern: Option<&str>,
+) -> Result<(), Status> {
+    for schema_name in schema_names {
+        let schema = if schema_name == "information_schema" {
+            let catalogs = MemoryCatalogProviderList::new();
+            let catalog: Arc<dyn CatalogProvider> = Arc::<MemoryCatalogProvider>::clone(declared);
+            let _ = catalogs.register_catalog(String::from(catalog_name), catalog);
+            let schema: Arc<dyn SchemaProvider> =
+                Arc::new(InformationSchemaProvider::new(Arc::new(catalogs)));
+            Some(schema)
+        } else {
+            declared.schema(&schema_name)
+        };
+        let Some(schema) = schema else { continue };
+        append_tables(builder, catalog_name, &schema_name, schema.as_ref(), columns, pattern)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Whether a `GetTables` answer carries the columns of each relation.
@@ -550,10 +593,11 @@ async fn append_tables(
     builder: &mut GetTablesBuilder,
     catalog: &str,
     schema_name: &str,
-    schema: &dyn datafusion::catalog::SchemaProvider,
+    schema: &dyn SchemaProvider,
     columns: Columns,
+    pattern: Option<&str>,
 ) -> Result<(), Status> {
-    for table_name in schema.table_names() {
+    for table_name in matching(schema.table_names(), pattern)? {
         let columns = match columns {
             Columns::Included => {
                 let Some(table) =
@@ -570,6 +614,22 @@ async fn append_tables(
             .map_err(|error| Status::internal(format!("{error}")))?;
     }
     Ok(())
+}
+
+fn matching(names: Vec<String>, pattern: Option<&str>) -> Result<Vec<String>, Status> {
+    let Some(pattern) = pattern else { return Ok(names) };
+    let columns = StringArray::from_iter_values(&names);
+    let pattern = StringArray::new_scalar(pattern);
+    let matches =
+        like(&columns, &pattern).map_err(|error| Status::invalid_argument(format!("{error}")))?;
+    let mut output = Vec::new();
+    // reason: LIKE produces one flag for each submitted name.
+    for (name, matched) in names.into_iter().zip(matches.values().iter()) {
+        if matched {
+            output.push(name);
+        }
+    }
+    Ok(output)
 }
 
 #[expect(
@@ -681,10 +741,12 @@ impl FlightService for Server {
             self.target,
         )
         .await?;
-        let schema = match query(&request)? {
+        let (schema, _owners) = match query(&request)? {
             Either::Left((sql, parameters, _memory)) => {
                 let session = self.session(&connection, at.as_ref(), work.clone()).await?;
-                session.schema(&sql, parameters).await.map_err(|error| sql_error(&error))?
+                let result =
+                    session.schema(&sql, parameters).await.map_err(|error| sql_error(&error))?;
+                (Arc::clone(result.fields()), Some(result))
             }
             Either::Right(command) => {
                 // reason: a described statement has no result yet, so its schema states no status.
@@ -695,9 +757,10 @@ impl FlightService for Server {
                     .as_ref()
                     .clone();
                 let _ = schema.metadata.remove(status::STATUS);
-                Arc::new(schema)
+                (Arc::new(schema), None)
             }
         };
+        representable(schema.fields(), "", Depth::ROOT)?;
         let result = SchemaResult::try_from(SchemaAsIpc::new(&schema, &self.ipc_options))
             .map_err(|error| Status::internal(format!("{error}")))?;
         Ok(Response::new(result))
@@ -921,7 +984,10 @@ fn read_only<T>(transaction: Option<&T>) -> Result<(), Status> {
 }
 
 fn expired() -> Status {
-    Status::not_found("result ticket has expired")
+    Status::not_found(format!(
+        "unused result ticket expired after {} seconds",
+        TICKET_EXPIRATION.as_secs()
+    ))
 }
 
 fn command(bytes: &[u8]) -> Result<Command, Status> {
@@ -963,8 +1029,19 @@ async fn next_parameter(
         ));
         return Some((Err(FlightError::from(status)), state));
     }
-    let checked = parameter_data(&data, &mut state.decoded, &mut state.schema);
+    let checked = parameter_data(&data, &mut state.decoded, &mut state.schema)
+        .and_then(|()| parameter_budget(state.received, state.decoded));
     Some((checked.map(|()| data).map_err(FlightError::from), state))
+}
+
+/// Admission counts bytes held both in the request and as decoded scalar buffers.
+fn parameter_budget(wire: usize, decoded: usize) -> Result<(), Status> {
+    if wire.saturating_add(decoded) > MAX_MESSAGE_BYTES {
+        return Err(Status::resource_exhausted(format!(
+            "prepared parameters exceed {MAX_MESSAGE_BYTES} bytes of wire and decoded buffers combined"
+        )));
+    }
+    Ok(())
 }
 
 /// Whether `unit` is one of the four time units.
@@ -1191,6 +1268,11 @@ fn sql_error(error: &DataFusionError) -> Status {
             }
             DataFusionError::NotImplemented(_) => {
                 Status::unimplemented(shukuzo_core::error::report(error))
+            }
+            DataFusionError::SQL(source, _)
+                if matches!(source.as_ref(), ParserError::RecursionLimitExceeded) =>
+            {
+                Status::invalid_argument(shukuzo_core::error::report(error))
             }
             DataFusionError::SQL(source, _) => Status::invalid_argument(format!("{source}")),
             DataFusionError::SchemaError(source, _) => {

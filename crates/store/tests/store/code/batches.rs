@@ -137,7 +137,7 @@ fn storage_rows_use_the_file_mapping() {
         assert_eq!(fields, expected_fields);
         let [actual, expected] = [actual, expected].map(|batches| {
             let batch = arrow::compute::concat_batches(&fields, &batches).unwrap();
-            let columns = ["block", "index"]
+            let columns = ["block"]
                 .into_iter()
                 .filter_map(|name| batch.column_by_name(name))
                 .map(|column| arrow::compute::SortColumn {
@@ -172,7 +172,10 @@ fn storage_rows_use_the_file_mapping() {
             matches!(
                 &empty,
                 Err(StoreError::Decode(_)
-                    | StoreError::InvalidValue(shukuzo_core::decode::DecodeError::UnexpectedEnd))
+                    | StoreError::InvalidValue(
+                        shukuzo_core::decode::DecodeError::UnexpectedEnd
+                            | shukuzo_core::decode::DecodeError::Decode(_)
+                    ))
             ),
             "{empty:?}"
         );
@@ -201,7 +204,7 @@ fn storage_batches_keep_repeated_keys() {
     let storage = Arc::new(
         schema::Storage::new(
             ([0; 32], Arc::new(shukuzo_test_support::runtime::registry_metadata(registry.into()))),
-            frame_decode::storage::StorageInfo {
+            &frame_decode::storage::StorageInfo {
                 keys: vec![frame_decode::storage::StorageKeyInfo {
                     hasher: frame_decode::storage::StorageHasher::Identity,
                     key_id,
@@ -236,56 +239,45 @@ fn storage_batches_keep_repeated_keys() {
         },
     ];
     let batches = storage.decode(raw(rows), crate::admission()).unwrap();
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(), [1024, 4]);
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(), [4]);
     let mut actual = BTreeMap::new();
-    for (position, batch) in batches.into_iter().enumerate() {
-        let indices = batch.column(1).as_primitive::<arrow::datatypes::UInt32Type>();
-        let blocks = batch.column(2).as_primitive::<arrow::datatypes::UInt32Type>();
-        if position == 0 {
-            assert_eq!(blocks.value(0), 4);
-        }
-        let hashed = batch.column(3).as_boolean();
-        let encode_key = shukuzo_core::storage::key(
-            frame_decode::storage::StorageHasher::Identity,
-            storage.types(),
-            0,
-            batch.column(0).as_ref(),
-        )
-        .unwrap();
-        let encode_value =
-            shukuzo_core::encode::rows(storage.types(), 1, batch.column(4).as_ref()).unwrap();
-        for row in 0..batch.num_rows() {
-            let suffix = encode_key.row(row).unwrap();
-            let index = if indices.is_valid(row) { Some(indices.value(row)) } else { None };
-            let value = if index.is_some() {
-                Some(encode_value.row(row).unwrap())
-            } else {
-                assert!(batch.column(4).is_null(row));
-                None
-            };
-            assert!(
-                actual
-                    .insert(
-                        (suffix, blocks.value(row), index),
-                        (hashed.is_valid(row).then(|| hashed.value(row)), value),
-                    )
-                    .is_none()
-            );
-        }
+    let batch = &batches[0];
+    let blocks = batch.column(1).as_primitive::<arrow::datatypes::UInt32Type>();
+    assert_eq!(blocks.value(0), 4);
+    let hashed = batch.column(2).as_boolean();
+    let encode_key = shukuzo_core::storage::key(
+        frame_decode::storage::StorageHasher::Identity,
+        storage.types(),
+        0,
+        batch.column(0).as_ref(),
+    )
+    .unwrap();
+    let encode_value =
+        shukuzo_core::encode::rows(storage.types(), 1, batch.column(3).as_ref()).unwrap();
+    for row in 0..batch.num_rows() {
+        let suffix = encode_key.row(row).unwrap();
+        let value = if hashed.is_valid(row) {
+            Some(encode_value.row(row).unwrap())
+        } else {
+            assert!(batch.column(3).is_null(row));
+            None
+        };
+        assert!(
+            actual
+                .insert(
+                    (suffix, blocks.value(row)),
+                    (hashed.is_valid(row).then(|| hashed.value(row)), value),
+                )
+                .is_none()
+        );
     }
-    let mut expected = BTreeMap::new();
-    for ((suffix, block, hashed), values) in
-        [(first.clone(), 1, true), (second.clone(), 2, false)].into_iter().zip(values)
-    {
-        for (index, value) in values.into_iter().enumerate() {
-            let _ = expected.insert(
-                (suffix.clone(), block, Some(index as u32)),
-                (Some(hashed), Some(value.encode())),
-            );
-        }
-    }
-    let _ = expected.insert((first, 3, None), (Some(false), None));
-    let _ = expected.insert((second, 4, None), (None, None));
+    let [first_value, second_value] = values.map(|items| items.encode());
+    let expected = BTreeMap::from([
+        ((first.clone(), 1), (Some(true), Some(first_value))),
+        ((second.clone(), 2), (Some(false), Some(second_value))),
+        ((first, 3), (Some(false), Some(Vec::<Option<u64>>::new().encode()))),
+        ((second, 4), (None, None)),
+    ]);
     assert_eq!(actual, expected);
 }
 

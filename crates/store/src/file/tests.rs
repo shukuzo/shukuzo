@@ -247,7 +247,7 @@ fn file_kinds_decode_their_bytes_and_derived_kinds_only_their_version() {
         Entry::Index(path),
     ];
     for entry in entries {
-        let version = matches!(entry, Entry::Index(_)).then_some(1_u8);
+        let version = matches!(entry, Entry::Index(_)).then_some(2_u8);
         for kind in [
             Kind::Storage(Storage::Changes(entry.clone())),
             Kind::Storage(Storage::Snapshot(entry.clone())),
@@ -258,7 +258,7 @@ fn file_kinds_decode_their_bytes_and_derived_kinds_only_their_version() {
             assert_eq!(Kind::decode_all(&mut encoded.as_slice()).unwrap(), kind);
             if version.is_some() {
                 let (_, unversioned) = encoded.split_last().unwrap();
-                for wrong in [0, 2, u8::MAX] {
+                for wrong in [0, 1, u8::MAX] {
                     let other = [unversioned, &[wrong]].concat();
                     assert_eq!(
                         Kind::decode_all(&mut other.as_slice()),

@@ -175,15 +175,19 @@ fn narrow(
     let paths: Arc<[Vec<usize>]> = Arc::from(paths);
     let programs = crate::history::programs(&raw.inputs, &paths, &memory)?;
     let selected = crate::history::compiled(&programs, &first.metadata)?;
-    let fields = schema(first, &selected, &memory)?;
-    if fields == raw.schema {
+    let fields = schema(first, &selected, &paths, &memory)?;
+    if fields == raw.schema && first.aligned.is_none() {
         return Ok(None);
     }
     Ok(Some(HistoryTable {
         inputs: raw.inputs.clone(),
-        index: raw.index.clone(),
-        schema: fields,
+        outcomes: raw.outcomes.clone(),
+        schema: match &raw.outcomes {
+            Some(outcomes) => outcomes.schema(&fields),
+            None => fields,
+        },
         selection: Some(Selection { _memory: memory, programs }),
+        block_shares: raw.block_shares,
         pool: Arc::clone(&raw.pool),
     }))
 }
@@ -191,8 +195,22 @@ fn narrow(
 fn schema(
     typed: &Typed,
     selected: &shukuzo_store::schema::Selected,
+    paths: &[Vec<usize>],
     memory: &Arc<MemoryReservation>,
 ) -> Result<SchemaRef> {
+    if let Some(aligned) = &typed.aligned {
+        let schema = aligned.fields();
+        let index = schema.index_of("value")?;
+        let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
+        let mut fields = Vec::from(&**schema.fields());
+        let field = fields.get_mut(index).expect("the index names the value in these fields");
+        *field =
+            shukuzo_core::decode::select(field, &paths).map_err(external("history projection"))?;
+        let fields = Arc::new(arrow::datatypes::Schema::new(fields));
+        let Some(bytes) = schema_bytes(&fields)?.checked_mul(4) else { return Err(overflow()) };
+        memory.try_grow(bytes)?;
+        return Ok(table::views(&fields));
+    }
     let fields = if let Some(storage) = &typed.storage {
         storage.selected_fields(typed.columns.as_deref(), Some(selected))
     } else if let Some(table) = &typed.extrinsics {

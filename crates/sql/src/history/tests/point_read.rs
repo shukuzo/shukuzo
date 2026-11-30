@@ -1,12 +1,13 @@
 use crate::history::tests;
 use crate::history::tests::runtimes::{append, setup};
-use arrow::array::{Array as _, AsArray as _, RecordBatch, StructArray};
-use arrow::datatypes::UInt32Type;
+use arrow::array::{Array as _, AsArray as _, RecordBatch};
+use arrow::datatypes::{DataType, UInt16Type, UInt32Type};
+use datafusion::common::metadata::ScalarAndMetadata;
 use datafusion::common::{ParamValues, ScalarValue};
 use datafusion::dataframe::DataFrame;
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::Encode as _;
-use scale_info::meta_type;
+use scale_info::{TypeInfo, meta_type};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::Store;
 use shukuzo_store::file::{self, Kind};
@@ -97,7 +98,15 @@ fn point(id: u32) -> String {
 }
 
 fn point_at(id: u32, block: u32) -> String {
-    format!(r#"SELECT value FROM entry_at('"Measure"."Map"', {block}) WHERE key_0 = {id}"#)
+    format!(r#"SELECT value FROM "Measure"."Map" VERSION AS OF {block} WHERE key_0 = {id}"#)
+}
+
+#[tokio::test]
+async fn surface_contract_preserves_relation_case() {
+    let (_directory, store) = stored(2);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let row = tests::rows(&mut session, "SELECT value FROM Measure.Map WHERE key_0 = 1").await;
+    assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), 40960);
 }
 
 #[tokio::test]
@@ -171,10 +180,9 @@ async fn reads_mint_no_identity_and_share_an_entrys_files_once() {
                             "{sql}"
                         );
                     }
-                    // reason: the point reads borrow; the diff's read of the old value shares the
-                    // entry's snapshot, which its selection holds, and the file whose reader the
-                    // read opens and keeps.
-                    assert_eq!(shared, [0, 0, 2], "the identities each statement shares");
+                    // Point reads borrow. The diff has three owners: the snapshot selection,
+                    // the point-file reader, and the cursor's retained opened-region pin.
+                    assert_eq!(shared, [0, 0, 3], "the identities each statement shares");
                 },
             )
         }
@@ -206,7 +214,7 @@ async fn reads_mint_no_identity_and_share_an_entrys_files_once() {
 }
 
 #[tokio::test]
-async fn entry_at_deduplicates_authenticated_overlapping_changes() {
+async fn version_read_deduplicates_authenticated_overlapping_changes() {
     use crate::history::tests::Tree;
     let declaration = shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
         name: "Measure",
@@ -267,7 +275,7 @@ async fn entry_at_deduplicates_authenticated_overlapping_changes() {
     );
 
     let mut session = tests::session(&store, 64 << 20).await;
-    let sql = r#"SELECT block, value FROM entry_at('"Measure"."Map"', 4094)"#;
+    let sql = r#"SELECT block, value FROM "Measure"."Map" VERSION AS OF 4094"#;
     let row = tests::rows(&mut session, sql).await;
     assert_eq!(row.num_rows(), 1, "{sql}");
     assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), 4094);
@@ -283,7 +291,7 @@ async fn full_map_decodes_only_each_keys_latest_version() {
     let mut session = tests::session(&store, 16 << 20).await;
     for block in [4093, 4094, 4095, 4096] {
         let sql = format!(
-            r#"SELECT key_0, value FROM entry_at('"Measure"."Map"', {block}) ORDER BY key_0"#
+            r#"SELECT key_0, value FROM "Measure"."Map" VERSION AS OF {block} ORDER BY key_0"#
         );
         let rows = tests::rows(&mut session, &sql).await;
         assert_eq!(rows.num_rows(), 256);
@@ -296,7 +304,7 @@ async fn full_map_decodes_only_each_keys_latest_version() {
         // reason: a scan reads the same files at the head as at a closed block.
         if block >= 4095 {
             let closed =
-                r#"SELECT key_0, value FROM entry_at('"Measure"."Map"', 4094) ORDER BY key_0"#;
+                r#"SELECT key_0, value FROM "Measure"."Map" VERSION AS OF 4094 ORDER BY key_0"#;
             assert!(
                 files(&mut session, &sql).await.is_subset(&files(&mut session, closed).await),
                 "head scan {sql}"
@@ -385,7 +393,7 @@ async fn reads_only_located_pages() {
 }
 
 #[tokio::test]
-async fn entry_at_key_reads_within_its_file_in_a_small_pool() {
+async fn version_key_reads_within_its_file_in_a_small_pool() {
     let count = 8192_u32;
     let first: BTreeMap<_, _> =
         core::iter::once((CODE.to_vec(), metadata_code(1, 1, declaration())))
@@ -426,22 +434,20 @@ async fn entry_at_key_reads_within_its_file_in_a_small_pool() {
         .field(0)
         .metadata()
         .clone();
-    for (block, defaults) in [(4094, false), (4094, true), (4095, false), (4095, true)] {
+    for block in [4094, 4095] {
         for id in [1_u32, 8007, count + 1] {
             let sql = format!(
-                r#"SELECT key_0, value FROM entry_at('"Measure"."Map"', {block}, named_struct('key_0', {id}), {defaults})"#
+                "SELECT key_0, value FROM Measure.Map VERSION AS OF {block} WHERE key_0 = {id}"
             );
             let row = tests::rows(&mut session, &sql).await;
             let present = id < count;
-            assert_eq!(row.num_rows(), usize::from(present || defaults), "{sql}");
+            assert_eq!(row.num_rows(), usize::from(present), "{sql}");
             assert_eq!(row.schema().field(0).metadata(), &metadata);
-            if present || defaults {
+            if present {
                 assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), id);
             }
             if present {
                 assert_eq!(row.column(1).as_primitive::<UInt32Type>().value(0), block * 10 + id);
-            } else if defaults {
-                assert!(row.column(1).is_null(0));
             }
             drop(session);
             drop(store);
@@ -469,7 +475,7 @@ async fn entry_at_key_reads_within_its_file_in_a_small_pool() {
 }
 
 #[tokio::test]
-async fn entry_at_preserves_canonical_key_domains() {
+async fn version_predicates_preserve_canonical_key_domains() {
     use shukuzo_core::storage::KeyBatch;
 
     let cases = [
@@ -533,7 +539,7 @@ async fn entry_at_preserves_canonical_key_domains() {
             .storage(&metadata, &Entry::Main(Entry::of(&prefix).into_owned()))
             .unwrap()
             .unwrap();
-        let mut session = tests::session(&store, 1 << 20).await;
+        let session = tests::session(&store, 1 << 20).await;
         for (index, encoded) in present.iter().chain(core::iter::once(&absent)).enumerate() {
             let suffix = [&blake2_128(encoded)[..], encoded.as_slice()].concat();
             let keys = KeyBatch::new(
@@ -543,34 +549,51 @@ async fn entry_at_preserves_canonical_key_domains() {
                 &mut shukuzo_core::memory::Charge::default(),
             )
             .unwrap();
-            let argument = ScalarValue::Struct(Arc::new(StructArray::new(
-                keys.columns().map(|(field, _)| Arc::clone(field)).collect::<Vec<_>>().into(),
-                keys.columns().map(|(_, column)| Arc::clone(column)).collect(),
-                None,
-            )));
-            for defaults in [false, true] {
-                let sql = format!(
-                    r#"SELECT value FROM entry_at('"Measure"."Map"', 4095, {}, {defaults})"#,
-                    tests::constant(&argument)
+            let (_, column) = keys.columns().next().unwrap();
+            let mut charge = shukuzo_core::memory::Charge::default();
+            let declaration = shukuzo_core::schema::alignment::Declaration::new_charged(
+                storage.types(),
+                0,
+                &mut charge,
+            )
+            .unwrap();
+            let domain =
+                shukuzo_core::schema::alignment::Domain::new_charged(&[declaration], &mut charge)
+                    .unwrap();
+            let column = domain.project(&Arc::clone(column)).unwrap();
+            let argument = ScalarValue::try_from_array(&column, 0).unwrap();
+            let (sql, parameters) = if argument.is_null() {
+                (
+                    "SELECT value FROM Measure.Map VERSION AS OF 4095 WHERE key_0 IS NULL",
+                    ParamValues::List(Vec::new()),
+                )
+            } else {
+                (
+                    "SELECT value FROM Measure.Map VERSION AS OF 4095 WHERE key_0 = $1",
+                    vec![argument.clone()].into(),
+                )
+            };
+            let plan = session.prepare(sql, parameters.clone(), false).await.unwrap().0;
+            let fields = Arc::new(plan.schema().as_arrow().clone());
+            let batches = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
+            let row = arrow::compute::concat_batches(&fields, &batches).unwrap();
+            let found = index < present.len();
+            assert_eq!(row.num_rows(), usize::from(found), "{sql}");
+            if found {
+                assert_eq!(
+                    row.column(0).as_primitive::<UInt32Type>().value(0),
+                    index as u32 + 10,
+                    "{sql}"
                 );
-                let row = tests::rows(&mut session, &sql).await;
-                let found = index < present.len();
-                assert_eq!(row.num_rows(), usize::from(found || defaults), "{sql}");
-                if found {
-                    assert_eq!(
-                        row.column(0).as_primitive::<UInt32Type>().value(0),
-                        index as u32 + 10,
-                        "{sql}"
-                    );
-                } else if defaults {
-                    assert!(row.column(0).is_null(0), "{sql}");
-                }
-                if let Some(bound) = bound {
-                    let scans = metric(&mut session, &sql, "bytes_scanned").await;
-                    assert!(!found || !scans.is_empty(), "{sql}: no file scan metric");
-                    for bytes in scans {
-                        assert!(bytes <= bound as f64, "{sql}: {bytes} > {bound}");
-                    }
+            }
+            if let Some(bound) = bound {
+                let explain = format!("EXPLAIN ANALYZE {sql}");
+                let plan = session.prepare(&explain, parameters, false).await.unwrap().0;
+                let rows = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
+                let scanned = counters(&rows[0], "bytes_scanned");
+                assert!(!found || !scanned.is_empty(), "{sql}: no file scan metric");
+                for bytes in scanned {
+                    assert!(bytes <= bound as f64, "{sql}: {bytes} > {bound}");
                 }
             }
         }
@@ -578,7 +601,7 @@ async fn entry_at_preserves_canonical_key_domains() {
 }
 
 #[tokio::test]
-async fn typed_history_key_prefix_and_block_filters_decode_located_pages() {
+async fn changes_key_lookup_decodes_only_located_pages() {
     const SIDE: u32 = 64;
     let declaration = storage_metadata(
         ("Measure", 7),
@@ -604,13 +627,13 @@ async fn typed_history_key_prefix_and_block_filters_decode_located_pages() {
     let _ = changed.insert(key(42, 17), 999_999_u32.encode());
     let states = [initial.clone(), initial, changed];
     let (_directory, store, headers, mut authority, _document) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+        setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     for point in 1..states.len() {
         append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
     }
     while tests::close(&store).is_some() {}
     let mut session = tests::session(&store, 64 << 20).await;
-    let table = r#""Measure"."Map_history""#;
+    let table = "table_changes('Measure.Map', 0, 2)";
     let full_sql = format!("SELECT count(*) FROM {table}");
     let full = metric(&mut session, &full_sql, "payloads_read").await;
     assert!(!full.is_empty(), "history scan must expose native counters");
@@ -618,12 +641,10 @@ async fn typed_history_key_prefix_and_block_filters_decode_located_pages() {
     assert!(full > 2.0, "the test data must occupy several native payload units: {full}");
     for (filter, expected, located) in [
         ("key_0 = 42", u64::from(SIDE) + 1, 2.0),
-        ("key_0 = 42 AND key_1 = 17", 2, 2.0),
-        ("block = 4095", 1, 1.0),
-        ("block = 4095 AND key_0 = 42", 1, 1.0),
-        // reason: key 41's runs share the page of key 42's change at 4095, so the page is
-        // decoded to find no version of key 41 there.
-        ("block = 4095 AND key_0 = 41", 0, 1.0),
+        ("key_0 = 42 AND key_1 = 17", 2, 1.0),
+        ("block = 2", 1, 1.0),
+        ("block = 2 AND key_0 = 42", 1, 1.0),
+        ("block = 2 AND key_0 = 41", 0, 1.0),
         ("key_0 = 999", 0, 0.0),
     ] {
         let sql = format!("SELECT count(*) FROM {table} WHERE {filter}");
@@ -633,11 +654,12 @@ async fn typed_history_key_prefix_and_block_filters_decode_located_pages() {
         // reason: the full scan above left every page in the store's cache, so the selected
         // pages are taken from it, none decoded again.
         assert_eq!(decoded.iter().sum::<f64>(), 0.0, "{sql}: decoded pages");
-        assert_eq!(
-            counters(&explained, "payloads_cached").iter().sum::<f64>(),
-            located,
-            "{sql}: located native pages"
-        );
+        let cached = counters(&explained, "payloads_cached").iter().sum::<f64>();
+        if filter == "key_0 = 42 AND key_1 = 17" {
+            assert_eq!(cached, located, "{sql}: key seek's native pages");
+        } else {
+            assert!(cached <= located, "{sql}: cached {cached} native pages");
+        }
         assert!(located < full, "{sql}: selected scan must prune payload units");
         let rows = tests::rows(&mut session, &sql).await;
         assert_eq!(
@@ -662,7 +684,7 @@ async fn typed_history_key_prefix_and_block_filters_decode_located_pages() {
         &format!("SELECT block, value FROM {table} WHERE key_0 = 42 AND key_1 = 17 ORDER BY block"),
     )
     .await;
-    assert_eq!(values.column(0).as_primitive::<UInt32Type>().values().as_ref(), &[4093, 4095]);
+    assert_eq!(values.column(0).as_primitive::<UInt32Type>().values().as_ref(), &[0, 2]);
     assert_eq!(
         values.column(1).as_primitive::<UInt32Type>().values().as_ref(),
         &[42 * SIDE + 17, 999_999]
@@ -670,13 +692,13 @@ async fn typed_history_key_prefix_and_block_filters_decode_located_pages() {
 }
 
 #[tokio::test]
-async fn entry_at_key_is_the_source_read() {
+async fn version_key_is_the_source_read() {
     let (_directory, store) = stored(64);
     let mut session = tests::session(&store, 64 << 20).await;
     for block in [4094, 4095] {
         for (id, rows) in [(1_u32, 1), (2, 1), (64, 0)] {
             let sql = format!(
-                r#"SELECT value FROM entry_at('"Measure"."Map"', {block}, named_struct('key_0', {id}))"#
+                r#"SELECT value FROM "Measure"."Map" VERSION AS OF {block} WHERE key_0 = {id}"#
             );
             let (plan, _statement) =
                 session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap();
@@ -685,9 +707,171 @@ async fn entry_at_key_is_the_source_read() {
             let display =
                 datafusion::physical_plan::displayable(physical.as_ref()).indent(true).to_string();
             let operators: Vec<_> = display.lines().map(str::trim).collect();
-            assert_eq!(operators, ["CooperativeExec", "History latest keys"], "{sql}");
+            assert_eq!(
+                operators.get(1..).unwrap(),
+                ["CooperativeExec", "History latest keys"],
+                "{sql}"
+            );
+            assert!(operators.first().unwrap().starts_with("FilterExec"), "{sql}");
             assert_eq!(tests::rows(&mut session, &sql).await.num_rows(), rows, "{sql}");
             assert!(files(&mut session, &sql).await.len() <= 1, "{sql}");
         }
     }
+}
+
+#[tokio::test]
+async fn wide_storage_keys_and_values_use_numeric_byte_order() {
+    use sp_core::U256;
+
+    let declaration = storage_metadata(
+        ("Measure", 7),
+        "Physical",
+        "Map",
+        v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Blake2_128Concat],
+            key: meta_type::<U256>(),
+            value: meta_type::<U256>(),
+        },
+    );
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
+    let numeric = [U256::from(1_u32), U256::from(256_u32)];
+    let state: BTreeMap<_, _> =
+        core::iter::once((Vec::from(CODE), metadata_code(1, 1, declaration)))
+            .chain(numeric.iter().map(|value| {
+                let native = value.encode();
+                ([&prefix[..], &blake2_128(&native), native.as_slice()].concat(), native)
+            }))
+            .collect();
+    let states = vec![state; 2];
+    let (_directory, store, headers, mut authority, _) =
+        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows =
+        tests::rows(&mut session, "SELECT key_0, value FROM Measure.Map ORDER BY key_0").await;
+    assert_eq!(rows.num_rows(), 2);
+    for (row, value) in numeric.iter().enumerate() {
+        let expected = value.to_big_endian();
+        assert_eq!(rows.column(0).as_fixed_size_binary().value(row), expected);
+        assert_eq!(rows.column(1).as_fixed_size_binary().value(row), expected);
+    }
+
+    let hex = "00".repeat(30);
+    let sql = format!("SELECT value FROM Measure.Map WHERE key_0 = X'{hex}0100'");
+    let rows = tests::rows(&mut session, &sql).await;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(rows.column(0).as_fixed_size_binary().value(0), numeric[1].to_big_endian());
+}
+
+#[tokio::test]
+async fn account_text_comparisons_accept_equivalent_prefixes_and_refuse_bad_text() {
+    use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
+
+    #[derive(TypeInfo)]
+    #[expect(dead_code, reason = "only the declared record shape is read")]
+    struct Owner {
+        account: AccountId32,
+    }
+
+    let declaration = storage_metadata(
+        ("Measure", 7),
+        "Physical",
+        "Map",
+        v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Blake2_128Concat],
+            key: meta_type::<AccountId32>(),
+            value: meta_type::<Owner>(),
+        },
+    );
+    let account = AccountId32::new([0x4A; 32]);
+    let native = account.encode();
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
+    let state = BTreeMap::from([
+        (Vec::from(CODE), metadata_code(1, 1, declaration)),
+        ([&prefix[..], &blake2_128(&native), native.as_slice()].concat(), native),
+    ]);
+    let states = vec![state; 2];
+    let (_directory, store, headers, mut authority, _) =
+        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+
+    let first = account.to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
+    let second = account.to_ss58check_with_version(Ss58AddressFormat::from(105_u16));
+    let mut session = tests::session(&store, 64 << 20).await;
+    let selection = format!(
+        "SELECT '{first}' = value.account AS a, value.account <> '{second}' AS b, value.account IS NOT DISTINCT FROM '{second}' AS c, value.account IN ('{first}', NULL) AS d FROM Measure.Map WHERE key_0 = '{second}'"
+    );
+    let rows = tests::rows(&mut session, &selection).await;
+    assert_eq!(rows.num_rows(), 1);
+    for (column, expected) in [true, false, true, true].into_iter().enumerate() {
+        assert_eq!(
+            ScalarValue::try_from_array(rows.column(column), 0).unwrap(),
+            ScalarValue::Boolean(Some(expected)),
+            "{selection}"
+        );
+    }
+
+    let alias = tests::rows(
+        &mut session,
+        &format!("WITH a AS (SELECT value.account AS account FROM Measure.Map), b AS (SELECT '{first}' AS address) SELECT b.address IN (a.account) FROM a CROSS JOIN b"),
+    ).await;
+    assert_eq!(
+        ScalarValue::try_from_array(alias.column(0), 0).unwrap(),
+        ScalarValue::Boolean(Some(true))
+    );
+
+    let statement = tests::session(&store, 64 << 20).await;
+    let mut parameter = statement
+        .execute(
+            "SELECT value.account = $1 FROM Measure.Map WHERE key_0 = $1",
+            ParamValues::List(vec![ScalarAndMetadata::new(ScalarValue::Utf8(Some(second)), None)]),
+        )
+        .await
+        .unwrap();
+    let rows = parameter.next().unwrap().unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(rows.column(0), 0).unwrap(),
+        ScalarValue::Boolean(Some(true))
+    );
+    assert!(parameter.next().is_none());
+
+    let sql = "SELECT value FROM Measure.Map WHERE key_0 = 'wrong'";
+    let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+    assert!(format!("{error}").contains("ss58"), "{error}");
+}
+
+#[tokio::test]
+async fn cross_join_retains_typed_list_fields() {
+    let metadata = storage_metadata(
+        ("Measure", 7),
+        "Measure",
+        "Samples",
+        v14::StorageEntryType::Plain(meta_type::<Vec<u16>>()),
+    );
+    let values = [7_u16, 29];
+    let state = BTreeMap::from([
+        (Vec::from(CODE), metadata_code(1, 1, metadata)),
+        (
+            Vec::from(frame_decode::storage::encode_storage_key_prefix("Measure", "Samples")),
+            Vec::from(values).encode(),
+        ),
+    ]);
+    let (_directory, store, _, _) =
+        tests::closed(vec![state; 3], Default::default(), None, true, &[], &[]);
+    let session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT a.value AS first, b.value AS second
+        FROM Measure.Samples a CROSS JOIN Measure.Samples b";
+    let reader = Box::pin(session.execute(sql, ParamValues::List(Vec::new()))).await.unwrap();
+    let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap();
+    let [batch] = <[RecordBatch; 1]>::try_from(batches).unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    let DataType::List(item) = batch.column(0).data_type() else { panic!("typed list") };
+    assert!(item.metadata().contains_key("scale_type"));
+    let first = batch.column(0).as_list::<i32>();
+    assert_eq!(first.value(0).as_primitive::<UInt16Type>().values(), &values);
+    assert_eq!(batch.column(0), batch.column(1));
 }

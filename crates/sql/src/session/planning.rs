@@ -1,4 +1,4 @@
-use crate::arguments::{Arguments, Calls};
+use crate::arguments::{Arguments, Bindings};
 use crate::session::Depth;
 use crate::session::control::StatementControl;
 use core::ops::ControlFlow;
@@ -89,7 +89,7 @@ impl Planning {
         normalize: Normalization,
         control: Arc<StatementControl>,
         arguments: Option<Arguments<'_>>,
-    ) -> Result<(Arc<Self>, Calls)> {
+    ) -> Result<(Arc<Self>, Bindings)> {
         control.check()?;
         let mut visitor = StatementShape {
             frames: vec![Frame::default()],
@@ -123,11 +123,11 @@ impl Planning {
             .shape
             .check()?;
         let control = Arc::new(Self { admitted, statement: control });
-        let calls = match visitor.arguments {
-            Some(collected) => collected.into_calls(),
-            None => Vec::new(),
+        let bindings = match visitor.arguments {
+            Some(ready) => ready.finish(),
+            None => Bindings::default(),
         };
-        Ok((control, calls))
+        Ok((control, bindings))
     }
 
     pub(crate) fn check(&self, plan: &LogicalPlan) -> Result<()> {
@@ -181,9 +181,21 @@ impl<'plan> TreeNodeVisitor<'plan> for PlanShape {
 #[derive(Default)]
 struct Frame {
     shape: Shape,
-    definitions: BTreeMap<usize, String>,
-    ctes: BTreeMap<String, Shape>,
+    definitions: BTreeMap<usize, Definition>,
+    ctes: BTreeMap<String, Cte>,
     subqueries: BTreeSet<usize>,
+    derived: BTreeSet<usize>,
+}
+
+struct Definition {
+    name: String,
+    columns: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Cte {
+    shape: Shape,
+    identity: usize,
 }
 
 struct StatementShape<'call> {
@@ -218,7 +230,15 @@ impl Visitor for StatementShape<'_> {
                 .map(|cte| {
                     (
                         core::ptr::from_ref::<Query>(cte.query.as_ref()).addr(),
-                        self.normalizer.normalize(cte.alias.name.clone()),
+                        Definition {
+                            name: self.normalizer.normalize(cte.alias.name.clone()),
+                            columns: cte
+                                .alias
+                                .columns
+                                .iter()
+                                .map(|column| column.name.value.clone())
+                                .collect(),
+                        },
                     )
                 })
                 .collect(),
@@ -237,14 +257,23 @@ impl Visitor for StatementShape<'_> {
     }
 
     fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        let identity = core::ptr::from_ref::<Query>(query).addr();
         // reason: pre_visit_query pushes one frame for every post_visit_query.
         let child = self.frames.pop().expect("every post visit has a frame its pre visit pushed");
+        let definition = self.frame().definitions.remove(&identity);
+        let derived = self.frame().derived.remove(&identity);
+        if let Some(arguments) = &mut self.arguments {
+            arguments.ordering(query);
+            if derived || definition.is_some() {
+                let aliases = definition.as_ref().map(|cte| cte.columns.as_slice()).unwrap_or(&[]);
+                arguments.coordinate_output(query, identity, aliases);
+            }
+        }
         let parent = self.frame();
-        let identity = core::ptr::from_ref::<Query>(query).addr();
         let nesting =
             if parent.subqueries.remove(&identity) { Nesting::Subquery } else { Nesting::Sibling };
-        if let Some(name) = parent.definitions.remove(&identity) {
-            let _ = parent.ctes.insert(name, child.shape);
+        if let Some(definition) = definition {
+            let _ = parent.ctes.insert(definition.name, Cte { shape: child.shape, identity });
         }
         match parent.shape.add(child.shape, nesting) {
             Ok(()) => ControlFlow::Continue(()),
@@ -256,7 +285,21 @@ impl Visitor for StatementShape<'_> {
         self.add(Shape { nodes: 2, depth: 0 })
     }
 
+    fn post_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+        if let Some(arguments) = &mut self.arguments
+            && let Err(error) = arguments.select(select)
+        {
+            return ControlFlow::Break(error);
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expression: &Expr) -> ControlFlow<Self::Break> {
+        if let Some(arguments) = &mut self.arguments
+            && let Err(error) = arguments.expression(expression)
+        {
+            return ControlFlow::Break(error);
+        }
         if let Expr::Cast { data_type, kind: _, expr: _, array: _, format: _ }
         | Expr::TypedString(TypedString { data_type, value: _, uses_odbc_syntax: _ }) =
             expression
@@ -274,6 +317,10 @@ impl Visitor for StatementShape<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<Self::Break> {
+        if let TableFactor::Derived { subquery, alias: _, lateral: false, sample: None } = table {
+            let identity = core::ptr::from_ref::<Query>(subquery.as_ref()).addr();
+            let _ = self.frame().derived.insert(identity);
+        }
         if let TableFactor::Table {
             name,
             args: None,
@@ -290,10 +337,13 @@ impl Visitor for StatementShape<'_> {
             && let Some(ident) = part.as_ident()
         {
             let normalized = self.normalizer.normalize(ident.clone());
-            if let Some(shape) =
+            if let Some(cte) =
                 self.frames.iter().rev().find_map(|frame| frame.ctes.get(&normalized).copied())
             {
-                return self.add(shape);
+                if let Some(arguments) = &mut self.arguments {
+                    arguments.cte(name, cte.identity);
+                }
+                return self.add(cte.shape);
             }
         }
         self.add(Shape { nodes: 1, depth: 0 })
@@ -313,7 +363,10 @@ impl Visitor for StatementShape<'_> {
     fn post_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<Self::Break> {
         match &mut self.arguments {
             // reason: the input expressions have passed the fixed-width check before folding.
-            Some(arguments) => arguments.table(table),
+            Some(arguments) => match arguments.table(table) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(error) => ControlFlow::Break(error),
+            },
             None => ControlFlow::Continue(()),
         }
     }

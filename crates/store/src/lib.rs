@@ -84,7 +84,7 @@
     reason = "the sql, node and test crates name these items at the crate root and under `import`"
 )]
 mod error;
-pub use crate::error::{ErrorKind, StoreError, VersionedArtifact};
+pub use crate::error::{ErrorKind, IndexInput, StoreError, VersionedArtifact};
 pub mod ethereum;
 
 /// Which history entries the store keeps at each block.
@@ -141,8 +141,9 @@ pub use crate::state::versions::Versions;
 pub use crate::state::{BlockTrie, FlatBacking, FlatStorage, RowSource, Rows};
 pub use crate::store::gap::{Ancestry, Settlement, Window};
 pub use crate::store::{
-    Accepted, Admission, BACKLOG_BLOCKS, BlockImportOperation, Budgets, Candidate, Cause, Changed,
-    Closed, End, Pools, Randomness, Resources, Row, SEGMENT_BLOCKS, Staged, Store,
+    Accepted, Admission, BACKLOG_BLOCKS, BlockImportOperation, BlockTimeOrder, BlockTimes, Budgets,
+    Candidate, Cause, Changed, Closed, End, Pools, Randomness, ReadView, Resources, Row,
+    SEGMENT_BLOCKS, Staged, Store,
 };
 pub use crate::unfinalized::{Parents, UNFINALIZED_BLOCKS, Unfinalized};
 
