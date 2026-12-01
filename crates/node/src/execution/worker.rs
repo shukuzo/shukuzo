@@ -173,19 +173,36 @@ struct Window {
     validated: Option<u32>,
 }
 
-/// Opens the saved states and checks each, keyed by block number.
+/// Opens the saved states and checks each, keyed by block number; a state that fails a check is
+/// discarded with a warning, and its blocks execute again.
 async fn open_stored(
     store: &Arc<Store>,
 ) -> Result<BTreeMap<u32, shukuzo_store::execution::Stored>, ExecutionError> {
     let opening = Arc::clone(store);
-    let stored = crate::blocking::run(move || {
+    let kept = crate::blocking::run(move || {
         Backend::stored(&opening, crate::service::EXECUTION_CACHE_BYTES)
     })
     .await??;
-    for scratch in &stored {
-        checked(scratch)?;
+    for discarded in &kept.discarded {
+        warn_discarded(&discarded.path, &*discarded.cause);
     }
-    Ok(stored.into_iter().map(|state| (state.number(), state)).collect())
+    let mut stored = BTreeMap::new();
+    for scratch in kept.stored {
+        if let Err(cause) = checked(&scratch) {
+            let path = scratch.directory().to_path_buf();
+            crate::blocking::run(move || scratch.retire()).await??;
+            warn_discarded(&path, &cause);
+        } else {
+            let _ = stored.insert(scratch.number(), scratch);
+        }
+    }
+    Ok(stored)
+}
+
+/// Warns that the saved state at `path` failed a check for `cause` and was discarded.
+fn warn_discarded(path: &std::path::Path, cause: &(dyn core::error::Error + 'static)) {
+    crate::cli::logging::event::Warning::Discarded { path: &format!("{}", path.display()), cause }
+        .emit();
 }
 
 /// Reads the window, the target, the executed ranges and the validation status of the store.
@@ -488,11 +505,16 @@ async fn restored(
     run: Run,
     at: u32,
 ) -> Result<(Option<(Run, Arc<Backend>)>, BTreeSet<PeerId>), ExecutionError> {
-    let backend = crate::blocking::run(move || state.restore()).await??;
-    let work = match backend {
-        Some(backend) => Some((run, backend)),
-        None => {
+    let restored = crate::blocking::run(move || state.restore()).await??;
+    let work = match restored {
+        shukuzo_store::execution::Restored::Backend(backend) => Some((run, backend)),
+        shukuzo_store::execution::Restored::Obsolete => {
             discarded(at);
+            run.lease.retire();
+            None
+        }
+        shukuzo_store::execution::Restored::Discarded(damaged) => {
+            warn_discarded(&damaged.path, &*damaged.cause);
             run.lease.retire();
             None
         }
@@ -745,8 +767,8 @@ async fn serial<
                     run = pending.progress(elapsed);
                     break;
                 }
-                Some((Ok(Err(ExecutionError::Refused(cause))), _)) => {
-                    pending.refuse(shukuzo_core::error::report(&cause));
+                Some((Ok(Err(error)), _)) if error.refuses() => {
+                    pending.refuse(shukuzo_core::error::report(&error));
                     return Ok(());
                 }
                 Some((Ok(Err(error)), _)) => return Err(error),

@@ -1895,10 +1895,12 @@ pub(crate) mod tests {
                     drop((run, backend));
                     backend = Backend::stored(&store, 1 << 20)
                         .unwrap()
+                        .stored
                         .pop()
                         .unwrap()
                         .restore()
                         .unwrap()
+                        .backend()
                         .unwrap();
                     run = Run::new(Arc::clone(&backend), 1 << 20).unwrap();
                     assert_eq!(run.starting, chain.headers[0].number);

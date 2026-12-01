@@ -4,6 +4,7 @@
 )]
 
 use core::fmt;
+use core::num::NonZeroU32;
 use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -229,21 +230,19 @@ pub(crate) enum Opened {
     Length,
 }
 
-/// A managed kept-descriptor limit above the store's pool threads: each pool thread reads
-/// through at most one descriptor at a time without a permit, and the rest of the limit is the
-/// permits every other reading thread shares.
+/// A managed kept-descriptor limit: one descriptor for each of the store's pool threads, each of
+/// which reads through at most one at a time without a permit, and beside them the permits every
+/// other reading thread shares.
 pub(crate) struct Capacity {
     limit: u32,
     pools: [Arc<rayon::ThreadPool>; 2],
 }
 
 impl Capacity {
-    pub(crate) fn new(limit: u32, pools: [&Arc<rayon::ThreadPool>; 2]) -> Result<Self, StoreError> {
+    pub(crate) fn new(share: NonZeroU32, pools: [&Arc<rayon::ThreadPool>; 2]) -> Self {
         let threads: usize = pools.iter().map(|pool| pool.current_num_threads()).sum();
-        if usize::try_from(limit).expect("a 32 bit limit fits the pointer width") <= threads {
-            return Err(StoreError::InsufficientDescriptors { threads });
-        }
-        Ok(Self { limit, pools: pools.map(Arc::clone) })
+        let threads = u32::try_from(threads).expect("a pool's thread count fits in 32 bits");
+        Self { limit: threads.saturating_add(share.get()), pools: pools.map(Arc::clone) }
     }
 }
 

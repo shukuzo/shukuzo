@@ -55,7 +55,7 @@ pub(crate) fn run() {
                         pools: pools.clone(),
                         budgets: shukuzo_store::Budgets {
                             cache_bytes: generated::CACHE_BYTES,
-                            open_files: 1024,
+                            open_files: crate::OPEN_FILES,
                         },
                     },
                 )
@@ -125,7 +125,7 @@ fn cases() -> Vec<Case> {
                             pools: generated::pools(),
                             budgets: shukuzo_store::Budgets {
                                 cache_bytes: generated::CACHE_BYTES,
-                                open_files: 1024,
+                                open_files: crate::OPEN_FILES,
                             },
                         },
                         None,

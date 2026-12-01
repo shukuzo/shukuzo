@@ -144,6 +144,8 @@ enum CommandError {
     Status(StatusError),
     /// The store refused an operation.
     Store(Box<StoreError>),
+    /// A query found its store held by another process, a running node to connect to.
+    StoreHeld,
     /// A Flight endpoint redirects to another location.
     UnsupportedRedirect,
 }
@@ -184,6 +186,9 @@ impl fmt::Display for CommandError {
             Self::ServingClosed => f.write_str("Flight SQL serving ended"),
             Self::Status(source) => fmt::Display::fmt(source, f),
             Self::Store(source) => fmt::Display::fmt(source, f),
+            Self::StoreHeld => f.write_str(
+                "another Shukuzo process has this store open; to query it, connect to its Flight SQL endpoint with --connect",
+            ),
             Self::UnsupportedRedirect => f.write_str("Flight endpoint redirects are not supported"),
         }
     }
@@ -219,6 +224,7 @@ impl error::Error for CommandError {
             | Self::MissingImportPruning
             | Self::MissingTicket
             | Self::ServingClosed
+            | Self::StoreHeld
             | Self::UnsupportedRedirect => None,
         }
     }
@@ -1110,6 +1116,13 @@ async fn open_existing(
     .await??)
 }
 
+/// A query's refusal of a store another process holds, naming the connection that serves it.
+fn held(error: CommandError) -> CommandError {
+    let busy =
+        matches!(&error, CommandError::Store(cause) if matches!(**cause, StoreError::StoreBusy));
+    if busy { CommandError::StoreHeld } else { error }
+}
+
 async fn connect(
     cli: &Cli,
     connection: &cli::Connection,
@@ -1119,10 +1132,9 @@ async fn connect(
     match &connection.connect {
         None => {
             let config = cli.create_configuration(connection, handle)?;
-            Ok(Either::Left(
-                Head::new(open_existing(&config, connection, hasher(&draw_entropy())).await?)
-                    .with_planning_worker(service::planning_worker()?),
-            ))
+            let store =
+                open_existing(&config, connection, hasher(&draw_entropy())).await.map_err(held)?;
+            Ok(Either::Left(Head::new(store).with_planning_worker(service::planning_worker()?)))
         }
         Some(uri) => Ok(Either::Right(
             Channel::from_shared(String::from(uri.as_str()))?

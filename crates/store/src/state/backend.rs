@@ -783,7 +783,7 @@ pub(crate) mod tests {
                 let _ = keys.insert([&entry[..], &suffix[..length / 2]].concat());
             }
         }
-        keys.extend([b":test-code".to_vec(), b":heappages".to_vec(), vec![5, 6]]);
+        keys.extend([b":test-code".to_vec(), b":test-pages".to_vec(), vec![5, 6]]);
         keys.into_iter().collect()
     }
 
@@ -3251,7 +3251,7 @@ pub(crate) mod tests {
                 None,
                 vec![
                     (b":code".to_vec(), Some(code.clone())),
-                    (b":heappages".to_vec(), Some(vec![1; 8])),
+                    (b":heappages".to_vec(), Some(2048_u64.to_le_bytes().to_vec())),
                     (vec![0x10; 40], Some(vec![2; 40])),
                 ],
             )],

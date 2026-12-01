@@ -20,7 +20,7 @@ mod spill;
 pub(crate) mod validation;
 pub use validation::{Trust, joined};
 pub(crate) mod trie;
-pub use crate::execution::scratch::Stored;
+pub use crate::execution::scratch::{Restored, Stored};
 pub use crate::execution::spill::Run;
 pub(crate) use crate::execution::spill::{Spill, SpillKeys};
 pub use crate::nodes::stored::StoredRow;
@@ -51,8 +51,37 @@ use crate::{Store, StoreError};
 const DIRECTORY: &str = "executions";
 const CHECKPOINT_DATABASE: &str = "state.redb";
 
-/// Admit every kept execution database without opening it for writing or removing scratch.
+/// Admit the kept execution databases without opening them for writing or removing scratch:
+/// the request ledger, and each checkpoint unless it is damaged, which the execution discards
+/// when it starts. A checkpoint in a format this binary does not read refuses the store.
+pub(crate) fn admit_directory(directory: &Path, roots: Roots) -> Result<(), StoreError> {
+    let mut ends = BTreeSet::new();
+    for (path, admitted) in admitted(directory, roots)? {
+        match admitted {
+            Ok(block) => distinct(&mut ends, &path, block)?,
+            Err(error) if refuses(&error) => return Err(error),
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Check every kept execution database as `check-store` reports it: a damaged checkpoint refuses
+/// with its path and its failure.
 pub(crate) fn check_directory(directory: &Path, roots: Roots) -> Result<(), StoreError> {
+    let mut ends = BTreeSet::new();
+    for (path, admitted) in admitted(directory, roots)? {
+        distinct(&mut ends, &path, admitted?)?;
+    }
+    Ok(())
+}
+
+/// Each accepted checkpoint's directory with its end or the failure of its admission, once the
+/// request ledger is admitted.
+fn admitted(
+    directory: &Path,
+    roots: Roots,
+) -> Result<impl Iterator<Item = (PathBuf, Result<u32, StoreError>)>, StoreError> {
     let root = directory.join(DIRECTORY);
     let directories = subdirectories(&root)?;
     let mut builder = redb::Builder::new();
@@ -60,14 +89,55 @@ pub(crate) fn check_directory(directory: &Path, roots: Roots) -> Result<(), Stor
     let ledger = root.join(requests::FILE);
     let _ = requests::check_existing(&builder, &ledger, roots)
         .map_err(|cause| entry_error(&ledger, cause))?;
-    let mut ends = BTreeSet::new();
-    for path in directories.accepted {
-        let block = scratch::Scratch::admit(&path, roots)?;
-        if !ends.insert(block) {
-            return Err(entry_error(&path, StoreError::DuplicateScratch { block }));
-        }
+    Ok(directories.accepted.into_iter().map(move |path| admission(path, roots)))
+}
+
+/// `path` with its checkpoint's end or the failure of its admission.
+fn admission(path: PathBuf, roots: Roots) -> (PathBuf, Result<u32, StoreError>) {
+    let end = scratch::Scratch::admit(&path, roots);
+    (path, end)
+}
+
+/// Records the checkpoint at `path` ending at `block`, refusing a second one at the same end.
+fn distinct(ends: &mut BTreeSet<u32>, path: &Path, block: u32) -> Result<(), StoreError> {
+    if ends.insert(block) {
+        Ok(())
+    } else {
+        Err(entry_error(path, StoreError::DuplicateScratch { block }))
     }
-    Ok(())
+}
+
+/// Whether `cause` refuses the store rather than its checkpoint: a format this binary does not
+/// read, which a newer binary opens, or an entry the store never makes, such as a link, which
+/// something outside the store placed. Any other failure of a checkpoint's checks is damage to
+/// derived state, which the execution discards and computes again.
+fn refuses(cause: &StoreError) -> bool {
+    matches!(
+        cause.innermost(),
+        StoreError::UnsupportedArtifactVersion { artifact: _, found: _, expected: _ }
+            | StoreError::Inspect(_)
+    )
+}
+
+/// A checkpoint the execution discarded for failing a check: its directory, renamed under
+/// `retired-` and removed, and the check's failure.
+#[derive(Debug)]
+pub struct Discarded {
+    /// The checkpoint's directory.
+    pub path: PathBuf,
+    /// The failure of the check it failed.
+    pub cause: Box<StoreError>,
+}
+
+const _: () = assert!(size_of::<Discarded>() == 32, "a discarded checkpoint is a path and a box");
+
+/// The accepted checkpoints that passed their checks, and those discarded for damage.
+#[derive(Debug, Default)]
+pub struct Kept {
+    /// The checked checkpoints.
+    pub stored: Vec<Stored>,
+    /// The discarded checkpoints.
+    pub discarded: Vec<Discarded>,
 }
 
 /// The visible accepted and disposable names beneath the execution directory.
@@ -158,7 +228,7 @@ pub struct Errors {
     /// The first storage failure.
     pub storage: Option<StoreError>,
     /// The first native executor failure.
-    pub executor: Option<Arc<sc_executor_common::error::Error>>,
+    pub executor: Option<Arc<shukuzo_executor::Failure>>,
 }
 
 /// One independent head; no nodes are read from the store's history tiers.
@@ -363,23 +433,37 @@ impl Backend {
         let _ = self.blockchain.execution.write().aux.insert(key, value);
     }
 
-    /// Checks every accepted scratch before scheduling or pruning any of them.
-    pub fn stored(store: &Arc<Store>, cache: usize) -> Result<Vec<Stored>, StoreError> {
+    /// Checks every accepted scratch before scheduling or pruning any of them, and discards each
+    /// that fails a check for damage.
+    ///
+    /// # Errors
+    ///
+    /// Returns a checkpoint's format this binary does not read, two checkpoints at one end, or
+    /// the failure to remove a directory.
+    pub fn stored(store: &Arc<Store>, cache: usize) -> Result<Kept, StoreError> {
         let directory = store.core().directory.join(DIRECTORY);
         let directories = subdirectories(&directory)?;
         let mut ends = BTreeSet::new();
-        let mut stored = Vec::new();
+        let mut kept = Kept::default();
         for path in directories.accepted {
-            let state = scratch::Scratch::inspect(Arc::clone(store), &path, cache)?;
+            let state = match scratch::Scratch::inspect(Arc::clone(store), &path, cache) {
+                Ok(state) => state,
+                Err(cause) if refuses(&cause) => return Err(cause),
+                Err(cause) => {
+                    scratch::remove_directory(store.core().writes.sync, &path)?;
+                    kept.discarded.push(Discarded { path, cause: Box::new(cause) });
+                    continue;
+                }
+            };
             if !ends.insert(state.number()) {
                 return Err(StoreError::DuplicateScratch { block: state.number() });
             }
-            stored.push(state);
+            kept.stored.push(state);
         }
         for path in directories.disposable {
             fs::remove_dir_all(path).map_err(StoreError::Remove)?;
         }
-        Ok(stored)
+        Ok(kept)
     }
 
     /// Called after the execution's clients and spill have dropped.

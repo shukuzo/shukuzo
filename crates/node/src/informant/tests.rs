@@ -128,7 +128,12 @@ fn warp_never_reports_block_zero() {
         };
         let written = capture(terminal(), || {
             informant.status(
-                &View { target: sync.best_seen_block, warp: Some(&warp), syncing: true },
+                &View {
+                    target: sync.best_seen_block,
+                    warp: Some(&warp),
+                    syncing: true,
+                    held: None,
+                },
                 &info,
                 8,
                 &sample,
@@ -228,7 +233,7 @@ fn backfill_waiting_names_its_block_until_served() {
     let status = |informant: &Informant| {
         capture(terminal(), || {
             informant.status(
-                &View { target: sync.best_seen_block, warp: None, syncing: false },
+                &View { target: sync.best_seen_block, warp: None, syncing: false, held: None },
                 &info,
                 8,
                 &sample,
@@ -262,7 +267,7 @@ fn backfill_waiting_names_its_block_until_served() {
         assert_eq!(
             capture(terminal(), || {
                 informant.status(
-                    &View { target: sync.best_seen_block, warp: None, syncing: false },
+                    &View { target: sync.best_seen_block, warp: None, syncing: false, held: None },
                     &info,
                     peers,
                     &sample,
@@ -277,7 +282,7 @@ fn backfill_waiting_names_its_block_until_served() {
     assert_eq!(
         capture(crate::cli::logging::Mode::Logfmt, || {
             informant.status(
-                &View { target: sync.best_seen_block, warp: None, syncing: false },
+                &View { target: sync.best_seen_block, warp: None, syncing: false, held: None },
                 &info,
                 3,
                 &sample,
@@ -1571,6 +1576,77 @@ fn status_names_the_missing_peer_or_unserved_block() {
             None,
         );
         assert_eq!(status(&events)["phase"], "live", "{events:?}");
+    }
+}
+
+/// The status line names the store's hold as its reason at every interval, whichever hold it
+/// is, with no separate line for the hold and no stall warning while it stands.
+#[test]
+fn status_names_the_stores_hold_at_every_interval() {
+    let started = crate::informant::now().instant;
+    let (_directory, store, _) = crate::tests::closing_store();
+    let code = shukuzo_store::ImportHold::Code(shukuzo_store::Unsupported {
+        block: 8_867_449,
+        code: Arc::new(shukuzo_executor::Unpreparable::new(vec![String::from(
+            "env:ext_probe_missing_version_1",
+        )])),
+    });
+    let unproven = |awaiting| shukuzo_store::Unproven {
+        finalized: (H256::repeat_byte(1), 8_867_448),
+        best: 8_868_472,
+        limit: shukuzo_store::Limit::Blocks,
+        awaiting,
+    };
+    let limit = shukuzo_store::ImportHold::Limit(unproven(shukuzo_store::Awaiting::Proof));
+    let undeclared =
+        shukuzo_store::ImportHold::Limit(unproven(shukuzo_store::Awaiting::Declaration {
+            block: 8_867_500,
+        }));
+    for (hold, reason) in [
+        (
+            code,
+            "block #8,867,449 runs code that needs host function env:ext_probe_missing_version_1, \
+             which this Shukuzo lacks; a newer Shukuzo runs it",
+        ),
+        (
+            limit,
+            "holds #8,867,449 to #8,868,472 at its block limit until a peer proves a later \
+             block final",
+        ),
+        (
+            undeclared,
+            "#8,867,500 forces a GRANDPA authority change, which this Shukuzo lacks; a newer \
+             Shukuzo declares it",
+        ),
+    ] {
+        let mut informant = Informant::new(started);
+        for (seconds, major) in [(0, false), (60, false), (150, false), (210, true), (400, false)] {
+            let mut observed = observation(
+                &store,
+                &Moment {
+                    instant: started + Duration::from_secs(seconds),
+                    wall: SystemTime::UNIX_EPOCH,
+                },
+                &following(8_867_448, Some(8_867_460), 3),
+                &Activity { major, warp: None, waiting: None },
+            );
+            observed.store.held = Some(hold.clone());
+            let events: Vec<serde_json::Value> = capture(crate::cli::logging::Mode::Json, || {
+                informant.observed(&observed, || (Vec::new(), Vec::new()));
+            })
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+            let line = status(&events);
+            assert_ne!(line["phase"], "live", "at {seconds} seconds: {events:?}");
+            assert_eq!(line["reason"], reason, "at {seconds} seconds: {events:?}");
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| event["message"] == "Stalled" || event["message"] == "Finality"),
+                "at {seconds} seconds: {events:?}"
+            );
+        }
     }
 }
 

@@ -1142,14 +1142,14 @@ impl Store {
                             crate::prepare::Handoff::Prepared { key: _, update: _ }
                         )
                 });
-                let held = match prepared {
+                let built = match prepared {
                     Some((_, crate::prepare::Handoff::Prepared { key, update })) => {
                         drop(transaction);
                         Materialized::from_prepared(
                             parent,
                             unfinalized,
                             crate::prepare::Prepared::new(&key, update),
-                        )?
+                        )
                     }
                     // reason: the take above accepts only a prepared result.
                     Some((_, crate::prepare::Handoff::Received(_))) => {
@@ -1157,10 +1157,10 @@ impl Store {
                     }
                     None => {
                         drop(transaction);
-                        Materialized::new(parent, unfinalized)?
+                        Materialized::new(parent, unfinalized)
                     }
                 };
-                Some((Arc::new(held), extrinsics))
+                Some((Arc::new(self.admitted(header.number, built)?), extrinsics))
             }
             (Some(_), None) => {
                 return Err(StoreError::InvalidBlock { hash });
@@ -1205,7 +1205,8 @@ impl Store {
                 Some((version, changes)) => {
                     let parent = self.state_of(&header.parent_hash)?;
                     let Some(parent) = parent else { return Err(StoreError::MissingRecord) };
-                    let materialized = Materialized::reloaded(&parent, header.clone(), &changes)?;
+                    let materialized = Materialized::reloaded(&parent, header.clone(), &changes)
+                        .map_err(|error| super::unsupported::refusal(header.number, error))?;
                     Some((Arc::new(materialized), version))
                 }
                 None => None,
@@ -1265,7 +1266,7 @@ impl Store {
         };
         if let (Some(limit), Some((number, hash))) = (limit, head) {
             let best = self.info_in(&tree, &self.core.published.load()).best_number;
-            self.unproven.refused(&(hash, number), best, limit);
+            self.holding.refused(&(hash, number), best, limit);
         }
         let mut update = planned?;
         drop(tree);
@@ -1795,7 +1796,7 @@ impl backend::Backend<Block> for Store {
                 None => sp_blockchain::Error::UnknownBlock(format!("Cannot set head {head:?}")),
             });
         }
-        Ok(self.operate(transaction)?)
+        Ok(self.operate(transaction).map_err(|error| self.core.failed(error))?)
     }
 
     fn finalize_block(
@@ -1833,7 +1834,8 @@ impl backend::Backend<Block> for Store {
             )));
         }
         let proved = crate::close::gap::Proved { hash, header, proof };
-        crate::close::gap::justifications(self, &[proved], |_, _, _, _, _| Ok(()))?;
+        crate::close::gap::justifications(self, &[proved], |_, _, _, _, _| Ok(()))
+            .map_err(|error| self.core.failed(error))?;
         self.progress.notify();
         Ok(())
     }
@@ -1953,7 +1955,8 @@ impl backend::Backend<Block> for Store {
             let update;
             (reverted, update) = tree.revert(n.min(revertible), &head)?;
             Ok(update)
-        })?;
+        })
+        .map_err(|error| self.core.failed(error))?;
         #[expect(
             clippy::disallowed_methods,
             reason = "the trait fixes the returned set to the standard hasher"
@@ -1982,7 +1985,8 @@ impl backend::Backend<Block> for Store {
                 return Err(StoreError::from(sp_blockchain::Error::Backend(reason)));
             };
             Ok(update)
-        })?;
+        })
+        .map_err(|error| self.core.failed(error))?;
         self.header_metadata.remove_header_metadata(hash);
         Ok(())
     }
@@ -3191,6 +3195,12 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn bootstrap(&self, store: &Arc<Store>) {
+            self.import_state(store).unwrap();
+            settle(store).unwrap();
+        }
+
+        /// Imports the bootstrap state into `store` at the first block.
+        pub(crate) fn import_state(&self, store: &Arc<Store>) -> Result<(), StoreError> {
             let finalized =
                 store.authority_set().advance(&self.headers[..1], None).unwrap().unwrap();
             let children: Vec<_> = self
@@ -3204,11 +3214,9 @@ pub(crate) mod tests {
                 })
                 .collect();
             let rows = shukuzo_test_support::rows!(crate, &self.state, &children, StateVersion::V1);
-            {
-                let _import = store.import_lock().write();
-                let _ = store.bootstrap(rows.into_iter(), &finalized, None).unwrap();
-            }
-            settle(store).unwrap();
+            let _import = store.import_lock().write();
+            let _ = store.bootstrap(rows.into_iter(), &finalized, None)?;
+            Ok(())
         }
 
         /// The child of `parent` writing `value` at `key`, with `body`, and its writes.
@@ -3822,7 +3830,10 @@ pub(crate) mod tests {
         let signed = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = signed.open(directory.path(), None);
-        let code = vec![37; 64];
+        let code = shukuzo_test_support::runtime::module(&[(
+            "Core_version",
+            shukuzo_test_support::runtime::version("reloaded", 1, 1, &[("Core", 4)]).encode(),
+        )]);
         let expected = BlakeTwo256::hash(&code);
         let (header, changes) = signed.child(&store, &signed.headers[0], (CODE, code), &[]);
         import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
@@ -6115,12 +6126,9 @@ pub(crate) mod tests {
     #[test]
     fn bootstrap_state_is_served() {
         let child = ChildInfo::new_default(b"child");
-        // reason: the chain's runtime code is its own, and arbitrary `:heappages` bytes name
-        // heap pages no runtime instance has, which the SDK refuses to execute under.
-        let top: Vec<_> = crate::state::backend::tests::top()
-            .into_iter()
-            .filter(|key| key != CODE && key != HEAP_PAGES)
-            .collect();
+        // reason: the chain's runtime code is its own.
+        let top: Vec<_> =
+            crate::state::backend::tests::top().into_iter().filter(|key| key != CODE).collect();
         let child_keys = crate::state::backend::tests::child_keys(&child);
         let written = |keys: &[Vec<u8>]| -> StorageCollection {
             keys.iter().map(|key| (key.clone(), Some(value(key, b"W")))).collect()
@@ -6323,19 +6331,18 @@ pub(crate) mod tests {
     }
 
     /// BABE's epochs are asked of the runtime under the state's `:heappages`, as the SDK's
-    /// runtime API reads them (`state-machine/src/backend.rs:434-439`): a `:heappages` no
-    /// instance holds changes the call's outcome.
+    /// runtime API reads them (`state-machine/src/backend.rs:434-439`): a runtime under them
+    /// answers, and none is prepared under the executor's own. A `:heappages` no instance holds
+    /// is refused at the state's import.
     #[test]
     fn babe_epochs_run_under_the_states_heap_pages() {
-        let produced = |writes| {
-            let chain = Signed::bootstrapped(
-                core::iter::once((
-                    None,
-                    vec![(CODE.to_vec(), Some(shukuzo_test_support::generated::code()))],
-                ))
-                .chain(writes)
-                .collect(),
-            );
+        let chain = |rows: Vec<(&[u8], Vec<u8>)>| {
+            Signed::bootstrapped(vec![(
+                None,
+                rows.into_iter().map(|(key, value)| (key.to_vec(), Some(value))).collect(),
+            )])
+        };
+        let produced = |chain: &Signed| {
             let directory = shukuzo_test_utils::directory::scratch();
             let store = chain.open(directory.path(), None);
             let mut header = chain.headers[0].clone();
@@ -6345,14 +6352,41 @@ pub(crate) mod tests {
             ));
             store.produced(&header, || store.state())
         };
-        let ordinary = produced(Vec::new()).expect("both BABE epochs derive successfully");
-        let epochs = ordinary
-            .iter()
-            .find(|(key, _)| key.as_slice() == crate::finality::record::BABE_EPOCH_CHANGES)
-            .unwrap();
-        assert!(epochs.1.as_ref().is_some_and(|bytes| !bytes.is_empty()));
-        let unbounded = vec![(None, vec![(HEAP_PAGES.to_vec(), Some((1_u64 << 20).encode()))])];
-        let error = produced(unbounded).unwrap_err();
+        let epochs = |produced: &[(Vec<u8>, Option<Vec<u8>>)]| {
+            produced
+                .iter()
+                .find(|(key, _)| key.as_slice() == crate::finality::record::BABE_EPOCH_CHANGES)
+                .unwrap()
+                .1
+                .as_ref()
+                .is_some_and(|bytes| !bytes.is_empty())
+        };
+        let ordinary = produced(&chain(vec![(CODE, shukuzo_test_support::generated::code())]))
+            .expect("both BABE epochs derive successfully");
+        assert!(epochs(&ordinary));
+
+        // reason: code no other test runs, so the executor's count of the modules made from it
+        // is this test's.
+        let code = shukuzo_test_support::generated::versioned(6318, &[]);
+        let made = |heap_pages| shukuzo_executor::testing::made(&code, heap_pages);
+        let pages = 2 * sc_executor::DEFAULT_HEAP_ALLOC_PAGES;
+        let bounded =
+            produced(&chain(vec![(CODE, code.clone()), (HEAP_PAGES, u64::from(pages).encode())]))
+                .expect("both BABE epochs derive under the state's heap pages");
+        assert!(epochs(&bounded));
+        // reason: the process's executor keeps few runtimes, so another test may evict this one
+        // and the state's import or the call prepare it again.
+        assert!(made(pages) >= 1);
+        assert_eq!(made(sc_executor::DEFAULT_HEAP_ALLOC_PAGES), 0);
+
+        let unbounded = chain(vec![
+            (CODE, shukuzo_test_support::generated::code()),
+            (HEAP_PAGES, (1_u64 << 20).encode()),
+        ]);
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store =
+            unbounded.reopen_pruned(directory.path(), Pruning { states: None, blocks: None });
+        let error = unbounded.import_state(&store).unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Source);
         assert!(
             matches!(

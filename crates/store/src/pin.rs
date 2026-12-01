@@ -1706,7 +1706,10 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: limit },
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::share(limit, &crate::store::tests::pools()),
+                },
             },
             Some(&registry),
             &crate::testing::RANDOMNESS,
@@ -1773,7 +1776,10 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: pools.clone(),
-                budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: limit },
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::share(limit, &pools),
+                },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -2190,7 +2196,10 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: 3 },
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::share(3, &crate::store::tests::pools()),
+                },
             },
             None,
             &crate::testing::RANDOMNESS,

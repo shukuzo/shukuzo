@@ -141,7 +141,7 @@ impl datafusion::logical_expr::planner::ExprPlanner for Planning {
     }
 }
 
-pub(crate) const OPEN_FILES: u32 = 1024;
+pub(crate) const OPEN_FILES: core::num::NonZeroU32 = core::num::NonZeroU32::new(1024).unwrap();
 
 fn decoded(metadata: RuntimeMetadataPrefixed) -> shukuzo_store::runtime::Metadata {
     shukuzo_store::runtime::Metadata::new(&metadata.encode()).unwrap()

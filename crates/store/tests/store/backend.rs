@@ -1628,7 +1628,11 @@ fn concurrent_runtime_reads_exceed_the_read_cache() {
             Vec::new(),
             shukuzo_store::Resources {
                 pools: crate::pools(),
-                budgets: shukuzo_store::Budgets { cache_bytes: 2 << 20, open_files: 8 },
+                // reason: eight descriptors in all beside the four threads of `crate::pools`.
+                budgets: shukuzo_store::Budgets {
+                    cache_bytes: 2 << 20,
+                    open_files: NonZeroU32::new(4).unwrap(),
+                },
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
             },
         )

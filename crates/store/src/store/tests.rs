@@ -163,7 +163,7 @@ pub(crate) fn with_backend(
     (store, io, entering, resume)
 }
 
-pub(crate) const OPEN_FILES: u32 = 1024;
+pub(crate) const OPEN_FILES: core::num::NonZeroU32 = core::num::NonZeroU32::new(1024).unwrap();
 
 /// Opens the store at `path` over the test chain, leaving the pruning undecided.
 fn open_unpruned(path: &Path) -> Result<Arc<Store>, StoreError> {
@@ -1186,6 +1186,78 @@ fn failed_import_batch_ends_store_progress_with_its_error() {
     assert!(Arc::ptr_eq(&waited, &error));
 }
 
+/// A failed write of one imported block ends the store's progress as a failed batch flush does:
+/// every wait returns the failure the commit met, and the SDK's error carries its text.
+#[test]
+fn failed_block_commit_ends_store_progress_with_its_error() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let signed = Signed::bootstrapped(Vec::new());
+    let store = signed.open(directory.path(), None);
+    let held = held_chain(&signed, &store, 2);
+    let (store, io, _, _) = with_backend(store);
+    let mut operation = store.begin_operation().unwrap();
+    operation.mark_head(held[0].hash()).unwrap();
+    refuse_writes(&io);
+    let error = store.commit_operation(operation).unwrap_err();
+    ended_with(&store, &error);
+}
+
+/// An auxiliary write the SDK makes outside an operation ends the store's progress with its
+/// failed commit, as a block commit does.
+#[test]
+fn failed_aux_commit_ends_store_progress_with_its_error() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, io, _, _) = with_backend(Signed::new().open(directory.path(), None));
+    refuse_writes(&io);
+    let pair = (b"key".as_slice(), b"value".as_slice());
+    let error = sc_client_api::AuxStore::insert_aux(&*store, [&pair], []).unwrap_err();
+    ended_with(&store, &error);
+}
+
+/// A revert ends the store's progress with its failed commit, as a block commit does.
+#[test]
+fn failed_revert_commit_ends_store_progress_with_its_error() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let signed = Signed::bootstrapped(Vec::new());
+    let store = signed.open(directory.path(), None);
+    let _ = held_chain(&signed, &store, 2);
+    let (store, io, _, _) = with_backend(store);
+    refuse_writes(&io);
+    let error = store.revert(1, false).unwrap_err();
+    ended_with(&store, &error);
+}
+
+/// A query's record of the block time order ends the store's progress with its failed commit,
+/// which the query alone would report and the next write meet as an earlier failure.
+#[test]
+fn failed_time_order_commit_ends_store_progress_with_its_error() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, io, _, _) = with_backend(Signed::new().open(directory.path(), None));
+    refuse_writes(&io);
+    let error = store.record_block_time_order(BlockTimeOrder::Verified(5)).unwrap_err();
+    ended_with(&store, &error);
+}
+
+/// Makes every later write to the database `io` backs fail, as a disk that refuses writes does.
+pub(crate) fn refuse_writes(io: &Io) {
+    let mut backend = io.backend.lock();
+    backend.file = fs::File::open(&backend.path).unwrap();
+}
+
+/// Asserts that a write's failed storage, returned as `error`, ended `store`'s progress: the
+/// store's end is that failure and every wait returns it.
+pub(crate) fn ended_with<E: core::error::Error + 'static>(store: &Store, error: &E) {
+    let Err(StoreError::ProgressClosed(waited)) = store.changed() else {
+        panic!("a failed write ends the store's progress with its own failure: {error:?}");
+    };
+    let Some(End::Failed(ended)) = store.ended() else {
+        panic!("the store's end is the failed commit")
+    };
+    assert_eq!(ended.to_string(), waited.to_string());
+    let report = shukuzo_core::error::report(error);
+    assert!(report.contains(&waited.to_string()), "{report}; {waited}");
+}
+
 /// redb rolls a poisoned transaction back and stays writable, and so does the store.
 #[test]
 fn poisoned_commit_rolls_back_and_continues() {
@@ -1207,6 +1279,7 @@ fn poisoned_commit_rolls_back_and_continues() {
     }
     assert!(store.commit_unfinalized(write).is_err());
     assert!(Arc::ptr_eq(&published, &store.core.published.load_full()));
+    assert!(store.ended().is_none());
     let _ = store.state().unwrap();
     let continued_write = store.core.db.begin_write().unwrap();
     let _ = continued_write
@@ -1219,6 +1292,38 @@ fn poisoned_commit_rolls_back_and_continues() {
     let aux = read.open_table(blockchain::AUX).unwrap();
     assert!(aux.get(b"poisoned".as_slice()).unwrap().is_none());
     assert!(aux.get(b"continued".as_slice()).unwrap().is_some());
+}
+
+/// A commit whose publication cannot be read does not happen: the store and its database stay at
+/// the last publication, so the store never goes on behind its disk.
+#[test]
+fn unreadable_code_history_refuses_the_commit_it_would_publish() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = Signed::new().open(directory.path(), None);
+    assert!(store.core.published.load().published.finalized.is_some());
+    let replaced = store.core.db.begin_write().unwrap();
+    let name = code::history::IDENTITIES.name().to_owned();
+    let _recorded = replaced.delete_table(code::history::IDENTITIES).unwrap();
+    let _ = replaced.open_table(TableDefinition::<u64, u64>::new(&name)).unwrap();
+    replaced.commit().unwrap();
+    let published = store.core.published.load_full();
+    let write = store.core.db.begin_write().unwrap();
+    let _ = write
+        .open_table(blockchain::AUX)
+        .unwrap()
+        .insert(b"refused".as_slice(), b"value".as_slice())
+        .unwrap();
+    let refused = store.commit_unfinalized(write).unwrap_err();
+    assert!(
+        matches!(&refused, StoreError::OpenTable(error)
+            if matches!(error.as_ref(), redb::TableError::TableTypeMismatch { table: _, key: _, value: _ })),
+        "{refused:?}"
+    );
+    assert!(Arc::ptr_eq(&published, &store.core.published.load_full()));
+    assert!(store.ended().is_none());
+    let read = store.core.db.begin_read().unwrap();
+    let aux = read.open_table(blockchain::AUX).unwrap();
+    assert!(aux.get(b"refused".as_slice()).unwrap().is_none(), "the commit landed unpublished");
 }
 
 /// The revision of the current publication, checked against the one its transaction reads.
@@ -1569,7 +1674,7 @@ fn incompatible_pruning_refuses_before_recovery() {
             blocks: core::num::NonZeroU32::new(7),
         }),
     );
-    assert!(matches!(error, StoreError::PruningMismatch), "{error:?}");
+    assert!(matches!(error, StoreError::PruningMismatch { stored: _ }), "{error:?}");
     assert!(
         stored_tables(directory.path()) == before,
         "recovery mutated the store before refusing"
@@ -1942,8 +2047,14 @@ pub(crate) fn pools() -> Pools {
 pub(crate) fn descriptors(path: &Path, limit: u32) -> Arc<file::Descriptors> {
     let (_, lock) = lock(path).unwrap();
     let pools = pools();
-    let capacity = file::Capacity::new(limit, [&pools.state, &pools.closing]).unwrap();
+    let capacity = file::Capacity::new(share(limit, &pools), [&pools.state, &pools.closing]);
     file::Descriptors::new(capacity, Arc::new(lock))
+}
+
+/// The share beside the threads of `pools` that makes `limit` managed descriptors in all.
+pub(crate) fn share(limit: u32, pools: &Pools) -> core::num::NonZeroU32 {
+    let threads = pools.state.current_num_threads() + pools.closing.current_num_threads();
+    core::num::NonZeroU32::new(limit - u32::try_from(threads).unwrap()).unwrap()
 }
 
 /// The descriptors of this process that name a file under `root`.
@@ -2005,12 +2116,12 @@ pub(crate) fn open_pruned(
 }
 
 /// Opens the store at `path` with `state` and `closing` pool threads and `open_files`
-/// descriptors.
+/// descriptors beside them.
 fn open_sized(
     path: &Path,
     state: usize,
     closing: usize,
-    open_files: u32,
+    open_files: core::num::NonZeroU32,
 ) -> Result<Arc<Store>, StoreError> {
     Store::open(
         path,
@@ -2032,31 +2143,14 @@ fn open_sized(
 }
 
 /// Each thread of the state and closing pools holds at most one managed descriptor at once,
-/// so a store refuses fewer descriptors than those threads, before mutating its directory,
-/// and opens with exactly that many.
+/// so a store holds one for each of them beside its share.
 #[test]
-fn open_refuses_no_descriptor_beside_pool_threads() {
+fn open_holds_a_descriptor_for_each_pool_thread_beside_the_share() {
     let directory = shukuzo_test_utils::directory::scratch();
     for (state, closing) in [(1_usize, 1_usize), (1, 3), (2, 4)] {
-        let threads = u32::try_from(state + closing).unwrap();
-        let refused = directory.path().join(format!("refused-{state}-{closing}"));
-        let error = open_sized(&refused, state, closing, threads)
-            .expect_err("no descriptor beside the pool threads must be refused");
-        assert_eq!(error.kind(), crate::ErrorKind::Request);
-        assert!(
-            matches!(error, StoreError::InsufficientDescriptors { threads } if threads == state + closing),
-            "{error:?}"
-        );
-        assert!(!refused.exists());
-        drop(
-            open_sized(
-                &directory.path().join(format!("opened-{state}-{closing}")),
-                state,
-                closing,
-                threads + 1,
-            )
-            .unwrap(),
-        );
+        let path = directory.path().join(format!("opened-{state}-{closing}"));
+        let store = open_sized(&path, state, closing, core::num::NonZeroU32::MIN).unwrap();
+        assert_eq!(store.core().readers.limit(), state + closing + 1);
     }
 }
 
@@ -5273,6 +5367,57 @@ fn an_absent_admission_refuses_the_store_another_creator_made() {
         opened.as_ref().err()
     );
     assert_eq!(open_existing_of(&path, &chain).unwrap().pruning(), &kept);
+}
+
+/// Opens the store at `path` over `chain` under `pruning` as the node does, running each piece of
+/// the open's long work after stating it, and the pieces it stated in order.
+pub(crate) fn opened_stating(
+    path: &Path,
+    chain: impl Into<crate::chain::Request>,
+    pruning: &Pruning,
+) -> (Arc<Store>, Vec<Settling>) {
+    let accepted = Store::admit_directory(path, 64 << 20)
+        .unwrap()
+        .accept(
+            chain.into(),
+            Vec::new(),
+            pruning::Request::from(pruning),
+            Resources {
+                hasher: crate::SeedableRandomState::fixed(),
+                pools: pools(),
+                budgets: Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+            },
+            None,
+            &crate::testing::RANDOMNESS,
+        )
+        .unwrap();
+    let mut stated = Vec::new();
+    let mut opening = accepted.opening().unwrap();
+    loop {
+        opening = match opening {
+            Opening::Ready(store) => return (store, stated),
+            Opening::Work(work) => {
+                stated.push(work.step());
+                work.run().unwrap()
+            }
+        };
+    }
+}
+
+/// An open states recovery before it loads a store an earlier run kept, and nothing for a store
+/// it creates.
+#[test]
+fn reopen_states_its_recovery() {
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let path = directory.path().join("store");
+    let requested =
+        Pruning { states: core::num::NonZeroU32::new(8), blocks: core::num::NonZeroU32::new(8) };
+    let (created, stated) = opened_stating(&path, chain.chain(), &requested);
+    assert_eq!(stated, Vec::<Settling>::new());
+    drop(created);
+    let (_reopened, stated) = opened_stating(&path, chain.chain(), &requested);
+    assert_eq!(stated, [Settling::Recovering]);
 }
 
 /// Every derived row the store holds and every derived file it records, by table.

@@ -237,16 +237,26 @@ pub fn epoch(index: u64, start: u64) -> sp_consensus_babe::Epoch {
 
 /// The genesis header, whose state holds only `code()`.
 pub fn genesis() -> Header {
+    genesis_holding(&code())
+}
+
+/// The genesis header, whose state holds only `code`.
+pub fn genesis_holding(code: &[u8]) -> Header {
     history::header(
         0,
         H256::zero(),
-        BlakeTwo256::trie_root(vec![(CODE.to_vec(), code())], StateVersion::V1),
+        BlakeTwo256::trie_root(vec![(CODE.to_vec(), code.to_vec())], StateVersion::V1),
     )
 }
 
 /// The chain input: its genesis holds `code()`, and the GRANDPA authority from `SEED` finalizes
 /// it from each hard fork of `forks`, set 0 throughout.
 pub fn document(forks: &[(H256, u32)]) -> Vec<u8> {
+    document_holding(&code(), forks)
+}
+
+/// [`document`] with a genesis that holds `code`.
+pub fn document_holding(code: &[u8], forks: &[(H256, u32)]) -> Vec<u8> {
     let authorities = vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&SEED).public(), 1_u64)];
     let forks: Vec<_> = forks
         .iter()
@@ -256,7 +266,8 @@ pub fn document(forks: &[(H256, u32)]) -> Vec<u8> {
             fork
         })
         .collect();
-    serde_json::to_vec(&spec::document("generated", [(CODE.to_vec(), code())], &forks)).unwrap()
+    serde_json::to_vec(&spec::document("generated", [(CODE.to_vec(), code.to_vec())], &forks))
+        .unwrap()
 }
 
 /// Hard forks and each header's signed justification, with one generated authority and a new set

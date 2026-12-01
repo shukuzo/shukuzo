@@ -451,6 +451,58 @@ mod tests {
         history.verify(&keys, &[]);
     }
 
+    /// An open after a close that applied its range and stopped before recording it states the
+    /// close it finishes, after recovery and before the store serves.
+    #[test]
+    fn an_open_states_the_close_it_finishes() {
+        let mut history =
+            History::kept(N, vec![(None, vec![(b"early".to_vec(), Some(vec![0; 40]))])], Some(N));
+        let store = Arc::clone(&history.store);
+        let blocks_per_file = store.chain().blocks_per_file();
+        for number in N..2 * N {
+            let _ = history
+                .commit(vec![(b"n".to_vec(), Some(number.to_le_bytes().repeat(10)))], Vec::new());
+        }
+        while let Some(crate::file::Range::Snapshot(_)) =
+            crate::close::boundary(&store.core().db.begin_read().unwrap(), blocks_per_file).unwrap()
+        {
+            let _ = store.close().unwrap();
+        }
+        drain_frozen(&store);
+        // reason: the close's files are written under `pending`, which a file in its place
+        // refuses.
+        let pending = store.core().directory.join("pending");
+        let blocked = pending.clone();
+        store.inject(Site::Applied, move || {
+            if blocked.exists() {
+                std::fs::remove_dir_all(&blocked).unwrap();
+            }
+            std::fs::write(&blocked, b"").unwrap();
+        });
+        assert!(store.close().is_err(), "the close's file write fails");
+        std::fs::remove_file(&pending).unwrap();
+        assert_eq!(View::new(&store.core().state).unwrap().applied, 2 * N - 1);
+        let path = store.core().directory.clone();
+        let History { store: held, states: _, chain, sdk: _, authorities: _, _directory: _kept } =
+            history;
+        drop((store, held));
+        let pruning = crate::pruning::Pruning {
+            states: core::num::NonZeroU32::new(N),
+            blocks: core::num::NonZeroU32::new(N),
+        };
+        let (reopened, stated) =
+            crate::store::tests::opened_stating(&path, chain.chain(), &pruning);
+        assert!(
+            matches!(
+                stated.as_slice(),
+                [crate::Settling::Recovering, crate::Settling::Closing(blocks)]
+                    if *blocks.end() == 2 * N - 1
+            ),
+            "{stated:?}"
+        );
+        assert_eq!(reopened.core().published.load().published.view.applied, 2 * N - 1);
+    }
+
     /// The writes of three file ranges whose blocks each rewrite 16 of 4096 keys with hashed
     /// values, a quarter of the keys per range, counted per range: a drain writes no page of the
     /// state database and one node file per generation, synchronized once; the close commits the

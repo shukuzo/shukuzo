@@ -62,6 +62,15 @@ pub fn modules() -> BTreeMap<sp_core::H256, usize> {
     MODULES.lock().clone()
 }
 
+/// The modules created so far, on any thread, from the runtime `code` for a static heap of
+/// `heap_pages`.
+pub fn made(code: &[u8], heap_pages: u32) -> usize {
+    let blob = sc_executor_common::runtime_blob::RuntimeBlob::uncompress_if_needed(code)
+        .expect("a runtime the executor prepares is a blob");
+    let binary = crate::sized(blob, heap_pages).expect("a runtime the executor prepares is sized");
+    MODULES.lock().get(&sp_core::H256(sp_crypto_hashing::blake2_256(&binary))).copied().unwrap_or(0)
+}
+
 std::thread_local! {
     /// The calls each method received through `CodeExecutor::call` on this thread while this
     /// thread records them, `None` while it does not.

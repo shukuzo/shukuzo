@@ -700,12 +700,12 @@ fn scheduler_rejects_unlinked_boundary_headers() {
 fn execution_storage_error_precedes_executor_trap() {
     let errors = parking_lot::Mutex::new(shukuzo_store::execution::Errors {
         storage: Some(shukuzo_store::StoreError::MissingNode { hash: sp_core::H256::zero() }),
-        executor: Some(Arc::new(sc_executor::error::Error::RuntimePanicked(
-            "host read failed".to_owned(),
-        ))),
+        executor: Some(Arc::new(shukuzo_executor::Failure::Sdk(Box::new(
+            sc_executor::error::Error::RuntimePanicked("host read failed".to_owned()),
+        )))),
     });
     assert!(matches!(
-        crate::execution::error(&errors, sp_blockchain::Error::Backend("erased".to_owned())),
+        crate::execution::error(&errors, 1, sp_blockchain::Error::Backend("erased".to_owned())),
         ExecutionError::Store(_)
     ));
     assert!(errors.lock().storage.is_none());
@@ -717,14 +717,37 @@ fn execution_storage_error_precedes_executor_trap() {
 fn execution_runtime_construction_error_is_not_a_refusal() {
     let errors = parking_lot::Mutex::new(shukuzo_store::execution::Errors {
         storage: None,
-        executor: Some(Arc::new(sc_executor::error::Error::RuntimeConstruction(
-            sc_executor::error::WasmError::Instantiation("allocation failed".to_owned()),
-        ))),
+        executor: Some(Arc::new(shukuzo_executor::Failure::Sdk(Box::new(
+            sc_executor::error::Error::RuntimeConstruction(
+                sc_executor::error::WasmError::Instantiation("allocation failed".to_owned()),
+            ),
+        )))),
     });
     let result =
-        crate::execution::error(&errors, sp_blockchain::Error::Backend("erased".to_owned()));
+        crate::execution::error(&errors, 1, sp_blockchain::Error::Backend("erased".to_owned()));
     assert!(matches!(result, ExecutionError::Executor(_)));
     assert!(shukuzo_core::error::report(&result).contains("allocation failed"));
+}
+
+/// Code this binary cannot prepare refuses the block that runs it with the fact the live import
+/// states, naming the block and the host function, rather than failing the execution.
+#[test]
+fn code_this_binary_cannot_prepare_refuses_its_block() {
+    let missing =
+        shukuzo_executor::Unpreparable::new(vec!["env:ext_probe_missing_version_1".to_owned()]);
+    let errors = parking_lot::Mutex::new(shukuzo_store::execution::Errors {
+        storage: None,
+        executor: Some(Arc::new(shukuzo_executor::Failure::Unpreparable(Arc::new(missing)))),
+    });
+    let result =
+        crate::execution::error(&errors, 2, sp_blockchain::Error::Backend("erased".to_owned()));
+    let ExecutionError::Unsupported(unsupported) = &result else { panic!("{result:?}") };
+    assert_eq!(unsupported.block, 2);
+    assert_eq!(
+        result.to_string(),
+        "block #2 runs code that needs host function env:ext_probe_missing_version_1, which this \
+         Shukuzo lacks; a newer Shukuzo runs it"
+    );
 }
 
 /// Extending a finishing lower execution must not discard the unserved upper blocks.

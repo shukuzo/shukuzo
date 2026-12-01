@@ -256,8 +256,9 @@ pub const STATE_REQUEST_CACHE_BYTES: usize = 1 << 20;
 /// The bytes the RPC runtime-call memo may own, as its owner `rpc::memo` sets them.
 pub const CALL_MEMO_BYTES: usize = crate::rpc::memo::CALL_MEMO_BYTES;
 
-/// Provisional managed kept-descriptor ceiling; native workload selection remains unmeasured.
-pub const OPEN_FILES: u32 = 1024;
+/// Provisional managed kept descriptors beside the store's pool threads; native workload selection
+/// remains unmeasured.
+pub const OPEN_FILES: NonZeroU32 = NonZeroU32::new(1024).unwrap();
 
 /// Closing tasks one store runs at once, the closing pool's width on larger machines; it bounds
 /// simultaneous workspaces, not throughput.
@@ -595,7 +596,16 @@ pub fn open_admitted(
     // reason: a refused start makes nothing, so the directories a new store needs are made after
     // every refusal the node and the store decide from their inputs.
     data_directories(config.base_path.path(), &config.data_path, sync_with)?;
-    let store = accepted.open().map_err(stored)?;
+    let mut opening = accepted.opening().map_err(stored)?;
+    let store = loop {
+        match opening {
+            shukuzo_store::Opening::Ready(store) => break store,
+            shukuzo_store::Opening::Work(work) => {
+                crate::cli::logging::event::Settling::announce(work.step());
+                opening = work.run().map_err(stored)?;
+            }
+        }
+    };
     if !existing {
         let _ = create_cache_directory(&config.data_path.join("executor"))
             .map_err(|error| stored(shukuzo_store::StoreError::from(error)))?;

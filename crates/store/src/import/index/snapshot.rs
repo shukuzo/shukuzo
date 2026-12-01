@@ -1282,7 +1282,10 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: 4 },
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::share(4, &crate::store::tests::pools()),
+                },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -1312,7 +1315,10 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: 4 },
+                budgets: crate::Budgets {
+                    cache_bytes: 64 << 20,
+                    open_files: crate::store::tests::share(4, &crate::store::tests::pools()),
+                },
             },
             None,
             &crate::testing::RANDOMNESS,

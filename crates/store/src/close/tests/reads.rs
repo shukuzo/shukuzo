@@ -145,6 +145,9 @@ fn open(chain: &Signed, path: &std::path::Path, pools: &Pools) -> Arc<Store> {
 /// A store over `chain`, keeping all history, under `open_files` managed descriptors.
 fn open_with(chain: &Signed, path: &std::path::Path, pools: &Pools, open_files: u32) -> Arc<Store> {
     let Pools { state, closing } = pools;
+    let threads =
+        u32::try_from(state.current_num_threads() + closing.current_num_threads()).unwrap();
+    let open_files = core::num::NonZeroU32::new(open_files - threads).unwrap();
     let store = Store::open(
         path,
         chain.chain(),

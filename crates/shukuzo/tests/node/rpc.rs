@@ -365,6 +365,19 @@ impl Node {
         body: Vec<sp_runtime::OpaqueExtrinsic>,
         digest: sp_runtime::Digest,
     ) -> Header {
+        self.attempt(parent, state, changes, new, body, digest).unwrap()
+    }
+
+    /// Imports the child of `parent` as `import_block` does, returning the store's refusal.
+    fn attempt(
+        &self,
+        parent: &Header,
+        state: &mut InMemoryBackend<BlakeTwo256>,
+        changes: Changes,
+        new: NewBlockState,
+        body: Vec<sp_runtime::OpaqueExtrinsic>,
+        digest: sp_runtime::Digest,
+    ) -> Result<Header, Box<sp_blockchain::Error>> {
         let version = self.client.state_at(parent.hash()).unwrap().execution_version().unwrap().0;
         let (root, transaction) = state.full_storage_root(
             changes
@@ -398,8 +411,8 @@ impl Node {
         operation.update_db_storage(transaction).unwrap();
         operation.update_storage(main, children).unwrap();
         operation.set_block_data(header.clone(), Some(body), None, None, new).unwrap();
-        self.store.commit_operation(operation).unwrap();
-        header
+        self.store.commit_operation(operation).map_err(Box::new)?;
+        Ok(header)
     }
 }
 
@@ -2345,14 +2358,7 @@ async fn metadata_state_call() {
     .unwrap();
     let version = runtime::version("invalid", 1, 1, &[("Core", 5)]);
     let invalid_instantiation = sp_version::embed::embed_runtime_version(&blob, version).unwrap();
-    let faulty = [
-        Some(trapping),
-        None,
-        Some(runtime::trapping()),
-        Some(runtime::module(&[("Core_version", vec![0])])),
-        Some(invalid_instantiation),
-    ]
-    .map(|code| {
+    let faulty = [Some(trapping), None].map(|code| {
         node.import(
             &block,
             &mut state,
@@ -2360,6 +2366,34 @@ async fn metadata_state_call() {
             NewBlockState::Normal,
         )
     });
+    // reason: code this binary cannot prepare enters no store, so the block setting it is
+    // refused where it enters, and no state of it is asked.
+    for (code, expected) in [
+        (runtime::trapping(), "runtime call failed: Error calling api function: Unknown version"),
+        (
+            runtime::module(&[("Core_version", vec![0])]),
+            "runtime call failed: failed to decode \"Core_version\" result using old runtime version",
+        ),
+        (
+            invalid_instantiation,
+            "code that needs host function env:missing_host_function, which this Shukuzo lacks; a newer Shukuzo runs it",
+        ),
+    ] {
+        let refused = node
+            .attempt(
+                &block,
+                &mut state.clone(),
+                writes(None, &[(CODE, Some(&code))]),
+                NewBlockState::Normal,
+                Vec::new(),
+                sp_runtime::Digest::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&*refused, sp_blockchain::Error::Backend(message) if message == expected),
+            "{refused:?}"
+        );
+    }
     let code = node
         .client
         .state_at(block.hash())

@@ -144,6 +144,39 @@ fn messages_name_the_payload_and_not_the_cause() {
 
 /// Each class callers act on: the store's own variants by their condition, and the wrapping
 /// variants by their inner error.
+/// Damage to the store's own records and kept files names the one remedy its other unreadable
+/// states name.
+#[test]
+fn damage_names_the_new_base_path() {
+    let remedy = "; keep it and sync or import into a new base path";
+    let file = kept_file();
+    for (error, text) in [
+        (StoreError::MissingFile { file }, format!("kept file {} is absent", file.name())),
+        (
+            StoreError::FileLengthMismatch { file },
+            format!("kept file {} has another length than catalogued", file.name()),
+        ),
+        (
+            StoreError::MalformedFile { file },
+            format!("kept file {} holds bytes other than the store wrote", file.name()),
+        ),
+        (
+            StoreError::ChecksumMismatch,
+            String::from("kept file region does not match its checksum"),
+        ),
+        (StoreError::MissingRegion, String::from("kept file lacks its catalogued region")),
+        (
+            StoreError::BindingMismatch,
+            String::from("kept file declaration differs from its catalogue record"),
+        ),
+        (StoreError::RecordMismatch, String::from("database records disagree")),
+        (StoreError::MissingRecord, String::from("database lacks a record")),
+        (StoreError::StoreEmpty, String::from("store database is empty")),
+    ] {
+        assert_eq!(error.to_string(), format!("{text}{remedy}"));
+    }
+}
+
 #[test]
 fn kind_classifies_each_failure() {
     for (error, kind) in [

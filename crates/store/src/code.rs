@@ -794,6 +794,39 @@ pub(crate) fn execution_code(
     Ok(Selection::new(chain, runtimes, &at, context, code))
 }
 
+/// [`runtime::Cache::prepare`] for the code `identity` that a block's `changes` write over `parent`,
+/// under the heap pages of the block's state.
+pub(crate) fn prepare_written(
+    runtimes: &runtime::Cache,
+    parent: &FlatStorage,
+    changes: &crate::changes::Changes,
+    identity: &H256,
+) -> Result<(), StoreError> {
+    // reason: `identity` is that of the block's own `:code` write, which sets a value.
+    let at = crate::generation::written(changes, None, CODE).expect("the block writes its code");
+    let (_, Some(blob)) = changes.storage_row(at) else { unreachable!("the written code is set") };
+    let heap_pages = match history::heap_pages_changed(changes) {
+        Some(heap_pages) => heap_pages,
+        None => {
+            heap_pages(parent.get(None, HEAP_PAGES)?.as_ref().map(|value| value.bytes.as_slice()))
+        }
+    };
+    runtimes.prepare(identity, blob, heap_pages)
+}
+
+/// [`runtime::Cache::prepare`] for the code `state` holds, if it holds any, under its heap pages.
+pub(crate) fn prepare_held(
+    runtimes: &runtime::Cache,
+    state: &FlatStorage,
+) -> Result<(), StoreError> {
+    let Some(identity) = state.code_hash()? else { return Ok(()) };
+    // reason: a state's code identity is that of the `:code` value it holds.
+    let Some(blob) = state.get(None, CODE)? else { unreachable!("an identified code is held") };
+    let heap_pages =
+        heap_pages(state.get(None, HEAP_PAGES)?.as_ref().map(|value| value.bytes.as_slice()));
+    runtimes.prepare(&identity, &blob.bytes, heap_pages)
+}
+
 /// A state's `:heappages` value as the SDK's `BackendRuntimeCode` reads it
 /// (`substrate/primitives/state-machine/src/backend.rs:434-439`).
 pub(crate) fn heap_pages(value: Option<&[u8]>) -> Option<u64> {

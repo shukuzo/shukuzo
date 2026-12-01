@@ -81,7 +81,9 @@ pub(crate) fn check_checkpoint_consensus_versions(
                 format.artifact,
                 format.expected,
             )?;
-            let _ = payload.ok_or(StoreError::MissingRecord)?;
+            // reason: a checkpoint is derived state the execution discards; the store's own
+            // remedy does not apply to it.
+            let _ = payload.ok_or(StoreError::MalformedScratch)?;
         }
     }
     Ok(())

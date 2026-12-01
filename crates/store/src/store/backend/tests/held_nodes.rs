@@ -598,6 +598,7 @@ fn without(
         hash: held.hash,
         overlay,
         changes: std::sync::Arc::clone(&held.changes),
+        code: held.code,
     }
 }
 
@@ -1585,4 +1586,26 @@ fn numbered_rows(number: u32, count: u8) -> StorageCollection {
 #[cfg(target_os = "linux")]
 fn numbered_in(pairs: &Pairs) -> usize {
     pairs.iter().filter(|(key, _)| key.starts_with(b"held")).count()
+}
+
+/// A leaf removal ends the store's progress with its failed commit, as a block commit does; a
+/// removal refused for a block that is not a leaf ends nothing.
+#[test]
+fn failed_leaf_removal_commit_ends_store_progress_with_its_error() {
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let child = ChildInfo::new_default(b"removed");
+    let genesis = chain.headers[0].clone();
+    let (best, _) =
+        import_child(&store, &genesis, rows(21, 16), &child, rows(22, 16), NewBlockState::Best);
+    let (leaf, _) =
+        import_child(&store, &genesis, rows(23, 24), &child, rows(24, 24), NewBlockState::Normal);
+    let _ = import_child(&store, &best, rows(25, 8), &child, rows(26, 8), NewBlockState::Best);
+    let (store, io, _, _) = crate::store::tests::with_backend(store);
+    crate::store::tests::refuse_writes(&io);
+    assert!(Backend::remove_leaf_block(&*store, best.hash()).is_err());
+    assert!(store.ended().is_none(), "a refused removal commits nothing");
+    let error = Backend::remove_leaf_block(&*store, leaf.hash()).unwrap_err();
+    crate::store::tests::ended_with(&store, &error);
 }

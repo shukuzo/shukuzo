@@ -243,13 +243,13 @@ impl Run {
             heap_pages: BTreeMap::new(),
             starting,
         };
-        run.capture_code(parent)?;
+        let _ = run.capture_code(parent)?;
         run.capture_heap_pages(parent)?;
         crate::close::execution(&run)?;
         Ok(run)
     }
 
-    fn capture_code(&mut self, number: u32) -> Result<(), StoreError> {
+    fn capture_code(&mut self, number: u32) -> Result<Arc<crate::runtime::Code>, StoreError> {
         let Some(index) = self.merkle.position(CODE) else {
             return Err(StoreError::MissingCodeEntry { block: number });
         };
@@ -272,8 +272,8 @@ impl Run {
             };
             Ok(code)
         })?;
-        let _ = self.code.insert(number, code);
-        Ok(())
+        let _ = self.code.insert(number, Arc::clone(&code));
+        Ok(code)
     }
 
     fn capture_heap_pages(&mut self, number: u32) -> Result<(), StoreError> {
@@ -418,11 +418,13 @@ impl Run {
         if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
             self.spill()?;
         }
-        if changed_code {
-            self.capture_code(number)?;
-        }
         if changed_heap_pages {
             self.capture_heap_pages(number)?;
+        }
+        // reason: the run holds no state whose code this binary cannot prepare, as the store
+        // holds none.
+        if changed_code {
+            self.capture_code(number)?.validate_execution(self.heap_pages(number)?)?;
         }
         // reason: a range's close reads the execution's state at the range's end, so the run
         // records each file range the block ends; no record then spans a range boundary.

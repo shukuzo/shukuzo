@@ -15,7 +15,7 @@ use sc_network_sync::block_relay_protocol::BlockDownloader as _;
 use sc_network_sync::service::network::NetworkServiceHandle;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::finality::{Finalized, WarpSyncProof};
-use shukuzo_store::{Awaiting, Store, StoreError, Unproven};
+use shukuzo_store::{Awaiting, ImportHold, Store, StoreError, Unproven};
 use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::H256;
 use tokio::sync::watch::Receiver;
@@ -98,11 +98,15 @@ pub(crate) async fn prove(
     let mut held = store.holding().watch();
     loop {
         let waited = held
-            .wait_for(|held| held.is_some_and(|held| held.awaiting == Awaiting::Proof))
+            .wait_for(
+                |held| matches!(held, Some(ImportHold::Limit(held)) if held.awaiting == Awaiting::Proof),
+            )
             .await
-            .map(|held| *held);
+            .map(|held| held.clone());
         let Ok(waiting) = waited else { return Ok(()) };
-        let hold = waiting.expect("the wait selects a hold");
+        let Some(ImportHold::Limit(hold)) = waiting else {
+            unreachable!("the wait selects a hold at the bound")
+        };
         let _ = announced.borrow_and_update();
         if !proves(&store, &peers, &hold, &mut held, &mut announced).await? {
             return Ok(());
@@ -116,7 +120,7 @@ async fn proves(
     store: &Store,
     peers: &Peers,
     hold: &Unproven,
-    held: &mut Receiver<Option<Unproven>>,
+    held: &mut Receiver<Option<ImportHold>>,
     announced: &mut Receiver<Option<u32>>,
 ) -> Result<bool, StoreError> {
     let mut next = highest(peers, hold, held, announced).await;
@@ -137,7 +141,7 @@ async fn proves(
 async fn highest(
     peers: &Peers,
     hold: &Unproven,
-    held: &mut Receiver<Option<Unproven>>,
+    held: &mut Receiver<Option<ImportHold>>,
     announced: &mut Receiver<Option<u32>>,
 ) -> Result<(PeerId, u32), Ended> {
     let Ok(listed) = peers.sync.peers_info().await else { return Err(Ended::Stopped) };
@@ -155,7 +159,7 @@ async fn highest(
 async fn following(
     peers: &Peers,
     hold: &Unproven,
-    held: &mut Receiver<Option<Unproven>>,
+    held: &mut Receiver<Option<ImportHold>>,
     announced: &mut Receiver<Option<u32>>,
     asked: u32,
 ) -> Result<(PeerId, u32), Ended> {
@@ -165,7 +169,7 @@ async fn following(
             changed = announced.changed() => changed.map(|()| true),
         };
         let Ok(heard) = heard else { return Err(Ended::Stopped) };
-        if *held.borrow_and_update() != Some(*hold) {
+        if *held.borrow_and_update() != Some(ImportHold::Limit(*hold)) {
             return Err(Ended::Settled);
         }
         let height = *announced.borrow_and_update();

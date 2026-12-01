@@ -62,7 +62,10 @@ pub(crate) fn open(chain: Request) -> (Scratch, Arc<Store>) {
                 closing: pool(),
                 sync: shukuzo_store::sync::issue,
             },
-            budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20, open_files: 64 },
+            budgets: shukuzo_store::Budgets {
+                cache_bytes: 8 << 20,
+                open_files: NonZeroU32::new(64).unwrap(),
+            },
         },
         None,
         &crate::RANDOMNESS,

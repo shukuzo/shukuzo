@@ -233,11 +233,6 @@ pub enum StoreError {
     },
     /// The operating system refused to read a file's metadata, a directory or a path.
     Inspect(io::Error),
-    /// The descriptor limit leaves no descriptor beside the `threads` threads of the pools.
-    InsufficientDescriptors {
-        /// Threads of the state and closing pools.
-        threads: usize,
-    },
     /// A memory budget refused the request.
     InsufficientMemory,
     /// The chain bindings' index aliases name fewer than two complete type paths.
@@ -452,8 +447,12 @@ pub enum StoreError {
     ProgressClosed(Arc<Self>),
     /// A proof does not cover its block range.
     ProofRangeMismatch,
-    /// The store keeps another pruning mode than the one requested.
-    PruningMismatch,
+    /// The store keeps another pruning mode than the one requested: `stored` states, every one
+    /// where `None`.
+    PruningMismatch {
+        /// The count of states the store keeps.
+        stored: Option<core::num::NonZeroU32>,
+    },
     /// The query was cancelled.
     QueryClosed,
     /// The operating system refused a read.
@@ -565,6 +564,10 @@ pub enum StoreError {
     /// The availability fold stopped at a source file it could not read; the inner error, shared
     /// by every reader until the file's record changes, says why.
     UnreadSource(Arc<Self>),
+    /// This binary cannot prepare the runtime code a call needs.
+    Unpreparable(Arc<shukuzo_executor::Unpreparable>),
+    /// This binary cannot prepare the code a state the store holds runs.
+    Unsupported(crate::store::Unsupported),
     /// The SDK's trie cannot write a change.
     UnsupportedChange,
     /// The entry is read through another commitment route.
@@ -698,7 +701,6 @@ impl StoreError {
             | Self::ChainSpecMismatch { block: _ }
             | Self::CheckpointMismatch
             | Self::DuplicatePool
-            | Self::InsufficientDescriptors { threads: _ }
             | Self::InvalidBlock { hash: _ }
             | Self::InvalidBlocksPerFile
             | Self::InvalidCursor
@@ -710,7 +712,7 @@ impl StoreError {
             | Self::MissingStore
             | Self::MissingWarpTarget
             | Self::ObsoleteLayout
-            | Self::PruningMismatch
+            | Self::PruningMismatch { stored: _ }
             | Self::QueryClosed
             | Self::RegisterMetrics(_)
             | Self::SchemaMismatch { block: _ }
@@ -731,6 +733,8 @@ impl StoreError {
             | Self::UnsupportedDerivedTable { name: _ }
             | Self::UnsupportedFlatLayout { found: _ }
             | Self::UnsupportedFlatRevision { found: _ }
+            | Self::Unpreparable(_)
+            | Self::Unsupported(_)
             | Self::UnsupportedVersion { found: _ } => ErrorKind::Request,
             Self::AuthoritySetMismatch { block: _ }
             | Self::AuthoritySetOverflow
@@ -846,8 +850,30 @@ impl StoreError {
         }
     }
 
+    /// Whether the database's storage failed beneath a read or a write: its file failed, now or
+    /// earlier, its bytes are corrupt, or a lock of its own is poisoned. redb refuses writes
+    /// after each until the database reopens, if at all.
+    pub(crate) fn storage_failed(&self) -> bool {
+        matches!(
+            self,
+            Self::AccessTable(error)
+                | Self::BeginTransaction(redb::TransactionError::Storage(error))
+                | Self::Commit(redb::CommitError::Storage(error))
+                if failed_storage(error)
+        ) || matches!(self, Self::OpenTable(error) if matches!(
+            error.as_ref(),
+            redb::TableError::Storage(error) if failed_storage(error)
+        )) || matches!(self, Self::AccessDatabase(error) if matches!(
+            error.as_ref(),
+            redb::Error::Io(_)
+                | redb::Error::PreviousIo
+                | redb::Error::Corrupted(_)
+                | redb::Error::LockPoisoned(_)
+        ))
+    }
+
     /// The failure inside a contextual error, or this failure if it wraps no other.
-    fn innermost(&self) -> &Self {
+    pub(crate) fn innermost(&self) -> &Self {
         let mut error = self;
         while let Self::ExecutionEntry { path: _, cause: inner }
         | Self::InvalidIndexInput { block: _, input: _, cause: inner }
@@ -886,6 +912,8 @@ impl StoreError {
             | Self::BuildBatch(_)
             | Self::CallClient(_)
             | Self::CallRuntime(_)
+            | Self::Unpreparable(_)
+            | Self::Unsupported(_)
             | Self::CatalogueMismatch
             | Self::ChainMismatch { genesis: _ }
             | Self::ChainSpecMismatch { block: _ }
@@ -913,7 +941,6 @@ impl StoreError {
             | Self::FileTooLarge
             | Self::GenesisMismatch { found: _ }
             | Self::Inspect(_)
-            | Self::InsufficientDescriptors { threads: _ }
             | Self::InsufficientMemory
             | Self::MemoryAdmission(_)
             | Self::InvalidAliases
@@ -988,7 +1015,7 @@ impl StoreError {
             | Self::ParentMismatch { block: _ }
             | Self::ParseChainSpec(_)
             | Self::ProofRangeMismatch
-            | Self::PruningMismatch
+            | Self::PruningMismatch { stored: _ }
             | Self::QueryClosed
             | Self::Read(_)
             | Self::ReadMetadata(_)
@@ -1061,15 +1088,18 @@ impl fmt::Display for StoreError {
             }
             Self::AuthoritySetOverflow => f.write_str("authority set id overflows"),
             Self::BeginTransaction(_) => f.write_str("database transaction does not begin"),
-            Self::BindingMismatch => {
-                f.write_str("kept file declaration differs from its catalogue record")
-            }
+            Self::BindingMismatch => f.write_str(
+                "kept file declaration differs from its catalogue record; keep it and sync or import into a new base path",
+            ),
             Self::BlockHashMismatch { block, found } => {
                 write!(f, "block {block} has hash {found:#x}, another than the configured one")
             }
             Self::BlockNumberOverflow => f.write_str("block number overflows"),
             Self::BlocksPerFileMismatch { stored } => {
-                write!(f, "store keeps files of {stored} blocks, another length than requested")
+                write!(
+                    f,
+                    "store keeps files of {stored} blocks; omit --blocks-per-file or give --blocks-per-file {stored}"
+                )
             }
             Self::BuildBatch(_) => f.write_str("Arrow batch does not build"),
             Self::CallClient(_) => f.write_str("blockchain call failed"),
@@ -1090,7 +1120,9 @@ impl fmt::Display for StoreError {
             Self::CheckpointMismatch => {
                 f.write_str("warp sync checkpoint contradicts the stored canonical chain")
             }
-            Self::ChecksumMismatch => f.write_str("kept file region does not match its checksum"),
+            Self::ChecksumMismatch => f.write_str(
+                "kept file region does not match its checksum; keep it and sync or import into a new base path",
+            ),
             Self::ChildRootMismatch => {
                 f.write_str("child trie rebuilds to another root than the main state names")
             }
@@ -1125,17 +1157,17 @@ impl fmt::Display for StoreError {
                 write!(f, "extrinsics root at block {block} is {found:#x}, another than its header's")
             }
             Self::FileLengthMismatch { file } => {
-                write!(f, "kept file {} has another length than catalogued", file.name())
+                write!(
+                    f,
+                    "kept file {} has another length than catalogued; keep it and sync or import into a new base path",
+                    file.name()
+                )
             }
             Self::FileTooLarge => f.write_str("file exceeds 32-bit offsets"),
             Self::GenesisMismatch { found } => {
                 write!(f, "genesis {found:#x} differs from the chain's")
             }
             Self::Inspect(_) => f.write_str("file metadata or directory is not read"),
-            Self::InsufficientDescriptors { threads } => write!(
-                f,
-                "descriptor limit leaves no descriptor beside the {threads} threads of the state and closing pools"
-            ),
             Self::InsufficientMemory => f.write_str("memory budget refused the request"),
             Self::MemoryAdmission(_) => f.write_str("caller refused a memory reservation"),
             Self::InvalidAliases => {
@@ -1188,14 +1220,18 @@ impl fmt::Display for StoreError {
             Self::Lock(_) => f.write_str("file is not locked"),
             Self::MalformedBody => f.write_str("block body does not decode"),
             Self::MalformedFile { file } => {
-                write!(f, "kept file {} holds bytes other than the store wrote", file.name())
+                write!(
+                    f,
+                    "kept file {} holds bytes other than the store wrote; keep it and sync or import into a new base path",
+                    file.name()
+                )
             }
             Self::MalformedFrame => f.write_str("zstd frame header is refused"),
             Self::MalformedJournal => f.write_str("spilled journal of held trie nodes is damaged"),
             Self::MalformedPage => f.write_str("kept page or row does not decode"),
             Self::MalformedRecord => f.write_str("database record does not decode"),
             Self::MalformedScratch => f.write_str(
-                "execution checkpoint records are missing, malformed or inconsistent. Keep a copy, then remove the scratch directory and the execution reseeds",
+                "execution checkpoint records are missing, malformed or inconsistent",
             ),
             Self::MalformedTrie => f.write_str("trie holds a value at an incomplete key"),
             Self::MissingAdmission => f.write_str("read lacks its memory admission"),
@@ -1210,7 +1246,11 @@ impl fmt::Display for StoreError {
                 write!(f, "state at block {block} has no :code value")
             }
             Self::MissingEpoch => f.write_str("genesis carries no BABE epoch"),
-            Self::MissingFile { file } => write!(f, "kept file {} is absent", file.name()),
+            Self::MissingFile { file } => write!(
+                f,
+                "kept file {} is absent; keep it and sync or import into a new base path",
+                file.name()
+            ),
             Self::MissingHardFork { block } => write!(
                 f,
                 "adopt the configured hard fork or forced-change checkpoint at block {block} first"
@@ -1228,8 +1268,12 @@ impl fmt::Display for StoreError {
             Self::MissingParentState { block } => {
                 write!(f, "no state of block {block}'s parent is kept")
             }
-            Self::MissingRecord => f.write_str("database lacks a record"),
-            Self::MissingRegion => f.write_str("kept file lacks its catalogued region"),
+            Self::MissingRecord => {
+                f.write_str("database lacks a record; keep it and sync or import into a new base path")
+            }
+            Self::MissingRegion => f.write_str(
+                "kept file lacks its catalogued region; keep it and sync or import into a new base path",
+            ),
             Self::MissingSegment { block } => {
                 write!(f, "key index names the segment at {block}, which is not held")
             }
@@ -1270,12 +1314,20 @@ impl fmt::Display for StoreError {
             Self::ParseChainSpec(_) => f.write_str("chain spec does not parse"),
             Self::ProgressClosed(_) => f.write_str("the store's progress ended by its own failure"),
             Self::ProofRangeMismatch => f.write_str("proof does not cover its block range"),
-            Self::PruningMismatch => f.write_str("store keeps another pruning mode"),
+            Self::PruningMismatch { stored: None } => f.write_str(
+                "store keeps every state; omit --state-pruning or give --state-pruning all",
+            ),
+            Self::PruningMismatch { stored: Some(stored) } => write!(
+                f,
+                "store keeps the states of the last {stored} blocks; omit --state-pruning or give it a number of blocks"
+            ),
             Self::QueryClosed => f.write_str("query was cancelled"),
             Self::Read(_) => f.write_str("file read failed"),
             Self::ReadMetadata(_) => f.write_str("runtime metadata does not describe its storage"),
             Self::ReadState => f.write_str("state read failed"),
-            Self::RecordMismatch => f.write_str("database records disagree"),
+            Self::RecordMismatch => {
+                f.write_str("database records disagree; keep it and sync or import into a new base path")
+            }
             Self::RegisterMetrics(_) => f.write_str("metric is not registered"),
             Self::Remove(_) => f.write_str("file or directory is not removed"),
             Self::Rename(_) => f.write_str("file or directory is not renamed"),
@@ -1287,11 +1339,11 @@ impl fmt::Display for StoreError {
             Self::StateRootMismatch { block, found } => {
                 write!(f, "state root at block {block} is {found:#x}, another than its header's")
             }
-            Self::StoreBusy => f.write_str(
-                "store is already open; to query a running node, connect to its Flight SQL endpoint with --connect",
-            ),
+            Self::StoreBusy => f.write_str("another Shukuzo process has this store open"),
             Self::StoreClosed { cause } => write!(f, "the node is stopping: {cause}"),
-            Self::StoreEmpty => f.write_str("store database is empty"),
+            Self::StoreEmpty => {
+                f.write_str("store database is empty; keep it and sync or import into a new base path")
+            }
             Self::TooManyBlocks => f.write_str("too many finalized blocks"),
             Self::TooManyExtrinsics => f.write_str("too many extrinsics"),
             Self::TooManyIndexNodes => {
@@ -1330,6 +1382,8 @@ impl fmt::Display for StoreError {
             Self::UnknownMetadata => f.write_str("metadata is not recorded with portable types"),
             Self::UnknownType { id } => write!(f, "metadata type {id} does not exist"),
             Self::UnreadSource(_) => f.write_str("availability fold stopped at an unread source file"),
+            Self::Unpreparable(code) => crate::store::lacking(f, code),
+            Self::Unsupported(unsupported) => fmt::Display::fmt(unsupported, f),
             Self::UnsupportedChange => f.write_str("the SDK's trie cannot write the change"),
             Self::UnsupportedEntry => f.write_str("entry requires another commitment route"),
             Self::UnsupportedGenesis => f.write_str("genesis holds storage other than raw"),
@@ -1430,6 +1484,8 @@ impl error::Error for StoreError {
             Self::RegisterMetrics(source) => Some(source),
             Self::StoreClosed { cause } => Some(cause),
             Self::AncestryMismatch
+            | Self::Unpreparable(_)
+            | Self::Unsupported(_)
             | Self::AuthoritySetExpired { block: _, set: _ }
             | Self::AuthoritySetMismatch { block: _ }
             | Self::AuthoritySetOverflow
@@ -1459,7 +1515,6 @@ impl error::Error for StoreError {
             | Self::FileLengthMismatch { file: _ }
             | Self::FileTooLarge
             | Self::GenesisMismatch { found: _ }
-            | Self::InsufficientDescriptors { threads: _ }
             | Self::InsufficientMemory
             | Self::InvalidAliases
             | Self::InvalidAuthorities
@@ -1522,7 +1577,7 @@ impl error::Error for StoreError {
             | Self::OutOfMemory
             | Self::ParentMismatch { block: _ }
             | Self::ProofRangeMismatch
-            | Self::PruningMismatch
+            | Self::PruningMismatch { stored: _ }
             | Self::QueryClosed
             | Self::ReadState
             | Self::RecordMismatch
@@ -1706,6 +1761,18 @@ impl From<sc_executor::error::WasmError> for StoreError {
     fn from(source: sc_executor::error::WasmError) -> Self {
         Self::CreateRuntime(source)
     }
+}
+
+/// Whether `error` is a failure of the database's storage, as [`StoreError::storage_failed`]
+/// counts one.
+const fn failed_storage(error: &redb::StorageError) -> bool {
+    matches!(
+        error,
+        redb::StorageError::Io(_)
+            | redb::StorageError::PreviousIo
+            | redb::StorageError::Corrupted(_)
+            | redb::StorageError::LockPoisoned(_)
+    )
 }
 
 impl From<sc_executor::error::Error> for StoreError {

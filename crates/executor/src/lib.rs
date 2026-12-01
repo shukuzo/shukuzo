@@ -112,11 +112,152 @@ struct Shared {
     heap_pages: u32,
 }
 
+/// Code this binary cannot prepare: the host functions it imports that the binary lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unpreparable {
+    imports: Vec<String>,
+}
+
+impl Unpreparable {
+    /// Code refused for the `imports` the host lacks.
+    pub const fn new(imports: Vec<String>) -> Self {
+        Self { imports }
+    }
+
+    /// The imports the host lacks, each `module:function`.
+    pub fn imports(&self) -> &[String] {
+        &self.imports
+    }
+
+    /// The refusal as the SDK states it.
+    fn wasm(&self) -> WasmError {
+        missing(&self.imports)
+    }
+}
+
+/// A call's failure: code this binary cannot prepare, or any other failure as the SDK states it.
+#[derive(Debug)]
+pub enum Failure {
+    /// The code needs host functions this binary lacks.
+    Unpreparable(Arc<Unpreparable>),
+    /// Any other failure.
+    Sdk(Box<Error>),
+}
+
+impl Failure {
+    /// The failure as the SDK states it.
+    pub fn sdk(self) -> Error {
+        match self {
+            Self::Unpreparable(code) => Error::RuntimeConstruction(code.wasm()),
+            Self::Sdk(source) => *source,
+        }
+    }
+
+    fn of(failure: CallError, method: &str) -> Self {
+        if let CallError::Unpreparable(code) = failure {
+            return Self::Unpreparable(code);
+        }
+        Self::Sdk(Box::new(sdk(failure, method)))
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unpreparable(code) => {
+                fmt::Display::fmt(&Error::RuntimeConstruction(code.wasm()), f)
+            }
+            Self::Sdk(source) => fmt::Display::fmt(source, f),
+        }
+    }
+}
+
+impl core::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Unpreparable(_) => None,
+            Self::Sdk(source) => core::error::Error::source(source),
+        }
+    }
+}
+
+/// The SDK's refusal of a module whose function `imports` no host function provides.
+fn missing(imports: &[String]) -> WasmError {
+    let quoted: Vec<_> = imports.iter().map(|name| format!("'{name}'")).collect();
+    WasmError::Other(format!(
+        "runtime requires function imports which are not present on the host: {}",
+        quoted.join(", ")
+    ))
+}
+
+/// Why a module was refused: imports the host lacks, or another fault of the module.
+enum Refused {
+    /// The function imports, each `module:function`, that no host function provides.
+    Imports(Vec<String>),
+    /// Any other fault, as the SDK states it.
+    Wasm(WasmError),
+}
+
+impl From<WasmError> for Refused {
+    fn from(source: WasmError) -> Self {
+        Self::Wasm(source)
+    }
+}
+
+impl Refused {
+    /// The refusal as the SDK states it.
+    fn wasm(self) -> WasmError {
+        match self {
+            Self::Imports(names) => missing(&names),
+            Self::Wasm(source) => source,
+        }
+    }
+}
+
 /// Prepared runtimes by code hash and heap pages, and those being prepared, which eviction never
 /// reaches: one runtime compiles once however small the cache is.
 struct Runtimes {
     ready: LruMap<Id<Vec<u8>>, Arc<Runtime>, ByLength, BuildHasherDefault<DefaultHasher>>,
     preparing: HashMap<Id<Vec<u8>>, Arc<Prepared>, BuildHasherDefault<DefaultHasher>>,
+    /// The code refused for imports the host lacks, by code hash, in place of its runtime under
+    /// any heap; never evicted, so the refusal answers every later call in this process, and a
+    /// newer binary prepares the code again.
+    refused: HashMap<Vec<u8>, Arc<Unpreparable>, BuildHasherDefault<DefaultHasher>>,
+}
+
+impl Runtimes {
+    /// Ends `prepared`, the preparation of `id`, with its `result`.
+    fn settle(
+        &mut self,
+        id: Id<Vec<u8>>,
+        prepared: &Arc<Prepared>,
+        result: Result<Arc<Runtime>, Refused>,
+    ) -> Result<Arc<Runtime>, CallError> {
+        match result {
+            Ok(runtime) => {
+                let _ = self.preparing.remove(&id);
+                let _ = self.ready.insert(id, Arc::clone(&runtime));
+                let _ = prepared.runtime.get_or_init(|| Arc::clone(&runtime));
+                Ok(runtime)
+            }
+            // reason: the refused code is held in place of its runtime, so its preparation ends
+            // with it, and every later caller reads the refusal.
+            Err(Refused::Imports(imports)) => {
+                let _ = self.preparing.remove(&id);
+                let refusal = Arc::new(Unpreparable::new(imports));
+                let _ = self.refused.insert(id.code_hash, Arc::clone(&refusal));
+                Err(CallError::Unpreparable(refusal))
+            }
+            // Every caller holding this preparation tries it again in turn, as each SDK caller
+            // does after a failure; the last removes it, so no second one exists beside it.
+            Err(Refused::Wasm(error)) => {
+                if Arc::strong_count(prepared) == 2 {
+                    let _ = self.preparing.remove(&id);
+                }
+                Err(CallError::Prepare(error))
+            }
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -194,6 +335,8 @@ enum CallError {
     Panic(Box<MessageWithBacktrace>),
     /// The runtime was not prepared.
     Prepare(WasmError),
+    /// The code needs host functions this binary lacks.
+    Unpreparable(Arc<Unpreparable>),
     /// The runtime trapped; the trap's message is attached.
     Trap(Box<MessageWithBacktrace>),
     /// The call unwound out of its externalities scope.
@@ -347,6 +490,7 @@ impl<H: HostFunctions> Executor<H> {
                         BuildHasherDefault::new(),
                     ),
                     preparing: HashMap::with_hasher(BuildHasherDefault::new()),
+                    refused: HashMap::with_hasher(BuildHasherDefault::new()),
                 }),
                 instances: Instances {
                     count: instances.get(),
@@ -358,6 +502,49 @@ impl<H: HostFunctions> Executor<H> {
             output_admission: false,
             host_functions: PhantomData,
         })
+    }
+
+    /// `CodeExecutor::call`, failing with the refusal of code this binary cannot prepare as its
+    /// own value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the code, or any other failure as the SDK states it.
+    pub fn execute_call(
+        &self,
+        ext: &mut dyn Externalities,
+        runtime_code: &RuntimeCode<'_>,
+        method: &str,
+        data: &[u8],
+        context: CallContext,
+    ) -> Result<Vec<u8>, Failure> {
+        self.contextual_call(ext, runtime_code, method, data, context)
+            .map_err(|failure| Failure::of(failure, method))
+    }
+
+    /// `RuntimeVersionOf::runtime_version`, failing with the refusal of code this binary cannot
+    /// prepare as its own value.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the code, or any other failure as the SDK states it.
+    pub fn version(
+        &self,
+        ext: &mut dyn Externalities,
+        runtime_code: &RuntimeCode<'_>,
+    ) -> Result<RuntimeVersion, Failure> {
+        let heap_pages = self.onchain_heap_pages(runtime_code);
+        let runtime = self
+            .runtime(ext, runtime_code, heap_pages)
+            .map_err(|failure| Failure::of(failure, "Core_version"))?;
+        let Some(version) = runtime.version.clone() else {
+            return Err(Failure::Sdk(Box::new(Error::ApiError(Box::<
+                dyn core::error::Error + Send + Sync,
+            >::from(
+                "Unknown version"
+            )))));
+        };
+        Ok(version)
     }
 
     /// Shares this executor's runtimes with an SDK state machine, whose externalities support
@@ -431,7 +618,7 @@ impl<H: HostFunctions> Executor<H> {
         let engine = engine(&self.shared.uncached).map_err(CallError::CreateModule)?;
         let instance_pre =
             instance_pre::<H>(&engine, runtime_blob, self.shared.heap_pages, missing)
-                .map_err(CallError::CreateModule)?;
+                .map_err(|refused| CallError::CreateModule(refused.wasm()))?;
         match sc_executor::with_externalities_safe(
             ext,
             AssertUnwindSafe(|| invoke(&engine, &instance_pre, export_name, call_data, None)),
@@ -448,9 +635,12 @@ impl<H: HostFunctions> Executor<H> {
         ext: &mut dyn Externalities,
         code: &RuntimeCode<'_>,
         heap_pages: u32,
-    ) -> Result<Arc<Runtime>, WasmError> {
+    ) -> Result<Arc<Runtime>, CallError> {
         let (id, prepared) = {
             let mut runtimes = self.shared.runtimes.lock();
+            if let Some(refused) = runtimes.refused.get(code.hash.as_slice()) {
+                return Err(CallError::Unpreparable(Arc::clone(refused)));
+            }
             if let Some(runtime) =
                 runtimes.ready.get(&Id { code_hash: code.hash.as_slice(), heap_pages })
             {
@@ -496,26 +686,14 @@ impl<H: HostFunctions> Executor<H> {
                 "Prepared new runtime version {:?} in {milliseconds} ms.",
                 runtime.version,
             ),
-            Err(error) => {
+            Err(Refused::Imports(imports)) => {
+                tracing::warn!(target: "wasm-runtime", ?imports, "Cannot create a runtime");
+            }
+            Err(Refused::Wasm(error)) => {
                 tracing::warn!(target: "wasm-runtime", error = ?error, "Cannot create a runtime");
             }
         }
-        let mut runtimes = self.shared.runtimes.lock();
-        match &result {
-            Ok(runtime) => {
-                let _ = runtimes.preparing.remove(&id);
-                let _ = runtimes.ready.insert(id, Arc::clone(runtime));
-                let _ = prepared.runtime.get_or_init(|| Arc::clone(runtime));
-            }
-            // Every caller holding this preparation tries it again in turn, as each SDK caller
-            // does after a failure; the last removes it, so no second one exists beside it.
-            Err(_) => {
-                if Arc::strong_count(&prepared) == 2 {
-                    let _ = runtimes.preparing.remove(&id);
-                }
-            }
-        }
-        drop(runtimes);
+        let result = self.shared.runtimes.lock().settle(id, &prepared, result);
         drop(preparing);
         result
     }
@@ -547,7 +725,7 @@ impl<H: HostFunctions> Executor<H> {
         } else {
             None
         };
-        let runtime = self.runtime(ext, runtime_code, heap_pages).map_err(CallError::Prepare)?;
+        let runtime = self.runtime(ext, runtime_code, heap_pages)?;
         match sc_executor::with_externalities_safe(
             ext,
             AssertUnwindSafe(|| runtime.call(&self.shared, method, data, admission)),
@@ -566,7 +744,7 @@ impl Runtime {
         ext: &mut dyn Externalities,
         code: &RuntimeCode<'_>,
         heap_pages: u32,
-    ) -> Result<Self, WasmError> {
+    ) -> Result<Self, Refused> {
         let code = code.fetch_runtime_code().ok_or(WasmError::CodeNotFound)?;
         let blob = RuntimeBlob::uncompress_if_needed(&code)?;
         let version = sc_executor::read_embedded_version(&blob)?;
@@ -584,15 +762,15 @@ impl Runtime {
                 ext,
                 AssertUnwindSafe(|| runtime.call(shared, "Core_version", &[], None)),
             ) else {
-                return Err(WasmError::Instantiation(String::from(
+                return Err(Refused::Wasm(WasmError::Instantiation(String::from(
                     "panic in call to get runtime version",
-                )));
+                ))));
             };
             if let Ok(bytes) = answer {
                 let Ok(answered) = RuntimeVersion::decode(&mut bytes.as_slice()) else {
-                    return Err(WasmError::Instantiation(String::from(
+                    return Err(Refused::Wasm(WasmError::Instantiation(String::from(
                         "failed to decode \"Core_version\" result using old runtime version",
-                    )));
+                    ))));
                 };
                 runtime.version = Some(answered);
             }
@@ -744,6 +922,7 @@ fn sdk(failure: CallError, method: &str) -> Error {
         CallError::OutputRefused => Error::from("the caller refused the runtime result"),
         CallError::Panic(message) => Error::AbortedDueToPanic(*message),
         CallError::Prepare(source) => Error::RuntimeConstruction(source),
+        CallError::Unpreparable(code) => Error::RuntimeConstruction(code.wasm()),
         CallError::Trap(message) => Error::AbortedDueToTrap(*message),
         CallError::Unwind(source) => *source,
     }
@@ -775,19 +954,25 @@ fn function_imports(module: &Module) -> Result<BTreeMap<&str, FuncType>, WasmErr
     Ok(pending)
 }
 
-/// `blob` compiled for a static heap of `heap_pages` and linked to the host functions `H`
-/// (`runtime.rs:567-658`); with `Stub`, an import the host lacks traps only when called.
-fn instance_pre<H: HostFunctions>(
-    engine: &Engine,
-    mut blob: RuntimeBlob,
-    heap_pages: u32,
-    missing_imports: MissingImports,
-) -> Result<InstancePre<Guest>, WasmError> {
+/// The binary a module is created from: `blob` with its memory exported and sized for a static
+/// heap of `heap_pages`.
+fn sized(mut blob: RuntimeBlob, heap_pages: u32) -> Result<Vec<u8>, WasmError> {
     blob.convert_memory_import_into_export()?;
     blob.setup_memory_according_to_heap_alloc_strategy(HeapAllocStrategy::Static {
         extra_pages: heap_pages,
     })?;
-    let binary = blob.serialize();
+    Ok(blob.serialize())
+}
+
+/// `blob` compiled for a static heap of `heap_pages` and linked to the host functions `H`
+/// (`runtime.rs:567-658`); with `Stub`, an import the host lacks traps only when called.
+fn instance_pre<H: HostFunctions>(
+    engine: &Engine,
+    blob: RuntimeBlob,
+    heap_pages: u32,
+    missing_imports: MissingImports,
+) -> Result<InstancePre<Guest>, Refused> {
+    let binary = sized(blob, heap_pages)?;
     created(&binary);
     let module = Module::new(engine, binary)
         .map_err(|error| WasmError::Other(format!("cannot create module: {error:#}")))?;
@@ -818,15 +1003,11 @@ fn instance_pre<H: HostFunctions>(
                 .expect("a missing import is not yet defined");
         }
     } else if !missing.is_empty() {
-        let names: Vec<_> = missing.keys().map(|name| format!("'env:{name}'")).collect();
-        return Err(WasmError::Other(format!(
-            "runtime requires function imports which are not present on the host: {}",
-            names.join(", ")
-        )));
+        return Err(Refused::Imports(missing.keys().map(|name| format!("env:{name}")).collect()));
     }
-    linker
+    Ok(linker
         .instantiate_pre(&module)
-        .map_err(|error| WasmError::Other(format!("cannot preinstantiate module: {error:#}")))
+        .map_err(|error| WasmError::Other(format!("cannot preinstantiate module: {error:#}")))?)
 }
 
 /// The SDK host functions this executor specializes, each with the registration of its own
@@ -1368,8 +1549,7 @@ impl<H: HostFunctions> CodeExecutor for Executor<H> {
         data: &[u8],
         context: CallContext,
     ) -> (Result<Vec<u8>, Error>, bool) {
-        let result = self.contextual_call(ext, runtime_code, method, data, context);
-        (result.map_err(|failure| sdk(failure, method)), false)
+        (self.execute_call(ext, runtime_code, method, data, context).map_err(Failure::sdk), false)
     }
 }
 
@@ -1380,14 +1560,7 @@ impl<H: HostFunctions> RuntimeVersionOf for Executor<H> {
         ext: &mut dyn Externalities,
         runtime_code: &RuntimeCode<'_>,
     ) -> Result<RuntimeVersion, Error> {
-        let heap_pages = self.onchain_heap_pages(runtime_code);
-        let runtime = self.runtime(ext, runtime_code, heap_pages)?;
-        let Some(version) = runtime.version.clone() else {
-            return Err(Error::ApiError(Box::<dyn core::error::Error + Send + Sync>::from(
-                "Unknown version",
-            )));
-        };
-        Ok(version)
+        self.version(ext, runtime_code).map_err(Failure::sdk)
     }
 }
 

@@ -128,7 +128,8 @@ fn pruning_is_a_store_fact() {
             panic!("an archive and a window became each other")
         };
         assert!(
-            matches!(&error, StoreError::PruningMismatch) && error.kind() == ErrorKind::Request,
+            matches!(&error, StoreError::PruningMismatch { stored } if *stored == blocks)
+                && error.kind() == ErrorKind::Request,
             "{error}"
         );
         assert_eq!(files(directory.path()), before);
@@ -173,7 +174,22 @@ fn pruning_refusal_names_flags() {
         panic!("a differing pruning opened the store")
     };
     assert_eq!(error.kind(), ErrorKind::Request);
-    assert!(matches!(error, StoreError::PruningMismatch), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        "store keeps the states of the last 100 blocks; omit --state-pruning or give it a number of blocks"
+    );
+    let archive = shukuzo_test_utils::directory::scratch();
+    drop(open(archive.path(), Some(Pruning { states: None, blocks: None })).unwrap());
+    let Err(error) = open(
+        archive.path(),
+        Some(Pruning { states: NonZeroU32::new(100), blocks: NonZeroU32::new(100) }),
+    ) else {
+        panic!("a window opened a store keeping every state")
+    };
+    assert_eq!(
+        error.to_string(),
+        "store keeps every state; omit --state-pruning or give --state-pruning all"
+    );
 }
 
 fn extension(aliases: Vec<BTreeSet<Path<PortableForm>>>) -> Result<Extension, StoreError> {

@@ -466,9 +466,10 @@ async fn failed_execution(spill_failure: bool) {
     }
 }
 
-/// Native BABE decoding precedes scheduling, client construction and every state request.
+/// A saved state whose BABE metadata does not decode is discarded before scheduling, client
+/// construction and every state request, so its blocks execute again.
 #[tokio::test]
-async fn scratch_open_refuses_malformed_babe_metadata() {
+async fn scratch_open_discards_malformed_babe_metadata() {
     let (_directory, store, source) = crate::execution::state::tests::starting();
     let (proof, _) = sp_state_machine::prove_range_read_with_child_with_size_on_trie_backend(
         &source,
@@ -497,63 +498,104 @@ async fn scratch_open_refuses_malformed_babe_metadata() {
     .unwrap();
     let directory = backend.scratch_directory().unwrap();
     drop((run, backend));
-    let network = shukuzo_test_support::network::peer(&hash);
-    let (commands, _commands) = sc_utils::mpsc::tracing_unbounded("scratch-open", 1);
-    let sync = Arc::new(SyncingService::<Block>::new(
-        commands,
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicBool::new(false)),
-    ));
-    #[expect(clippy::result_large_err, reason = "the execution factory uses the SDK service error")]
-    let make = |_| -> Result<(Never, Import), sc_service::Error> {
-        panic!("a damaged scratch cannot construct an execution client");
-    };
-    let error = worker(
-        Arc::clone(&store),
-        Setup {
-            slots: NonZeroUsize::new(1).unwrap(),
-            genesis: sp_storage::Storage::default(),
-            sync,
-            clock: tokio::time::interval(Duration::from_secs(1)),
-        },
-        Wire {
-            network: Arc::clone(network.network()),
-            protocol: ("/scratch/2".into(), config(store.chain().genesis_hash()).0.request_timeout),
-            parallel: 1,
-            requests: Arc::new(
-                shukuzo_store::execution::Requests::open(
-                    Arc::clone(&store),
-                    crate::service::STATE_REQUEST_CACHE_BYTES,
-                )
-                .unwrap(),
-            ),
-        },
-        futures::stream::empty(),
-        make,
-        tokio::sync::watch::channel(None).0,
-    )
-    .await
-    .unwrap_err();
-    let report = shukuzo_core::error::report(&error);
-    assert!(
-        matches!(
-            error,
-            ExecutionError::Scratch {
-                block: 0,
-                problem: crate::execution::scratch::UNDECODABLE,
-                source: Some(_),
-            }
-        ),
-        "{report}"
-    );
-    assert!(report.contains("Remove this scratch directory"), "{report}");
-    assert!(directory.join("state.redb").exists());
-    std::fs::remove_dir_all(&directory).unwrap();
-    assert!(shukuzo_store::execution::Backend::stored(&store, 1 << 20).unwrap().is_empty());
+    let stored = crate::execution::worker::open_stored(&store).await.unwrap();
+    assert!(stored.is_empty());
+    assert!(!directory.exists(), "a checkpoint that fails its check is discarded");
+    assert!(shukuzo_store::execution::Backend::stored(&store, 1 << 20).unwrap().stored.is_empty());
     let counts =
         shukuzo_store::execution::Requests::open(store, crate::service::STATE_REQUEST_CACHE_BYTES)
             .unwrap();
     assert_eq!(counts.count(b"peer", hash.as_bytes(), &[]).unwrap(), 1);
+}
+
+/// A historical block whose state holds code this binary cannot prepare refuses its range with
+/// that fact, naming the first block the code runs and the host function, where the store keeps
+/// the blocks without their state, as backfill below a warp target keeps them.
+#[tokio::test]
+async fn backfilled_block_on_code_this_binary_cannot_prepare_refuses_its_range() {
+    let missing = wat::parse_str(
+        r#"(module (import "env" "ext_probe_missing_version_1" (func)) (memory (export "memory") 2) (global (export "__heap_base") i32 (i32.const 1024)))"#,
+    )
+    .unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, backend, recording, headers, _tasks) =
+        backfilled_execution(directory.path(), &generated::before_babe(&missing), &missing);
+    let schedule = Scheduler::new(
+        NonZeroUsize::new(1).unwrap(),
+        Span { parent: 0, end: 31 },
+        Arc::clone(store.chain()),
+    );
+    schedule.available(&[[headers[0].clone(), headers[1].clone()]]);
+    let run = schedule.reserve(Connection::Connected).unwrap().start(Duration::ZERO);
+    #[expect(clippy::result_large_err, reason = "the execution factory uses the SDK service error")]
+    let make = move |_| -> Result<_, sc_service::Error> {
+        Ok((Verified(recording.clone(), None), recording.clone()))
+    };
+    let (_pause, paused) = tokio::sync::watch::channel(false);
+    serial(Arc::clone(&store), run, backend, Arc::new(make), paused).await.unwrap();
+    let status = schedule.status();
+    assert_eq!(status.refused.len(), 1, "{status:?}");
+    assert_eq!(status.refused[0].block, 1, "{status:?}");
+    assert_eq!(
+        status.refused[0].cause,
+        "block #2 runs code that needs host function env:ext_probe_missing_version_1, which \
+         this Shukuzo lacks; a newer Shukuzo runs it"
+    );
+}
+
+/// A store over a genesis holding `code` that keeps blocks 0 to 31 without their state below the
+/// warp target 32, as backfill keeps them, with an execution from genesis: block 1 installs
+/// `installed`, and from block 2 each block's state holds the generated code.
+fn backfilled_execution(
+    directory: &std::path::Path,
+    code: &[u8],
+    installed: &[u8],
+) -> (
+    Arc<shukuzo_store::Store>,
+    Arc<shukuzo_store::execution::Backend>,
+    Import,
+    Vec<shukuzo_core::block::Header>,
+    sc_service::TaskManager,
+) {
+    let document =
+        generated::document_holding(code, &[(generated::genesis_holding(code).hash(), 0)]);
+    let (store, storage, config) = configured_store(directory, &document);
+    let key = sp_storage::well_known_keys::CODE.to_vec();
+    let root = |code: &[u8]| {
+        <sp_runtime::traits::BlakeTwo256 as sp_runtime::traits::Hash>::trie_root(
+            vec![(key.clone(), code.to_vec())],
+            StateVersion::V1,
+        )
+    };
+    let genesis = store.chain().genesis().clone();
+    let mut headers = vec![history::child(&genesis, root(installed))];
+    headers.insert(0, genesis);
+    while headers.len() <= 32 {
+        let parent = headers.last().unwrap();
+        headers.push(history::child(parent, root(&generated::code())));
+    }
+    let target = headers[32].clone();
+    let signer = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
+    store
+        .warp(&[shukuzo_store::finality::WarpSyncFragment {
+            header: target.clone(),
+            justification: justification::justification(&target, &[signer], 1, 0),
+        }])
+        .unwrap();
+    let mut operation = store.begin_operation().unwrap();
+    let state = sp_storage::Storage {
+        top: std::collections::BTreeMap::from([(key.clone(), generated::code())]),
+        children_default: std::collections::HashMap::new(),
+    };
+    let _ = operation.reset_storage(state, StateVersion::V1).unwrap();
+    operation.set_block_data(target, Some(Vec::new()), None, None, NewBlockState::Final).unwrap();
+    store.commit_operation(operation).unwrap();
+    let _ = shukuzo_store::testing::record_ancestry(
+        &store,
+        headers[..32].iter().rev().map(|header| (header.clone(), Vec::new())).collect(),
+    )
+    .unwrap();
+    execution_over(store, &storage, &config, headers)
 }
 
 fn configured_execution(
@@ -567,40 +609,7 @@ fn configured_execution(
     sc_service::TaskManager,
 ) {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
-    let chain_spec = shukuzo_test_utils::directory::scratch();
-    let path = chain_spec.path().join("chain.json");
-    std::fs::write(&path, &document).unwrap();
-    let matches = crate::cli::Cli::setup_command(crate::cli::Cli::command())
-        .try_get_matches_from([
-            "shukuzo",
-            "--chain",
-            path.to_str().unwrap(),
-            "--base-path",
-            directory.to_str().unwrap(),
-            "--no-prometheus",
-        ])
-        .unwrap();
-    let (cli, _) = crate::cli::parse(&matches).unwrap();
-    let config = crate::cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap();
-    let (chain, storage) =
-        crate::service::chain(&config, &document, None, NonZeroU32::new(32)).unwrap();
-    let store = shukuzo_store::Store::open(
-        directory,
-        chain,
-        Vec::new(),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: crate::service::CACHE_BYTES,
-                open_files: crate::service::OPEN_FILES,
-            },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+    let (store, storage, config) = configured_store(directory, &document);
     let genesis = store.chain().genesis().clone();
     let point =
         store.authority_set().advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();
@@ -628,10 +637,69 @@ fn configured_execution(
         headers.push(child.clone());
         header = child;
     }
-    let backend = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
+    execution_over(store, &storage, &config, headers)
+}
+
+/// A store at `directory` over the chain `document`, with its genesis storage and the node
+/// configuration it opened with.
+fn configured_store(
+    directory: &std::path::Path,
+    document: &[u8],
+) -> (Arc<shukuzo_store::Store>, sp_storage::Storage, sc_service::Configuration) {
+    let chain_spec = shukuzo_test_utils::directory::scratch();
+    let path = chain_spec.path().join("chain.json");
+    std::fs::write(&path, document).unwrap();
+    let matches = crate::cli::Cli::setup_command(crate::cli::Cli::command())
+        .try_get_matches_from([
+            "shukuzo",
+            "--chain",
+            path.to_str().unwrap(),
+            "--base-path",
+            directory.to_str().unwrap(),
+            "--no-prometheus",
+        ])
+        .unwrap();
+    let (cli, _) = crate::cli::parse(&matches).unwrap();
+    let config = crate::cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap();
+    let (chain, storage) =
+        crate::service::chain(&config, document, None, NonZeroU32::new(32)).unwrap();
+    let store = shukuzo_store::Store::open(
+        directory,
+        chain,
+        Vec::new(),
+        None,
+        shukuzo_store::Resources {
+            hasher: shukuzo_store::SeedableRandomState::fixed(),
+            pools: crate::tests::pools(),
+            budgets: shukuzo_store::Budgets {
+                cache_bytes: crate::service::CACHE_BYTES,
+                open_files: crate::service::OPEN_FILES,
+            },
+        },
+        None,
+        &crate::tests::RANDOMNESS,
+    )
+    .unwrap();
+    (store, storage, config)
+}
+
+/// An execution from the genesis `storage` over `store`, whose blocks `headers` are.
+fn execution_over(
+    store: Arc<shukuzo_store::Store>,
+    storage: &sp_storage::Storage,
+    config: &sc_service::Configuration,
+    headers: Vec<shukuzo_core::block::Header>,
+) -> (
+    Arc<shukuzo_store::Store>,
+    Arc<shukuzo_store::execution::Backend>,
+    Import,
+    Vec<shukuzo_core::block::Header>,
+    sc_service::TaskManager,
+) {
+    let backend = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), storage).unwrap();
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let client = crate::service::execution(
-        &crate::service::client_config(&config, store.chain()),
+        &crate::service::client_config(config, store.chain()),
         config.prometheus_registry(),
         &store,
         Arc::clone(&backend),
@@ -745,13 +813,19 @@ fn joining_scratch_survives_twenty_kills() {
             "ordinary kill {restart} needs operator action: {}",
             shukuzo_core::error::report(&stored.err().unwrap())
         );
-        let stored = stored.unwrap();
+        let kept = stored.unwrap();
+        assert!(
+            kept.discarded.is_empty(),
+            "ordinary kill {restart} discarded {:?}",
+            kept.discarded
+        );
+        let stored = kept.stored;
         let ends =
             stored.iter().map(|state| state.number()).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(ends.len(), stored.len());
         assert_eq!(ends, std::collections::BTreeSet::from([0, 31]));
         for state in stored {
-            assert!(state.restore().unwrap().is_some());
+            assert!(state.restore().unwrap().backend().is_some());
         }
     }
 }
@@ -780,10 +854,11 @@ async fn continued_execution_checkpoints_the_join_before_import() {
     let saved =
         shukuzo_store::execution::Backend::stored(&store, crate::service::EXECUTION_CACHE_BYTES)
             .unwrap()
+            .stored
             .pop()
             .unwrap();
     assert_eq!(saved.number(), 31, "the unserved extension lost its completed checkpoint");
-    assert!(saved.restore().unwrap().is_some());
+    assert!(saved.restore().unwrap().backend().is_some());
 }
 
 #[tokio::test]
@@ -862,12 +937,13 @@ async fn failed_upper_execution_keeps_its_saved_end_separate() {
 
     let saved =
         shukuzo_store::execution::Backend::stored(&store, crate::service::EXECUTION_CACHE_BYTES)
-            .unwrap();
+            .unwrap()
+            .stored;
     let mut ends = saved.iter().map(|state| state.number()).collect::<Vec<_>>();
     ends.sort_unstable();
     assert_eq!(ends, [0, 31]);
     for state in saved {
-        assert!(state.restore().unwrap().is_some());
+        assert!(state.restore().unwrap().backend().is_some());
     }
 }
 

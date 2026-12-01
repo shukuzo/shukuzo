@@ -84,7 +84,7 @@ impl Request {
     pub(crate) fn admit(self, stored: &Pruning) -> Result<Pruning, StoreError> {
         let requested = self.over(stored);
         if requested.states.is_some() != stored.states.is_some() {
-            return Err(StoreError::PruningMismatch);
+            return Err(StoreError::PruningMismatch { stored: stored.states });
         }
         Ok(requested)
     }

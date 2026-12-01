@@ -192,6 +192,11 @@ impl Admission {
     }
 
     /// The admitted directory and what it holds.
+    /// Whether the open creates the store: its directory holds nothing an earlier run kept.
+    pub(crate) const fn fresh(&self) -> bool {
+        matches!(self.source, Source::Fresh(_))
+    }
+
     pub(crate) fn into_parts(self) -> (PathBuf, Source) {
         (self.directory, self.source)
     }
@@ -283,7 +288,7 @@ fn existing(
     if let Some(block) = applied {
         check_close_frontier(&read, block, chain.blocks_per_file())?;
     }
-    crate::execution::check_directory(directory, roots)?;
+    crate::execution::admit_directory(directory, roots)?;
     Ok(Existing { read, chain, pruning, generations })
 }
 

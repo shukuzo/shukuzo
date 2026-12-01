@@ -9,7 +9,7 @@ use parity_scale_codec::Encode as _;
 use rayon::ThreadPoolBuilder;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
 use shukuzo_core::merkle::{Entry, RawRow, StorageBytes};
-use shukuzo_test_support::spec;
+use shukuzo_test_support::{runtime, spec};
 use sp_core::H256;
 use sp_state_machine::Backend as _;
 use sp_storage::well_known_keys::{CODE, DEFAULT_CHILD_STORAGE_KEY_PREFIX};
@@ -90,10 +90,20 @@ fn recent(count: u32) -> Option<NonZeroU32> {
     Some(NonZeroU32::new(count).unwrap())
 }
 
+/// The runtime the seeded chain runs: the store prepares the code of its head at open.
+fn seeded_code() -> Vec<u8> {
+    runtime::module(&[("Core_version", runtime::version("pruned", 1, 1, &[("Core", 4)]).encode())])
+}
+
+/// The value of `key` in every seeded state.
+fn value(key: &[u8]) -> Vec<u8> {
+    if key == CODE { seeded_code() } else { b"value".to_vec() }
+}
+
 fn header(number: u32) -> shukuzo_core::block::Header {
     use sp_runtime::traits::{BlakeTwo256, Hash as _};
     let rows = [CODE, b"a", b"b"]
-        .map(|key| RawRow { key: key.to_vec(), value: StorageBytes::inline(b"value".to_vec()) });
+        .map(|key| RawRow { key: key.to_vec(), value: StorageBytes::inline(value(key)) });
     let root =
         shukuzo_core::merkle::rebuild(&mut sp_trie::MemoryDB::<BlakeTwo256>::default(), &rows)
             .unwrap();
@@ -123,7 +133,7 @@ fn seed(store: &Store) {
                 .insert(
                     key,
                     crate::state::flat::Row::at(
-                        Some(StorageBytes::inline(b"value".as_slice())),
+                        Some(StorageBytes::inline(value(key).as_slice())),
                         8196,
                     ),
                 )
@@ -137,7 +147,7 @@ fn seed(store: &Store) {
         let _ = write
             .open_table(crate::store::MERKLE)
             .unwrap()
-            .insert(key, StorageBytes::inline(b"value".as_slice()))
+            .insert(key, StorageBytes::inline(value(key).as_slice()))
             .unwrap();
     }
     for number in [4000, 4095, 8096, 8150, 8196] {
@@ -155,13 +165,21 @@ fn seed(store: &Store) {
     }
     let _ = write.open_table(RESUME).unwrap().insert(0, (8196, header(8196).hash().0)).unwrap();
     let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (8196, 0)).unwrap();
+    // reason: the store records a `:code` write's identity where it authenticates the write; every
+    // seeded header has the seeded state, so its code runs from the first block.
+    crate::code::history::record::<crate::code::history::CodeHash>(
+        &mut write.open_table(crate::code::history::IDENTITIES).unwrap(),
+        0,
+        Some(crate::code::history::hash(&seeded_code())),
+    )
+    .unwrap();
     store.commit_flushed(write, store.core().facts()).unwrap();
     store.replace_authorities(authorities);
     let merkle = shukuzo_core::merkle::MerkleValues::new(
         [CODE, b"a", b"b"]
             .map(|key| shukuzo_core::merkle::Row {
                 entry: Entry::of(key).into_owned(),
-                value: StorageBytes::inline(b"value".to_vec()),
+                value: StorageBytes::inline(value(key)),
             })
             .to_vec(),
     )
@@ -254,15 +272,20 @@ fn recorded(store: &Store, kind: &Kind, blocks: RangeInclusive<u32>, segment: bo
                     Entry::Extrinsics | Entry::Index(_) => unreachable!(),
                 };
                 rows.push(
-                    raw::storage(key, number, Some(StorageBytes::inline(b"value")), READ_BYTES)
+                    raw::storage(key, number, Some(StorageBytes::inline(&value(key))), READ_BYTES)
                         .unwrap(),
                 );
             }
             Kind::Chain(file::Chain::Merkle) => {
                 for key in [CODE, b"a", b"b"] {
                     rows.push(
-                        raw::storage(key, number, Some(StorageBytes::inline(b"value")), READ_BYTES)
-                            .unwrap(),
+                        raw::storage(
+                            key,
+                            number,
+                            Some(StorageBytes::inline(&value(key))),
+                            READ_BYTES,
+                        )
+                        .unwrap(),
                     );
                 }
             }
@@ -326,7 +349,7 @@ fn recorded(store: &Store, kind: &Kind, blocks: RangeInclusive<u32>, segment: bo
             crate::code::history::record::<crate::code::history::CodeHash>(
                 &mut identities,
                 row.block,
-                Some(crate::code::history::hash(b"value")),
+                Some(crate::code::history::hash(&seeded_code())),
             )
             .unwrap();
         }
@@ -442,7 +465,7 @@ fn pruning_preserves_pins() {
             .unwrap()
             .value()
             .value,
-        Some(StorageBytes::inline(b"value".as_slice()))
+        Some(StorageBytes::inline(seeded_code().as_slice()))
     );
 }
 
@@ -1897,7 +1920,7 @@ fn archive_and_window_refuse_each_other() {
             panic!("{created:?} opened as {requested:?}")
         };
         assert_eq!(error.kind(), ErrorKind::Request);
-        assert!(matches!(error, StoreError::PruningMismatch), "{error:?}");
+        assert!(matches!(error, StoreError::PruningMismatch { stored: _ }), "{error:?}");
         assert_eq!(open(directory.path(), created).pruning().states, created);
     }
 }
@@ -1916,7 +1939,7 @@ fn runtime_facts_follow_the_kept_code_identities() {
     let _ = file(&store, &code(file::Storage::Snapshot), 8096..=8096);
     head(&store, 8196);
     let removed = crate::code::history::hash(b"removed").0;
-    let kept = crate::code::history::hash(b"value").0;
+    let kept = crate::code::history::hash(&seeded_code()).0;
     let own = store.chain().code().hash();
     let write = store.core().db.begin_write().unwrap();
     let _ = write
@@ -1954,7 +1977,7 @@ fn runtime_facts_are_collected_without_removing_code_identities() {
     head(&store, 8196);
 
     let stale = crate::code::history::hash(b"former override").0;
-    let kept = crate::code::history::hash(b"value").0;
+    let kept = crate::code::history::hash(&seeded_code()).0;
     let own = store.chain().code().hash();
     let write = store.core().db.begin_write().unwrap();
     let _ = write

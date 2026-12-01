@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 /// The node's store cache and open-file capacity.
 const CACHE_BYTES: u64 = 256 << 20;
-const OPEN_FILES: u32 = 1024;
+const OPEN_FILES: NonZeroU32 = NonZeroU32::new(1024).unwrap();
 
 /// A store holding the slice, and the directory it lives in.
 pub(crate) struct Built {

@@ -19,11 +19,11 @@ impl Executor {
         Self { wasm, errors }
     }
 
-    /// Keeps the first error, shared, and returns it for the SDK to carry.
-    fn record(&self, error: sc_executor::error::Error) -> Arc<sc_executor::error::Error> {
-        let error = Arc::new(error);
-        let _ = self.errors.lock().executor.get_or_insert_with(|| Arc::clone(&error));
-        error
+    /// Keeps the first failure, shared, and returns it for the SDK to carry.
+    fn record(&self, failure: shukuzo_executor::Failure) -> Arc<shukuzo_executor::Failure> {
+        let failure = Arc::new(failure);
+        let _ = self.errors.lock().executor.get_or_insert_with(|| Arc::clone(&failure));
+        failure
     }
 }
 
@@ -45,13 +45,13 @@ impl RuntimeVersionOf for Executor {
         runtime_code: &RuntimeCode<'_>,
     ) -> Result<sp_version::RuntimeVersion, sc_executor::error::Error> {
         self.wasm
-            .runtime_version(ext, runtime_code)
-            .map_err(|error| sc_executor::error::Error::ApiError(Box::new(self.record(error))))
+            .version(ext, runtime_code)
+            .map_err(|failure| sc_executor::error::Error::ApiError(Box::new(self.record(failure))))
     }
 }
 
 impl CodeExecutor for Executor {
-    type Error = Arc<sc_executor::error::Error>;
+    type Error = Arc<shukuzo_executor::Failure>;
 
     fn call(
         &self,
@@ -61,8 +61,7 @@ impl CodeExecutor for Executor {
         data: &[u8],
         context: CallContext,
     ) -> (Result<Vec<u8>, Self::Error>, bool) {
-        let (result, native) = self.wasm.call(ext, runtime_code, method, data, context);
-        let result = result.map_err(|error| self.record(error));
-        (result, native)
+        let result = self.wasm.execute_call(ext, runtime_code, method, data, context);
+        (result.map_err(|failure| self.record(failure)), false)
     }
 }

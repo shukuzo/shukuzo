@@ -782,3 +782,38 @@ fn pruning_one_code_keeps_metadata_of_another_code() {
     assert!(identities.get((identity, code.hash())).unwrap().is_some());
     assert_eq!(store.recorded_facts(&identity).unwrap().metadata().identity(), identity);
 }
+
+/// Code this binary cannot prepare is refused at every runtime call the store makes, its version
+/// read among them, with the one refusal the executor holds in place of its runtime, never as an
+/// erased runtime failure.
+#[test]
+fn code_this_binary_cannot_prepare_is_refused_typed_at_every_call() {
+    let blob = wat::parse_str(
+        r#"(module (import "env" "ext_probe_missing_version_1" (func)) (memory (export "memory") 2) (global (export "__heap_base") i32 (i32.const 1024)))"#,
+    )
+    .unwrap();
+    let executor = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let refused = crate::runtime::Code::new(&blob, &executor).err();
+    let Some(StoreError::Unpreparable(code)) = refused else { panic!("{refused:?}") };
+    assert_eq!(code.imports(), ["env:ext_probe_missing_version_1"]);
+    assert_eq!(
+        format!("{}", StoreError::Unpreparable(Arc::clone(&code))),
+        "code that needs host function env:ext_probe_missing_version_1, which this Shukuzo lacks; a newer Shukuzo runs it"
+    );
+    let called = crate::runtime::call(
+        &executor,
+        &mut sp_state_machine::BasicExternalities::new_empty(),
+        &sp_core::traits::RuntimeCode {
+            code_fetcher: &sp_core::traits::WrappedRuntimeCode(std::borrow::Cow::Borrowed(&blob)),
+            hash: Vec::from(crate::code::history::hash(&blob).0),
+            heap_pages: None,
+        },
+        "Core_version",
+        &[],
+        sp_core::traits::CallContext::Offchain,
+    );
+    assert!(
+        matches!(&called, Err(StoreError::Unpreparable(held)) if Arc::ptr_eq(held, &code)),
+        "{called:?}"
+    );
+}

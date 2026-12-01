@@ -197,6 +197,41 @@ fn imports_answer_as_the_sdk() {
     }
 }
 
+/// A preparation refused for an import the host lacks is held in place of the runtime: every
+/// later call returns that refusal as its own value, and the SDK still reads its text. Only that
+/// refusal is held.
+#[test]
+fn a_missing_import_is_held_in_place_of_the_runtime() {
+    let pair = Pair::new();
+    let missing =
+        runtime(&[r#"(import "env" "ext_missing_version_1" (func))"#, MEMORY, HEAP_BASE, ECHO]);
+    let other = runtime(&[r#"(import "other" "f" (func))"#, MEMORY, HEAP_BASE, ECHO]);
+    let fetcher = WrappedRuntimeCode(Cow::Borrowed(missing.as_slice()));
+    let unheld = WrappedRuntimeCode(Cow::Borrowed(other.as_slice()));
+    let other = code(&unheld, None);
+    let code = code(&fetcher, None);
+    let mut ext = BasicExternalities::default();
+    let failure = pair.ours.execute_call(&mut ext, &code, "echo", &[], CallContext::Onchain);
+    let Err(shukuzo_executor::Failure::Unpreparable(refusal)) = failure else {
+        panic!("{failure:?}");
+    };
+    assert_eq!(refusal.imports(), ["env:ext_missing_version_1"]);
+    let _ = pair.onchain(&missing, "echo", &[]);
+    let failure = pair.ours.execute_call(&mut ext, &code, "echo", &[], CallContext::Onchain);
+    let Err(shukuzo_executor::Failure::Unpreparable(again)) = failure else {
+        panic!("{failure:?}");
+    };
+    assert!(Arc::ptr_eq(&again, &refusal));
+    for _ in 0..2 {
+        let failure = pair.ours.execute_call(&mut ext, &other, "echo", &[], CallContext::Onchain);
+        assert!(matches!(failure, Err(shukuzo_executor::Failure::Sdk(_))), "{failure:?}");
+    }
+    assert_eq!(
+        format!("{:?}", pair.ours.call(&mut ext, &code, "echo", &[], CallContext::Onchain).0),
+        r#"Err(RuntimeConstruction(Other("runtime requires function imports which are not present on the host: 'env:ext_missing_version_1'")))"#
+    );
+}
+
 #[test]
 fn traps_and_panics_answer_as_the_sdk() {
     let pair = Pair::new();

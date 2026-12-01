@@ -1086,6 +1086,25 @@ fn absent_heap_pages_seed_survives_reopen() {
     absent_heap_pages_seed_survives_reopen_under(Some(2048));
 }
 
+/// An open of a store whose execution left records waiting states their validation, after
+/// recovery and before the store serves.
+#[test]
+fn an_open_states_the_validation_it_runs() {
+    let (directory, store, execution, _headers, _storage) = warped_window_with(None, None);
+    let upper = unjoined(&store, &execution);
+    assert!(!rows(&store, crate::store::PENDING).is_empty());
+    let chain = Arc::clone(store.chain());
+    drop((upper, execution, store));
+    let pruning = crate::pruning::Pruning {
+        states: core::num::NonZeroU32::new(3),
+        blocks: core::num::NonZeroU32::new(3),
+    };
+    let (_reopened, stated) =
+        crate::store::tests::opened_stating(directory.path(), chain, &pruning);
+    assert_eq!(stated.first(), Some(&crate::Settling::Recovering), "{stated:?}");
+    assert_eq!(stated.last(), Some(&crate::Settling::Validating), "{stated:?}");
+}
+
 fn absent_heap_pages_seed_survives_reopen_under(warp: Option<u64>) {
     let (directory, store, execution, _headers, _storage) = warped_window_with(warp, None);
     let upper = unjoined(&store, &execution);

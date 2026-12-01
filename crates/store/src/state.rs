@@ -1195,11 +1195,8 @@ struct LineageHead {
     )]
     merkle: OnceLock<MerkleValues>,
     header_root: H256,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the first call that needs the code identity resolves it for every reader"
-    )]
-    code: OnceLock<Option<H256>>,
+    /// The code identity of the top block's state, as its import kept it.
+    code: Option<H256>,
 }
 
 /// The entries a read of a base lists within `bounds`: `child`'s trie, the one main entry the
@@ -1454,6 +1451,22 @@ impl<S: FlatBacking> BlockTrie<S> {
     }
 }
 impl BlockTrie<FlatStorage> {
+    /// Prepares the code `identity` that a child's `changes` write over this state.
+    pub(crate) fn prepare_written(
+        &self,
+        changes: &Changes,
+        identity: &H256,
+    ) -> Result<(), StoreError> {
+        let flat = self.flat();
+        code::prepare_written(&flat.runtimes, flat, changes, identity)
+    }
+
+    /// Prepares the code this state holds, if it holds any.
+    pub(crate) fn prepare_code(&self) -> Result<(), StoreError> {
+        let flat = self.flat();
+        code::prepare_held(&flat.runtimes, flat)
+    }
+
     /// Whether this parent state supplies a producing runtime proved to lack the Ethereum API.
     pub(crate) fn before_ethereum(&self) -> bool {
         let flat = self.flat();
@@ -1566,24 +1579,15 @@ impl BlockTrie<FlatStorage> {
             None => Vec::new(),
         };
         runs.extend(blocks.iter().map(|block| block.overlay.clone()));
-        #[expect(
-            clippy::disallowed_types,
-            reason = "the cells that the `merkle` and `code` fields declare"
-        )]
-        let (merkle, unresolved) = (OnceLock::new(), OnceLock::new());
-        let mut applied = LineageHead {
+        #[expect(clippy::disallowed_types, reason = "the cell that the `merkle` field declares")]
+        let merkle = OnceLock::new();
+        let applied = LineageHead {
             source: Arc::new(Lineage::new(runs.into_boxed_slice())),
             at: block::Key { number: top.header.number, hash: top.hash.0 },
             merkle,
             header_root: top.header.state_root,
-            code: unresolved,
+            code: top.code,
         };
-        let held_code = flat.held_code(&applied)?;
-        if let Some(code) = held_code {
-            #[expect(clippy::disallowed_types, reason = "the cell that the `code` field declares")]
-            let resolved = OnceLock::from(code);
-            applied.code = resolved;
-        }
         flat.unfinalized = Some(Arc::new(applied));
         Ok(Self::over(flat))
     }
@@ -1655,18 +1659,6 @@ impl FlatStorage {
         (self.at.map(|at| at.number), payloads)
     }
 
-    /// The newest selected `:code` write, otherwise the captured base's identity when resolved.
-    #[expect(
-        clippy::option_option,
-        reason = "the outer option says whether the chain or the base tells the identity, which a write may delete; `code::history::changed` returns the same pair"
-    )]
-    fn held_code(&self, applied: &LineageHead) -> Result<Option<Option<H256>>, StoreError> {
-        match applied.source.version(None, sp_storage::well_known_keys::CODE, applied.at.number) {
-            Some((changes, _)) => Ok(code::history::changed(&changes)?),
-            None => Ok(self.code.get().copied()),
-        }
-    }
-
     /// The finalized block's merkle values, reconstructed on first use.
     fn held(&self) -> Result<&MerkleValues, StoreError> {
         if let Some(held) = self.merkle.get() {
@@ -1710,30 +1702,20 @@ impl FlatStorage {
         }
     }
 
-    /// The authenticated code identity, resolved once through this State's publication.
+    /// The authenticated code identity: a held block's as its import kept it, else the finalized
+    /// block's, resolved once through this State's publication.
     pub(crate) fn code_hash(&self) -> Result<Option<H256>, StoreError> {
-        let code = match &self.unfinalized {
-            Some(held) => &held.code,
-            None => &self.code,
-        };
-        if let Some(code) = code.get() {
-            return Ok(*code);
+        match &self.unfinalized {
+            Some(held) => Ok(held.code),
+            None => self.finalized_code(),
         }
-        let _resolving_guard = self.resolving_code.lock();
-        if let Some(code) = code.get() {
-            return Ok(*code);
-        }
-        let resolved = match &self.unfinalized {
-            Some(held) => match self.held_code(held)? {
-                Some(identity) => identity,
-                None => self.finalized_code()?,
-            },
-            None => self.finalized_code()?,
-        };
-        Ok(*code.get_or_init(|| resolved))
     }
 
     fn finalized_code(&self) -> Result<Option<H256>, StoreError> {
+        if let Some(code) = self.code.get() {
+            return Ok(*code);
+        }
+        let _resolving_guard = self.resolving_code.lock();
         if let Some(code) = self.code.get() {
             return Ok(*code);
         }

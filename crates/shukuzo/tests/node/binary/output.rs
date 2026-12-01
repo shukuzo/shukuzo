@@ -255,7 +255,7 @@ fn node_starts_and_stops() {
         // error-type prefix.
         assert!(
             errors[0].ends_with(
-                " ERROR Failed error=\"store is already open; to query a running node, connect to its Flight SQL endpoint with --connect\" status=1"
+                " ERROR Failed error=\"another Shukuzo process has this store open\" status=1"
             ),
             "{refused:#?}"
         );
@@ -325,9 +325,12 @@ fn status(rpc: &str, prometheus: &str) {
             .parse::<u64>()
             .unwrap()
     };
+    // reason: the limit is the share beside one descriptor for each thread of the binary's pools.
+    let pools = shukuzo_node::service::pools().unwrap();
+    let threads = pools.state.current_num_threads() + pools.closing.current_num_threads();
     assert_eq!(
         descriptors("shukuzo_open_files_limit"),
-        u64::from(shukuzo_node::service::OPEN_FILES),
+        u64::from(shukuzo_node::service::OPEN_FILES.get()) + u64::try_from(threads).unwrap(),
         "{phases}"
     );
     assert!(

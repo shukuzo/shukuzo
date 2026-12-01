@@ -1,4 +1,4 @@
-use crate::Executor;
+use crate::{CallError, Executor};
 #[expect(
     clippy::disallowed_types,
     reason = "a per-thread count read by its own hot-path test"
@@ -836,7 +836,7 @@ fn preparation_failures_release_waiters_and_allow_later_calls() {
         };
         let error = answer.unwrap_err();
         assert!(
-            matches!(error, sc_executor::error::WasmError::Instantiation(ref message)
+            matches!(error, CallError::Prepare(sc_executor::error::WasmError::Instantiation(ref message))
                 if message == "failed to decode \"Core_version\" result using old runtime version"),
             "{error:?}"
         );

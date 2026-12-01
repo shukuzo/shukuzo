@@ -988,12 +988,13 @@ async fn babe_restart(seed: u32, stopped: u32, recorded: u32) {
     drop((verifier, failure, backend));
     let saved = shukuzo_store::execution::Backend::stored(&store, 1 << 20)
         .unwrap()
+        .stored
         .into_iter()
         .find(|state| state.directory() == directory)
         .unwrap();
     assert_eq!(saved.number(), recorded);
     assert_eq!(saved.metadata().1.is_some(), seed != 0);
-    let backend = saved.restore().unwrap().unwrap();
+    let backend = saved.restore().unwrap().backend().unwrap();
     let historical = service::execution(
         &service::client_config(&config, store.chain()),
         config.prometheus_registry(),

@@ -264,11 +264,14 @@ pub(crate) struct Materialized {
     /// The canonical transition under the block's state version, its merkle delta and its
     /// SDK transaction records, shared by every owner without copying.
     pub(crate) changes: Arc<Changes>,
+    /// The code identity of the block's state: its own `:code` write, else its parent's.
+    pub(crate) code: Option<H256>,
 }
 
 impl Materialized {
     /// The block of `header` and `hash` whose transition over `parent` is `update`, refused unless
-    /// its root is the header's: its merkle delta, payload and journal, held above `parent`.
+    /// its root is the header's: its merkle delta, payload and journal, held above `parent`, with
+    /// the code its state holds prepared where it is not `parent`'s.
     pub(crate) fn build(
         parent: &BlockTrie<FlatStorage>,
         header: Header,
@@ -284,7 +287,16 @@ impl Materialized {
         let (main, children) =
             (core::mem::take(&mut update.main), core::mem::take(&mut update.children));
         let changes = Arc::new(Changes::new(header.number, version, main, children, delta)?);
-        let _ = crate::code::history::changed(&changes)?;
+        let written = crate::code::history::changed(&changes)?;
+        let code = match written {
+            Some(written) => written,
+            None => parent.flat().code_hash()?,
+        };
+        if let Some(identity) = &code
+            && code != parent.flat().code_hash()?
+        {
+            parent.prepare_written(&changes, identity)?;
+        }
         let journal = crate::changes::journal(update.transaction, update.references)?;
         let overlay = crate::state::BlockOverlay::new(
             Arc::clone(parent.flat().overlay()),
@@ -292,7 +304,7 @@ impl Materialized {
             journal,
         )?;
         let before_ethereum = !crate::ethereum::has_digest(&header) && parent.before_ethereum();
-        Ok(Self { before_ethereum, header, hash: *hash, overlay, changes })
+        Ok(Self { before_ethereum, header, hash: *hash, overlay, changes, code })
     }
 
     /// `block` materialized over its parent's `state`, refused unless its root is its header's.
@@ -335,6 +347,8 @@ impl Materialized {
     /// storage rows stay as recorded: they are the rows import wrote, which the root binds. They
     /// keep every write, as import recorded them: rows SDK import canonicalized hold no write of
     /// an unchanged value, and an archive block's unchanged writes keep their merkle delta rows.
+    /// Its code is prepared as [`Self::build`] prepares it, so a binary that cannot prepare it
+    /// loads no state of the block.
     pub(crate) fn reloaded(
         parent: &BlockTrie<FlatStorage>,
         header: Header,
@@ -1201,6 +1215,22 @@ mod tests {
             })
             .chain([b":code".to_vec(), b"short".to_vec()])
             .collect();
+        // reason: a state holds as `:code` only code this binary prepares, a module per salt.
+        let main_value = |key: &[u8], salt: &[u8]| {
+            if key != b":code" {
+                return value(key, salt);
+            }
+            let spec_version = u32::from_le_bytes(bytes(salt, 4).try_into().unwrap());
+            shukuzo_test_support::runtime::module(&[(
+                "Core_version",
+                parity_scale_codec::Encode::encode(&shukuzo_test_support::runtime::version(
+                    "normalized",
+                    spec_version,
+                    1,
+                    &[("Core", 4)],
+                )),
+            )])
+        };
         let child_keys: Vec<Vec<u8>> = (0u8..6).map(|index| vec![b'k', index]).collect();
         let child_value = |child: &ChildInfo, key: &[u8], salt: &[u8]| {
             value(&[child.storage_key(), key].concat(), salt)
@@ -1272,7 +1302,7 @@ mod tests {
                     None,
                     main_keys
                         .iter()
-                        .map(|key| (key.clone(), Some(value(key, b"base"))))
+                        .map(|key| (key.clone(), Some(main_value(key, b"base"))))
                         .chain([(kept, KEPT_KEYS), (falling, 3), (rising, 0)].into_iter().flat_map(
                             |(entry, keys)| {
                                 (0..keys as u32).map(move |index| {
@@ -1335,8 +1365,8 @@ mod tests {
                             .iter()
                             .map(|key| match choice(key, b"parent", 3) {
                                 0 => (key.clone(), None),
-                                1 => (key.clone(), Some(value(key, b"base"))),
-                                _ => (key.clone(), Some(value(key, b"parent"))),
+                                1 => (key.clone(), Some(main_value(key, b"base"))),
+                                _ => (key.clone(), Some(main_value(key, b"parent"))),
                             })
                             .collect(),
                     ),
@@ -1431,7 +1461,7 @@ mod tests {
                                     let _ = seen.insert("no-op main write");
                                     main.push((key.clone(), current));
                                 }
-                                1 => main.push((key.clone(), Some(value(key, &salt)))),
+                                1 => main.push((key.clone(), Some(main_value(key, &salt)))),
                                 2 => main.push((key.clone(), None)),
                                 3 => {
                                     let _ = seen.insert("duplicate main writes");
@@ -2623,6 +2653,7 @@ mod tests {
                 )
                 .unwrap(),
                 changes,
+                code: None,
             })
         };
         let block = |number: u32, state: &Arc<Materialized>| crate::unfinalized::Imported {

@@ -442,7 +442,10 @@ fn descriptor_cache_bounds_idle_files_without_restricting_active_reads() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets { cache_bytes: 64 << 20, open_files: limit },
+            budgets: crate::Budgets {
+                cache_bytes: 64 << 20,
+                open_files: crate::store::tests::share(limit, &crate::store::tests::pools()),
+            },
         },
         None,
         &crate::testing::RANDOMNESS,

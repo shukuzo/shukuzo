@@ -76,6 +76,7 @@ required-features = ["testing"]
 
 [dev-dependencies]
 shukuzo-core = { path = "../core", features = ["testing"] }
+shukuzo-executor = { workspace = true, features = ["testing"] }
 crc = { workspace = true }
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true

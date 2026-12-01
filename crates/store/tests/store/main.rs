@@ -33,7 +33,7 @@ use sp_storage::StateVersion;
 use crate::support::chain::chain;
 use crate::support::executor;
 
-pub(crate) const OPEN_FILES: u32 = 1024;
+pub(crate) const OPEN_FILES: NonZeroU32 = NonZeroU32::new(1024).unwrap();
 
 /// The caller-drawn values of every store these tests create.
 pub(crate) const RANDOMNESS: shukuzo_store::Randomness =
@@ -91,6 +91,12 @@ fn blocks_per_file_is_recorded_and_refused_before_recovery() {
             "{error:?}"
         );
         assert_eq!(error.kind(), ErrorKind::Request);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "store keeps files of {stored} blocks; omit --blocks-per-file or give --blocks-per-file {stored}"
+            )
+        );
         assert_eq!(fs::read(&pending).unwrap(), b"keep");
         let store = open_chain(&path, configured(stored)).unwrap();
         assert_eq!(store.chain().blocks_per_file(), stored);
@@ -272,9 +278,9 @@ fn a_store_from_an_older_build_names_its_directory_and_how_to_start_again() {
 fn store_requires_exclusive_ownership() {
     let root = shukuzo_test_utils::directory::scratch();
     let store = open(root.path()).unwrap();
-    assert!(
-        matches!(open(root.path()), Err(error) if error.kind() == ErrorKind::Request && matches!(error, StoreError::StoreBusy))
-    );
+    let Err(error) = open(root.path()) else { panic!("a second open shared the store") };
+    assert!(error.kind() == ErrorKind::Request && matches!(error, StoreError::StoreBusy));
+    assert_eq!(error.to_string(), "another Shukuzo process has this store open");
     drop(store);
     drop(open(root.path()).unwrap());
 }

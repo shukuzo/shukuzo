@@ -2,7 +2,7 @@ use crate::queue;
 use crate::sync::{aura, aura_input, babe, child, close, incoming, justify, open};
 use parity_scale_codec::Encode as _;
 use redb::ReadableTable as _;
-use sc_client_api::backend::Backend as _;
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
 use sc_client_api::{HeaderBackend as _, ProofProvider as _};
 use sc_consensus::BlockImportError;
 use sc_network_sync::service::network::NetworkServiceProvider;
@@ -18,6 +18,57 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 use std::sync::Arc;
+
+/// A block whose state holds code needing a host function this binary lacks does not enter the
+/// store: its import fails as the node's own error, which costs its peer nothing, the best block
+/// stays its parent, and the store keeps the refusal for the status line, naming the first block
+/// the code runs and the function. A finality proof for the block leaves the node running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_setting_code_this_binary_cannot_prepare_is_refused_without_a_peer_report() {
+    let missing = wat::parse_str(
+        r#"(module (import "env" "ext_probe_missing_version_1" (func)) (memory (export "memory") 2) (global (export "__heap_base") i32 (i32.const 1024)))"#,
+    )
+    .unwrap();
+    let (genesis, document) = aura_input(vec![(CODE.to_vec(), generated::before_babe(&missing))]);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (_, mut partial) = open(directory.path(), &document, &["--sync=full"]);
+    let peer = sc_network::PeerId::random();
+    let upgrade = child(
+        &genesis,
+        BlakeTwo256::trie_root(vec![(CODE.to_vec(), missing)], StateVersion::V1),
+        sp_consensus_aura::AURA_ENGINE_ID,
+        sp_consensus_babe::Slot::from(1).encode(),
+        Vec::new(),
+    );
+    let expected = "block #2 runs code that needs host function env:ext_probe_missing_version_1, \
+                    which this Shukuzo lacks; a newer Shukuzo runs it";
+    for attempt in 0..2 {
+        let result = queue::import(
+            &mut partial.task_manager,
+            &mut partial.parts.import_queue,
+            BlockOrigin::NetworkBroadcast,
+            incoming(&[(upgrade.clone(), None)])
+                .into_iter()
+                .map(|block| sc_consensus::IncomingBlock { origin: Some(peer), ..block })
+                .collect(),
+        )
+        .await;
+        assert!(
+            matches!(result.as_slice(),
+            [(Err(BlockImportError::Other(sp_consensus::Error::ClientImport(_))), hash)]
+                if *hash == upgrade.hash()),
+            "attempt {attempt}: {result:?}"
+        );
+        assert!(partial.parts.client.header(upgrade.hash()).unwrap().is_none());
+        assert_eq!(partial.parts.client.info().best_hash, genesis.hash());
+        let status = shukuzo_store::metrics::Status::capture(&partial.parts.backend);
+        assert_eq!(status.held.map(|hold| hold.to_string()).as_deref(), Some(expected));
+    }
+    let proof = justify(&upgrade, &generated::SEED, 0);
+    assert!(!crate::sync::authorities::justification(&mut partial, &upgrade, proof).await);
+    assert_eq!(partial.parts.client.info().finalized_hash, genesis.hash());
+    close(partial).await;
+}
 
 /// Before Subtensor's runtime authors BABE blocks it answers BABE's configuration with zero
 /// durations and no authorities. A peer's header naming BABE under that runtime, with an empty
@@ -267,6 +318,82 @@ async fn bad_starting_state_is_bad_response_and_rejects_peer() {
     drop((sync, strategy));
     close(good).await;
     close(bad).await;
+}
+
+/// A Shukuzo that cannot prepare the code its store's head runs, as an older one opening a newer
+/// one's store, ends the open with the statement the live hold makes, naming the block after the
+/// head. Under a best block whose header names BABE the open ends the same way, before any engine
+/// asks the runtime for BABE's configuration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_a_head_that_runs_code_this_binary_cannot_prepare_is_refused() {
+    let missing = wat::parse_str(
+        r#"(module (import "env" "ext_probe_missing_version_1" (func)) (memory (export "memory") 2) (global (export "__heap_base") i32 (i32.const 1024)))"#,
+    )
+    .unwrap();
+    for babe_head in [false, true] {
+        let (genesis, document) = aura_input(vec![(CODE.to_vec(), generated::code())]);
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (config, partial) = open(directory.path(), &document, &["--sync=full"]);
+        if babe_head {
+            let header = child(
+                &genesis,
+                genesis.state_root,
+                sp_consensus_babe::BABE_ENGINE_ID,
+                Vec::new(),
+                Vec::new(),
+            );
+            let store = &partial.parts.backend;
+            let mut operation = store.begin_operation().unwrap();
+            store.begin_state_operation(&mut operation, genesis.hash()).unwrap();
+            operation
+                .set_block_data(
+                    header.clone(),
+                    Some(Vec::new()),
+                    None,
+                    None,
+                    sc_client_api::backend::NewBlockState::Best,
+                )
+                .unwrap();
+            store.commit_operation(operation).unwrap();
+            assert_eq!(partial.parts.client.info().best_hash, header.hash());
+        }
+        assert_eq!(partial.parts.client.info().finalized_hash, genesis.hash());
+        let path = service::store_directory(&config.data_path);
+        close(partial).await;
+        // reason: the store a newer Shukuzo leaves when the chain's code needs a host function
+        // this one lacks: the head's `:code` row and its code identity name that code.
+        {
+            let database = redb::Database::open(path.join("state.redb")).unwrap();
+            let write = database.begin_write().unwrap();
+            let mut state =
+                write.open_table(redb::TableDefinition::<&[u8], FlatRow>::new("state")).unwrap();
+            let row = state.get(CODE).unwrap().unwrap().value().to_vec();
+            let replaced = [&row[..6], &missing[..]].concat();
+            let _ = state.insert(CODE, replaced.as_slice()).unwrap();
+            drop(state);
+            write.commit().unwrap();
+        }
+        {
+            let database = redb::Database::open(path.join("store.redb")).unwrap();
+            let write = database.begin_write().unwrap();
+            let mut identities = write
+                .open_table(redb::TableDefinition::<u32, Option<[u8; 32]>>::new("code/1"))
+                .unwrap();
+            let _ = identities.insert(0, Some(BlakeTwo256::hash(&missing).0)).unwrap();
+            drop(identities);
+            write.commit().unwrap();
+        }
+        let (config, command) =
+            crate::node::configuration(&document, directory.path(), &["--sync=full"], 32);
+        let Err(refused) = crate::node::store(&config, &command, &document, 1) else {
+            panic!("the open yielded a store whose head runs code this binary lacks")
+        };
+        let report = shukuzo_core::error::report(&*refused);
+        assert_eq!(
+            report,
+            "block #1 runs code that needs host function env:ext_probe_missing_version_1, which this Shukuzo lacks; a newer Shukuzo runs it"
+        );
+    }
 }
 
 /// The store's flat row as its bytes, so a test can alter a value the store committed.

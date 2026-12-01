@@ -8,7 +8,7 @@ use frame_metadata::RuntimeMetadataPrefixed;
 use parity_scale_codec::{Decode, Encode as _};
 use parking_lot::Mutex;
 use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition};
-use sc_executor::{RuntimeVersionOf as _, read_embedded_version};
+use sc_executor::read_embedded_version;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use scale_info::{PortableRegistry, TypeDefPrimitive};
 use schnellru::{ByLength, LruMap};
@@ -16,8 +16,8 @@ use serde_json::value::RawValue;
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_executor::Executor;
-use sp_core::OpaqueMetadata;
-use sp_core::traits::{CallContext, CodeExecutor as _, RuntimeCode, WrappedRuntimeCode};
+use sp_core::traits::{CallContext, RuntimeCode, WrappedRuntimeCode};
+use sp_core::{H256, OpaqueMetadata};
 use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
 
@@ -1009,6 +1009,28 @@ impl Cache {
         )?))
     }
 
+    /// Prepares the runtime `blob`, named `identity`, under `heap_pages`, as every call of it
+    /// prepares it, from the blob alone: no fact the store keeps of it is read. A state enters the
+    /// store only once its code is prepared, so the store holds no state whose code this binary
+    /// cannot prepare, and the runtime is ready for the calls at that state.
+    pub(crate) fn prepare(
+        &self,
+        identity: &H256,
+        blob: &[u8],
+        heap_pages: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let _ = version_of(
+            &self.executor,
+            &mut BasicExternalities::new_empty(),
+            &RuntimeCode {
+                code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(blob)),
+                hash: Vec::from(identity.0),
+                heap_pages,
+            },
+        )?;
+        Ok(())
+    }
+
     fn insert(&self, code: Code) -> Arc<Code> {
         let code = Arc::new(code);
         let mut codes = self.codes.lock();
@@ -1036,7 +1058,8 @@ pub(crate) fn overrides(
     let mut overrides = BTreeMap::new();
     for blob in blobs {
         let hash = crate::code::history::hash(&blob).0;
-        let version = executor.runtime_version(
+        let version = version_of(
+            executor,
             &mut BasicExternalities::new_empty(),
             &RuntimeCode {
                 code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(blob.as_slice())),
@@ -1113,7 +1136,8 @@ impl Code {
         drop(runtime_blob);
         let version = match embedded {
             Some(version) => version,
-            None => executor.runtime_version(
+            None => version_of(
+                executor,
                 &mut BasicExternalities::new_empty(),
                 &RuntimeCode {
                     code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(blob)),
@@ -1166,13 +1190,11 @@ impl Code {
     }
 
     pub(crate) fn validate_execution(&self, heap_pages: Option<u64>) -> Result<(), StoreError> {
-        let _ = self
-            .executor
-            .runtime_version(
-                &mut BasicExternalities::new_empty(),
-                &self.runtime_code(&WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
-            )
-            .map_err(|error| StoreError::CallRuntime(Box::new(error)))?;
+        let _ = version_of(
+            &self.executor,
+            &mut BasicExternalities::new_empty(),
+            &self.runtime_code(&WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
+        )?;
         Ok(())
     }
 
@@ -1318,15 +1340,14 @@ impl Code {
     /// The Offchain answer of this code's runtime to the canonical `call`.
     fn execute(&self, runtime_code: &RuntimeCode<'_>, call: Call) -> Result<Vec<u8>, StoreError> {
         self.executor
-            .call(
+            .execute_call(
                 &mut BasicExternalities::new_empty(),
                 runtime_code,
                 call.method(),
                 &call.input(),
                 CallContext::Offchain,
             )
-            .0
-            .map_err(|error| StoreError::from(sp_blockchain::Error::Execution(Box::new(error))))
+            .map_err(executed)
     }
 
     fn publish(&self, facts: &Prepared, preparation: Preparation<'_>) -> Result<(), StoreError> {
@@ -1535,18 +1556,57 @@ impl Code {
         input: &[u8],
     ) -> Result<Vec<u8>, StoreError> {
         let Instance { context, heap_pages } = *instance;
-        let bytes = self
-            .executor
-            .call(
-                ext,
-                &self.runtime_code(&WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
-                method,
-                input,
-                context,
-            )
-            .0?;
+        let bytes = call(
+            &self.executor,
+            ext,
+            &self.runtime_code(&WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
+            method,
+            input,
+            context,
+        )?;
 
         Ok(bytes)
+    }
+}
+
+/// `method` of the runtime `code` over `ext`, as every runtime call of the store runs: code this
+/// binary cannot prepare is refused as [`StoreError::Unpreparable`], the refusal the executor
+/// holds in place of its runtime.
+pub(crate) fn call(
+    executor: &Executor<HostFunctions>,
+    ext: &mut dyn sp_externalities::Externalities,
+    code: &RuntimeCode<'_>,
+    method: &str,
+    input: &[u8],
+    context: CallContext,
+) -> Result<Vec<u8>, StoreError> {
+    executor.execute_call(ext, code, method, input, context).map_err(refused)
+}
+
+/// The version of the runtime `code`, refused as [`call`] refuses.
+fn version_of(
+    executor: &Executor<HostFunctions>,
+    ext: &mut dyn sp_externalities::Externalities,
+    code: &RuntimeCode<'_>,
+) -> Result<RuntimeVersion, StoreError> {
+    executor.version(ext, code).map_err(refused)
+}
+
+/// `failure` as the store states it: code this binary cannot prepare as its own refusal.
+fn refused(failure: shukuzo_executor::Failure) -> StoreError {
+    match failure {
+        shukuzo_executor::Failure::Unpreparable(code) => StoreError::Unpreparable(code),
+        shukuzo_executor::Failure::Sdk(error) => StoreError::CallRuntime(error),
+    }
+}
+
+/// `failure` of a canonical call as the client states it, as the SDK's `state_call` answers it.
+fn executed(failure: shukuzo_executor::Failure) -> StoreError {
+    match failure {
+        shukuzo_executor::Failure::Sdk(error) => {
+            StoreError::from(sp_blockchain::Error::Execution(error))
+        }
+        unpreparable @ shukuzo_executor::Failure::Unpreparable(_) => refused(unpreparable),
     }
 }
 

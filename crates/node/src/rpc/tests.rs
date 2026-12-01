@@ -1735,12 +1735,12 @@ fn declaring(mut code: Vec<u8>, version: &sp_version::RuntimeVersion) -> Vec<u8>
     code
 }
 
-/// A block sets a code that declares its version in the embedded section but whose function
-/// does not validate, so no executor compiles it. The point read answers the version the code
-/// declares, as the runtime's own upgrade check reads it; the SDK's read, which compiles the code
-/// first, refuses there. This is the one way the two answers differ.
+/// A block sets code that declares its version in the embedded section. The point read and the
+/// served methods answer the version the code declares, as the runtime's own upgrade check reads
+/// it and as the SDK's read answers it. Code that declares a version but does not validate is
+/// refused by the commit of the block that sets it, so no state holds it.
 #[tokio::test]
-async fn runtime_version_answers_the_declared_version_where_the_sdk_cannot_compile() {
+async fn runtime_version_answers_the_declared_version() {
     let (_directory, store, client) = runtime_client();
     let version = sp_version::RuntimeVersion {
         spec_name: "declared".into(),
@@ -1748,8 +1748,38 @@ async fn runtime_version_answers_the_declared_version_where_the_sdk_cannot_compi
         spec_version: 7,
         ..Default::default()
     };
-    let code = declaring(
+    let parent = store.chain().genesis().clone();
+    let commit = |code: Vec<u8>| {
+        let (root, _) = client.state_at(parent.hash()).unwrap().storage_root(
+            core::iter::once((sp_core::storage::well_known_keys::CODE, Some(code.as_slice()))),
+            sp_storage::StateVersion::V1,
+        );
+        let header = shukuzo_test_support::history::child(&parent, root);
+        let mut operation = store.begin_operation().unwrap();
+        store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
+        operation
+            .update_storage(
+                vec![(sp_core::storage::well_known_keys::CODE.to_vec(), Some(code))],
+                Vec::new(),
+            )
+            .unwrap();
+        operation
+            .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
+            .unwrap();
+        store.commit_operation(operation).map(|()| header).map_err(Box::new)
+    };
+    let unvalidated = declaring(
         wat::parse_str(r#"(module (func (export "Core_version") (result i64) i32.add))"#).unwrap(),
+        &version,
+    );
+    let refused = commit(unvalidated).unwrap_err();
+    assert!(
+        matches!(&*refused, sp_blockchain::Error::Backend(message) if message.contains("no memory section found")),
+        "{refused}"
+    );
+    assert_eq!(client.info().best_hash, parent.hash());
+    let code = declaring(
+        shukuzo_test_support::runtime::module(&[("Core_version", version.encode())]),
         &version,
     );
     // reason: the version the runtime's own upgrade check reads from the code (`set_code`).
@@ -1759,24 +1789,7 @@ async fn runtime_version_answers_the_declared_version_where_the_sdk_cannot_compi
     .unwrap()
     .unwrap();
     assert_eq!(declared.spec_version, 7);
-    let parent = store.chain().genesis().clone();
-    let (root, _) = client.state_at(parent.hash()).unwrap().storage_root(
-        core::iter::once((sp_core::storage::well_known_keys::CODE, Some(code.as_slice()))),
-        sp_storage::StateVersion::V1,
-    );
-    let header = shukuzo_test_support::history::child(&parent, root);
-    let mut operation = store.begin_operation().unwrap();
-    store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
-    operation
-        .update_storage(
-            vec![(sp_core::storage::well_known_keys::CODE.to_vec(), Some(code))],
-            Vec::new(),
-        )
-        .unwrap();
-    operation
-        .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
-        .unwrap();
-    store.commit_operation(operation).unwrap();
+    let header = commit(code).unwrap();
     let entries = crate::rpc::point::entries(
         Arc::new(sc_rpc::chain::new_full(
             Arc::clone(&client),
@@ -1794,8 +1807,7 @@ async fn runtime_version_answers_the_declared_version_where_the_sdk_cannot_compi
         Arc::new(sp_core::testing::TaskExecutor::new()),
     )
     .0;
-    let refused = sdk.runtime_version(Some(header.hash())).unwrap_err();
-    assert!(refused.to_string().contains("Failed to get runtime version"), "{refused}");
+    assert_eq!(sdk.runtime_version(Some(header.hash())).unwrap(), declared);
 
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let module = crate::rpc::replaced(

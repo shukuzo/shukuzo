@@ -264,6 +264,8 @@ struct View<'warp> {
     warp: Option<&'warp Warping>,
     /// Whether the node syncs towards `target` or in a major sync.
     syncing: bool,
+    /// The store's hold on import, which the status line names as its reason.
+    held: Option<&'warp shukuzo_store::ImportHold>,
 }
 
 struct Informant {
@@ -287,8 +289,6 @@ struct Informant {
     warp_waiting: Option<(u32, sp_core::H256)>,
     /// Whether the warp waits for a peer that proves finality from the declared checkpoint.
     warp_unproven: bool,
-    /// The held blocks at the store's bound that the last line named.
-    held: Option<shukuzo_store::Unproven>,
 }
 
 impl Informant {
@@ -311,7 +311,6 @@ impl Informant {
             waiting: None,
             warp_waiting: None,
             warp_unproven: false,
-            held: None,
         }
     }
 
@@ -364,19 +363,25 @@ impl Informant {
             (None, false) => {}
         }
         let connected = !syncing && peers > 0;
-        let live = connected && warping.is_none() && waiting.is_none();
+        let hold = store.held.as_ref();
+        let held = waiting.is_some() || hold.is_some();
+        let live = connected && warping.is_none() && !held;
         if live && !self.was_live {
             event::Network::Live { best: info.best_number, finalized: info.finalized_number }
                 .emit();
         }
         self.was_live = live;
-        self.watch_stall(&status.at, info.best_number, peers, warping.as_ref(), addresses);
+        // reason: the status line names the store's hold at every interval.
+        if self.watch_stall(&status.at, info.best_number, warping.as_ref()) && hold.is_none() {
+            let (external, listen) = addresses();
+            let (last_peer_left, last_block_at) = (self.last_peer_left, self.last_block_at);
+            stalled(peers, last_peer_left, info.best_number, last_block_at, &external, &listen);
+        }
         self.waited(at, waiting, peers);
-        self.held(store.unproven.as_ref());
         self.counts(at, &counts);
         let backfill = self.backfill(at, store);
         self.sampled(at, info.best_number);
-        self.status(&View { target, warp, syncing }, info, peers, &sample, backfill);
+        self.status(&View { target, warp, syncing, held: hold }, info, peers, &sample, backfill);
         self.previous = Some(sample);
     }
 
@@ -429,16 +434,13 @@ impl Informant {
         }
     }
 
-    /// Notes the advance of the `best` block, and warns once that it has not advanced for
-    /// `STALL`, naming the `peers` connected.
+    /// Notes the advance of the `best` block. Whether it has now not advanced for `STALL`, once.
     fn watch_stall(
         &mut self,
         clock: &Moment,
         best: u32,
-        peers: usize,
         warping: Option<&(WarpStep, Option<Progress>)>,
-        addresses: impl FnOnce() -> (Vec<Multiaddr>, Vec<Multiaddr>),
-    ) {
+    ) -> bool {
         let Moment { instant: at, wall } = *clock;
         if self.previous.is_some_and(|previous| best > previous.best) {
             self.last_block_at = Some(wall);
@@ -446,15 +448,11 @@ impl Informant {
                 self.phase = Phase::Following { progress: at, stalled: false };
             }
         }
-        let stalls = if warping.is_some() {
+        if warping.is_some() {
             self.phase = Phase::Warping;
             false
         } else {
             self.follows(at)
-        };
-        if stalls {
-            let (external, listen) = addresses();
-            stalled(peers, self.last_peer_left, best, self.last_block_at, &external, &listen);
         }
     }
 
@@ -579,27 +577,6 @@ impl Informant {
         }
     }
 
-    /// The line naming the held blocks at the store's bound and what lets them be finalized,
-    /// once each time either changes.
-    fn held(&mut self, held: Option<&shukuzo_store::Unproven>) {
-        if self.held.as_ref() == held {
-            return;
-        }
-        self.held = held.copied();
-        let Some(held) = held else { return };
-        match held.awaiting {
-            shukuzo_store::Awaiting::Proof => event::Finality::Held {
-                first: held.finalized.1 + 1,
-                best: held.best,
-                limit: held.limit,
-            }
-            .emit(),
-            shukuzo_store::Awaiting::Declaration { block } => {
-                event::Finality::Undeclared { block }.emit();
-            }
-        }
-    }
-
     fn counts(&mut self, at: Instant, counts: &crate::backfill::Counts) {
         let changed = self.counts.is_none_or(|(_, previous)| previous != *counts);
         let due =
@@ -691,11 +668,14 @@ impl Informant {
         sample: &Sample,
         backfill: Option<u64>,
     ) {
-        let View { target, warp, syncing } = *view;
-        let reason = match (peers, self.waiting) {
-            (0, _) => Some(String::from("no connected sync peers")),
-            (_, Some((block, _))) => Some(format!("waiting for a peer serving block #{block}")),
-            (_, None) => None,
+        let View { target, warp, syncing, held } = *view;
+        let reason = match (held, peers, self.waiting) {
+            (Some(hold), _, _) => Some(format!("{hold}")),
+            (None, 0, _) => Some(String::from("no connected sync peers")),
+            (None, _, Some((block, _))) => {
+                Some(format!("waiting for a peer serving block #{block}"))
+            }
+            (None, _, None) => None,
         };
         if let Some((step, progress)) = warping(warp) {
             event::Status::Warp {

@@ -730,9 +730,11 @@ impl AuxStore for Store {
             .map(|(key, value)| (Vec::from(*key), Some(Vec::from(*value))))
             .chain(delete.into_iter().map(|key| (Vec::from(*key), None)))
             .collect();
-        Ok(self.write_held(&writes, None, |tree, head| {
-            tree.update(None, Finality::None, None, head.as_ref().map(|(_, hash)| hash))
-        })?)
+        Ok(self
+            .write_held(&writes, None, |tree, head| {
+                tree.update(None, Finality::None, None, head.as_ref().map(|(_, hash)| hash))
+            })
+            .map_err(|error| self.core.failed(error))?)
     }
 
     // claim(accessor-prefix): `AuxStore` declares the method as `get_aux`.

@@ -158,7 +158,7 @@ pub(crate) fn inputs_at(
             pools: generated::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: generated::CACHE_BYTES,
-                open_files: 1024,
+                open_files: crate::OPEN_FILES,
             },
         },
         None,
@@ -193,7 +193,7 @@ pub(crate) fn bootstrapped_with(inputs: &Inputs, pruning: Pruning) -> Held {
             pools: generated::pools(),
             budgets: shukuzo_store::Budgets {
                 cache_bytes: generated::CACHE_BYTES,
-                open_files: 1024,
+                open_files: crate::OPEN_FILES,
             },
         },
         None,

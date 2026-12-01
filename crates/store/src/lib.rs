@@ -48,7 +48,7 @@
 //!             closing: pool(),
 //!             sync: shukuzo_store::sync::issue,
 //!         },
-//!         budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20, open_files: 64 },
+//!         budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20, open_files: core::num::NonZeroU32::new(64).unwrap() },
 //!         hasher: shukuzo_store::SeedableRandomState::fixed(),
 //!     },
 //!     None,
@@ -143,8 +143,9 @@ pub use crate::state::{BlockTrie, FlatBacking, FlatStorage, RowSource, Rows};
 pub use crate::store::gap::{Ancestry, Settlement, Window};
 pub use crate::store::{
     Accepted, Admission, Awaiting, BACKLOG_BLOCKS, BlockImportOperation, BlockTimeOrder,
-    BlockTimes, Budgets, Candidate, Cause, Changed, Closed, End, Holding, Limit, Pools, Randomness,
-    ReadView, Resources, Row, SEGMENT_BLOCKS, Staged, Store, Unproven,
+    BlockTimes, Budgets, Candidate, Cause, Changed, Closed, End, Holding, ImportHold, Limit,
+    Opening, Pools, Randomness, ReadView, Resources, Row, SEGMENT_BLOCKS, Settling, Staged, Store,
+    Unproven, Unsupported, Work,
 };
 pub use crate::unfinalized::{Parents, UNFINALIZED_BLOCKS, Unfinalized};
 pub use foldhash::quality::SeedableRandomState;

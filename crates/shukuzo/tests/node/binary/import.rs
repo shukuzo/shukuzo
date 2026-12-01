@@ -145,6 +145,7 @@ fn reimport_preserves_pruning() {
     let refused = import(&["--state-pruning", "all"]);
     assert!(!refused.status.success());
     let stderr = String::from_utf8(refused.stderr).unwrap();
-    assert_eq!(stderr.matches("store keeps another pruning mode").count(), 1, "{stderr}");
+    let refusal = "store keeps the states of the last 16 blocks; omit --state-pruning or give it a number of blocks";
+    assert_eq!(stderr.matches(refusal).count(), 1, "{stderr}");
     assert_eq!(setup::files(&source), before);
 }

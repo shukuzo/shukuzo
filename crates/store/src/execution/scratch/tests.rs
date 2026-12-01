@@ -284,9 +284,6 @@ fn scratch_open_refuses_damage_on_second_start() {
                     matches!(error, crate::StoreError::MalformedScratch),
                     "{damage}: {error:?}"
                 );
-                let report = shukuzo_core::error::report(&error);
-                assert!(report.contains("remove the scratch directory"), "{report}");
-                assert!(report.contains("the execution reseeds"), "{report}");
             }
         }
         assert!(directory.join("state.redb").exists());
@@ -310,7 +307,7 @@ fn checked_scratch_below_a_new_floor_is_retired() {
     prepare_crash_head(&store);
     assert_eq!(store.window().start, 3);
     drop(backend);
-    assert!(saved.restore().unwrap().is_none());
+    assert!(matches!(saved.restore().unwrap(), crate::execution::Restored::Obsolete));
     assert!(!path.exists());
 }
 
@@ -336,6 +333,36 @@ fn duplicate_scratch_ends_are_refused() {
         "{error:?}"
     );
     assert!(source.exists() && duplicate.exists());
+}
+
+/// A checkpoint whose database fails its check when the execution restores it is discarded
+/// under the retirement rename, leaving no copy, so the execution starts it again.
+#[test]
+fn damaged_checkpoint_is_discarded_at_restore() {
+    let (_directory, store, backend) = crate::execution::tests::starting();
+    let state = backend.blockchain.execution.read();
+    let scratch = Scratch::seed(&store, &state, 1 << 20).unwrap().0;
+    let path = scratch.directory().to_owned();
+    drop(state);
+    drop((scratch, backend));
+    let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored.pop().unwrap();
+    let database = path.join("state.redb");
+    let length = usize::try_from(fs::metadata(&database).unwrap().len()).unwrap();
+    fs::write(&database, vec![0; length]).unwrap();
+    let crate::execution::Restored::Discarded(discarded) = saved.restore().unwrap() else {
+        panic!("a damaged checkpoint restored")
+    };
+    assert_eq!(discarded.path, path);
+    assert!(!path.exists());
+    let root = path.parent().unwrap();
+    assert_eq!(
+        fs::read_dir(root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_dir())
+            .count(),
+        0
+    );
 }
 
 /// An interrupted recursive deletion is swept only after retirement's atomic rename.
@@ -401,12 +428,24 @@ fn retired_scratch_cleanup_restarts_without_an_operator() {
         if partial {
             fs::remove_file(retired.join("state.redb")).unwrap();
         }
-        assert!(crate::execution::Backend::stored(&store, 1 << 20).unwrap().is_empty());
+        assert!(crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored.is_empty());
         assert!(!retired.exists());
         fs::create_dir(&path).unwrap();
-        let error = crate::execution::Backend::stored(&store, 1 << 20).unwrap_err();
-        assert_eq!(error.kind(), crate::ErrorKind::Backend);
-        assert!(path.exists(), "an unmarked damaged scratch must stay for the operator");
+        let directory = &store.core().directory;
+        let roots = crate::store::Roots::Opening;
+        crate::execution::admit_directory(directory, roots).unwrap();
+        let error = crate::execution::check_directory(directory, roots).unwrap_err();
+        assert!(
+            matches!(&error, crate::StoreError::ExecutionEntry { path: refused, cause: _ } if *refused == path.join("state.redb")),
+            "{error:?}"
+        );
+        let kept = crate::execution::Backend::stored(&store, 1 << 20).unwrap();
+        assert!(kept.stored.is_empty());
+        let [discarded] = kept.discarded.as_slice() else { panic!("{:?}", kept.discarded) };
+        assert_eq!(discarded.path, path);
+        assert_eq!(discarded.cause.kind(), crate::ErrorKind::Backend);
+        assert!(!path.exists(), "a damaged checkpoint is discarded without an operator");
+        assert!(!retired.exists());
     }
 }
 
@@ -426,9 +465,9 @@ fn continued_scratch_checkpoints_only_recorded_changes() {
     run.checkpoint().unwrap();
     assert_eq!(backend.scratch.lock().as_ref().unwrap().commits.load(Ordering::Relaxed), 2);
     drop((run, backend));
-    let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().pop().unwrap();
+    let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored.pop().unwrap();
     assert_eq!(saved.number(), 3);
-    let backend = saved.restore().unwrap().unwrap();
+    let backend = saved.restore().unwrap().backend().unwrap();
     assert_eq!(backend.state_at_current().storage(b"crash").unwrap(), Some(vec![3; 64]));
 }
 
@@ -439,22 +478,22 @@ fn checkpoint_preserves_execution_metadata() {
     backend.record_metadata(seed.0.clone(), Some(seed.1.clone()));
     let run = crate::execution::Run::new(Arc::clone(&backend), 1 << 20).unwrap();
     drop((run, backend));
-    let mut stored = crate::execution::Backend::stored(&store, 1 << 20).unwrap();
+    let mut stored = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored;
     assert_eq!(stored.len(), 1);
     let saved = stored.pop().unwrap();
     assert_eq!(saved.metadata(), &(Some(seed.0), Some(seed.1)));
-    let backend = saved.restore().unwrap().unwrap();
+    let backend = saved.restore().unwrap().backend().unwrap();
     let resumed = crate::execution::Run::new(Arc::clone(&backend), 1 << 20).unwrap();
     let metadata = (vec![6, 7], vec![8, 9, 10]);
     backend.record_metadata(metadata.0.clone(), Some(metadata.1.clone()));
     resumed.checkpoint().unwrap();
     drop((resumed, backend));
-    let mut stored = crate::execution::Backend::stored(&store, 1 << 20).unwrap();
+    let mut stored = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored;
     assert_eq!(stored.len(), 1);
     let saved = stored.pop().unwrap();
     let metadata = (Some(metadata.0), Some(metadata.1));
     assert_eq!(saved.metadata(), &metadata);
-    let restored = saved.restore().unwrap().unwrap();
+    let restored = saved.restore().unwrap().backend().unwrap();
     assert_eq!(restored.metadata(), metadata);
 }
 
@@ -725,9 +764,9 @@ fn checkpoint_writes_only_net_node_changes() {
     }
     let expected = live(&backend);
     drop((run, backend));
-    let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().pop().unwrap();
+    let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored.pop().unwrap();
     assert_eq!(saved.number(), 7);
-    let backend = saved.restore().unwrap().unwrap();
+    let backend = saved.restore().unwrap().backend().unwrap();
     assert_eq!(live(&backend), expected);
     assert_eq!(rows(&backend), expected);
     let state = backend.state_at_current();
@@ -751,9 +790,9 @@ fn checkpointed(
     run.record_history().unwrap();
     run.checkpoint().unwrap();
     drop((run, backend));
-    let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().pop().unwrap();
+    let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored.pop().unwrap();
     assert_eq!(saved.number(), last);
-    (directory, saved.restore().unwrap().unwrap())
+    (directory, saved.restore().unwrap().backend().unwrap())
 }
 
 /// A removal of an absent key that takes the hashed value of a longer key (trie-db 0.30's
@@ -1107,7 +1146,8 @@ fn scratch_restart_reexecutes_only_the_unfinished_range() {
         assert!(ready.is_ok(), "child did not reach {point}: {ready:?}");
         let (store, unused) = crate::execution::tests::starting_at(directory.path());
         drop(unused);
-        let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().pop().unwrap();
+        let saved =
+            crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored.pop().unwrap();
         let at = saved.number();
         assert_eq!(at, if point == "scratch" { 3 } else { 0 });
         let spill = saved.directory().join("spill");
@@ -1135,7 +1175,7 @@ fn scratch_restart_reexecutes_only_the_unfinished_range() {
             }
         }
         assert!(!spill.join("unfinished").exists());
-        let backend = saved.restore().unwrap().unwrap();
+        let backend = saved.restore().unwrap().backend().unwrap();
         assert!(!spill.exists(), "{point}: restore left {directories:?}, {files:?}");
         assert!(!backend.scratch_directory().unwrap().join("spill/unfinished").exists());
         let mut run = crate::execution::Run::new(Arc::clone(&backend), 1 << 20).unwrap();
@@ -1255,6 +1295,7 @@ fn execution_refuses_a_changed_scratch_input_before_recording() {
             .unwrap()
             .restore()
             .unwrap()
+            .backend()
             .unwrap();
         let mut run = crate::execution::Run::new(Arc::clone(&restored), 1 << 20).unwrap();
         let before = crate::store::tests::finalization::snapshot(&store);
@@ -1476,10 +1517,10 @@ fn seed_publication_recovers_at_its_synchronization_boundaries() {
         let path = if published { accepted.clone() } else { root.join(format!("seed-{cut}")) };
         fs::create_dir(&path).unwrap();
         fs::write(path.join("state.redb"), bytes).unwrap();
-        let mut recovered = crate::execution::Backend::stored(&store, 1 << 20).unwrap();
+        let mut recovered = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored;
         if published {
             assert_eq!(recovered.len(), 1);
-            let restored = recovered.pop().unwrap().restore().unwrap().unwrap();
+            let restored = recovered.pop().unwrap().restore().unwrap().backend().unwrap();
             assert_eq!(restored.blockchain.execution.read().root, expected);
             assert_eq!(restored.blockchain.execution.read().number, store.chain().genesis().number);
             drop(restored);
@@ -1545,7 +1586,7 @@ fn refuse_future_checkpoint(recovery_required: bool) {
     } else {
         crate::store::Roots::Opening
     };
-    let error = crate::execution::check_directory(&store.core().directory, roots).unwrap_err();
+    let error = crate::execution::admit_directory(&store.core().directory, roots).unwrap_err();
     let crate::StoreError::ExecutionEntry { path: refused, cause } = error else {
         panic!("{error}");
     };
@@ -1557,10 +1598,10 @@ fn refuse_future_checkpoint(recovery_required: bool) {
         assert_eq!(fs::read(path).unwrap(), bytes, "{}", path.display());
     }
     fs::remove_dir_all(foreign.parent().unwrap()).unwrap();
-    let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().pop().unwrap();
+    let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored.pop().unwrap();
     let end = saved.number();
     assert_eq!(end, 0);
-    let restored = saved.restore().unwrap().unwrap();
+    let restored = saved.restore().unwrap().backend().unwrap();
     assert_eq!(restored.blockchain.execution.read().number, end);
     assert!(!spill.exists());
     assert!(!disposable.exists());

@@ -684,7 +684,7 @@ fn a_refused_pruning_change_writes_no_executor_cache() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains("store keeps another pruning mode"), "{stderr}");
+    assert!(stderr.contains("omit --state-pruning or give it a number of blocks"), "{stderr}");
     assert!(!executor.exists(), "{stderr}");
 }
 
@@ -1605,6 +1605,50 @@ fn check_store_refuses_a_dirty_foreign_execution_checkpoint_without_writing() {
     execution_format_refusal(ForeignExecution::Checkpoint, true);
 }
 
+/// A damaged execution checkpoint is derived state the node discards: `check-store` reports it
+/// with its path and changes nothing, and the node warns that it discards it, with its path and
+/// cause, and removes it. Standard error is no terminal here, so the warning is the logfmt line.
+#[test]
+fn a_damaged_checkpoint_is_reported_by_check_store_and_discarded_with_a_warning() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let document = spec::small(&[spec::small_genesis()]);
+    let chain = directory.path().join("chain.json");
+    fs::write(&chain, &document).unwrap();
+    let base = directory.path().join("base");
+    let path = store_directory(&base, &document);
+    let store = setup::store(&path, &document, 32);
+    let closed = store.closed();
+    drop(store);
+    assert!(closed.wait(wait::START));
+    let accepted = path.join("executions").join("0-1");
+    fs::create_dir_all(&accepted).unwrap();
+    let database = accepted.join("state.redb");
+    fs::write(&database, b"").unwrap();
+
+    let mut check = command(&["check-store"]);
+    let _ = check.args(["--chain", chain.to_str().unwrap(), "--base-path", base.to_str().unwrap()]);
+    let output = collected(&mut check, None, wait::START);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains(database.to_str().unwrap()), "{stderr}");
+    assert!(database.exists(), "check-store changes nothing");
+
+    let (running, lines) = node(&chain, &base);
+    let deadline = wait::Deadline::new(wait::START);
+    let mut seen = Vec::new();
+    let warning = loop {
+        let line = line(&lines, &deadline, "the damaged checkpoint's warning", &seen);
+        if line.contains(" WARN  Checkpoint discarded=") {
+            break line;
+        }
+        seen.push(line);
+    };
+    assert!(warning.contains(&format!("discarded={}", accepted.display())), "{warning}");
+    assert!(warning.contains("cause=\"database file is empty\""), "{warning}");
+    let _ = running.stop("-INT", wait::START);
+    assert!(!accepted.exists(), "the node removes the checkpoint it discards");
+}
+
 #[cfg(unix)]
 #[test]
 fn admission_refuses_links_in_execution_paths() {
@@ -1680,9 +1724,41 @@ fn check_store_command_checks_pages_offline() {
     let store = setup::store(&path, &document, 32);
     let locked = collected(&mut command(&args), None, wait::START);
     assert!(!locked.status.success());
-    assert!(String::from_utf8_lossy(&locked.stderr).contains("already open"));
+    let stderr = String::from_utf8_lossy(&locked.stderr);
+    assert!(stderr.contains("another Shukuzo process has this store open"), "{stderr}");
+    assert!(!stderr.contains("--connect"), "{stderr}");
     drop(store);
     assert_eq!(run(&args).stdout, b"Store integrity: ok\n");
+}
+
+/// A query of a store another process holds names the Flight SQL connection; the node's own
+/// refusal of the same store names no command option.
+#[test]
+fn query_of_a_held_store_names_its_connection() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let document = spec::small(&[spec::small_genesis()]);
+    let chain = directory.path().join("chain.json");
+    fs::write(&chain, &document).unwrap();
+    let base = directory.path().join("base");
+    let store = setup::store(&store_directory(&base, &document), &document, 32);
+    let args = [
+        "query",
+        "--chain",
+        chain.to_str().unwrap(),
+        "--base-path",
+        base.to_str().unwrap(),
+        "SELECT 1",
+    ];
+    let held = collected(&mut command(&args), None, wait::START);
+    drop(store);
+    assert!(!held.status.success());
+    let stderr = String::from_utf8_lossy(&held.stderr);
+    assert!(
+        stderr.contains(
+            "another Shukuzo process has this store open; to query it, connect to its Flight SQL endpoint with --connect"
+        ),
+        "{stderr}"
+    );
 }
 
 #[test]

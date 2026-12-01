@@ -126,6 +126,60 @@ impl fmt::Display for Opening<'_> {
     }
 }
 
+/// The long steps of the store's open, each stated as it begins.
+#[derive(Debug)]
+pub enum Settling {
+    Recovering,
+    Finishing { from: u32, to: u32 },
+    Validating,
+}
+
+impl Settling {
+    /// Announces a step of the store's open as it begins.
+    pub fn announce(settling: shukuzo_store::Settling) {
+        match settling {
+            shukuzo_store::Settling::Recovering => Self::Recovering,
+            shukuzo_store::Settling::Closing(range) => {
+                Self::Finishing { from: *range.start(), to: *range.end() }
+            }
+            shukuzo_store::Settling::Validating => Self::Validating,
+        }
+        .emit();
+    }
+
+    /// Sends the event's machine fields through tracing; the private operator field lets the
+    /// terminal render the borrowed value without reconstructing it from field names.
+    pub fn emit(&self) {
+        match self {
+            Self::Recovering => {
+                emit!("shukuzo.operator", self, Level::INFO, "shukuzo::store", "Recovering")
+            }
+            Self::Finishing { from, to } => emit!(
+                "shukuzo.operator",
+                self,
+                Level::INFO,
+                "shukuzo::store",
+                "Finishing",
+                from = *from,
+                to = *to
+            ),
+            Self::Validating => {
+                emit!("shukuzo.operator", self, Level::INFO, "shukuzo::store", "Validating")
+            }
+        }
+    }
+}
+
+impl fmt::Display for Settling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Recovering => f.write_str("the store as the last run left it"),
+            Self::Finishing { from, to } => f.write_str(&range("closing range ", *from, *to)),
+            Self::Validating => f.write_str("executed ranges"),
+        }
+    }
+}
+
 /// The addresses the node serves.
 #[derive(Debug)]
 pub enum Serving<'text> {
@@ -601,14 +655,9 @@ impl fmt::Display for Backfill {
     }
 }
 
-/// The held blocks at the store's bound and their finality.
+/// The finality of a held block.
 #[derive(Debug)]
 pub enum Finality {
-    /// Blocks `first` through `best` are held at the store's `limit` until a peer proves a
-    /// descendant final.
-    Held { first: u32, best: u32, limit: shukuzo_store::Limit },
-    /// A forced authority change at `block` lies before the newest proof a peer gave.
-    Undeclared { block: u32 },
     /// Held block `block` was finalized on the proof of its descendant `target`.
     Proven { block: u32, target: u32 },
 }
@@ -618,23 +667,6 @@ impl Finality {
     /// terminal render the borrowed value without reconstructing it from field names.
     pub fn emit(&self) {
         match self {
-            Self::Held { first, best, limit: _ } => emit!(
-                "shukuzo.operator",
-                self,
-                Level::INFO,
-                "shukuzo::sync",
-                "Finality",
-                held = *first,
-                best = *best
-            ),
-            Self::Undeclared { block } => emit!(
-                "shukuzo.operator",
-                self,
-                Level::WARN,
-                "shukuzo::sync",
-                "Finality",
-                undeclared = *block
-            ),
             Self::Proven { block, target } => emit!(
                 "shukuzo.operator",
                 self,
@@ -649,18 +681,6 @@ impl Finality {
 
     fn line(&self) -> String {
         match self {
-            Self::Held { first, best, limit } => joined(vec![
-                Some(format!("holds {}", range("", *first, *best))),
-                Some(String::from(match limit {
-                    shukuzo_store::Limit::Blocks => "at its block limit",
-                    shukuzo_store::Limit::IndexNodes => "at its index-node limit",
-                })),
-                Some(String::from("waits for a proven descendant")),
-            ]),
-            Self::Undeclared { block: number } => format!(
-                "{} forces a GRANDPA authority change, which this Shukuzo lacks; a newer Shukuzo declares it",
-                block(*number)
-            ),
             Self::Proven { block: number, target } => {
                 format!("{} finalized on the proof of {}", block(*number), block(*target))
             }
@@ -999,6 +1019,11 @@ pub enum Warning<'text> {
         error: &'text (dyn core::error::Error + 'static),
         recommended: u64,
     },
+    /// An execution checkpoint failed a check and was discarded; its blocks execute again.
+    Discarded {
+        path: &'text str,
+        cause: &'text (dyn core::error::Error + 'static),
+    },
 }
 
 impl Warning<'_> {
@@ -1046,6 +1071,15 @@ impl Warning<'_> {
                 error = *error,
                 recommended = *recommended
             ),
+            Self::Discarded { path, cause } => emit!(
+                "shukuzo.operator",
+                self,
+                Level::WARN,
+                "shukuzo::sync",
+                "Checkpoint",
+                discarded = *path,
+                cause = *cause
+            ),
         }
     }
 
@@ -1092,6 +1126,11 @@ impl Warning<'_> {
             Self::DescriptorError { error, recommended } => joined(vec![
                 Some(format!("open-file limit below the recommended {}", grouped(recommended))),
                 Some(printable(&shukuzo_core::error::report(*error))),
+            ]),
+            Self::Discarded { path, cause } => joined(vec![
+                Some(format!("execution checkpoint {} discarded", printable(path))),
+                Some(printable(&shukuzo_core::error::report(*cause))),
+                Some(String::from("its blocks execute again")),
             ]),
         }
     }

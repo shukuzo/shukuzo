@@ -1434,3 +1434,14 @@ fn stale_gap_rows_are_not_recorded() {
         }
     }
 }
+
+/// An appended proof ends the store's progress with its failed commit, as a block commit does.
+#[test]
+fn failed_proof_commit_ends_store_progress_with_its_error() {
+    let (_directory, store, _, _, headers, proof) = finalized_rows();
+    let (store, io, _, _) = crate::store::tests::with_backend(store);
+    crate::store::tests::refuse_writes(&io);
+    let error =
+        store.append_justification(headers[0].hash(), (GRANDPA_ENGINE_ID, proof)).unwrap_err();
+    crate::store::tests::ended_with(&store, &error);
+}

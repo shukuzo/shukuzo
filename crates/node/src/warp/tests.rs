@@ -720,6 +720,102 @@ async fn one_peer_advances_best_after_two_unapplied_block_responses() {
     .await;
 }
 
+/// `parent`'s child as the best block with `code` as its code, unexecuted, and the operation that
+/// commits it.
+fn code_operation(
+    store: &shukuzo_store::Store,
+    parent: &shukuzo_core::block::Header,
+    code: &[u8],
+) -> (shukuzo_core::block::Header, shukuzo_store::BlockImportOperation) {
+    let key = sp_storage::well_known_keys::CODE;
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, parent.hash()).unwrap();
+    let (root, transaction) = operation
+        .state()
+        .unwrap()
+        .unwrap()
+        .storage_root([(key, Some(code))].into_iter(), StateVersion::V1);
+    let header = shukuzo_test_support::history::child(parent, root);
+    operation.update_db_storage(transaction).unwrap();
+    operation.update_storage(vec![(key.to_vec(), Some(code.to_vec()))], Vec::new()).unwrap();
+    operation
+        .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
+        .unwrap();
+    (header, operation)
+}
+
+/// A block whose state holds code this binary cannot prepare does not enter the store, which
+/// holds import for it; from then on every forward send chain sync starts waits at the park
+/// before it reaches its peer, and chain sync keeps its peers and reports none of them.
+#[tokio::test]
+async fn code_this_binary_cannot_prepare_holds_requests_without_a_peer_report() {
+    let (_directory, store, _) = starting();
+    let genesis = store.chain().genesis().clone();
+    let missing = wat::parse_str(
+        r#"(module (import "env" "ext_probe_missing_version_1" (func)) (memory (export "memory") 2) (global (export "__heap_base") i32 (i32.const 1024)))"#,
+    )
+    .unwrap();
+    let (upgrade, operation) = code_operation(&store, &genesis, &missing);
+    let client = Arc::new(Warped {
+        genesis: genesis.hash(),
+        target: genesis.clone(),
+        imported: AtomicBool::new(true),
+    });
+    let responses = BlockResponses::new(&client);
+    let mut strategy = bounded_full_strategy(&client, &responses, &store, 8);
+    strategy.update_chain_info(&genesis.hash(), genesis.number);
+    let handle = NetworkServiceProvider::new().handle();
+    let (peer, other) = (PeerId::random(), PeerId::random());
+    let mut headers = vec![upgrade.clone()];
+    for _ in 0..4 {
+        let parent = headers.last().unwrap();
+        headers.push(shukuzo_test_support::history::child(parent, parent.state_root));
+    }
+    let announced = headers.last().unwrap().clone();
+    strategy.add_peer(peer, announced.hash(), announced.number);
+    let _ = one_block_request(strategy.actions(&handle).unwrap());
+
+    assert!(store.holding().watch().borrow().is_none());
+    let refused = store.commit_operation(operation).unwrap_err();
+    assert!(store.header(upgrade.hash()).unwrap().is_none());
+    assert_eq!(store.info().best_hash, genesis.hash());
+    let Some(shukuzo_store::ImportHold::Code(held)) = store.holding().watch().borrow().clone()
+    else {
+        panic!("the refusal holds import")
+    };
+    assert_eq!(held.block, 2);
+    assert_eq!(held.code.imports(), ["env:ext_probe_missing_version_1"]);
+    strategy.on_blocks_processed(
+        1,
+        1,
+        vec![(
+            Err(sc_consensus::BlockImportError::Other(sp_consensus::Error::ClientImport(format!(
+                "{refused}"
+            )))),
+            upgrade.hash(),
+        )],
+    );
+    let later = shukuzo_test_support::history::child(&announced, announced.state_root);
+    let _ = strategy.on_validated_block_announce(true, peer, &best(&later));
+    strategy.add_peer(other, later.hash(), later.number);
+    let requested = responses.requested.lock().len();
+    let mut parked = 0;
+    for _ in 0..3 {
+        for action in strategy.actions(&handle).unwrap() {
+            assert!(!matches!(action, SyncingAction::DropPeer(_)), "{action:?}");
+            if let SyncingAction::StartRequest { request, .. } = action {
+                assert!(request.now_or_never().is_none(), "a forward send waits while held");
+                parked += 1;
+            }
+        }
+    }
+    assert!(parked > 0, "chain sync starts its sends");
+    assert_eq!(responses.requested.lock().len(), requested, "no send reaches a peer");
+    assert_eq!(strategy.num_peers(), 2);
+    assert_eq!(strategy.status().num_peers, 2);
+    assert_eq!(strategy.reputation_disconnects().borrow().0, 0);
+}
+
 fn reopen_sync_store(
     path: &std::path::Path,
     chain: Arc<shukuzo_store::chain::Chain>,

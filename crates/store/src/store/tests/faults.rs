@@ -560,7 +560,7 @@ fn forward_completion_names_nothing_for_a_refused_request() {
     let before = crate::store::tests::tree(&root);
     let mismatched = Pruning { states: None, blocks: Some(NonZeroU32::new(8).unwrap()) };
     let refused = creating(&recovery, &root, mismatched, &crate::testing::RANDOMNESS).map(drop);
-    assert!(matches!(refused, Err(StoreError::PruningMismatch)), "{refused:?}");
+    assert!(matches!(refused, Err(StoreError::PruningMismatch { stored: _ })), "{refused:?}");
     assert!(crate::store::tests::tree(&root) == before, "the refused open changed the directory");
     let existing = Store::open_existing(
         &root,

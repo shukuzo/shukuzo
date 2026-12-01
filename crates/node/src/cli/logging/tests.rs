@@ -269,6 +269,9 @@ fn interrupt() {
 fn restart() {
     event::Opening::Shukuzo { version: "0.1.0", chain: "Bittensor finney" }.emit();
     event::Opening::Genesis { hash: GENESIS }.emit();
+    event::Settling::announce(shukuzo_store::Settling::Recovering);
+    event::Settling::announce(shukuzo_store::Settling::Closing(9_272_608..=9_280_799));
+    event::Settling::announce(shukuzo_store::Settling::Validating);
     event::Opening::Data {
         path: STORE,
         bytes: GIB * 14 / 10,
@@ -382,11 +385,30 @@ fn every_screen_renders_as_designed() {
             "{time}     Warning  open-file limit below the recommended 10,000  setrlimit refused"
         ])
     );
+    let discarded = || {
+        let cause = std::io::Error::other("database file is empty");
+        event::Warning::Discarded { path: "/data/store/executions/0", cause: &cause }.emit();
+    };
+    assert_eq!(
+        capture(terminal(), discarded),
+        lines(&[
+            "{time}     Warning  execution checkpoint /data/store/executions/0 discarded  database file is empty  its blocks execute again"
+        ])
+    );
+    assert_eq!(
+        capture(Mode::Logfmt, discarded),
+        lines(&[
+            "2026-10-15T10:31:12.418Z WARN  Checkpoint discarded=/data/store/executions/0 cause=\"database file is empty\""
+        ])
+    );
     assert_eq!(
         capture(terminal(), restart),
         lines(&[
             "{time}     Shukuzo  0.1.0  Bittensor finney",
             &format!("{{time}}     Genesis  {GENESIS}"),
+            "{time}  Recovering  the store as the last run left it",
+            "{time}   Finishing  closing range #9,272,608 to #9,280,799",
+            "{time}  Validating  executed ranges",
             &format!(
                 "{{time}}        Data  {STORE}  1.4 GiB  best #9,285,610  finalized #9,285,608"
             ),

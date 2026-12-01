@@ -558,7 +558,7 @@ fn operating_running_store_remedy_parses() {
     let document = include_str!("../../../../docs/OPERATING.md");
     let row = document
         .lines()
-        .find(|line| line.starts_with("| `query`, `shell`, `prove` or `check-store` while"))
+        .find(|line| line.starts_with("| `query` or `shell` while the node runs"))
         .unwrap();
     let remedy = row.split('|').nth(3).unwrap();
     assert!(remedy.contains("(QUERYING.md#connect)"));

@@ -603,6 +603,7 @@ impl<
         block: BlockImportParams<Block>,
         // claim(erased-error): the SDK's `Verifier::verify` returns a `String` error.
     ) -> Result<BlockImportParams<Block>, String> {
+        let number = block.header.number;
         if let Some(recording) = &self.execution {
             *recording.backend().errors().lock() = shukuzo_store::execution::Errors::default();
             *recording.failure().lock() = None;
@@ -635,8 +636,11 @@ impl<
                     let error = client_error(failure);
                     let message = shukuzo_core::error::report(&error);
                     if let Some(recording) = &self.execution {
-                        *recording.failure().lock() =
-                            Some(crate::execution::error(&recording.backend().errors(), error));
+                        *recording.failure().lock() = Some(crate::execution::error(
+                            &recording.backend().errors(),
+                            number,
+                            error,
+                        ));
                     }
                     Err(message)
                 }
@@ -659,6 +663,7 @@ impl<
             if captured {
                 *failure.lock() = Some(crate::execution::error(
                     &errors,
+                    number,
                     sp_blockchain::Error::Backend(message.clone()),
                 ));
             }

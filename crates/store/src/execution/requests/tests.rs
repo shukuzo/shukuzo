@@ -422,7 +422,7 @@ fn refuse_future_request_ledger(recovery_required: bool) {
     } else {
         crate::store::Roots::Opening
     };
-    let error = crate::execution::check_directory(&store.core().directory, roots).unwrap_err();
+    let error = crate::execution::admit_directory(&store.core().directory, roots).unwrap_err();
     let StoreError::ExecutionEntry { path: refused, cause } = error else {
         panic!("{error}");
     };

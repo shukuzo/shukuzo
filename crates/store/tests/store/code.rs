@@ -473,40 +473,62 @@ fn commit_body(
     version: StateVersion,
     extrinsics: &[OpaqueExtrinsic],
 ) {
+    attempt(store, finalized, header, before, after, version, extrinsics).unwrap();
+}
+
+/// Closes what `store` has finalized, then commits the change from `before` to `after` at
+/// `header`, as `commit_body` does, returning the commit's refusal.
+fn attempt(
+    store: &Store,
+    finalized: &shukuzo_store::finality::Finalized,
+    header: &Header,
+    before: &BTreeMap<Vec<u8>, Vec<u8>>,
+    after: &BTreeMap<Vec<u8>, Vec<u8>>,
+    version: StateVersion,
+    extrinsics: &[OpaqueExtrinsic],
+) -> Result<(), StoreError> {
     let changes = shukuzo_test_support::history::changes(before, after);
     let _ = {
         let _closing = store.import_lock().upgradable_read();
         store.close()
     }
     .unwrap();
-    {
-        let _import = store.import_lock().write();
-        let _ = store
-            .commit(
-                shukuzo_store::Candidate {
-                    changes: Unfinalized::new(
-                        header.clone(),
-                        changes,
-                        Vec::new(),
-                        StateVersion::V1,
-                        shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
-                    ),
-                    body: extrinsics.encode(),
-                    version,
-                },
-                finalized,
-            )
-            .unwrap();
-    }
+    let _import = store.import_lock().write();
+    let _ = store.commit(
+        shukuzo_store::Candidate {
+            changes: Unfinalized::new(
+                header.clone(),
+                changes,
+                Vec::new(),
+                StateVersion::V1,
+                shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
+            ),
+            body: extrinsics.encode(),
+            version,
+        },
+        finalized,
+    )?;
+    Ok(())
 }
 
 /// Opens the store at `path` over the chain `document` declares.
 fn open(path: &Path, document: &[u8], pruning: Option<Pruning>) -> Arc<Store> {
+    open_over(path, document, pruning, &executor())
+}
+
+/// Opens the store at `path` over the chain `document` declares, running its runtimes on
+/// `executor`.
+fn open_over(
+    path: &Path,
+    document: &[u8],
+    pruning: Option<Pruning>,
+    executor: &shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions>,
+) -> Arc<Store> {
     Store::open(
         path,
         Request::new(
             document,
-            &executor(),
+            executor,
             Some(core::num::NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
         )
         .unwrap()
@@ -1171,34 +1193,37 @@ fn code_selection_pinned() {
     assert_eq!(snapshot_stores, 1);
 }
 
+/// Code this binary cannot prepare is refused, with the store's source kind, by the commit of the
+/// block that sets it; a state without code has no code entry.
 #[test]
 fn code_selection_errors_are_exact() {
     // reason: closing genesis before block 1 types its snapshot with this metadata.
     let valid = metadata_runtime(7, meta_type::<u32>(), v14::StorageHasher::Identity);
+    for code in [Vec::new(), vec![1, 2, 3]] {
+        let states = [
+            BTreeMap::from([(CODE.to_vec(), valid.clone())]),
+            BTreeMap::from([(CODE.to_vec(), code)]),
+        ];
+        let (_directory, store, headers, mut authority, _) = history(&states, 0, json!({}));
+        let finalized = authority.advance(&headers[1..], None).unwrap().unwrap();
+        let refused =
+            attempt(&store, &finalized, &headers[1], &states[0], &states[1], StateVersion::V1, &[]);
+        assert!(matches!(refused, Err(ref error) if error.kind() == ErrorKind::Source));
+    }
     let states = vec![
+        BTreeMap::from([(CODE.to_vec(), valid.clone())]),
+        BTreeMap::from([(CODE.to_vec(), valid.clone())]),
         BTreeMap::from([(CODE.to_vec(), valid)]),
-        BTreeMap::from([(CODE.to_vec(), Vec::new())]),
-        BTreeMap::from([(CODE.to_vec(), vec![1, 2, 3])]),
         BTreeMap::new(),
     ];
     let (_directory, store, headers, mut authority, document) = history(&states, 0, json!({}));
     for index in 1..states.len() {
         advance(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
-        let snapshot = store.state().unwrap();
-        if index < 3 {
-            for context in [CallContext::Onchain, CallContext::Offchain] {
-                assert!(matches!(
-                    snapshot.code(context),
-                    Err(ref error) if error.kind() == ErrorKind::Source
-                ));
-            }
-        } else {
-            assert!(matches!(
-                snapshot.code(CallContext::Offchain),
-                Err(StoreError::MissingCodeEntry { block: 3 })
-            ));
-        }
     }
+    assert!(matches!(
+        store.state().unwrap().code(CallContext::Offchain),
+        Err(StoreError::MissingCodeEntry { block: 3 })
+    ));
     let directory = shukuzo_test_utils::directory::scratch();
     let empty = written::receiver(directory.path(), &document);
     assert!(matches!(
@@ -2570,16 +2595,28 @@ fn typed_declaration_errors_are_exact() {
         let (_directory, store, headers, mut authority, _document) =
             history(&states, first, json!({}));
         if expected == "code" {
-            advance(&store, &mut authority, &headers[1], &states[0], &states[1]);
-        } else {
-            advance_through(&store, &mut authority, &headers, &states);
+            // reason: code this binary cannot prepare is refused by the commit of the block that
+            // sets it, before any closing.
+            let finalized = authority.advance(&headers[1..2], None).unwrap().unwrap();
+            let error = attempt(
+                &store,
+                &finalized,
+                &headers[1],
+                &states[0],
+                &states[1],
+                StateVersion::V1,
+                &[],
+            )
+            .unwrap_err();
+            assert!(error.kind() == ErrorKind::Source, "{error}");
+            continue;
         }
+        advance_through(&store, &mut authority, &headers, &states);
         let error = settle(&store).unwrap_err();
         let StoreError::ProgressClosed(error) = error else {
             panic!("closing failed without ending the store's progress: {error}")
         };
         match expected {
-            "code" => assert!(error.kind() == ErrorKind::Source, "{error}"),
             "metadata" => {
                 assert!(error.kind() == ErrorKind::Source, "{error}")
             }
@@ -2772,28 +2809,94 @@ mod written;
 mod events;
 mod executing;
 
+/// The open prepares the code of the store's head once, and that runtime is the one the first
+/// block runs: a store opened again over an executor holding no runtime creates one module of the
+/// head's code under the state's heap pages, and the call the SDK's client makes from the head's
+/// state creates none.
+#[test]
+fn the_open_prepares_the_runtime_the_first_block_runs() {
+    let genesis = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
+    // reason: code no other test runs, so the executor's count of the modules made from it is
+    // this test's.
+    let head = runtime(2803, "opened_head");
+    let pages = 2 * sc_executor::DEFAULT_HEAP_ALLOC_PAGES;
+    let states = [
+        BTreeMap::from([(CODE.to_vec(), genesis)]),
+        BTreeMap::from([
+            (CODE.to_vec(), head.clone()),
+            (HEAP_PAGES.to_vec(), u64::from(pages).encode()),
+        ]),
+    ];
+    let (directory, store, headers, mut authority, document) = history(&states, 0, json!({}));
+    advance_through(&store, &mut authority, &headers, &states);
+    drop(store);
+    let made = || shukuzo_executor::testing::made(&head, pages);
+    let before = made();
+    let fresh = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let store = open_over(directory.path(), &document, None, &fresh);
+    assert_eq!(made(), before + 1, "the open prepares the head's runtime");
+    let state = store.state().unwrap();
+    let selected = BackendRuntimeCode::<_, BlakeTwo256>::new(&state);
+    let _ = sp_core::traits::CodeExecutor::call(
+        &fresh,
+        &mut sp_state_machine::BasicExternalities::new_empty(),
+        &selected.runtime_code().unwrap(),
+        "Core_version",
+        &[],
+        CallContext::Onchain,
+    )
+    .0
+    .unwrap();
+    assert_eq!(made(), before + 1, "the first block runs the runtime the open prepared");
+}
+
+/// Kept code hashes are read without compiling the code they name: a store opened again over an
+/// executor keeping no runtime of that code creates no module of it while the hashes are read or
+/// their runs prepared, where compiling the code on that executor creates one.
 #[test]
 fn kept_code_hashes_do_not_execute_runtime() {
-    let old = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
+    let genesis = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
+    // reason: code no other test runs, so the executor's count of the modules made from it is
+    // this test's.
+    let old = runtime(2801, "kept_hashes");
+    let new = runtime(2802, "kept_hashes");
     let states = [
+        BTreeMap::from([(CODE.to_vec(), genesis)]),
         BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), b"invalid".to_vec())]),
+        BTreeMap::from([(CODE.to_vec(), new.clone())]),
     ];
-    let (_directory, store, headers, mut authority, _document) = history(&states, 0, json!({}));
-    advance(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    let (directory, store, headers, mut authority, document) = history(&states, 0, json!({}));
+    advance_through(&store, &mut authority, &headers, &states);
+    drop(store);
+    // reason: an executor keeping one runtime, the last the open prepares, so a compilation of
+    // `old` on it creates a module.
+    let fresh = shukuzo_executor::Executor::new(
+        sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
+        core::num::NonZeroU32::new(64).unwrap(),
+        core::num::NonZeroU32::MIN,
+        Some(&shukuzo_test_support::runtime::executor_cache()),
+    )
+    .unwrap();
+    let store = open_over(directory.path(), &document, None, &fresh);
+    let made = || shukuzo_executor::testing::made(&old, sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let before = made();
     let head = authority.head().unwrap().clone();
     for context in [CallContext::Offchain, CallContext::Onchain] {
-        let source = store.code_history(&head, 0..=1, context, Some(&crate::budget())).unwrap();
+        let source = store.code_history(&head, 1..=2, context, Some(&crate::budget())).unwrap();
         assert_eq!(
             source.hashes().collect::<Vec<_>>(),
-            vec![
-                (0..=0, Some(BlakeTwo256::hash(&old))),
-                (1..=1, Some(BlakeTwo256::hash(&states[1][CODE]))),
-            ]
+            vec![(1..=1, Some(BlakeTwo256::hash(&old))), (2..=2, Some(BlakeTwo256::hash(&new)))]
         );
-        assert_matches!(
-            code::prepare(source.sources(), context, &mut source.charge().unwrap()),
-            Err(ref error) if error.kind() == ErrorKind::Source
-        );
+        assert_eq!(made(), before, "{context:?}");
     }
+    let source =
+        store.code_history(&head, 1..=2, CallContext::Offchain, Some(&crate::budget())).unwrap();
+    let runs =
+        code::prepare(source.sources(), CallContext::Offchain, &mut source.charge().unwrap())
+            .unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(made(), before, "preparing the runs reads the facts the store keeps");
+    // reason: the count sees a compilation of the code on this executor.
+    let _ = Code::new(&old, &fresh).unwrap();
+    assert_eq!(made(), before + 1);
 }

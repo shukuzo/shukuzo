@@ -95,7 +95,7 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: generated::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes, open_files: 1024 },
+            budgets: shukuzo_store::Budgets { cache_bytes, open_files: crate::OPEN_FILES },
         },
         None,
         &crate::RANDOMNESS,

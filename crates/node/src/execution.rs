@@ -69,7 +69,7 @@ pub enum ExecutionError {
     /// The SDK's consensus refused the import.
     Consensus(Box<sp_consensus::Error>),
     /// The runtime executor failed.
-    Executor(Arc<sc_executor::error::Error>),
+    Executor(Arc<shukuzo_executor::Failure>),
     /// `--history-executions` plus the head's 64 instances exceeds the executor's `u32` count.
     Instances,
     /// The execution `(parent, end]` conflicts with work at `at` through `through`.
@@ -112,6 +112,8 @@ pub enum ExecutionError {
     Stopped,
     /// The store failed; the inner error says why.
     Store(shukuzo_store::StoreError),
+    /// The block runs code this binary cannot prepare.
+    Unsupported(shukuzo_store::Unsupported),
     /// An execution task was cancelled or panicked.
     Task(tokio::task::JoinError),
 }
@@ -141,7 +143,7 @@ impl fmt::Display for ExecutionError {
             ),
             Self::Refused(source) => fmt::Display::fmt(source, f),
             Self::Scratch { block, problem, source: _ } => {
-                write!(f, "execution scratch saved at block {block} {problem}. {RESEED}")
+                write!(f, "execution scratch saved at block {block} {problem}")
             }
             Self::Span { parent, end } => write!(
                 f,
@@ -153,6 +155,7 @@ impl fmt::Display for ExecutionError {
             Self::Stopped => f.write_str("historical execution stopped"),
             Self::Store(source) => fmt::Display::fmt(source, f),
             Self::Task(_) => f.write_str("historical execution task failed"),
+            Self::Unsupported(fact) => fmt::Display::fmt(fact, f),
         }
     }
 }
@@ -176,12 +179,18 @@ impl error::Error for ExecutionError {
             | Self::Scratch { block: _, problem: _, source: None }
             | Self::Overlap { parent: _, end: _, at: _, through: _ }
             | Self::Span { parent: _, end: _ }
-            | Self::Stopped => None,
+            | Self::Stopped
+            | Self::Unsupported(_) => None,
         }
     }
 }
 
 impl ExecutionError {
+    /// Whether the failure refuses its range, which no later attempt in this process runs.
+    pub(crate) const fn refuses(&self) -> bool {
+        matches!(self, Self::Refused(_) | Self::Unsupported(_))
+    }
+
     pub(crate) fn lacking(block: u32, problem: &'static str) -> Self {
         Self::Scratch { block, problem, source: None }
     }
@@ -1000,28 +1009,43 @@ impl Complete {
 /// Carries the typed importer failure across the SDK's string error boundary.
 pub type Failure = Arc<Mutex<Option<ExecutionError>>>;
 
-/// Storage failures precede host traps; only the native runtime panic/trap refuses a block.
+/// Block `block`'s failure: storage failures precede host traps; only the native runtime
+/// panic/trap refuses a block, and code this binary cannot prepare refuses it for that, whether
+/// a call of the store or of the executor met it.
 pub(crate) fn error(
     errors: &Mutex<shukuzo_store::execution::Errors>,
+    block: u32,
     source: sp_blockchain::Error,
 ) -> ExecutionError {
     let shukuzo_store::execution::Errors { storage, executor } =
         core::mem::take(&mut *errors.lock());
-    if let Some(storage) = storage {
-        return ExecutionError::Store(storage);
-    }
-    if let Some(executor) = executor {
-        if matches!(
-            executor.as_ref(),
-            sc_executor::error::Error::RuntimePanicked(_)
-                | sc_executor::error::Error::AbortedDueToPanic(_)
-                | sc_executor::error::Error::AbortedDueToTrap(_)
-        ) {
-            return ExecutionError::from(Mismatch::Execution(Box::new(source)));
+    match storage {
+        Some(shukuzo_store::StoreError::Unpreparable(code)) => {
+            return ExecutionError::Unsupported(shukuzo_store::Unsupported { block, code });
         }
-        return ExecutionError::Executor(executor);
+        Some(storage) => return ExecutionError::Store(storage),
+        None => {}
     }
-    ExecutionError::Blockchain(Box::new(source))
+    let Some(executor) = executor else { return ExecutionError::Blockchain(Box::new(source)) };
+    match executor.as_ref() {
+        shukuzo_executor::Failure::Unpreparable(code) => {
+            ExecutionError::Unsupported(shukuzo_store::Unsupported {
+                block,
+                code: Arc::clone(code),
+            })
+        }
+        shukuzo_executor::Failure::Sdk(failure) => {
+            if matches!(
+                failure.as_ref(),
+                sc_executor::error::Error::RuntimePanicked(_)
+                    | sc_executor::error::Error::AbortedDueToPanic(_)
+                    | sc_executor::error::Error::AbortedDueToTrap(_)
+            ) {
+                return ExecutionError::from(Mismatch::Execution(Box::new(source)));
+            }
+            ExecutionError::Executor(executor)
+        }
+    }
 }
 
 /// Executes using the SDK client's code substitutions and applies its root-checked trie transaction.
@@ -1046,7 +1070,11 @@ fn prepare(
         backend.scope(),
     )
     .map_err(|cause| {
-        error(&backend.errors(), sp_blockchain::Error::from(crate::prepared::api_error(cause)))
+        error(
+            &backend.errors(),
+            block.header.number,
+            sp_blockchain::Error::from(crate::prepared::api_error(cause)),
+        )
     })
 }
 
@@ -1211,7 +1239,9 @@ impl sc_consensus::BlockImport<shukuzo_core::block::Block> for Import {
             let (changes, version, prepared) = prepare(&self.client, &self.backend, &mut block)?;
             let mut range = self.range();
             let Recording { run, end } = &mut *range;
-            run.apply(&hash, changes, prepared, block.auxiliary, version).map_err(apply_error)?;
+            let number = block.header.number;
+            run.apply(&hash, changes, prepared, block.auxiliary, version)
+                .map_err(|error| apply_error(number, error))?;
             if epoch {
                 self.backend.clear_initial_epochs();
             }
@@ -1233,9 +1263,13 @@ impl sc_consensus::BlockImport<shukuzo_core::block::Block> for Import {
     }
 }
 
-/// A state-root or missing-block failure of the applied block is the history's fault; any other is
-/// the store's.
-fn apply_error(error: shukuzo_store::StoreError) -> ExecutionError {
+/// A state-root or missing-block failure of applied block `block` is the history's fault, and
+/// code its state holds that this binary cannot prepare refuses it; any other is the store's.
+fn apply_error(block: u32, error: shukuzo_store::StoreError) -> ExecutionError {
+    if let shukuzo_store::StoreError::Unpreparable(code) = error {
+        let block = block.saturating_add(1);
+        return ExecutionError::Unsupported(shukuzo_store::Unsupported { block, code });
+    }
     let shukuzo_store::StoreError::CallClient(source) = error else {
         return ExecutionError::Store(error);
     };

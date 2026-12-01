@@ -156,6 +156,27 @@ pub struct Stored {
     metadata: (Option<Vec<u8>>, Option<Vec<u8>>),
 }
 
+/// What restoring a checkpoint left.
+#[derive(Debug)]
+pub enum Restored {
+    /// The execution backend at the saved end.
+    Backend(Arc<crate::execution::Backend>),
+    /// The saved end is below the store's history start; the checkpoint is retired.
+    Obsolete,
+    /// The checkpoint's database failed its check; the checkpoint is discarded.
+    Discarded(super::Discarded),
+}
+
+impl Restored {
+    /// The restored backend, if the checkpoint restored.
+    pub fn backend(self) -> Option<Arc<crate::execution::Backend>> {
+        match self {
+            Self::Backend(backend) => Some(backend),
+            Self::Obsolete | Self::Discarded(_) => None,
+        }
+    }
+}
+
 impl fmt::Debug for Stored {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Stored")
@@ -175,7 +196,6 @@ impl Stored {
         self.header.as_ref()
     }
     /// The scratch's directory.
-    #[cfg(any(test, feature = "testing"))]
     pub fn directory(&self) -> &Path {
         &self.directory
     }
@@ -184,9 +204,13 @@ impl Stored {
         &self.metadata
     }
 
-    /// Reopens the scratch as an execution backend at its saved end; retires it and returns `None`
-    /// when the end is below the store's history start.
-    pub fn restore(self) -> Result<Option<Arc<crate::execution::Backend>>, StoreError> {
+    /// Reopens the scratch as an execution backend at its saved end; retires it when the end is
+    /// below the store's history start, and discards it when its database fails its check.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure to read the spill directory or to remove a directory.
+    pub fn restore(self) -> Result<Restored, StoreError> {
         let directory = self.directory.clone();
         let store = Arc::clone(&self.store);
         let lease = {
@@ -194,22 +218,30 @@ impl Stored {
             if self.number() < store.window().start {
                 drop(files);
                 self.retire()?;
-                return Ok(None);
+                return Ok(Restored::Obsolete);
             }
             store.core().lease(self.number())
         };
         let spill = directory.join("spill");
         let clear_spill = super::real_directory(&spill)?;
-        let (scratch, execution, inventory) = self.state()?;
+        let (scratch, execution, inventory) = match self.state() {
+            Ok(state) => state,
+            Err(cause) => {
+                drop(lease);
+                remove_directory(store.core().writes.sync, &directory)?;
+                let path = directory;
+                return Ok(Restored::Discarded(super::Discarded { path, cause: Box::new(cause) }));
+            }
+        };
         if clear_spill {
             fs::remove_dir_all(&spill).map_err(StoreError::Remove)?;
         }
         if execution.number < store.window().start {
             drop((scratch, execution, lease));
             remove_directory(store.core().writes.sync, &directory)?;
-            return Ok(None);
+            return Ok(Restored::Obsolete);
         }
-        Ok(Some(Arc::new(crate::execution::Backend {
+        Ok(Restored::Backend(Arc::new(crate::execution::Backend {
             scratch: Mutex::new(Some(scratch)),
             start: Mutex::new(Some(crate::execution::Start::Restored(inventory))),
             blockchain: crate::execution::Blockchain {
@@ -330,7 +362,10 @@ fn open(
 }
 
 /// Rename first: a kill during recursive deletion leaves only an explicitly retired directory.
-fn remove_directory(sync: crate::sync::Synchronize, directory: &Path) -> Result<(), StoreError> {
+pub(crate) fn remove_directory(
+    sync: crate::sync::Synchronize,
+    directory: &Path,
+) -> Result<(), StoreError> {
     let root = directory
         .parent()
         .expect("the scratch directory is a child of the store directory, built by the store");

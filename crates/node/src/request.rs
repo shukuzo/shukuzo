@@ -562,10 +562,11 @@ impl Downloader {
         if request.direction == Direction::Descending
             && request.fields.contains(BlockAttributes::BODY)
         {
-            // reason: a store at its bound refuses every new block until a proof finalizes held
-            // ones, so the send waits before it spends its peer's budget.
-            let mut unproven = self.store.holding().watch();
-            let released = unproven.wait_for(Option::is_none).await;
+            // reason: a store that holds import refuses every new block until its hold ends, at
+            // its bound once a proof finalizes held blocks and for code this binary cannot
+            // prepare never, so the send waits before it spends its peer's budget.
+            let mut held = self.store.holding().watch();
+            let released = held.wait_for(Option::is_none).await;
             drop(released.expect("the store holds the sender"));
         }
         if self.admit(peer, &request).await? {
