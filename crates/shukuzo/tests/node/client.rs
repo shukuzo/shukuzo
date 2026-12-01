@@ -2125,7 +2125,7 @@ fn execution_clients_share_runtimes() {
         };
         let events = RuntimeEvents::default();
         let dispatch = tracing::Dispatch::new(events.clone().subscriber());
-        let tracing = tracing::dispatcher::set_default(&dispatch);
+        let tracing = shukuzo_test_support::capture::register(&dispatch);
         let before = events.preparations();
         for _ in 0..3 {
             let _ = service.parts.client.runtime_api().version(headers[0].hash()).unwrap();
@@ -2185,12 +2185,12 @@ fn execution_clients_share_runtimes() {
             let head = &service.parts.client;
             let dispatch = &dispatch;
             scope.spawn(move |_| {
-                let _tracing = tracing::dispatcher::set_default(dispatch);
+                let _tracing = shukuzo_test_support::capture::register(dispatch);
                 assert_eq!(head.runtime_api().slot_duration(hash).unwrap().as_millis(), 6000);
             });
             for (_, client) in &executions {
                 scope.spawn(move |_| {
-                    let _tracing = tracing::dispatcher::set_default(dispatch);
+                    let _tracing = shukuzo_test_support::capture::register(dispatch);
                     assert_eq!(client.runtime_api().slot_duration(hash).unwrap().as_millis(), 6000);
                 });
             }

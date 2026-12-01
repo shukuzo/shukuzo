@@ -273,7 +273,7 @@ fn warp_proof_refusal_has_zero_product_proof_decodes() {
     let before = (store.head(), store.authority_set().set_id(), store.root_updates());
     let subscriber =
         tracing_subscriber::registry().with(tracing::level_filters::LevelFilter::DEBUG);
-    tracing::subscriber::with_default(subscriber, || {
+    shukuzo_test_support::capture::scope(subscriber, || {
         assert!(serving.verify(&proof, 0, voters(0)).is_err());
         let voters = voters(0);
         let native_voters = voters.clone();

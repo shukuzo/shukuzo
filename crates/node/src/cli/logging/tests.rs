@@ -46,20 +46,21 @@ fn written(mode: Mode, width: fn() -> usize, emit: impl FnOnce()) -> String {
         width,
         Box::new(buffer.clone()),
     ));
-    tracing::subscriber::with_default(subscriber, emit);
+    shukuzo_test_support::capture::scope(subscriber, emit);
     let bytes = buffer.0.lock().clone();
     String::from_utf8(bytes).unwrap()
 }
 
 /// A subscriber writing `mode` lines for this thread while the guard lives, and what it wrote.
-pub(crate) fn collecting(mode: Mode) -> (tracing::subscriber::DefaultGuard, impl Fn() -> String) {
+pub(crate) fn collecting(mode: Mode) -> (tracing::dispatcher::DefaultGuard, impl Fn() -> String) {
     let buffer = Buffer::default();
-    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(Output::new(
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(Output::new(
         mode,
         clock,
         wide,
         Box::new(buffer.clone()),
     )));
+    let guard = shukuzo_test_support::capture::register(&dispatch);
     (guard, move || String::from_utf8(buffer.0.lock().clone()).unwrap())
 }
 
@@ -605,7 +606,7 @@ fn typed_events_keep_native_target_and_level_filtering() {
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::new("off,shukuzo::query=info,shukuzo::node=error"))
         .with(Output::new(Mode::Json, clock, wide, Box::new(buffer.clone())));
-    tracing::subscriber::with_default(subscriber, || {
+    shukuzo_test_support::capture::scope(subscriber, || {
         event::Ending::Query { status: "ready" }.emit();
         event::Ending::Stopping { signal: "interrupt" }.emit();
         event::Ending::Failed { error: "disk full", status: 1 }.emit();

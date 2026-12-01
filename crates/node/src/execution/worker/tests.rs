@@ -21,7 +21,6 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::Pair as _;
 use sp_state_machine::backend::AsTrieBackend as _;
 use sp_storage::StateVersion;
-use tracing::instrument::WithSubscriber as _;
 
 use crate::execution::state::tests::{answer, config, connect};
 use crate::execution::worker::{Setup, Wire, ancestry, ancestry_from, serial, worker};
@@ -288,10 +287,8 @@ async fn reception_keeps_worker_events_live(saved: bool) {
         }
     });
     events.send(SyncEvent::PeerConnected(old.network().local_peer_id())).await.unwrap();
-    let (logging, written) =
+    let (_logging, written) =
         crate::cli::logging::tests::collecting(crate::cli::logging::Mode::Json);
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    drop(logging);
     #[expect(clippy::result_large_err, reason = "the execution factory uses the SDK service error")]
     let make = |_| -> Result<(Never, Import), sc_service::Error> { panic!("the response is held") };
     let requests = Arc::new(
@@ -320,8 +317,7 @@ async fn reception_keeps_worker_events_live(saved: bool) {
         peers,
         make,
         published,
-    )
-    .with_subscriber(dispatch);
+    );
     tokio::pin!(driver);
     let request = wait::value(
         "the old peer receives the execution worker's state request",

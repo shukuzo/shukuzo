@@ -678,17 +678,15 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
         .unwrap();
     let (dispatch, filter, written, [reported, wrapped]) =
         filtered(terminal(), "sc_service::task_manager", "closing-task");
-    // reason: the SDK's essential-task wrapper reports through `log` on the runtime's threads.
-    tracing_log::LogTracer::init().unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .on_thread_start({
             let dispatch = dispatch.clone();
-            move || core::mem::forget(tracing::dispatcher::set_default(&dispatch))
+            move || core::mem::forget(shukuzo_test_support::capture::register(&dispatch))
         })
         .build()
         .unwrap();
-    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let _guard = shukuzo_test_support::capture::register(&dispatch);
     let signals = runtime.block_on(async { Signals::capture() }).unwrap();
     let tasks = runtime.block_on(async { TaskManager::new(Handle::current(), None) }).unwrap();
     let (started, polled) = std::sync::mpsc::sync_channel::<()>(1);
@@ -807,7 +805,7 @@ fn failed_start_reports_its_cause_before_the_teardown() {
     let error = prepared.err().unwrap();
     let (dispatch, filter, written, _signals) =
         filtered(terminal(), "sc_service::task_manager", "closing-task");
-    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let _guard = shukuzo_test_support::capture::register(&dispatch);
     #[expect(
         clippy::disallowed_methods,
         reason = "the test releases the capture from its own thread while the teardown waits"

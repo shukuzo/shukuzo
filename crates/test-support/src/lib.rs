@@ -3,6 +3,7 @@
 
 #[cfg(feature = "archive")]
 pub mod archive;
+pub mod capture;
 pub mod generated;
 pub mod history;
 pub mod justification;
