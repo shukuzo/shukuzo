@@ -215,7 +215,7 @@ impl Buffer {
             paused.set(false);
             return futures::future::Either::Left(core::future::ready(Ok(())));
         }
-        futures::future::Either::Right(Box::pin(async move {
+        let admission = Box::write(Box::new_uninit(), async move {
             match &mut self.credit {
                 Some(Credit::Complete(_)) => unreachable!("completion credit already admitted"),
                 Some(Credit::Tail(owner)) => {
@@ -248,7 +248,8 @@ impl Buffer {
             }
             paused.set(false);
             Ok(())
-        }))
+        });
+        futures::future::Either::Right(Box::into_pin(admission))
     }
 
     /// The one immediate drain used when answering an HTTP method without waiting for its body.

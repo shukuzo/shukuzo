@@ -228,16 +228,22 @@ impl Backend<BlakeTwo256> for ParentTrie {
                 })
                 .collect(),
         );
-        let key = Key::new(self.trie.root(), state_version, &main, &child_deltas);
-        crate::prepare::root_result(self.computed.as_deref(), &key, |previous| {
-            TrieUpdate::compute(
-                self.trie.root(),
-                previous,
-                main,
-                child_deltas,
-                state_version,
-                &|hash, prefix| self.node(hash, &prefix),
-            )
-        })
+        let key = Key::new(self.trie.root(), state_version);
+        crate::prepare::root_result(
+            self.computed.as_deref(),
+            &key,
+            main,
+            child_deltas,
+            |previous, main, children| {
+                TrieUpdate::compute(
+                    self.trie.root(),
+                    previous,
+                    main,
+                    children,
+                    state_version,
+                    &|hash, prefix| self.node(hash, &prefix),
+                )
+            },
+        )
     }
 }

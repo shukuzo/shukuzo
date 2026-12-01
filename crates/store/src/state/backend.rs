@@ -455,10 +455,14 @@ impl<S: FlatBacking> Backend<BlakeTwo256> for BlockTrie<S> {
                 })
                 .collect(),
         );
-        let key = crate::nodes::update::Key::new(self.trie.root(), state_version, &main, &children);
-        crate::prepare::root_result(self.computed.as_deref(), &key, |previous| {
-            self.compute_root(previous, main, children, state_version)
-        })
+        let key = crate::nodes::update::Key::new(self.trie.root(), state_version);
+        crate::prepare::root_result(
+            self.computed.as_deref(),
+            &key,
+            main,
+            children,
+            |previous, main, children| self.compute_root(previous, main, children, state_version),
+        )
     }
 
     fn storage_root<'changes>(

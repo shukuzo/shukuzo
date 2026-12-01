@@ -119,7 +119,11 @@ impl TryFrom<Blocking> for RpcModule<()> {
         let callback: Arc<Callback> = Arc::new(move |id, params, response, extensions| {
             let producer = Arc::clone(&producer);
             let id = NativeId { value: id, _input: extensions.get::<Arc<Charge>>().cloned() };
-            Box::pin(run_native(producer, id, params, response, extensions))
+            // reason: the future is built in its allocation, not copied into it.
+            Box::into_pin(Box::write(
+                Box::new_uninit(),
+                run_native(producer, id, params, response, extensions),
+            ))
         });
         let sdk = adapter(Arc::clone(&callback));
         let mut module = Self::new(());
@@ -145,12 +149,15 @@ async fn run_native(
     {
         drop(extensions);
         if error.kind() == io::ErrorKind::TimedOut {
-            return Box::pin(Request::write_error(
-                &response.budget,
-                borrowed_id(&id.value),
-                ErrorObjectOwned::from(RpcError::Busy),
-            ))
-            .await;
+            let refusal = Box::write(
+                Box::new_uninit(),
+                Request::write_error(
+                    &response.budget,
+                    borrowed_id(&id.value),
+                    ErrorObjectOwned::from(RpcError::Busy),
+                ),
+            );
+            return Box::into_pin(refusal).await;
         }
         return Err(RpcError::Busy);
     }
@@ -164,12 +171,15 @@ async fn run_native(
     .await;
     let join_error = match joined {
         Ok(Err(RpcError::AnswerTimeout)) => {
-            return Box::pin(Request::write_error(
-                &failed_response.budget,
-                borrowed_id(&failed_id.0.value),
-                ErrorObjectOwned::from(RpcError::Busy),
-            ))
-            .await;
+            let refusal = Box::write(
+                Box::new_uninit(),
+                Request::write_error(
+                    &failed_response.budget,
+                    borrowed_id(&failed_id.0.value),
+                    ErrorObjectOwned::from(RpcError::Busy),
+                ),
+            );
+            return Box::into_pin(refusal).await;
         }
         Ok(answer) => return answer,
         Err(join_error) => join_error,
@@ -187,7 +197,7 @@ async fn run_native(
 fn adapter(native: Arc<Callback>) -> MethodCallback {
     MethodCallback::Async(Arc::new(move |id, params, _, maximum, extensions| {
         let native = Arc::clone(&native);
-        Box::pin(async move {
+        let call = Box::write(Box::new_uninit(), async move {
             let response = match extensions.get::<Response>() {
                 Some(response) => Ok(response.clone()),
                 None => Request::new(
@@ -212,7 +222,8 @@ fn adapter(native: Arc<Callback>) -> MethodCallback {
                 Err(error) => MethodResponse::error(id, ErrorObjectOwned::from(error))
                     .with_extensions(extensions),
             }
-        })
+        });
+        Box::into_pin(call)
     }))
 }
 
@@ -468,7 +479,7 @@ impl Account {
         }
         // reason: the waiting state belongs only to a call that needs it. The root
         // checks for space again when registering, including releases between polls.
-        Box::pin(async {
+        let waiting = Box::write(Box::new_uninit(), async {
             if !holds_permits() {
                 return self.completion().await;
             }
@@ -480,8 +491,8 @@ impl Account {
                 }
             })
             .await
-        })
-        .await
+        });
+        Box::into_pin(waiting).await
     }
 
     fn grow_returned(&self, bytes: usize) -> io::Result<()> {

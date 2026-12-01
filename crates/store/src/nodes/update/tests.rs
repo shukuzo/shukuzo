@@ -10,18 +10,23 @@ fn root_result_key_binds_parent_version_main_and_children() {
     let parent = H256::repeat_byte(1);
     let main = vec![(b"key".to_vec(), Some(vec![2]))];
     let children = vec![(b"child".to_vec(), main.clone())];
-    let key = Key::new(&parent, StateVersion::V1, &main, &children);
-    assert!(key != Key::new(&H256::repeat_byte(3), StateVersion::V1, &main, &children));
-    assert!(key != Key::new(&parent, StateVersion::V0, &main, &children));
-    assert!(
-        key != Key::new(&parent, StateVersion::V1, &[(b"key".to_vec(), Some(vec![4]))], &children)
-    );
-    assert!(key != Key::new(&parent, StateVersion::V1, &main, &Vec::new()));
+    let key = Key::new(&parent, StateVersion::V1);
+    assert!(key != Key::new(&H256::repeat_byte(3), StateVersion::V1));
+    assert!(key != Key::new(&parent, StateVersion::V0));
+    let mut update = TrieUpdate::unchanged(&parent);
+    update.main = vec![
+        (ChildInfo::new_default(b"child").prefixed_storage_key().into_inner(), Some(vec![7; 32])),
+        main[0].clone(),
+    ];
+    update.children = children.clone();
+    assert!(!update.requested(&[(b"key".to_vec(), Some(vec![4]))], &children));
+    assert!(!update.requested(&main, &Vec::new()));
     let (main, children) = normalized(
         vec![(b"key".to_vec(), None), main[0].clone()],
         vec![(b"child".to_vec(), Vec::new()), children[0].clone()],
     );
-    assert!(key == Key::new(&parent, StateVersion::V1, &main, &children));
+    assert!(key == Key::new(&parent, StateVersion::V1));
+    assert!(update.requested(&main, &children));
 }
 
 #[test]

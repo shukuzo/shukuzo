@@ -814,9 +814,10 @@ fn hold<'calls, Call: Future<Output = Option<Reply>> + 'calls, Make: FnOnce() ->
         return Err(End::Close(TRY_AGAIN_LATER));
     }
     session.waiting += cost;
-    running
-        .get_or_insert_with(FuturesUnordered::new)
-        .push(Box::pin(async move { (call().await, cost) }));
+    // The future is built in its allocation: one built first stays whole on the stack through the
+    // allocation failure path and is copied in full, though only its captures are written.
+    let future = Box::write(Box::new_uninit(), async move { (call().await, cost) });
+    running.get_or_insert_with(FuturesUnordered::new).push(Box::into_pin(future));
     Ok(())
 }
 

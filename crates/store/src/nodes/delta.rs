@@ -22,6 +22,10 @@ struct Working {
 pub(crate) struct Delta<F, K: sp_trie::KeyFunction<BlakeTwo256>, S> {
     read: F,
     working: Mutex<Working>,
+    /// A key's count is the positions holding it less those its parent held, over the tries one
+    /// delta writes, so it stays far inside `i32`. A prefixed key has one position per trie, and
+    /// sharing it among 2^31 tries takes 2^61 bytes of child keyspaces nested in one another. A
+    /// hash key's positions are disjoint subtrees, each with one of the rows rebuilt in memory.
     nodes: sp_trie::GenericMemoryDB<BlakeTwo256, K, S>,
 }
 
@@ -164,19 +168,6 @@ where
         };
         self.finish(result)
     }
-
-    /// Writes the node `value` at `hash`. A node live there keeps its bytes and takes one more
-    /// reference.
-    fn write(&mut self, hash: &H256, prefix: &Prefix<'_>, value: impl FnOnce() -> Vec<u8>) {
-        if self.nodes.raw(hash, *prefix).is_some_and(|(_, count)| count == i32::MAX) {
-            return self.refuse(StoreError::CountOverflow);
-        }
-        self.nodes.emplace(*hash, *prefix, value());
-    }
-
-    fn refuse(&mut self, error: StoreError) {
-        let _ = self.working.get_mut().refused.get_or_insert(error);
-    }
 }
 
 impl<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync>
@@ -265,7 +256,7 @@ where
             }
             let hash = BlakeTwo256::hash(value);
             if this.working.get_mut().refused.is_none() {
-                this.write(&hash, &prefix, || Vec::from(value));
+                this.nodes.emplace(hash, prefix, Vec::from(value));
             }
             hash
         })
@@ -274,7 +265,7 @@ where
     fn emplace(&mut self, key: H256, prefix: Prefix<'_>, value: Vec<u8>) {
         self.own(|this| {
             if value != Codec::empty_node() && this.working.get_mut().refused.is_none() {
-                this.write(&key, &prefix, || value);
+                this.nodes.emplace(key, prefix, value);
             }
         });
     }
@@ -283,9 +274,6 @@ where
         self.own(|this| {
             if this.working.get_mut().refused.is_some() {
                 return;
-            }
-            if this.nodes.raw(key, prefix).is_some_and(|(_, count)| count == i32::MIN) {
-                return this.refuse(StoreError::CountOverflow);
             }
             this.nodes.remove(key, prefix);
         });

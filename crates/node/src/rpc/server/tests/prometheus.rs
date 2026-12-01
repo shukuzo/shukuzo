@@ -136,12 +136,11 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
     ])
     .unwrap();
     let mut config = crate::cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap();
-    let spare = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = spare.local_addr().unwrap();
-    drop(spare);
-    config.prometheus_config = Some(PrometheusConfig { port: address, registry });
+    let port = SocketAddr::from(([127, 0, 0, 1], 0));
+    config.prometheus_config = Some(PrometheusConfig { port, registry });
     let listeners = crate::rpc::listen(&config, crate::rpc::tests::clock, [7, 19]).unwrap();
     let exporter = listeners.prometheus.unwrap();
+    let address = exporter.local_addr().unwrap();
     let _ = tasks.spawn(async move {
         exporter
             .serve(

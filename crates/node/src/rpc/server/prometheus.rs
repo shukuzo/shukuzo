@@ -136,12 +136,18 @@ async fn drive(
 }
 
 impl Bound {
+    /// The address the listener took, which is where a port of 0 resolved.
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
     pub(crate) async fn serve(
         self,
         first_request: Duration,
         serving: Arc<Semaphore>,
         hasher: shukuzo_store::SeedableRandomState,
     ) -> Result<(), BoxError> {
+        let bound = self.local_addr()?;
         let scrape = Arc::new(Scrape::new(self.registry, serving));
         let sockets =
             crate::sockets::Sockets::new(MAX_CONNECTIONS, MAX_CONNECTIONS, first_request, hasher);
@@ -155,7 +161,7 @@ impl Bound {
             .keep_alive_interval(crate::sockets::KEEPALIVE)
             .keep_alive_timeout(crate::sockets::KEEPALIVE_TIMEOUT);
         let mut tasks = FuturesUnordered::new();
-        tracing::info!(target: "prometheus", "Prometheus exporter started at {} with at most {MAX_CONNECTIONS} open sockets and one scrape at a time; incomplete HTTP input closes after {first_request:?}", self.listener.local_addr()?);
+        tracing::info!(target: "prometheus", "Prometheus exporter started at {} with at most {MAX_CONNECTIONS} open sockets and one scrape at a time; incomplete HTTP input closes after {first_request:?}", bound);
         // reason: keep the accept retry delay while the listener services other connections.
         let mut accepted = core::pin::pin!(crate::listener::accept(&self.listener));
         loop {

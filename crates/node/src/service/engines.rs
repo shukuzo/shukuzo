@@ -228,9 +228,10 @@ impl LiveEngines {
     pub(crate) fn initial(
         &mut self,
         store: &Store,
-    ) -> Result<(H256, Arc<ConsensusMode>), EngineError> {
+    ) -> Result<((H256, u32), Arc<ConsensusMode>), EngineError> {
         let _import_guard = store.import_lock().read();
-        Ok((self.client.info().best_hash, self.restore()?))
+        let info = self.client.info();
+        Ok(((info.best_hash, info.best_number), self.restore()?))
     }
 
     fn babe_configuration(&self) -> Result<Option<BabeConfiguration>, EngineError> {
@@ -302,14 +303,15 @@ impl LiveEngines {
     pub(crate) fn publish(
         &mut self,
         store: &Store,
-        at: &mut H256,
+        best: &tokio::sync::watch::Sender<(H256, u32)>,
         published: &tokio::sync::watch::Sender<Arc<ConsensusMode>>,
         selection: Selection,
     ) -> Result<(), shukuzo_store::StoreError> {
         let _import_guard = store.import_lock().read();
-        let best = self.client.info().best_hash;
+        let info = self.client.info();
+        let head = (info.best_hash, info.best_number);
         // reason: a best block binds its state; closing cannot change its consensus selection.
-        if matches!(selection, Selection::Imported) && *at == best {
+        if matches!(selection, Selection::Imported) && *best.borrow() == head {
             return Ok(());
         }
         let previous = Arc::clone(&*published.borrow());
@@ -320,7 +322,7 @@ impl LiveEngines {
         if !Arc::ptr_eq(&selected, &previous) {
             let _ = published.send_replace(selected);
         }
-        *at = best;
+        let _ = best.send_if_modified(|announced| core::mem::replace(announced, head) != head);
         Ok(())
     }
 

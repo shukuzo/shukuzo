@@ -1147,6 +1147,23 @@ fn new_full(
             metrics_registry: registry.as_ref(),
             metrics,
         })?;
+    // reason: the client notifies no import of initial sync (SDK `client.rs:589-593`), so the SDK
+    // network future (`lib.rs:223-228`) leaves sync's handshake at its first best block; live
+    // consensus publishes each best block an import moves to, and sync announces it here.
+    let mut best = engines.best();
+    let announcing = Arc::clone(&sync_service);
+    spawn.spawn(
+        "best-block",
+        Some("networking"),
+        supervised(Arc::downgrade(&store), "best-block", async move {
+            while best.changed().await.is_ok() {
+                let (hash, number) = *best.borrow_and_update();
+                announcing.new_best_block_imported(hash, number);
+            }
+            Ok::<(), core::convert::Infallible>(())
+        })
+        .boxed(),
+    );
     // reason: litep2p drops a listen address it cannot bind and starts without it
     // (`litep2p-0.9.5` `transport/common/listener.rs:271`), which would leave the node without
     // peers for ever.
@@ -1293,18 +1310,11 @@ fn new_full(
         supervised(Arc::downgrade(&store), "block-backfill", {
             let reporting = Arc::clone(&network);
             let disconnecting = Arc::clone(&network);
-            let announcing = Arc::clone(&store);
             let sync = Arc::clone(&sync_service);
             crate::backfill::backfill(
                 Arc::clone(&store),
                 downloader,
-                move || {
-                    // reason: initial-sync state import emits no recent-block notification for the
-                    // SDK network future.
-                    let info = announcing.info();
-                    sync.new_best_block_imported(info.best_hash, info.best_number);
-                    sync.event_stream("block-backfill")
-                },
+                move || sync.event_stream("block-backfill"),
                 crate::backfill::Watches { waiting: backfill_waiting, counts: backfill_counts },
                 crate::backfill::Limits {
                     blocks_per_request,

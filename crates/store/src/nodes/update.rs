@@ -56,31 +56,17 @@ impl Drop for Measure {
     }
 }
 
-/// The input is normalized before hashing and before generated child-root writes are added.
+/// The parent and state version an update is computed over. An update continues another of the
+/// same key; [`TrieUpdate::requested`] tells the rows it was computed for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Key {
     parent: H256,
     version: StateVersion,
-    changes: H256,
 }
 
 impl Key {
-    /// Whether an update for `self` can be continued by one for `other`: same parent and version.
-    pub(crate) fn continues(&self, other: &Self) -> bool {
-        self.parent == other.parent && self.version == other.version
-    }
-
-    pub(crate) fn new<B: AsRef<[u8]> + parity_scale_codec::Encode>(
-        parent: &H256,
-        version: StateVersion,
-        main: &[(B, Option<B>)],
-        children: &[(B, crate::changes::Updates<B>)],
-    ) -> Self {
-        Self {
-            parent: *parent,
-            version,
-            changes: crate::changes::digest(version, (main, children)),
-        }
+    pub(crate) const fn new(parent: &H256, version: StateVersion) -> Self {
+        Self { parent: *parent, version }
     }
 }
 
@@ -113,6 +99,18 @@ pub(crate) struct TrieUpdate {
 /// key (`remove_inspector`, triedbmut.rs:1372-1375), so removing it takes the branch's value, and
 /// the SDK's root commits the state without that value.
 pub(crate) type Taken = Vec<(usize, Vec<u8>)>;
+
+/// Whether `rows` are `others`, row for row.
+fn same_rows<B: AsRef<[u8]>>(rows: &StorageCollection, others: &[(B, Option<B>)]) -> bool {
+    // reason: the zip runs only when both sides hold as many rows.
+    rows.len() == others.len() && rows.iter().zip(others).all(|(row, other)| same_row(row, other))
+}
+
+/// Whether `row` writes what `other` writes to the same key.
+fn same_row<B: AsRef<[u8]>>(row: &(Vec<u8>, Option<Vec<u8>>), other: &(B, Option<B>)) -> bool {
+    row.0.as_slice() == other.0.as_ref()
+        && row.1.as_deref() == other.1.as_ref().map(AsRef::<[u8]>::as_ref)
+}
 
 pub(crate) fn normalized(
     mut main: StorageCollection,
@@ -269,6 +267,43 @@ impl TrieUpdate {
             Some(_) | None => Self::unchanged(parent),
         };
         previous.extend(main, children, version, read)
+    }
+
+    /// Whether this update was computed for the normalized `main` and `children`: its child
+    /// groups are theirs, and its main rows are theirs with the root row of each child group
+    /// joined, which replaces a write of that row, as `extend` joins them.
+    pub(crate) fn requested<B: AsRef<[u8]>>(
+        &self,
+        main: &[(B, Option<B>)],
+        children: &[(B, crate::changes::Updates<B>)],
+    ) -> bool {
+        if self.children.len() != children.len() {
+            return false;
+        }
+        // reason: both sides hold as many groups, checked above.
+        for ((child, rows), other) in self.children.iter().zip(children) {
+            if child.as_slice() != other.0.as_ref() || !same_rows(rows, &other.1) {
+                return false;
+            }
+        }
+        let mut asked = main.iter().peekable();
+        for row in &self.main {
+            let joined = row
+                .0
+                .strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+                .is_some_and(|child| {
+                    self.children.binary_search_by(|(other, _)| other.as_slice().cmp(child)).is_ok()
+                });
+            if joined {
+                let _ = asked.next_if(|other| other.0.as_ref() == row.0.as_slice());
+                continue;
+            }
+            let Some(other) = asked.next() else { return false };
+            if !same_row(row, other) {
+                return false;
+            }
+        }
+        asked.next().is_none()
     }
 
     /// The update of no key over `parent`.

@@ -5,7 +5,7 @@ use crate::StoreError;
 use crate::block::Key;
 use parity_scale_codec::{Compact, Decode as _, Encode};
 use redb::{Table, TableDefinition};
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
+use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{BackendTransaction, ChildStorageCollection, StorageCollection};
 use sp_storage::StateVersion;
 
@@ -672,10 +672,6 @@ pub(crate) const CHANGES: TableDefinition<'_, Key, Option<&'static [u8]>> =
     TableDefinition::new("changes");
 /// Only unfinalized rows have an import order, independent of their changes payload.
 pub(crate) const ORDER: TableDefinition<'_, Key, u64> = TableDefinition::new("import_order");
-pub(crate) fn digest(version: StateVersion, delta: impl Encode) -> sp_core::H256 {
-    BlakeTwo256::hash_of(&(version, delta))
-}
-
 pub(crate) fn insert(
     table: &mut Table<'_, Key, Option<&'static [u8]>>,
     key: &Key,
@@ -704,6 +700,8 @@ pub(crate) fn row(version: StateVersion, changes: &Changes) -> Result<Vec<u8>, S
 pub(crate) mod tests {
     use super::*;
     use hash_db::HashDB;
+    // claim(imports): only the tests hash through the trait; production never imports it
+    use sp_runtime::traits::Hash as _;
     // claim(imports): only the tests call the table's read methods; production never imports the trait
     use redb::ReadableTable as _;
     // claim(imports): only the tests call the backend's methods; production never imports the trait

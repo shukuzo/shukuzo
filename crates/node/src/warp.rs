@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use sc_consensus::{BlockImportError, BlockImportStatus, ImportedState, IncomingBlock};
 use sc_network::request_responses::{OutboundFailure, RequestFailure};
 use sc_network::service::traits::NetworkService;
-use sc_network::{IfDisconnected, NetworkBlock as _, PeerId, ProtocolName};
+use sc_network::{IfDisconnected, PeerId, ProtocolName};
 use sc_network_common::sync::message::{BlockAnnounce, BlockData, BlockRequest};
 use sc_network_sync::SyncingService;
 use sc_network_sync::block_relay_protocol::BlockResponseError;
@@ -472,8 +472,9 @@ pub struct Network {
 /// Warps the store to the target that `proving` proves.
 ///
 /// SDK warp sync, `sdk` given that target,
-/// downloads the target block: the warp receives its state, imports it through `engines`, and tells SDK sync the target is
-/// its best and finalized block, at which chain sync's peers join (`Strategy`).
+/// downloads the target block: the warp receives its state and imports it through `engines`, whose
+/// import publishes the target as the best block SDK sync announces, and tells SDK sync the target is
+/// finalized; chain sync's peers join at it (`Strategy`).
 pub async fn warp<F: FnOnce(Header) -> WarpSync<Block, crate::service::Client>>(
     store: Arc<Store>,
     proving: Proving,
@@ -538,7 +539,6 @@ pub async fn warp<F: FnOnce(Header) -> WarpSync<Block, crate::service::Client>>(
             return Err(WarpError::Import { number, hash, source: Box::new(source) });
         }
     }
-    network.sync.new_best_block_imported(hash, number);
     network.sync.on_block_finalized(hash, header);
     let _ = status.send_replace(None);
     Ok(())

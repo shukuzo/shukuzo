@@ -44,6 +44,7 @@ pub struct Consensus {
     requests: tokio::sync::mpsc::Sender<ConsensusRequest>,
     finality: tokio::sync::mpsc::Sender<FinalityRequest>,
     state: tokio::sync::watch::Receiver<Arc<ConsensusMode>>,
+    best: tokio::sync::watch::Receiver<(H256, u32)>,
     received: Option<Arc<shukuzo_store::execution::Completed>>,
     #[expect(
         clippy::disallowed_types,
@@ -124,11 +125,18 @@ impl Consensus {
         self.state.clone()
     }
 
+    /// Follows the best block, hash and number, as live consensus publishes each block an import
+    /// or a store change moves it to.
+    pub(crate) fn best(&self) -> tokio::sync::watch::Receiver<(H256, u32)> {
+        self.best.clone()
+    }
+
     pub(crate) fn receiving(&self, completed: Arc<shukuzo_store::execution::Completed>) -> Self {
         Self {
             requests: self.requests.clone(),
             finality: self.finality.clone(),
             state: self.state.clone(),
+            best: self.best.clone(),
             received: Some(completed),
             #[expect(
                 clippy::disallowed_types,
@@ -272,8 +280,8 @@ struct Receivers {
 
 /// The consensus state the live consensus task publishes, and the best block it was taken at.
 struct Publishing {
-    /// The best block of the state last published.
-    at: H256,
+    /// The best block of the state last published, which the network announces to its peers.
+    best: tokio::sync::watch::Sender<(H256, u32)>,
     /// The channel the state is published on.
     published: tokio::sync::watch::Sender<Arc<ConsensusMode>>,
 }
@@ -286,7 +294,7 @@ async fn live(
     receivers: Receivers,
     publishing: Publishing,
 ) -> Result<(), ConsensusError> {
-    let Publishing { mut at, published } = publishing;
+    let Publishing { best, published } = publishing;
     let Receivers { requests: mut receiving, mut finality, registering } = receivers;
     let mut registration = Some(registering);
     let mut voter = None;
@@ -294,7 +302,7 @@ async fn live(
     let crossing = loop {
         // reason: an end returned here is already the store's recorded result.
         let Ok(changed) = store.changed() else { break None };
-        engines.publish(&store, &mut at, &published, Selection::Imported)?;
+        engines.publish(&store, &best, &published, Selection::Imported)?;
         let importing = match store.crossing()? {
             Some(core::ops::ControlFlow::Break(_)) => false,
             Some(core::ops::ControlFlow::Continue(crossing)) => break Some(crossing),
@@ -323,7 +331,7 @@ async fn live(
                 let Some(received) = incoming else {
                     break None;
                 };
-                reply = request(&store, &mut engines, &published, &mut at, received).await?;
+                reply = request(&store, &mut engines, &published, &best, received).await?;
             }
             request = finality.recv() => {
                 let Some(request) = request else {
@@ -467,7 +475,7 @@ async fn request(
     store: &Store,
     engines: &mut LiveEngines,
     published: &tokio::sync::watch::Sender<Arc<ConsensusMode>>,
-    at: &mut H256,
+    best: &tokio::sync::watch::Sender<(H256, u32)>,
     request: ConsensusRequest,
 ) -> Result<Option<ConsensusReply>, shukuzo_store::StoreError> {
     match request {
@@ -493,7 +501,7 @@ async fn request(
                 && (with_state || aux.is_new_best)
             {
                 let selection = if with_state { Selection::Restored } else { Selection::Imported };
-                engines.publish(store, at, published, selection)?;
+                engines.publish(store, best, published, selection)?;
             }
             return Ok(Some(ConsensusReply::Import { reply, result: imported }));
         }
@@ -543,9 +551,11 @@ pub(crate) fn start(
     let (requests, receiving) = tokio::sync::mpsc::channel(CONSENSUS_REQUESTS);
     let (finality, finalizing) = tokio::sync::mpsc::channel(CONSENSUS_REQUESTS);
     let (register, registered) = tokio::sync::oneshot::channel();
-    let (at, restored) = engines.initial(store)?;
+    let (head, restored) = engines.initial(store)?;
     let (published, state) = tokio::sync::watch::channel(restored);
-    let consensus = Consensus { requests, finality, state, received: None, context };
+    let (best, announced) = tokio::sync::watch::channel(head);
+    let consensus =
+        Consensus { requests, finality, state, best: announced, received: None, context };
     spawn.spawn_blocking(
         "live-consensus",
         Some("block-import"),
@@ -557,7 +567,7 @@ pub(crate) fn start(
                 engines,
                 grandpa,
                 Receivers { requests: receiving, finality: finalizing, registering: registered },
-                Publishing { at, published },
+                Publishing { best, published },
             ),
         )
         .boxed(),

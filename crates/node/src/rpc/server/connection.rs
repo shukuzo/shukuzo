@@ -671,7 +671,10 @@ impl Connection {
                     &mut self.out,
                     self.endpoint.input_limit(),
                     &self.shared.input,
-                    Box::pin(calls.answer(shape, request_body, limiter, Some(&mut work))),
+                    Box::into_pin(Box::write(
+                        Box::new_uninit(),
+                        calls.answer(shape, request_body, limiter, Some(&mut work)),
+                    )),
                 )
                 .await?;
                 drop(input);
@@ -745,7 +748,10 @@ impl Connection {
                         &mut self.out,
                         self.endpoint.input_limit(),
                         &self.shared.input,
-                        Box::pin(calls.answer(shape, bytes, limiter, None)),
+                        Box::into_pin(Box::write(
+                            Box::new_uninit(),
+                            calls.answer(shape, bytes, limiter, None),
+                        )),
                     )
                     .await
                     {

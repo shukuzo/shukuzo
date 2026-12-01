@@ -4175,6 +4175,61 @@ fn warp_state_import_updates_block_announce_handshake() {
     });
 }
 
+/// A full-sync node's initial-sync imports, as SDK chain sync gives them while it is major syncing,
+/// move the best block its handshake gives a peer that connects afterwards.
+#[test]
+fn initial_sync_imports_update_block_announce_handshake() {
+    run(async |[directory, observer]| {
+        let input = document(&[(genesis().hash(), 0)]);
+        let (config, service) = open(directory.path(), &input, &["--sync=full"]);
+        let client = Arc::clone(&service.parts.client);
+        let mut importing = service.parts.import_queue.service();
+        let (mut tasks, network, _, _) = Running::start(config, service);
+        let mut parent = genesis();
+        let blocks: Vec<_> = (1..=3)
+            .map(|slot| {
+                parent = aura(&parent, slot, Vec::new());
+                (parent.clone(), None)
+            })
+            .collect();
+        importing.import_blocks(BlockOrigin::NetworkInitialSync, incoming(&blocks));
+        until(
+            "the node imports its initial-sync blocks",
+            &mut [("node", &mut tasks)],
+            &client,
+            |info| info.best_hash == parent.hash(),
+        )
+        .await;
+        let only = address(&network);
+        let mut follower = sdk_node::<Litep2pNetworkBackend>(
+            &input,
+            observer.path(),
+            &["--sync=full", "--reserved-only", &format!("--reserved-nodes={only}")],
+            Role::Full,
+            false,
+        );
+        let sync = Arc::clone(&follower.sync);
+        let observed = alive(
+            "the SDK observer learns the node's best block",
+            &mut [("SDK observer", &mut follower.tasks), ("node", &mut tasks)],
+            async {
+                loop {
+                    let peers = sync.peers_info().await.unwrap();
+                    if let Some((_, peer)) = peers.into_iter().find(|(id, _)| *id == only.peer_id) {
+                        break (peer.best_hash, peer.best_number);
+                    }
+                    tokio::time::sleep(shukuzo_test_utils::process::INTERVAL).await;
+                }
+            },
+        )
+        .await;
+        assert_eq!(observed, (parent.hash(), parent.number));
+        drop(sync);
+        shukuzo_test_support::service::shutdown(follower.tasks.tasks).await;
+        tasks.stop().await;
+    });
+}
+
 /// A warp target's finality is checked at bootstrap, before a later justified block advances it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warp_bootstrap_finality_precedes_forward_execution() {
