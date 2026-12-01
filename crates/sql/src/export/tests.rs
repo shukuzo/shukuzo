@@ -98,5 +98,5 @@ fn parquet_refuses_repeated_struct_members() {
     let mut bytes = Vec::new();
     let error = format!("{}", Writer::new(&mut bytes, schema, Format::Parquet).unwrap_err());
     assert!(error.contains("duplicate export field \"duplicate\" at record"), "{error}");
-    assert!(bytes.is_empty());
+    assert_eq!(bytes, Vec::<u8>::new());
 }

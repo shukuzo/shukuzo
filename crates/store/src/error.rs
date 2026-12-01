@@ -761,6 +761,7 @@ impl StoreError {
             | Self::InvalidExtent
             | Self::InvalidHardForks
             | Self::InvalidHeaderPath
+            | Self::InvalidIndexDomain(_)
             | Self::InvalidOrder
             | Self::InvalidProof
             | Self::InvalidSs58Format
@@ -831,7 +832,6 @@ impl StoreError {
             }
             Self::InvalidArrays(source) => kind(source.kind()),
             Self::InvalidExtrinsic(source) => kind(source.kind()),
-            Self::InvalidIndexDomain(_) => ErrorKind::Source,
             Self::InvalidMerkle(source) => kind(source.kind()),
             Self::InvalidScale(source) => kind(source.kind()),
             Self::InvalidSchema(source) => kind(source.kind()),

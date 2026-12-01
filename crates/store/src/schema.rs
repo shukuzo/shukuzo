@@ -236,16 +236,6 @@ pub enum FileSchema {
     },
 }
 
-/// Decodes one raw body page using the selected runtime's extrinsic schema.
-#[cfg(any(test, feature = "testing"))]
-pub fn decode_extrinsics(
-    batch: RecordBatch,
-    table: &Arc<shukuzo_core::extrinsic::table::Table>,
-    charge: Charge,
-) -> Result<ExtrinsicBatches, StoreError> {
-    decode_extrinsics_selected(batch, table, None, None, charge)
-}
-
 /// Value paths of a storage value or an extrinsic with the programs that decode them under one
 /// metadata, compiled once for every batch decoded with them.
 pub enum Selected {
@@ -575,13 +565,12 @@ impl Storage {
         self: &Arc<Self>,
         rows: Vec<crate::file::Row>,
         entry: &Entry,
-        columns: Option<Arc<[usize]>>,
+        columns: Option<&[usize]>,
         value: Option<Arc<Selected>>,
         limit: Option<core::num::NonZeroUsize>,
         mut charge: Charge,
     ) -> Result<Batches, StoreError> {
-        self.projection(columns.as_deref(), value, charge.split(0))?
-            .rows(rows, entry, limit, charge)
+        self.projection(columns, value, charge.split(0))?.rows(rows, entry, limit, charge)
     }
 
     /// Decodes one bounded delivery of borrowed versions into the caller's charge.
@@ -589,11 +578,11 @@ impl Storage {
         self: &Arc<Self>,
         rows: &[crate::file::Version<'_>],
         entry: &Entry,
-        columns: Option<Arc<[usize]>>,
+        columns: Option<&[usize]>,
         value: Option<Arc<Selected>>,
         charge: &mut Charge,
     ) -> Result<Option<RecordBatch>, StoreError> {
-        self.projection(columns.as_deref(), value, charge.split(0))?.versions(rows, entry, charge)
+        self.projection(columns, value, charge.split(0))?.versions(rows, entry, charge)
     }
 
     /// Compiles the native output shape of a declaration and its selected value.
@@ -661,16 +650,6 @@ impl Storage {
             return Err(StoreError::InvalidColumns);
         }
         Ok(())
-    }
-
-    /// Every typed batch `batch` decodes to.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn decode(
-        self: &Arc<Self>,
-        batch: RecordBatch,
-        charge: Charge,
-    ) -> Result<Vec<RecordBatch>, StoreError> {
-        self.decode_batches(batch, charge)?.collect()
     }
 
     /// The typed columns of the entry's keys and value.

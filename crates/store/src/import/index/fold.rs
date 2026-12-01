@@ -199,25 +199,9 @@ impl<'wanted> Fold<'wanted> {
             let Wanted { index, declarations: schemas, blocks, occurrence: _ } = source;
             let point = blocks.start().saturating_sub(1).max(history);
             let changed = point.saturating_add(1)..=*blocks.end();
-            let mut selected = if changed.is_empty() || !source.derives(Occurrence::Keys) {
-                Selection { runs: Vec::new(), required: BTreeSet::new() }
-            } else {
-                let _selection_guard =
-                    crate::import::charge(retained.budget(), index.encoded_size())?;
-                declarations(
-                    &file::Storage::Changes((*index).clone()),
-                    &changed,
-                    schemas,
-                    &mut retained,
-                )?
-            };
+            let mut selected = key_selection(source, &changed, &mut retained)?;
             for entry in &selected.required {
-                if !pending.contains(entry) {
-                    retained.grow(
-                        entry.encoded_size() + crate::availability::tree_bytes::<Entry>(2)?,
-                    )?;
-                    let _ = pending.insert(entry.clone());
-                }
+                require(&mut pending, entry, &mut retained)?;
             }
             let occurring = (*blocks.start()).max(history)..=*blocks.end();
             let current_events = if source.derives(Occurrence::Events) {
@@ -226,12 +210,7 @@ impl<'wanted> Fold<'wanted> {
                 Vec::new()
             };
             for event in &current_events {
-                if !pending.contains(event.entry) {
-                    retained.grow(
-                        event.entry.encoded_size() + crate::availability::tree_bytes::<Entry>(2)?,
-                    )?;
-                    let _ = pending.insert(event.entry.clone());
-                }
+                require(&mut pending, event.entry, &mut retained)?;
             }
             event_sources.push(current_events);
             let mut incompatible = None;
@@ -470,9 +449,9 @@ impl<'wanted> Fold<'wanted> {
             }
         }
         // reason: rows arrive only between begin and end of their source.
-        let source = self.source.as_ref().expect("an active source merge receives rows");
-        if source.next_event.is_some() {
-            let Entry::Main(prefix) = &source.entry else {
+        let active = self.source.as_ref().expect("an active source merge receives rows");
+        if active.next_event.is_some() {
+            let Entry::Main(prefix) = &active.entry else {
                 return Err(StoreError::UnsupportedEntry);
             };
             if row.key() != prefix.bytes() {
@@ -589,8 +568,7 @@ impl<'wanted> Fold<'wanted> {
             return Ok(false);
         }
         // reason: the fold ends a source only after it began one.
-        let source = self.source.as_ref().expect("a source is active");
-        let strict = source.next_event.is_some();
+        let strict = self.source.as_ref().expect("a source is active").next_event.is_some();
         if strict {
             let end = self
                 .wanted
@@ -879,6 +857,38 @@ impl<'wanted> Fold<'wanted> {
         }
         Ok(true)
     }
+}
+
+/// The declaration runs a keys file of `source` selects over its `changed` blocks: none where the
+/// file changes nothing or derives no keys.
+fn key_selection<'wanted>(
+    source: &Wanted<'wanted>,
+    changed: &RangeInclusive<u32>,
+    retained: &mut Charge,
+) -> Result<Selection<'wanted>, StoreError> {
+    if changed.is_empty() || !source.derives(Occurrence::Keys) {
+        return Ok(Selection { runs: Vec::new(), required: BTreeSet::new() });
+    }
+    let _selection_guard = crate::import::charge(retained.budget(), source.index.encoded_size())?;
+    declarations(
+        &file::Storage::Changes(source.index.clone()),
+        changed,
+        source.declarations,
+        retained,
+    )
+}
+
+/// Adds `entry` to the source entries the fold reads, charging `retained` for it once.
+fn require(
+    pending: &mut BTreeSet<Entry>,
+    entry: &Entry,
+    retained: &mut Charge,
+) -> Result<(), StoreError> {
+    if !pending.contains(entry) {
+        retained.grow(entry.encoded_size() + crate::availability::tree_bytes::<Entry>(2)?)?;
+        let _ = pending.insert(entry.clone());
+    }
+    Ok(())
 }
 
 fn missing_event(blocks: &RangeInclusive<u32>, events: &Events<'_>) -> Option<u32> {

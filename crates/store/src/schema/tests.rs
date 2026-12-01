@@ -9,7 +9,7 @@ impl crate::schema::Storage {
     pub(crate) fn decode_selected_batches(
         self: &Arc<Self>,
         batch: RecordBatch,
-        columns: Option<Arc<[usize]>>,
+        columns: Option<&[usize]>,
         value: Option<&[Vec<usize>]>,
         admit: shukuzo_core::memory::Charge,
     ) -> Result<impl Iterator<Item = Result<RecordBatch, StoreError>> + Send + use<>, StoreError>

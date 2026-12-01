@@ -605,7 +605,7 @@ impl Store {
         let verified = self.pool.install(|| {
             ordinary
                 .into_par_iter()
-                .filter_map(|proof| judged(&sets, head, proof, self.hasher()))
+                .filter_map(|proof| judged(&sets, head, proof, *self.hasher()))
                 .collect::<Vec<_>>()
         });
         if let Some((_, proved)) = verified.iter().find(|(valid, _)| !valid) {
@@ -1199,7 +1199,7 @@ fn judged(
     sets: &Sets,
     head: u32,
     block: Proved,
-    hasher: &crate::SeedableRandomState,
+    hasher: crate::SeedableRandomState,
 ) -> Option<(bool, Proved)> {
     let Proved { hash, header, proof } = block;
     let (set_id, voters) = sets.at(header.number, head)?;

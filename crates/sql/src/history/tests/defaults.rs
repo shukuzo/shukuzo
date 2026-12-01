@@ -96,7 +96,11 @@ fn argument(storage: &Arc<shukuzo_store::schema::Storage>, suffix: Vec<u8>) -> S
         ],
     )
     .unwrap();
-    let batch = storage.decode(raw, shukuzo_core::memory::Charge::default()).unwrap().remove(0);
+    let batch = storage
+        .decode_batches(raw, shukuzo_core::memory::Charge::default())
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .unwrap()
+        .remove(0);
     ScalarValue::try_from_array(batch.column(0), 0).unwrap()
 }
 

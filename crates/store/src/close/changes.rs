@@ -36,17 +36,12 @@ struct Row {
 pub(crate) fn storage_batch(
     batch: RecordBatch,
     storage: &Arc<Storage>,
-    columns: Option<Arc<[usize]>>,
+    columns: Option<&[usize]>,
     value: Option<Arc<Selected>>,
     mut charge: Charge,
 ) -> Result<Batches, StoreError> {
-    let projection = StorageProjection::new(
-        storage,
-        columns.as_deref(),
-        value,
-        ArrowShape::Columns,
-        charge.split(0),
-    )?;
+    let projection =
+        StorageProjection::new(storage, columns, value, ArrowShape::Columns, charge.split(0))?;
     let typed = projection.decoder(Input::Batch(batch), None);
     Ok(Batches::new(typed, charge))
 }

@@ -9,8 +9,8 @@ use sp_core::H256;
 use crate::close::merge::{Merge, Parent, Role};
 use crate::file::{self, Kind};
 use crate::import::cursor;
+use crate::import::index::Wanted;
 use crate::import::index::fold::Fold;
-use crate::import::index::{Sources, Wanted};
 use crate::{StoreError, schema};
 use shukuzo_core::memory::{Budget, Charge};
 
@@ -163,30 +163,24 @@ impl Drop for Input {
 /// its changes; event values and bodies arrive per row. Derived Index files are never read.
 #[expect(
     clippy::too_many_arguments,
-    reason = "index streaming receives storage and body declarations, the history boundary, and explicit resource and output owners"
+    reason = "index streaming receives the wanted region, the body declarations, the history boundary, and explicit resource and output owners"
 )]
 pub(crate) fn rows(
     core: &Arc<crate::store::Core>,
     captured: Option<&Arc<crate::store::Committed>>,
     chain: &crate::chain::Chain,
-    index: &Entry,
-    occurrence: Option<super::identity::Occurrence>,
-    schemas: &[(RangeInclusive<u32>, Option<Sources>)],
+    wanted: Wanted<'_>,
     declarations: &[(RangeInclusive<u32>, Option<schema::FileSchema>)],
-    blocks: RangeInclusive<u32>,
     history: u32,
     budget: Option<&Arc<Budget>>,
     batch_rows: usize,
     active: Option<&dyn Fn() -> bool>,
     emit: &mut dyn FnMut(Vec<file::Row>, Charge) -> Result<bool, StoreError>,
 ) -> Result<(), StoreError> {
+    let blocks = wanted.blocks().clone();
     let parent = blocks.start().saturating_sub(1);
     let point = parent.max(history);
-    let wanted = Wanted::new(index, schemas, blocks.clone());
-    let wanted = [match occurrence {
-        Some(occurrence) => wanted.kind(occurrence),
-        None => wanted,
-    }];
+    let wanted = [wanted];
     let read = Read { core, genesis: chain.genesis_hash(), point, budget };
     derive(
         &read,
@@ -518,8 +512,8 @@ mod tests {
     use sp_core::crypto::AccountId32;
 
     use crate::file::{self, Kind};
-    use crate::import::index::Sources;
     use crate::import::index::tests::{Blob, entry, evented, extension, metadata, path, schema};
+    use crate::import::index::{Sources, Wanted};
     use shukuzo_core::memory::{Budget, Charge};
 
     thread_local! {
@@ -657,11 +651,8 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            &index,
-            None,
-            &schemas,
+            Wanted::new(&index, &schemas, 1..=6),
             &[],
-            1..=6,
             0,
             Some(&budget),
             2,
@@ -762,11 +753,8 @@ mod tests {
                 store.core(),
                 None,
                 store.chain(),
-                &index,
-                None,
-                &schemas,
+                Wanted::new(&index, &schemas, 1..=end),
                 &[],
-                1..=end,
                 0,
                 Some(&budget),
                 17,
@@ -804,11 +792,8 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            &index,
-            None,
-            &schemas,
+            Wanted::new(&index, &schemas, 1..=end),
             &[],
-            1..=end,
             0,
             Some(&budget),
             17,
@@ -977,11 +962,8 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            index,
-            None,
-            schemas,
+            Wanted::new(index, schemas, blocks),
             &[],
-            blocks,
             0,
             Some(budget),
             1,
@@ -1220,11 +1202,8 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            &index,
-            None,
-            &schemas,
+            Wanted::new(&index, &schemas, 1..=1),
             &[],
-            1..=1,
             0,
             Some(&refused),
             1,
@@ -1267,11 +1246,8 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            &index,
-            None,
-            &schemas,
+            Wanted::new(&index, &schemas, 1..=1),
             &[],
-            1..=1,
             0,
             Some(&refused),
             1,

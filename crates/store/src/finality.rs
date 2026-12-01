@@ -1224,7 +1224,7 @@ impl AuthoritySet {
         let Ok(justification) = decoded else {
             return Err(StoreError::from(sp_blockchain::Error::JustificationDecode));
         };
-        finalizes(&justification, target, self.set_id, &self.voters.set, &self.hasher)
+        finalizes(&justification, target, self.set_id, &self.voters.set, self.hasher)
     }
 
     fn enact(&mut self, number: u32) -> Result<(), StoreError> {
@@ -1456,14 +1456,14 @@ pub(crate) fn finalizes(
     target: &(H256, u32),
     set_id: u64,
     voters: &Voters,
-    hasher: &crate::SeedableRandomState,
+    hasher: crate::SeedableRandomState,
 ) -> Result<(), StoreError> {
     let commit = &justification.commit;
     if (commit.target_hash, commit.target_number) != *target {
         return Err(bad("invalid commit target in grandpa justification"));
     }
     let mut headers =
-        HashMap::with_capacity_and_hasher(justification.votes_ancestries.len(), *hasher);
+        HashMap::with_capacity_and_hasher(justification.votes_ancestries.len(), hasher);
     headers.extend(justification.votes_ancestries.iter().map(|header| (header.hash(), header)));
     let ancestry = Ancestry(headers);
     if !finality_grandpa::validate_commit(commit, voters, &ancestry)

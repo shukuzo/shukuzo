@@ -1345,6 +1345,12 @@ fn paused_lookup_holds_no_candidate_journal() {
     }
 }
 
+/// The bounded store's cache budget in `stalled_journals_stay_within_the_node_share`: each node
+/// cache shard admits its first table, charged at three times its allocation, and the head's node
+/// with room to spare, so the size of the shards' own structs does not decide whether the read
+/// before the stall fills the cache.
+const STALL_BUDGET: u64 = 320 << 10;
+
 /// A finality stall keeps its journals in memory within the trie nodes' share of the cache budget.
 /// After every import of a stall four times that share's size, the journals in memory and the
 /// node cache's allocation together stay within the share, so the held bytes grow with the write
@@ -1361,7 +1367,7 @@ fn stalled_journals_stay_within_the_node_share() {
     let chain = Signed::new();
     let (small, large) =
         (shukuzo_test_utils::directory::scratch(), shukuzo_test_utils::directory::scratch());
-    let bounded = chain.open_within(small.path(), 256 << 10);
+    let bounded = chain.open_within(small.path(), STALL_BUDGET);
     let unbounded = chain.open_within(large.path(), 64 << 20);
     let child = ChildInfo::new_default(b"stall");
     let genesis = chain.headers[0].clone();
@@ -1404,7 +1410,7 @@ fn stalled_journals_stay_within_the_node_share() {
         parent = header;
         assert!(
             bounded.nodes.journals() + crate::nodes::tests::allocated(&bounded.nodes)
-                <= crate::cache::split(256 << 10).nodes,
+                <= crate::cache::split(STALL_BUDGET).nodes,
             "{}",
             headers.len()
         );

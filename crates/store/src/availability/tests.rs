@@ -438,7 +438,7 @@ fn availability_is_computed_from_authenticated_absence() {
         let interval = at(&availability, block);
         assert_eq!(interval.absent.contains(&created), (base + 1..=base + 2).contains(&block));
         assert_eq!(interval.absent.contains(&child), written.contains(&block));
-        assert!(interval.absent.is_subset(&interval.available));
+        assert!(interval.absent.iter().all(|entry| interval.available.contains(entry)));
     }
     remove(&store, &Kind::Chain(Chain::Merkle), base + 2);
     let availability = store.availability(base..=base + 5).unwrap();

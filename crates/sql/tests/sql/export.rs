@@ -51,7 +51,10 @@ fn encoded(ty: scale_info::MetaType, values: Vec<Vec<u8>>) -> RecordBatch {
     )
     .unwrap();
     let schema = storage.fields();
-    let batches = storage.decode(raw, shukuzo_core::memory::Charge::default()).unwrap();
+    let batches = storage
+        .decode_batches(raw, shukuzo_core::memory::Charge::default())
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .unwrap();
     let batch = concat_batches(&schema, &batches).unwrap();
     let schema = Arc::new(schema.as_ref().clone().with_metadata(std::collections::HashMap::from(
         [("shukuzo.status".into(), "{\"inputs\":[],\"generated\":true}".into())],

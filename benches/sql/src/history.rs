@@ -157,14 +157,7 @@ fn direct(
         match &columns {
             Some(columns) => batches.extend(
                 typed
-                    .decode_rows(
-                        rows,
-                        &entry,
-                        Some(Arc::clone(columns)),
-                        None,
-                        None,
-                        admit.split(0),
-                    )
+                    .decode_rows(rows, &entry, Some(&columns[..]), None, None, admit.split(0))
                     .unwrap()
                     .map(Result::unwrap),
             ),

@@ -1,10 +1,24 @@
 use core::time::Duration;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read as _, Seek as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
 /// The variable naming the test a child process of the test binary runs alone.
 const ALONE: &str = "SHUKUZO_TEST_ALONE";
+
+/// The variable naming the directory a parent test hands the child process it starts.
+const DIRECTORY: &str = "SHUKUZO_TEST_DIRECTORY";
+
+/// The value the parent test set in `variable` for this child process of the test binary.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a shared test helper has no `main` to read the variable in; the parent sets it for the child"
+)]
+fn from_parent(variable: &str) -> Option<OsString> {
+    std::env::var_os(variable)
+}
 
 /// Runs `test` as the only test of a child process of this test binary, for a test whose subject
 /// is the process itself: a signal it raises reaches every thread of the process, and so every
@@ -12,14 +26,10 @@ const ALONE: &str = "SHUKUZO_TEST_ALONE";
 /// set; the parent asserts that it passed.
 /// The parent ends the process at [`PROGRESS`], including workers its scopes cannot join
 /// and, on Unix, nested commands in the test's process group.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a shared test helper has no `main` to read the variable in; the parent sets it for the child"
-)]
 pub fn alone(test: impl FnOnce()) {
     let thread = std::thread::current();
     let name = thread.name().expect("libtest names each test thread");
-    if std::env::var_os(ALONE).is_some_and(|alone| alone == name) {
+    if from_parent(ALONE).is_some_and(|alone| alone == name) {
         return test();
     }
     let output = output(
@@ -87,6 +97,20 @@ pub fn test_command(name: &str) -> std::io::Result<Command> {
         .env("RUST_BACKTRACE", "1")
         .env(ALONE, name);
     Ok(command)
+}
+
+/// Runs this test binary by its exact test name, as [`test_command`] does, handing the child
+/// `directory`, which it reads with [`handed_directory`].
+pub fn test_command_in(name: &str, directory: &Path) -> std::io::Result<Command> {
+    let mut command = test_command(name)?;
+    let _ = command.env(DIRECTORY, directory);
+    Ok(command)
+}
+
+/// The directory the parent test handed this process with [`test_command_in`], when this process
+/// is that child.
+pub fn handed_directory() -> Option<PathBuf> {
+    from_parent(DIRECTORY).map(PathBuf::from)
 }
 
 /// Captures streams in files so waiting for their pipe readers cannot outlive the process.

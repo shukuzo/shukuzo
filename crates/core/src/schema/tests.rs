@@ -1,5 +1,6 @@
 use crate::error::ErrorKind;
 use crate::schema::{Schema, SchemaError, reachable};
+use core::assert_matches;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use scale_info::{Registry, TypeDef, TypeInfo, meta_type};
 use std::sync::{Arc, Barrier};
@@ -245,5 +246,5 @@ fn finney_fixed_point_fields_state_the_fractional_bits() {
     assert_eq!(bits.data_type(), &arrow::datatypes::DataType::Decimal256(39, 0));
     assert_eq!(bits.metadata().get("width").map(String::as_str), Some("128"));
     assert_eq!(bits.metadata().get("signed").map(String::as_str), Some("true"));
-    assert!(bits.metadata().get("fractional_bits").unwrap().parse::<u8>().is_ok());
+    assert_matches!(bits.metadata().get("fractional_bits").unwrap().parse::<u8>(), Ok(_));
 }

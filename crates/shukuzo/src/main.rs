@@ -423,6 +423,20 @@ fn store_randomness(entropy: &[u8; ENTROPY_BYTES]) -> Randomness {
     Randomness { identity: BlakeTwo256::hash(entropy).0 }
 }
 
+/// The shared parameters of `subcommand`, which configure its logging.
+fn shared_params(subcommand: &Subcommand) -> &sc_cli::SharedParams {
+    match subcommand {
+        Subcommand::Run(run) => run.shared_params(),
+        Subcommand::Import(command) => command.shared_params(),
+        Subcommand::Query(query) => query.connection.shared_params(),
+        Subcommand::Shell(shell) => shell.shared_params(),
+        Subcommand::Prove(prove) => prove.shared_params(),
+        Subcommand::Verify(verify) => verify.shared_params(),
+        Subcommand::Status(status) => status.shared_params(),
+        Subcommand::CheckStore(check) => check.shared_params(),
+    }
+}
+
 /// The environment variables that configure logging, read once by `main`.
 #[derive(Clone, Copy)]
 struct Environment<'value> {
@@ -462,16 +476,7 @@ fn run(
         // reason: standard error is the last channel; a failed write has nowhere to be reported.
         writeln!(stderr, "{warning}").unwrap_or(());
     }
-    let shared = match &cli.command {
-        Subcommand::Run(run) => run.shared_params(),
-        Subcommand::Import(command) => command.shared_params(),
-        Subcommand::Query(query) => query.connection.shared_params(),
-        Subcommand::Shell(shell) => shell.shared_params(),
-        Subcommand::Prove(prove) => prove.shared_params(),
-        Subcommand::Verify(verify) => verify.shared_params(),
-        Subcommand::Status(status) => status.shared_params(),
-        Subcommand::CheckStore(check) => check.shared_params(),
-    };
+    let shared = shared_params(&cli.command);
     let filter = cli::logging::init(shared, cli.log_format, rust_log, no_color, journal_stream)
         .map_err(application)?;
     service::global_pool()?;
@@ -725,6 +730,22 @@ fn output<T: std::process::Termination>(
     }
 }
 
+/// The Flight SQL server over `store`, which calls runtime APIs through the client's executor and
+/// reports to the node's metrics registry when it has one.
+fn flight_server(
+    config: &Configuration,
+    store: &Arc<Store>,
+    partial: &service::Service,
+) -> Result<Server, CommandError> {
+    let metrics =
+        config.prometheus_registry().map(shukuzo_sql::flight::Metrics::register).transpose()?;
+    let head = Head::new(Arc::clone(store))
+        .with_executor(Arc::new(partial.parts.client.executor().clone()))
+        .with_planning_worker(service::planning_worker()?);
+    Ok(Server::new(Arc::new(head), QUERY_BYTES, FLIGHT_BYTES / QUERY_BYTES, metrics)
+        .with_serving(Arc::clone(&partial.parts.serving), service::TARGET))
+}
+
 /// What the start's blocking work hands back once the store is open and the client assembled.
 struct Opened {
     config: Configuration,
@@ -803,13 +824,7 @@ async fn serve(
     let prepared = prepared?;
     announce_open(&store, &prepared)?;
     let Opened { config: configured, partial, directory: _, new: _, bytes: _ } = prepared;
-    let metrics =
-        configured.prometheus_registry().map(shukuzo_sql::flight::Metrics::register).transpose()?;
-    let head = Head::new(Arc::clone(&store))
-        .with_executor(Arc::new(partial.parts.client.executor().clone()))
-        .with_planning_worker(service::planning_worker()?);
-    let server = Server::new(Arc::new(head), QUERY_BYTES, FLIGHT_BYTES / QUERY_BYTES, metrics)
-        .with_serving(Arc::clone(&partial.parts.serving), service::TARGET);
+    let server = flight_server(&configured, &store, &partial)?;
     let listen_addresses = configured.network.listen_addresses.clone();
     let listening = addresses(&flight)?;
     let service::Started { task_manager, network, rpc, shutdown } =

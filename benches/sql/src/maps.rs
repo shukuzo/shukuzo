@@ -308,7 +308,7 @@ fn direct(
         let mut rows = read.unwrap();
         rows.retain(|row| row.payload() != [0]);
         for batch in storage
-            .decode_rows(rows, &entry, Some(Arc::clone(columns)), None, None, decoding.split(0))
+            .decode_rows(rows, &entry, Some(&columns[..]), None, None, decoding.split(0))
             .unwrap()
         {
             let batch = batch.unwrap();

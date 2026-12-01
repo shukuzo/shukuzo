@@ -24,6 +24,7 @@ use crate::chain::Request;
 use crate::code::history::{Family as _, HeapPages};
 use crate::execution::Backend;
 use crate::file::packed::{Binding, Packed, RegionKey};
+use crate::import::Occurrence;
 use crate::store::tests::PowerLoss;
 
 pub(crate) fn starting() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Arc<Backend>) {
@@ -3142,7 +3143,6 @@ fn index_files_derived_before_validation_joins_equal_those_derived_after() {
     let unjoined = below();
     unjoined.starting();
     assert!(unjoined.store.validated().unwrap().is_none_or(|validated| validated < BELOW_STARTING));
-    use crate::import::Occurrence;
     for occurrence in [Occurrence::Events, Occurrence::Keys, Occurrence::Signers] {
         let logical = crate::close::tests::kept_account_index();
         let entry = unjoined.store.core().interpretation.entry(occurrence, &logical).unwrap();
@@ -3905,8 +3905,7 @@ fn the_first_history_point_moves_when_validation_joins() {
     let index = BTreeSet::from([entry.clone()]);
     let imported = BELOW_WARP + 1;
     assert_eq!(first(&below.store), Some(imported));
-    let entry =
-        below.store.core().interpretation.entry(crate::import::Occurrence::Keys, &entry).unwrap();
+    let entry = below.store.core().interpretation.entry(Occurrence::Keys, &entry).unwrap();
     let held = |store: &Store| {
         rows(store, crate::store::FILES)
             .into_iter()

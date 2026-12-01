@@ -167,7 +167,7 @@ fn direct(
     let mut admit = memory::admission("point columns", &pool);
     let schema = fields(storage);
     let column = storage.fields().index_of("value").unwrap();
-    let columns = Arc::from([column]);
+    let columns = [column];
     let mut batches = Vec::new();
     for (index, key) in keys.iter().enumerate() {
         let entry = Entry::Main(Entry::of(key).into_owned());
@@ -178,7 +178,7 @@ fn direct(
             continue;
         };
         for batch in storage
-            .decode_rows(vec![row], &entry, Some(Arc::clone(&columns)), None, None, admit.split(0))
+            .decode_rows(vec![row], &entry, Some(&columns[..]), None, None, admit.split(0))
             .unwrap()
         {
             let batch = batch.unwrap();

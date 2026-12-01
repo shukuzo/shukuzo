@@ -3,6 +3,7 @@ use crate::history::tests;
 use crate::session::{Head, Session};
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{DataType, Decimal256Type, Schema, UInt32Type, i256};
+use core::time::Duration;
 use datafusion::common::ParamValues;
 use datafusion::dataframe::DataFrame;
 use frame_metadata::{RuntimeMetadataPrefixed, v15};
@@ -19,6 +20,7 @@ use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys::CODE;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 #[derive(Encode, TypeInfo)]
 struct Record<E: TypeInfo + 'static> {
@@ -547,7 +549,7 @@ async fn reads_one_event_record_across_body_batches() {
     assert!(first.num_rows() > 0);
     assert!(pool.reserved() > 0);
     drop(first);
-    tokio::time::timeout(core::time::Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         while pool.reserved() != 0 {
             tokio::task::yield_now().await;
         }
@@ -572,6 +574,7 @@ async fn discovery_uses_the_same_outcome_schema_as_the_session_block() {
         "SELECT column_name, is_nullable, data_type FROM information_schema.columns          WHERE table_schema = 'public' AND table_name LIKE 'extrin_ics' AND ordinal_position >= 8          ORDER BY ordinal_position",
     ).await;
     let connection = Arc::new(crate::flight::Connection::new(16 << 20));
+    let clock = crate::flight::Clock::new(|| SystemTime::UNIX_EPOCH + Duration::from_secs(1000));
     let server = crate::flight::Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
     let request = CommandStatementQuery {
         query: String::from("SELECT * FROM extrinsics WHERE block = 4095"),
@@ -591,12 +594,11 @@ async fn discovery_uses_the_same_outcome_schema_as_the_session_block() {
     let mut descriptor =
         tonic::Request::new(FlightDescriptor::new_cmd(request.as_any().encode_to_vec()));
     let _ = descriptor.extensions_mut().insert(Arc::clone(&connection));
-    let _ =
-        descriptor.extensions_mut().insert(crate::flight::Clock::new(std::time::SystemTime::now));
+    let _ = descriptor.extensions_mut().insert(clock.clone());
     let mut reply = server.get_flight_info(descriptor).await.unwrap().into_inner();
     let mut ticket = tonic::Request::new(reply.endpoint.remove(0).ticket.unwrap());
     let _ = ticket.extensions_mut().insert(connection);
-    let _ = ticket.extensions_mut().insert(crate::flight::Clock::new(std::time::SystemTime::now));
+    let _ = ticket.extensions_mut().insert(clock);
     let response = server.do_get(ticket).await.unwrap().into_inner();
     let batches: Vec<_> = FlightRecordBatchStream::new_from_flight_data(
         response.map_err(arrow_flight::error::FlightError::from),

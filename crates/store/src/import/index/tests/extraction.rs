@@ -78,6 +78,14 @@ pub(crate) fn signer<'encoded>(
         .map_err(|error| at_input(block, input(), StoreError::from(error).reservation()))
 }
 
+/// An event record the scanner reported, at its place in the block.
+struct Scanned<'record> {
+    block: u32,
+    position: u32,
+    record: &'record [u8],
+    found: &'record [ScannedMember],
+}
+
 /// The complete event record and the extent of its event member, excluding phase and topics.
 pub(crate) struct Events {
     program: Program,
@@ -134,7 +142,8 @@ impl Events {
         let decoded =
             self.program.scan_members(&mut input, count, &mut walk, |position, record, found| {
                 next = position + 1;
-                match self.record(types, entry, block, position, record, found, admit, &mut emit) {
+                let scanned = Scanned { block, position, record, found };
+                match self.record(types, entry, &scanned, admit, &mut emit) {
                     Ok(true) => ControlFlow::Continue(()),
                     Ok(false) => ControlFlow::Break(Ok(())),
                     Err(error) => ControlFlow::Break(Err(error)),
@@ -157,13 +166,11 @@ impl Events {
         &self,
         types: &BTreeSet<u32>,
         entry: &Entry,
-        block: u32,
-        position: u32,
-        record: &[u8],
-        found: &[ScannedMember],
+        scanned: &Scanned<'_>,
         admit: &mut Charge,
         emit: &mut impl FnMut(Row) -> Result<bool, StoreError>,
     ) -> Result<bool, StoreError> {
+        let &Scanned { block, position, record, found } = scanned;
         let Some((suffix, used)) = event_suffix(record, &self.keyed, position) else {
             return Err(at_input(
                 block,

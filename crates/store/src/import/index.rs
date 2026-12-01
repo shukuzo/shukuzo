@@ -620,7 +620,8 @@ pub(crate) fn schemas(
     charge: &mut Charge,
 ) -> Result<BTreeMap<Entry, Sources>, StoreError> {
     let mut indices = BTreeMap::new();
-    for (index, sources) in pruning::candidates(runtimes, metadata, extension, selected, charge)? {
+    let candidates = pruning::candidates(runtimes, metadata, extension, selected, charge)?;
+    for (index, sources) in candidates {
         let mut schemas = Sources::new();
         for (entry, positions) in sources {
             if matches!(entry, Entry::Extrinsics) {
@@ -823,6 +824,17 @@ impl Folded {
         Ok(())
     }
 
+    /// Selects the first declaration run that reaches `block`.
+    fn select(&mut self, schemas: &[Declaration<'_>], block: u32) {
+        loop {
+            let run = schemas.get(self.selected).expect("a declaration covers every folded block");
+            if *run.blocks.end() >= block {
+                break;
+            }
+            self.selected += 1;
+        }
+    }
+
     /// Emits the membership transition of one block's write or declaration boundary.
     fn event(
         &mut self,
@@ -844,13 +856,7 @@ impl Folded {
             self.present = present;
         }
         let previous = self.selected;
-        loop {
-            let run = schemas.get(self.selected).expect("a declaration covers every folded block");
-            if *run.blocks.end() >= block {
-                break;
-            }
-            self.selected += 1;
-        }
+        self.select(schemas, block);
         if let Some(domains) = domains {
             let before_declared = declared_at(schemas, previous, entry);
             let after_declared = declared_at(schemas, self.selected, entry);
@@ -874,18 +880,12 @@ impl Folded {
         }
         let mut scratch = admit.split(0);
         let before = if before {
-            match declared_at(schemas, previous, entry) {
-                Some((schema, positions)) => members_in(schema, positions, key, &mut scratch)?,
-                None => BTreeSet::new(),
-            }
+            declared_members(schemas, previous, entry, key, &mut scratch)?
         } else {
             BTreeSet::new()
         };
         let next = if self.present {
-            match declared_at(schemas, self.selected, entry) {
-                Some((schema, positions)) => members_in(schema, positions, key, &mut scratch)?,
-                None => BTreeSet::new(),
-            }
+            declared_members(schemas, self.selected, entry, key, &mut scratch)?
         } else {
             BTreeSet::new()
         };
@@ -916,6 +916,21 @@ impl Folded {
 }
 
 /// The source declaration of `entry` in run `at`, if the run declares one.
+/// The members `key` has under the declaration of run `at`, none where that run does not declare
+/// `entry`.
+fn declared_members<'key>(
+    schemas: &[Declaration<'_>],
+    at: usize,
+    entry: &Entry,
+    key: &'key [u8],
+    admit: &mut Charge,
+) -> Result<Members<'key>, StoreError> {
+    match declared_at(schemas, at, entry) {
+        Some((schema, positions)) => members_in(schema, positions, key, admit),
+        None => Ok(BTreeSet::new()),
+    }
+}
+
 fn declared_at<'sources>(
     schemas: &[Declaration<'sources>],
     at: usize,

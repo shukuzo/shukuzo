@@ -68,7 +68,7 @@ fn decoded(
     rows: Vec<shukuzo_store::file::Row>,
     table: &Arc<Table>,
 ) -> Result<Vec<RecordBatch>, StoreError> {
-    shukuzo_store::schema::decode_extrinsics(
+    shukuzo_store::schema::decode_extrinsics_selected(
         shukuzo_store::import::batch(
             &Entry::Extrinsics,
             &rows,
@@ -76,6 +76,8 @@ fn decoded(
             shukuzo_store::import::Empty::Include,
         )?,
         table,
+        None,
+        None,
         crate::admission(),
     )?
     .collect()

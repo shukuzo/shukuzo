@@ -808,10 +808,11 @@ fn changes(
     let Ok(page_rows) = usize::try_from(file::PAGE_ROWS) else {
         return Err(StoreError::CountOverflow);
     };
+    let publication = history.lookup_publication(*range.start());
+    let wanted = history.wanted(entry, range)?.kind(occurrence);
     history.stream_index(
-        entry,
-        Some(occurrence),
-        range,
+        wanted,
+        publication,
         page_rows,
         Some(budget),
         Some(active),

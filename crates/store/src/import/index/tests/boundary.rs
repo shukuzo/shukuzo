@@ -53,7 +53,7 @@ fn a_key_keeps_its_membership_when_the_declared_integer_widens() {
     let old_members = members(&key, &[narrow.clone(), narrow], &[0]);
     let new_members = members(&key, &[wide], &[0]);
     let mut charge = admission();
-    assert!(boundary.changes(&old_members, &new_members, &mut charge).unwrap().is_empty());
+    assert_eq!(boundary.changes(&old_members, &new_members, &mut charge).unwrap(), []);
     assert_eq!(
         boundary.seeks(&UInt32Array::from(vec![65_536]), 0, &mut charge).unwrap(),
         [None, Some(vec![20, 1, 0, 0, 1, 0])]
@@ -121,8 +121,8 @@ fn an_untouched_key_uses_distinct_prefixes_for_retagged_members() {
     let boundary = Boundary::new(vec![old], vec![new], &mut admission()).unwrap();
     let mut charge = admission();
     let key = [0];
-    let before = members(&key, &[old_key.clone()], &[0]);
-    let after = members(&key, &[new_key.clone()], &[0]);
+    let before = members(&key, core::slice::from_ref(&old_key), &[0]);
+    let after = members(&key, core::slice::from_ref(&new_key), &[0]);
     assert_eq!(
         boundary.changes(&before, &after, &mut charge).unwrap(),
         [(vec![8, 0, 0], false), (vec![8, 1, 0], true)]
@@ -131,7 +131,7 @@ fn an_untouched_key_uses_distinct_prefixes_for_retagged_members() {
     let stable = [2];
     let before = members(&stable, &[old_key], &[0]);
     let after = members(&stable, &[new_key], &[0]);
-    assert!(boundary.changes(&before, &after, &mut charge).unwrap().is_empty());
+    assert_eq!(boundary.changes(&before, &after, &mut charge).unwrap(), []);
     let DataType::Struct(fields) = boundary.field().data_type() else { unreachable!() };
     let DataType::Struct(arms) = fields[1].data_type() else { unreachable!() };
     let arms_array = StructArray::new(

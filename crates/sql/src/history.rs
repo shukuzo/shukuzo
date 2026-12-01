@@ -156,6 +156,33 @@ impl Relation {
     fn outcomes(&self) -> Option<Arc<crate::outcome::Plan>> {
         if let Self::Outcomes { aligned: _, plan } = self { Some(Arc::clone(plan)) } else { None }
     }
+
+    /// The versions a read of this relation captures: the writes for committed changes, every
+    /// version otherwise.
+    const fn input_history(&self) -> InputHistory {
+        match self {
+            Self::Changes { aligned: _, prefix: _, removed: _, block_shares: _ } => {
+                InputHistory::Writes
+            }
+            Self::BodyPositions
+            | Self::AlignedBodies(_)
+            | Self::Outcomes { aligned: _, plan: _ } => InputHistory::All,
+            #[cfg(test)]
+            Self::Typed(_) | Self::Raw => InputHistory::All,
+        }
+    }
+
+    /// The block shares a scan of this relation partitions its blocks by; zero leaves them whole.
+    const fn block_shares(&self) -> usize {
+        match self {
+            Self::Changes { aligned: _, prefix: _, removed: _, block_shares } => *block_shares,
+            Self::BodyPositions
+            | Self::AlignedBodies(_)
+            | Self::Outcomes { aligned: _, plan: _ } => 1,
+            #[cfg(test)]
+            Self::Typed(_) | Self::Raw => 0,
+        }
+    }
 }
 
 /// Reads each key's latest logical version before decoding its declared value.
@@ -191,10 +218,7 @@ pub(crate) fn point(
     };
     let prefix = match prefix {
         Some(prefix) => prefix,
-        None => match &entry {
-            Entry::Main(key) => Vec::from(key.bytes()),
-            Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => Vec::new(),
-        },
+        None => entry_prefix(&entry),
     };
     let bytes = 3 * size_of::<Input>()
         + size_of::<Charge>()
@@ -276,6 +300,14 @@ fn point_schema(
     ))
 }
 
+/// The key prefix of `entry`'s items: a main entry's key, and none for the others.
+fn entry_prefix(entry: &Entry) -> Vec<u8> {
+    match entry {
+        Entry::Main(key) => Vec::from(key.bytes()),
+        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => Vec::new(),
+    }
+}
+
 pub(crate) fn read(
     statement: &Statement,
     entry: Entry,
@@ -285,22 +317,8 @@ pub(crate) fn read(
     point: Option<&Arc<shukuzo_store::schema::Storage>>,
 ) -> Result<(RangeInclusive<u32>, LogicalPlan)> {
     let captured = statement.captured();
-    let selected = capture_sources(
-        &captured,
-        &entry,
-        blocks.clone(),
-        from,
-        match relation {
-            Relation::Changes { aligned: _, prefix: _, removed: _, block_shares: _ } => {
-                InputHistory::Writes
-            }
-            Relation::BodyPositions
-            | Relation::AlignedBodies(_)
-            | Relation::Outcomes { aligned: _, plan: _ } => InputHistory::All,
-            #[cfg(test)]
-            Relation::Typed(_) | Relation::Raw => InputHistory::All,
-        },
-    )?;
+    let selected =
+        capture_sources(&captured, &entry, blocks.clone(), from, relation.input_history())?;
     let schema = relation.fields();
     let Inputs { files, open, absent, allocation } = selected;
     let typed = typed(statement, &entry, &blocks, relation, point)?;
@@ -350,18 +368,10 @@ pub(crate) fn read(
             },
         });
     }
-    let block_shares = match relation {
-        Relation::Changes { aligned: _, prefix: _, removed: _, block_shares } => *block_shares,
-        Relation::BodyPositions
-        | Relation::AlignedBodies(_)
-        | Relation::Outcomes { aligned: _, plan: _ } => 1,
-        #[cfg(test)]
-        Relation::Typed(_) | Relation::Raw => 0,
-    };
     let plan = if main.is_empty() {
         table::empty(schema)?
     } else {
-        scan(statement, &schema, main, relation.outcomes(), block_shares)?
+        scan(statement, &schema, main, relation.outcomes(), relation.block_shares())?
     };
     Ok((blocks, plan))
 }
@@ -889,7 +899,7 @@ impl TableProvider for HistoryTable {
         let fields = outcomes.as_ref().map(|outcomes| outcomes.fields()).unwrap_or(&source.schema);
         let target = state.config_options().execution.target_partitions;
         let properties = source.properties(fields, limit, target);
-        let mut plan: Arc<dyn ExecutionPlan> = Arc::new(Scan {
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(Scan {
             source,
             outcomes,
             projection_memory,
@@ -900,20 +910,29 @@ impl TableProvider for HistoryTable {
             reverse: shukuzo_store::import::Direction::Forward,
             pruning: Vec::new(),
         });
-        if let Some(projected) = selection {
-            let mut expressions = Vec::with_capacity(projected.len());
-            for &column in projected {
-                let name = self.schema.field(column).name();
-                let expression: Arc<dyn PhysicalExpr> = Arc::new(Column::new(name, column));
-                expressions.push((expression, name.clone()));
-            }
-            plan = Arc::new(ProjectionExec::try_new(expressions, plan)?);
+        match selection {
+            Some(columns) => self.select(plan, columns),
+            None => Ok(plan),
         }
-        Ok(plan)
     }
 }
 
 impl HistoryTable {
+    /// Projects the undecoded rows of `plan` onto the selected `columns` of this table.
+    fn select(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        columns: &[usize],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut expressions = Vec::with_capacity(columns.len());
+        for &column in columns {
+            let name = self.schema.field(column).name();
+            let expression: Arc<dyn PhysicalExpr> = Arc::new(Column::new(name, column));
+            expressions.push((expression, name.clone()));
+        }
+        Ok(Arc::new(ProjectionExec::try_new(expressions, plan)?))
+    }
+
     fn project_outcomes(
         &self,
         state: &dyn datafusion::catalog::Session,

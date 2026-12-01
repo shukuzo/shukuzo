@@ -1,5 +1,6 @@
 use crate::error::external;
 use crate::history::Inputs;
+use crate::preparation::overlap;
 use crate::state::Counters;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
@@ -66,16 +67,9 @@ impl Read {
             .files
             .into_iter()
             .flat_map(move |(files, first)| {
-                files
-                    .into_iter()
-                    .map(move |file| {
-                        (
-                            first.max(from).max(*file.blocks.start())..=end.min(*file.blocks.end()),
-                            file.kind,
-                        )
-                    })
-                    .filter(|(range, _)| !range.is_empty())
-                    .map(|(range, kind)| (kind, range))
+                files.into_iter().filter_map(move |file| {
+                    overlap(first.max(from)..=end, &file.blocks).map(|range| (file.kind, range))
+                })
             })
             .chain(sources.open.into_iter().filter_map({
                 let entry = entry.clone();

@@ -12,6 +12,7 @@ use scale_info::Path;
 use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::Store;
+use shukuzo_store::import::Occurrence;
 use shukuzo_test_utils::bench::bench;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -28,8 +29,11 @@ fn lookup(store: &Arc<Store>, account: &[u8], blocks: RangeInclusive<u32>) -> us
         blocks: blocks.clone(),
     }];
     let history = store.history(&head, &inputs, Some(&budget)).unwrap();
-    let index =
-        Arc::new(store.prepare_index(Arc::new(history), entry, blocks, &budget, &|| true).unwrap());
+    let index = Arc::new(
+        store
+            .prepare_lookup(Arc::new(history), entry, Occurrence::Keys, blocks, &budget, &|| true)
+            .unwrap(),
+    );
     let mut found = 0;
     for (kind, range) in index.files() {
         let mut rows = index.scan(kind, range, 0).unwrap();

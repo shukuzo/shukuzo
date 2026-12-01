@@ -4,6 +4,7 @@
 mod proofs;
 mod trie_roots;
 
+use core::assert_matches;
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sc_executor::error::Error;
@@ -327,7 +328,10 @@ fn output_admission_sees_the_validated_length_once() {
         if admit {
             assert_eq!(result.unwrap(), expected);
         } else {
-            assert!(result.is_err());
+            assert_matches!(
+                result,
+                Err(Error::Other(message)) if message == "the caller refused the runtime result"
+            );
         }
         let repeated = executor.call(&mut ext, &code, "echo", input, CallContext::Offchain).0;
         assert_eq!(repeated.unwrap(), expected);

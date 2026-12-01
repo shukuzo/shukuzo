@@ -65,10 +65,17 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
     {
         let calls = AtomicUsize::new(0);
         let error = store
-            .prepare_index(capture, entry, blocks.clone(), &budget, &|| {
-                let _ = calls.fetch_add(1, Ordering::Relaxed);
-                true
-            })
+            .prepare_lookup(
+                capture,
+                entry,
+                super::Occurrence::Keys,
+                blocks.clone(),
+                &budget,
+                &|| {
+                    let _ = calls.fetch_add(1, Ordering::Relaxed);
+                    true
+                },
+            )
             .unwrap_err();
         assert!(matches!(error, crate::StoreError::InvalidSource), "{error}");
         assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -77,7 +84,9 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
         assert!(Arc::ptr_eq(&foreign.core().published.load_full(), &published.1));
         assert_eq!(budget.remaining_shared(), budget.limit());
     }
-    let error = store.prepare_index(history, index, blocks, &budget, &|| false).unwrap_err();
+    let error = store
+        .prepare_lookup(history, index, super::Occurrence::Keys, blocks, &budget, &|| false)
+        .unwrap_err();
     assert!(matches!(error, crate::StoreError::QueryClosed), "{error}");
     assert_eq!((snapshot(&store), snapshot(&foreign)), before);
     assert_eq!(budget.remaining_shared(), budget.limit());

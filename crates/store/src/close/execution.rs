@@ -456,18 +456,7 @@ pub(crate) fn validate(
     if identities.is_none() && next == previous && joined.is_empty() {
         return Ok(false);
     }
-    let mut kept_own = 0;
-    let mut derived = BTreeMap::<Kind, Vec<RangeInclusive<u32>>>::new();
-    let mut accepted = Vec::with_capacity(joining.len());
-    for (position, file) in joining.into_iter().enumerate() {
-        if can_join_derived(&current.published.catalogue, &mut derived, &file) {
-            kept_own += usize::from(position < own_files);
-            accepted.push(file);
-        } else {
-            dropped.push(file.record.file.hash());
-        }
-    }
-    order_joining(&mut accepted, kept_own);
+    let accepted = joinable(&current.published.catalogue, joining, own_files, &mut dropped);
     let first = accepted.iter().map(|file| first_kept(&file.record.range)).min();
     let removed = replaced(store, &current, &accepted)?;
     let snapshots = captured(store, &current, &accepted, &removed)?;
@@ -587,6 +576,29 @@ fn join_pending(
 
 /// An incoming certificate is optional when its range touches one already held. Raw
 /// history is promoted independently and later lookup can fill the rest of the gap.
+/// The files of `joining` the catalogue and the files before them admit, in join order; the first
+/// `own_files` of `joining` are the execution's own. The hash of each refused file joins `dropped`.
+fn joinable(
+    catalogue: &crate::store::Catalogue,
+    joining: Vec<Written>,
+    own_files: usize,
+    dropped: &mut Vec<sp_core::H256>,
+) -> Vec<Written> {
+    let mut kept_own = 0;
+    let mut derived = BTreeMap::<Kind, Vec<RangeInclusive<u32>>>::new();
+    let mut accepted = Vec::with_capacity(joining.len());
+    for (position, file) in joining.into_iter().enumerate() {
+        if can_join_derived(catalogue, &mut derived, &file) {
+            kept_own += usize::from(position < own_files);
+            accepted.push(file);
+        } else {
+            dropped.push(file.record.file.hash());
+        }
+    }
+    order_joining(&mut accepted, kept_own);
+    accepted
+}
+
 fn can_join_derived(
     catalogue: &crate::store::Catalogue,
     incoming: &mut BTreeMap<Kind, Vec<RangeInclusive<u32>>>,

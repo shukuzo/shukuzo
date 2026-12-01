@@ -85,12 +85,6 @@ impl Inventory {
         self.entries.binary_search(entry).is_ok()
     }
 
-    /// Whether every entry of this set is also in `other`.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn is_subset(&self, other: &Self) -> bool {
-        self.as_slice().iter().all(|entry| other.contains(entry))
-    }
-
     pub(crate) fn intersection<'call>(
         &'call self,
         other: &'call BTreeSet<Entry>,

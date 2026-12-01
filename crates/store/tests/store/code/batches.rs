@@ -13,6 +13,7 @@ use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::file::Kind;
 use shukuzo_store::import::Changes;
 use shukuzo_store::runtime::Code;
+use shukuzo_store::schema::Storage;
 use shukuzo_store::{ErrorKind, Store, StoreError, schema};
 use sp_storage::well_known_keys::CODE;
 use std::collections::BTreeMap;
@@ -118,12 +119,18 @@ fn storage_rows_use_the_file_mapping() {
             )
             .unwrap(),
         ] {
-            let error = storage.decode(invalid, crate::admission()).unwrap_err();
+            let error = storage
+                .decode_batches(invalid, crate::admission())
+                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+                .unwrap_err();
             assert!(error.kind() == ErrorKind::Source, "{error:?}");
             assert!(matches!(error, StoreError::InvalidColumns), "{error:?}");
         }
         let fields = storage.fields();
-        let actual = storage.decode(raw(rows), crate::admission()).unwrap();
+        let actual = storage
+            .decode_batches(raw(rows), crate::admission())
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .unwrap();
         let bytes = file(
             &store,
             &Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Main(
@@ -149,25 +156,32 @@ fn storage_rows_use_the_file_mapping() {
             arrow::compute::take_record_batch(&batch, &order).unwrap()
         });
         assert_eq!(actual, expected);
-        let empty = storage.decode(raw(Vec::new()), crate::admission()).unwrap();
+        let empty = storage
+            .decode_batches(raw(Vec::new()), crate::admission())
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .unwrap();
         assert_eq!(empty, []);
         assert!(matches!(
-            storage.decode(
-                raw(vec![shukuzo_store::import::Row { key: vec![1], block: 1, value: None }]),
-                crate::admission()
-            ),
+            storage
+                .decode_batches(
+                    raw(vec![shukuzo_store::import::Row { key: vec![1], block: 1, value: None }]),
+                    crate::admission()
+                )
+                .and_then(Iterator::collect::<Result<Vec<_>, _>>),
             Err(StoreError::InvalidStorageKey(
                 shukuzo_core::storage::StorageError::UnexpectedBytes { count: 1 }
             ))
         ));
-        let empty = storage.decode(
-            raw(vec![shukuzo_store::import::Row {
-                key: Vec::new(),
-                block: 1,
-                value: Some(StorageBytes::inline(Vec::new())),
-            }]),
-            crate::admission(),
-        );
+        let empty = storage
+            .decode_batches(
+                raw(vec![shukuzo_store::import::Row {
+                    key: Vec::new(),
+                    block: 1,
+                    value: Some(StorageBytes::inline(Vec::new())),
+                }]),
+                crate::admission(),
+            )
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>);
         assert!(
             matches!(
                 &empty,
@@ -182,14 +196,16 @@ fn storage_rows_use_the_file_mapping() {
         let mut trailing = first;
         trailing.push(255);
         assert!(matches!(
-            storage.decode(
-                raw(vec![shukuzo_store::import::Row {
-                    key: Vec::new(),
-                    block: 1,
-                    value: Some(StorageBytes::inline(trailing))
-                }]),
-                crate::admission()
-            ),
+            storage
+                .decode_batches(
+                    raw(vec![shukuzo_store::import::Row {
+                        key: Vec::new(),
+                        block: 1,
+                        value: Some(StorageBytes::inline(trailing))
+                    }]),
+                    crate::admission()
+                )
+                .and_then(Iterator::collect::<Result<Vec<_>, _>>),
             Err(StoreError::UnexpectedBytes)
         ));
     }
@@ -202,7 +218,7 @@ fn storage_batches_keep_repeated_keys() {
     let value_id = registry.register_type(&meta_type::<Vec<Option<u64>>>()).id;
 
     let storage = Arc::new(
-        schema::Storage::new(
+        Storage::new(
             ([0; 32], Arc::new(shukuzo_test_support::runtime::registry_metadata(registry.into()))),
             &frame_decode::storage::StorageInfo {
                 keys: vec![frame_decode::storage::StorageKeyInfo {
@@ -238,7 +254,10 @@ fn storage_batches_keep_repeated_keys() {
             value: Some(StorageBytes::inline(Vec::<Option<u64>>::new().encode())),
         },
     ];
-    let batches = storage.decode(raw(rows), crate::admission()).unwrap();
+    let batches = storage
+        .decode_batches(raw(rows), crate::admission())
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(), [4]);
     let mut actual = BTreeMap::new();
     let batch = &batches[0];

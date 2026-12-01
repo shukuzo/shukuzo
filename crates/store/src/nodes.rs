@@ -30,9 +30,9 @@ pub(crate) fn get<S: core::hash::BuildHasher + Default>(
 
 pub(crate) fn materialize(
     merkle: &shukuzo_core::merkle::MerkleValues,
-    hasher: &crate::SeedableRandomState,
+    hasher: crate::SeedableRandomState,
 ) -> Result<Table, crate::StoreError> {
-    let mut nodes = delta::Delta::over(|_: &H256, _| Ok(None), *hasher);
+    let mut nodes = delta::Delta::over(|_: &H256, _| Ok(None), hasher);
     let root = merkle.materialize(&mut nodes);
     let _ = nodes.finish(Ok(root))?;
     Ok(nodes.into_table())

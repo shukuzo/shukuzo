@@ -905,9 +905,11 @@ fn typed_rows(
             if *entry == Entry::Extrinsics {
                 if let Some(table) = store.extrinsic_table(&metadata)? {
                     output.extend(
-                        shukuzo_store::schema::decode_extrinsics(
+                        shukuzo_store::schema::decode_extrinsics_selected(
                             batch,
                             &table,
+                            None,
+                            None,
                             crate::admission(),
                         )?
                         .collect::<Result<Vec<_>, _>>()?,
@@ -915,7 +917,11 @@ fn typed_rows(
                     continue;
                 }
             } else if let Some(storage) = store.storage(&metadata, entry)? {
-                output.extend(storage.decode(batch, crate::admission())?);
+                output.extend(
+                    storage
+                        .decode_batches(batch, crate::admission())
+                        .and_then(Iterator::collect::<Result<Vec<_>, _>>)?,
+                );
                 continue;
             }
         }

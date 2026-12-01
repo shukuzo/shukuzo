@@ -271,10 +271,8 @@ fn direct(
     let prefix = encode_storage_key_prefix("Measure", name);
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
     let native_fields = storage.fields();
-    let columns = Arc::from([
-        native_fields.index_of("key_0").unwrap(),
-        native_fields.index_of("value").unwrap(),
-    ]);
+    let columns =
+        [native_fields.index_of("key_0").unwrap(), native_fields.index_of("value").unwrap()];
     let schema = fields(name);
     let mut batches = Vec::new();
     for (point, id) in ids.iter().enumerate() {
@@ -295,7 +293,7 @@ fn direct(
             .filter(|row| row.payload() != [0]);
         let Some(row) = row else { continue };
         let mut decoded = storage
-            .decode_rows(vec![row], &entry, Some(Arc::clone(&columns)), None, None, admit.split(0))
+            .decode_rows(vec![row], &entry, Some(&columns[..]), None, None, admit.split(0))
             .unwrap();
         let batch = decoded.next().unwrap().unwrap();
         assert_eq!(batch.num_rows(), 1);

@@ -489,6 +489,7 @@ impl History {
         &self.core
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn committed(&self) -> &Arc<crate::store::Committed> {
         &self.sources
     }
@@ -849,10 +850,10 @@ impl History {
     ) -> Result<(), StoreError> {
         let Some(blocks) = self.open(entry, blocks)? else { return Ok(()) };
         let Entry::Index(_) = entry else { return Err(StoreError::InvalidSource) };
+        let wanted = self.wanted(entry, blocks)?;
         self.stream_index(
-            entry,
-            None,
-            blocks,
+            wanted,
+            self.committed(),
             batch_rows,
             budget.or(self.budget.as_ref()),
             None,
@@ -860,11 +861,22 @@ impl History {
         )
     }
 
-    pub(crate) fn stream_index(
+    /// The region of `entry`'s index over `blocks`, declared by this history's sources.
+    pub(crate) fn wanted(
         &self,
         entry: &Entry,
-        occurrence: Option<Occurrence>,
         blocks: RangeInclusive<u32>,
+    ) -> Result<index::Wanted<'_>, StoreError> {
+        let Some((index, sources)) = self.indices.get_key_value(entry) else {
+            return Err(StoreError::InvalidSource);
+        };
+        Ok(index::Wanted::new(index, sources, blocks))
+    }
+
+    pub(crate) fn stream_index(
+        &self,
+        wanted: index::Wanted<'_>,
+        publication: &Arc<crate::store::Committed>,
         batch_rows: usize,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
         active: Option<&dyn Fn() -> bool>,
@@ -873,28 +885,20 @@ impl History {
             shukuzo_core::memory::Charge,
         ) -> Result<bool, StoreError>,
     ) -> Result<(), StoreError> {
-        let Some(sources) = self.indices.get(entry) else { return Err(StoreError::InvalidSource) };
         let Some(first) = self.first else {
-            return Err(StoreError::MissingHistory { block: *blocks.start() });
+            return Err(StoreError::MissingHistory { block: *wanted.blocks().start() });
         };
         #[expect(
             clippy::disallowed_methods,
             reason = "an index with no Extrinsics sources has no body declarations"
         )]
         let declarations = self.declarations.get(&Entry::Extrinsics).map_or(&[][..], Vec::as_slice);
-        let raw = match occurrence {
-            Some(_) => self.lookup_publication(*blocks.start()),
-            None => self.committed(),
-        };
         index::stream::rows(
             &self.core,
-            Some(raw),
+            Some(publication),
             &self.chain,
-            entry,
-            occurrence,
-            sources,
+            wanted,
             declarations,
-            blocks,
             first,
             budget,
             batch_rows,
@@ -972,7 +976,7 @@ impl History {
     }
 
     /// Uses the private replay predecessor only when deriving an on-window lookup.
-    fn lookup_publication(&self, start: u32) -> &Arc<crate::store::Committed> {
+    pub(crate) fn lookup_publication(&self, start: u32) -> &Arc<crate::store::Committed> {
         self.lookup_raw
             .as_ref()
             .filter(|raw| start == raw.published.first_kept)

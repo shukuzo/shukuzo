@@ -144,8 +144,8 @@ impl Intervals {
                         self.input = self.remaining()?;
                     }
                 }
-                Input::Remaining(rows) => {
-                    let Some((key, latest)) = rows.next() else {
+                Input::Remaining(remaining) => {
+                    let Some((key, latest)) = remaining.next() else {
                         self.input = Input::Complete;
                         continue;
                     };

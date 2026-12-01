@@ -367,7 +367,6 @@ pub(crate) fn versions(
     mut decoded: Charge,
 ) -> Result<Option<RecordBatch>> {
     let Some(storage) = &typed.storage else { unreachable!("versions are typed storage") };
-    let columns = typed.columns.clone();
     // Every source provides a finite upper bound for one synchronous delivery.
     let (_, cap) = rows.size_hint();
     let Some(cap) = cap else { return Err(exhausted("unbounded storage delivery")) };
@@ -385,7 +384,7 @@ pub(crate) fn versions(
         Some(Recipe::Body { projection: _, signed: _ }) | None => storage.decode_versions(
             &versions,
             entry,
-            columns,
+            typed.columns.as_deref(),
             value_selection(value_paths, Some(typed))?,
             &mut decoded,
         ),
@@ -407,8 +406,7 @@ fn stored(
     decoding: Decoding<'_>,
 ) -> Result<Batches> {
     let Decoding { fields, value_paths, memory, decoded, batch_size, empty: _ } = decoding;
-    let columns = typed.columns.clone();
-    if columns.as_ref().is_some_and(|columns| columns.is_empty()) {
+    if typed.columns.as_ref().is_some_and(|columns| columns.is_empty()) {
         let count = schema::Storage::count_native_rows(&rows).map_err(external("history"))?;
         return Ok(counted(count, Arc::clone(fields), batch_size));
     }
@@ -420,7 +418,7 @@ fn stored(
         Some(Recipe::Body { projection: _, signed: _ }) | None => storage.decode_rows(
             rows,
             entry,
-            columns,
+            typed.columns.as_deref(),
             value_selection(value_paths, Some(typed))?,
             Some(batch_size),
             charge.split(0),

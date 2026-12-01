@@ -17,7 +17,7 @@ use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::Store;
 use shukuzo_store::file::Storage;
-use shukuzo_store::import::Index;
+use shukuzo_store::import::{Index, Occurrence};
 use shukuzo_test_support::{history, runtime};
 use sp_core::H256;
 use sp_runtime::DigestItem;
@@ -202,7 +202,14 @@ async fn typed_hash_index_counts_preparation_lookup_and_event_positions() {
         assert_eq!(prepared_rows, 4 * count);
         let complete = Arc::new(
             store
-                .prepare_index(Arc::clone(&captured), index, range.clone(), &budget, &|| true)
+                .prepare_lookup(
+                    Arc::clone(&captured),
+                    index,
+                    Occurrence::Events,
+                    range.clone(),
+                    &budget,
+                    &|| true,
+                )
                 .unwrap(),
         );
         assert_eq!(complete.files().count(), expected_files);

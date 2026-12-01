@@ -224,28 +224,7 @@ impl TableProvider for StateTable {
         let selection = Arc::new(
             MemoryConsumer::new("state selection").register(&state.runtime_env().memory_pool),
         );
-        let mut bytes = prefix.len();
-        let mut count = 0;
-        for Span { low, high } in
-            filters.iter().filter_map(|filter| bounds(filter, "child_trie_key"))
-        {
-            count += 1;
-            bytes += 2 * size_of::<Span<Arc<[u8]>>>()
-                + [low, high]
-                    .iter()
-                    .map(|bound| match bound {
-                        Bound::Included(value) | Bound::Excluded(value) => value.len(),
-                        Bound::Unbounded => 0,
-                    })
-                    .sum::<usize>();
-        }
-        selection.try_grow(bytes)?;
-        let mut child = Vec::with_capacity(count);
-        child.extend(
-            filters.iter().filter_map(|filter| bounds(filter, "child_trie_key")).map(
-                |Span { low, high }| Span { low: low.map(Arc::from), high: high.map(Arc::from) },
-            ),
-        );
+        let child = child_spans(filters, prefix.len(), &selection)?;
         let source = Self {
             hasher: self.hasher,
             prefix: Arc::from(prefix),
@@ -327,6 +306,37 @@ fn key_prefix(filters: &[Expr]) -> &[u8] {
 
 fn bytes(expr: &Expr) -> Option<&[u8]> {
     if let Expr::Literal(ScalarValue::Binary(Some(value)), _) = expr { Some(value) } else { None }
+}
+
+/// The child trie key spans `filters` bound, once `selection` admits them with a key prefix of
+/// `prefix` bytes.
+fn child_spans(
+    filters: &[Expr],
+    prefix: usize,
+    selection: &MemoryReservation,
+) -> Result<Vec<Span<Arc<[u8]>>>> {
+    let mut bytes = prefix;
+    let mut count = 0;
+    for Span { low, high } in filters.iter().filter_map(|filter| bounds(filter, "child_trie_key")) {
+        count += 1;
+        bytes += 2 * size_of::<Span<Arc<[u8]>>>()
+            + [low, high]
+                .iter()
+                .map(|bound| match bound {
+                    Bound::Included(value) | Bound::Excluded(value) => value.len(),
+                    Bound::Unbounded => 0,
+                })
+                .sum::<usize>();
+    }
+    selection.try_grow(bytes)?;
+    let mut child = Vec::with_capacity(count);
+    child.extend(
+        filters
+            .iter()
+            .filter_map(|filter| bounds(filter, "child_trie_key"))
+            .map(|Span { low, high }| Span { low: low.map(Arc::from), high: high.map(Arc::from) }),
+    );
+    Ok(child)
 }
 
 /// Byte bounds supply a prefix seek; only trie names are completely enforced at source selection.

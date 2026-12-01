@@ -1,5 +1,6 @@
 use crate::error::external;
 use crate::history::{Input, Read, Scan, Typed, admit};
+use crate::preparation::overlap;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result};
@@ -385,13 +386,11 @@ fn file_rows(
     let FileInput { index, view, kind, typed } = *file;
     let Reading { context, scan, counters, batch_size, active } = reading;
     let blocks = match blocks {
-        Some(blocks) => {
-            let start = (*input_blocks.start()).max(*blocks.start());
-            let end = (*input_blocks.end()).min(*blocks.end());
-            if start > end {
+        Some(requested) => {
+            let Some(shared) = overlap(requested, input_blocks) else {
                 return Ok(Source::Owned(Box::new(core::iter::empty())));
-            }
-            start..=end
+            };
+            shared
         }
         None => input_blocks.clone(),
     };
@@ -409,10 +408,7 @@ fn file_rows(
         scan.map(|scan| scan.reverse).unwrap_or(shukuzo_store::import::Direction::Forward);
     cursor.select_reverse(direction).map_err(external("history"))?;
     if let Some(typed) = typed {
-        let mut prefix = match entry {
-            Entry::Main(key) => Vec::from(key.bytes()),
-            Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => Vec::new(),
-        };
+        let mut prefix = crate::history::entry_prefix(entry);
         prefix.extend_from_slice(&typed.prefix);
         cursor.restrict_prefix(prefix).map_err(external("history"))?;
     }

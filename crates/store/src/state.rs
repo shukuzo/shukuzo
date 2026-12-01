@@ -1264,9 +1264,9 @@ fn without_base(row: StoragePair, base: usize) -> Result<StoredRow, StoreError> 
 fn subtrie(
     rows: &[RawRow],
     depth: usize,
-    hasher: &crate::SeedableRandomState,
+    hasher: crate::SeedableRandomState,
 ) -> Result<crate::nodes::Table, StoreError> {
-    let mut nodes = Delta::over(|_: &H256, _| Ok(None), *hasher);
+    let mut nodes = Delta::over(|_: &H256, _| Ok(None), hasher);
     let result = merkle::rebuild(&mut nodes, rows).map_err(StoreError::from);
     let root = nodes.finish(result)?;
     if depth > 0 && !rows.is_empty() {
@@ -1815,7 +1815,7 @@ impl FlatStorage {
                 merkle.elements().get(index..=index).expect("a merkle position names an element")
             }
             None => {
-                let nodes = crate::nodes::materialize(merkle, self.cache.hasher())?;
+                let nodes = crate::nodes::materialize(merkle, *self.cache.hasher())?;
                 let value = crate::nodes::get(&nodes, hash);
                 self.cache.consolidate(nodes);
                 if value.is_some() {
@@ -1910,7 +1910,7 @@ impl FlatStorage {
                 }
             }
         }
-        let nodes = subtrie(&rows, nibbles(prefix), self.cache.hasher())?;
+        let nodes = subtrie(&rows, nibbles(prefix), *self.cache.hasher())?;
         let value = crate::nodes::get(&nodes, hash);
         self.cache.consolidate(nodes);
         Ok(value)

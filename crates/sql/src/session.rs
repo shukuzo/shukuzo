@@ -889,11 +889,7 @@ impl Session {
         let view = self.tables.store.read_view();
         self.refresh_head(&view)?;
         let mut statement = statement(&self.state, sql)?;
-        let normalization = if self.state.config_options().sql_parser.enable_ident_normalization {
-            planning::Normalization::Applied
-        } else {
-            planning::Normalization::Preserved
-        };
+        let normalization = normalization(&self.state);
         let declarations = relations == Relations::Declared || describes(&statement);
         let executor = self.executor.as_ref();
         let (control, mut bindings) = planning::Planning::controlled_statement(
@@ -987,6 +983,15 @@ fn needs_declared_relation(
         .schema()
         .is_some_and(|name| name != catalog.default_schema && name != "information_schema");
     local && (body || typed)
+}
+
+/// Whether the session's SQL parser normalizes identifiers.
+fn normalization(state: &SessionState) -> planning::Normalization {
+    if state.config_options().sql_parser.enable_ident_normalization {
+        planning::Normalization::Applied
+    } else {
+        planning::Normalization::Preserved
+    }
 }
 
 /// Checks the logical shape at the optimization and physical planning boundaries.

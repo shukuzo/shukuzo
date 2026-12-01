@@ -440,7 +440,7 @@ impl Published {
         read: &ReadTransaction,
         chain: &Chain,
         view: Arc<view::View>,
-        hasher: &crate::SeedableRandomState,
+        hasher: crate::SeedableRandomState,
     ) -> Result<Self, StoreError> {
         let revision = catalogue_revision(&read.open_table(CATALOGUE_REVISION)?)?;
         // reason: recovery restores the finalized head and its proof before `opened` reads the
@@ -448,7 +448,7 @@ impl Published {
         let appended = metadata(&read.open_table(METADATA)?, APPENDED)?;
         Ok(Self {
             generations: Arc::default(),
-            authorities: Arc::new(chain.authority_set().with_hasher(*hasher)),
+            authorities: Arc::new(chain.authority_set().with_hasher(hasher)),
             finalized: None,
             merkle: MerkleValues::new(Vec::new())?,
             drained: 0,
@@ -1219,6 +1219,16 @@ impl Closed {
 pub(crate) struct Closing {
     signal: Closed,
     head: Option<Head>,
+}
+
+impl Closing {
+    /// The close of a store that has just opened: nothing has closed and no head is read.
+    fn new(progress: &Arc<progress::Progress>) -> Self {
+        Self {
+            signal: Closed { signal: Arc::default(), progress: Arc::clone(progress) },
+            head: None,
+        }
+    }
 }
 
 impl Drop for Core {
@@ -3177,13 +3187,14 @@ impl Store {
         let view = Arc::new(view::View::new(&state)?);
         let publications = Arc::new(AtomicU64::new(0));
         let opened = Committed::new(
-            Published::empty(read, chain, view, &hasher)?,
+            Published::empty(read, chain, view, hasher)?,
             db.begin_read()?,
             0,
             &db,
             &publications,
         )?;
         let core = Arc::new(Core {
+            hasher,
             chain: Arc::clone(chain),
             interpretation,
             db: Arc::clone(&db),
@@ -3193,7 +3204,6 @@ impl Store {
             writes,
             cache: Arc::new(crate::cache::Cache::new(cache.native)),
             values: crate::cache::Values::new(cache.values, hasher),
-            hasher,
             reconstructed: Mutex::new(None),
             readers,
             directory,
@@ -3217,10 +3227,7 @@ impl Store {
             retired_nodes: Mutex::default(),
             leases: Arc::default(),
             lock_guard: lock,
-            closed: Closing {
-                signal: Closed { signal: Arc::default(), progress: Arc::clone(&progress) },
-                head: None,
-            },
+            closed: Closing::new(&progress),
         });
         Ok(OpenedCore { core, nodes, progress })
     }
@@ -5178,26 +5185,6 @@ impl Store {
             import::held(self, kind, from)?
         };
         Changes::open(held)
-    }
-
-    /// Ensures complete local Index sources for this query before returning a lookup input.
-    pub fn prepare_index(
-        self: &Arc<Self>,
-        history: Arc<import::History>,
-        entry: Entry,
-        blocks: RangeInclusive<u32>,
-        budget: &Arc<shukuzo_core::memory::Budget>,
-        active: &dyn Fn() -> bool,
-    ) -> Result<import::Index, StoreError> {
-        import::index::prepare::prepare(
-            self,
-            history,
-            entry,
-            &import::Occurrence::ALL,
-            blocks,
-            budget,
-            active,
-        )
     }
 
     /// Prepares and pins complete coverage of one kind of typed occurrence.

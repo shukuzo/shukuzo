@@ -1,4 +1,7 @@
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
 
 use frame_metadata::RuntimeMetadata;
@@ -638,11 +641,7 @@ fn prepared_lookup_matches_nested_members() {
     assert_eq!(rows[0].key(), row(&[0], "Events", &[0, 0, 0], 3, true).key);
 }
 
-fn open_chunk_source(
-    directory: &std::path::Path,
-    bad: bool,
-    create: bool,
-) -> (Arc<crate::Store>, Entry) {
+fn open_chunk_source(directory: &Path, bad: bool, create: bool) -> (Arc<crate::Store>, Entry) {
     let metadata = evented::<RuntimeEvent>(false, true, false);
     let code = shukuzo_test_support::runtime::metadata_code(
         1,
@@ -686,7 +685,7 @@ fn open_chunk_source(
         .range((kind.clone(), 0)..=(kind, 31))
         .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
-    assert!(!old.is_empty());
+    assert_ne!(old, []);
     let write = store.core().db.begin_write().unwrap();
     let mut table = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
     for key in &old {
@@ -816,11 +815,8 @@ fn cancelled_lookup_resumes_and_two_producers_publish_each_region_once() {
 
 #[test]
 fn process_stop_between_index_file_sync_and_catalogue_commit() {
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    const CHILD: &str = "SHUKUZO_TEST_STOP_INDEX";
+    const TEST: &str = "import::index::tests::readiness::process_stop_between_index_file_sync_and_catalogue_commit";
+    const READY: &str = "SECOND_INDEX_FILE_READY";
     fn content(directory: &Path) -> BTreeSet<std::ffi::OsString> {
         std::fs::read_dir(directory)
             .unwrap()
@@ -833,8 +829,7 @@ fn process_stop_between_index_file_sync_and_catalogue_commit() {
             .collect()
     }
 
-    if let Some(root) = std::env::var_os(CHILD) {
-        let root = Path::new(&root);
+    if let Some(root) = shukuzo_test_utils::process::handed_directory() {
         let directory = root.join("store");
         let (store, index) = open_chunk_source(&directory, false, false);
         let history = chunk_history(&store, &index);
@@ -845,6 +840,7 @@ fn process_stop_between_index_file_sync_and_catalogue_commit() {
             let now = content(&directory);
             if store.revision() == before + 1 && now.difference(&initial).count() == 2 {
                 std::fs::write(root.join("second-file-ready"), "ready").unwrap();
+                println!("{READY}");
                 loop {
                     std::thread::park();
                 }
@@ -857,27 +853,23 @@ fn process_stop_between_index_file_sync_and_catalogue_commit() {
     let root = shukuzo_test_utils::directory::scratch();
     let directory = root.path().join("store");
     let (store, index) = open_chunk_source(&directory, false, true);
-    assert!(ready_chunks(&store, &index).is_empty());
+    assert_eq!(ready_chunks(&store, &index), []);
     let initial = content(&directory);
     let revision = store.revision();
     drop(store);
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "import::index::tests::readiness::process_stop_between_index_file_sync_and_catalogue_commit",
-            "--nocapture",
-        ])
-        .env(CHILD, root.path())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
+    let mut child = shukuzo_test_utils::process::test_command_in(TEST, root.path())
+        .unwrap()
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let start = Instant::now();
     let signalled = root.path().join("second-file-ready");
-    while !signalled.exists() && start.elapsed() < Duration::from_secs(20) {
-        assert!(child.try_wait().unwrap().is_none(), "child exited before publishing the file");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // A child that exits first closes its stdout, and the wait fails on that as on its bound.
+    shukuzo_test_utils::wait::stdout(
+        &mut child,
+        "the second index file reaches its publication cut",
+        Duration::from_secs(20),
+        |line| line.contains(READY),
+    );
     child.kill().unwrap();
     assert!(!child.wait().unwrap().success());
     assert!(signalled.exists(), "second file did not reach its publication cut");

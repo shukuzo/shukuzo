@@ -575,7 +575,7 @@ fn range_wide_values_drop_registry_local_metadata_without_copying_values() {
     let wire = sp_core::U256::from(9_u32).encode();
     let decoder = declarations[0].program.decoder(1, wire.len(), &mut charge).unwrap();
     let (decoder, rest) = decoder.append(&wire, &mut charge).unwrap();
-    assert!(rest.is_empty());
+    assert_eq!(rest, Vec::<u8>::new());
     let native = decoder.finish(&mut charge).unwrap();
 
     assert!(declarations[0].root.field.metadata().contains_key("scale_type"));

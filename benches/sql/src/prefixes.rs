@@ -196,11 +196,10 @@ fn direct(
     }
     let mut decoding = memory::admission("prefix output columns", &pool);
     let native = storage.fields();
-    let columns: Arc<[usize]> =
-        ["key_0", "key_1", "value"].map(|name| native.index_of(name).unwrap()).into();
+    let columns = ["key_0", "key_1", "value"].map(|name| native.index_of(name).unwrap());
     let schema = fields(storage);
     let batches = storage
-        .decode_rows(rows, &entry, Some(columns), None, None, decoding.split(0))
+        .decode_rows(rows, &entry, Some(&columns[..]), None, None, decoding.split(0))
         .unwrap()
         .map(Result::unwrap)
         .collect::<Vec<_>>();

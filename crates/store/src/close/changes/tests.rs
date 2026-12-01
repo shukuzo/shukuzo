@@ -462,7 +462,7 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
         let canonical = storage
             .decode_selected_batches(
                 batch(bytes),
-                Some(Arc::clone(&columns)),
+                Some(&columns[..]),
                 Some(&paths),
                 shukuzo_core::memory::Charge::default(),
             )
@@ -475,7 +475,7 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
             .decode_rows(
                 rows.into(),
                 &Entry::Child(Box::default()),
-                Some(Arc::clone(&columns)),
+                Some(&columns[..]),
                 Some(Arc::new(crate::schema::Selected::storage(&storage, &paths).unwrap())),
                 None,
                 shukuzo_core::memory::Charge::default(),
@@ -497,7 +497,7 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
             .decode_rows(
                 native.into(),
                 &Entry::Child(Box::default()),
-                Some(Arc::clone(&columns)),
+                Some(&columns[..]),
                 Some(Arc::new(crate::schema::Selected::storage(&storage, &paths).unwrap())),
                 None,
                 refusal
@@ -614,29 +614,9 @@ fn selected_extrinsic_bridge_preserves_envelopes_and_omits_call_fields() {
         ],
     )
     .unwrap();
-    let full = crate::schema::decode_extrinsics(
-        raw.clone(),
-        &table,
-        shukuzo_core::memory::Charge::default(),
-    )
-    .unwrap()
-    .collect::<Result<Vec<_>, _>>()
-    .unwrap();
-    let read = |columns: Vec<usize>, paths: Option<Vec<Vec<usize>>>| {
-        crate::schema::decode_extrinsics_selected(
-            raw.clone(),
-            &table,
-            Some(Arc::from(columns)),
-            paths.map(|paths| {
-                Arc::new(crate::schema::Selected::extrinsics(&table, &paths).unwrap())
-            }),
-            shukuzo_core::memory::Charge::default(),
-        )
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap()
-    };
-    let selected = read(vec![1, 0, 3], Some(vec![vec![0], vec![1]]));
+    let full = decode_extrinsics(&raw, &table, None, None);
+    let selected =
+        decode_extrinsics(&raw, &table, Some(vec![1, 0, 3]), Some(vec![vec![0], vec![1]]));
     assert_eq!(selected.len(), 1);
     let selected = &selected[0];
     assert_eq!(selected.schema().field(0).name(), "block");
@@ -650,10 +630,29 @@ fn selected_extrinsic_bridge_preserves_envelopes_and_omits_call_fields() {
     assert_eq!(value.column(0).to_data(), complete.column(0).to_data());
     assert_eq!(value.column(1).to_data(), complete.column(1).to_data());
     assert_eq!(value.nulls(), complete.nulls());
-    let envelope = read(vec![1], None);
+    let envelope = decode_extrinsics(&raw, &table, Some(vec![1]), None);
     assert_eq!(envelope[0].num_columns(), 1);
     assert_eq!(envelope[0].column(0).to_data(), full[0].column(1).to_data());
     native_body_projection(&table, &bare, &signed, selected);
+}
+
+#[track_caller]
+fn decode_extrinsics(
+    raw: &RecordBatch,
+    table: &Arc<shukuzo_core::extrinsic::table::Table>,
+    columns: Option<Vec<usize>>,
+    paths: Option<Vec<Vec<usize>>>,
+) -> Vec<RecordBatch> {
+    crate::schema::decode_extrinsics_selected(
+        raw.clone(),
+        table,
+        columns.map(Arc::from),
+        paths.map(|paths| Arc::new(crate::schema::Selected::extrinsics(table, &paths).unwrap())),
+        shukuzo_core::memory::Charge::default(),
+    )
+    .unwrap()
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap()
 }
 
 fn native_body_projection(
