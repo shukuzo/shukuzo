@@ -37,6 +37,8 @@ pub struct Status {
     pub applied: u32,
     /// The last block of the contiguous validated execution prefix.
     pub validated: Option<u32>,
+    /// The held blocks at the store's bound, none while import admits blocks.
+    pub unproven: Option<crate::Unproven>,
 }
 
 impl Status {
@@ -63,6 +65,7 @@ impl Status {
             drained: published.published.drained,
             applied: published.published.view.applied,
             validated: published.published.validated,
+            unproven: *store.holding().watch().borrow(),
         }
     }
 }

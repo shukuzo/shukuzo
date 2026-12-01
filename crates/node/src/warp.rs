@@ -556,7 +556,8 @@ pub struct Proving {
 }
 
 /// A warp proof request's answer, or its cancellation by the network.
-type ProofAnswer = Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled>;
+pub(crate) type ProofAnswer =
+    Result<Result<(Vec<u8>, ProtocolName), RequestFailure>, oneshot::Canceled>;
 
 /// The warp proof a peer answered, as `provider` verifies it from set `set_id` of
 /// `authorities`; `None` where the proof does not verify, which the provider has logged.
@@ -674,7 +675,7 @@ async fn proofs(
 }
 
 /// Asks `peer` for a warp proof from `begin` on `protocol`, once the returned future is polled.
-fn ask_proof(
+pub(crate) fn ask_proof(
     handle: &NetworkServiceHandle,
     peer: &PeerId,
     protocol: ProtocolName,

@@ -221,6 +221,13 @@ impl<
 }
 
 impl LiveEngines {
+    /// Finalizes `hash` through the client without a justification of its own: the block is an
+    /// ancestor of a block whose proof the store verified under the set in force.
+    pub(crate) fn finalize(&self, hash: &H256) -> Result<(), sp_consensus::Error> {
+        sc_client_api::Finalizer::finalize_block(&*self.client, *hash, None, true)
+            .map_err(|error| sp_consensus::Error::Other(Box::new(error)))
+    }
+
     pub(crate) const fn importer(&self) -> &Import {
         &self.grandpa
     }

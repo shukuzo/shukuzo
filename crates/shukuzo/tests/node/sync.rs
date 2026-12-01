@@ -4972,3 +4972,365 @@ async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justif
     drop(ours);
     close(service).await;
 }
+
+/// The warp proof requests a Shukuzo node's registry counts as answered.
+fn proof_requests(registry: &Registry) -> u64 {
+    registry
+        .gather()
+        .into_iter()
+        .filter(|family| family.get_name() == "substrate_sub_libp2p_requests_out_success_total")
+        .flat_map(|family| family.get_metric().to_vec())
+        .filter(|metric| {
+            metric.get_label().iter().any(|label| {
+                label.get_name() == "protocol" && label.get_value().ends_with("/sync/warp")
+            })
+        })
+        .map(|metric| metric.get_histogram().get_sample_count())
+        .sum()
+}
+
+/// Blocks 1 to `last` above genesis, each sealed at `slot` plus its number, with the set-0
+/// justification `SEED` signs at each block of `proven`.
+fn proven_chain(
+    parent: &Header,
+    first: u32,
+    last: u32,
+    slot: u64,
+    proven: &[u32],
+) -> Vec<(Header, Option<Vec<u8>>)> {
+    let mut parent = parent.clone();
+    let mut blocks = Vec::new();
+    for number in first..=last {
+        parent = aura(&parent, slot + u64::from(number), Vec::new());
+        let proof = proven.contains(&number).then(|| justify(&parent, &SEED, 0));
+        blocks.push((parent.clone(), proof));
+    }
+    blocks
+}
+
+/// A Shukuzo node that holds its bound of unfinalized blocks finalizes them on the proof of a
+/// block beyond them: an unmodified SDK node holds 2,000 blocks and finalized only 1,600. The
+/// node asks it once for a warp proof from its finalized head, links 1,600 to its held best by
+/// headers, finalizes 1,024 on that proof, then imports the rest and finalizes 1,600.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_blocks_finalize_on_a_proof_beyond_them() {
+    let source_directory = shukuzo_test_utils::directory::scratch();
+    let target_directory = shukuzo_test_utils::directory::scratch();
+    let input = document(&[(genesis().hash(), 0)]);
+    let mut source = sdk_node::<Litep2pNetworkBackend>(
+        &input,
+        source_directory.path(),
+        &["--sync=full"],
+        Role::Full,
+        false,
+    );
+    let blocks = proven_chain(&genesis(), 1, 2000, 0, &[1600]);
+    let (held, proven, last) =
+        (blocks[1023].0.clone(), blocks[1599].0.clone(), blocks[1999].0.clone());
+    source.imports.import_blocks(BlockOrigin::Own, incoming(&blocks));
+    until(
+        "the SDK node holds 2,000 blocks and finalized 1,600",
+        &mut [("SDK", &mut source.tasks)],
+        &source.client,
+        |info| info.best_hash == last.hash() && info.finalized_hash == proven.hash(),
+    )
+    .await;
+    let mut node = Following::start(
+        &input,
+        target_directory.path(),
+        &["--sync=full", &format!("--bootnodes={}", source.address())],
+        genesis().hash(),
+    );
+    until(
+        "the node finalizes its held best on the proof beyond it",
+        &mut [("SDK", &mut source.tasks), ("Shukuzo", &mut node.tasks)],
+        &node.client,
+        |info| info.finalized_number >= held.number,
+    )
+    .await;
+    assert_eq!(node.client.hash(held.number).unwrap(), Some(held.hash()));
+    until(
+        "the node imports the rest and finalizes the proven block",
+        &mut [("SDK", &mut source.tasks), ("Shukuzo", &mut node.tasks)],
+        &node.client,
+        |info| info.best_hash == last.hash() && info.finalized_hash == proven.hash(),
+    )
+    .await;
+    assert_eq!(proof_requests(&node.metrics), 1);
+    node.stop().await;
+    source.stop().await;
+}
+
+/// A peer that proves nothing beyond the held blocks leaves them held, and the node asks it once
+/// when it starts to hold them and once for each height it announces after that, and no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_without_a_proof_is_asked_once_per_announced_height() {
+    let source_directory = shukuzo_test_utils::directory::scratch();
+    let target_directory = shukuzo_test_utils::directory::scratch();
+    let input = document(&[(genesis().hash(), 0)]);
+    let mut source = sdk_node::<Litep2pNetworkBackend>(
+        &input,
+        source_directory.path(),
+        &["--sync=full"],
+        Role::Full,
+        false,
+    );
+    let mut blocks = proven_chain(&genesis(), 1, 2000, 0, &[]);
+    source.imports.import_blocks(BlockOrigin::Own, incoming(&blocks));
+    let last = blocks[1999].0.clone();
+    until(
+        "the SDK node holds 2,000 blocks",
+        &mut [("SDK", &mut source.tasks)],
+        &source.client,
+        |info| info.best_hash == last.hash(),
+    )
+    .await;
+    let mut node = Following::start(
+        &input,
+        target_directory.path(),
+        &["--sync=full", &format!("--bootnodes={}", source.address())],
+        genesis().hash(),
+    );
+    until(
+        "the node holds its bound",
+        &mut [("SDK", &mut source.tasks), ("Shukuzo", &mut node.tasks)],
+        &node.client,
+        |info| info.best_number == 1024,
+    )
+    .await;
+    holds(
+        "the node asks the peer once",
+        &mut [("SDK", &mut source.tasks), ("Shukuzo", &mut node.tasks)],
+        async || proof_requests(&node.metrics) == 1,
+    )
+    .await;
+    for announced in 2..=4_u64 {
+        let parent = blocks.last().unwrap().0.clone();
+        let next = proven_chain(&parent, parent.number + 1, parent.number + 1, 0, &[]);
+        source.imports.import_blocks(BlockOrigin::Own, incoming(&next));
+        let header = next[0].0.clone();
+        until(
+            "the SDK node imports the next block",
+            &mut [("SDK", &mut source.tasks)],
+            &source.client,
+            |info| info.best_hash == header.hash(),
+        )
+        .await;
+        sc_network::NetworkBlock::announce_block(&*source.sync, header.hash(), None);
+        blocks.extend(next);
+        holds(
+            "the node asks the announcing peer once for its new height",
+            &mut [("SDK", &mut source.tasks), ("Shukuzo", &mut node.tasks)],
+            async || proof_requests(&node.metrics) == announced,
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let info = node.client.info();
+    assert_eq!(
+        (info.best_number, info.finalized_number, proof_requests(&node.metrics)),
+        (1024, 0, 4)
+    );
+    node.stop().await;
+    source.stop().await;
+}
+
+/// Healthy sync never holds the bound and asks no peer for a proof: a node follows an SDK node
+/// whose justifications lie closer together than the held blocks to its head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn healthy_sync_asks_for_no_proof() {
+    let source_directory = shukuzo_test_utils::directory::scratch();
+    let target_directory = shukuzo_test_utils::directory::scratch();
+    let input = document(&[(genesis().hash(), 0)]);
+    let mut source = sdk_node::<Litep2pNetworkBackend>(
+        &input,
+        source_directory.path(),
+        &["--sync=full"],
+        Role::Full,
+        false,
+    );
+    let blocks = proven_chain(&genesis(), 1, 1536, 0, &[512, 1024, 1536]);
+    let last = blocks[1535].0.clone();
+    source.imports.import_blocks(BlockOrigin::Own, incoming(&blocks));
+    until(
+        "the SDK node finalizes 1,536",
+        &mut [("SDK", &mut source.tasks)],
+        &source.client,
+        |info| info.finalized_hash == last.hash(),
+    )
+    .await;
+    let mut node = Following::start(
+        &input,
+        target_directory.path(),
+        &["--sync=full", &format!("--bootnodes={}", source.address())],
+        genesis().hash(),
+    );
+    until(
+        "the node finalizes 1,536",
+        &mut [("SDK", &mut source.tasks), ("Shukuzo", &mut node.tasks)],
+        &node.client,
+        |info| info.finalized_hash == last.hash(),
+    )
+    .await;
+    assert_eq!(proof_requests(&node.metrics), 0);
+    node.stop().await;
+    source.stop().await;
+}
+
+/// A held best that is not an ancestor of the proven block leaves the highest held block on the
+/// proven chain to finalize: the node holds a fork through 1,024 that leaves the proven chain
+/// above 900, so it finalizes 900 on the proof of 1,600, which displaces the fork, then follows
+/// the proven chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_fork_off_the_proven_chain_finalizes_their_common_ancestor() {
+    let canonical_directory = shukuzo_test_utils::directory::scratch();
+    let fork_directory = shukuzo_test_utils::directory::scratch();
+    let target_directory = shukuzo_test_utils::directory::scratch();
+    let input = document(&[(genesis().hash(), 0)]);
+    let canonical_blocks = proven_chain(&genesis(), 1, 2000, 0, &[1600]);
+    let common = canonical_blocks[899].0.clone();
+    let mut fork_blocks = canonical_blocks[..900].to_vec();
+    fork_blocks.extend(proven_chain(&common, 901, 1024, 1_000_000, &[]));
+    let (proven, last) = (canonical_blocks[1599].0.clone(), canonical_blocks[1999].0.clone());
+    let mut fork = sdk_node::<Litep2pNetworkBackend>(
+        &input,
+        fork_directory.path(),
+        &["--sync=full"],
+        Role::Full,
+        false,
+    );
+    fork.imports.import_blocks(BlockOrigin::Own, incoming(&fork_blocks));
+    let forked = fork_blocks[1023].0.clone();
+    until(
+        "the fork's SDK node holds its 1,024 blocks",
+        &mut [("fork", &mut fork.tasks)],
+        &fork.client,
+        |info| info.best_hash == forked.hash(),
+    )
+    .await;
+    let mut node = Following::start(
+        &input,
+        target_directory.path(),
+        &["--sync=full", &format!("--bootnodes={}", fork.address())],
+        genesis().hash(),
+    );
+    until(
+        "the node holds the fork at its bound",
+        &mut [("fork", &mut fork.tasks), ("Shukuzo", &mut node.tasks)],
+        &node.client,
+        |info| info.best_hash == forked.hash(),
+    )
+    .await;
+    let mut canonical = sdk_node::<Litep2pNetworkBackend>(
+        &input,
+        canonical_directory.path(),
+        &["--sync=full", &format!("--bootnodes={}", address(&node.network))],
+        Role::Full,
+        false,
+    );
+    canonical.imports.import_blocks(BlockOrigin::Own, incoming(&canonical_blocks));
+    until(
+        "the node finalizes the held block the fork shares with the proven chain",
+        &mut [
+            ("fork", &mut fork.tasks),
+            ("canonical", &mut canonical.tasks),
+            ("Shukuzo", &mut node.tasks),
+        ],
+        &node.client,
+        |info| info.finalized_number >= common.number,
+    )
+    .await;
+    until(
+        "the node follows the proven chain and finalizes its proven block",
+        &mut [
+            ("fork", &mut fork.tasks),
+            ("canonical", &mut canonical.tasks),
+            ("Shukuzo", &mut node.tasks),
+        ],
+        &node.client,
+        |info| info.best_hash == last.hash() && info.finalized_hash == proven.hash(),
+    )
+    .await;
+    assert_eq!(node.client.hash(common.number).unwrap(), Some(common.hash()));
+    assert_eq!(node.client.hash(1024).unwrap(), Some(canonical_blocks[1023].0.hash()));
+    node.stop().await;
+    canonical.stop().await;
+    fork.stop().await;
+}
+
+/// A node reopened at its bound holds it again at the first block it is refused and finalizes
+/// the held blocks on a peer's proof: it filled its bound from a peer without a proof, stopped,
+/// and reopens beside a peer that proves 1,600.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_reopened_at_its_bound_finalizes_on_a_proof() {
+    let unproven_directory = shukuzo_test_utils::directory::scratch();
+    let proving_directory = shukuzo_test_utils::directory::scratch();
+    let target_directory = shukuzo_test_utils::directory::scratch();
+    let input = document(&[(genesis().hash(), 0)]);
+    let proving_blocks = proven_chain(&genesis(), 1, 2000, 0, &[1600]);
+    let unproven_blocks: Vec<_> =
+        proving_blocks.iter().map(|(header, _)| (header.clone(), None)).collect();
+    let mut unproven = sdk_node::<Litep2pNetworkBackend>(
+        &input,
+        unproven_directory.path(),
+        &["--sync=full"],
+        Role::Full,
+        false,
+    );
+    unproven.imports.import_blocks(BlockOrigin::Own, incoming(&unproven_blocks));
+    let last = unproven_blocks[1999].0.clone();
+    until(
+        "the SDK node holds 2,000 blocks",
+        &mut [("SDK", &mut unproven.tasks)],
+        &unproven.client,
+        |info| info.best_hash == last.hash(),
+    )
+    .await;
+    let mut node = Following::start(
+        &input,
+        target_directory.path(),
+        &["--sync=full", &format!("--bootnodes={}", unproven.address())],
+        genesis().hash(),
+    );
+    until(
+        "the node holds its bound",
+        &mut [("SDK", &mut unproven.tasks), ("Shukuzo", &mut node.tasks)],
+        &node.client,
+        |info| info.best_number == 1024,
+    )
+    .await;
+    node.stop().await;
+    unproven.stop().await;
+    let mut proving = sdk_node::<Litep2pNetworkBackend>(
+        &input,
+        proving_directory.path(),
+        &["--sync=full"],
+        Role::Full,
+        false,
+    );
+    let proven = proving_blocks[1599].0.clone();
+    proving.imports.import_blocks(BlockOrigin::Own, incoming(&proving_blocks));
+    until(
+        "the proving SDK node finalizes 1,600",
+        &mut [("SDK", &mut proving.tasks)],
+        &proving.client,
+        |info| info.finalized_hash == proven.hash(),
+    )
+    .await;
+    let mut node = Following::start(
+        &input,
+        target_directory.path(),
+        &["--sync=full", &format!("--bootnodes={}", proving.address())],
+        genesis().hash(),
+    );
+    until(
+        "the reopened node finalizes the proven block",
+        &mut [("SDK", &mut proving.tasks), ("Shukuzo", &mut node.tasks)],
+        &node.client,
+        |info| info.best_hash == last.hash() && info.finalized_hash == proven.hash(),
+    )
+    .await;
+    assert_eq!(proof_requests(&node.metrics), 1);
+    node.stop().await;
+    proving.stop().await;
+}

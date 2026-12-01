@@ -79,16 +79,17 @@ enum ConsensusRequest {
     Babe(tokio::sync::oneshot::Sender<(usize, bool)>),
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a justification is sent once per imported proof, and a box would allocate for each"
-)]
 enum FinalityRequest {
     Pending(tokio::sync::oneshot::Sender<Vec<(H256, u32)>>),
     Justification {
         hash: H256,
         number: u32,
         justification: sp_runtime::Justification,
+        reply: tokio::sync::oneshot::Sender<Result<(), sp_consensus::Error>>,
+    },
+    /// Finalizes a held block whose descendant's proof the store verified.
+    Ancestor {
+        hash: H256,
         reply: tokio::sync::oneshot::Sender<Result<(), sp_consensus::Error>>,
     },
 }
@@ -120,6 +121,16 @@ impl ConsensusReply {
 }
 
 impl Consensus {
+    /// Finalizes held block `hash`, an ancestor of a block whose proof the store verified, after
+    /// every import and justification before it.
+    pub(crate) async fn finalize(&self, hash: &H256) -> Result<(), sp_consensus::Error> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let sent = self.finality.send(FinalityRequest::Ancestor { hash: *hash, reply }).await;
+        let Ok(()) = sent else { return Err(closed()) };
+        let Ok(answer) = result.await else { return Err(closed()) };
+        answer
+    }
+
     /// Reads the owner's selection without constructing consensus or admitting SDK work.
     pub fn state(&self) -> tokio::sync::watch::Receiver<Arc<ConsensusMode>> {
         self.state.clone()
@@ -337,7 +348,7 @@ async fn live(
                 let Some(request) = request else {
                     break None;
                 };
-                reply = finality_request(&mut grandpa, request).await;
+                reply = finality_request(&mut grandpa, &engines, request).await;
             }
         }
     };
@@ -516,9 +527,15 @@ async fn request(
 
 async fn finality_request(
     grandpa: &mut GrandpaBlockImport,
+    engines: &LiveEngines,
     request: FinalityRequest,
 ) -> Option<ConsensusReply> {
     match request {
+        FinalityRequest::Ancestor { hash, reply } => {
+            // reason: a dropped receiver means the caller no longer waits for the answer.
+            reply.send(engines.finalize(&hash)).unwrap_or(());
+            None
+        }
         FinalityRequest::Pending(reply) => {
             // reason: a dropped receiver means the caller no longer waits for the answer.
             reply.send(grandpa.on_start().await).unwrap_or(());

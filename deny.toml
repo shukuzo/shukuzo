@@ -68,6 +68,7 @@ ignore = [
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 under elliptic-curve 0.13 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); no compatible fix; native signing uses secp256k1, and no use of k256 on a secret was found" },
     { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 formats the node's log timestamps in local time as the SDK's logger does, and Arrow and DataFusion keep it in the graph; the advisory reports no defect and no release closes it" },
     { reason = "core2 0.4.0 under cid and multihash inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); every release of core2 is withdrawn, and with std both compile its code out", crate = "core2@0.4.0" },
+    { id = "RUSTSEC-2026-0620", reason = "the affected AVX-512 backend of curve25519-dalek 4.1.3 compiles only with a nightly compiler and this workspace pins stable; no 4.x release fixes it and the SDK requires 4.x" },
 ]
 
 [licenses]

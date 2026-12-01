@@ -601,6 +601,79 @@ impl fmt::Display for Backfill {
     }
 }
 
+/// The held blocks at the store's bound and their finality.
+#[derive(Debug)]
+pub enum Finality {
+    /// Blocks `first` through `best` are held at the store's `limit` until a peer proves a
+    /// descendant final.
+    Held { first: u32, best: u32, limit: shukuzo_store::Limit },
+    /// A forced authority change at `block` lies before the newest proof a peer gave.
+    Undeclared { block: u32 },
+    /// Held block `block` was finalized on the proof of its descendant `target`.
+    Proven { block: u32, target: u32 },
+}
+
+impl Finality {
+    /// Sends the event's machine fields through tracing; the private operator field lets the
+    /// terminal render the borrowed value without reconstructing it from field names.
+    pub fn emit(&self) {
+        match self {
+            Self::Held { first, best, limit: _ } => emit!(
+                "shukuzo.operator",
+                self,
+                Level::INFO,
+                "shukuzo::sync",
+                "Finality",
+                held = *first,
+                best = *best
+            ),
+            Self::Undeclared { block } => emit!(
+                "shukuzo.operator",
+                self,
+                Level::WARN,
+                "shukuzo::sync",
+                "Finality",
+                undeclared = *block
+            ),
+            Self::Proven { block, target } => emit!(
+                "shukuzo.operator",
+                self,
+                Level::INFO,
+                "shukuzo::sync",
+                "Finality",
+                finalized = *block,
+                proof = *target
+            ),
+        }
+    }
+
+    fn line(&self) -> String {
+        match self {
+            Self::Held { first, best, limit } => joined(vec![
+                Some(format!("holds {}", range("", *first, *best))),
+                Some(String::from(match limit {
+                    shukuzo_store::Limit::Blocks => "at its block limit",
+                    shukuzo_store::Limit::IndexNodes => "at its index-node limit",
+                })),
+                Some(String::from("waits for a proven descendant")),
+            ]),
+            Self::Undeclared { block: number } => format!(
+                "{} forces a GRANDPA authority change, which this Shukuzo lacks; a newer Shukuzo declares it",
+                block(*number)
+            ),
+            Self::Proven { block: number, target } => {
+                format!("{} finalized on the proof of {}", block(*number), block(*target))
+            }
+        }
+    }
+}
+
+impl fmt::Display for Finality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.line())
+    }
+}
+
 /// Historical execution.
 #[derive(Debug)]
 pub enum Execution<'text> {

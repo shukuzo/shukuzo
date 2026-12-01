@@ -287,6 +287,8 @@ struct Informant {
     warp_waiting: Option<(u32, sp_core::H256)>,
     /// Whether the warp waits for a peer that proves finality from the declared checkpoint.
     warp_unproven: bool,
+    /// The held blocks at the store's bound that the last line named.
+    held: Option<shukuzo_store::Unproven>,
 }
 
 impl Informant {
@@ -309,6 +311,7 @@ impl Informant {
             waiting: None,
             warp_waiting: None,
             warp_unproven: false,
+            held: None,
         }
     }
 
@@ -369,6 +372,7 @@ impl Informant {
         self.was_live = live;
         self.watch_stall(&status.at, info.best_number, peers, warping.as_ref(), addresses);
         self.waited(at, waiting, peers);
+        self.held(store.unproven.as_ref());
         self.counts(at, &counts);
         let backfill = self.backfill(at, store);
         self.sampled(at, info.best_number);
@@ -572,6 +576,27 @@ impl Informant {
         if let Some(block) = waiting {
             event::Backfill::Waiting { block, peers }.emit();
             self.waiting = Some((block, at));
+        }
+    }
+
+    /// The line naming the held blocks at the store's bound and what lets them be finalized,
+    /// once each time either changes.
+    fn held(&mut self, held: Option<&shukuzo_store::Unproven>) {
+        if self.held.as_ref() == held {
+            return;
+        }
+        self.held = held.copied();
+        let Some(held) = held else { return };
+        match held.awaiting {
+            shukuzo_store::Awaiting::Proof => event::Finality::Held {
+                first: held.finalized.1 + 1,
+                best: held.best,
+                limit: held.limit,
+            }
+            .emit(),
+            shukuzo_store::Awaiting::Declaration { block } => {
+                event::Finality::Undeclared { block }.emit();
+            }
         }
     }
 

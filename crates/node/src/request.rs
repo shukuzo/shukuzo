@@ -559,6 +559,15 @@ impl Downloader {
         peer: &PeerId,
         request: BlockRequest<Block>,
     ) -> Result<Option<BlockRequest<Block>>, crate::backfill::BackfillError> {
+        if request.direction == Direction::Descending
+            && request.fields.contains(BlockAttributes::BODY)
+        {
+            // reason: a store at its bound refuses every new block until a proof finalizes held
+            // ones, so the send waits before it spends its peer's budget.
+            let mut unproven = self.store.holding().watch();
+            let released = unproven.wait_for(Option::is_none).await;
+            drop(released.expect("the store holds the sender"));
+        }
         if self.admit(peer, &request).await? {
             return Ok(Some(request));
         }

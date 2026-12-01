@@ -145,16 +145,15 @@ fn bodies_equal(stores: &[Arc<Store>; 2], range: core::ops::RangeInclusive<u32>)
     }
 }
 
-/// An archive whose blocks after the last justified one carry none commits through that block, and
-/// its reader refuses the unjustified run once it would hold `UNFINALIZED_BLOCKS` of them, naming
-/// them, so a source withholding finality never fills memory; the committed blocks are served.
+/// An archive whose justifications lie further apart than the blocks a store holds unfinalized
+/// imports every block through its last justification, each final as that block's ancestor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unjustified_archive_tail_is_refused_at_its_bound() {
+async fn justifications_further_apart_than_the_held_limit_import() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let last = 31 + shukuzo_store::UNFINALIZED_BLOCKS as u32;
+    let last = 31 + shukuzo_store::UNFINALIZED_BLOCKS as u32 + 500;
     let generated = shukuzo_test_utils::directory::scratch();
     let archive = generated.path().join("archive");
-    let (document, headers) = setup::forked_to(&archive, last, 3);
+    let (document, headers) = setup::justified_to(&archive, last, 3, &[last]);
     let source = setup::store(&directory.path().join("source"), &document, 32);
     fs::create_dir(directory.path().join("secondary")).unwrap();
     let archive = Arc::new(
@@ -172,15 +171,51 @@ async fn unjustified_archive_tail_is_refused_at_its_bound() {
     )
     .unwrap()
     .1;
-    let refused = shukuzo_test_utils::wait::completed(
+    shukuzo_test_utils::wait::completed(
         "the archive import returns",
         shukuzo_node::import::run(Arc::clone(&source), archive, storage),
     )
     .await
-    .unwrap_err();
-    assert_eq!(refused.to_string(), format!("archive blocks 32 to {last} carry no justification"));
-    assert_eq!(source.head(), Some((31, headers[2].hash())));
-    assert_eq!(values(&source, 30).await.last(), Some(&(31, 30)));
+    .unwrap();
+    assert_eq!(source.head(), Some((last, headers.last().unwrap().hash())));
+}
+
+/// An archive whose blocks after its last justification carry none imports through that
+/// justification and leaves the blocks after it, which no proof makes final, unimported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocks_after_the_last_justification_stay_unimported() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let justified = 31 + shukuzo_store::UNFINALIZED_BLOCKS as u32 + 100;
+    let last = justified + 400;
+    let generated = shukuzo_test_utils::directory::scratch();
+    let archive = generated.path().join("archive");
+    let (document, headers) = setup::justified_to(&archive, last, 3, &[justified]);
+    let source = setup::store(&directory.path().join("source"), &document, 32);
+    fs::create_dir(directory.path().join("secondary")).unwrap();
+    let archive = Arc::new(
+        shukuzo_node::archive::Db::open(
+            &archive,
+            &directory.path().join("secondary"),
+            source.chain(),
+        )
+        .unwrap(),
+    );
+    let storage = shukuzo_store::chain::Request::new(
+        &document,
+        source.chain().executor(),
+        Some(core::num::NonZeroU32::new(source.chain().blocks_per_file()).unwrap()),
+    )
+    .unwrap()
+    .1;
+    shukuzo_test_utils::wait::completed(
+        "the archive import returns",
+        shukuzo_node::import::run(Arc::clone(&source), archive, storage),
+    )
+    .await
+    .unwrap();
+    let proven = usize::try_from(justified - 29).unwrap();
+    assert_eq!(source.head(), Some((justified, headers[proven].hash())));
+    assert_eq!(values(&source, 30).await.last(), Some(&(justified, (justified - 28) * 10)));
 }
 
 async fn values(store: &Arc<Store>, first_held: u32) -> Vec<(u32, u32)> {

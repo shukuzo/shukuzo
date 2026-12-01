@@ -172,6 +172,19 @@ impl Finalized {
         self.0.justification.as_deref()
     }
 
+    /// `header`, this head's child, finalized as an ancestor of `proven`, which
+    /// [`AuthoritySet::advance_read`] verified over the headers the caller reads again here: a
+    /// source holds a justification only for a block it finalized, so below it each number names
+    /// one block, that block's ancestor.
+    pub fn below(&self, header: &Header, proven: &Self) -> Result<Self, StoreError> {
+        if header.number >= proven.header().number {
+            return Err(StoreError::InvalidHeaderPath);
+        }
+        let hash = header.hash();
+        extends(&(self.hash(), self.header().number), header)?;
+        Self::retained(header, &hash, None, self.0.charge.budget())
+    }
+
     /// `header` as finalized by this head, refused unless it is this head's parent.
     pub fn parent(&self, header: Header) -> Result<Self, StoreError> {
         let budget = self.0.charge.budget();
@@ -1001,7 +1014,7 @@ impl AuthoritySet {
 
     /// Whether a path ending at block `number` finalizes without a justification: at the
     /// configured hard fork the fold adopts there.
-    pub(crate) fn adopts(&self, number: u32) -> bool {
+    pub fn adopts(&self, number: u32) -> bool {
         matches!(self.head, Head::HardFork { hash: _, number: at } if at == number)
             || self.adopting(number).is_some()
     }
@@ -1046,6 +1059,71 @@ impl AuthoritySet {
             ControlFlow::Break(_) => None,
             ControlFlow::Continue(finalized) => Some(finalized),
         })
+    }
+
+    /// Folds onto the head the header `read` returns for each block from the head's child to
+    /// `target`, as [`Self::advance`] folds a path that ends there with `proof`, reading each
+    /// header once and keeping none: the run between two justifications takes no memory however
+    /// long it is. A run that ends neither at a justification nor at a configured hard fork, or
+    /// that the head does not reach, is refused.
+    pub fn advance_read<E: From<StoreError>, R: FnMut(u32) -> Result<Header, E>>(
+        &mut self,
+        target: u32,
+        proof: Option<&[u8]>,
+        mut read: R,
+    ) -> Result<Finalized, E> {
+        if !self.adopts(target) && proof.is_none() {
+            return Err(E::from(StoreError::MissingJustification { block: target }));
+        }
+        let mut previous = match &self.head {
+            // reason: a hard-fork head is the fork's own block, a path of that one header.
+            Head::HardFork { hash: _, number } if *number == target => {
+                let header = read(target)?;
+                let Some(head) = self.advance(core::slice::from_ref(&header), proof)? else {
+                    return Err(E::from(StoreError::InvalidHeaderPath));
+                };
+                return Ok(head);
+            }
+            Head::HardFork { hash: _, number: _ } => {
+                return Err(E::from(StoreError::InvalidHeaderPath));
+            }
+            Head::Finalized(head) => (head.hash(), head.header().number),
+        };
+        let fork = self.forks.get(self.next).map(|fork| fork.block.1);
+        if let Some(block) = fork
+            && target > block
+        {
+            return Err(E::from(StoreError::MissingHardFork { block }));
+        }
+        let mut next = self.clone();
+        let Some(first) = previous.1.checked_add(1) else {
+            return Err(E::from(StoreError::InvalidHeaderPath));
+        };
+        for number in first..=target {
+            let header = read(number)?;
+            extends(&previous, &header)?;
+            previous = (header.hash(), header.number);
+            let folded = next.fold_header(&header, target, proof, &Self::verify)?;
+            if let Some(flow) = folded {
+                let ControlFlow::Continue(head) = flow else {
+                    return Err(E::from(StoreError::InvalidHeaderPath));
+                };
+                *self = next;
+                return Ok(head);
+            }
+            if number == target {
+                // reason: a run without a proof returned above unless it ends on a fork, which
+                // `fold_header` records.
+                let proof = proof.expect("a run without a proof ended on a hard fork");
+                next.verify(proof, &previous)?;
+                next.enact(target)?;
+                let head = Finalized::retained(&header, &previous.0, Some(proof), None)?;
+                next.head = Head::Finalized(head.clone());
+                *self = next;
+                return Ok(head);
+            }
+        }
+        Err(E::from(StoreError::InvalidHeaderPath))
     }
 
     pub(crate) fn advance_to(

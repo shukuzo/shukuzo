@@ -188,9 +188,10 @@ fn folded<K: PartialEq, V>(
 
 /// Blocks a store holds above its finalized head.
 ///
-/// Import refuses another while it holds this many, so a stall of finality bounds their memory;
-/// the SDK client retries the refused block after finality moves. A single finality transaction
-/// may cross several file ranges.
+/// Import refuses another while it holds this many, so a stall of finality bounds their memory.
+/// The refusal holds them until a peer proves a descendant final, however far beyond them, and
+/// that proof finalizes them by ancestry; import goes on once finality passes them. A single
+/// finality transaction may cross several file ranges.
 pub const UNFINALIZED_BLOCKS: usize = 1024;
 
 /// Index nodes the held blocks bring to generations when finality commits them, as

@@ -142,9 +142,9 @@ pub use crate::state::versions::Versions;
 pub use crate::state::{BlockTrie, FlatBacking, FlatStorage, RowSource, Rows};
 pub use crate::store::gap::{Ancestry, Settlement, Window};
 pub use crate::store::{
-    Accepted, Admission, BACKLOG_BLOCKS, BlockImportOperation, BlockTimeOrder, BlockTimes, Budgets,
-    Candidate, Cause, Changed, Closed, End, Pools, Randomness, ReadView, Resources, Row,
-    SEGMENT_BLOCKS, Staged, Store,
+    Accepted, Admission, Awaiting, BACKLOG_BLOCKS, BlockImportOperation, BlockTimeOrder,
+    BlockTimes, Budgets, Candidate, Cause, Changed, Closed, End, Holding, Limit, Pools, Randomness,
+    ReadView, Resources, Row, SEGMENT_BLOCKS, Staged, Store, Unproven,
 };
 pub use crate::unfinalized::{Parents, UNFINALIZED_BLOCKS, Unfinalized};
 pub use foldhash::quality::SeedableRandomState;

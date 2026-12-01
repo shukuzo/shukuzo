@@ -1509,6 +1509,8 @@ pub struct Store {
     warp: Mutex<Option<Warped>>,
     /// Leaf: GRANDPA sets derived over the authenticated ancestry, once per extent.
     sets: arc_swap::ArcSwapOption<gap::Sets>,
+    /// The held blocks at the store's bound.
+    unproven: Holding,
     #[expect(
         clippy::disallowed_types,
         reason = "the tree lowers the pin and the store reads it, on different threads"
@@ -3270,6 +3272,7 @@ impl Store {
                 runtimes,
                 warp: Mutex::new(None),
                 sets: arc_swap::ArcSwapOption::empty(),
+                unproven: Holding::default(),
                 lowest_pin,
                 validation: arc_swap::ArcSwapOption::empty(),
                 metrics: histograms,
@@ -4409,12 +4412,20 @@ impl Store {
         }
         drop(tree);
         crate::unfinalized::retire(left);
+        if let Some(head) = self.core.published.load().published.authorities.head() {
+            self.unproven.passed(head.header().number);
+        }
     }
 
     /// The next commit, or the closing worker's failure once it has failed: a waiter's loop
     /// registers with this before it checks what it waits for, and returns the failure from either.
     pub fn changed(&self) -> Result<Changed, StoreError> {
         self.progress.changed()
+    }
+
+    /// The held blocks at the store's bound.
+    pub const fn holding(&self) -> &Holding {
+        &self.unproven
     }
 
     /// Finishes a multi-block SDK input, including its successful prefix when a later block failed.
@@ -5230,7 +5241,9 @@ pub(crate) mod backend;
 pub(crate) mod blockchain;
 pub(crate) mod gap;
 mod progress;
+mod unproven;
 pub use progress::{Cause, Changed, End};
+pub use unproven::{Awaiting, Holding, Limit, Unproven};
 
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing;

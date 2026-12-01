@@ -9,6 +9,7 @@ use shukuzo_store::finality::{AuthoritySet, Finalized};
 use shukuzo_store::{BlockTrie, Cause, End, FlatStorage, Parents, Store, Unfinalized};
 use sp_core::H256;
 use sp_core::traits::CallContext;
+use sp_runtime::EncodedJustification;
 use sp_state_machine::{ChildStorageCollection, StorageCollection};
 use sp_storage::Storage;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -62,13 +63,6 @@ pub enum ImportError {
     },
     /// The configured hard fork did not authenticate its header.
     UnfinalizedFork,
-    /// The archive's blocks `first` to `last` carry no justification.
-    Unjustified {
-        /// The first block without one.
-        first: u32,
-        /// The last block without one.
-        last: u32,
-    },
 }
 
 impl fmt::Display for ImportError {
@@ -97,9 +91,6 @@ impl fmt::Display for ImportError {
             Self::UnfinalizedFork => {
                 f.write_str("configured hard fork did not authenticate its header")
             }
-            Self::Unjustified { first, last } => {
-                write!(f, "archive blocks {first} to {last} carry no justification")
-            }
         }
     }
 }
@@ -119,8 +110,7 @@ impl error::Error for ImportError {
             | Self::Mismatch(_)
             | Self::MissingBlock(_)
             | Self::MissingFork
-            | Self::UnfinalizedFork
-            | Self::Unjustified { first: _, last: _ } => None,
+            | Self::UnfinalizedFork => None,
         }
     }
 }
@@ -417,8 +407,11 @@ async fn acquire(
 }
 
 /// Reads and authenticates the blocks after the first of `numbers` through the last, and sends
-/// each with its changes from `before`, its parent's state root, until the receiver is dropped;
-/// it holds at most `UNFINALIZED_BLOCKS` blocks awaiting a justification.
+/// each with its changes from `before`, its parent's state root, until the receiver is dropped.
+/// Each run between justifications is read three times and kept in none: its justifications
+/// alone to find the next, its headers to verify that justification over them, then its headers
+/// and bodies to send, each the child of the one before. Blocks after the last justification
+/// stay unsent, as no proof makes them final yet.
 fn blocks(
     source: &Db,
     mut authorities: AuthoritySet,
@@ -428,31 +421,24 @@ fn blocks(
     semaphore: &Arc<Semaphore>,
     hasher: shukuzo_store::SeedableRandomState,
 ) -> Result<(), ImportError> {
-    let mut path = Vec::new();
     let mut diff = Diff::new(source, before, before, hasher);
-    // reason: open blocks without a justification stay uncommitted until a later import authenticates it.
-    for number in numbers.skip(1) {
-        let (header, proof) =
-            source.header_with_proof(number)?.ok_or(ImportError::MissingBlock(number))?;
-        path.push(header);
-        let Some(last) = authorities.advance(&path, proof.as_deref())? else {
-            // reason: an honest archive justifies a block at least every
-            // `GRANDPA_JUSTIFICATION_PERIOD`, which `UNFINALIZED_BLOCKS` bounds twice over, so a
-            // longer unjustified run is a source withholding finality, and its blocks are not held.
-            if path.len() >= shukuzo_store::UNFINALIZED_BLOCKS {
-                let held = u32::try_from(path.len())
-                    .expect("the path is bounded by the unfinalized limit");
-                return Err(ImportError::Unjustified { first: number + 1 - held, last: number });
-            }
-            continue;
+    let (mut head, last) = (*numbers.start(), *numbers.end());
+    while head < last {
+        let Some((target, proof)) = proven(source, &authorities, head + 1..=last)? else {
+            return Ok(());
         };
-        let mut finalized = last.clone();
-        let mut verified = vec![last];
-        for ancestor in core::mem::take(&mut path).into_iter().rev().skip(1) {
-            finalized = finalized.parent(ancestor)?;
-            verified.push(finalized.clone());
-        }
-        for checked in verified.into_iter().rev() {
+        // reason: a hard-fork head is the fork block itself, the run's only block.
+        let mut parent = authorities.head().cloned();
+        let justified =
+            authorities.advance_read(target, proof.as_deref(), |number| header(source, number))?;
+        for number in head + 1..=target {
+            let checked = match &parent {
+                Some(parent) if number < target => {
+                    parent.below(&header(source, number)?, &justified)?
+                }
+                Some(_) | None => justified.clone(),
+            };
+            parent = Some(checked.clone());
             let Ok(permit) = futures::executor::block_on(Arc::clone(semaphore).acquire_owned())
             else {
                 return Ok(());
@@ -473,8 +459,34 @@ fn blocks(
                 return Ok(());
             }
         }
+        head = target;
     }
     Ok(())
+}
+
+/// The archive's header of block `number`.
+fn header(source: &Db, number: u32) -> Result<shukuzo_core::block::Header, ImportError> {
+    let Some((header, _)) = source.header_with_proof(number)? else {
+        return Err(ImportError::MissingBlock(number));
+    };
+    Ok(header)
+}
+
+/// The first block of `numbers` the archive justifies, or the configured hard fork the fold
+/// adopts there, with its justification; none where the archive justifies none of them.
+fn proven(
+    source: &Db,
+    authorities: &AuthoritySet,
+    numbers: RangeInclusive<u32>,
+) -> Result<Option<(u32, Option<EncodedJustification>)>, ImportError> {
+    for number in numbers {
+        let hash = source.hash(number)?.ok_or(ImportError::MissingBlock(number))?;
+        let proof = source.justification(&hash)?;
+        if proof.is_some() || authorities.adopts(number) {
+            return Ok(Some((number, proof)));
+        }
+    }
+    Ok(None)
 }
 
 /// Stages each checked block and finalizes complete batches, waking closing after each batch.

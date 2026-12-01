@@ -135,6 +135,34 @@ pub(crate) fn forked_to(path: &Path, last: u32, forks: usize) -> (Vec<u8>, Vec<H
     bootstrapped(path, 29, last, forks)
 }
 
+/// An archive as [`forked_to`] writes it, with a GRANDPA justification of each block in
+/// `justified`, which the set of its last hard fork signs.
+pub(crate) fn justified_to(
+    path: &Path,
+    last: u32,
+    forks: usize,
+    justified: &[u32],
+) -> (Vec<u8>, Vec<Header>) {
+    let (document, headers) = forked_to(path, last, forks);
+    let db = database(path);
+    let key_pair =
+        sp_consensus_grandpa::AuthorityPair::from_seed(&shukuzo_test_support::generated::SEED);
+    let set = u64::try_from(forks - 1).unwrap();
+    for header in headers.iter().filter(|header| justified.contains(&header.number)) {
+        let proof = shukuzo_test_support::justification::justification(
+            header,
+            core::slice::from_ref(&key_pair),
+            1,
+            set,
+        )
+        .encode();
+        let stored =
+            sp_runtime::Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof));
+        put(&db, "col6", &key(header), &stored.encode());
+    }
+    (document, headers)
+}
+
 /// An archive whose first hard fork, the bootstrap block, is `first`, with headers through `last`.
 pub(crate) fn bootstrapped(
     path: &Path,

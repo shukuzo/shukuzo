@@ -1254,7 +1254,20 @@ impl Store {
             (None, true) => Some((0, self.chain().genesis_hash())),
             (None, false) => None,
         };
-        let mut update = plan(&tree, head)?;
+        let planned = plan(&tree, head);
+        // reason: the refusal at the bound is where the held blocks start to wait for a proof.
+        let limit = if matches!(planned, Err(StoreError::TooManyUnfinalizedBlocks)) {
+            Some(crate::store::Limit::Blocks)
+        } else if matches!(planned, Err(StoreError::TooManyIndexNodes)) {
+            Some(crate::store::Limit::IndexNodes)
+        } else {
+            None
+        };
+        if let (Some(limit), Some((number, hash))) = (limit, head) {
+            let best = self.info_in(&tree, &self.core.published.load()).best_number;
+            self.unproven.refused(&(hash, number), best, limit);
+        }
+        let mut update = planned?;
         drop(tree);
         let write = self.core.db.begin_write()?;
         let next = match recording.as_mut() {
