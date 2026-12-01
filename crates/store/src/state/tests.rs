@@ -86,7 +86,8 @@ impl core::ops::Deref for Loaded {
 }
 
 impl JournalFile {
-    /// The whole journal, read once and checked against the file's length and its digest.
+    /// The whole journal, read once and checked as a full read checks it: the file's length,
+    /// each node record against its recorded hash and the reference section against its digest.
     fn journal(&self) -> Result<crate::changes::Journal, StoreError> {
         let file = std::fs::File::open(&self.path).map_err(StoreError::Open)?;
         if file.metadata().map_err(StoreError::Inspect)?.len() != self.length {
@@ -97,10 +98,18 @@ impl JournalFile {
         };
         let mut bytes = vec![0; length];
         file.read_exact_at(&mut bytes, 0).map_err(StoreError::Read)?;
-        if sp_core::hashing::blake2_256(&bytes) != self.digest {
+        let journal =
+            crate::changes::Journal::walked(bytes.into_boxed_slice(), self.nodes, self.references)?;
+        for (index, node) in (0_u32..).zip(journal.nodes()) {
+            let at = usize::try_from(node.offset()).unwrap();
+            let header = &journal.bytes()[at..at + crate::changes::NODE_HEADER];
+            self.recorded.check(index, header, node.key(), node.node())?;
+        }
+        let references = &journal.bytes()[journal.reference_offset()..];
+        if sp_core::hashing::blake2_256(references) != self.digest {
             return Err(StoreError::MalformedJournal);
         }
-        crate::changes::Journal::walked(bytes.into_boxed_slice(), self.nodes, self.references)
+        Ok(journal)
     }
 }
 

@@ -38,7 +38,7 @@ use crate::store::{Core, Reconstructed, inverted, named, open_leaf};
 use crate::unfinalized::{Materialized, MerkleDelta};
 use crate::{StoreError, block, code, runtime};
 
-/// The length of the digest of a spilled journal's bytes.
+/// The length of the digest of a spilled journal's reference section.
 const DIGEST_LENGTH: usize = 32;
 
 /// The redb tuple codec and type stamp of stored Merkle bytes.
@@ -263,13 +263,18 @@ pub(crate) enum BlockJournal {
 /// A journal written to a scratch file under `pending` and closed after the write. The journal
 /// owns the file's name, which goes with the journal's last owner, so no read outlives it, and a
 /// read opens the file for that read alone: held blocks keep no descriptor, however many spill,
-/// and the page cache keeps the bytes a reopen reads. It is no trust input: its digest and length
-/// are kept here and checked on every full read, a node read checks the node's hash against its
-/// key, and open derives every journal again.
+/// and the page cache keeps the bytes a reopen reads. It is no trust input: its length, a hash of
+/// each node record and a digest of the reference section are kept here, a full read checks each
+/// record as it reads it, a node read checks the node's hash against its key, and open derives
+/// every journal again.
 pub(crate) struct JournalFile {
     path: tempfile::TempPath,
     length: u64,
+    /// Where the reference records start, and their digest, which a full read checks before its
+    /// first record.
+    reference: u64,
     digest: [u8; DIGEST_LENGTH],
+    recorded: crate::changes::journal::Recorded,
     nodes: u32,
     references: u32,
     /// Each node record's offset and key hash, which un-indexing and merged maps read instead of
@@ -668,6 +673,7 @@ impl NonCanonicalOverlay {
             .into_parts();
         file.write_all(journal.bytes()).map_err(StoreError::Write)?;
         drop(file);
+        let reference = journal.reference_offset();
         let (offsets, hashes) = journal
             .nodes()
             .map(|node| (node.offset(), self.hash(node.key())))
@@ -676,7 +682,14 @@ impl NonCanonicalOverlay {
             path,
             length: u64::try_from(journal.bytes().len())
                 .expect("a journal's length fits in 64 bits"),
-            digest: sp_core::hashing::blake2_256(journal.bytes()),
+            reference: u64::try_from(reference).expect("a journal's offsets fit in 64 bits"),
+            digest: sp_core::hashing::blake2_256(
+                journal
+                    .bytes()
+                    .get(reference..)
+                    .expect("the reference section lies in the journal"),
+            ),
+            recorded: crate::changes::journal::Recorded::new(*self.cache.hasher(), journal),
             nodes: journal.node_count(),
             references: journal.reference_count(),
             offsets: offsets.into_boxed_slice(),
