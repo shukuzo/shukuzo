@@ -238,30 +238,68 @@ impl From<Box<Error>> for RpcError {
     }
 }
 
-/// The service command's JSON-RPC listeners and Prometheus endpoint, bound before its store opens,
-/// so an address in use is refused before the long open, naming the listener and its address.
+/// The service command's listeners, bound before its store opens.
+///
+/// An address in use is refused before the long open, naming the listener and its address.
+/// litep2p binds the P2P listen addresses itself as the network is built (`sc-network`
+/// `litep2p/mod.rs:281-338`), so their sockets are held only until then ([`Listeners::release`]).
 pub struct Listeners {
+    serving: Serving,
+    p2p: Vec<tokio::net::TcpListener>,
+}
+
+/// The JSON-RPC listeners and Prometheus endpoint the node serves on.
+pub(crate) struct Serving {
     rpc: server::Bound,
     prometheus: Option<server::prometheus::Bound>,
     clock: fn() -> Instant,
     filter_seed: [u64; 2],
 }
 
-/// Binds the JSON-RPC endpoints and the Prometheus endpoint `config` states before serving starts.
+impl Listeners {
+    /// Closes the P2P sockets as the network is built, so litep2p binds their addresses. Another
+    /// process that takes one in between is refused by the node's check after the network starts.
+    pub(crate) fn release(self) -> Serving {
+        let Self { serving, p2p } = self;
+        drop(p2p);
+        serving
+    }
+}
+
+/// Binds the JSON-RPC endpoints, the Prometheus endpoint and the P2P listen addresses `config`
+/// states before serving starts.
 pub fn listen(
     config: &sc_service::Configuration,
     clock: fn() -> Instant,
     filter_seed: [u64; 2],
 ) -> Result<Listeners, BoxError> {
     let rpc = server::bind(&config.rpc, &config.tokio_handle)?;
+    let _runtime_guard = config.tokio_handle.enter();
     let prometheus = match config.prometheus_config.clone() {
         Some(PrometheusConfig { port, registry }) => {
-            let _runtime_guard = config.tokio_handle.enter();
             Some(server::prometheus::bind(&port, registry)?)
         }
         None => None,
     };
-    Ok(Listeners { rpc, prometheus, clock, filter_seed })
+    let p2p = p2p(&config.network.listen_addresses)?;
+    Ok(Listeners { serving: Serving { rpc, prometheus, clock, filter_seed }, p2p })
+}
+
+/// The sockets of the P2P listen addresses, bound without the `SO_REUSEPORT` litep2p sets on its
+/// own (`litep2p-0.9.5` `transport/common/listener.rs:266-270`), so a port another node listens on
+/// is refused. An IPv6 address the host has no interface for is left out, as litep2p leaves it out
+/// and as the Flight SQL pair leaves it out.
+fn p2p(addresses: &[Multiaddr]) -> std::io::Result<Vec<tokio::net::TcpListener>> {
+    let mut bound = Vec::new();
+    for address in addresses.iter().filter_map(crate::listener::socket) {
+        let presence = if address.is_ipv4() {
+            crate::listener::Presence::Required
+        } else {
+            crate::listener::Presence::Optional
+        };
+        bound.extend(crate::listener::listen("P2P", &address, presence)?);
+    }
+    Ok(bound)
 }
 
 /// `sc_service::spawn_tasks` serving the SDK's module with `replaced`'s methods; the SDK's info
@@ -281,7 +319,7 @@ pub fn listen(
 )]
 pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     params: SpawnTasksParams<'_, Block, Client, TransactionPool, TRpc, Store>,
-    listeners: Listeners,
+    listeners: Serving,
     serving: Arc<tokio::sync::Semaphore>,
     status: &tokio::sync::watch::Receiver<Option<Arc<crate::informant::Status>>>,
     consensus: &tokio::sync::watch::Receiver<Arc<crate::service::ConsensusMode>>,

@@ -1141,6 +1141,7 @@ fn new_full(
     let blocks_per_request = config.network.max_blocks_per_request;
     let (backfill_waiting, waiting) = tokio::sync::watch::channel(None);
     let (backfill_counts, counts) = tokio::sync::watch::channel(crate::backfill::Counts::default());
+    let listeners = listeners.release();
     let (network, system_rpc_tx, tx_handler_controller, sync_service) =
         sc_service::build_network_advanced(BuildNetworkAdvancedParams {
             role: config.role,

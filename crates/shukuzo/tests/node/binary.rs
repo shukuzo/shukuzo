@@ -1148,6 +1148,7 @@ fn bind_errors_name_the_listener() {
     let endpoint = format!("listen-addr=127.0.0.1:{port}");
     let named = |name: &str| format!("bind the {name} listener at 127.0.0.1:{port}");
     let named6 = |name: &str| format!("bind the {name} listener at [::1]:{port6}");
+    let (p2p, p2p6) = (format!("/ip4/127.0.0.1/tcp/{port}"), format!("/ip6/::1/tcp/{port6}"));
     for (flag, value, refusal) in [
         ("--flight-port", port.as_str(), named("Flight SQL")),
         ("--flight-port", port6.as_str(), named6("Flight SQL")),
@@ -1155,8 +1156,11 @@ fn bind_errors_name_the_listener() {
         ("--rpc-port", port6.as_str(), named6("JSON-RPC")),
         ("--experimental-rpc-endpoint", endpoint.as_str(), named("JSON-RPC")),
         ("--prometheus-port", port.as_str(), named("Prometheus")),
+        ("--listen-addr", p2p.as_str(), named("P2P")),
+        ("--listen-addr", p2p6.as_str(), named6("P2P")),
     ] {
-        let mut ports = vec!["--port", "0"];
+        // reason: clap refuses `--port` beside `--listen-addr`.
+        let mut ports = if flag == "--listen-addr" { Vec::new() } else { vec!["--port", "0"] };
         // reason: clap refuses `--rpc-port` beside `--experimental-rpc-endpoint`.
         for (other, replaced) in
             [("--flight-port", "--flight-port"), ("--rpc-port", "--experimental-rpc-endpoint")]
@@ -1188,12 +1192,28 @@ fn bind_errors_name_the_listener() {
         assert!(stderr.contains(&refusal), "{flag} {value}: {stderr}");
         assert!(!directory.path().join("base/chains/generated/store").exists());
     }
-    // reason: the P2P listener binds when the network starts, after the store opened.
+}
+
+/// A second node given the P2P port a running node listens on is refused before it opens a store,
+/// naming the listener and its address: litep2p listens with `SO_REUSEPORT`, so without the
+/// node's own bind the kernel would let both listen.
+#[test]
+fn a_second_node_on_a_listening_p2p_port_is_refused() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let p2p = format!("/ip4/127.0.0.1/tcp/{port}");
+    let directory = shukuzo_test_utils::directory::scratch();
+    let chain = generated_chain(directory.path());
+    let (first, lines) = node_with(
+        &chain,
+        Some(&directory.path().join("first")),
+        &["--no-prometheus", "--sync=full", "--listen-addr", &p2p],
+        32,
+    );
+    let _ = announcements(&lines, [" INFO  P2P addresses="]);
+    let second = directory.path().join("second");
     let stderr = directory.path().join("stderr");
     let mut child = Command::new(env!("CARGO_BIN_EXE_shukuzo"))
-        .args(["--chain", chain.to_str().unwrap(), "--base-path"])
-        .arg(directory.path().join("base"))
+        .args(["--chain", chain.to_str().unwrap(), "--base-path", second.to_str().unwrap()])
         .args(["--listen-addr", &p2p, "--flight-port", "0", "--rpc-port", "0", "--no-prometheus"])
         .stderr(fs::File::create(&stderr).unwrap())
         .spawn()
@@ -1201,7 +1221,46 @@ fn bind_errors_name_the_listener() {
     let status = wait::exit(&mut child, wait::START);
     let stderr = fs::read_to_string(stderr).unwrap();
     assert!(!status.success(), "{stderr}");
-    assert!(stderr.contains(&format!("bind the P2P listener at {p2p}")), "{stderr}");
+    assert!(stderr.contains(&format!("bind the P2P listener at 127.0.0.1:{port}")), "{stderr}");
+    assert!(!second.exists(), "a refused start created {}", second.display());
+    assert!(first.stop("-INT", wait::STOP).success());
+}
+
+/// A node restarted within a second of stopping binds its P2P port again, while the connection it
+/// accepted there lingers in TIME_WAIT: the node binds the port with `SO_REUSEADDR`, as litep2p
+/// does.
+#[test]
+fn a_restart_within_a_second_binds_its_p2p_port() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let p2p = format!("/ip4/127.0.0.1/tcp/{port}");
+    let directory = shukuzo_test_utils::directory::scratch();
+    let chain = generated_chain(directory.path());
+    let base = directory.path().join("base");
+    let arguments = ["--no-prometheus", "--sync=full", "--listen-addr", p2p.as_str()];
+    let (first, lines) = node_with(&chain, Some(&base), &arguments, 32);
+    let _ = announcements(&lines, [" INFO  P2P addresses="]);
+    let accepted = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    assert!(first.stop("-INT", wait::STOP).success());
+    drop(accepted);
+    let restart = wait::Deadline::new(Duration::from_secs(1));
+    let (second, lines) = node_with(&chain, Some(&base), &arguments, 32);
+    assert!(!restart.remaining().is_zero(), "the restart took over a second");
+    let _ = announcements(&lines, [" INFO  P2P addresses="]);
+    assert!(second.stop("-INT", wait::STOP).success());
+}
+
+/// The generated chain input written to `directory`.
+fn generated_chain(directory: &Path) -> PathBuf {
+    let chain = directory.join("chain.json");
+    fs::write(
+        &chain,
+        shukuzo_test_support::generated::document(&[(
+            shukuzo_test_support::generated::genesis().hash(),
+            0,
+        )]),
+    )
+    .unwrap();
+    chain
 }
 
 /// A start refused after its chain input is typed writes nothing under its base path: the SDK's

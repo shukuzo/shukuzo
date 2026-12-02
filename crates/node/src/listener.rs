@@ -3,6 +3,8 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 use rustix::io::Errno;
+use sc_network::Multiaddr;
+use sc_network::multiaddr::Protocol;
 use std::io;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -62,6 +64,22 @@ fn bind(address: &SocketAddr) -> io::Result<TcpListener> {
     socket.set_reuseaddr(true)?;
     socket.bind(*address)?;
     socket.listen(BACKLOG)
+}
+
+/// The socket a TCP or WebSocket listen address names, as litep2p reads a listen address
+/// (`sc-network` `litep2p/mod.rs:281-324`); none for any other.
+pub(crate) fn socket(address: &Multiaddr) -> Option<SocketAddr> {
+    let mut protocols = address.iter();
+    let first = protocols.next()?;
+    let ip = if let Protocol::Ip4(ip) = first {
+        core::net::IpAddr::V4(ip)
+    } else if let Protocol::Ip6(ip) = first {
+        core::net::IpAddr::V6(ip)
+    } else {
+        return None;
+    };
+    let Some(Protocol::Tcp(port)) = protocols.next() else { return None };
+    Some(SocketAddr::new(ip, port))
 }
 
 /// The next connection on `listener`. A failure of one queued connection is skipped at once; any
