@@ -7,7 +7,7 @@ use crate::{StoreError, file, finality};
 
 /// Reads complete bodies into `output` through the first body reaching either target and returns
 /// the blocks it read. The following body's payload remains unread; an accepted body can exceed
-/// the byte target.
+/// the byte target. The caller holds the reader's workspace.
 pub(crate) fn read_batch(
     mut input: file::raw::paged::rows::BlockRows<'_>,
     walk: &BodyWalk<'_>,
@@ -21,7 +21,8 @@ pub(crate) fn read_batch(
         return Ok(blocks.clone());
     }
     let reverse = direction == Direction::Reverse;
-    let mut working = crate::import::charge(budget, input.block_scan_bytes()?)?;
+    let pass = input.pass_bytes()?;
+    let mut working = crate::import::charge(budget, pass)?;
     let mut expected = Some(if reverse { *blocks.end() } else { *blocks.start() });
     let mut count = 0_usize;
     let mut bytes = 0_usize;
@@ -32,15 +33,14 @@ pub(crate) fn read_batch(
         }
         let mut read = false;
         while input.block()? == Some(block) {
-            let Some(required) =
-                input.required_with(Some(&|| active.is_some_and(|active| !active())))?
-            else {
+            let Some(next) = input.next_bytes(&|| active.is_some_and(|active| !active()))? else {
                 return Err(StoreError::QueryClosed);
             };
+            let required = pass.checked_add(next).ok_or(StoreError::SizeOverflow)?;
             if required > working.bytes() {
                 working.grow(required - working.bytes())?;
             }
-            let Some(page) = input.read(required)? else { break };
+            let page = input.read_block::<file::Row>(next)?;
             take_page(&page, block, output, admit, &mut bytes, &mut read)?;
         }
         count += 1;
@@ -217,6 +217,65 @@ mod tests {
         drop(outputs);
         drop(charge);
         assert_eq!(budget.remaining_shared(), budget.limit());
+    }
+
+    /// The caller charges the file reader's workspace, and the read charges its pass and the one
+    /// row it copies beside it.
+    #[test]
+    fn a_body_read_charges_its_pass_beside_the_reader() {
+        const BYTES: usize = 8 << 20;
+        let extrinsic = parity_scale_codec::Encode::encode(&vec![7_u8; 64]);
+        let body =
+            [parity_scale_codec::Encode::encode(&parity_scale_codec::Compact(1_u32)), extrinsic]
+                .concat();
+        let rows = [1, 2].map(|block| {
+            file::raw::body(block, sp_storage::StateVersion::V0, &[&body], BYTES).unwrap()
+        });
+        let kind =
+            file::Kind::Storage(file::Storage::Changes(shukuzo_core::merkle::Entry::Extrinsics));
+        let range = file::Range::Changes(1..=2);
+        let binding = file::tests::binding(H256::zero(), &kind, &range).unwrap();
+        let mut output = tempfile::tempfile().unwrap();
+        let (_, region) = crate::tests::write_rows(
+            &mut output,
+            &binding,
+            file::packed::RegionKey::of(&kind, &range),
+            file::Domain { first: 1, last: 2 },
+            &rows,
+            BYTES,
+        )
+        .unwrap();
+        let reader = file::raw::Pages::from_checked_region(
+            file::Input::Shared(std::sync::Arc::new(output)),
+            &region,
+            None,
+            file::READ_BYTES,
+        )
+        .unwrap();
+        let workspace = reader.row_required().unwrap();
+        let input = file::raw::paged::rows::BlockRows::new(reader, 1..=2, None, Direction::Forward);
+        let pass = input.block_scan_bytes().unwrap() - workspace;
+        let largest = std::sync::Arc::new(parking_lot::Mutex::new(0_usize));
+        let seen = std::sync::Arc::clone(&largest);
+        let budget = Budget::with_reservation(BYTES, move |bytes| {
+            let mut most = seen.lock();
+            *most = bytes.max(*most);
+            Ok(())
+        });
+        let budget = std::sync::Arc::new(budget.unwrap());
+        let mut decoded = BTreeMap::new();
+        let walk = crate::import::blocks::BodyWalk {
+            blocks: &(1..=2),
+            direction: Direction::Forward,
+            max_blocks: usize::MAX,
+            max_bytes: usize::MAX,
+        };
+        let mut admit = shukuzo_core::memory::Charge::default();
+        let read =
+            super::read_batch(input, &walk, &mut decoded, Some(&budget), &mut admit, None).unwrap();
+        assert_eq!((read, decoded.len()), (1..=2, 2));
+        let row = rows[0].capacity() + size_of::<file::Row>();
+        assert!(*largest.lock() <= pass + row, "{} beside {workspace}", *largest.lock());
     }
 
     /// A body file refuses a block of its range it holds no row for.

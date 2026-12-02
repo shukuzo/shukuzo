@@ -253,11 +253,23 @@ impl Plan {
     }
 
     fn run(&self, block: u32) -> Result<&Run> {
-        let position = self.runs.partition_point(|run| run.first <= block);
-        let Some(run) = position.checked_sub(1).and_then(|position| self.runs.get(position)) else {
+        let Some(run) =
+            self.position(block).checked_sub(1).and_then(|position| self.runs.get(position))
+        else {
             return Err(DataFusionError::Internal(format!("no outcome run for block {block}")));
         };
         Ok(run)
+    }
+
+    /// `blocks` cut where the declaration that executes them changes.
+    fn declared<'blocks>(&self, blocks: &'blocks [u32]) -> impl Iterator<Item = &'blocks [u32]> {
+        blocks
+            .chunk_by(|left, right| left == right || self.position(*left) == self.position(*right))
+    }
+
+    /// The number of runs that start at or before `block`.
+    fn position(&self, block: u32) -> usize {
+        self.runs.partition_point(|run| run.first <= block)
     }
 }
 

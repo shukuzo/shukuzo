@@ -2140,7 +2140,6 @@ pub(crate) mod tests {
             &store.chain().genesis_hash(),
             Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(b"changed").into_owned()))),
             1..=1,
-            0,
             crate::store::Hold::Work(store.core().lease(*(1..=1).start())),
         )
         .unwrap();
@@ -2471,7 +2470,6 @@ pub(crate) mod tests {
             &store.chain().genesis_hash(),
             Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(b"raw").into_owned()))),
             4092..=4095,
-            0,
             crate::store::Hold::Work(store.core().lease(*(4092..=4095).start())),
         )
         .unwrap();

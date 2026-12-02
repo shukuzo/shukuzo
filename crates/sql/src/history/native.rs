@@ -5,15 +5,13 @@ use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::{
-    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
-};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::StoreError;
 use shukuzo_store::file::{Kind, Row, Storage, Version};
-use shukuzo_store::import::{BATCH_BYTES, History, cursor};
+use shukuzo_store::import::{History, cursor};
 use std::sync::Arc;
 
 /// Number of read counters of a scan: bytes, payloads, metadata and cached reads.
@@ -58,15 +56,13 @@ pub(crate) struct FileRows {
     index: usize,
     workspace: shukuzo_core::memory::Charge,
     memory: MemoryReservation,
-    batch_pool: Option<Arc<dyn MemoryPool>>,
-    body_batch: bool,
     cursor: cursor::Rows,
     counters: Option<Counters>,
     decoded: Option<Count>,
     removed: Option<Arc<str>>,
     counted: [u64; READ_COUNTERS],
-    pending: std::vec::IntoIter<Row>,
-    batch_size: NonZeroUsize,
+    /// The most rows of one delivery.
+    limit: NonZeroUsize,
     admitting: Vec<Arc<dyn PhysicalExpr>>,
     active: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -110,13 +106,12 @@ impl FileRows {
         while (self.active)() {
             let retained = self.cursor.retained_output_bytes().map_err(external("history"))?;
             self.memory.try_resize(retained)?;
-            let target = self.target(retained).get().saturating_sub(retained);
             let mut result = Ok(None);
             let continued = self.cursor.visit_storage(
                 &mut self.workspace,
                 &|bytes| reserve(&self.memory, bytes),
                 Some(self.active.as_ref()),
-                (bound, target),
+                bound,
                 &mut |rows, read| {
                     if let Some(counters) = &self.counters {
                         counters.rows.add(read);
@@ -138,20 +133,6 @@ impl FileRows {
             }
         }
         Ok(None)
-    }
-
-    fn target(&self, retained: usize) -> NonZeroUsize {
-        let Some(pool) = &self.batch_pool else { return NonZeroUsize::MIN };
-        // Each stored extrinsic uses at least a length byte. Leave room for its offset
-        // while the native delivery and the output both draw on the same pool.
-        let weight =
-            if self.body_batch { 1 + shukuzo_store::schema::BodyProjection::PART_BYTES } else { 1 };
-        let spare = match pool.memory_limit() {
-            MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()) / (2 * weight),
-            MemoryLimit::Infinite | MemoryLimit::Unknown => BATCH_BYTES,
-        };
-        NonZeroUsize::new(retained.saturating_add(spare.min(BATCH_BYTES)))
-            .unwrap_or(NonZeroUsize::MIN)
     }
 
     fn count_reads(&mut self) -> Result<()> {
@@ -178,19 +159,13 @@ impl FileRows {
             if !(self.active)() {
                 return Ok(None);
             }
-            let next: Vec<Row> = self.pending.by_ref().take(self.batch_size.get()).collect();
-            if !next.is_empty() {
-                return Ok(Some((self.index, next)));
-            }
-            self.pending = Vec::new().into_iter();
             let retained = self.cursor.retained_output_bytes().map_err(external("history"))?;
             self.memory.try_resize(retained)?;
-            let target = self.target(retained);
-            let rows = self.cursor.read_batch_with(
+            let rows = self.cursor.read_rows_with(
                 &mut self.workspace,
                 &|bytes| reserve(&self.memory, bytes),
                 Some(self.active.as_ref()),
-                target,
+                self.limit,
             );
             self.count_reads()?;
             let Some(mut rows) = rows.map_err(external("history"))? else { return Ok(None) };
@@ -209,14 +184,10 @@ impl FileRows {
             if let Some(decoded) = &self.decoded {
                 decoded.add(rows.chunk_by(|row, following| row.block == following.block).count());
             }
-            if rows.is_empty() {
-                continue;
-            }
-            if self.batch_pool.is_some() {
+            if !rows.is_empty() {
                 // The decoder splits its output and drains this delivery before the next read.
                 return Ok(Some((self.index, rows)));
             }
-            self.pending = rows.into_iter();
         }
     }
 }
@@ -403,7 +374,7 @@ fn file_rows(
     }
     let memory = MemoryConsumer::new("history input").register(context.memory_pool());
     let mut cursor =
-        view.scan(&Kind::Storage(kind.clone()), blocks, 0).map_err(external("history"))?;
+        view.scan(&Kind::Storage(kind.clone()), blocks).map_err(external("history"))?;
     let direction =
         scan.map(|scan| scan.reverse).unwrap_or(shukuzo_store::import::Direction::Forward);
     cursor.select_reverse(direction).map_err(external("history"))?;
@@ -416,40 +387,27 @@ fn file_rows(
     let decoded = scan.zip(counters.as_ref()).map(|(scan, counters)| {
         MetricBuilder::new(&scan.metrics).counter("blocks_decoded", counters.partition)
     });
-    // The typed storage decoder sizes its output windows within a native delivery.
-    let storage_changes = matches!(kind, Storage::Changes(Entry::Main(_) | Entry::Child(_)))
-        && typed.as_ref().is_some_and(|typed| typed.storage.is_some());
-    let body_only = matches!(kind, Storage::Changes(Entry::Extrinsics))
-        && typed.as_ref().is_some_and(|typed| {
-            matches!(
-                typed.projection,
-                Some(super::decode::Recipe::Body { projection: _, signed: false })
-            )
-        });
-    let body_batch =
-        body_only && admitting.is_empty() && scan.is_none_or(|scan| scan.outcomes.is_none());
-    let unlimited = batch_size > NonZeroUsize::MIN && scan.is_none_or(|scan| scan.fetch.is_none());
-    let batch = (storage_changes || body_batch) && unlimited;
+    // A fetch can end within any row, so each delivery then holds one.
+    let limit = match scan.and_then(|scan| scan.fetch) {
+        Some(_) => NonZeroUsize::MIN,
+        None => batch_size,
+    };
     let storage_input = matches!(entry, Entry::Main(_) | Entry::Child(_))
         && typed.as_ref().is_some_and(|typed| {
             typed.storage.is_some() && typed.runs.is_empty() && typed.removed.is_none()
         });
     let borrowed =
         storage_input && scan.is_none_or(|scan| scan.fetch.is_none()) && admitting.is_empty();
-    let batch_pool = if batch || borrowed { Some(Arc::clone(context.memory_pool())) } else { None };
     let reader = Box::new(FileRows {
         index,
         workspace: crate::table::charge(Arc::new(memory.new_empty()))?,
         memory,
-        batch_pool,
-        body_batch,
         cursor,
         counters,
         decoded,
         removed: typed.as_ref().and_then(|typed| typed.removed.clone()),
         counted: [0; READ_COUNTERS],
-        pending: Vec::new().into_iter(),
-        batch_size,
+        limit,
         admitting,
         active,
     });

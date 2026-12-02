@@ -36,7 +36,7 @@ fn lookup(store: &Arc<Store>, account: &[u8], blocks: RangeInclusive<u32>) -> us
     );
     let mut found = 0;
     for (kind, range) in index.files() {
-        let mut rows = index.scan(kind, range, 0).unwrap();
+        let mut rows = index.scan(kind, range).unwrap();
         rows.restrict_prefix(account.to_vec()).unwrap();
         let output = Mutex::new(budget.charge(0).unwrap());
         loop {

@@ -239,7 +239,7 @@ fn first_range_reads_the_first_history_point() {
         }
         // `:code` changes from the first history point, after its snapshot at the bootstrap block.
         let mut rows = history
-            .scan(&Kind::Storage(file::Storage::Changes(code.clone())), 4094..=4095, 0)
+            .scan(&Kind::Storage(file::Storage::Changes(code.clone())), 4094..=4095)
             .unwrap();
         let mut admission = crate::admission();
         let output = parking_lot::Mutex::new(crate::admission());

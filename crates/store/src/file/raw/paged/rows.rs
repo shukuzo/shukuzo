@@ -297,30 +297,26 @@ fn batch(pages: &Pages<'_>) -> Result<(usize, usize, usize), StoreError> {
     Ok((rows.min(BATCH_ROWS), bytes, row))
 }
 
-/// The block reader's workspace for filling rows and keeping its logical resume key.
-fn block_read_bytes(pages: &Pages<'_>) -> Result<usize, StoreError> {
-    let key = size(u64::from(pages.descriptor().maxima.key))?;
-    let Some(total) = pages.row_required()?.checked_add(key) else {
-        return Err(StoreError::InvalidExtent);
-    };
-    Ok(total)
-}
-
-/// The block-order workspace: the reader's for filling rows with its position, and one pass's entries with its
-/// kept rows, which with the row it builds beside them stay within the pass's byte bound or are
-/// that one row alone.
-fn pass_bytes(pages: &Pages<'_>) -> Result<usize, StoreError> {
+/// What one block-order pass holds: its entries with its kept rows, which with the row it builds
+/// beside them stay within the pass's byte bound or are that one row alone, its own position, the
+/// last delivered row's key, and the read's.
+fn pass_size(pages: &Pages<'_>) -> Result<usize, StoreError> {
     let (rows, bytes, row) = batch(pages)?;
-    // A pass keeps its own position, the last delivered row's key, beside the read's.
     let key = size(u64::from(pages.descriptor().maxima.key))?;
-    let Some(reader) = block_read_bytes(pages)?.checked_add(key) else {
-        return Err(StoreError::InvalidOrder);
-    };
     let total = rows
         .checked_mul(size_of::<Selected>())
         .and_then(|entries| entries.checked_add(bytes.max(row)))
-        .and_then(|kept| kept.checked_add(reader));
+        .and_then(|kept| kept.checked_add(key))
+        .and_then(|kept| kept.checked_add(key));
     let Some(total) = total else { return Err(StoreError::InvalidOrder) };
+    Ok(total)
+}
+
+/// A pass beside the reader that fills it, for a caller whose one allowance holds both.
+fn scan_bytes(pages: &Pages<'_>) -> Result<usize, StoreError> {
+    let Some(total) = pages.row_required()?.checked_add(pass_size(pages)?) else {
+        return Err(StoreError::InvalidOrder);
+    };
     Ok(total)
 }
 
@@ -353,7 +349,7 @@ impl Pages<'_> {
             .and_then(|bytes| bytes.checked_add(size_of::<Row>()));
         let Some(page) = page else { return Err(StoreError::InvalidOrder) };
         let chronological =
-            u64::try_from(pass_bytes(self)?).expect("a workspace size fits 64 bits");
+            u64::try_from(scan_bytes(self)?).expect("a workspace size fits 64 bits");
         Ok(crate::file::raw::RowBounds { maximum, page, chronological })
     }
 }
@@ -835,6 +831,57 @@ impl<'file> KeyRows<'file> {
     }
 }
 
+/// Rows of one pass that its reader holds and has not copied.
+pub(crate) struct Presented<'rows, 'file> {
+    reader: &'rows mut BlockRows<'file>,
+    count: usize,
+    bytes: usize,
+}
+
+impl Presented<'_, '_> {
+    pub(crate) const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// The bytes of the rows' keys and payloads.
+    pub(crate) const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Copies the rows `keep` selects into `rows` and moves the reader past all of them.
+    pub(crate) fn copy(
+        self,
+        keep: impl Fn(u32, &[u8]) -> bool,
+        rows: &mut Vec<Row>,
+    ) -> Result<(), StoreError> {
+        let Self { reader, count, bytes: _ } = self;
+        let chrono = &mut reader.chrono;
+        for selected in chrono.batch.iter().skip(chrono.minor).take(count) {
+            if keep(selected.block, selected.key()) {
+                let payload = selected.payload();
+                rows.push(Row::filled(
+                    selected.key(),
+                    selected.block,
+                    payload.len(),
+                    selected.row.len(),
+                    |out| {
+                        out.extend_from_slice(payload);
+                        Ok(())
+                    },
+                )?);
+            }
+        }
+        chrono.minor += count;
+        reader.scanned = chrono
+            .batch
+            .iter()
+            .take(chrono.minor)
+            .next_back()
+            .map(|last| (last.block, Vec::from(last.key())));
+        Ok(())
+    }
+}
+
 impl<'file> BlockRows<'file> {
     pub(crate) fn new(
         pages: Pages<'file>,
@@ -861,7 +908,7 @@ impl<'file> BlockRows<'file> {
     }
 
     pub(crate) fn take_block_scan(&mut self) -> Result<(BlockScan, usize), StoreError> {
-        let bytes = self.block_scan_bytes()?;
+        let bytes = self.pass_bytes()?;
         Ok((mem::take(&mut self.chrono), bytes))
     }
 
@@ -869,8 +916,14 @@ impl<'file> BlockRows<'file> {
         self.chrono = scan;
     }
 
+    /// What a pass holds, where another charge holds the reader.
+    pub(crate) fn pass_bytes(&self) -> Result<usize, StoreError> {
+        pass_size(&self.pages)
+    }
+
+    /// What a pass and the reader hold, where the caller's allowance is their only charge.
     pub(crate) fn block_scan_bytes(&self) -> Result<usize, StoreError> {
-        pass_bytes(&self.pages)
+        scan_bytes(&self.pages)
     }
 
     /// Bytes the next page needs, or `None` when the cursor is exhausted.
@@ -880,14 +933,16 @@ impl<'file> BlockRows<'file> {
         row_bytes(self.block_scan_bytes()?, bytes).map(Some)
     }
 
-    pub(crate) fn required_with(
+    /// Bytes the next row and its slot take beside its pass, or `None` when cancelled or
+    /// exhausted.
+    pub(crate) fn next_bytes(
         &mut self,
-        cancelled: Option<&dyn Fn() -> bool>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<usize>, StoreError> {
-        if cancelled.is_some_and(|cancelled| cancelled()) {
+        if cancelled() {
             return Ok(None);
         }
-        self.required()
+        Ok(self.next_entry()?.map(|selected| selected.row.len() + size_of::<Row>()))
     }
 
     /// Reads the next page of rows within `allowance` bytes, or `None` when exhausted.
@@ -899,9 +954,12 @@ impl<'file> BlockRows<'file> {
         &mut self,
         allowance: usize,
     ) -> Result<Option<Vec<R>>, StoreError> {
-        let Some(required) = self.required()? else { return Ok(None) };
-        Workspace::bounded(allowance).hold(required)?;
-        self.read_block::<R>(allowance).map(Some)
+        let Some(next) = self.next_bytes(&|| false)? else { return Ok(None) };
+        let left = allowance.checked_sub(self.block_scan_bytes()?);
+        let Some(output) = left.filter(|output| next <= *output) else {
+            return Err(StoreError::InsufficientMemory);
+        };
+        self.read_block::<R>(output).map(Some)
     }
 
     /// Keeps the next rows in block order after `after`: the least within the pass's bounds. A
@@ -1195,23 +1253,13 @@ impl<'file> BlockRows<'file> {
     pub(crate) fn visit_storage(
         &mut self,
         limit: usize,
-        bytes: usize,
         exact: Option<&[u8]>,
         receive: &mut crate::import::cursor::Receive<'_>,
     ) -> Result<(), StoreError> {
         let start = self.chrono.minor;
         let end = start.saturating_add(limit).min(self.chrono.batch.len());
         let selected = self.chrono.batch.get(start..end).ok_or(StoreError::MalformedPage)?;
-        let mut used = 0_usize;
-        let mut count = 0;
-        for row in selected {
-            used += row.row.len();
-            if count != 0 && used > bytes {
-                break;
-            }
-            count += 1;
-        }
-        let selected = selected.get(..count).expect("the delivery fits its selection");
+        let count = selected.len();
         let Some(last) = selected.last() else { return Err(StoreError::MalformedPage) };
         let mut rows = selected
             .iter()
@@ -1224,8 +1272,30 @@ impl<'file> BlockRows<'file> {
         Ok(())
     }
 
-    fn read_block<R: StorageRow>(&mut self, allowance: usize) -> Result<Vec<R>, StoreError> {
-        let output = allowance.saturating_sub(self.block_scan_bytes()?);
+    /// The pass's next rows, at most `rows`, which with their slots stay within `bytes` past the
+    /// first. The pass holds them, so their lengths are known and none is copied yet.
+    pub(crate) fn present(
+        &mut self,
+        rows: core::num::NonZeroUsize,
+        bytes: usize,
+    ) -> Result<Presented<'_, 'file>, StoreError> {
+        let _ = self.next_entry()?;
+        let (mut count, mut used) = (0, 0);
+        for selected in self.chrono.batch.iter().skip(self.chrono.minor).take(rows.get()) {
+            let next = used + selected.row.len();
+            if count != 0 && next + (count + 1) * size_of::<Row>() > bytes {
+                break;
+            }
+            (count, used) = (count + 1, next);
+        }
+        Ok(Presented { reader: self, count, bytes: used })
+    }
+
+    /// Reads the next rows, which past the first stay within `output_bytes` with their slots.
+    pub(crate) fn read_block<R: StorageRow>(
+        &mut self,
+        output_bytes: usize,
+    ) -> Result<Vec<R>, StoreError> {
         let mut rows = Vec::new();
         let mut used = 0_usize;
         while rows.len() < ROWS {
@@ -1235,7 +1305,7 @@ impl<'file> BlockRows<'file> {
             let selected =
                 self.chrono.batch.get(self.chrono.minor).expect("next_entry found a selected row");
             let bytes = selected.row.len() + size_of::<R>();
-            if !rows.is_empty() && used + bytes > output {
+            if !rows.is_empty() && used + bytes > output_bytes {
                 break;
             }
             let payload = selected.payload();
@@ -1243,7 +1313,7 @@ impl<'file> BlockRows<'file> {
                 selected.key(),
                 selected.block,
                 payload.len(),
-                output.saturating_sub(used),
+                output_bytes.saturating_sub(used),
                 |out| {
                     out.extend_from_slice(payload);
                     Ok(())

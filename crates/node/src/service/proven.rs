@@ -88,12 +88,12 @@ enum Step {
     },
 }
 
-/// While the store holds its bound, asks the peer with the highest best once, then the
-/// announcing peer once for each newly announced height, until a held block is finalized.
+/// While the store holds its bound, asks the peer with the highest best once, then the peer
+/// that announced each new highest best, until a held block is finalized.
 pub(crate) async fn prove(
     store: Arc<Store>,
     peers: Peers,
-    mut announced: Receiver<Option<u32>>,
+    mut announced: Receiver<Option<(PeerId, u32)>>,
 ) -> Result<(), StoreError> {
     let mut held = store.holding().watch();
     loop {
@@ -107,7 +107,6 @@ pub(crate) async fn prove(
         let Some(ImportHold::Limit(hold)) = waiting else {
             unreachable!("the wait selects a hold at the bound")
         };
-        let _ = announced.borrow_and_update();
         if !proves(&store, &peers, &hold, &mut held, &mut announced).await? {
             return Ok(());
         }
@@ -121,7 +120,7 @@ async fn proves(
     peers: &Peers,
     hold: &Unproven,
     held: &mut Receiver<Option<ImportHold>>,
-    announced: &mut Receiver<Option<u32>>,
+    announced: &mut Receiver<Option<(PeerId, u32)>>,
 ) -> Result<bool, StoreError> {
     let mut next = highest(peers, hold, held, announced).await;
     loop {
@@ -133,7 +132,7 @@ async fn proves(
         if settle(store, peers, hold, &peer).await? {
             return Ok(true);
         }
-        next = following(peers, hold, held, announced, height).await;
+        next = following(hold, held, announced, height).await;
     }
 }
 
@@ -142,7 +141,7 @@ async fn highest(
     peers: &Peers,
     hold: &Unproven,
     held: &mut Receiver<Option<ImportHold>>,
-    announced: &mut Receiver<Option<u32>>,
+    announced: &mut Receiver<Option<(PeerId, u32)>>,
 ) -> Result<(PeerId, u32), Ended> {
     let Ok(listed) = peers.sync.peers_info().await else { return Err(Ended::Stopped) };
     let best = listed
@@ -151,34 +150,32 @@ async fn highest(
         .max_by_key(|(_, info)| info.best_number);
     match best {
         Some((peer, info)) => Ok((peer, info.best_number)),
-        None => following(peers, hold, held, announced, hold.best).await,
+        None => following(hold, held, announced, hold.best).await,
     }
 }
 
-/// The full peer that announces a height above `asked` next, unless the hold changes first.
+/// The peer that announced the highest best, once that best is above `asked`, unless the hold
+/// changes first; a best above `asked` is asked whenever it was announced.
 async fn following(
-    peers: &Peers,
     hold: &Unproven,
     held: &mut Receiver<Option<ImportHold>>,
-    announced: &mut Receiver<Option<u32>>,
+    announced: &mut Receiver<Option<(PeerId, u32)>>,
     asked: u32,
 ) -> Result<(PeerId, u32), Ended> {
     loop {
-        let heard = tokio::select! {
-            changed = held.changed() => changed.map(|()| false),
-            changed = announced.changed() => changed.map(|()| true),
+        let newest = *announced.borrow_and_update();
+        if let Some(newest) = newest.filter(|(_, height)| *height > asked) {
+            return Ok(newest);
+        }
+        let changed = tokio::select! {
+            changed = held.changed() => changed,
+            changed = announced.changed() => changed,
         };
-        let Ok(heard) = heard else { return Err(Ended::Stopped) };
+        if changed.is_err() {
+            return Err(Ended::Stopped);
+        }
         if *held.borrow_and_update() != Some(ImportHold::Limit(*hold)) {
             return Err(Ended::Settled);
-        }
-        let height = *announced.borrow_and_update();
-        let Some(height) = height.filter(|height| heard && *height > asked) else { continue };
-        let Ok(listed) = peers.sync.peers_info().await else { return Err(Ended::Stopped) };
-        let announcer =
-            listed.into_iter().find(|(_, info)| info.roles.is_full() && info.best_number == height);
-        if let Some((peer, _)) = announcer {
-            return Ok((peer, height));
         }
     }
 }

@@ -56,12 +56,12 @@ fn logical_cursor_resolves_open_and_bodies_after_closing() {
             let (_directory, store) = setup(29);
             let history = capture(&store, &entry);
             let kind = Kind::Storage(Storage::Changes(entry.clone()));
-            let mut reference = history.scan(&kind, 29..=31, crate::file::READ_BYTES).unwrap();
+            let mut reference = history.scan(&kind, 29..=31).unwrap();
             let mut expected = collect(&mut reference);
             if reverse {
                 expected.reverse();
             }
-            let mut rows = history.scan(&kind, 29..=31, crate::file::READ_BYTES).unwrap();
+            let mut rows = history.scan(&kind, 29..=31).unwrap();
             rows.select_reverse(direction).unwrap();
             let mut found =
                 rows.read_with(&mut Charge::default(), &|_| Ok(()), None).unwrap().unwrap();
@@ -110,18 +110,16 @@ fn body_cursor_refuses_a_body_row_short_of_its_count() {
         let _ = bodies.insert(key, value.as_slice()).unwrap();
     }
     store.commit_flushed(write, store.core().facts()).unwrap();
-    let mut rows = history
-        .scan(&Kind::Storage(Storage::Changes(Entry::Extrinsics)), 29..=29, crate::file::READ_BYTES)
-        .unwrap();
+    let mut rows =
+        history.scan(&Kind::Storage(Storage::Changes(Entry::Extrinsics)), 29..=29).unwrap();
     rows.select_reverse(Direction::Reverse).unwrap();
     assert_eq!(
         rows.read_with(&mut Charge::default(), &|_| Ok(()), None).unwrap().unwrap()[0].block,
         29
     );
     let fresh = capture(&store, &Entry::Extrinsics);
-    let mut rows = fresh
-        .scan(&Kind::Storage(Storage::Changes(Entry::Extrinsics)), 29..=29, crate::file::READ_BYTES)
-        .unwrap();
+    let mut rows =
+        fresh.scan(&Kind::Storage(Storage::Changes(Entry::Extrinsics)), 29..=29).unwrap();
     rows.select_reverse(Direction::Reverse).unwrap();
     assert_eq!(
         rows.read_with(&mut Charge::default(), &|_| Ok(()), None).unwrap_err().kind(),
@@ -153,7 +151,6 @@ fn snapshot_keeps_its_key_frontier_when_materialized_between_calls() {
         &store.chain().genesis_hash(),
         kind.clone(),
         29..=29,
-        crate::file::READ_BYTES,
         crate::store::Hold::Work(store.core().lease(*(29..=29).start())),
     )
     .unwrap();

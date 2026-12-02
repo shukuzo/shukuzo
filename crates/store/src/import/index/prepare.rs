@@ -164,7 +164,6 @@ impl Index {
         self: &Arc<Self>,
         kind: &Storage,
         blocks: RangeInclusive<u32>,
-        workspace: usize,
     ) -> Result<crate::import::cursor::Rows, StoreError> {
         let key = file::Kind::Storage(kind.clone());
         availability::nonempty(&blocks)?;
@@ -178,7 +177,6 @@ impl Index {
             &core.chain.genesis_hash(),
             key,
             blocks,
-            workspace,
             hold,
         )?;
         rows.prepared(Arc::clone(self));

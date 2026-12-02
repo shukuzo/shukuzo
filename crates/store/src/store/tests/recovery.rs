@@ -937,14 +937,14 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut reference = history.scan(&kind, blocks.clone(), 0).unwrap();
+        let mut reference = history.scan(&kind, blocks.clone()).unwrap();
         let expected = collect(&mut reference);
         assert_eq!(expected.len(), 2);
         assert_eq!(
             expected.iter().map(|row| row.block).collect::<Vec<_>>(),
             blocks.clone().collect::<Vec<_>>()
         );
-        let mut rows = history.scan(&kind, blocks.clone(), 0).unwrap();
+        let mut rows = history.scan(&kind, blocks.clone()).unwrap();
         rows.restrict_prefix(b"key".to_vec()).unwrap();
         let refused =
             rows.read_with(&mut Charge::default(), &|_| Err(StoreError::InsufficientMemory), None);
@@ -972,18 +972,14 @@ mod tests {
         assert!(rows.read_with(&mut Charge::default(), &|_| Ok(()), None).unwrap().is_none());
         assert!(rows.reads().next().is_none(), "the cursor retains its originally open rows");
         assert_eq!(
-            history.scan(&kind, *blocks.end()..=*blocks.start(), 0).err().unwrap().kind(),
+            history.scan(&kind, *blocks.end()..=*blocks.start()).err().unwrap().kind(),
             ErrorKind::Request
         );
         assert_eq!(
-            history
-                .scan(&kind, *blocks.start()..=recovery.headers[3].number, 0)
-                .err()
-                .unwrap()
-                .kind(),
+            history.scan(&kind, *blocks.start()..=recovery.headers[3].number).err().unwrap().kind(),
             ErrorKind::Unavailable
         );
-        let mut absent = history.scan(&kind, blocks, 0).unwrap();
+        let mut absent = history.scan(&kind, blocks).unwrap();
         absent.restrict_prefix(b"missing".to_vec()).unwrap();
         assert_eq!(collect(&mut absent), []);
     }

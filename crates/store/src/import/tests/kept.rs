@@ -620,13 +620,13 @@ fn captured_history_keeps_its_original_sources() {
     let read = || {
         let rows = captured.rows(&entries, range.clone(), None).unwrap();
         let mut input = captured
-            .scan(&Kind::Storage(Storage::Changes(entry("Written"))), range.clone(), super::WORK)
+            .scan(&Kind::Storage(Storage::Changes(entry("Written"))), range.clone())
             .unwrap();
         let mut values = Vec::new();
-        while let Some(required) = input.required().unwrap() {
-            let Some(page) = input.read(required).unwrap() else {
-                break;
-            };
+        while let Some(page) = input
+            .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
+            .unwrap()
+        {
             values.extend(
                 page.into_iter().map(|row| (row.key().to_vec(), row.block, row.payload().to_vec())),
             );
@@ -978,14 +978,13 @@ fn open_row_count_decodes_nothing() {
     let Entry::Main(key) = &written else { panic!("main storage entry") };
     let read = |prefix: &[u8], columns: Option<&[usize]>| {
         crate::close::changes::tests::DECODES.set(0);
-        let mut reader = captured
-            .scan(&Kind::Storage(Storage::Changes(written.clone())), 4093..=4095, super::WORK)
-            .unwrap();
+        let mut reader =
+            captured.scan(&Kind::Storage(Storage::Changes(written.clone())), 4093..=4095).unwrap();
         let mut count = 0;
-        while let Some(required) = reader.required().unwrap() {
-            let Some(mut rows) = reader.read(required).unwrap() else {
-                break;
-            };
+        while let Some(mut rows) = reader
+            .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
+            .unwrap()
+        {
             rows.retain(|row| {
                 row.key().strip_prefix(key.bytes()).is_some_and(|suffix| suffix.starts_with(prefix))
             });
@@ -1085,7 +1084,7 @@ fn history_point_reads_refuse_invalid_limits_entries_and_keys() {
     refused(value.unwrap_err(), StoreError::InvalidPrefix);
     assert_eq!(reads, []);
     for kind in [Kind::Chain(crate::file::Chain::Block), Kind::Chain(crate::file::Chain::Merkle)] {
-        let error = captured.scan(&kind, number..=number, 1024).map(|_| ()).unwrap_err();
+        let error = captured.scan(&kind, number..=number).map(|_| ()).unwrap_err();
         refused(error, StoreError::InvalidSource);
     }
 }

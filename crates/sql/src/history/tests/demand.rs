@@ -289,6 +289,34 @@ async fn closed_history_admits_a_large_row_only_within_the_pool() {
     assert!(message.contains("memory") || message.contains("allocate"), "{message}");
 }
 
+/// A pass holds at least its largest row, which with the reader does not fit this pool.
+#[tokio::test]
+async fn a_pass_past_the_pool_ends_the_query_and_holds_nothing() {
+    let bytes = vec![37_u8; 9 << 20];
+    let (_directory, store) = closed_history(&meta_type::<Vec<u8>>(), [bytes.encode()]);
+    let session = tests::session(&store, 2 << 20).await;
+    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
+    let initial = pool.reserved();
+    let (plan, mut stream) =
+        tests::executed(&session, "SELECT value FROM table_changes('Measure.Writes', 4094, 4095)")
+            .await;
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(error.find_root(), datafusion::common::DataFusionError::ResourcesExhausted(_)),
+        "{error}"
+    );
+    assert!(stream.next().await.is_none());
+    drop(stream);
+    drop(plan);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool.reserved() != initial {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn closed_history_delivers_batches_and_refunds_a_paused_scan() {
     let (_directory, store) =

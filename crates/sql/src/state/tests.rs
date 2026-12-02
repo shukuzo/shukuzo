@@ -197,7 +197,7 @@ fn closed_difference_repeats_its_read_count() {
         )
         .unwrap();
         let head = store.finalized(None).unwrap().unwrap();
-        let (pool, working) = reservation(64 << 20);
+        let (_pool, working) = reservation(64 << 20);
         let budget = crate::table::budget(Arc::new(working.new_empty())).unwrap();
         let history = Arc::new(
             store
@@ -213,7 +213,6 @@ fn closed_difference_repeats_its_read_count() {
             blocks: blocks.clone(),
             read: blocks.clone(),
             counters: Arc::new(crate::state::Counters::new(&ExecutionPlanMetricsSet::new(), 0)),
-            pool,
         };
         let before = thread_read_calls();
         let changes = Changes::new(&history, &entry, ranges, &prefix, working, &active).unwrap();
@@ -245,7 +244,6 @@ fn assert_window_refund(
                 blocks: blocks.clone(),
                 read: blocks.clone(),
                 counters: Arc::new(crate::state::Counters::new(&ExecutionPlanMetricsSet::new(), 0)),
-                pool: Arc::clone(&pool),
             },
             Arc::clone(prefix),
             reserve.new_empty(),

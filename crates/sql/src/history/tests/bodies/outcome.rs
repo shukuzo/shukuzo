@@ -558,6 +558,99 @@ async fn reads_one_event_record_across_body_batches() {
     .unwrap();
 }
 
+/// Rows and bytes bound a batch: two blocks' extrinsics share one, whether their bodies are open
+/// or closed and whatever is selected of them. Each block's events are read once, and the rows are
+/// those of one-row batches.
+#[tokio::test]
+async fn a_batch_joins_the_outcomes_of_its_blocks() {
+    let key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Records", "Journal"));
+    let parent = BTreeMap::from([(Vec::from(CODE), signer_runtime(1, &["First"]))]);
+    let mut first = parent.clone();
+    let events = vec![passed(0), fee(0, 5, 1), failed(1, Dispatch::BadOrigin), passed(2)];
+    let _ = first.insert(key.clone(), records(events));
+    let mut second = parent.clone();
+    let _ = second.insert(key, records(vec![passed(0), passed(1), fee(1, 9, 0)]));
+    for close in [false, true] {
+        let (_directory, store, _, _) = tests::imported(
+            vec![parent.clone(), first.clone(), second.clone()],
+            [
+                Vec::new(),
+                vec![signed_body(3), signed_body(4), signed_body(5)],
+                vec![signed_body(6), signed_body(7)],
+            ],
+            None,
+            true,
+            &[],
+            &[],
+            close,
+        );
+        let mut session = tests::session(&store, 64 << 20).await;
+        for columns in [
+            "index, success, fee",
+            "index, signed_account, success, fee, tip",
+            "index, signed_account",
+            "index",
+        ] {
+            let sql = format!(
+                "SELECT block, {columns} FROM extrinsics WHERE block BETWEEN 4094 AND 4095"
+            );
+            let batches = tests::session(&store, 64 << 20)
+                .await
+                .stream(&sql, ParamValues::List(Vec::new()))
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let [batch] = batches.as_slice() else {
+                panic!("{close} {sql}: {} batches", batches.len());
+            };
+            let blocks = batch.column(0).as_primitive::<UInt32Type>();
+            assert_eq!(blocks.values(), &[4094, 4094, 4094, 4095, 4095], "{close} {sql}");
+            let indexes = batch.column(1).as_primitive::<UInt32Type>();
+            assert_eq!(indexes.values(), &[0, 1, 2, 0, 1], "{close} {sql}");
+            let mut single = tests::session(&store, 64 << 20).await;
+            let config = single.state().config().clone().with_batch_size(1);
+            *single.state_mut() = datafusion::execution::SessionStateBuilder::new_from_existing(
+                single.state().clone(),
+            )
+            .with_config(config)
+            .build();
+            let expected = tests::rows(&mut single, &sql).await;
+            assert_eq!(batch.columns(), expected.columns(), "{close} {sql}");
+        }
+        let plan = tests::rows(
+            &mut session,
+            "EXPLAIN ANALYZE SELECT success FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
+        )
+        .await;
+        let reads = tests::point_read::counters(&plan, "event_blocks_read");
+        assert_eq!(reads.into_iter().sum::<f64>(), 2.0_f64, "{close}");
+    }
+}
+
+/// The bodies of blocks 4093 and 4095 are empty. A read of outcomes drops their markers itself,
+/// without the filter the `extrinsics` view adds above it.
+#[tokio::test]
+async fn a_read_drops_the_markers_of_empty_bodies() {
+    let data = records(vec![passed(0), passed(1)]);
+    let (_directory, session) =
+        open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(data), 2).await;
+    let statement = tests::statement(&session);
+    let request = crate::outcome::Requested::read(&crate::arguments::Columns::default()).unwrap();
+    let outcomes = crate::outcome::Plan::new(&statement, 4093..=4095, &request).unwrap();
+    let relation = crate::history::Relation::Outcomes { aligned: None, plan: Arc::new(outcomes) };
+    let (_, plan) =
+        crate::history::read(&statement, Entry::Extrinsics, 4093..=4095, 4093, &relation, None)
+            .unwrap();
+    let batches = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
+    let rows = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+    let blocks = rows.column_by_name("block").unwrap().as_primitive::<UInt32Type>();
+    assert_eq!(blocks.values(), &[4094, 4094]);
+    let indexes = rows.column_by_name("index").unwrap().as_primitive::<UInt32Type>();
+    assert_eq!(indexes.iter().collect::<Vec<_>>(), [Some(0), Some(1)]);
+}
+
 #[tokio::test]
 async fn discovery_uses_the_same_outcome_schema_as_the_session_block() {
     use arrow_flight::decode::FlightRecordBatchStream;

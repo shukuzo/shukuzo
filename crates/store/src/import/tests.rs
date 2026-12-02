@@ -10,8 +10,6 @@ pub(crate) mod kept;
 mod native_batches;
 pub(crate) mod points;
 
-const WORK: usize = 32 << 20;
-
 fn budget() -> Arc<Budget> {
     Arc::new(Budget::new(1 << 30).unwrap())
 }

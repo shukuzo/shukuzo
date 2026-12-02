@@ -1489,7 +1489,6 @@ fn below_the_warp_target() {
         &store.chain().genesis_hash(),
         crate::file::Kind::Storage(crate::file::Storage::Snapshot(entry.clone())),
         WARP as u32..=WARP as u32,
-        0,
         crate::store::Hold::Work(store.core().lease(*(WARP as u32..=WARP as u32).start())),
     )
     .unwrap();
@@ -1834,7 +1833,6 @@ fn read_at_the_warp_target(written: u8, transient: bool, failures: &mut Vec<Stri
                 &store.chain().genesis_hash(),
                 crate::file::Kind::Storage(crate::file::Storage::Snapshot(entry.clone())),
                 at..=at,
-                0,
                 crate::store::Hold::Work(store.core().lease(*(at..=at).start())),
             )
             .and_then(|mut rows| {
@@ -3219,7 +3217,6 @@ fn a_rebuilt_parent_snapshot_of_an_unjoined_execution_holds_the_joined_rows() {
             &store.chain().genesis_hash(),
             kind.clone(),
             parent..=parent,
-            0,
             crate::store::Hold::Work(store.core().lease(*(parent..=parent).start())),
         )
         .unwrap();

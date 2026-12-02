@@ -103,10 +103,13 @@ fn lookup(complete: &Arc<Index>, target: H256) -> (BTreeSet<Located>, usize, usi
         if !matches!(kind, Storage::Changes(_)) {
             continue;
         }
-        let mut cursor = complete.scan(kind, range, 1 << 20).unwrap();
+        let mut cursor = complete.scan(kind, range).unwrap();
         cursor.restrict_prefix(target.as_bytes().encode()).unwrap();
-        while let Some(required) = cursor.required().unwrap() {
-            for row in cursor.read(required).unwrap().unwrap() {
+        while let Some(rows) = cursor
+            .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
+            .unwrap()
+        {
+            for row in rows {
                 decoded += 1;
                 let (member, source, suffix) =
                     <(Vec<u8>, Entry, Vec<u8>)>::decode_all(&mut row.key()).unwrap();

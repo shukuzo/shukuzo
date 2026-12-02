@@ -1256,7 +1256,9 @@ type Read = (Vec<u8>, Vec<u8>);
 /// The rows `cursor` reads to its end.
 fn cursor_rows(mut cursor: crate::import::cursor::Rows) -> Result<Vec<Read>, StoreError> {
     let mut rows = Vec::new();
-    while let Some(page) = cursor.read(1 << 20)? {
+    while let Some(page) =
+        cursor.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)?
+    {
         rows.extend(page.iter().map(|row| (row.key().to_vec(), row.payload().to_vec())));
     }
     Ok(rows)
@@ -1293,7 +1295,6 @@ fn cursor(store: &Store, blocks: RangeInclusive<u32>) -> crate::import::cursor::
         &store.chain().genesis_hash(),
         changes_of_a(),
         blocks.clone(),
-        1 << 20,
         crate::store::Hold::Work(store.core().lease(*blocks.start())),
     )
     .unwrap()
@@ -1350,14 +1351,15 @@ fn a_client_cursor_the_window_passed_between_calls_refuses() {
         &store.chain().genesis_hash(),
         changes_of_a(),
         4000..=4095,
-        1 << 20,
         client(&store, 4000),
     )
     .unwrap();
-    assert!(rows.required().unwrap().is_some(), "the publication holds its rows");
+    let mut read =
+        || rows.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None);
+    assert!(read().unwrap().is_some(), "the publication holds its rows");
     removed_below(&store, 8096);
-    refused_before_first_kept(rows.read(1 << 20).unwrap_err(), 4000);
-    refused_before_first_kept(rows.required().unwrap_err(), 4000);
+    refused_before_first_kept(read().unwrap_err(), 4000);
+    refused_before_first_kept(read().unwrap_err(), 4000);
 }
 
 /// A client's reverse cursor still needs its range's first block, so it refuses once a pass
@@ -1372,12 +1374,15 @@ fn a_client_reverse_cursor_refuses_once_the_window_passes_its_first_block() {
         &store.chain().genesis_hash(),
         changes_of_a(),
         4000..=8100,
-        1 << 20,
         client(&store, 4000),
     )
     .unwrap();
     rows.select_reverse(crate::import::Direction::Reverse).unwrap();
-    refused_before_first_kept(rows.read(1 << 20).unwrap_err(), 4000);
+    refused_before_first_kept(
+        rows.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
+            .unwrap_err(),
+        4000,
+    );
 }
 
 /// A client's point read of a block a pass removed refuses; a pass the node's own work holds
@@ -1451,7 +1456,6 @@ fn a_client_snapshot_cursor_below_the_kept_history_refuses() {
             &store.chain().genesis_hash(),
             Kind::Storage(file::Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned()))),
             point..=point,
-            1 << 20,
             crate::store::Hold::Read(store.core().lease(point)),
         )
         .unwrap()
@@ -1523,7 +1527,6 @@ fn client_rows(store: &Store, blocks: RangeInclusive<u32>) -> Result<Vec<Read>, 
             &store.chain().genesis_hash(),
             changes_of_a(),
             blocks.clone(),
-            1 << 20,
             client(store, *blocks.start()),
         )
         .unwrap(),
@@ -1619,13 +1622,14 @@ fn a_store_without_a_removal_serves_from_its_first_files() {
 fn a_client_cursor_inside_the_window_reads_through_a_pass() {
     let directory = tempfile::tempdir().unwrap();
     let store = forgetting(directory.path());
+    // reason: with both of its rows in one file, the cursor resumes in that file after the pass.
+    let _ = file(&store, &changes_of_a(), 8000..=8150);
     let rows = || {
         crate::import::cursor::Rows::new(
             Arc::clone(store.core()),
             &store.chain().genesis_hash(),
             changes_of_a(),
-            8096..=8100,
-            1 << 20,
+            8096..=8150,
             client(&store, 8096),
         )
         .unwrap()
@@ -1633,9 +1637,16 @@ fn a_client_cursor_inside_the_window_reads_through_a_pass() {
     let expected = cursor_rows(rows()).unwrap();
     assert!(!expected.is_empty(), "the window holds rows");
     let mut held = rows();
-    assert!(held.required().unwrap().is_some());
+    let first = held
+        .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
+        .unwrap()
+        .unwrap();
+    assert!(first.len() < expected.len(), "rows remain to read after the pass");
     assert_eq!(store.prune().unwrap(), Some(8096));
-    assert_eq!(cursor_rows(held).unwrap(), expected);
+    let mut found: Vec<Read> =
+        first.iter().map(|row| (row.key().to_vec(), row.payload().to_vec())).collect();
+    found.extend(cursor_rows(held).unwrap());
+    assert_eq!(found, expected);
 }
 
 /// A cursor whose lease is taken after block-window pruning selected the files under it, before
@@ -2154,9 +2165,10 @@ fn a_history_keeps_only_its_selected_native_files() {
     let first = store.history(&head, &inputs, None).unwrap();
     let last = store.history(&head, &inputs, None).unwrap();
     let read = |view: &crate::import::History| {
-        let mut rows = view.scan(&kind, blocks.clone(), READ_BYTES).unwrap();
-        let required = rows.required().unwrap().expect("the changes file holds a row");
-        rows.read(required).unwrap().unwrap()
+        let mut rows = view.scan(&kind, blocks.clone()).unwrap();
+        rows.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
+            .unwrap()
+            .expect("the changes file holds a row")
     };
     let expected = read(&first);
     assert_eq!(expected.len(), 1);

@@ -175,6 +175,8 @@ pub struct Strategy {
     warping: bool,
     committed: Option<u32>,
     announced: tokio::sync::watch::Sender<Option<u32>>,
+    /// The highest best any peer announced, with that peer.
+    announcements: tokio::sync::watch::Sender<Option<(PeerId, u32)>>,
     disconnects: tokio::sync::watch::Sender<(u64, Option<BadPeer>)>,
 }
 
@@ -204,6 +206,7 @@ impl Strategy {
             warping: matches!(mode, Mode::Warp),
             committed: None,
             announced: tokio::sync::watch::channel(None).0,
+            announcements: tokio::sync::watch::channel(None).0,
             disconnects: tokio::sync::watch::channel((0, None)).0,
         }
     }
@@ -227,6 +230,22 @@ impl Strategy {
     /// disconnections. One count and latest SDK reason need no event queue.
     pub fn reputation_disconnects(&self) -> tokio::sync::watch::Receiver<(u64, Option<BadPeer>)> {
         self.disconnects.subscribe()
+    }
+
+    /// The highest best any peer announced, with the peer that announced it.
+    pub(crate) fn announcements(&self) -> tokio::sync::watch::Receiver<Option<(PeerId, u32)>> {
+        self.announcements.subscribe()
+    }
+
+    /// Records `number`, the best `peer` announced, where no peer announced a higher one.
+    fn announcement(&self, peer: &PeerId, number: u32) {
+        let _ = self.announcements.send_if_modified(|newest| {
+            if newest.is_some_and(|(_, previous)| previous >= number) {
+                return false;
+            }
+            *newest = Some((*peer, number));
+            true
+        });
     }
 
     fn announced(&self, number: u32) {
@@ -262,6 +281,7 @@ impl SyncingStrategy<Block> for Strategy {
         let _ = self.budgeted.remove(&peer_id);
         let _ = self.peers.insert(peer_id, (best_hash, best_number));
         self.announced(best_number);
+        self.announcement(&peer_id, best_number);
         if !self.warping {
             self.sdk.add_peer(peer_id, best_hash, best_number);
         }
@@ -300,6 +320,7 @@ impl SyncingStrategy<Block> for Strategy {
                 self.sdk.add_peer(peer_id, best.0, best.1);
             }
             self.announced(best.1);
+            self.announcement(&peer_id, best.1);
         }
         if self.warping {
             best

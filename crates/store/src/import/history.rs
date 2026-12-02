@@ -791,7 +791,6 @@ impl History {
         &self,
         kind: &Kind,
         blocks: RangeInclusive<u32>,
-        workspace: usize,
     ) -> Result<cursor::Rows, StoreError> {
         let Kind::Storage(Storage::Changes(entry) | Storage::Snapshot(entry)) = kind else {
             availability::requested(&blocks, self.head.header().number)?;
@@ -803,7 +802,6 @@ impl History {
             &self.chain.genesis_hash(),
             kind.clone(),
             blocks.clone(),
-            workspace,
             self.body_source.hold(*blocks.start()),
         )?;
         if matches!(kind, Kind::Storage(Storage::Snapshot(_))) {

@@ -536,7 +536,6 @@ impl ExecutionPlan for Scan {
             source: self.fold.clone(),
             entries: first..end,
             working: MemoryConsumer::new("state").register(context.memory_pool()),
-            pool: Arc::clone(context.memory_pool()),
             counters: Arc::new(Counters::new(&self.metrics, partition)),
         };
         let stream = table::stream(

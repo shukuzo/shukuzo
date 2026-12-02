@@ -849,6 +849,8 @@ pub(crate) mod tests {
             pub(crate) joined_keys_decodes: usize,
             /// Pages taken from the store's cache instead of decompressed.
             pub(crate) cache_hits: usize,
+            /// Long runs' headers checked.
+            pub(crate) long_header_checks: usize,
             /// Walks of the file's Keys that join its keys to their flat rows.
             pub(crate) walks: usize,
             pub(crate) repeated_walks: usize,

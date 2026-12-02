@@ -95,7 +95,7 @@ impl Changes {
         working: MemoryReservation,
         active: &Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Self> {
-        let Ranges { blocks, read: read_blocks, counters, pool, hasher } = ranges;
+        let Ranges { blocks, read: read_blocks, counters, hasher } = ranges;
         let first = *blocks.start();
         let last = *read_blocks.end();
         let mut sources = open(history, entry, read_blocks.clone(), first, &working)?;
@@ -105,13 +105,7 @@ impl Changes {
             Arc::clone(history),
             entry.clone(),
             sources,
-            Window {
-                blocks: read_blocks,
-                from: first + 1,
-                prefix: Arc::clone(prefix),
-                counters,
-                pool,
-            },
+            Window { blocks: read_blocks, from: first + 1, prefix: Arc::clone(prefix), counters },
             working.new_empty(),
             Arc::clone(active),
         )?;

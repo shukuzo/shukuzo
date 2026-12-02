@@ -4,7 +4,7 @@ use crate::state::{Batches, Counters, Output, StateTable, trie};
 use arrow::array::RecordBatch;
 use core::ops::{Range, RangeBounds};
 use datafusion::common::Result;
-use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::MemoryReservation;
 use shukuzo_core::merkle::Entry;
 use std::sync::Arc;
 
@@ -26,8 +26,6 @@ pub(crate) struct Execution {
     pub entries: Range<usize>,
     /// The reservation the reads of the fold's entries grow.
     pub working: MemoryReservation,
-    /// The shared query pool for each input's delivery target.
-    pub pool: Arc<dyn MemoryPool>,
     /// What the execution counts.
     pub counters: Arc<Counters>,
 }
@@ -183,7 +181,6 @@ fn select(
                         blocks: blocks.clone(),
                         read,
                         counters: Arc::clone(&execution.counters),
-                        pool: Arc::clone(&execution.pool),
                     },
                     prefix,
                     input_memory,
@@ -200,7 +197,6 @@ fn select(
                         blocks: blocks.clone(),
                         read,
                         counters: Arc::clone(&execution.counters),
-                        pool: Arc::clone(&execution.pool),
                     },
                     &prefix,
                     input_memory,

@@ -364,6 +364,54 @@ fn long_run_reads_decode_only_header_and_value_pages() {
     assert_eq!(requests, decodes, "one request per decoded page");
 }
 
+/// A long header is checked when its pages are decoded, whether it fits one page or spans
+/// several. Every reader that shares its bytes takes its checked header, the cache is charged for
+/// both, and eviction drops both.
+#[test]
+fn cached_long_header_pages_keep_their_checked_header() {
+    const CACHE_BYTES: u64 = 64 * 1024 * 1024;
+    let checks = reads::Sink::new(1);
+    checks.count();
+    for (versions, spans) in [(4_000_u32, false), (20_000, true)] {
+        let key = vec![5_u8; 36];
+        let mut model = Model::new();
+        let _ = model.insert(
+            key.clone(),
+            (0..versions)
+                .map(|block| (block, Some(StorageBytes::inline(block.to_le_bytes().repeat(8)))))
+                .collect(),
+        );
+        let (file, descriptor, _) =
+            written(&rows_of(&model), Domain { first: 0, last: versions - 1 });
+        assert_eq!(usize::try_from(descriptor.maxima.header).unwrap() > PAGE, spans);
+        let identity = crate::File::import(&mut b"long header ownership".as_slice()).unwrap();
+        let cache = Arc::new(Cache::new(CACHE_BYTES));
+        let read = |block: u32| {
+            let before = checks.of(identity.hash()).long_header_checks;
+            let mut pages = Pages::open(
+                crate::file::Input::Shared(Arc::new(file.try_clone().unwrap())),
+                0,
+                descriptor.clone(),
+                None,
+                BUDGET,
+                Some(Cached { file: identity, cache: Arc::clone(&cache), checked: None }),
+            )
+            .unwrap();
+            let (at, value) = pages.version(&key, block).unwrap().unwrap();
+            assert_eq!(at, block);
+            assert_eq!(value.storage().unwrap().bytes, block.to_le_bytes().repeat(8));
+            checks.of(identity.hash()).long_header_checks - before
+        };
+        assert_eq!(read(7), 1);
+        assert_eq!(read(versions - 1), 0);
+        assert_eq!(read(0), 0);
+        assert!(cache.payload() >= descriptor.maxima.header, "the header's bytes are charged");
+        assert!(cache.allocated() <= CACHE_BYTES);
+        cache.clear();
+        assert_eq!(read(7), 1, "an evicted page is checked again");
+    }
+}
+
 /// The run of a key written once is read with its stored value: on a Runs page, a long run's
 /// value assembled from its value pages, a short run after a long run; an absent key reads none
 /// and a run holding another version is refused.

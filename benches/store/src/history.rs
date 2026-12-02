@@ -32,7 +32,7 @@ fn history(store: &Arc<Store>, entry: &Entry, blocks: RangeInclusive<u32>) -> us
     }];
     let captured = store.history(&head, &inputs, None).unwrap();
     let kind = Kind::Storage(Storage::Changes(entry.clone()));
-    let mut rows = captured.scan(&kind, blocks, 0).unwrap();
+    let mut rows = captured.scan(&kind, blocks).unwrap();
     let mut read = 0;
     while let Some(batch) =
         rows.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None).unwrap()

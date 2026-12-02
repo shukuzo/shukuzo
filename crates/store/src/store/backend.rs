@@ -4943,13 +4943,14 @@ pub(crate) mod tests {
                 merkle::Entry::of(&key).into_owned(),
             ))),
             32..=34,
-            8 << 20,
             crate::store::Hold::Work(store.core.lease(*(32..=34).start())),
         )
         .unwrap();
         let mut open = Vec::new();
-        while let Some(required) = input.required().unwrap() {
-            let rows = input.read(required).unwrap().unwrap();
+        while let Some(rows) = input
+            .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
+            .unwrap()
+        {
             for written in rows {
                 assert_eq!(written.key(), key);
                 open.push((
@@ -6034,8 +6035,7 @@ pub(crate) mod tests {
                 &crate::file::Kind::Storage(crate::file::Storage::Changes(
                     merkle::Entry::Extrinsics
                 )),
-                pruned.number..=pruned.number,
-                8 << 20
+                pruned.number..=pruned.number
             ),
             Err(StoreError::MissingHistory { block: 34 })
         ));
@@ -6045,7 +6045,6 @@ pub(crate) mod tests {
                     merkle::Entry::Extrinsics,
                 )),
                 kept.number - 1..=kept.number,
-                8 << 20,
             )
             .unwrap();
         let state = Backend::state_at(&*store, pruned.hash(), TrieCacheContext::Untrusted).unwrap();

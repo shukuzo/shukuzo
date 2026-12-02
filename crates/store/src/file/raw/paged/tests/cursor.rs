@@ -122,6 +122,9 @@ fn block_order_passes_build_values_within_their_charged_workspace() {
     assert!(workspace >= count as usize * value, "{workspace}");
     let (required, peak) = allocated(|| rows.required().unwrap().unwrap());
     assert!(peak <= workspace, "building a pass peaked at {peak} of {workspace}");
+    let (short, refused) = allocated(|| rows.read(workspace - 1).unwrap_err());
+    assert_eq!(short.kind(), ErrorKind::Exhausted);
+    assert!(refused < value, "a read short of its pass allocated {refused} bytes");
     let (error, peak) = allocated(|| rows.read(required - 1).unwrap_err());
     assert_eq!(error.kind(), ErrorKind::Exhausted);
     assert!(peak < value, "a refused read allocated {peak} bytes");

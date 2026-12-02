@@ -1104,6 +1104,7 @@ fn new_full(
         crate::warp::Strategy::new(strategy, Arc::clone(&store), Arc::clone(&downloader), mode);
     let sync_transitions = strategy.sync_transitions();
     let announced = strategy.announced_target(client.info().best_number);
+    let announcements = strategy.announcements();
     let disconnects = strategy.reputation_disconnects();
     let warp_handle = provider.handle();
     let (engine, sync_service, block_announce_config) = SyncingEngine::new(
@@ -1220,7 +1221,7 @@ fn new_full(
                     engines.clone(),
                     blocks_per_request,
                 ),
-                announced.clone(),
+                announcements,
             ),
         )
         .boxed(),

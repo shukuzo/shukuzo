@@ -370,22 +370,21 @@ async fn bounded_open_history_survives_append_and_closing() {
         .await
         .unwrap();
     assert_eq!(index_rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    let mut scan = captured
-        .scan(&Kind::Storage(file::Storage::Changes(entry.clone())), 4094..=4094, file::READ_BYTES)
-        .unwrap();
+    let mut scan =
+        captured.scan(&Kind::Storage(file::Storage::Changes(entry.clone())), 4094..=4094).unwrap();
     let mut scanned = Vec::new();
-    while let Some(required) = scan.required().unwrap() {
-        if let Some(batch) = scan.read(required).unwrap() {
-            scanned.push(
-                shukuzo_store::import::batch(
-                    &entry,
-                    &batch,
-                    shukuzo_store::import::Keys::Complete,
-                    shukuzo_store::import::Empty::Include,
-                )
-                .unwrap(),
-            );
-        }
+    while let Some(batch) =
+        scan.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None).unwrap()
+    {
+        scanned.push(
+            shukuzo_store::import::batch(
+                &entry,
+                &batch,
+                shukuzo_store::import::Keys::Complete,
+                shukuzo_store::import::Empty::Include,
+            )
+            .unwrap(),
+        );
     }
     assert_eq!(scanned.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
     drop(scan);

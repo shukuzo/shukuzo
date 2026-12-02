@@ -2085,9 +2085,12 @@ fn overlapping_event_index_preparations_survive_reopen() {
         for (kind, blocks) in complete.files() {
             let range = (*blocks.start()).max(12)..=(*blocks.end()).min(15);
             if !range.is_empty() {
-                let mut cursor = complete.scan(kind, range, 16 << 20).unwrap();
+                let mut cursor = complete.scan(kind, range).unwrap();
                 cursor.restrict_prefix(prefix.clone()).unwrap();
-                while let Some(batch) = cursor.read(16 << 20).unwrap() {
+                while let Some(batch) = cursor
+                    .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
+                    .unwrap()
+                {
                     scanned.extend(batch);
                 }
             }

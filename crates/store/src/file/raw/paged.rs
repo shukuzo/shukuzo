@@ -153,6 +153,18 @@ fn dictionary_missed() {
     }
 }
 
+/// Counts one check of a long run's header under the identity of the reader's file.
+fn long_header_checked(pages: &Pages<'_>) {
+    cfg_select! {
+        test => crate::file::raw::tests::reads::add(pages.hash, |counts| {
+            counts.long_header_checks += 1;
+        }),
+        _ => {
+            let _ = pages;
+        }
+    }
+}
+
 /// Counts one run loaded into an entry.
 fn run_loaded() {
     cfg_select! {
@@ -2100,36 +2112,49 @@ impl<'file> Pages<'file> {
             }
             Arc::from(compressed)
         } else {
-            frame_header(compressed, decoded)?;
             let mut output: Arc<[u8]> = core::iter::repeat_n(0, widen(decoded)).collect();
             // reason: the bytes were just allocated and have one owner.
             let buffer = Arc::get_mut(&mut output).expect("the bytes have one owner");
-            if self.decoder.is_none() {
-                let created = zstd::zstd_safe::DCtx::try_create();
-                let Some(context) = created else { return Err(StoreError::OutOfMemory) };
-                self.decoder = Some(context);
-            }
-            // reason: created above.
-            let decoder = self.decoder.as_mut().expect("the decoder was created above");
-            let Ok(written) = (match (coding, &self.dictionary) {
-                (Coding::Keyed, Some(prepared)) => {
-                    decoder.decompress_using_ddict(buffer, compressed, prepared)
-                }
-                (Coding::Raw | Coding::Plain, _) | (Coding::Keyed, None) => {
-                    decoder.decompress(buffer, compressed)
-                }
-            }) else {
-                return Err(StoreError::MalformedFrame);
-            };
-            if written != widen(decoded) {
-                return Err(StoreError::ChecksumMismatch);
-            }
+            self.decompress(decoded, coding, compressed, buffer)?;
             output
         };
         if checksum(&output) != crc {
             return Err(StoreError::ChecksumMismatch);
         }
         Ok(output)
+    }
+
+    /// Decompresses a frame of `decoded` bytes, compressed as `coding` says, into `buffer`, which
+    /// they fill.
+    fn decompress(
+        &mut self,
+        decoded: u32,
+        coding: Coding,
+        compressed: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<(), StoreError> {
+        frame_header(compressed, decoded)?;
+        if self.decoder.is_none() {
+            let created = zstd::zstd_safe::DCtx::try_create();
+            let Some(context) = created else { return Err(StoreError::OutOfMemory) };
+            self.decoder = Some(context);
+        }
+        // reason: created above.
+        let decoder = self.decoder.as_mut().expect("the decoder was created above");
+        let Ok(written) = (match (coding, &self.dictionary) {
+            (Coding::Keyed, Some(prepared)) => {
+                decoder.decompress_using_ddict(buffer, compressed, prepared)
+            }
+            (Coding::Raw | Coding::Plain, _) | (Coding::Keyed, None) => {
+                decoder.decompress(buffer, compressed)
+            }
+        }) else {
+            return Err(StoreError::MalformedFrame);
+        };
+        if written != widen(decoded) {
+            return Err(StoreError::ChecksumMismatch);
+        }
+        Ok(())
     }
 
     /// Shares the checked decoded frame at `at` of `decoded` bytes and CRC32C `crc` with the
@@ -2140,19 +2165,72 @@ impl<'file> Pages<'file> {
         }
     }
 
-    /// Decodes page `page` from its frame, a Runs page with its runs' headers, into a frame it
-    /// shares with the store cache.
-    fn decode(&mut self, page: usize, at: u64, compressed: &[u8]) -> Result<Frame, StoreError> {
-        let (decoded, crc) = (self.index.decoded(page), self.index.crc(page));
-        let bytes = self.decode_frame(decoded, crc, self.index.coding(page), compressed)?;
-        let runs = match self.index.part(page) {
-            Part::Runs => Some(self.check_runs(page, &bytes)?),
-            Part::Header | Part::More | Part::Values => None,
+    /// The stored frame of page `page`.
+    fn compressed(&mut self, page: usize) -> Result<Vec<u8>, StoreError> {
+        let at = self.frame_at(page)?;
+        let length = widen(self.index.len_of(page));
+        Workspace::bounded(self.budget).hold(length)?;
+        let compressed = self.file.with(|input| read(input, at, length))?;
+        self.reads.span_requests += 1;
+        Ok(compressed)
+    }
+
+    /// Reads and decodes page `page`, with the checked headers of its runs, into a frame it
+    /// shares with the store cache. A long header is one frame, under its first page, whatever
+    /// the pages it takes.
+    fn decode(&mut self, page: usize) -> Result<Frame, StoreError> {
+        let (at, decoded, crc) =
+            (self.frame_at(page)?, self.index.decoded(page), self.index.crc(page));
+        let (bytes, runs) = match self.index.part(page) {
+            Part::Header => {
+                let bytes = self.long_header(page)?;
+                let header = self.check_long(page, &bytes)?;
+                (bytes, Some(Arc::from([header])))
+            }
+            part @ (Part::Runs | Part::More | Part::Values) => {
+                let compressed = self.compressed(page)?;
+                let coding = self.index.coding(page);
+                let bytes = self.decode_frame(decoded, crc, coding, &compressed)?;
+                let runs =
+                    if part == Part::Runs { Some(self.check_runs(page, &bytes)?) } else { None };
+                self.count_decoded(Some(page));
+                (bytes, runs)
+            }
         };
         let frame = Frame::Payload { bytes, runs };
         self.share(at, decoded, crc, &frame);
-        self.count_decoded(Some(page));
         Ok(frame)
+    }
+
+    /// The whole long header that starts on page `page`. The `PageIndex`'s decoded lengths bound
+    /// it before a page of it is decoded. Each page is decoded into its place in the bytes, so
+    /// beside them only one page's frame is live.
+    fn long_header(&mut self, page: usize) -> Result<Arc<[u8]>, StoreError> {
+        let more = (page + 1..self.index.len())
+            .take_while(|&next| self.index.part(next) == Part::More)
+            .count();
+        let parts = page..page + 1 + more;
+        let total = parts.clone().map(|part| u64::from(self.index.decoded(part))).sum::<u64>();
+        if total > self.descriptor.maxima.header {
+            return Err(StoreError::MalformedPage);
+        }
+        let mut header: Arc<[u8]> = core::iter::repeat_n(0, size(total)?).collect();
+        // reason: the bytes were just allocated and have one owner.
+        let mut rest = Arc::get_mut(&mut header).expect("the bytes have one owner");
+        for part in parts {
+            let (decoded, crc) = (self.index.decoded(part), self.index.crc(part));
+            let (buffer, after) = rest
+                .split_at_mut_checked(widen(decoded))
+                .expect("the header's length is its pages' sum");
+            rest = after;
+            let compressed = self.compressed(part)?;
+            self.decompress(decoded, self.index.coding(part), &compressed, buffer)?;
+            if checksum(buffer) != crc {
+                return Err(StoreError::ChecksumMismatch);
+            }
+            self.count_decoded(Some(part));
+        }
+        Ok(header)
     }
 
     /// The cached decoded frame at `at`.
@@ -2185,12 +2263,7 @@ impl<'file> Pages<'file> {
             }
             None => {
                 self.last = None;
-                let at = self.frame_at(page)?;
-                let length = widen(self.index.len_of(page));
-                Workspace::bounded(self.budget).hold(length)?;
-                let compressed = self.file.with(|input| read(input, at, length))?;
-                self.reads.span_requests += 1;
-                self.decode(page, at, &compressed)?
+                self.decode(page)?
             }
         };
         self.last = Some((page, frame.clone()));
@@ -2412,51 +2485,21 @@ impl<'file> Pages<'file> {
         }
     }
 
-    /// The bytes of the long header that starts on page `page` and goes on over the `more` pages
-    /// after it.
-    fn header_held(&mut self, page: usize, more: usize) -> Result<Held, StoreError> {
-        if more == 0 {
-            let only = self.page(page)?.payload().0;
-            let length = only.len();
-            return Ok(Held::Page { page: only, range: 0..length });
-        }
-        // The `PageIndex`'s decoded lengths bound the header before a page of it is decoded; its
-        // pages are then read and copied in one at a time, so beside the assembled header only
-        // one page's frame and share are live.
-        let total =
-            (page..page + 1 + more).map(|part| u64::from(self.index.decoded(part))).sum::<u64>();
-        if total > self.descriptor.maxima.header {
-            return Err(StoreError::MalformedPage);
-        }
-        let mut bytes = Vec::new();
-        let Ok(()) = bytes.try_reserve_exact(size(total)?) else {
-            return Err(StoreError::OutOfMemory);
-        };
-        for part in page..page + 1 + more {
-            bytes.extend_from_slice(&self.page(part)?.payload().0);
-        }
-        Ok(Held::Owned(bytes))
-    }
-
-    /// The long run whose header starts on the fenced page `page`, its arrays unresolved.
-    fn load_long(&mut self, page: usize) -> Result<Loaded, StoreError> {
-        let domain = self.descriptor.domain;
-        run_loaded();
+    /// Checks the whole long header `bytes` that starts on page `page`: its ordinal, its
+    /// versions, the value pages it owns, its key under its fence and, on the region's last
+    /// fenced page, its key the region's.
+    fn check_long(&self, page: usize, bytes: &[u8]) -> Result<Header, StoreError> {
+        long_header_checked(self);
         if u64::from(self.index.ordinal(page)) + 1 != self.ordinal_after(page) {
             return Err(StoreError::MalformedPage);
         }
-        let more = (page + 1..self.index.len())
-            .take_while(|&next| self.index.part(next) == Part::More)
-            .count();
-        let held = self.header_held(page, more)?;
-        let bytes = held.bytes();
         let header = Header::parse(bytes, 0, &self.descriptor)?;
         let mut tail = bytes.get(header.after()..).expect("a parsed header lies inside its bytes");
         let first = widen(crate::file::raw::u32le(&mut tail)?);
         let values = header.values(bytes);
         let page_bytes = NonZero::new(wide(PAGE)).expect("a page holds bytes");
         let count = size(values.div_ceil(page_bytes.get()))?;
-        let key = bytes.get(header.key()).expect("a parsed header lies inside its bytes");
+        let key = header.key_in(bytes);
         let values_bad = first.checked_add(count) != Some(page)
             || (first..page).any(|value| {
                 self.index.part(value) != Part::Values || self.index.owner(value) != page
@@ -2471,17 +2514,30 @@ impl<'file> Pages<'file> {
         if last_bad || fence_bad {
             return Err(StoreError::MalformedPage);
         }
-        let next = self.index.next_fenced(page).map(|next| At { page: narrow(next), run: 0 });
-        if next.is_none() && key != self.index.last() {
+        if self.index.next_fenced(page).is_none() && key != self.index.last() {
             return Err(StoreError::MalformedPage);
         }
-        let arrays = header.arrays(bytes, domain);
+        Ok(header)
+    }
+
+    /// The long run whose header starts on the fenced page `page`, its arrays unresolved.
+    fn load_long(&mut self, page: usize) -> Result<Loaded, StoreError> {
+        run_loaded();
+        let (bytes, runs) = self.page(page)?.payload();
+        // reason: the decode of a long header's pages kept its checked header.
+        let runs = runs.expect("a long header's frame keeps it");
+        let header = *runs.first().expect("a long header is one run");
+        let first = u32::from_le_bytes(chunk(&bytes, header.after()));
+        let arrays = header.arrays(&bytes, self.descriptor.domain);
+        let range = 0..bytes.len();
+        let held = Held::Page { page: bytes, range };
+        let next = self.index.next_fenced(page).map(|next| At { page: narrow(next), run: 0 });
         Ok(Loaded {
             at: At { page: narrow(page), run: 0 },
             held,
             header,
             arrays,
-            values: Values::Paged(narrow(first)),
+            values: Values::Paged(first),
             next,
         })
     }

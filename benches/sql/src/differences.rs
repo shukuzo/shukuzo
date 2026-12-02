@@ -86,7 +86,6 @@ fn direct(built: &mutations::Built, head: &Finalized, from: u32, keys: usize) ->
         .scan(
             &file::Kind::Storage(file::Storage::Changes(built.entry.clone())),
             from + 1..=mutations::LAST,
-            0,
         )
         .unwrap();
     scan.restrict_prefix(built.prefix.clone()).unwrap();

@@ -1188,13 +1188,12 @@ async fn empty_declared_entry_is_absent() {
             None,
         )
         .unwrap();
-    let mut scan = captured
-        .scan(&Kind::Storage(file::Storage::Changes(entry)), 4093..=4095, 64 << 20)
-        .unwrap();
-    while let Some(required) = scan.required().unwrap() {
-        if let Some(rows) = scan.read(required).unwrap() {
-            assert_eq!(rows, []);
-        }
+    let mut scan =
+        captured.scan(&Kind::Storage(file::Storage::Changes(entry)), 4093..=4095).unwrap();
+    while let Some(rows) =
+        scan.read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None).unwrap()
+    {
+        assert_eq!(rows, []);
     }
     for sql in [
         r#"SELECT * FROM "Visible"."Empty""#.to_owned(),

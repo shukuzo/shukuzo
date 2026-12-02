@@ -5,7 +5,7 @@ use crate::state::{Counters, Keys, Latest, payload_len};
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::MemoryReservation;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::SeedableRandomState;
@@ -75,8 +75,6 @@ pub(crate) struct Ranges {
     pub read: RangeInclusive<u32>,
     /// What the read counts.
     pub counters: Arc<Counters>,
-    /// The pool shared by the cursor, last values and output.
-    pub pool: Arc<dyn MemoryPool>,
 }
 
 impl Intervals {
@@ -92,7 +90,7 @@ impl Intervals {
         working: MemoryReservation,
         active: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Self> {
-        let Ranges { blocks, read, counters, pool, hasher } = ranges;
+        let Ranges { blocks, read, counters, hasher } = ranges;
         let mut sources = history::sources(&history, &entry, read.clone(), 0)?;
         let allocation = Arc::clone(&sources.allocation);
         let absent = core::mem::take(&mut sources.absent);
@@ -104,7 +102,7 @@ impl Intervals {
             history,
             entry,
             sources,
-            Window { blocks: read, from: 0, prefix, counters, pool },
+            Window { blocks: read, from: 0, prefix, counters },
             working.new_empty(),
             active,
         )?;

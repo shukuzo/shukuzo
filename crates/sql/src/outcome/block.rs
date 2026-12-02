@@ -2,8 +2,8 @@ use super::{Plan, Run, fault};
 use crate::error::external;
 use crate::events::Encoded;
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, BooleanArray, Decimal256Array, RecordBatch,
-    RecordBatchOptions, StringViewArray, StructArray, UInt32Array, new_null_array,
+    ArrayRef, AsArray as _, BooleanArray, Decimal256Array, RecordBatch, RecordBatchOptions,
+    StringViewArray, StructArray, UInt32Array, new_null_array,
 };
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt32Type, i256};
@@ -115,13 +115,18 @@ impl fmt::Debug for Projection {
     }
 }
 
-/// The sorted results from the current block, kept only while that block's body is emitted.
+/// The sorted results of one block, kept only while its body is emitted.
 struct Block {
     number: u32,
     outcomes: Vec<(u32, Verdict)>,
     fees: Vec<(u32, [Option<u128>; 2])>,
     _charge: Charge,
 }
+
+const _: () = assert!(
+    size_of::<Block>() == size_of::<[Vec<()>; 2]>() + size_of::<Charge>() + size_of::<usize>(),
+    "a block's results are two lists, their charge and its number in one word",
+);
 
 enum Verdict {
     Success,
@@ -227,17 +232,11 @@ fn found<T>(items: &[(u32, T)], index: u32) -> &[(u32, T)] {
 }
 
 fn render(
-    block: &Block,
+    rows: &[Row<'_>],
     run: &Run,
     projection: &Projection,
-    indexes: &UInt32Array,
     charge: &mut Charge,
 ) -> Result<RecordBatch> {
-    let mut rows = Vec::new();
-    charge.reserve(&mut rows, indexes.len()).map_err(memory)?;
-    for index in indexes.values() {
-        rows.push(block.row(run, *index)?);
-    }
     let mut arrays = Vec::new();
     charge.reserve(&mut arrays, projection.outcome.fields().len()).map_err(memory)?;
     for field in projection.outcome.fields() {
@@ -246,9 +245,9 @@ fn render(
                 reservation(charge, rows.len(), 1)?;
                 Arc::new(rows.iter().map(|row| Some(row.success)).collect::<BooleanArray>())
             }
-            "error" => error_column(projection, run, field, &rows, charge)?,
-            "fee" => amounts(&rows, 0, charge)?,
-            "tip" => amounts(&rows, 1, charge)?,
+            "error" => error_column(projection, run, field, rows, charge)?,
+            "fee" => amounts(rows, 0, charge)?,
+            "tip" => amounts(rows, 1, charge)?,
             _ => return Err(internal("unknown outcome field")),
         };
         arrays.push(array);
@@ -347,10 +346,11 @@ pub(crate) struct Batches<I> {
     rows: Rows,
 }
 
-/// Attaches one captured event block to the body positions emitted by either reader.
+/// Attaches the captured events of each block to the body positions emitted by either reader.
 pub(crate) struct Rows {
     projection: Arc<Projection>,
-    block: Option<Block>,
+    /// Between batches, the last one's last block, which the next can start inside.
+    events: Vec<Block>,
     charge: Charge,
     reads: Option<datafusion::physical_plan::metrics::Count>,
 }
@@ -372,24 +372,14 @@ impl<I: Iterator<Item = Result<RecordBatch>>> Batches<I> {
                 self.offset = 0;
             }
             let Some(batch) = &self.next else { return Ok(None) };
-            if batch.num_rows() == 0 {
-                continue;
-            }
             let blocks = coordinate(batch, "block")?;
-            let number = blocks.value(self.offset);
             let remaining =
                 blocks.values().get(self.offset..).expect("the offset is inside its batch");
-            let count = remaining.iter().take_while(|&&block| block == number).count();
-            let chunk = batch.slice(self.offset, count);
-            self.offset += count;
-            let indexes = coordinate(&chunk, "index")?;
-            if indexes.null_count() == count {
-                continue;
-            }
-            if indexes.null_count() != 0 {
-                return Err(internal("a body has both extrinsics and an empty marker"));
-            }
-            return self.rows.extend(number, indexes, &chunk).map(Some);
+            let plan = &self.rows.projection.plan;
+            let Some(rows @ [block, ..]) = plan.declared(remaining).next() else { continue };
+            let (block, chunk) = (*block, batch.slice(self.offset, rows.len()));
+            self.offset += chunk.num_rows();
+            return self.rows.append(block, &chunk).map(Some);
         }
     }
 }
@@ -400,42 +390,53 @@ impl Rows {
         charge: Charge,
         reads: Option<datafusion::physical_plan::metrics::Count>,
     ) -> Self {
-        Self { projection, block: None, charge, reads }
+        Self { projection, events: Vec::new(), charge, reads }
     }
 
-    pub(crate) fn append(&mut self, number: u32, batch: &RecordBatch) -> Result<RecordBatch> {
-        let indexes = coordinate(batch, "index")?;
-        self.extend(number, indexes, batch)
-    }
-
-    fn extend(
-        &mut self,
-        number: u32,
-        indexes: &UInt32Array,
-        chunk: &RecordBatch,
-    ) -> Result<RecordBatch> {
-        let plan = &self.projection.plan;
-        let run = plan.run(number)?;
-        if self.block.as_ref().is_none_or(|block| block.number != number) {
-            self.block = None;
-            if let Some(reads) = &self.reads {
+    /// Adds the outcome columns to `batch`, whose extrinsics execute under `block`'s declaration
+    /// and stand together by block.
+    pub(crate) fn append(&mut self, block: u32, batch: &RecordBatch) -> Result<RecordBatch> {
+        let Self { projection, events, charge, reads } = self;
+        let blocks = coordinate(batch, "block")?.values();
+        let indexes = coordinate(batch, "index")?.values();
+        let run = projection.plan.run(block)?;
+        events.retain(|held| blocks.first() == Some(&held.number));
+        let count = blocks.chunk_by(|left, right| left == right).count();
+        charge.reserve(events, count - events.len()).map_err(memory)?;
+        for &number in blocks {
+            if events.last().is_some_and(|held| held.number == number) {
+                continue;
+            }
+            if let Some(reads) = reads {
                 reads.add(1);
             }
-            self.block = Some(Block::read(plan, number, run, self.charge.split(0))?);
+            events.push(Block::read(&projection.plan, number, run, charge.split(0))?);
         }
-        let block = self.block.as_ref().expect("this block's event record was loaded");
-        let mut charge = self.charge.split(0);
-        let outcomes = render(block, run, &self.projection, indexes, &mut charge)?;
+        let mut work = charge.split(0);
+        let mut rows = Vec::new();
+        work.reserve(&mut rows, batch.num_rows()).map_err(memory)?;
+        let mut positions = indexes.iter();
+        // reason: `events` holds one block for each chunk of equal blocks.
+        for (held, chunk) in events.iter().zip(blocks.chunk_by(|left, right| left == right)) {
+            for index in positions.by_ref().take(chunk.len()) {
+                rows.push(held.row(run, *index)?);
+            }
+        }
+        let mut output = charge.split(0);
+        let outcomes = render(&rows, run, projection, &mut output)?;
+        let last = events.pop();
+        events.clear();
+        events.extend(last);
         let arrays = self
             .projection
             .order
             .iter()
             .map(|column| match *column {
-                Column::Body(index) => Arc::clone(chunk.column(index)),
+                Column::Body(index) => Arc::clone(batch.column(index)),
                 Column::Outcome(index) => Arc::clone(outcomes.column(index)),
             })
             .collect();
-        let options = RecordBatchOptions::new().with_row_count(Some(chunk.num_rows()));
+        let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
         Ok(RecordBatch::try_new_with_options(
             Arc::clone(&self.projection.fields),
             arrays,

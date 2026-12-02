@@ -906,7 +906,7 @@ impl TableProvider for HistoryTable {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             fetch: limit,
-            exclude_empty: filters.iter().any(present_index) && self.drops_absent(),
+            exclude_empty: self.excludes_empty(filters),
             reverse: shukuzo_store::import::Direction::Forward,
             pruning: Vec::new(),
         });
@@ -1099,6 +1099,12 @@ impl HistoryTable {
 
     fn drops_absent(&self) -> bool {
         self.extrinsics()
+    }
+
+    /// Whether a scan drops the markers of empty bodies. Outcomes join extrinsics, and a marker
+    /// is none.
+    fn excludes_empty(&self, filters: &[Expr]) -> bool {
+        self.outcomes.is_some() || (filters.iter().any(present_index) && self.drops_absent())
     }
 
     fn ordered(&self) -> Option<RangeInclusive<u32>> {

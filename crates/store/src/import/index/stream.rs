@@ -42,7 +42,7 @@ impl Input {
         let charge = crate::import::charge(budget, fixed)?;
         let hold = crate::store::Hold::Captured(published.published.first_kept);
         let mut cursor =
-            cursor::Rows::new(Arc::clone(core), chain, Kind::Storage(kind), blocks, 0, hold)?;
+            cursor::Rows::new(Arc::clone(core), chain, Kind::Storage(kind), blocks, hold)?;
         cursor.capture_through(published);
         Ok(Self {
             cursor,

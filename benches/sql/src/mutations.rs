@@ -244,11 +244,7 @@ impl Built {
         }
         if through != 0 {
             let mut scan = captured
-                .scan(
-                    &file::Kind::Storage(file::Storage::Changes(self.entry.clone())),
-                    1..=through,
-                    0,
-                )
+                .scan(&file::Kind::Storage(file::Storage::Changes(self.entry.clone())), 1..=through)
                 .unwrap();
             scan.restrict_prefix(self.prefix.clone()).unwrap();
             let current = MemoryConsumer::new("raw cursor output").register(pool);

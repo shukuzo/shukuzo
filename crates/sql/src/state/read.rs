@@ -5,13 +5,13 @@ use crate::state::Counters;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::common::Result;
-use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::MemoryReservation;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::StoreError;
 use shukuzo_store::file::{Kind, Storage, Version};
+use shukuzo_store::import::History;
 use shukuzo_store::import::cursor::Rows;
-use shukuzo_store::import::{BATCH_BYTES, History};
 use std::sync::Arc;
 
 struct Current {
@@ -29,7 +29,6 @@ pub(crate) struct Read {
     _prefix: MemoryReservation,
     workspace: Charge,
     memory: MemoryReservation,
-    pool: Arc<dyn MemoryPool>,
     _slots: MemoryReservation,
     _allocation: Arc<Charge>,
     active: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -45,8 +44,6 @@ pub(crate) struct Window {
     pub prefix: Arc<[u8]>,
     /// What the read counts.
     pub counters: Arc<Counters>,
-    /// The query pool supplying the limit for each read's target.
-    pub pool: Arc<dyn MemoryPool>,
 }
 
 impl Read {
@@ -58,7 +55,7 @@ impl Read {
         memory: MemoryReservation,
         active: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Self> {
-        let Window { blocks, from, prefix, counters, pool } = window;
+        let Window { blocks, from, prefix, counters } = window;
         for (files, _) in &mut sources.files {
             files.sort_unstable_by_key(|file| *file.blocks.start());
         }
@@ -96,7 +93,6 @@ impl Read {
             _prefix: prefix_memory,
             workspace: crate::table::charge(Arc::new(memory.new_empty()))?,
             memory,
-            pool,
             _slots: slots,
             _allocation: sources.allocation,
             active,
@@ -118,17 +114,13 @@ impl Read {
             let Some(current) = &mut self.current else { break };
             let retained = current.rows.retained_output_bytes().map_err(external("state"))?;
             self.memory.try_resize(retained)?;
-            let bytes = match self.pool.memory_limit() {
-                MemoryLimit::Finite(capacity) => capacity.saturating_sub(self.pool.reserved()) / 2,
-                MemoryLimit::Infinite | MemoryLimit::Unknown => BATCH_BYTES,
-            };
             let mut result = Ok(());
             let active = self.active.as_ref();
             let visited = current.rows.visit_storage(
                 &mut self.workspace,
                 &|amount| reserve(&self.memory, amount),
                 Some(active),
-                (limit, bytes.min(BATCH_BYTES)),
+                limit,
                 &mut |rows, _| {
                     let mut delivered = 0;
                     let mut versions = rows.filter_map(|row| {
@@ -163,10 +155,8 @@ impl Read {
         self.counters.last_block.set_max(
             usize::try_from(*blocks.end()).expect("a block number fits the address space"),
         );
-        let mut rows = self
-            .history
-            .scan(&Kind::Storage(kind), blocks.clone(), 0)
-            .map_err(external("state"))?;
+        let mut rows =
+            self.history.scan(&Kind::Storage(kind), blocks.clone()).map_err(external("state"))?;
         rows.restrict_prefix(Vec::from(&*self.prefix)).map_err(external("state"))?;
         Ok(Some(Current { rows, blocks }))
     }
