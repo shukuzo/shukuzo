@@ -151,3 +151,34 @@ impl Holding {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Awaiting, Limit, Unproven};
+    use sp_core::H256;
+
+    fn held(awaiting: Awaiting) -> Unproven {
+        Unproven {
+            finalized: (H256::zero(), 3_604_480),
+            best: 3_605_504,
+            limit: Limit::Blocks,
+            awaiting,
+        }
+    }
+
+    #[test]
+    fn a_hold_awaiting_a_proof_names_its_blocks_and_limit() {
+        assert_eq!(
+            held(Awaiting::Proof).to_string(),
+            "holds #3,604,481 to #3,605,504 at its block limit until a peer proves a later block final"
+        );
+    }
+
+    #[test]
+    fn a_hold_awaiting_a_declaration_names_the_forcing_block_and_a_newer_shukuzo() {
+        assert_eq!(
+            held(Awaiting::Declaration { block: 3_606_000 }).to_string(),
+            "#3,606,000 forces a GRANDPA authority change, which this Shukuzo lacks; a newer Shukuzo declares it"
+        );
+    }
+}

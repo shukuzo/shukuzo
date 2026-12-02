@@ -1315,14 +1315,14 @@ async fn announced_sync_target_remains_visible_after_peer_disconnection() {
             downloader,
             crate::warp::Mode::Full,
         );
-        let announced = strategy.announced_target(best);
+        let announced = strategy.announcements();
         let peer = sc_network::PeerId::random();
         let hash = H256::repeat_byte(9);
         strategy.add_peer(peer, hash, target);
         let initial = Following {
             info: following(best, None, 1).info,
             sync: strategy.status(),
-            target: *announced.borrow(),
+            target: announced.borrow().map(|(_, height)| height),
         };
         let _ = following_tick(
             &mut informant,
@@ -1338,7 +1338,7 @@ async fn announced_sync_target_remains_visible_after_peer_disconnection() {
         let disconnected = Following {
             info: following(best, None, 0).info,
             sync: strategy.status(),
-            target: *announced.borrow(),
+            target: announced.borrow().map(|(_, height)| height),
         };
         let events = following_tick(
             &mut informant,
@@ -1356,12 +1356,12 @@ async fn announced_sync_target_remains_visible_after_peer_disconnection() {
         assert!(line.to_string().contains("no connected sync peers"), "{events:?}");
         strategy.update_chain_info(&hash, target);
         strategy.add_peer(peer, store.chain().genesis_hash(), 0);
-        assert_eq!(*announced.borrow(), None);
+        assert_eq!(*announced.borrow(), Some((peer, target)));
         assert!(!strategy.is_major_syncing());
         let reached = Following {
             info: following(target, None, 1).info,
             sync: strategy.status(),
-            target: *announced.borrow(),
+            target: announced.borrow().map(|(_, height)| height),
         };
         let events = following_tick(
             &mut informant,

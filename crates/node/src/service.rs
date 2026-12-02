@@ -1100,11 +1100,10 @@ fn new_full(
         registry.as_ref(),
     )?;
     let mode = if warping { crate::warp::Mode::Warp } else { crate::warp::Mode::Full };
-    let mut strategy =
+    let strategy =
         crate::warp::Strategy::new(strategy, Arc::clone(&store), Arc::clone(&downloader), mode);
     let sync_transitions = strategy.sync_transitions();
-    let announced = strategy.announced_target(client.info().best_number);
-    let announcements = strategy.announcements();
+    let announced = strategy.announcements();
     let disconnects = strategy.reputation_disconnects();
     let warp_handle = provider.handle();
     let (engine, sync_service, block_announce_config) = SyncingEngine::new(
@@ -1215,14 +1214,13 @@ fn new_full(
             proven::prove(
                 Arc::clone(&store),
                 proven::Peers::new(
-                    Arc::clone(&sync_service),
                     warp_handle.clone(),
                     warp_protocol.clone(),
                     Arc::clone(&downloader),
                     engines.clone(),
                     blocks_per_request,
                 ),
-                announcements,
+                announced.clone(),
             ),
         )
         .boxed(),

@@ -1798,7 +1798,7 @@ fn best(header: &shukuzo_core::block::Header) -> BlockAnnounce<shukuzo_core::blo
 }
 
 #[test]
-fn announced_target_keeps_the_highest_claim_until_committed() {
+fn announcements_keep_the_highest_claim_and_its_peer_after_it_leaves() {
     let client = Warped::new();
     client.imported.store(true, Ordering::Relaxed);
     let downloader = Recording::new();
@@ -1807,8 +1807,9 @@ fn announced_target_keeps_the_highest_claim_until_committed() {
     let admitted = downloads(&store, downloader.clone());
     let mut strategy =
         Strategy::new(Box::new(chain_sync(&client, &admitted)), store, admitted, Mode::Full);
-    let mut announced = strategy.announced_target(client.target.number);
+    let mut announced = strategy.announcements();
     let peers = [(PeerId::random(), 110), (PeerId::random(), 120), (PeerId::random(), 180)];
+    let claim = Some((peers[2].0, 180));
     let same_sync =
         |actual: &dyn sc_network_sync::strategy::SyncingStrategy<Block>,
          expected: &dyn sc_network_sync::strategy::SyncingStrategy<Block>| {
@@ -1838,23 +1839,23 @@ fn announced_target_keeps_the_highest_claim_until_committed() {
         strategy.add_peer(peer, hash, number);
         same_sync(&strategy, &sdk);
     }
-    assert_eq!(*announced.borrow_and_update(), Some(180));
+    assert_eq!(*announced.borrow_and_update(), claim);
     assert_eq!(strategy.status().best_seen_block, Some(120));
     for (peer, _) in peers.into_iter().rev() {
         sdk.remove_peer(&peer);
         strategy.remove_peer(&peer);
-        assert_eq!(*announced.borrow(), Some(180));
+        assert_eq!(*announced.borrow(), claim);
         same_sync(&strategy, &sdk);
     }
     assert_eq!(strategy.status().best_seen_block, None);
-    assert!(!announced.has_changed().unwrap());
-    for (number, target) in [(140, Some(180)), (180, None)] {
+    for number in [140, 180] {
         let hash = header(number, client.target.hash()).hash();
         sdk.update_chain_info(&hash, number);
         strategy.update_chain_info(&hash, number);
-        assert_eq!(*announced.borrow(), target);
+        assert_eq!(*announced.borrow(), claim);
         same_sync(&strategy, &sdk);
     }
+    assert!(!announced.has_changed().unwrap());
     drop(strategy);
     assert_matches!(announced.has_changed(), Err(_));
 }
@@ -1867,42 +1868,42 @@ fn announced_target_uses_only_connected_best_announcements() {
     let admitted = downloads(&store, downloader.clone());
     let mut strategy =
         Strategy::new(Box::new(chain_sync(&client, &admitted)), store, admitted, Mode::Warp);
-    let announced = strategy.announced_target(0);
+    let announced = strategy.announcements();
     let peer = PeerId::random();
     strategy.add_peer(peer, header(40, client.genesis).hash(), 40);
-    assert_eq!(*announced.borrow(), Some(40));
+    assert_eq!(*announced.borrow(), Some((peer, 40)));
     let unknown = PeerId::random();
     let announcement = header(200, client.genesis);
     assert_eq!(
         strategy.on_validated_block_announce(true, unknown, &best(&announcement)),
         Some((announcement.hash(), announcement.number))
     );
-    assert_eq!(*announced.borrow(), Some(40));
+    assert_eq!(*announced.borrow(), Some((peer, 40)));
     assert_eq!(strategy.on_validated_block_announce(false, peer, &best(&announcement)), None);
-    assert_eq!(*announced.borrow(), Some(40));
+    assert_eq!(*announced.borrow(), Some((peer, 40)));
     let announcement = header(90, client.genesis);
     assert_eq!(
         strategy.on_validated_block_announce(true, peer, &best(&announcement)),
         Some((announcement.hash(), announcement.number))
     );
-    assert_eq!(*announced.borrow(), Some(90));
+    assert_eq!(*announced.borrow(), Some((peer, 90)));
     strategy.remove_peer(&peer);
-    assert_eq!(*announced.borrow(), Some(90));
+    assert_eq!(*announced.borrow(), Some((peer, 90)));
     client.imported.store(true, Ordering::Relaxed);
     strategy.update_chain_info(&client.target.hash(), client.target.number);
-    assert_eq!(*announced.borrow(), None);
+    assert_eq!(*announced.borrow(), Some((peer, 90)));
     strategy.add_peer(peer, header(99, client.target.hash()).hash(), 99);
-    assert_eq!(*announced.borrow(), None);
+    assert_eq!(*announced.borrow(), Some((peer, 99)));
     assert_eq!(
         strategy.on_validated_block_announce(true, peer, &best(&header(100, client.target.hash()))),
         None
     );
-    assert_eq!(*announced.borrow(), None);
+    assert_eq!(*announced.borrow(), Some((peer, 100)));
     assert_eq!(
         strategy.on_validated_block_announce(true, peer, &best(&header(110, client.target.hash()))),
         None
     );
-    assert_eq!(*announced.borrow(), Some(110));
+    assert_eq!(*announced.borrow(), Some((peer, 110)));
 }
 
 #[test]
@@ -1914,7 +1915,7 @@ fn reputation_disconnect_observations_count_forwarded_sdk_actions_once() {
     let admitted = downloads(&store, downloader.clone());
     let mut strategy =
         Strategy::new(Box::new(chain_sync(&client, &admitted)), store, admitted, Mode::Full);
-    let announced = strategy.announced_target(client.target.number);
+    let announced = strategy.announcements();
     let mut disconnects = strategy.reputation_disconnects();
     let handle = NetworkServiceProvider::new().handle();
     assert_eq!(*disconnects.borrow_and_update(), (0, None));

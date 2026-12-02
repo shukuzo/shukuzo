@@ -174,8 +174,7 @@ pub struct Strategy {
     peers: BTreeMap<PeerId, (H256, u32)>,
     warping: bool,
     committed: Option<u32>,
-    announced: tokio::sync::watch::Sender<Option<u32>>,
-    /// The highest best any peer announced, with that peer.
+    /// The highest best any connected full peer announced, with that peer.
     announcements: tokio::sync::watch::Sender<Option<(PeerId, u32)>>,
     disconnects: tokio::sync::watch::Sender<(u64, Option<BadPeer>)>,
 }
@@ -205,7 +204,6 @@ impl Strategy {
             peers: BTreeMap::new(),
             warping: matches!(mode, Mode::Warp),
             committed: None,
-            announced: tokio::sync::watch::channel(None).0,
             announcements: tokio::sync::watch::channel(None).0,
             disconnects: tokio::sync::watch::channel((0, None)).0,
         }
@@ -216,24 +214,16 @@ impl Strategy {
         Arc::clone(&self.transitions)
     }
 
-    /// Attach before starting the sync engine, using the client's committed best number.
-    /// The target survives peer departure until committed progress reaches it.
-    pub fn announced_target(
-        &mut self,
-        best_number: u32,
-    ) -> tokio::sync::watch::Receiver<Option<u32>> {
-        self.committed(best_number);
-        self.announced.subscribe()
-    }
-
     /// Counts forwarded SDK requests for local reputation disconnection, never physical
     /// disconnections. One count and latest SDK reason need no event queue.
     pub fn reputation_disconnects(&self) -> tokio::sync::watch::Receiver<(u64, Option<BadPeer>)> {
         self.disconnects.subscribe()
     }
 
-    /// The highest best any peer announced, with the peer that announced it.
-    pub(crate) fn announcements(&self) -> tokio::sync::watch::Receiver<Option<(PeerId, u32)>> {
+    /// The highest best any connected full peer announced, with the peer that announced it.
+    /// It survives the peer's departure; a sync's target is the height where it is above the best
+    /// block.
+    pub fn announcements(&self) -> tokio::sync::watch::Receiver<Option<(PeerId, u32)>> {
         self.announcements.subscribe()
     }
 
@@ -247,40 +237,12 @@ impl Strategy {
             true
         });
     }
-
-    fn announced(&self, number: u32) {
-        if self.committed.is_none_or(|best| number > best) {
-            let _ = self.announced.send_if_modified(|target| {
-                if target.is_none_or(|previous| number > previous) {
-                    *target = Some(number);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-    }
-
-    fn committed(&mut self, number: u32) {
-        self.committed = Some(number);
-        let connected = self.peers.values().map(|(_, best)| *best).max();
-        let _ = self.announced.send_if_modified(|target| {
-            let next = (*target).max(connected).filter(|target| *target > number);
-            if *target != next {
-                *target = next;
-                true
-            } else {
-                false
-            }
-        });
-    }
 }
 
 impl SyncingStrategy<Block> for Strategy {
     fn add_peer(&mut self, peer_id: PeerId, best_hash: H256, best_number: u32) {
         let _ = self.budgeted.remove(&peer_id);
         let _ = self.peers.insert(peer_id, (best_hash, best_number));
-        self.announced(best_number);
         self.announcement(&peer_id, best_number);
         if !self.warping {
             self.sdk.add_peer(peer_id, best_hash, best_number);
@@ -319,7 +281,6 @@ impl SyncingStrategy<Block> for Strategy {
                 // can make a new range available; admission still protects the spent identity.
                 self.sdk.add_peer(peer_id, best.0, best.1);
             }
-            self.announced(best.1);
             self.announcement(&peer_id, best.1);
         }
         if self.warping {
@@ -401,7 +362,7 @@ impl SyncingStrategy<Block> for Strategy {
     fn update_chain_info(&mut self, best_hash: &H256, best_number: u32) {
         let advanced = self.committed != Some(best_number);
         self.sdk.update_chain_info(best_hash, best_number);
-        self.committed(best_number);
+        self.committed = Some(best_number);
         if core::mem::take(&mut self.warping) {
             for (peer, (hash, number)) in &self.peers {
                 self.sdk.add_peer(*peer, *hash, *number);

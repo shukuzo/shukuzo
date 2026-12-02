@@ -137,8 +137,8 @@ pub(crate) struct Params {
     pub transaction_pool: Arc<crate::service::TransactionPool>,
     /// The sync engine whose status each tick reads.
     pub sync: Arc<SyncingService<Block>>,
-    /// The highest block a peer announced.
-    pub announced: tokio::sync::watch::Receiver<Option<u32>>,
+    /// The highest best a peer announced, with that peer.
+    pub announced: tokio::sync::watch::Receiver<Option<(sc_network::PeerId, u32)>>,
     /// The disconnects reported so far and the last of them.
     pub disconnects: tokio::sync::watch::Receiver<(u64, Option<BadPeer>)>,
     /// The store each status captures.
@@ -205,7 +205,7 @@ pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
                     waiting: *waiting.borrow(),
                     counts: *counts.borrow(),
                     execution: execution.borrow().clone(),
-                    announced: *announced.borrow(),
+                    announced: announced.borrow().map(|(_, height)| height),
                     disconnects: disconnects.borrow().clone(),
                 });
                 let _ = published.send_replace(Some(Arc::clone(&status)));

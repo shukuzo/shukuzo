@@ -1,21 +1,27 @@
 //! Finality of the held blocks from the proof of a descendant. While the store holds its bound of
 //! unfinalized blocks, a peer's warp proof from the finalized head names the block it proves
 //! final: a set change's enacting block where one lies ahead, otherwise the newest block it
-//! finalized. The block's headers, asked down from it, link it to the highest held block on its
-//! chain, which is finalized on the proof.
+//! finalized. Every block on that block's chain is final by ancestry. The block's headers, asked
+//! down from it, link it to the highest held block on its chain, which is finalized on the proof;
+//! where the chain holds none, its block above the finalized head enters final, and finality
+//! displaces the held blocks off it.
 
 use std::sync::Arc;
 
+use sc_consensus::{
+    BlockCheckParams, BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult,
+    Verifier as _,
+};
 use sc_network::{PeerId, ProtocolName};
 use sc_network_common::sync::message::{
     BlockAttributes, BlockData, BlockRequest, Direction, FromBlock,
 };
-use sc_network_sync::SyncingService;
 use sc_network_sync::block_relay_protocol::BlockDownloader as _;
 use sc_network_sync::service::network::NetworkServiceHandle;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::finality::{Finalized, WarpSyncProof};
 use shukuzo_store::{Awaiting, ImportHold, Store, StoreError, Unproven};
+use sp_consensus::BlockOrigin;
 use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::H256;
 use tokio::sync::watch::Receiver;
@@ -24,9 +30,61 @@ use crate::cli::logging::event;
 use crate::request::Downloader;
 use crate::service::Consensus;
 
+/// Why the held blocks' task ends the node.
+#[derive(Debug)]
+pub(crate) enum ProvenError {
+    /// The store failed; the inner error says why.
+    Store(StoreError),
+    /// This node refused block `block`, which the verified proof of block `proven` makes final:
+    /// the node cannot follow the chain past it.
+    Refused {
+        /// The refused block.
+        block: u32,
+        /// The block whose proof makes it final.
+        proven: u32,
+        /// Why this node refused it.
+        source: Box<dyn core::error::Error + Send + Sync>,
+    },
+}
+
+impl core::fmt::Display for ProvenError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Store(source) => core::fmt::Display::fmt(source, f),
+            Self::Refused { block, proven, source: _ } => write!(
+                f,
+                "this node refused block {block}, final by the verified proof of block {proven}"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for ProvenError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Store(source) => core::error::Error::source(source),
+            Self::Refused { block: _, proven: _, source } => Some(&**source),
+        }
+    }
+}
+
+/// This node's refusal of block `block`, which the verified proof of block `proven` makes final.
+fn refusal(
+    block: u32,
+    proven: u32,
+    source: Box<dyn core::error::Error + Send + Sync>,
+) -> ProvenError {
+    ProvenError::Refused { block, proven, source }
+}
+
+impl From<StoreError> for ProvenError {
+    fn from(source: StoreError) -> Self {
+        Self::Store(source)
+    }
+}
+
 /// What the task asks peers through, and what it finalizes with.
 pub(crate) struct Peers {
-    sync: Arc<SyncingService<Block>>,
     handle: NetworkServiceHandle,
     warp: ProtocolName,
     blocks: Arc<Downloader>,
@@ -37,14 +95,13 @@ pub(crate) struct Peers {
 
 impl Peers {
     pub(crate) const fn new(
-        sync: Arc<SyncingService<Block>>,
         handle: NetworkServiceHandle,
         warp: ProtocolName,
         blocks: Arc<Downloader>,
         consensus: Consensus,
         headers: u32,
     ) -> Self {
-        Self { sync, handle, warp, blocks, consensus, headers }
+        Self { handle, warp, blocks, consensus, headers }
     }
 }
 
@@ -70,8 +127,21 @@ enum Linked {
         /// The block whose header forces it.
         block: u32,
     },
-    /// The peer's headers end, break the chain or reach the finalized head without a held block.
+    /// The proven chain holds no held block: its block above the finalized head.
+    Above {
+        /// That block, final by ancestry of the proven block.
+        ancestry: Ancestry,
+    },
+    /// The peer's headers end or break the chain.
     Apart,
+}
+
+/// The proven chain's block above the finalized head, which the walk down from the proven block
+/// reached through parent hashes alone: final by ancestry of that block. The walk builds it and
+/// [`final_import`] consumes it; no other block is imported final here.
+struct Ancestry {
+    hash: H256,
+    number: u32,
 }
 
 /// How far one header range took the walk down.
@@ -88,13 +158,14 @@ enum Step {
     },
 }
 
-/// While the store holds its bound, asks the peer with the highest best once, then the peer
-/// that announced each new highest best, until a held block is finalized.
+/// While the store holds its bound, asks the peer that announced the highest best above the
+/// held blocks, then the peer that announced each new highest best, until a held block is
+/// finalized.
 pub(crate) async fn prove(
     store: Arc<Store>,
     peers: Peers,
     mut announced: Receiver<Option<(PeerId, u32)>>,
-) -> Result<(), StoreError> {
+) -> Result<(), ProvenError> {
     let mut held = store.holding().watch();
     loop {
         let waited = held
@@ -121,8 +192,8 @@ async fn proves(
     hold: &Unproven,
     held: &mut Receiver<Option<ImportHold>>,
     announced: &mut Receiver<Option<(PeerId, u32)>>,
-) -> Result<bool, StoreError> {
-    let mut next = highest(peers, hold, held, announced).await;
+) -> Result<bool, ProvenError> {
+    let mut next = following(hold, held, announced, hold.best).await;
     loop {
         let (peer, height) = match next {
             Ok(asked) => asked,
@@ -133,24 +204,6 @@ async fn proves(
             return Ok(true);
         }
         next = following(hold, held, announced, height).await;
-    }
-}
-
-/// The full peer with the highest best above the held blocks, or the next announcing one.
-async fn highest(
-    peers: &Peers,
-    hold: &Unproven,
-    held: &mut Receiver<Option<ImportHold>>,
-    announced: &mut Receiver<Option<(PeerId, u32)>>,
-) -> Result<(PeerId, u32), Ended> {
-    let Ok(listed) = peers.sync.peers_info().await else { return Err(Ended::Stopped) };
-    let best = listed
-        .into_iter()
-        .filter(|(_, info)| info.roles.is_full() && info.best_number > hold.best)
-        .max_by_key(|(_, info)| info.best_number);
-    match best {
-        Some((peer, info)) => Ok((peer, info.best_number)),
-        None => following(hold, held, announced, hold.best).await,
     }
 }
 
@@ -188,7 +241,7 @@ async fn settle(
     peers: &Peers,
     hold: &Unproven,
     peer: &PeerId,
-) -> Result<bool, StoreError> {
+) -> Result<bool, ProvenError> {
     let (begin, finalized) = hold.finalized;
     let Ok(Ok((bytes, _))) =
         crate::warp::ask_proof(&peers.handle, peer, peers.warp.clone(), &begin).await.1
@@ -206,17 +259,78 @@ async fn settle(
     if target.header().number <= finalized {
         return Ok(false);
     }
-    if sp_blockchain::HeaderBackend::header(store, target.hash())?.is_some() {
-        return Ok(imported(peers, &target).await);
+    if sp_blockchain::HeaderBackend::header(store, target.hash())
+        .map_err(StoreError::from)?
+        .is_some()
+    {
+        return imported(peers, &target).await;
     }
     match link(store, peers, hold, &target, peer).await? {
-        Linked::Held { hash, number } => Ok(finalized_on(peers, &hash, number, &target).await),
+        Linked::Held { hash, number } => finalized_on(peers, &hash, number, &target).await,
         Linked::Forced { block } => {
             store.holding().undeclared(block);
             Ok(true)
         }
+        Linked::Above { ancestry } => final_import(store, peers, peer, ancestry, &target).await,
         Linked::Apart => Ok(false),
     }
+}
+
+/// Imports `ancestry`'s block final, asked of `peer` alone, as the next block above the finalized
+/// head: finality moves to it and displaces the held blocks off the proven chain. The block is
+/// `target` itself where the proven block is the head's child, and keeps its proof.
+async fn final_import(
+    store: &Store,
+    peers: &Peers,
+    peer: &PeerId,
+    ancestry: Ancestry,
+    target: &Finalized,
+) -> Result<bool, ProvenError> {
+    let Ancestry { hash, number } = ancestry;
+    let proven = target.header().number;
+    // reason: a peer that answers no block, or another block, is asked no more for this one;
+    // the next announced best asks again.
+    let Some((received, body)) = block_of(peers, peer, &hash).await else { return Ok(false) };
+    if received.hash() != hash {
+        return Ok(false);
+    }
+    let checked = peers
+        .consensus
+        .check_block(BlockCheckParams {
+            hash,
+            number,
+            parent_hash: received.parent_hash,
+            allow_missing_state: false,
+            allow_missing_parent: false,
+            import_existing: false,
+        })
+        .await
+        .map_err(|error| refusal(number, proven, Box::new(error)))?;
+    if !matches!(checked, ImportResult::Imported(_)) {
+        let answer = format!("its check answered {checked:?}");
+        return Err(refusal(number, proven, Box::from(answer)));
+    }
+    let mut block = BlockImportParams::new(BlockOrigin::NetworkInitialSync, received);
+    block.body = Some(body);
+    block.fork_choice = Some(ForkChoiceStrategy::Custom(true));
+    let mut block = peers
+        .consensus
+        .verify(block)
+        .await
+        .map_err(|error| refusal(number, proven, Box::from(error)))?;
+    block.finalized = true;
+    let _ = peers
+        .consensus
+        .import_block(block)
+        .await
+        .map_err(|error| refusal(number, proven, Box::new(error)))?;
+    if let (true, Some(proof)) = (hash == target.hash(), target.justification()) {
+        let justification = (GRANDPA_ENGINE_ID, Vec::from(proof));
+        sc_client_api::backend::Backend::append_justification(store, hash, justification)
+            .map_err(StoreError::from)?;
+    }
+    event::Finality::Proven { block: number, target: proven }.emit();
+    Ok(true)
 }
 
 /// The first fragment of `proof`, a peer's warp proof from the finalized head, verified by the
@@ -236,33 +350,73 @@ fn descendant(store: &Store, proof: &[u8]) -> Result<Finalized, StoreError> {
 }
 
 /// Imports the proof of `target`, a held block, as GRANDPA imports any justification.
-async fn imported(peers: &Peers, target: &Finalized) -> bool {
-    let Some(proof) = target.justification() else { return false };
+async fn imported(peers: &Peers, target: &Finalized) -> Result<bool, ProvenError> {
+    let Some(proof) = target.justification() else { return Ok(false) };
     let number = target.header().number;
     let justification = (GRANDPA_ENGINE_ID, Vec::from(proof));
-    let imported = sc_consensus::JustificationImport::import_justification(
+    sc_consensus::JustificationImport::import_justification(
         &mut peers.consensus.clone(),
         target.hash(),
         number,
         justification,
     )
-    .await;
-    if let Err(refused) = imported {
-        tracing::debug!(target: "shukuzo::sync", block = number, error = %refused, "the held block's proof was not imported");
-        return false;
-    }
+    .await
+    .map_err(|error| refusal(number, number, Box::new(error)))?;
     event::Finality::Proven { block: number, target: number }.emit();
-    true
+    Ok(true)
 }
 
 /// Finalizes held block `number`, `hash`, on the proof of its descendant `target`.
-async fn finalized_on(peers: &Peers, hash: &H256, number: u32, target: &Finalized) -> bool {
-    if let Err(refused) = peers.consensus.finalize(hash).await {
-        tracing::debug!(target: "shukuzo::sync", block = number, error = %refused, "the held block was not finalized");
-        return false;
-    }
-    event::Finality::Proven { block: number, target: target.header().number }.emit();
-    true
+async fn finalized_on(
+    peers: &Peers,
+    hash: &H256,
+    number: u32,
+    target: &Finalized,
+) -> Result<bool, ProvenError> {
+    let proven = target.header().number;
+    peers
+        .consensus
+        .finalize(hash)
+        .await
+        .map_err(|error| refusal(number, proven, Box::new(error)))?;
+    event::Finality::Proven { block: number, target: proven }.emit();
+    Ok(true)
+}
+
+/// The header and body of block `hash`, asked of `peer` alone, none where it answers neither.
+async fn block_of(
+    peers: &Peers,
+    peer: &PeerId,
+    hash: &H256,
+) -> Option<(Header, Vec<sp_runtime::OpaqueExtrinsic>)> {
+    // reason: an ascending send is not a forward body download, which the hold parks.
+    let request = BlockRequest::<Block> {
+        id: 0,
+        fields: BlockAttributes::HEADER | BlockAttributes::BODY,
+        from: FromBlock::Hash(*hash),
+        direction: Direction::Ascending,
+        max: Some(1),
+    };
+    let Ok(Ok((bytes, _))) = peers.blocks.download_blocks(*peer, request.clone()).await else {
+        return None;
+    };
+    let Ok(blocks) = peers.blocks.block_response_into_blocks(&request, bytes) else {
+        return None;
+    };
+    let Some(BlockData::<Block> {
+        hash: _,
+        header: Some(received),
+        body: Some(body),
+        indexed_body: _,
+        receipt: _,
+        message_queue: _,
+        justification: _,
+        justifications: _,
+    }) = blocks.into_iter().next()
+    else {
+        return None;
+    };
+    Some((received, body))
 }
 
 /// Walks the proven block's ancestry down from it, one header range at a time, keeping only the
@@ -276,6 +430,10 @@ async fn link(
 ) -> Result<Linked, StoreError> {
     if let Some(block) = forced(target.header()) {
         return Ok(Linked::Forced { block });
+    }
+    if target.header().parent_hash == hold.finalized.0 {
+        let ancestry = Ancestry { hash: target.hash(), number: target.header().number };
+        return Ok(Linked::Above { ancestry });
     }
     let mut expected = target.header().parent_hash;
     loop {
@@ -315,8 +473,6 @@ fn walk(
     for block in blocks {
         let Some(header) = block.header else { return Ok(Step::Ended { linked: Linked::Apart }) };
         let hash = header.hash();
-        // reason: at the finalized head's height the proven chain has passed every held block,
-        // so it holds none of them.
         if hash != expected || header.number <= hold.finalized.1 {
             return Ok(Step::Ended { linked: Linked::Apart });
         }
@@ -325,6 +481,10 @@ fn walk(
         }
         if let Some(forcing) = forced(&header) {
             return Ok(Step::Ended { linked: Linked::Forced { block: forcing } });
+        }
+        if header.parent_hash == hold.finalized.0 {
+            let ancestry = Ancestry { hash, number: header.number };
+            return Ok(Step::Ended { linked: Linked::Above { ancestry } });
         }
         expected = header.parent_hash;
     }
