@@ -3622,6 +3622,8 @@ impl Store {
         let committed = self.core.publication(recovered, commit, self.core.db.begin_read()?)?;
         self.core.install(committed);
         self.reload(&snapshot, &block_rows, &body_rows, &change_rows)?;
+        let best = self.best_in(&self.tree.read(), &self.core.published.load());
+        self.core.values.retarget(Some(&best.1.0));
         Ok(())
     }
 
@@ -3900,7 +3902,7 @@ impl Store {
         let committed =
             self.commit_transaction(write, authorities, &[finalized], recorder, next)?;
         *self.overlay.write() = overlay;
-        self.install_tree(update, committed);
+        self.install_tree(update, committed, None);
         self.progress.notify();
         drop(writing);
         Ok(proven)
@@ -4437,7 +4439,7 @@ impl Store {
                 candidate.source().expect("a prepared generation owns its sources");
         }
         self.overlay.write().install(overlay, replacement);
-        self.install_tree(update, committed);
+        self.install_tree(update, committed, Some(blocks));
         if let Some(recording) = recording {
             recording.retire();
         }
@@ -4696,23 +4698,26 @@ impl Store {
 
     /// Installs a committed tree and publication together, while the caller holds writing. The
     /// publication holds no block that the tree's update did not keep.
-    fn install_tree(&self, update: crate::unfinalized::TreeUpdate, mut committed: Committed) {
+    fn install_tree(
+        &self,
+        update: crate::unfinalized::TreeUpdate,
+        mut committed: Committed,
+        finalized: Option<&Finalization>,
+    ) {
         let mut tree = self.tree.write();
-        let before = tree
-            .best_head_sender()
-            .filter(|sender| sender.receiver_count() != 0)
-            .map(|_| self.best_in(&tree, &self.core.published.load()));
+        let before = self.best_in(&tree, &self.core.published.load());
         let left = tree.apply(update);
         for block in &left {
             if tree.get(&block.hash).is_none() {
                 committed.published.held = committed.published.held.without(&block.key());
             }
         }
-        let after = before.map(|_| self.best_in(&tree, &committed));
+        let after = self.best_in(&tree, &committed);
+        self.advance_values(&tree, &before.1, &after.1, finalized);
         self.core.install(committed);
-        if let Some(after) = after
-            && before != Some(after)
+        if before != after
             && let Some(sender) = tree.best_head_sender()
+            && sender.receiver_count() != 0
         {
             // The last receiver can leave between the count check and the send.
             let _ = sender.send(after).unwrap_or(0);
@@ -4726,6 +4731,64 @@ impl Store {
         if let Some(head) = self.core.published.load().published.authorities.head() {
             self.holding.passed(head.header().number);
         }
+    }
+
+    /// Moves the value cache's head forward across single-parent unfinalized or finalized imports,
+    /// and clears it on any re-organisation, revert, or non-parent jump.
+    fn advance_values(
+        &self,
+        tree: &Tree,
+        before: &H256,
+        after: &H256,
+        finalized: Option<&Finalization>,
+    ) {
+        if after == before {
+            return;
+        }
+        if let Some(block) = tree.unfinalized(after)
+            && block.header.parent_hash == *before
+            && let Some(state) = &block.state
+        {
+            self.core.values.advance(&before.0, &after.0, &state.0.changes);
+            return;
+        }
+        if let Some(blocks) = finalized
+            && self.advance_finalized_values(before, after, blocks)
+        {
+            return;
+        }
+        self.core.values.retarget(Some(&after.0));
+    }
+
+    /// Advances the value cache through a contiguous finalizing suffix that starts at `before` and
+    /// ends at `after`; returns `false` without mutating the cache if `blocks` does not link them.
+    fn advance_finalized_values(&self, before: &H256, after: &H256, blocks: &Finalization) -> bool {
+        let mut cursor = None;
+        let mut expected = *before;
+        for (index, block) in blocks.blocks().enumerate() {
+            if cursor.is_none() {
+                if block.held.header.parent_hash == *before {
+                    cursor = Some(index);
+                    expected = block.finalized.hash();
+                }
+            } else if block.held.header.parent_hash == expected {
+                expected = block.finalized.hash();
+            } else {
+                return false;
+            }
+        }
+        let Some(start) = cursor else { return false };
+        if expected != *after {
+            return false;
+        }
+        for block in blocks.blocks().skip(start) {
+            self.core.values.advance(
+                &block.held.header.parent_hash.0,
+                &block.finalized.hash().0,
+                &block.held.changes,
+            );
+        }
+        true
     }
 
     /// The next commit, or the closing worker's failure once it has failed: a waiter's loop

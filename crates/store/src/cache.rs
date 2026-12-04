@@ -1,8 +1,9 @@
 use core::hash::{BuildHasher as _, BuildHasherDefault, Hash, Hasher};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use schnellru::LruMap;
 use shukuzo_core::merkle::StorageBytes;
 use sp_core::H256;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use std::hash::DefaultHasher;
 use std::sync::Arc;
 
@@ -372,74 +373,35 @@ impl Cache {
     }
 }
 
-/// A storage entry at a block: the block's hash fixes its header, the header its state root, and
-/// the root every main and child value and absence, as the SDK's `ValueCacheKey` keys its shared
-/// value cache by the root (`sp-trie` `cache/shared_cache.rs:363`).
+/// A storage entry at a block or at the advancing head: the block's hash fixes its header, the
+/// header its state root, and the root every main and child value and absence.
 /// The length of a block hash.
 const BLOCK_BYTES: usize = 32;
 
 /// The length of a stored length.
 const LENGTH_BYTES: usize = 4;
 
+const ABSENT: u8 = 0;
+const CHILD: u8 = 1;
+const PRESENT: u8 = 2;
+const HASHED: u8 = 4;
+const HEAD: u8 = 8;
+const OUTCOME_MASK: u8 = PRESENT | HASHED;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Identity<'bytes> {
-    block: &'bytes [u8; BLOCK_BYTES],
+enum Scope<'bytes> {
+    Head,
+    Block(&'bytes [u8; BLOCK_BYTES]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KeyIdentity<'bytes> {
     child: Option<&'bytes [u8]>,
     key: &'bytes [u8],
 }
 
-impl<'bytes> Identity<'bytes> {
-    pub(crate) fn new(
-        block: &'bytes [u8; BLOCK_BYTES],
-        child: Option<&'bytes [u8]>,
-        key: &'bytes [u8],
-    ) -> Self {
-        Self { block, child, key }
-    }
-
-    /// The length of its entry holding a value of `value` bytes.
-    fn charge(&self, value: usize) -> usize {
-        let child = match self.child {
-            None => 0,
-            Some(child) => 4 + child.len(),
-        };
-        37 + child + self.key.len() + value
-    }
-
-    /// An entry holding this identity and `outcome` in one allocation: block hash, a tag naming
-    /// the trie and the outcome, a child's length and bytes, the key's length and bytes, then the
-    /// value.
-    fn entry(&self, outcome: Option<&StorageBytes<&[u8]>>) -> Box<[u8]> {
-        let (outcome, value) = match outcome {
-            None => (ABSENT, &[][..]),
-            Some(&StorageBytes { hashed: false, bytes: value }) => (PRESENT, value),
-            Some(&StorageBytes { hashed: true, bytes: value }) => (HASHED, value),
-        };
-        let mut entry = Vec::with_capacity(self.charge(value.len()));
-        entry.extend_from_slice(self.block);
-        // reason: SCALE bounds a storage key's length, a child trie's storage key included, by u32.
-        match self.child {
-            None => entry.push(outcome),
-            Some(child) => {
-                entry.push(CHILD | outcome);
-                entry.extend_from_slice(
-                    &u32::try_from(child.len()).expect("a child key length fits u32").to_le_bytes(),
-                );
-                entry.extend_from_slice(child);
-            }
-        }
-        entry.extend_from_slice(
-            &u32::try_from(self.key.len()).expect("a key length fits u32").to_le_bytes(),
-        );
-        entry.extend_from_slice(self.key);
-        entry.extend_from_slice(value);
-        entry.into_boxed_slice()
-    }
-}
-
-impl Hash for Identity<'_> {
+impl Hash for KeyIdentity<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write(self.block);
         match self.child {
             None => state.write_u8(0),
             Some(child) => {
@@ -452,51 +414,99 @@ impl Hash for Identity<'_> {
     }
 }
 
-const ABSENT: u8 = 0;
-const PRESENT: u8 = 2;
-const HASHED: u8 = 4;
-const CHILD: u8 = 1;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EntryKey<'bytes> {
+    scope: Scope<'bytes>,
+    target: KeyIdentity<'bytes>,
+}
+
+impl EntryKey<'_> {
+    /// The byte length of an entry holding this key and a value of `value` bytes.
+    fn charge(&self, value: usize) -> usize {
+        let scope = match self.scope {
+            Scope::Head => 0,
+            Scope::Block(_) => BLOCK_BYTES,
+        };
+        let child = match self.target.child {
+            None => 0,
+            Some(child) => LENGTH_BYTES + child.len(),
+        };
+        1 + scope + child + LENGTH_BYTES + self.target.key.len() + value
+    }
+
+    /// Packs this key and `outcome` into one exact-size allocation: a tag naming scope, child and
+    /// outcome, optional 32-byte block hash, optional child length and bytes, key length and
+    /// bytes, then value bytes.
+    fn encode(&self, outcome: Option<&StorageBytes<&[u8]>>) -> Box<[u8]> {
+        let (outcome_bits, value) = match outcome {
+            None => (ABSENT, &[][..]),
+            Some(&StorageBytes { hashed: false, bytes: value }) => (PRESENT, value),
+            Some(&StorageBytes { hashed: true, bytes: value }) => (HASHED, value),
+        };
+        let head_bit = match self.scope {
+            Scope::Head => HEAD,
+            Scope::Block(_) => 0,
+        };
+        let child_bit = match self.target.child {
+            None => 0,
+            Some(_) => CHILD,
+        };
+        let mut entry = Vec::with_capacity(self.charge(value.len()));
+        entry.push(head_bit | child_bit | outcome_bits);
+        if let Scope::Block(block) = self.scope {
+            entry.extend_from_slice(block);
+        }
+        // reason: SCALE bounds a storage key's length, a child trie's storage key included, by u32.
+        if let Some(child) = self.target.child {
+            entry.extend_from_slice(
+                &u32::try_from(child.len()).expect("a child key length fits u32").to_le_bytes(),
+            );
+            entry.extend_from_slice(child);
+        }
+        entry.extend_from_slice(
+            &u32::try_from(self.target.key.len()).expect("a key length fits u32").to_le_bytes(),
+        );
+        entry.extend_from_slice(self.target.key);
+        entry.extend_from_slice(value);
+        entry.into_boxed_slice()
+    }
+}
 
 /// A length an entry stores.
 fn stored(length: [u8; LENGTH_BYTES]) -> usize {
     usize::try_from(u32::from_le_bytes(length)).expect("a u32 fits in usize")
 }
 
-/// An entry's identity and outcome, read back from the layout `Identity::entry` writes.
-fn parts(entry: &[u8]) -> (Identity<'_>, Option<StorageBytes<&[u8]>>) {
-    // reason: `Identity::entry` writes the block hash, the tag, a child tag's length and the key's
-    // length.
-    let (block, rest) = entry.split_first_chunk::<32>().expect("an entry holds its block hash");
-    let (tag, rest) = rest.split_first().expect("an entry holds its tag");
+/// An entry's key and outcome, read back from the layout `EntryKey::encode` writes.
+fn decode(entry: &[u8]) -> (EntryKey<'_>, Option<StorageBytes<&[u8]>>) {
+    // reason: `EntryKey::encode` writes the tag, optional block hash, optional child length and
+    // bytes, and key length and bytes.
+    let (&tag, rest) = entry.split_first().expect("an entry holds its tag");
+    let (scope, rest) = if tag & HEAD != 0 {
+        (Scope::Head, rest)
+    } else {
+        let (block, rest) =
+            rest.split_first_chunk::<BLOCK_BYTES>().expect("a block entry holds its hash");
+        (Scope::Block(block), rest)
+    };
     let (child, rest) = match tag & CHILD {
         0 => (None, rest),
         _ => {
-            let (length, rest) = rest.split_first_chunk::<4>().expect("a child holds its length");
+            let (length, rest) =
+                rest.split_first_chunk::<LENGTH_BYTES>().expect("a child holds its length");
             let (child, rest) =
                 rest.split_at_checked(stored(*length)).expect("an entry holds its child");
             (Some(child), rest)
         }
     };
-    let (length, rest) = rest.split_first_chunk::<4>().expect("an entry holds its key length");
+    let (length, rest) =
+        rest.split_first_chunk::<LENGTH_BYTES>().expect("an entry holds its key length");
     let (key, value) = rest.split_at_checked(stored(*length)).expect("an entry holds its key");
-    let outcome = match tag & !CHILD {
+    let outcome = match tag & OUTCOME_MASK {
         ABSENT => None,
         outcome => Some(StorageBytes { hashed: outcome == HASHED, bytes: value }),
     };
-    (Identity { block, child, key }, outcome)
-}
-
-/// An identity with the one hash its lookup computes: the hash selects the shard and keys the
-/// shard map, whose entry the identity then confirms.
-pub(crate) struct Hashed<'bytes> {
-    identity: Identity<'bytes>,
-    hash: u64,
-}
-
-impl Hashed<'_> {
-    fn holds(&self, entry: &[u8]) -> bool {
-        parts(entry).0 == self.identity
-    }
+    (EntryKey { scope, target: KeyIdentity { child, key } }, outcome)
 }
 
 impl Resident for u64 {
@@ -531,19 +541,128 @@ impl Hasher for Computed {
     }
 }
 
-/// Entries keyed by their identity's hash, one entry per hash: a later identity with an equal
-/// hash replaces the earlier, and a lookup confirms the identity it finds.
-type ValueShard = RwLock<LruMap<u64, Box<[u8]>, Bytes, BuildHasherDefault<Computed>>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplaceMode {
+    KeepExisting,
+    Overwrite,
+}
+
+/// One shard of the value cache: the block hash whose `Scope::Head` entries are valid in this
+/// shard, plus the bounded LRU holding both current-head and non-head block-scoped entries.
+struct ShardEntries {
+    head: Option<[u8; BLOCK_BYTES]>,
+    entries: LruMap<u64, Box<[u8]>, Bytes, BuildHasherDefault<Computed>>,
+}
+
+impl ShardEntries {
+    fn scope_and_hash<'bytes>(
+        &self,
+        select: crate::SeedableRandomState,
+        block: &'bytes [u8; BLOCK_BYTES],
+        key_hash: u64,
+    ) -> (Scope<'bytes>, u64) {
+        match &self.head {
+            Some(head) if head == block => (Scope::Head, key_hash),
+            Some(_) | None => (Scope::Block(block), select.hash_one((block, key_hash))),
+        }
+    }
+
+    #[expect(
+        clippy::option_option,
+        reason = "a miss and a cached absence differ, and the reader matches both"
+    )]
+    fn lookup<'entries>(
+        &'entries mut self,
+        select: crate::SeedableRandomState,
+        block: &[u8; BLOCK_BYTES],
+        target: &KeyIdentity<'_>,
+        key_hash: u64,
+    ) -> Option<Option<StorageBytes<&'entries [u8]>>> {
+        let (scope, hash) = self.scope_and_hash(select, block, key_hash);
+        let expected = EntryKey { scope, target: *target };
+        let entry = self.entries.get_by_hash(hash, |_, bytes| decode(bytes).0 == expected)?;
+        Some(decode(entry).1)
+    }
+
+    fn put(
+        &mut self,
+        hash: u64,
+        key: &EntryKey<'_>,
+        outcome: Option<&StorageBytes<&[u8]>>,
+        mode: ReplaceMode,
+    ) {
+        match mode {
+            ReplaceMode::KeepExisting => {
+                if self.entries.peek_by_hash(hash, |_, bytes| decode(bytes).0 == *key).is_some() {
+                    return;
+                }
+            }
+            ReplaceMode::Overwrite => {
+                if let Some(existing) =
+                    self.entries.peek_by_hash(hash, |_, bytes| decode(bytes).0 == *key)
+                    && decode(existing).1 == outcome.copied()
+                {
+                    return;
+                }
+                let _ = self.entries.remove(&hash);
+            }
+        }
+        let value_len = match outcome {
+            None => 0,
+            Some(value) => value.bytes.len(),
+        };
+        let charge = key.charge(value_len);
+        if wide(charge)
+            > self.entries.limiter().capacity.saturating_sub(self.entries.limiter().table)
+        {
+            return;
+        }
+        while !self.entries.limiter().fits(charge) {
+            if self.entries.pop_oldest().is_none() {
+                return;
+            }
+        }
+        if !self.entries.insert(hash, key.encode(outcome)) {
+            // schnellru can refuse its first table allocation without calling on_removed.
+            let table = self.entries.memory_usage();
+            let payload = self.entries.iter().map(|(_, entry)| wide(entry.len())).sum();
+            self.entries.limiter_mut().reconcile(table, payload);
+        }
+    }
+
+    fn update_if_resident(
+        &mut self,
+        hash: u64,
+        target: &KeyIdentity<'_>,
+        outcome: Option<&StorageBytes<&[u8]>>,
+    ) {
+        let key = EntryKey { scope: Scope::Head, target: *target };
+        if self.entries.peek_by_hash(hash, |_, bytes| decode(bytes).0 == key).is_none() {
+            return;
+        }
+        self.put(hash, &key, outcome, ReplaceMode::Overwrite);
+    }
+}
+
+/// Entries keyed by their hash, one entry per hash: a later entry with an equal hash replaces the
+/// earlier, and a lookup confirms the key it finds.
+type ValueShard = Mutex<ShardEntries>;
 
 // reason: hashbrown places an entry by the hash's low bits and tags it with the top seven, so the
 // shard takes the six bits beneath the tag.
 const SHARD_SHIFT: u32 = 64 - 7 - CACHE_SHARDS.trailing_zeros();
 const _: () = assert!(CACHE_SHARDS.is_power_of_two() && CACHE_SHARDS <= 1 << 16);
 
-/// Storage values by identity, shared by every State of the store. An entry is reachable only
-/// through a State of its block, which `state_at` admitted and whose lease it holds, so the cache
-/// holds no lease. Guards span neither I/O nor a callback, and nothing escapes them: a hit copies
-/// its value out, and an eviction drops what it uncharges.
+struct PendingWrite {
+    shard: usize,
+    hash: u64,
+    item: u32,
+}
+
+/// Storage values shared by every State of the store. Entries at the current best head carry no
+/// block hash and move forward across imported blocks via `advance`, updating keys written by each
+/// block in place and clearing on re-organisations; reads at other blocks use block-scoped entries
+/// in the same bounded shards. Guards span neither I/O nor a callback, and nothing escapes them.
 pub(crate) struct Values {
     shards: Vec<ValueShard>,
     select: crate::SeedableRandomState,
@@ -558,74 +677,187 @@ impl Values {
         let count = wide(CACHE_SHARDS);
         let shards = (0..CACHE_SHARDS)
             .map(|index| {
-                RwLock::new(LruMap::with_hasher(
-                    Bytes::new(bytes / count + u64::from(wide(index) < bytes % count)),
-                    BuildHasherDefault::new(),
-                ))
+                Mutex::new(ShardEntries {
+                    head: None,
+                    entries: LruMap::with_hasher(
+                        Bytes::new(bytes / count + u64::from(wide(index) < bytes % count)),
+                        BuildHasherDefault::new(),
+                    ),
+                })
             })
             .collect();
         Self { shards, select }
     }
 
-    /// `identity` with its hash, computed once for its shard and its entry.
-    pub(crate) fn hashed<'bytes>(&self, identity: &Identity<'bytes>) -> Hashed<'bytes> {
-        Hashed { identity: *identity, hash: self.select.hash_one(identity) }
+    fn key_hash(&self, target: &KeyIdentity<'_>) -> u64 {
+        self.select.hash_one(target)
     }
 
-    fn shard(&self, hashed: &Hashed<'_>) -> Option<&ValueShard> {
-        self.shards.get(Self::shard_index(hashed))
-    }
-
-    fn shard_index(hashed: &Hashed<'_>) -> usize {
-        let index = (hashed.hash >> SHARD_SHIFT) % wide(CACHE_SHARDS);
+    fn shard_index(hash: u64) -> usize {
+        let index = (hash >> SHARD_SHIFT) % wide(CACHE_SHARDS);
         usize::try_from(index).expect("a remainder of CACHE_SHARDS fits usize")
     }
 
-    /// The outcome cached at `hashed`, copied out of the shard: `None` on a miss.
+    fn shard_by_hash(&self, key_hash: u64) -> Option<&ValueShard> {
+        self.shards.get(Self::shard_index(key_hash))
+    }
+
+    /// The outcome cached at `(block, child, key)`, copied out of the shard: `None` on a miss.
     #[expect(
         clippy::option_option,
         reason = "a miss and a cached absence differ, and the reader matches both"
     )]
-    pub(crate) fn get(&self, hashed: &Hashed<'_>) -> Option<Option<StorageBytes<Vec<u8>>>> {
-        let mut shard = self.shard(hashed)?.write();
-        let entry = shard.get_by_hash(hashed.hash, |_, entry| hashed.holds(entry))?;
-        Some(parts(entry).1.map(StorageBytes::into_owned))
+    pub(crate) fn get(
+        &self,
+        block: &[u8; BLOCK_BYTES],
+        child: Option<&[u8]>,
+        key: &[u8],
+    ) -> Option<Option<StorageBytes<Vec<u8>>>> {
+        let target = KeyIdentity { child, key };
+        let key_hash = self.key_hash(&target);
+        let mut shard = self.shard_by_hash(key_hash)?.lock();
+        let outcome = shard.lookup(self.select, block, &target, key_hash)?;
+        Some(outcome.map(StorageBytes::into_owned))
     }
 
-    /// Caches a successful read's outcome unless the identity is resident or the entry exceeds
-    /// its shard; evicts before it allocates, so the shard never exceeds its capacity.
-    pub(crate) fn insert(&self, hashed: &Hashed<'_>, outcome: Option<&StorageBytes<&[u8]>>) {
-        let Some(shard) = self.shard(hashed) else { return };
-        let mut shard = shard.write();
-        if shard.peek_by_hash(hashed.hash, |_, entry| hashed.holds(entry)).is_some() {
+    /// Whether `(block, child, key)` holds a value, without copying value bytes on a cache hit.
+    pub(crate) fn exists(
+        &self,
+        block: &[u8; BLOCK_BYTES],
+        child: Option<&[u8]>,
+        key: &[u8],
+    ) -> Option<bool> {
+        let target = KeyIdentity { child, key };
+        let key_hash = self.key_hash(&target);
+        let mut shard = self.shard_by_hash(key_hash)?.lock();
+        let outcome = shard.lookup(self.select, block, &target, key_hash)?;
+        Some(outcome.is_some())
+    }
+
+    /// The value length and Blake2-256 digest of `(block, child, key)` without copying value bytes
+    /// on a cache hit: `None` on a miss, `Some(None)` on a cached absence.
+    #[expect(
+        clippy::option_option,
+        reason = "a miss and a cached absence differ, and the reader matches both"
+    )]
+    pub(crate) fn value_hash(
+        &self,
+        block: &[u8; BLOCK_BYTES],
+        child: Option<&[u8]>,
+        key: &[u8],
+    ) -> Option<Option<(usize, H256)>> {
+        let target = KeyIdentity { child, key };
+        let key_hash = self.key_hash(&target);
+        let mut shard = self.shard_by_hash(key_hash)?.lock();
+        let outcome = shard.lookup(self.select, block, &target, key_hash)?;
+        Some(outcome.map(|value| (value.bytes.len(), BlakeTwo256::hash(value.bytes))))
+    }
+
+    /// Caches a successful read's outcome unless already resident or oversized; evicts before it
+    /// allocates, so the shard never exceeds its capacity.
+    pub(crate) fn insert(
+        &self,
+        block: &[u8; BLOCK_BYTES],
+        child: Option<&[u8]>,
+        key: &[u8],
+        outcome: Option<&StorageBytes<&[u8]>>,
+    ) {
+        let target = KeyIdentity { child, key };
+        let key_hash = self.key_hash(&target);
+        let Some(shard) = self.shard_by_hash(key_hash) else { return };
+        let mut shard = shard.lock();
+        let (scope, hash) = shard.scope_and_hash(self.select, block, key_hash);
+        shard.put(hash, &EntryKey { scope, target }, outcome, ReplaceMode::KeepExisting);
+    }
+
+    /// Advances the cached head from `parent` to `next` using `next`'s canonical `changes`.
+    /// Cached entries written by `next` are updated in place (or evicted if oversized); all other
+    /// head entries remain valid. If a shard's head does not match `parent`, it clears before
+    /// switching to `next`, so no stale entry can ever be observed.
+    pub(crate) fn advance(
+        &self,
+        parent: &[u8; BLOCK_BYTES],
+        next: &[u8; BLOCK_BYTES],
+        changes: &crate::changes::Changes,
+    ) {
+        if self.shards.is_empty() {
             return;
         }
-        let charge = hashed.identity.charge(match outcome {
-            None => 0,
-            Some(value) => value.bytes.len(),
-        });
-        if wide(charge) > shard.limiter().capacity.saturating_sub(shard.limiter().table) {
-            return;
-        }
-        while !shard.limiter().fits(charge) {
-            if shard.pop_oldest().is_none() {
-                return;
+        let mut pending = self.collect_writes(changes);
+        pending.sort_unstable_by_key(|write| write.shard);
+        let mut remaining = pending.as_slice();
+        for (index, shard) in self.shards.iter().enumerate() {
+            let count = remaining.iter().take_while(|write| write.shard == index).count();
+            let Some((batch, rest)) = remaining.split_at_checked(count) else {
+                break;
+            };
+            remaining = rest;
+            let mut entries = shard.lock();
+            if entries.head.as_ref() == Some(parent) {
+                for write in batch {
+                    apply_write(&mut entries, changes, write);
+                }
+            } else {
+                entries.entries.clear();
             }
-        }
-        if !shard.insert(hashed.hash, hashed.identity.entry(outcome)) {
-            // schnellru can refuse its first table allocation without calling on_removed.
-            let table = shard.memory_usage();
-            let payload = shard.iter().map(|(_, entry)| wide(entry.len())).sum();
-            shard.limiter_mut().reconcile(table, payload);
+            entries.head = Some(*next);
         }
     }
+
+    /// Retargets the cached head without a single-parent delta (open, state reset, revert, or
+    /// re-organisation), clearing every shard whose head changes.
+    pub(crate) fn retarget(&self, next: Option<&[u8; BLOCK_BYTES]>) {
+        for shard in &self.shards {
+            let mut state = shard.lock();
+            if state.head.as_ref() != next {
+                state.entries.clear();
+                state.head = next.copied();
+            }
+        }
+    }
+
+    fn collect_writes(&self, changes: &crate::changes::Changes) -> Vec<PendingWrite> {
+        let total = usize::try_from(changes.merkle_item()).expect("item count fits usize");
+        let mut pending = Vec::with_capacity(total);
+        let main = changes.main();
+        for offset in 0..main.len() {
+            let item = main.item(offset);
+            let hash = self.key_hash(&KeyIdentity { child: None, key: changes.storage_key(item) });
+            pending.push(PendingWrite { shard: Self::shard_index(hash), hash, item });
+        }
+        for (child_key, rows) in changes.children() {
+            for offset in 0..rows.len() {
+                let item = rows.item(offset);
+                let hash = self.key_hash(&KeyIdentity {
+                    child: Some(child_key),
+                    key: changes.storage_key(item),
+                });
+                pending.push(PendingWrite { shard: Self::shard_index(hash), hash, item });
+            }
+        }
+        pending
+    }
+}
+
+fn apply_write(
+    entries: &mut ShardEntries,
+    changes: &crate::changes::Changes,
+    write: &PendingWrite,
+) {
+    let child = changes.child_of(write.item).map(|child| changes.child(child).0);
+    let (key, value) = changes.storage_row(write.item);
+    let outcome = value.map(|bytes| StorageBytes {
+        hashed: crate::state::hashed(changes.version(), bytes.len()),
+        bytes,
+    });
+    entries.update_if_resident(write.hash, &KeyIdentity { child, key }, outcome.as_ref());
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::cache::{
-        Arc, CACHE_SHARDS, Cache, Hashed, Identity, Mutex, Role, Shares, StorageBytes, ValueShard,
-        Values, split,
+        Arc, BLOCK_BYTES, BlakeTwo256, CACHE_SHARDS, Cache, EntryKey, KeyIdentity, Mutex,
+        ReplaceMode, Role, Scope, Shares, StorageBytes, ValueShard, Values, decode, split,
     };
     use hash_db::{EMPTY_PREFIX, HashDB as _};
 
@@ -672,24 +904,34 @@ pub(crate) mod tests {
     }
 
     impl Values {
-        pub(crate) fn shard_for(&self, identity: &Identity<'_>) -> usize {
-            Self::shard_index(&self.hashed(identity))
+        pub(crate) fn shard_for(&self, child: Option<&[u8]>, key: &[u8]) -> usize {
+            Self::shard_index(self.key_hash(&KeyIdentity { child, key }))
         }
 
         /// Empties every shard, so the next reads reach their sources.
         pub(crate) fn clear(&self) {
             for shard in &self.shards {
-                shard.write().clear();
+                shard.lock().entries.clear();
             }
         }
 
         pub(crate) fn allocated(&self) -> u64 {
             let mut total = super::wide(self.shards.capacity() * size_of::<ValueShard>());
             for shard in &self.shards {
-                let shard = shard.read();
-                total += shard.limiter().table + shard.limiter().payload;
+                let shard = shard.lock();
+                total += shard.entries.limiter().table + shard.entries.limiter().payload;
             }
             total
+        }
+
+        fn is_resident(&self, block: &[u8; BLOCK_BYTES], child: Option<&[u8]>, key: &[u8]) -> bool {
+            let target = KeyIdentity { child, key };
+            let key_hash = self.key_hash(&target);
+            let Some(shard) = self.shard_by_hash(key_hash) else { return false };
+            let shard = shard.lock();
+            let (scope, hash) = shard.scope_and_hash(self.select, block, key_hash);
+            let expected = EntryKey { scope, target };
+            shard.entries.peek_by_hash(hash, |_, entry| decode(entry).0 == expected).is_some()
         }
     }
 
@@ -761,13 +1003,11 @@ pub(crate) mod tests {
                 }
                 let value = number.to_le_bytes().repeat(64);
                 cache.insert(&file, Role::Payload, 0, value.len() as u32, number, &value);
-                let mut incoming = sp_trie::MemoryDB::<sp_runtime::traits::BlakeTwo256>::default();
+                let mut incoming = sp_trie::MemoryDB::<BlakeTwo256>::default();
                 let _ = incoming.insert(EMPTY_PREFIX, &value);
                 nodes.consolidate(incoming);
                 let block = [0; 32];
-                let identity =
-                    values.hashed(&Identity { block: &block, child: None, key: &value[..4] });
-                values.insert(&identity, Some(&StorageBytes::inline(&value)));
+                values.insert(&block, None, &value[..4], Some(&StorageBytes::inline(&value)));
                 assert!(
                     redb + crate::nodes::tests::allocated(&nodes)
                         + nodes.journals()
@@ -820,20 +1060,35 @@ pub(crate) mod tests {
         assert_eq!(held.as_ref(), value);
     }
 
+    fn check_values_budget(values: &Values, budget: u64, shards: u64, held: u64) {
+        let live = crate::tests::live().max(0) as u64;
+        let accounted = values.allocated();
+        assert!(shards + live - held <= accounted, "live {live} held {held} accounted {accounted}");
+        assert!(accounted <= budget, "accounted {accounted} budget {budget}");
+        for shard in &values.shards {
+            let shard = shard.lock();
+            assert_eq!(
+                shard.entries.limiter().payload,
+                shard.entries.iter().map(|(_, entry)| entry.len() as u64).sum::<u64>()
+            );
+        }
+    }
+
+    fn shard_ptr(values: &Values, key: &[u8]) -> Option<*const ValueShard> {
+        values
+            .shard_by_hash(values.key_hash(&KeyIdentity { child: None, key }))
+            .map(core::ptr::from_ref)
+    }
+
     /// The value cache's whole heap stays within its budget, measured by the allocator: identity
     /// and value allocations, table reservations and shard storage, through pressure on one shard,
     /// oversized entries, duplicates and results held across eviction and growth. A hit copies
     /// its value out, a refreshed entry outlives older ones, and tiny budgets admit nothing.
     #[test]
     fn value_cache_stays_within_its_allowance() {
-        fn at<'a>(block: &'a [u8; 32], key: &'a [u8], child: Option<&'a [u8]>) -> Identity<'a> {
-            Identity { block, child, key }
-        }
         let fixed = (CACHE_SHARDS * size_of::<ValueShard>()) as u64;
         let block = [7; 32];
-        let long = vec![0xC0; 10 << 10];
-        let small = vec![0xAB; 100];
-        let kilo = vec![0x5A; 1024];
+        let (long, small, kilo) = (vec![0xC0; 10 << 10], vec![0xAB; 100], vec![0x5A; 1024]);
         for (budget, admits) in [
             (0, false),
             (fixed - 1, false),
@@ -842,76 +1097,45 @@ pub(crate) mod tests {
             (fixed + 64 * (64 << 10), true),
         ] {
             let values = Values::new(budget, crate::SeedableRandomState::fixed());
-            let target = |key: &[u8]| {
-                values.shard(&values.hashed(&at(&block, key, None))).map(core::ptr::from_ref)
-            };
-            let first = target(&0_u32.to_le_bytes());
-            let mut keys = (0_u32..).map(u32::to_le_bytes).filter(|key| target(key) == first);
+            let first = shard_ptr(&values, &0_u32.to_le_bytes());
+            let mut keys =
+                (0_u32..).map(u32::to_le_bytes).filter(|key| shard_ptr(&values, key) == first);
             let (keys, fresh): (Vec<_>, Vec<_>) =
                 (keys.by_ref().take(256).collect(), keys.take(4096).collect());
             let capacity = values
-                .shard(&values.hashed(&at(&block, &keys[0], None)))
+                .shard_by_hash(values.key_hash(&KeyIdentity { child: None, key: &keys[0] }))
                 .into_iter()
-                .map(|shard| shard.read().limiter().capacity)
+                .map(|shard| shard.lock().entries.limiter().capacity)
                 .sum::<u64>();
             let oversized = vec![1; capacity as usize + 1];
-            let resident = |identity: &Identity<'_>| {
-                let hashed = values.hashed(identity);
-                values
-                    .shard(&hashed)
-                    .filter(|shard| {
-                        shard
-                            .read()
-                            .peek_by_hash(hashed.hash, |_, entry| hashed.holds(entry))
-                            .is_some()
-                    })
-                    .is_some()
-            };
             let shards = (values.shards.capacity() * size_of::<ValueShard>()) as u64;
-            let check = |held: u64| {
-                let live = crate::tests::live().max(0) as u64;
-                let accounted = values.allocated();
-                assert!(
-                    shards + live - held <= accounted,
-                    "live {live} held {held} accounted {accounted}"
-                );
-                assert!(accounted <= budget, "accounted {accounted} budget {budget}");
-                for shard in &values.shards {
-                    let shard = shard.read();
-                    assert_eq!(
-                        shard.limiter().payload,
-                        shard.iter().map(|(_, entry)| entry.len() as u64).sum::<u64>()
-                    );
-                }
-            };
             let mut held = Vec::with_capacity(keys.len());
             let mut held_bytes = 0;
             let ((hits, refreshed), peak) = crate::tests::allocated(|| {
                 let mut hits = 0;
-                values.insert(
-                    &values.hashed(&at(&block, &keys[0], None)),
-                    Some(&StorageBytes::inline(&oversized)),
-                );
+                values.insert(&block, None, &keys[0], Some(&StorageBytes::inline(&oversized)));
                 assert_eq!(crate::tests::peak(), 0, "an oversized entry allocates nothing");
-                assert!(values.get(&values.hashed(&at(&block, &keys[0], None))).is_none());
+                assert!(values.get(&block, None, &keys[0]).is_none());
                 for (index, key) in keys.iter().enumerate() {
                     match index % 3 {
-                        0 => values.insert(&values.hashed(&at(&block, key, None)), None),
+                        0 => values.insert(&block, None, key, None),
                         1 => values.insert(
-                            &values.hashed(&at(&block, key, None)),
+                            &block,
+                            None,
+                            key,
                             Some(&StorageBytes { hashed: index % 2 == 0, bytes: small.as_slice() }),
                         ),
                         _ => values.insert(
-                            &values.hashed(&at(&block, key, Some(&long))),
+                            &block,
+                            Some(&long),
+                            key,
                             Some(&StorageBytes::hashed(small.as_slice())),
                         ),
                     }
-                    check(held_bytes);
+                    check_values_budget(&values, budget, shards, held_bytes);
                     if index % 4 == 3 {
                         let before = crate::tests::live();
-                        if let Some(outcome) =
-                            values.get(&values.hashed(&at(&block, &keys[index / 2], None)))
-                        {
+                        if let Some(outcome) = values.get(&block, None, &keys[index / 2]) {
                             hits += 1;
                             let bytes =
                                 outcome.iter().map(|value| value.bytes.len()).sum::<usize>();
@@ -925,19 +1149,17 @@ pub(crate) mod tests {
                         }
                     }
                 }
-                let mut survivors = keys
-                    .iter()
-                    .map(|key| at(&block, key, None))
-                    .filter(|identity| resident(identity));
+                let mut survivors =
+                    keys.iter().filter(|key| values.is_resident(&block, None, key.as_slice()));
                 let (Some(oldest), Some(next)) = (survivors.next(), survivors.next()) else {
                     return (hits, false);
                 };
-                let outcome = values.get(&values.hashed(&oldest)).unwrap();
+                let outcome = values.get(&block, None, oldest).unwrap();
                 let before = crate::tests::live();
-                values.insert(&values.hashed(&oldest), Some(&StorageBytes::hashed(&long)));
+                values.insert(&block, None, oldest, Some(&StorageBytes::hashed(&long)));
                 assert_eq!(crate::tests::live(), before, "a duplicate allocates nothing");
                 assert_eq!(
-                    values.get(&values.hashed(&oldest)).unwrap(),
+                    values.get(&block, None, oldest).unwrap(),
                     outcome,
                     "a duplicate keeps the first entry"
                 );
@@ -945,45 +1167,45 @@ pub(crate) mod tests {
                 held.push(outcome);
                 let mut fresh = fresh.iter();
                 for key in fresh.by_ref() {
-                    values.insert(
-                        &values.hashed(&at(&block, key, None)),
-                        Some(&StorageBytes::inline(&small)),
-                    );
-                    check(held_bytes);
-                    if !resident(&next) {
-                        assert!(resident(&oldest), "a refreshed entry outlives older ones");
+                    values.insert(&block, None, key, Some(&StorageBytes::inline(&small)));
+                    check_values_budget(&values, budget, shards, held_bytes);
+                    if !values.is_resident(&block, None, next) {
+                        assert!(
+                            values.is_resident(&block, None, oldest),
+                            "a refreshed entry outlives older ones"
+                        );
                         break;
                     }
                 }
-                if resident(&next) {
+                if values.is_resident(&block, None, next) {
                     return (hits, false);
                 }
-                // reason: once only equal fresh entries remain, each insertion evicts exactly one.
                 let mut last = None;
                 for key in fresh.by_ref() {
-                    values.insert(
-                        &values.hashed(&at(&block, key, None)),
-                        Some(&StorageBytes::inline(&kilo)),
-                    );
+                    values.insert(&block, None, key, Some(&StorageBytes::inline(&kilo)));
                     last = Some(key);
-                    if !keys.iter().any(|key| resident(&at(&block, key, None))) {
+                    if !keys.iter().any(|key| values.is_resident(&block, None, key)) {
                         break;
                     }
                 }
-                let outcome = values.get(&values.hashed(&at(&block, last.unwrap(), None))).unwrap();
+                let outcome = values.get(&block, None, last.unwrap()).unwrap();
                 let key = fresh.next().unwrap();
                 held_bytes += outcome.iter().map(|value| value.bytes.len()).sum::<usize>() as u64;
                 held.push(outcome);
                 let free = {
-                    let shard =
-                        values.shard(&values.hashed(&at(&block, key, None))).unwrap().read();
-                    let limiter = shard.limiter();
+                    let shard = values
+                        .shard_by_hash(values.key_hash(&KeyIdentity { child: None, key }))
+                        .unwrap()
+                        .lock();
+                    let limiter = shard.entries.limiter();
                     limiter.capacity - limiter.payload - limiter.table
                 };
-                assert!(
-                    free < at(&block, key, None).charge(kilo.len()) as u64,
-                    "the insertion evicts"
-                );
+                let entry_charge = EntryKey {
+                    scope: Scope::Block(&block),
+                    target: KeyIdentity { child: None, key },
+                }
+                .charge(kilo.len()) as u64;
+                assert!(free < entry_charge, "the insertion evicts");
                 let earlier = crate::tests::peak() as u64;
                 assert!(
                     earlier <= budget - shards + held_bytes,
@@ -991,18 +1213,15 @@ pub(crate) mod tests {
                 );
                 let before = crate::tests::live();
                 crate::tests::reset_peak();
-                values.insert(
-                    &values.hashed(&at(&block, key, None)),
-                    Some(&StorageBytes::inline(&kilo)),
-                );
+                values.insert(&block, None, key, Some(&StorageBytes::inline(&kilo)));
                 assert!(
                     crate::tests::peak() as isize - before <= free as isize,
                     "an eviction frees its entry before the replacement allocates"
                 );
-                check(held_bytes);
+                check_values_budget(&values, budget, shards, held_bytes);
                 (hits, true)
             });
-            check(held_bytes);
+            check_values_budget(&values, budget, shards, held_bytes);
             assert!(
                 peak as u64 <= budget - shards + held_bytes,
                 "budget {budget}: peak {peak} held {held_bytes}"
@@ -1019,16 +1238,131 @@ pub(crate) mod tests {
     fn value_cache_confirms_the_identity_its_hash_finds() {
         let values = Values::new(16 << 20, crate::SeedableRandomState::fixed());
         let block = [9; 32];
-        let hash = values.hashed(&Identity { block: &block, child: None, key: b"first" }).hash;
-        let first =
-            Hashed { identity: Identity { block: &block, child: None, key: b"first" }, hash };
-        let second =
-            Hashed { identity: Identity { block: &block, child: Some(b"first"), key: b"" }, hash };
-        values.insert(&first, Some(&StorageBytes::inline(b"one")));
-        assert_eq!(values.get(&first), Some(Some(StorageBytes::inline(b"one".to_vec()))));
-        assert_eq!(values.get(&second), None);
-        values.insert(&second, None);
-        assert_eq!(values.get(&second), Some(None));
-        assert_eq!(values.get(&first), None);
+        let key_hash = values.key_hash(&KeyIdentity { child: None, key: b"first" });
+        let shard = values.shard_by_hash(key_hash).unwrap();
+        let first = EntryKey {
+            scope: Scope::Block(&block),
+            target: KeyIdentity { child: None, key: b"first" },
+        };
+        let second = EntryKey {
+            scope: Scope::Block(&block),
+            target: KeyIdentity { child: Some(b"first"), key: b"" },
+        };
+        let hash = core::hash::BuildHasher::hash_one(&values.select, (&block, key_hash));
+        {
+            let mut entries = shard.lock();
+            entries.put(
+                hash,
+                &first,
+                Some(&StorageBytes::inline(b"one")),
+                ReplaceMode::KeepExisting,
+            );
+            let found = entries.entries.get_by_hash(hash, |_, entry| decode(entry).0 == first);
+            assert_eq!(decode(found.unwrap()).1, Some(StorageBytes::inline(&b"one"[..])));
+            assert!(
+                entries.entries.get_by_hash(hash, |_, entry| decode(entry).0 == second).is_none()
+            );
+            entries.put(hash, &second, None, ReplaceMode::Overwrite);
+            let found = entries.entries.get_by_hash(hash, |_, entry| decode(entry).0 == second);
+            assert_eq!(decode(found.unwrap()).1, None);
+            assert!(
+                entries.entries.get_by_hash(hash, |_, entry| decode(entry).0 == first).is_none()
+            );
+        }
+    }
+
+    /// Advancing the head keeps untouched keys cached across blocks, updates written/deleted keys
+    /// in place (including removing stale oversized overwrites), isolates non-head blocks, clears
+    /// on re-organisation, and serves `exists` and `value_hash` without allocating.
+    #[test]
+    fn head_cache_advances_updates_in_place_and_resets_on_reorg() {
+        let values = Values::new(4 << 20, crate::SeedableRandomState::fixed());
+        let (b1, b2, b3, fork_b2) = ([1; 32], [2; 32], [3; 32], [9; 32]);
+        let child = b"child-a";
+        values.retarget(Some(&b1));
+        values.insert(&b1, None, b"keep", Some(&StorageBytes::inline(b"v1")));
+        values.insert(&b1, None, b"update", Some(&StorageBytes::inline(b"old")));
+        values.insert(&b1, None, b"delete", Some(&StorageBytes::inline(b"gone")));
+        values.insert(&b1, None, b"oversize", Some(&StorageBytes::inline(b"small")));
+        values.insert(&b1, None, b"absent", None);
+        values.insert(&b1, Some(child), b"ck", Some(&StorageBytes::inline(b"cv1")));
+        values.insert(&fork_b2, None, b"keep", Some(&StorageBytes::inline(b"fork-v")));
+
+        let (_, peak) = crate::tests::allocated(|| {
+            assert_eq!(values.exists(&b1, None, b"keep"), Some(true));
+            assert_eq!(values.exists(&b1, None, b"absent"), Some(false));
+            assert_eq!(
+                values.value_hash(&b1, None, b"keep"),
+                Some(Some((2, <BlakeTwo256 as sp_runtime::traits::Hash>::hash(b"v1"))))
+            );
+            assert_eq!(values.value_hash(&b1, None, b"absent"), Some(None));
+        });
+        assert_eq!(peak, 0, "exists and value_hash allocate nothing on cache hits");
+
+        let huge = vec![0xEE; 256 << 10];
+        let changes_b2 = crate::changes::Changes::new(
+            2,
+            sp_storage::StateVersion::V1,
+            vec![
+                (Vec::from(b"delete".as_slice()), None),
+                (Vec::from(b"oversize".as_slice()), Some(huge)),
+                (Vec::from(b"unseen".as_slice()), Some(vec![4; 8])),
+                (Vec::from(b"update".as_slice()), Some(vec![7; 40])),
+            ],
+            vec![(
+                Vec::from(child.as_slice()),
+                vec![(Vec::from(b"ck".as_slice()), Some(Vec::from(b"cv2".as_slice())))],
+            )],
+            Vec::new(),
+        )
+        .unwrap();
+        values.advance(&b1, &b2, &changes_b2);
+
+        assert_eq!(
+            values.get(&b2, None, b"keep"),
+            Some(Some(StorageBytes::inline(Vec::from(b"v1".as_slice()))))
+        );
+        assert_eq!(values.get(&b2, None, b"update"), Some(Some(StorageBytes::hashed(vec![7; 40]))));
+        assert_eq!(values.get(&b2, None, b"delete"), Some(None));
+        assert_eq!(
+            values.get(&b2, None, b"oversize"),
+            None,
+            "oversized overwrite evicts stale value"
+        );
+        assert_eq!(values.get(&b2, None, b"absent"), Some(None));
+        assert_eq!(
+            values.get(&b2, None, b"unseen"),
+            None,
+            "unread writes do not pollute head cache"
+        );
+        assert_eq!(
+            values.get(&b2, Some(child), b"ck"),
+            Some(Some(StorageBytes::inline(Vec::from(b"cv2".as_slice()))))
+        );
+        assert_eq!(
+            values.get(&b1, None, b"keep"),
+            None,
+            "old head cannot read advanced head entries"
+        );
+        assert_eq!(
+            values.get(&fork_b2, None, b"keep"),
+            Some(Some(StorageBytes::inline(Vec::from(b"fork-v".as_slice()))))
+        );
+
+        let changes_reorg = crate::changes::Changes::new(
+            3,
+            sp_storage::StateVersion::V1,
+            vec![(Vec::from(b"keep".as_slice()), Some(Vec::from(b"reorg".as_slice())))],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        values.advance(&fork_b2, &b3, &changes_reorg);
+        assert_eq!(
+            values.get(&b3, None, b"keep"),
+            None,
+            "reorg clears mismatched parent head entries"
+        );
+        assert_eq!(values.get(&b3, None, b"update"), None);
     }
 }

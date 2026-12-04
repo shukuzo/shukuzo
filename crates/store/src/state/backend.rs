@@ -246,21 +246,84 @@ impl FlatStorage {
         if let Some(result) = self.with_position(child, key, receive) {
             return result;
         }
+        let child_key = child.map(ChildInfo::storage_key);
         let values = &self.core().values;
-        let identity =
-            values.hashed(&crate::cache::Identity::new(at, child.map(ChildInfo::storage_key), key));
         // reason: a client's state exists only where its publication keeps its block, and its
         // lease keeps every removal from passing that block; a cached answer is the block's
         // immutable value.
-        if let Some(outcome) = values.get(&identity) {
+        if let Some(outcome) = values.get(at, child_key, key) {
             return receive(outcome.map(|StorageBytes { hashed, bytes: value }| StorageBytes {
                 hashed,
                 bytes: Cow::Owned(value),
             }));
         }
         source.resolve(child, key, &mut |outcome| {
-            values.insert(&identity, outcome.as_ref().map(StorageBytes::as_slice).as_ref());
+            values.insert(
+                at,
+                child_key,
+                key,
+                outcome.as_ref().map(StorageBytes::as_slice).as_ref(),
+            );
             receive(outcome)
+        })
+    }
+
+    /// Whether `key` holds a value in this state, answering cache hits without copying value bytes.
+    pub(crate) fn cached_exists(
+        &self,
+        child: Option<&ChildInfo>,
+        key: &[u8],
+    ) -> Result<bool, StoreError> {
+        counted_old_read();
+        let _read_guard =
+            self.reads.as_ref().map(substrate_prometheus_endpoint::Histogram::start_timer);
+        let Some(at) = self.hash() else { return Ok(false) };
+        if self.stepped(child, key).is_some() {
+            return Ok(true);
+        }
+        let child_key = child.map(ChildInfo::storage_key);
+        let values = &self.core().values;
+        if let Some(present) = values.exists(at, child_key, key) {
+            return Ok(present);
+        }
+        self.resolve(child, key, &mut |outcome| {
+            values.insert(
+                at,
+                child_key,
+                key,
+                outcome.as_ref().map(StorageBytes::as_slice).as_ref(),
+            );
+            Ok(outcome.is_some())
+        })
+    }
+
+    /// The Blake2-256 hash of `key`'s value in this state, answering cache hits without copying
+    /// value bytes.
+    pub(crate) fn cached_hash(
+        &self,
+        child: Option<&ChildInfo>,
+        key: &[u8],
+    ) -> Result<Option<H256>, StoreError> {
+        counted_old_read();
+        let _read_guard =
+            self.reads.as_ref().map(substrate_prometheus_endpoint::Histogram::start_timer);
+        let Some(at) = self.hash() else { return Ok(None) };
+        if let Some(StorageBytes { hashed: _, bytes }) = self.stepped(child, key) {
+            return Ok(Some(digest_value(child, &bytes)));
+        }
+        let child_key = child.map(ChildInfo::storage_key);
+        let values = &self.core().values;
+        if let Some(outcome) = values.value_hash(at, child_key, key) {
+            return Ok(record_cached_hash(child, outcome.as_ref()));
+        }
+        self.resolve(child, key, &mut |outcome| {
+            values.insert(
+                at,
+                child_key,
+                key,
+                outcome.as_ref().map(StorageBytes::as_slice).as_ref(),
+            );
+            Ok(outcome.map(|value| digest_value(child, value.bytes.as_ref())))
         })
     }
 
@@ -329,8 +392,7 @@ impl<S: FlatBacking> Backend<BlakeTwo256> for BlockTrie<S> {
         {
             return Ok(self.flat().held_merkle().and_then(|merkle| merkle_hash(merkle, key)));
         }
-        self.flat()
-            .with_storage(None, key, &mut |value| Ok(value.map(|value| hash_value(&value.bytes))))
+        self.flat().cached_hash(None, key)
     }
 
     fn closest_merkle_value(&self, key: &[u8]) -> Result<Option<MerkleValue<H256>>, StoreError> {
@@ -386,17 +448,15 @@ impl<S: FlatBacking> Backend<BlakeTwo256> for BlockTrie<S> {
         child_info: &ChildInfo,
         key: &[u8],
     ) -> Result<Option<H256>, StoreError> {
-        self.flat().with_storage(Some(child_info), key, &mut |value| {
-            Ok(value.map(|value| BlakeTwo256::hash(value.bytes.as_ref())))
-        })
+        self.flat().cached_hash(Some(child_info), key)
     }
 
     fn exists_storage(&self, key: &[u8]) -> Result<bool, StoreError> {
-        self.flat().with_storage(None, key, &mut |value| Ok(value.is_some()))
+        self.flat().cached_exists(None, key)
     }
 
     fn exists_child_storage(&self, child_info: &ChildInfo, key: &[u8]) -> Result<bool, StoreError> {
-        self.flat().with_storage(Some(child_info), key, &mut |value| Ok(value.is_some()))
+        self.flat().cached_exists(Some(child_info), key)
     }
 
     fn next_storage_key(&self, key: &[u8]) -> Result<Option<StorageKey>, StoreError> {
@@ -540,6 +600,18 @@ fn merkle_hash(merkle: &shukuzo_core::merkle::MerkleValues, key: &[u8]) -> Optio
 fn hash_value(value: &[u8]) -> H256 {
     counted_hash(value.len());
     BlakeTwo256::hash(value)
+}
+
+fn digest_value(child: Option<&ChildInfo>, value: &[u8]) -> H256 {
+    if child.is_none() { hash_value(value) } else { BlakeTwo256::hash(value) }
+}
+
+fn record_cached_hash(child: Option<&ChildInfo>, outcome: Option<&(usize, H256)>) -> Option<H256> {
+    let &(length, digest) = outcome?;
+    if child.is_none() {
+        counted_hash(length);
+    }
+    Some(digest)
 }
 
 impl<S: FlatBacking> AsTrieBackend<BlakeTwo256> for BlockTrie<S> {
@@ -1134,8 +1206,7 @@ pub(crate) mod tests {
                 "reads of {next:?} went back to the reader"
             );
             let values = &flat.core().values;
-            let identity = values.hashed(&crate::cache::Identity::new(&block, None, &next));
-            assert_eq!(values.get(&identity), None, "{next:?} went through the cache");
+            assert_eq!(values.get(&block, None, &next), None, "{next:?} went through the cache");
             at = next;
         }
     }

@@ -981,8 +981,7 @@ impl Store {
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let _read_guard = self.metrics.as_ref().map(|metrics| metrics.head.start_timer());
         let values = &self.core.values;
-        let identity = values.hashed(&crate::cache::Identity::new(&hash.0, None, key));
-        if let Some(outcome) = values.get(&identity) {
+        if let Some(outcome) = values.get(&hash.0, None, key) {
             return Ok(outcome.map(|value| value.bytes));
         }
         let lease = self.core.lease(head);
@@ -991,7 +990,7 @@ impl Store {
             Some(number) => (number, Some(&published.published.merkle)),
             None => (self.kept_number(&published, hash, Some(head))?, None),
         };
-        self.read_flat_value(key, &identity, &published, number, merkle, lease)
+        self.read_flat_value(hash, key, &published, number, merkle, lease)
     }
 
     fn kept_number(
@@ -1030,17 +1029,16 @@ impl Store {
         };
         let _read_guard = reads.map(substrate_prometheus_endpoint::Histogram::start_timer);
         let values = &self.core.values;
-        let identity = values.hashed(&crate::cache::Identity::new(&hash.0, None, key));
-        if let Some(outcome) = values.get(&identity) {
+        if let Some(outcome) = values.get(&hash.0, None, key) {
             return Ok(outcome.map(|value| value.bytes));
         }
-        self.read_flat_value(key, &identity, published, number, merkle, lease)
+        self.read_flat_value(hash, key, published, number, merkle, lease)
     }
 
     fn read_flat_value(
         &self,
+        block: &H256,
         key: &[u8],
-        identity: &crate::cache::Hashed<'_>,
         published: &Arc<Committed>,
         number: u32,
         merkle: Option<&shukuzo_core::merkle::MerkleValues>,
@@ -1061,7 +1059,7 @@ impl Store {
             &mut shukuzo_core::memory::Charge::default(),
             &mut |outcome| {
                 let cached = outcome.as_ref().map(StorageBytes::as_slice);
-                self.core.values.insert(identity, cached.as_ref());
+                self.core.values.insert(&block.0, None, key, cached.as_ref());
                 Ok(outcome.map(|value| value.bytes.into_owned()))
             },
         )
@@ -1303,7 +1301,7 @@ impl Store {
             next.held = block.committed(&next.held);
         }
         let committed = self.core.commit(write, next, durability)?;
-        self.install_tree(update, committed);
+        self.install_tree(update, committed, None);
         if let Some(recording) = recording {
             recording.retire();
         }
@@ -3479,40 +3477,33 @@ pub(crate) mod tests {
         assert_eq!(store.boundary().unwrap(), Some(point + 1..=point + 1));
     }
 
-    fn value_shards(store: &Store, block: &[u8; 32]) -> Vec<usize> {
-        (0..64_u32)
-            .map(|key| {
-                let key = key.to_le_bytes();
-                store.core.values.shard_for(&crate::cache::Identity::new(block, None, &key))
-            })
-            .collect()
+    fn value_shards(store: &Store) -> Vec<usize> {
+        (0..64_u32).map(|key| store.core.values.shard_for(None, &key.to_le_bytes())).collect()
     }
 
     #[test]
     fn stores_reopened_with_the_same_state_choose_the_same_value_shards() {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
-        let block = chain.headers[0].hash().0;
         drop(chain.open(directory.path(), None));
         let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
-        let first = value_shards(&store, &block);
+        let first = value_shards(&store);
         drop(store);
         let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
-        assert_eq!(value_shards(&store, &block), first);
+        assert_eq!(value_shards(&store), first);
     }
 
     #[test]
     fn stores_opened_with_different_states_can_choose_different_shards() {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
-        let block = chain.headers[0].hash().0;
         drop(chain.open(directory.path(), None));
         let store = chain.reopen_seeded(directory.path(), crate::SeedableRandomState::fixed());
-        let first = value_shards(&store, &block);
+        let first = value_shards(&store);
         drop(store);
         let hasher = crate::SeedableRandomState::with_seed(7, foldhash::SharedSeed::global_fixed());
         let store = chain.reopen_seeded(directory.path(), hasher);
-        assert_ne!(value_shards(&store, &block), first);
+        assert_ne!(value_shards(&store), first);
     }
 
     #[test]

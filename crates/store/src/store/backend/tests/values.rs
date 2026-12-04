@@ -286,3 +286,142 @@ fn value_cache_keeps_outcomes_distinct() {
     );
     assert_eq!(VALUE_READS.get(), 0, "code's hash reads no value");
 }
+
+fn map_key(prefix: u8, tag: u8) -> Vec<u8> {
+    [[prefix; 32].as_slice(), &[tag]].concat()
+}
+
+fn close_through_segment(
+    store: &Store,
+    chain: &Signed,
+    start: &Header,
+    pending: Vec<Header>,
+) -> Header {
+    let mut headers = pending;
+    let mut tip = match headers.last() {
+        Some(header) => header.clone(),
+        None => start.clone(),
+    };
+    while tip.number % crate::store::SEGMENT_BLOCKS != crate::store::SEGMENT_BLOCKS - 1 {
+        tip = child(store, &tip, Vec::new(), Vec::new(), NewBlockState::Best);
+        headers.push(tip.clone());
+    }
+    let refs: Vec<&Header> = headers.iter().collect();
+    finalize(store, &refs, chain.justify(&tip), Vec::new()).unwrap();
+    let mut closed = None;
+    while let Some(range) = store.close().unwrap() {
+        closed = Some(range);
+    }
+    assert!(closed.expect("segment boundary closes").contains(&tip.number));
+    tip
+}
+
+fn assert_matches_model(
+    state: &BlockTrie<FlatStorage>,
+    child_info: &ChildInfo,
+    keys: &[Vec<u8>],
+    main_model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    child_model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+) {
+    for key in keys {
+        let expected = main_model.get(key).cloned();
+        assert_eq!(state.storage(key).unwrap(), expected, "main storage {key:?}");
+        assert_eq!(state.exists_storage(key).unwrap(), expected.is_some(), "main exists {key:?}");
+        assert_eq!(
+            state.storage_hash(key).unwrap(),
+            expected.as_deref().map(BlakeTwo256::hash),
+            "main hash {key:?}"
+        );
+        let child_expected = child_model.get(key).cloned();
+        assert_eq!(
+            state.child_storage(child_info, key).unwrap(),
+            child_expected,
+            "child storage {key:?}"
+        );
+        assert_eq!(
+            state.exists_child_storage(child_info, key).unwrap(),
+            child_expected.is_some(),
+            "child exists {key:?}"
+        );
+    }
+}
+
+fn apply_model(
+    model: &mut std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    writes: &[(Vec<u8>, Option<Vec<u8>>)],
+) {
+    for (key, value) in writes {
+        match value {
+            Some(bytes) => {
+                let _ = model.insert(key.clone(), bytes.clone());
+            }
+            None => {
+                let _ = model.remove(key);
+            }
+        }
+    }
+}
+
+/// The advancing head value cache keeps untouched entries warm across imported blocks, updates
+/// written and deleted keys in place, stays isolated from competing forks, and clears on
+/// re-organisation and revert with zero stale values against an independent model.
+#[test]
+fn head_value_cache_tracks_imports_forks_reorgs_reverts_and_closes() {
+    let child_name = Vec::from(b"head-child".as_slice());
+    let child_info = ChildInfo::new_default(&child_name);
+    let keys = [map_key(0x61, 1), map_key(0x61, 2), map_key(0x61, 3), map_key(0x61, 4)];
+    let (chain, directory) = (Signed::new(), shukuzo_test_utils::directory::scratch());
+    let store = chain.open(directory.path(), None);
+    let mut main_a = std::collections::BTreeMap::new();
+    let mut child_a = std::collections::BTreeMap::new();
+    let init_main = vec![(keys[0].clone(), Some(vec![1; 40])), (keys[1].clone(), Some(vec![2; 8]))];
+    let init_child = vec![(keys[0].clone(), Some(vec![9; 40]))];
+    apply_model(&mut main_a, &init_main);
+    apply_model(&mut child_a, &init_child);
+    let first = child(
+        &store,
+        &chain.headers[0],
+        init_main,
+        vec![(child_name.clone(), init_child)],
+        NewBlockState::Best,
+    );
+    let base = close_through_segment(&store, &chain, &chain.headers[0], vec![first.clone()]);
+    let pinned = opened(&store, &first);
+    let (base_main, base_child) = (main_a.clone(), child_a.clone());
+
+    assert_matches_model(&opened(&store, &base), &child_info, &keys, &main_a, &child_a);
+    let w1_main = vec![(keys[1].clone(), Some(vec![22; 40])), (keys[2].clone(), Some(vec![3; 8]))];
+    let w1_child = vec![(keys[0].clone(), Some(vec![10; 40]))];
+    apply_model(&mut main_a, &w1_main);
+    apply_model(&mut child_a, &w1_child);
+    let a1 =
+        child(&store, &base, w1_main, vec![(child_name.clone(), w1_child)], NewBlockState::Best);
+    VALUE_READS.set(0);
+    assert_matches_model(&opened(&store, &a1), &child_info, &keys, &main_a, &child_a);
+    assert_eq!(VALUE_READS.get(), 0, "advancing head answers all warmed keys without source reads");
+
+    let w2_main = vec![(keys[1].clone(), None)];
+    apply_model(&mut main_a, &w2_main);
+    let a2 = child(&store, &a1, w2_main, Vec::new(), NewBlockState::Best);
+    VALUE_READS.set(0);
+    assert_matches_model(&opened(&store, &a2), &child_info, &keys, &main_a, &child_a);
+    assert_eq!(VALUE_READS.get(), 0, "head deletion updates cached entry in place");
+
+    let (mut main_b, mut child_b) = (base_main.clone(), base_child.clone());
+    let wb1 = vec![(keys[0].clone(), Some(vec![77; 40])), (keys[3].clone(), Some(vec![88; 8]))];
+    apply_model(&mut main_b, &wb1);
+    let b1 = child(&store, &base, wb1, Vec::new(), NewBlockState::Normal);
+    assert_matches_model(&opened(&store, &b1), &child_info, &keys, &main_b, &child_b);
+    assert_matches_model(&opened(&store, &a2), &child_info, &keys, &main_a, &child_a);
+
+    let main_b1 = main_b.clone();
+    let wb2 = vec![(keys[0].clone(), None)];
+    let wb2_child = vec![(keys[0].clone(), None)];
+    apply_model(&mut main_b, &wb2);
+    apply_model(&mut child_b, &wb2_child);
+    let b2 = child(&store, &b1, wb2, vec![(child_name, wb2_child)], NewBlockState::Best);
+    assert_matches_model(&opened(&store, &b2), &child_info, &keys, &main_b, &child_b);
+    assert_eq!(store.revert(1, false).unwrap().0, 1);
+    assert_matches_model(&opened(&store, &b1), &child_info, &keys, &main_b1, &base_child);
+    assert_matches_model(&pinned, &child_info, &keys, &base_main, &base_child);
+}
