@@ -483,6 +483,7 @@ impl Map {
         };
         let mut cursor = Cursor { path: Vec::new(), leaf: None };
         let Some(root) = self.root(trie) else { return cursor };
+        reads::record(|counts| counts.held_seeks += 1);
         cursor.path.reserve_exact(MAX_LEVELS);
         let mut node = root.clone();
         let writes = loop {
@@ -533,6 +534,7 @@ impl Cursor {
     /// Moves to the next key. Past the last key it stays there.
     pub(crate) fn advance(&mut self) {
         if let Some((writes, at)) = self.leaf.take() {
+            reads::record(|counts| counts.held_steps += 1);
             self.enter(writes, at + 1);
         }
     }

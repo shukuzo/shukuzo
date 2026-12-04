@@ -9,8 +9,11 @@ pub(crate) mod versions;
 
 use core::cmp::Ordering;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
+use std::thread::ThreadId;
 
+use crossbeam_utils::atomic::AtomicCell;
 use hash_db::{EMPTY_PREFIX, HashDB as _, Prefix};
 use redb::TableDefinition;
 use shukuzo_core::error::report;
@@ -25,6 +28,7 @@ use sp_state_machine::{DefaultError, StorageKey, StorageValue, TrieBackend, Trie
 use sp_storage::{ChildInfo, StateVersion};
 use substrate_prometheus_endpoint::Histogram;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
+use thread_local::ThreadLocal;
 use trie_db::DBValue;
 
 use crate::chain::Chain;
@@ -700,7 +704,7 @@ pub struct FlatStorage {
     cache: Arc<SharedCache>,
     runtimes: Arc<runtime::Cache>,
     reads: Option<Histogram>,
-    cursor: parking_lot::Mutex<Option<ReadCursor>>,
+    cursor: ThreadLocal<CursorSlot>,
 }
 
 /// Reusable rows of one captured state. Each iterator owns its inputs independently of this
@@ -731,16 +735,97 @@ impl core::fmt::Debug for FlatStorage {
     }
 }
 
-struct ReadCursor {
-    child: Option<ChildInfo>,
-    rows: Rows,
-    /// The value of the key the cursor last returned, which the runtime reads next.
-    value: Option<StorageBytes<StorageValue>>,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CursorStatus {
+    #[default]
+    Empty,
+    Positioned,
+    Lent,
 }
 
-/// Whether `cursor` returned `key` last, in the trie of `child`.
-fn resumes(cursor: &ReadCursor, child: Option<&ChildInfo>, key: &[u8]) -> bool {
-    cursor.child.as_ref() == child && cursor.rows.last.as_deref() == Some(key)
+#[derive(Default)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the copy status belongs to one reader thread and keeps a nested step's position"
+)]
+struct CursorSlot {
+    cursor: AtomicCell<Option<Box<ReadCursor>>>,
+    status: core::cell::Cell<CursorStatus>,
+}
+
+const _: () = assert!(AtomicCell::<Option<Box<ReadCursor>>>::is_lock_free());
+
+impl CursorSlot {
+    fn withdraw(&self) -> Option<Box<ReadCursor>> {
+        self.status.set(CursorStatus::Empty);
+        self.cursor.take()
+    }
+
+    fn store(&self, cursor: Box<ReadCursor>) {
+        self.cursor.store(Some(cursor));
+        self.status.set(CursorStatus::Positioned);
+    }
+
+    fn lend(&self) -> Option<CursorLoan<'_>> {
+        if self.status.get() != CursorStatus::Positioned {
+            return None;
+        }
+        let cursor = self.cursor.take()?;
+        self.status.set(CursorStatus::Lent);
+        Some(CursorLoan { slot: self, cursor: Some(cursor) })
+    }
+}
+
+#[clippy::has_significant_drop]
+struct CursorLoan<'slot> {
+    slot: &'slot CursorSlot,
+    cursor: Option<Box<ReadCursor>>,
+}
+
+impl Drop for CursorLoan<'_> {
+    fn drop(&mut self) {
+        if self.slot.status.get() == CursorStatus::Lent
+            && let Some(cursor) = self.cursor.take()
+        {
+            self.slot.store(cursor);
+        }
+    }
+}
+
+struct ReadCursor {
+    owner: ThreadId,
+    child: Option<ChildInfo>,
+    rows: kept::HistoryRows<crate::file::raw::Row>,
+    position: Option<kept::PositionedRow<StorageBytes<StorageValue>>>,
+}
+
+impl ReadCursor {
+    fn at(
+        &self,
+        child: Option<&ChildInfo>,
+        key: &[u8],
+    ) -> Option<&kept::PositionedRow<StorageBytes<StorageValue>>> {
+        let row = self.position.as_ref()?;
+        if self.child.as_ref() == child
+            && self.rows.position_key(row) == key
+            && std::thread::current().id() == self.owner
+        {
+            Some(row)
+        } else {
+            None
+        }
+    }
+
+    fn advance(
+        &mut self,
+        listed: impl FnOnce() -> Result<MerkleValues, StoreError>,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(kept::PositionedRow::Ready { key: _, value }) = self.position.take() {
+            self.rows.recycle(value.bytes);
+        }
+        self.position = self.rows.next_position_with(listed).transpose()?;
+        Ok(self.position.as_ref().map(|row| Vec::from(self.rows.position_key(row))))
+    }
 }
 
 /// The fixed lineage over the captured finalized base, shared by this State and its cursors.
@@ -1038,7 +1123,7 @@ impl BlockTrie<FlatStorage> {
     /// Consumes this State into a reusable row source without acquiring another publication.
     pub fn into_row_source(self) -> RowSource {
         let mut state = self.trie.into_storage();
-        *state.cursor.get_mut() = None;
+        state.cursor.clear();
         RowSource { state }
     }
 
@@ -1119,7 +1204,7 @@ impl BlockTrie<FlatStorage> {
             cache,
             runtimes,
             reads,
-            cursor: parking_lot::Mutex::new(None),
+            cursor: ThreadLocal::new(),
         }))
     }
 
@@ -1168,7 +1253,7 @@ impl BlockTrie<FlatStorage> {
     fn extended(self, blocks: &[&Materialized], branch: Arc<Branch>) -> Result<Self, StoreError> {
         let Some(top) = blocks.last() else { return Ok(self) };
         let mut flat = self.trie.into_storage();
-        *flat.cursor.get_mut() = None;
+        flat.cursor.clear();
         let prior = flat.unfinalized.take();
         let mut runs = match &prior {
             Some(applied) => Vec::from(&*applied.source.blocks),
@@ -1589,82 +1674,59 @@ impl FlatStorage {
         })
     }
 
-    /// The value of `key` when the key cursor last returned it, moved out for the one read that
-    /// follows a step.
-    pub(crate) fn stepped(
+    /// Borrows the current row where the same reader asks for the key it reached.
+    pub(crate) fn with_position<T>(
         &self,
         child: Option<&ChildInfo>,
         key: &[u8],
-    ) -> Option<StorageBytes<StorageValue>> {
-        self.cursor
-            .lock()
-            .as_mut()
-            .filter(|cursor| {
-                cursor.child.as_ref() == child && cursor.rows.last.as_deref() == Some(key)
-            })?
-            .value
-            .take()
+        receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+    ) -> Option<Result<T, StoreError>> {
+        let loan = self.cursor.get()?.lend()?;
+        let cursor = loan.cursor.as_ref()?;
+        let value = match cursor.at(child, key)? {
+            kept::PositionedRow::Held(place) => cursor.rows.held_value(*place),
+            kept::PositionedRow::Flat => cursor.rows.flat_value(),
+            kept::PositionedRow::File { key: _, value } => {
+                // reason: this cursor reads pairs, whose positions all have values.
+                value.as_ref().expect("a pair position has a value").value()
+            }
+            kept::PositionedRow::Ready { key: _, value } => value.as_slice(),
+        };
+        let StorageBytes { hashed, bytes } = value;
+        Some(receive(Some(StorageBytes { hashed, bytes: Cow::Borrowed(bytes) })))
     }
 
-    /// Continues the state's key cursor within its entry before opening later entries. The
-    /// runtime reads the value of the key it iterated to, so the step reads the pair and the
-    /// cursor keeps the value for that read.
     fn next_key(
         &self,
         child: Option<&ChildInfo>,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let resumed = {
-            let mut slot = self.cursor.lock();
-            if let Some(cursor) = slot.as_mut().filter(|cursor| resumes(cursor, child, key)) {
-                if let Some(value) = cursor.value.take() {
-                    cursor.rows.recycle(value.bytes);
-                }
-                match cursor.rows.next() {
-                    Some(Ok((found, value))) => {
-                        cursor.value = Some(value);
-                        return Ok(Some(found));
-                    }
-                    Some(Err(error)) => {
-                        *slot = None;
-                        return Err(error);
-                    }
-                    None => {}
-                }
+        let listed = || Ok(self.held()?.clone());
+        let slot = self.cursor.get_or_default();
+        if let Some(mut cursor) = slot.withdraw().filter(|cursor| cursor.at(child, key).is_some()) {
+            let next = cursor.advance(listed)?;
+            if next.is_some() {
+                slot.store(cursor);
             }
-            slot.take().filter(|cursor| resumes(cursor, child, key))
-        };
-        let (mut cursor, mut end) = match resumed {
-            Some(mut cursor) => {
-                let end = core::mem::replace(&mut cursor.rows.end, Bound::Unbounded);
-                (cursor, end)
-            }
-            None => {
-                let end = match (
-                    child,
-                    kept::entry_from_bounds(&(Bound::Excluded(key), Bound::Unbounded)),
-                ) {
-                    (None, Some(entry)) => match kept::entry_end(&entry) {
-                        Some(end) => Bound::Excluded(end),
-                        None => Bound::Unbounded,
-                    },
-                    _ => Bound::Unbounded,
-                };
-                let rows = self
-                    .owned_rows(child, &(Bound::Excluded(key), end.as_ref().map(Vec::as_slice)))?;
-                (ReadCursor { child: child.cloned(), rows, value: None }, end)
-            }
-        };
-        loop {
-            if let Some((found, value)) = cursor.rows.next().transpose()? {
-                cursor.value = Some(value);
-                *self.cursor.lock() = Some(cursor);
-                return Ok(Some(found));
-            }
-            let Bound::Excluded(next) = end else { return Ok(None) };
-            cursor.rows = self.owned_rows(child, &(Bound::Included(&next), Bound::Unbounded))?;
-            end = Bound::Unbounded;
+            return Ok(next);
         }
+        let bounds = (Bound::Excluded(key), Bound::Unbounded);
+        let entries = match (child, Entry::of(key)) {
+            (None, Key::Prefix(prefix)) => kept::Entries::First(prefix),
+            _ => entries(child, &bounds, listed)?,
+        };
+        let rows = self.history_rows(entries, &bounds, self.branch())?;
+        let mut cursor = ReadCursor {
+            owner: std::thread::current().id(),
+            child: child.cloned(),
+            rows,
+            position: None,
+        };
+        let next = cursor.advance(listed)?;
+        if next.is_some() {
+            slot.store(Box::new(cursor));
+        }
+        Ok(next)
     }
 
     /// The rows of the main trie or of `child` within `bounds`, read through this State's
@@ -1685,29 +1747,41 @@ impl FlatStorage {
         bounds: &(Bound<&[u8]>, Bound<&[u8]>),
         branch: &Arc<Branch>,
     ) -> Result<Rows, StoreError> {
-        let genesis = self.chain.genesis_hash();
+        let current = self.pair_rows(child, bounds, branch)?;
+        let ended = inverted(&bounds.0, &bounds.1);
+        Ok(Rows { current: Some(Current::Pairs { rows: current, next: None }), last: None, ended })
+    }
+
+    fn pair_rows(
+        &self,
+        child: Option<&ChildInfo>,
+        bounds: &(Bound<&[u8]>, Bound<&[u8]>),
+        branch: &Arc<Branch>,
+    ) -> Result<kept::HistoryRows<crate::file::raw::Row>, StoreError> {
         let entries = entries(child, bounds, || Ok(self.held()?.clone()))?;
-        if matches!(entries, kept::Entries::Single(_)) && self.merkle.get().is_none() {
+        self.history_rows(entries, bounds, branch)
+    }
+
+    fn history_rows(
+        &self,
+        entries: kept::Entries,
+        bounds: &(Bound<&[u8]>, Bound<&[u8]>),
+        branch: &Arc<Branch>,
+    ) -> Result<kept::HistoryRows<crate::file::raw::Row>, StoreError> {
+        let genesis = self.chain.genesis_hash();
+        if matches!(entries, kept::Entries::Single(_) | kept::Entries::First(_))
+            && self.merkle.get().is_none()
+        {
             let _ = self.position()?;
         }
         let layers = self.layers(branch);
-        let current =
-            kept::HistoryRows::of(&self.publication, &genesis, layers, entries, None, bounds)?;
-        let end = bounds.1.map(Vec::from);
-        let ended = inverted(&bounds.0, &bounds.1);
-        Ok(Rows {
-            current: Some(Current::Pairs { rows: current, next: None }),
-            end,
-            last: None,
-            ended,
-        })
+        kept::HistoryRows::of(&self.publication, &genesis, layers, entries, None, bounds)
     }
 }
 
 /// A state's rows, with one position shared by key and pair iteration.
 pub struct Rows {
     current: Option<Current>,
-    end: Bound<Vec<u8>>,
     /// The last key handed out, after which a change of read mode resumes.
     last: Option<Vec<u8>>,
     ended: bool,
@@ -1811,13 +1885,6 @@ impl Rows {
                 last.extend_from_slice(key);
             }
             None => self.last = Some(Vec::from(key)),
-        }
-    }
-
-    /// Gives back a value a step handed out and its reader did not keep, for the next step.
-    pub(crate) fn recycle(&mut self, value: Vec<u8>) {
-        if let Some(Current::Pairs { rows, next: _ }) = &mut self.current {
-            rows.recycle(value);
         }
     }
 

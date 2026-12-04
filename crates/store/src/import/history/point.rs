@@ -87,6 +87,8 @@ pub struct Rows<'borrow, R: StorageRow> {
     /// The publication this cursor reads for its whole life and the held part it reads over the
     /// block's files; otherwise each batch reads the block through the current publication.
     layers: Option<(Arc<crate::state::kept::Publication>, Arc<Branch>)>,
+    /// A main-trie walk a caller continues across entries.
+    held_cursor: Option<Cursor>,
     /// A test's signal that the first read captured its tables.
     captured: [Option<std::sync::mpsc::SyncSender<()>>; capture_signals()],
     /// The sources the last batch merged, each at its saved head, which the next batch resumes
@@ -129,8 +131,7 @@ type FlatRows = Either<
     redb::Range<'static, (&'static [u8], &'static [u8]), crate::state::flat::Row<'static>>,
 >;
 
-/// A flat row the merge holds as a source's head: its key's and its row's guards, whose value is
-/// copied only if the key wins.
+/// A flat row's key and value guards, for either trie namespace.
 type FlatHead = Either<
     (
         redb::AccessGuard<'static, &'static [u8]>,
@@ -156,6 +157,21 @@ fn flat_value(row: &FlatHead) -> crate::state::flat::Row<'_> {
     }
 }
 
+/// A present flat row at the merge's selected position.
+pub(crate) struct FlatPosition(FlatHead);
+
+impl FlatPosition {
+    /// The exact storage key, without the child trie's name.
+    pub(crate) fn key(&self) -> &[u8] {
+        flat_key(&self.0)
+    }
+
+    /// Borrows the value and hash bit from the selected row's guard.
+    pub(crate) fn value(&self) -> StorageBytes<&[u8]> {
+        flat_value(&self.0).value.expect("a selected flat row is present")
+    }
+}
+
 /// One source of a batch's merge and whether it has ended.
 pub(crate) struct Input<'file> {
     source: Source<'file>,
@@ -169,14 +185,11 @@ impl fmt::Debug for Input<'_> {
     }
 }
 
-/// A batch's row as the merge handed it: built in the batch, or a Keys source's winning run,
-/// whose value [`Rows::value`] reads through its source when its key is handed out.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a batch hands out a walked run in place, and a boxed run would allocate once per key"
-)]
+/// A batch's selected row, a place in a held branch, a flat guard or a winning file run.
 pub(crate) enum Handed<R> {
     Row(R),
+    Flat { row: FlatPosition, bytes: usize },
+    Held { place: Place, bytes: usize },
     Walked { source: usize, run: file::raw::paged::Walked },
 }
 
@@ -281,6 +294,7 @@ impl<R: StorageRow> Rows<'static, R> {
             reads: Vec::new(),
             seen: None,
             layers: None,
+            held_cursor: None,
             captured: [const { None }; capture_signals()],
             merge: None,
             hold,
@@ -353,36 +367,31 @@ impl<R: StorageRow> Rows<'_, R> {
         Ok(())
     }
 
-    /// The value of the run a batch handed as [`Handed::Walked`], read now through the source
-    /// that walked it, which the kept merge holds until the next batch, into the merge's spare
-    /// buffer: whether it is hashed and its bytes, `None` for a deletion.
+    /// Continues an already positioned held walk over this entry.
+    pub(crate) fn continue_held(&mut self, cursor: Option<Cursor>) {
+        self.held_cursor = cursor;
+    }
+
+    /// The held walk, still positioned at the first write of its following entry.
+    pub(crate) fn take_held(&mut self) -> Option<Cursor> {
+        self.held_cursor.take()
+    }
+
+    /// Lends the winning run's value through the source that walked it. A long or array value
+    /// reuses the merge's spare buffer where one is available.
     pub(crate) fn value(
         &mut self,
         source: usize,
         walked: &file::raw::paged::Walked,
-    ) -> Result<Option<StorageBytes<Vec<u8>>>, StoreError> {
+    ) -> Result<Option<file::raw::paged::WalkedValue>, StoreError> {
         // reason: a batch hands walked runs only from a kept merge, which the next batch takes.
         let merge = self.merge.as_mut().expect("the handed batch's merge");
         let input = merge.inputs.get_mut(source).expect("a handed run's source is in the merge");
         let Source::Keys(keys) = &mut input.source else {
             unreachable!("a walked run's source walks Keys")
         };
-        // reason: a handed run chose a version; its stored value is its native payload past the
-        // tag and length.
-        let (_, payload) = walked.chosen().expect("a handed run's version");
-        let mut value = mem::take(&mut merge.spare);
-        value.clear();
-        let Ok(()) = value.try_reserve_exact(payload.saturating_sub(5)) else {
-            return Err(StoreError::OutOfMemory);
-        };
         valued();
-        match keys.pages.walked_value(walked, &mut value)? {
-            Some(hashed) => Ok(Some(StorageBytes { hashed, bytes: value })),
-            None => {
-                merge.spare = value;
-                Ok(None)
-            }
-        }
+        keys.pages.walked_position(walked, &mut merge.spare)
     }
 
     /// Gives back a value this cursor handed out and its reader did not keep, for the next.
@@ -424,14 +433,9 @@ impl<R: StorageRow> Rows<'_, R> {
     }
 
     /// Moves the cursor past the last key a batch returned and doubles the next batch's rows.
-    fn resume_after<T: handout::Handout<R>>(
-        &mut self,
-        result: &Result<Option<Vec<T>>, StoreError>,
-    ) {
-        if let Ok(Some(output)) = result
-            && let Some(last) = output.last()
-        {
-            self.from = Bound::Excluded(Vec::from(last.key()));
+    fn resume_after(&mut self, next: Option<Vec<u8>>) {
+        if let Some(key) = next {
+            self.from = Bound::Excluded(key);
             self.rows = self.rows.saturating_mul(2).min(self.limit.rows);
         }
     }
@@ -471,16 +475,17 @@ impl<R: StorageRow> Rows<'_, R> {
                         batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit)
                     },
                 )?;
-                (Vec::new(), boundary, Some(opened))
+                (Vec::new(), boundary, Some(Opened { held: self.held_cursor.take(), ..opened }))
             }
         };
         #[expect(clippy::disallowed_methods, reason = "an unbounded cursor has no kept lower key")]
         let from_bytes = bound_key(&self.from).map_or(0, <[u8]>::len);
         let mut handed = 0_usize;
+        let branch = held_part(self.layers.as_ref(), published, self.block);
         let frame = Frame {
             provenance: self.provenance,
             published,
-            branch: held_part(self.layers.as_ref(), published, self.block),
+            branch,
             entry: &self.entry,
             block: self.block,
             prefix: self.prefix.as_slice(),
@@ -497,13 +502,17 @@ impl<R: StorageRow> Rows<'_, R> {
         let result = fill::<R, T>(
             &frame,
             &mut inputs,
-            opened.as_ref(),
+            opened,
             &mut self.seen,
             limit,
             &mut |bytes| batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit),
             &mut handed,
         );
-        self.resume_after(&result);
+        let next = match &result {
+            Ok(Some(output)) => output.last().map(|last| Vec::from(last.key(branch))),
+            _ => None,
+        };
+        self.resume_after(next);
         measured(&mut inputs, &mut self.reads);
         // reason: only a State's cursor keeps its sources between batches: the State holds
         // the publication anyway, while a cursor that escapes its call (SQL) holds no
@@ -517,6 +526,8 @@ impl<R: StorageRow> Rows<'_, R> {
                 bytes: used - counters - handed,
                 spare,
             }));
+        } else if matches!(result, Ok(None)) && self.layers.is_some() {
+            self.held_cursor = inputs.into_iter().find_map(Input::into_held);
         }
         result
     }
@@ -577,6 +588,7 @@ struct Frame<'frame> {
 struct Opened<'catalogue> {
     snapshot: Option<Catalogued<'catalogue>>,
     flat: bool,
+    held: Option<Cursor>,
 }
 
 /// The boundary above which a batch's first read merges its sources, with the sources it opens;
@@ -619,7 +631,7 @@ fn open_view<'published>(
         (sources.boundary(), sources.snapshot())
     };
     require_boundary(boundary, block)?;
-    Ok((boundary, Opened { snapshot, flat }))
+    Ok((boundary, Opened { snapshot, flat, held: None }))
 }
 
 /// A read of the recorded write walks from the seed kept before those writes. Later
@@ -651,7 +663,7 @@ fn version_base<'catalogue>(
 fn fill<'frame, R: StorageRow, T: handout::Handout<R>>(
     frame: &Frame<'frame>,
     inputs: &mut Vec<Input<'static>>,
-    opened: Option<&Opened<'frame>>,
+    opened: Option<Opened<'frame>>,
     seen: &mut Option<&mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send)>,
     limit: Limit,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
@@ -667,8 +679,9 @@ fn fill<'frame, R: StorageRow, T: handout::Handout<R>>(
     let Some(last) = output.last() else { return Ok(None) };
     // reason: the cursor's bound replaces the last one; it is not the sources' carried
     // workspace, so a later batch does not count it again.
-    reserve(last.key().len())?;
-    *handed += last.key().len();
+    let bytes = last.key(frame.branch).len();
+    reserve(bytes)?;
+    *handed += bytes;
     merged(output.len());
     Ok(Some(output))
 }
@@ -724,7 +737,7 @@ fn drain<R: StorageRow, T: handout::Handout<R>>(
             break;
         }
         let stop = output.len() + 1 >= rows || bytes.saturating_add(length) >= limit;
-        let row = T::take(input, first, reserve)?;
+        let row = T::take(input, first, length, reserve)?;
         // reason: the row holds what its source walked, so it is admitted before that source
         // walks its next head beside it.
         let holds = 3 * size_of::<T>() + row.capacity(output.last());
@@ -748,7 +761,7 @@ fn drain<R: StorageRow, T: handout::Handout<R>>(
         // holds a later key, so no other source holds this one.
         while let Some(&older) = heap.first()
             && older != first
-            && heap_head(inputs, older).0 == row.key()
+            && heap_head(inputs, older).0 == row.key(frame.branch)
         {
             inputs.get_mut(older).expect("a heap entry indexes an input").release();
             if stop {
@@ -793,11 +806,11 @@ pub(crate) fn batch<T, Counted: Default + PartialEq>(
 fn open_sources<'frame>(
     frame: &Frame<'frame>,
     inputs: &mut Vec<Input<'static>>,
-    opened: Option<&Opened<'frame>>,
+    opened: Option<Opened<'frame>>,
     seen: &mut Option<&mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send)>,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    let Some(&Opened { snapshot, flat }) = opened else { return Ok(()) };
+    let Some(Opened { snapshot, flat, held }) = opened else { return Ok(()) };
     let from_bytes = frame.from_bytes;
     if flat {
         inputs.push(Input {
@@ -813,7 +826,7 @@ fn open_sources<'frame>(
         });
     }
     open_files(frame, inputs, snapshot, from_bytes, seen, reserve)?;
-    open_held(frame, inputs, reserve)?;
+    open_held(frame, inputs, held, reserve)?;
     open_indexed(frame, inputs, from_bytes, reserve)
 }
 
@@ -907,6 +920,7 @@ fn open_files<'frame>(
 fn open_held(
     frame: &Frame<'_>,
     inputs: &mut Vec<Input<'static>>,
+    cursor: Option<Cursor>,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let (child, _) = storage(frame.entry, &[]);
@@ -914,15 +928,24 @@ fn open_held(
     if !frame.branch.wrote(trie) {
         return Ok(());
     }
-    reserve(3 * size_of::<Input<'static>>() + Cursor::BYTES)?;
-    let from = match frame.from {
-        Bound::Unbounded => Bound::Included(frame.prefix),
-        bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound.as_ref().map(Vec::as_slice),
+    reserve(3 * size_of::<Input<'static>>())?;
+    let cursor = match cursor {
+        Some(cursor) => cursor,
+        None => {
+            reserve(Cursor::BYTES)?;
+            let from = match frame.from {
+                Bound::Unbounded => Bound::Included(frame.prefix),
+                bound @ (Bound::Included(_) | Bound::Excluded(_)) => {
+                    bound.as_ref().map(Vec::as_slice)
+                }
+            };
+            frame.branch.cursor(trie, &from)
+        }
     };
     inputs.push(Input {
         source: Source::Held(Held {
             branch: Arc::clone(frame.branch),
-            cursor: frame.branch.cursor(trie, &from),
+            cursor,
             stands: false,
             capacity: 0,
         }),
@@ -1400,21 +1423,29 @@ impl Flat {
         &mut self,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<R, StoreError> {
-        // reason: the merge takes only a source that has a head.
-        let (row, written, _) = self.head.take().expect("a merge source holds a row");
+        let (row, written, required) = self.take_head(reserve)?;
         let key = flat_key(&row);
         // reason: a flat head is a present row, so a key projection decodes no value.
-        let stored = if R::VALUES { flat_value(&row).value } else { Some(StorageBytes::default()) };
-        let value = stored;
-        let required = key
-            .len()
-            .checked_mul(3)
-            .and_then(|bytes| bytes.checked_add(R::payload_bytes(value)))
-            .ok_or(StoreError::SizeOverflow)?;
-        grow(&mut self.capacity, required, reserve)?;
+        let value = if R::VALUES { flat_value(&row).value } else { Some(StorageBytes::default()) };
         valued();
         R::storage(key, written, value, required)
     }
+
+    /// Admits the row's storage projection before handing its guards to the cursor.
+    fn take_head(
+        &mut self,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<(FlatHead, u32, usize), StoreError> {
+        let (row, written, bytes) = self.head.take().expect("a merge source holds a row");
+        let required = projection_bytes(flat_key(&row).len(), bytes)?;
+        grow(&mut self.capacity, required, reserve)?;
+        Ok((row, written, required))
+    }
+}
+
+/// The key at each side of the conversion and the selected row's own key and payload.
+fn projection_bytes(key: usize, row: usize) -> Result<usize, StoreError> {
+    key.checked_mul(2).and_then(|bytes| bytes.checked_add(row)).ok_or(StoreError::SizeOverflow)
 }
 
 impl Held {
@@ -1460,6 +1491,19 @@ impl Held {
             self.stands = false;
             self.cursor.advance();
         }
+    }
+
+    /// Admits the row's storage projection before handing its place to the cursor.
+    fn take_place(
+        &mut self,
+        bytes: usize,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<Place, StoreError> {
+        let (key, place) = self.served().expect("a merge source holds a row");
+        let required = projection_bytes(key.len(), bytes)?;
+        grow(&mut self.capacity, required, reserve)?;
+        self.release();
+        Ok(place)
     }
 
     fn take<R: StorageRow>(
@@ -1603,6 +1647,14 @@ impl Indexed {
 }
 
 impl Input<'_> {
+    /// Gives the next entry the held walk.
+    fn into_held(self) -> Option<Cursor> {
+        match self.source {
+            Source::Held(held) => Some(held.cursor),
+            Source::Flat(_) | Source::Keys(_) | Source::Fenced(_) | Source::Indexed(_) => None,
+        }
+    }
+
     /// Advances through the captured source, observing cancellation between pages and keys.
     fn advance<R: StorageRow>(
         &mut self,
@@ -2933,6 +2985,7 @@ pub(crate) fn read(
         reads: Vec::new(),
         seen: Some(seen),
         layers: Some((publication, branch)),
+        held_cursor: None,
         captured: [const { None }; capture_signals()],
         merge: None,
         hold,

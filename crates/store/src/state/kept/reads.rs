@@ -4,6 +4,8 @@
 pub(crate) struct Counts {
     pub held_probes: usize,
     pub held_answers: usize,
+    pub held_seeks: usize,
+    pub held_steps: usize,
     /// Direct segment positions used, also included in `changes_answers`.
     pub positioned: usize,
     pub changes_answers: usize,

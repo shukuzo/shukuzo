@@ -971,3 +971,56 @@ fn narrow_history_releases_unselected_payloads_and_writer_capacity() {
     assert_eq!(after_history, after_drain);
     assert_eq!(after_cursor, [false; 5]);
 }
+
+/// The accepted depth does not add held searches, even across different main entries.
+#[test]
+fn held_read_work_does_not_scale_with_branch_depth() {
+    let keys = [Vec::from(b"q"), Vec::from([0x72; 33]), Vec::from([0x73; 33]), Vec::from(b"z")];
+    let chain = Signed::bootstrapped(vec![(None, vec![(keys[1].clone(), Some(vec![7]))])]);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let mut header = chain.headers[0].clone();
+    for depth in 1..=512_u32 {
+        let stored = depth.to_le_bytes();
+        let writes = vec![
+            (keys[0].clone(), Some(Vec::from(stored))),
+            (keys[1].clone(), None),
+            (keys[2].clone(), Some(Vec::from(stored))),
+        ];
+        header = child(&store, &header, writes, NewBlockState::Best);
+        if [1, 32, 128, 512].contains(&depth) {
+            let state = opened(&store, &header);
+            check_held_read_work(&state, &keys, &stored);
+        }
+    }
+}
+
+/// Reads after the point and successor cursors take the same three held writes.
+fn check_held_read_work(state: &BlockTrie<FlatStorage>, keys: &[Vec<u8>; 4], stored: &[u8]) {
+    use crate::state::backend::ValueSource as _;
+    use crate::state::kept::reads::tests::measure;
+
+    let (values, probes) = measure(|| {
+        keys.each_ref().map(|key| {
+            state
+                .flat()
+                .resolve(None, key, &mut |value| Ok(value.map(|value| value.bytes.into_owned())))
+                .unwrap()
+        })
+    });
+    let answer = Some(Vec::from(stored));
+    assert_eq!(values, [answer.clone(), None, answer, None]);
+    assert_eq!(probes.held_probes, 4);
+    assert_eq!(probes.held_answers, 3);
+
+    let (walk, steps) = measure(|| {
+        let first = state.next_storage_key(b"p").unwrap().unwrap();
+        let second = state.next_storage_key(&first).unwrap().unwrap();
+        assert!(state.next_storage_key(&second).unwrap().is_none());
+        [first, second]
+    });
+    assert_eq!(walk, [keys[0].clone(), keys[2].clone()]);
+    assert_eq!(steps.held_seeks, 1);
+    assert_eq!(steps.held_steps, 3);
+    assert_eq!(steps.held_probes, 0);
+}

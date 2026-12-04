@@ -1,7 +1,8 @@
 use crate::StoreError;
 use crate::file::Row;
 use crate::file::raw::{KeyRow, RowFacts, StorageRow};
-use crate::import::history::point::{Handed, Input, Source};
+use crate::import::history::point::{FlatPosition, Handed, Input, Source};
+use crate::state::held::Branch;
 
 /// What a batch holds per key it returns.
 pub(crate) trait Handout<R: StorageRow>: Sized {
@@ -9,10 +10,11 @@ pub(crate) trait Handout<R: StorageRow>: Sized {
     fn take<F: FnMut(usize) -> Result<(), StoreError>>(
         input: &mut Input<'_>,
         index: usize,
+        bytes: usize,
         reserve: &mut F,
     ) -> Result<Self, StoreError>;
     /// The key the batch groups it under.
-    fn key(&self) -> &[u8];
+    fn key<'key>(&'key self, _: &'key Branch) -> &'key [u8];
     /// The bytes the batch's byte limit counts.
     fn bytes(&self) -> usize;
     /// The bytes it holds beyond itself, those it shares with `previous` counted there.
@@ -23,11 +25,12 @@ impl Handout<Self> for Row {
     fn take<F: FnMut(usize) -> Result<(), StoreError>>(
         input: &mut Input<'_>,
         _: usize,
+        _: usize,
         reserve: &mut F,
     ) -> Result<Self, StoreError> {
         input.take(reserve)
     }
-    fn key(&self) -> &[u8] {
+    fn key<'key>(&'key self, _: &'key Branch) -> &'key [u8] {
         RowFacts::key(self)
     }
     fn bytes(&self) -> usize {
@@ -42,11 +45,12 @@ impl Handout<Self> for KeyRow {
     fn take<F: FnMut(usize) -> Result<(), StoreError>>(
         input: &mut Input<'_>,
         _: usize,
+        _: usize,
         reserve: &mut F,
     ) -> Result<Self, StoreError> {
         input.take(reserve)
     }
-    fn key(&self) -> &[u8] {
+    fn key<'key>(&'key self, _: &'key Branch) -> &'key [u8] {
         RowFacts::key(self)
     }
     fn bytes(&self) -> usize {
@@ -61,27 +65,37 @@ impl<R: StorageRow> Handout<R> for Handed<R> {
     fn take<F: FnMut(usize) -> Result<(), StoreError>>(
         input: &mut Input<'_>,
         index: usize,
+        bytes: usize,
         reserve: &mut F,
     ) -> Result<Self, StoreError> {
-        // reason: only a Keys source's run reads its value when its key is handed out.
-        let Source::Keys(keys) = &mut input.source else {
-            return Ok(Self::Row(input.take(reserve)?));
-        };
-        // reason: the merge hands out only a source that has a head.
-        Ok(Self::Walked {
-            source: index,
-            run: keys.head.take().expect("a merge source holds a row"),
-        })
+        match &mut input.source {
+            Source::Flat(flat) => {
+                let (row, _, _) = flat.take_head(reserve)?;
+                Ok(Self::Flat { row: FlatPosition(row), bytes })
+            }
+            Source::Held(held) => {
+                let place = held.take_place(bytes, reserve)?;
+                Ok(Self::Held { place, bytes })
+            }
+            Source::Keys(keys) => Ok(Self::Walked {
+                source: index,
+                run: keys.head.take().expect("a merge source holds a row"),
+            }),
+            Source::Fenced(_) | Source::Indexed(_) => Ok(Self::Row(input.take(reserve)?)),
+        }
     }
-    fn key(&self) -> &[u8] {
+    fn key<'key>(&'key self, branch: &'key Branch) -> &'key [u8] {
         match self {
             Self::Row(row) => RowFacts::key(row),
+            Self::Flat { row, bytes: _ } => row.key(),
+            Self::Held { place, bytes: _ } => branch.changes(*place).storage_key(place.item()),
             Self::Walked { source: _, run } => run.key(),
         }
     }
     fn bytes(&self) -> usize {
         match self {
             Self::Row(row) => RowFacts::bytes(row),
+            Self::Flat { row: _, bytes } | Self::Held { place: _, bytes } => *bytes,
             // reason: a handed run chose a version.
             Self::Walked { source: _, run } => {
                 run.key().len() + run.chosen().expect("a head has a chosen version").1
@@ -91,9 +105,15 @@ impl<R: StorageRow> Handout<R> for Handed<R> {
     fn capacity(&self, previous: Option<&Self>) -> usize {
         match self {
             Self::Row(row) => RowFacts::capacity(row),
+            Self::Flat { row: _, bytes: _ } | Self::Held { place: _, bytes: _ } => 0,
             Self::Walked { source: _, run } => run.workspace(match previous {
                 Some(Self::Walked { source: _, run: earlier }) => Some(earlier),
-                Some(Self::Row(_)) | None => None,
+                Some(
+                    Self::Row(_)
+                    | Self::Flat { row: _, bytes: _ }
+                    | Self::Held { place: _, bytes: _ },
+                )
+                | None => None,
             }),
         }
     }

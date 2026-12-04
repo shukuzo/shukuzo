@@ -864,6 +864,24 @@ fn array_versions_read_their_page_once() {
     }
     assert_eq!(pages.reads.span_requests, before.span_requests);
     assert_eq!(pages.reads.requested_bytes, before.requested_bytes);
+    let walk = pages.walk_from(&Bound::Unbounded).unwrap().unwrap();
+    let mut spare = Vec::new();
+    for block in domain.blocks() {
+        let position = pages.walk(walk, block).unwrap();
+        assert!(matches!(
+            position.chosen,
+            Some((super::Version::Array { array: _, index: _ }, _, _))
+        ));
+        let value = pages.walked_position(&position, &mut spare).unwrap().unwrap();
+        let (_, expected) = latest_of(&model, b"array", block).unwrap();
+        assert_eq!(value.value(), expected.as_ref().unwrap().as_slice());
+        spare = value.into_value().bytes;
+    }
+    assert_eq!(pages.reads.span_requests, before.span_requests);
+    assert_eq!(
+        pages.reads.logical_decodes,
+        before.logical_decodes + u64::from(domain.last - domain.first + 1)
+    );
 }
 
 /// A run's short form counts its version count's Compact at its encoded width: at 64 versions
@@ -2871,4 +2889,108 @@ fn staged_index_page_index_has_the_same_bytes_and_stops_when_cancelled() {
     let (cancelled, bytes) = attempt(Some(&active));
     assert!(matches!(cancelled, Err(StoreError::QueryClosed)));
     assert!(!bytes.is_empty() && bytes.len() < staged_bytes.len());
+}
+
+/// A selected inline value lends the original page until the position is dropped.
+#[test]
+fn positioned_inline_value_shares_the_walked_page() {
+    let source = [
+        storage(b"a", 1, Some(StorageBytes::hashed(b"first")), BUDGET).unwrap(),
+        storage(b"b", 1, Some(StorageBytes::inline(b"")), BUDGET).unwrap(),
+        storage(b"c", 1, None, BUDGET).unwrap(),
+    ];
+    let (file, descriptor, _) = written(&source, Domain { first: 1, last: 1 });
+    let mut pages = open(&file, &descriptor);
+    let at = pages.walk_from(&Bound::Unbounded).unwrap().unwrap();
+    let walked = pages.walk(at, 1).unwrap();
+    let super::Held::Page { page, range: _ } = &walked.loaded.held else {
+        panic!("the first run is on a Runs page");
+    };
+    let weak = Arc::downgrade(page);
+    let before = pages.reads.clone();
+    let mut spare = Vec::new();
+    let (position, bytes) = crate::tests::allocated_bytes(|| {
+        pages.walked_position(&walked, &mut spare).unwrap().unwrap()
+    });
+    assert_eq!(bytes, 0);
+    let super::Held::Page { page: positioned, range: _ } = &position.bytes else {
+        panic!("the value is shared");
+    };
+    assert!(Arc::ptr_eq(page, positioned));
+    assert_eq!(pages.reads.unit_decodes, before.unit_decodes);
+    assert_eq!(pages.reads.logical_decodes, before.logical_decodes + 1);
+    let next = walked.next().unwrap();
+    let key = walked.into_key();
+
+    let empty = pages.walk(next, 1).unwrap();
+    let empty_value = pages.walked_position(&empty, &mut spare).unwrap().unwrap();
+    assert_eq!(empty_value.value(), StorageBytes::inline(b"".as_slice()));
+    let deleted = pages.walk(empty.next().unwrap(), 1).unwrap();
+    assert!(pages.walked_position(&deleted, &mut spare).unwrap().is_none());
+    drop((empty, empty_value, deleted, pages));
+
+    assert!(weak.strong_count() > 0);
+    let ((first, again), bytes) = crate::tests::allocated_bytes(|| {
+        assert_eq!(key.key(), b"a");
+        let first = position.value();
+        assert_eq!(first, StorageBytes::hashed(b"first".as_slice()));
+        (first.bytes.as_ptr(), position.value().bytes.as_ptr())
+    });
+    assert_eq!(first, again);
+    assert_eq!(bytes, 0);
+    drop((key, position));
+    assert_eq!(weak.strong_count(), 0);
+}
+
+/// The positioned fallback preserves append semantics, accounting and the owned long value.
+#[test]
+fn positioned_multi_page_value_matches_the_appending_read() {
+    let data = Random(19).bytes(3 * PAGE + 17);
+    let row = storage(b"a", 1, Some(StorageBytes::hashed(&data)), BUDGET).unwrap();
+    let (file, descriptor, _) = written(&[row], Domain { first: 1, last: 1 });
+    let select = |pages: &mut Pages<'_>| {
+        let at = pages.walk_from(&Bound::Unbounded).unwrap().unwrap();
+        pages.walk(at, 1).unwrap()
+    };
+    let mut positioned = open(&file, &descriptor);
+    let mut appending = open(&file, &descriptor);
+    let left = select(&mut positioned);
+    let right = select(&mut appending);
+    let mut spare = Vec::with_capacity(data.len());
+    let spare_ptr = spare.as_ptr();
+    let value = positioned.walked_position(&left, &mut spare).unwrap().unwrap();
+    assert_eq!(value.value(), StorageBytes::hashed(data.as_slice()));
+    assert_eq!(value.value().bytes.as_ptr(), spare_ptr);
+    let mut appended = Vec::from(b"before");
+    assert_eq!(appending.walked_value(&right, &mut appended).unwrap(), Some(true));
+    assert_eq!(&appended[..6], b"before");
+    assert_eq!(&appended[6..], value.value().bytes);
+    let counts = |pages: &Pages<'_>| {
+        let read = &pages.reads;
+        (read.span_requests, read.requested_bytes, read.unit_decodes, read.logical_decodes)
+    };
+    assert_eq!(counts(&positioned), counts(&appending));
+    let owned = value.into_value();
+    assert_eq!(owned.bytes.as_ptr(), spare_ptr);
+    assert_eq!(owned, StorageBytes::hashed(data));
+}
+
+/// A broken tag in the first page of a long value refuses before reading a later value page.
+#[test]
+fn positioned_multi_page_value_preserves_tag_failure_order() {
+    let domain = Domain { first: 1, last: 1 };
+    let data = Random(31).bytes(3 * PAGE + 17);
+    let row = storage(b"a", 1, Some(StorageBytes::inline(&data)), BUDGET).unwrap();
+    let (file, descriptor) = segment(&[row], domain);
+    let pages = open(&file, &descriptor);
+    let first_value =
+        (0..pages.index().len()).find(|&page| pages.index().part(page) == Part::Values).unwrap();
+    let (damaged, descriptor) = rewritten(&file, &descriptor, first_value, |page| page[0] = 3);
+    let mut pages = open(&damaged, &descriptor);
+    let at = pages.walk_from(&Bound::Unbounded).unwrap().unwrap();
+    let walked = pages.walk(at, 1).unwrap();
+    let before = pages.reads.clone();
+    assert!(refused(pages.walked_position(&walked, &mut Vec::new()), StoreError::InvalidTag));
+    assert_eq!(pages.reads.unit_decodes, before.unit_decodes + 1);
+    assert_eq!(pages.reads.logical_decodes, before.logical_decodes);
 }

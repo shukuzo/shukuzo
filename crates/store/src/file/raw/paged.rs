@@ -865,6 +865,27 @@ impl Held {
     }
 }
 
+/// A selected value's decoded bytes, either lent by a page or assembled once.
+pub(crate) struct WalkedValue {
+    bytes: Held,
+    hashed: bool,
+}
+
+impl WalkedValue {
+    /// The same positioned value on every read.
+    pub(crate) fn value(&self) -> shukuzo_core::merkle::StorageBytes<&[u8]> {
+        shukuzo_core::merkle::StorageBytes { hashed: self.hashed, bytes: self.bytes.bytes() }
+    }
+
+    /// Hands the assembled bytes to an owned caller, copying only a borrowed payload.
+    pub(crate) fn into_value(self) -> shukuzo_core::merkle::StorageBytes<Vec<u8>> {
+        match self.bytes {
+            Held::Owned(bytes) => shukuzo_core::merkle::StorageBytes { hashed: self.hashed, bytes },
+            Held::Page { page: _, range: _ } => self.value().into_owned(),
+        }
+    }
+}
+
 /// The stored value of a native payload of `kind` under `key` at `block`: a tag (1 plain, 2
 /// hashed) and bytes, or none for a deletion. A storage, Merkle or Index value keeps its tag and
 /// drops its length; a body keeps its state version's tag (1 V0, 2 V1) and its encoded
@@ -2919,6 +2940,52 @@ impl<'file> Pages<'file> {
         Ok(row)
     }
 
+    /// The version at this position, sharing one decoded page where it contains the value.
+    /// An array or a value spanning pages uses the reader's spare bytes and the normal decoder.
+    pub(crate) fn walked_position(
+        &mut self,
+        walked: &Walked,
+        spare: &mut Vec<u8>,
+    ) -> Result<Option<WalkedValue>, StoreError> {
+        let (version, _, payload) = walked.chosen.expect("a walked run's version");
+        if walked.loaded.len(version) == 0 {
+            self.reads.logical_decodes += 1;
+            return Ok(None);
+        }
+        if let Some(value) = self.shared_value(&walked.loaded, version)? {
+            self.reads.logical_decodes += 1;
+            return Ok(Some(value));
+        }
+        spare.clear();
+        let Ok(()) = spare.try_reserve_exact(payload.saturating_sub(5)) else {
+            return Err(StoreError::OutOfMemory);
+        };
+        Ok(self
+            .walked_value(walked, spare)?
+            .map(|hashed| WalkedValue { bytes: Held::Owned(core::mem::take(spare)), hashed }))
+    }
+
+    /// The selected version borrowed from its current page, if its layout permits that.
+    fn shared_value(
+        &mut self,
+        loaded: &Loaded,
+        version: Version,
+    ) -> Result<Option<WalkedValue>, StoreError> {
+        let Version::Inline(index) = version else { return Ok(None) };
+        if let Values::Paged(first) = loaded.values {
+            let span = loaded.inline_span(index).map_err(|error| self.error(error))?;
+            if value_pages(first, span.start, span.end).len() != 1 {
+                return Ok(None);
+            }
+        }
+        let Held::Page { page, mut range } = self.held(loaded, version)? else {
+            unreachable!("a single decoded page lends the selected payload")
+        };
+        let tag = page.get(range.start).copied().expect("a present storage value has a tag");
+        range.start += 1;
+        Ok(Some(WalkedValue { bytes: Held::Page { page, range }, hashed: tag == 2 }))
+    }
+
     /// The stored value of the version `walked` chose, written once into `out` after its
     /// existing bytes: whether it is hashed, `None` for a deletion.
     pub(crate) fn walked_value(
@@ -3086,10 +3153,7 @@ impl<'file> Pages<'file> {
                     return Ok(Held::Owned(out));
                 }
             };
-            let bytes = loaded.held.bytes();
-            let header = &loaded.header;
-            let (start, end) =
-                (size(header.start(bytes, version))?, size(header.end(bytes, version))?);
+            let core::ops::Range { start, end } = loaded.inline_span(version)?;
             let held = match loaded.values {
                 Values::Inline(values) => match &loaded.held {
                     Held::Page { page, range } => {
@@ -3176,9 +3240,7 @@ impl<'file> Pages<'file> {
                 }
             };
             let bytes = loaded.held.bytes();
-            let header = &loaded.header;
-            let (start, end) =
-                (size(header.start(bytes, version))?, size(header.end(bytes, version))?);
+            let core::ops::Range { start, end } = loaded.inline_span(version)?;
             if start == end {
                 return Ok(false);
             }
@@ -3298,6 +3360,19 @@ pub(crate) struct Window {
     pub block: u32,
 }
 
+/// A selected run's exact key through its decoded header.
+pub(crate) struct WalkedKey {
+    header: Held,
+    range: core::ops::Range<usize>,
+}
+
+impl WalkedKey {
+    /// Lends the same key until the selected position is dropped.
+    pub(crate) fn key(&self) -> &[u8] {
+        self.header.bytes().get(self.range.clone()).expect("a checked key lies inside its header")
+    }
+}
+
 /// A run a key-order walk reached: its entry, its key borrowed from its decoded page, the
 /// version at or before the walk's block with its block and native payload length, chosen
 /// without decoding a value, and the walk's next position.
@@ -3315,6 +3390,11 @@ impl Walked {
 
     pub(crate) fn key(&self) -> &[u8] {
         self.loaded.key()
+    }
+
+    /// Gives the position the key without retaining the run's version selectors.
+    pub(crate) fn into_key(self) -> WalkedKey {
+        WalkedKey { header: self.loaded.held, range: self.loaded.header.key() }
     }
 
     /// The block and native payload length of the version the walk chose, if any.
@@ -3391,6 +3471,14 @@ struct Loaded {
 const _: () = assert!(size_of::<Loaded>() <= 512);
 
 impl Loaded {
+    /// The inline version's byte range in the run's value area, including its tag.
+    fn inline_span(&self, version: usize) -> Result<core::ops::Range<usize>, StoreError> {
+        let bytes = self.held.bytes();
+        let start = size(self.header.start(bytes, version))?;
+        let end = size(self.header.end(bytes, version))?;
+        Ok(start..end)
+    }
+
     fn key(&self) -> &[u8] {
         self.header.key_in(self.held.bytes())
     }

@@ -243,8 +243,8 @@ impl FlatStorage {
         let _read_guard =
             self.reads.as_ref().map(substrate_prometheus_endpoint::Histogram::start_timer);
         let Some(at) = self.hash() else { return receive(None) };
-        if let Some(StorageBytes { hashed, bytes }) = self.stepped(child, key) {
-            return receive(Some(StorageBytes { hashed, bytes: Cow::Owned(bytes) }));
+        if let Some(result) = self.with_position(child, key, receive) {
+            return result;
         }
         let values = &self.core().values;
         let identity =
@@ -942,6 +942,83 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn advancing_during_a_visit_keeps_the_old_answer_lent() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (store, keys) = map_store(directory.path());
+        let state = store.state().unwrap();
+        let flat = state.flat();
+        let first = state.next_storage_key(&keys[0]).unwrap().unwrap();
+        let second = flat
+            .with_position(None, &first, &mut |positioned| {
+                let second = state.next_storage_key(&first)?.unwrap();
+                assert_eq!(positioned.unwrap().bytes.as_ref(), value(&first, b"map"));
+                Ok(second)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, keys[2]);
+        assert!(flat.with_position(None, &first, &mut |_| Ok(())).is_none());
+        assert_eq!(state.storage(&second).unwrap(), Some(value(&second, b"map")));
+    }
+
+    #[test]
+    fn next_key_crosses_an_entry_deleted_by_a_held_block() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let removed = [0x40; 33].to_vec();
+        let next = [0x50; 33].to_vec();
+        let values = vec![(removed.clone(), Some(vec![1])), (next.clone(), Some(vec![2]))];
+        let chain = crate::store::tests::Signed::bootstrapped(vec![(None, values.clone())]);
+        let store = chain.open(directory.path(), None);
+        let parent = &chain.headers[0];
+        let writes: StorageCollection = vec![(removed, None)];
+        let (mut header, _) = chain.child(&store, parent, (b"later", vec![9]), &[]);
+        header.state_root = state_at(&store, parent.hash())
+            .storage_root(
+                writes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                StateVersion::V1,
+            )
+            .0;
+        crate::store::tests::import(
+            &store,
+            &header,
+            writes.clone(),
+            Vec::new(),
+            NewBlockState::Best,
+        )
+        .unwrap();
+        let state = state_at(&store, header.hash());
+        let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
+        sdk.insert(vec![(None, values)], StateVersion::V1);
+        sdk.insert(vec![(None, writes)], StateVersion::V1);
+        let start = [0x40; 32];
+        let (answer, reads) =
+            crate::state::kept::reads::tests::measure(|| state.next_storage_key(&start).unwrap());
+        assert_eq!(answer, sdk.next_storage_key(&start).unwrap());
+        assert_eq!(answer.as_ref(), Some(&next));
+        assert_eq!(reads.held_seeks, 1);
+        assert_eq!(state.storage(&next).unwrap(), sdk.storage(&next).unwrap());
+    }
+
+    #[test]
+    fn repeated_reads_at_a_file_position_do_not_reopen_it() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (store, hash, values) = kept_map(directory.path());
+        let state = state_at(&store, hash);
+        let mut at = values[0].0.clone();
+        for (key, value) in &values[1..6] {
+            let next = state.next_storage_key(&at).unwrap().unwrap();
+            assert_eq!(&next, key);
+            crate::state::kept::tests::NATIVE_READS.set((0, 0, 0, 0));
+            crate::state::kept::tests::VALUE_READS.set(0);
+            assert_eq!(state.storage(&next).unwrap().as_ref(), value.as_ref());
+            assert_eq!(state.storage(&next).unwrap().as_ref(), value.as_ref());
+            assert_eq!(crate::state::kept::tests::VALUE_READS.get(), 0);
+            assert_eq!(crate::state::kept::tests::NATIVE_READS.get(), (0, 0, 0, 0));
+            at = next;
+        }
+    }
+
+    #[test]
     fn key_iteration_over_kept_files_reconstructs_no_value() {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, hash, values) = kept_map(directory.path());
@@ -1047,20 +1124,75 @@ pub(crate) mod tests {
             let next = state.next_storage_key(&at).unwrap().unwrap();
             assert_eq!(&next, expected);
             crate::state::kept::tests::VALUE_READS.set(0);
-            assert_eq!(state.storage(&next).unwrap(), Some(value(&next, b"map")));
+            let expected = Some(value(&next, b"map"));
+            assert_eq!(state.storage(&next).unwrap(), expected);
+            assert_eq!(state.storage(&next).unwrap(), expected);
+            assert!(state.exists_storage(&next).unwrap());
             assert_eq!(
                 crate::state::kept::tests::VALUE_READS.get(),
                 0,
-                "the value of {next:?} was read again"
+                "reads of {next:?} went back to the reader"
             );
-            // A read through the shared value cache leaves the value there; the cursor's kept
-            // value is moved out instead.
             let values = &flat.core().values;
             let identity = values.hashed(&crate::cache::Identity::new(&block, None, &next));
             assert_eq!(values.get(&identity), None, "{next:?} went through the cache");
-            assert_eq!(flat.stepped(None, &next), None, "{next:?} stayed in the cursor");
             at = next;
         }
+    }
+
+    #[test]
+    fn concurrent_readers_keep_independent_positions_in_one_state() {
+        use std::sync::{Arc, mpsc};
+
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (store, keys) = map_store(directory.path());
+        let state = store.state().unwrap();
+        let publication = Arc::downgrade(&state.flat().publication);
+        let current_value = |index: usize| {
+            let key = &keys[index];
+            crate::state::kept::tests::VALUE_READS.set(0);
+            assert_eq!(state.storage(key).unwrap(), Some(value(key, b"map")));
+            assert_eq!(crate::state::kept::tests::VALUE_READS.get(), 0);
+        };
+        std::thread::scope(|scope| {
+            let (reached, ready) = mpsc::sync_channel(0);
+            let (resume, released) = mpsc::sync_channel(0);
+            let state = &state;
+            let keys = &keys;
+            let verify = &current_value;
+            let worker = scope.spawn(move || {
+                let key = state.next_storage_key(&keys[32]).unwrap().unwrap();
+                assert_eq!(key, keys[33]);
+                reached.send(()).unwrap();
+                released.recv().unwrap();
+                verify(33);
+                let key = state.next_storage_key(&key).unwrap().unwrap();
+                assert_eq!(key, keys[34]);
+            });
+            let key = state.next_storage_key(&keys[0]).unwrap().unwrap();
+            assert_eq!(key, keys[1]);
+            ready.recv().unwrap();
+            resume.send(()).unwrap();
+            current_value(1);
+            let key = state.next_storage_key(&key).unwrap().unwrap();
+            assert_eq!(key, keys[2]);
+            worker.join().unwrap();
+        });
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    assert!(state.flat().with_position(None, &keys[34], &mut |_| Ok(())).is_none());
+                })
+                .join()
+                .unwrap();
+        });
+        let other = store.state().unwrap();
+        assert!(other.flat().with_position(None, &keys[2], &mut |_| Ok(())).is_none());
+        assert_eq!(other.next_storage_key(&keys[8]).unwrap().unwrap(), keys[9]);
+        current_value(2);
+        drop(other);
+        drop(state);
+        assert!(publication.upgrade().is_none(), "dropping the view releases its cursor guards");
     }
 
     #[test]
