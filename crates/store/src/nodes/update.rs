@@ -1,3 +1,5 @@
+mod successors;
+
 use crate::StoreError;
 use crate::nodes::delta::Delta;
 use crate::nodes::stored::Form;
@@ -354,6 +356,7 @@ impl TrieUpdate {
                 return Ok(false);
             }
         }
+        let mut successors = successors::Successors::new(parent, &read);
         for (key, value) in main {
             if value.is_some() || held(&self.main, &self.old.0, key) {
                 continue;
@@ -361,8 +364,8 @@ impl TrieUpdate {
             if extended(main, key) || extended(&self.main, key) {
                 return Ok(false);
             }
-            match first_from(read, parent, key)? {
-                Some(found) if found != *key && found.starts_with(key) => return Ok(false),
+            match successors.first_from(key)? {
+                Some(found) if found != key && found.starts_with(key) => return Ok(false),
                 Some(_) | None => {}
             }
         }
@@ -592,8 +595,8 @@ fn difference<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + 
     rows: &[(Vec<u8>, Option<Vec<u8>>)],
     version: StateVersion,
 ) -> Result<(H256, crate::nodes::delta::Values, Taken), StoreError> {
-    let mut written = Vec::new();
-    let mut restored = Vec::new();
+    let mut first = Vec::new();
+    let mut second = Vec::new();
     let mut removed = Vec::new();
     let mut old = Vec::with_capacity(rows.len());
     let continuing = !previous.is_empty();
@@ -607,7 +610,7 @@ fn difference<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + 
         match joined {
             Joined::Both { key, before: (was, before_old), after: value } => {
                 if was != value {
-                    written.push((key, value.as_deref()));
+                    first.push((key, value.as_deref().map(std::borrow::Cow::Borrowed)));
                 }
                 old.push(Old::Previous(before_old));
             }
@@ -615,10 +618,10 @@ fn difference<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + 
             // (`continued_by`), so a removal here removes its own key or nothing.
             Joined::After { key, after: value } => {
                 if value.is_none() {
-                    removed.push((old.len(), written.len()));
+                    removed.push((old.len(), first.len()));
                 }
-                old.push(Old::Written(written.len()));
-                written.push((key, value.as_deref()));
+                old.push(Old::Written(first.len()));
+                first.push((key, value.as_deref().map(std::borrow::Cow::Borrowed)));
             }
             // An absent key the previous delta deleted is absent in both tries.
             Joined::Before { before: (None, None), key: _ } => {}
@@ -633,7 +636,8 @@ fn difference<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + 
                         (Some(stored_value(nodes, namespace, key, &hash)?), StateVersion::V1)
                     }
                 };
-                restored.push((key, value, layout));
+                let pass = if layout == version { &mut first } else { &mut second };
+                pass.push((key, value.map(std::borrow::Cow::Owned)));
             }
         }
     }
@@ -641,12 +645,8 @@ fn difference<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + 
         StateVersion::V0 => StateVersion::V1,
         StateVersion::V1 => StateVersion::V0,
     };
-    let mut first = written;
-    let mut second = Vec::new();
-    for (key, value, layout) in &restored {
-        let pass = if *layout == version { &mut first } else { &mut second };
-        pass.push((*key, value.as_deref()));
-    }
+    let first: Vec<_> = first.iter().map(|(key, value)| (*key, value.as_deref())).collect();
+    let second: Vec<_> = second.iter().map(|(key, value)| (*key, value.as_deref())).collect();
     let (root, mut replaced) = apply(nodes, namespace, parent, &first, version)?;
     let (root, _) = apply(nodes, namespace, &root, &second, other)?;
     // reason: a continued delta's removals take no value (`continued_by`), and its trie at
@@ -724,25 +724,6 @@ fn below<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send 
         Some(found) if found.starts_with(key) => Ok(Some(found)),
         Some(_) | None => Err(StoreError::RecordMismatch),
     }
-}
-
-/// The first key the main trie at `root` holds from `key` on.
-fn first_from<
-    F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
->(
-    read: &F,
-    root: &H256,
-    key: &[u8],
-) -> Result<Option<Vec<u8>>, StoreError> {
-    if *root == EMPTY_TRIE_ROOT {
-        return Ok(None);
-    }
-    let mut nodes = Delta::prefixed(|hash: &H256, prefix: Prefix<'_>| read(hash, prefix));
-    let found = {
-        let source: &dyn hash_db::HashDB<BlakeTwo256, Vec<u8>> = &nodes;
-        seek(&source, root, key)
-    };
-    nodes.result(found)
 }
 
 /// The first key from `key` on of the trie at `root` in `db`.

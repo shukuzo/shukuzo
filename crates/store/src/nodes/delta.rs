@@ -4,9 +4,11 @@ use shukuzo_core::merkle::EMPTY_TRIE_ROOT;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_trie::NodeCodec;
-use trie_db::{NodeCodec as _, TrieMut as _};
+use trie_db::NodeCodec as _;
 
 use crate::StoreError;
+
+mod batch;
 
 type Codec = NodeCodec<BlakeTwo256>;
 
@@ -55,7 +57,7 @@ where
         root: &H256,
         changes: &[(&[u8], Option<&[u8]>)],
     ) -> Result<H256, StoreError> {
-        self.apply::<L>(child, *root, changes, |_| {})
+        self.apply::<L>(child, root, changes, |_| {})
     }
 
     /// Old values come from the same SDK insert/remove that writes the native transaction.
@@ -67,16 +69,8 @@ where
         root: &H256,
         changes: &[(&[u8], Option<&[u8]>)],
     ) -> Result<(H256, Values), StoreError> {
-        let mut old: Values = Vec::with_capacity(changes.len());
-        let root = self.apply::<L>(namespace, *root, changes, |value| {
-            use trie_db::triedbmut::Value;
-            // reason: both layouts use BlakeTwo256; Value's owned fields are unchanged.
-            old.push(value.map(|value| match value {
-                Value::Inline(bytes) => Value::Inline(bytes),
-                Value::Node(hash) => Value::Node(hash),
-                Value::NewNode(hash, bytes) => Value::NewNode(hash, bytes),
-            }));
-        })?;
+        let mut old = Vec::with_capacity(changes.len());
+        let root = self.apply::<L>(namespace, root, changes, |value| old.push(value))?;
         Ok((root, old))
     }
 
@@ -136,9 +130,9 @@ where
     fn apply<L: sp_trie::TrieConfiguration<Hash = BlakeTwo256, Codec = Codec>>(
         &mut self,
         namespace: &[u8],
-        mut root: H256,
+        root: &H256,
         changes: &[(&[u8], Option<&[u8]>)],
-        mut receive: impl FnMut(Option<trie_db::triedbmut::Value<L>>),
+        receive: impl FnMut(Option<trie_db::triedbmut::Value<sp_trie::LayoutV1<BlakeTwo256>>>),
     ) -> Result<H256, StoreError> {
         // reason: trie-db 0.30 panics on an absent key removed at the slot of a branch with a
         // non-empty partial, a value and one child (`fix`, triedbmut.rs:1629). The SDK's trie
@@ -147,22 +141,12 @@ where
             let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
             std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
                 let mut db = sp_trie::KeySpacedDBMut::new(self, namespace);
-                let mut trie =
-                    sp_trie::TrieDBMutBuilder::<L>::from_existing(&mut db, &mut root).build();
-                for (key, value) in changes {
-                    let old = match value {
-                        Some(value) => trie.insert(key, value)?,
-                        None => trie.remove(key)?,
-                    };
-                    receive(old);
-                }
-                Ok::<_, Box<sp_trie::TrieError<L>>>(())
+                batch::apply(&mut db, root, changes, L::MAX_INLINE_VALUE, receive)
             }))
         };
         let unwound = core::mem::take(&mut self.working.get_mut().unwound);
         let result = match written {
-            Ok(Ok(())) => Ok(root),
-            Ok(Err(error)) => Err(shukuzo_core::merkle::MerkleError::from(error).into()),
+            Ok(result) => result,
             Err(payload) if unwound => std::panic::resume_unwind(payload),
             Err(_) => Err(StoreError::UnsupportedChange),
         };

@@ -425,6 +425,9 @@ struct Guest {
 
 struct Heap {
     memory: wasmtime::Memory,
+    /// Fixed page count of `memory`, validated once at instantiation: a static heap's minimum
+    /// equals its maximum (`runtime_blob.rs:169-172`).
+    pages: u32,
     allocator: FreeingBumpHeapAllocator,
     /// Set while the allocator runs, so an allocation that unwinds leaves it set.
     allocating: bool,
@@ -439,7 +442,10 @@ struct HostCall<'caller> {
 
 /// The instance's linear memory as the allocator sees it: fixed, because a static heap's minimum is
 /// its maximum (`runtime_blob.rs:169-172`).
-struct Linear<'memory>(&'memory mut [u8]);
+struct Linear<'memory> {
+    bytes: &'memory mut [u8],
+    pages: u32,
+}
 
 /// A module's function imports that the host functions have yet to satisfy (`imports.rs:90-123`).
 struct Imports<'linker, 'names> {
@@ -842,11 +848,20 @@ fn invoke(
     };
     // reason: the SDK reads `__heap_base` as `heap_base as u32` (`instance_wrapper.rs:182`).
     let mut allocator = FreeingBumpHeapAllocator::new(heap_base.cast_unsigned());
+    let memory_type = memory.ty(&store);
     let bytes = memory.data_mut(&mut store);
+    let pages =
+        u32::try_from(bytes.len() / PAGE_SIZE).expect("a wasm32 memory holds at most 65536 pages");
+    assert_eq!(
+        memory_type.maximum(),
+        Some(u64::from(pages)),
+        "static heap memory must keep its initial page count"
+    );
     let Ok(length) = WordSize::try_from(data.len()) else {
         return Err(CallError::InputTooLarge);
     };
-    let pointer = allocator.allocate(&mut Linear(bytes), length).map_err(CallError::Allocate)?;
+    let pointer =
+        allocator.allocate(&mut Linear { bytes, pages }, length).map_err(CallError::Allocate)?;
     let Some(slot) = checked_range(usize::from(pointer), data.len(), bytes.len())
         .and_then(|range| bytes.get_mut(range))
     else {
@@ -857,16 +872,8 @@ fn invoke(
         reason = "slot has data.len() bytes: checked_range cut it to that length"
     )]
     slot.copy_from_slice(data);
-    store.data_mut().heap = Some(Heap { memory, allocator, allocating: false });
-    let result = entry.call(&mut store, (u32::from(pointer), length));
-    // reason: the SDK moves its allocator out of the host state for each host allocation, so one
-    // that unwinds leaves none, and reading its statistics after the call panics with this message
-    // (`host.rs:89-122`, `runtime.rs:697-701`); the version paths map that panic, not an error.
-    assert!(
-        !store.data().heap.as_ref().is_some_and(|heap| heap.allocating),
-        "Allocator is always set and only unavailable when doing an allocation/deallocation; qed"
-    );
-    let result = result.map_err(|trap| trapped(&mut store, &trap))?;
+    store.data_mut().heap = Some(Heap { memory, pages, allocator, allocating: false });
+    let result = call_entry(&mut store, entry, (u32::from(pointer), length))?;
     let (output, output_length) = sp_runtime_interface::unpack_ptr_and_len(result);
     let output_bytes = memory.data(&store);
     let output = usize::try_from(output).expect("a usize holds every u32 pointer");
@@ -880,6 +887,35 @@ fn invoke(
         return Err(CallError::OutputRefused);
     }
     Ok(Box::<[u8]>::from(slice).into_vec())
+}
+
+/// Calls `entry` once and asserts the allocator did not unwind out of an active operation.
+fn call_entry(
+    store: &mut Store<Guest>,
+    entry: wasmtime::TypedFunc<(u32, u32), u64>,
+    input: (u32, u32),
+) -> Result<u64, CallError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an unwinding allocator panics out of the host call and must still trigger the SDK's post-call allocator assertion"
+    )]
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| entry.call(&mut *store, input)));
+    // reason: the SDK moves its allocator out of the host state for each host allocation, so one
+    // that unwinds leaves none, and reading its statistics after the call panics with this message
+    // (`host.rs:89-122`, `runtime.rs:697-701`); the version paths map that panic, not an error.
+    assert!(
+        !store.data().heap.as_ref().is_some_and(|heap| heap.allocating),
+        "Allocator is always set and only unavailable when doing an allocation/deallocation; qed"
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rethrows any non-allocator unwind from entry.call unchanged"
+    )]
+    let result = match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
+    result.map_err(|trap| trapped(store, &trap))
 }
 
 /// The error a trapped call answers with: the runtime's panic message when it registered one.
@@ -1116,37 +1152,85 @@ impl<'linker> HostFunctionRegistry for Imports<'linker, '_> {
     }
 }
 
+/// Borrows linear memory and the heap directly from `caller` without touching `panic_message`.
+fn borrow_heap<'caller>(
+    caller: &'caller mut Caller<'_, Guest>,
+) -> Option<(&'caller mut [u8], &'caller mut Heap)> {
+    let memory = caller.data().heap.as_ref()?.memory;
+    let (bytes, state) = memory.data_and_store_mut(caller);
+    let heap = state.heap.as_mut()?;
+    Some((bytes, heap))
+}
+
+/// Out-of-line refusal path for [`malloc`], preserving sp-io's panic hook and trap text.
+// reason: allocator refusal ends execution; keeping panic formatting out of line removes the
+// `Result<_, String>` stack frame and `format!` cold path from every hot `malloc` call.
+#[cold]
+#[inline(never)]
+fn refused_malloc(result: Result<Pointer<u8>, HostError>) -> wasmtime::Result<u32> {
+    catch_host_call(|| {
+        // reason: sp-io's `malloc` panics on a refusal with this message (`io/src/lib.rs:1775`).
+        Ok(u32::from(
+            result.map_err(|error| format!("{error}")).expect("Failed to allocate memory"),
+        ))
+    })
+}
+
+/// Out-of-line refusal path for [`free`], as [`refused_malloc`] is for [`malloc`].
+// reason: allocator refusal ends execution; keeping panic formatting out of line removes the
+// `Result<_, String>` stack frame and `format!` cold path from every hot `free` call.
+#[cold]
+#[inline(never)]
+fn refused_free(result: Result<(), HostError>) -> wasmtime::Result<()> {
+    catch_host_call(|| {
+        // reason: sp-io's `free` panics on a refusal with this message (`io/src/lib.rs:1780`).
+        result.map_err(|error| format!("{error}")).expect("Failed to deallocate memory");
+        Ok(())
+    })
+}
+
 /// sp-io's `Allocator::malloc` as its generated host function runs it, within the same span: a
 /// refused allocation panics with sp-io's message, which the panic hook reports, and the panic's
 /// message is the trap's.
 fn malloc(mut caller: Caller<'_, Guest>, size: u32) -> wasmtime::Result<u32> {
-    let mut context = HostCall::of(&mut caller);
-    host_call(|| {
-        within(
-            || tracing::trace_span!(target: "sp_io::allocator", "malloc_version_1"),
-            || {
-                // reason: sp-io's `malloc` panics on a refusal with this message (`io/src/lib.rs:1775`).
-                Ok(u32::from(context.allocate_memory(size).expect("Failed to allocate memory")))
-            },
-        )
-    })
+    count_host_call();
+    within_host_call(
+        || tracing::trace_span!(target: "sp_io::allocator", "malloc_version_1"),
+        || {
+            let Some((bytes, heap)) = borrow_heap(&mut caller) else {
+                return refused_malloc(Err(HostError::MissingHeap));
+            };
+            heap.allocating = true;
+            let pointer = heap.allocator.allocate(&mut Linear { bytes, pages: heap.pages }, size);
+            heap.allocating = false;
+            match pointer {
+                Ok(pointer) => Ok(u32::from(pointer)),
+                Err(error) => refused_malloc(Err(HostError::Allocate(error))),
+            }
+        },
+    )
 }
 
 /// sp-io's `Allocator::free`, as [`malloc`] is its `malloc`.
 fn free(mut caller: Caller<'_, Guest>, pointer: u32) -> wasmtime::Result<()> {
-    let mut context = HostCall::of(&mut caller);
-    host_call(|| {
-        within(
-            || tracing::trace_span!(target: "sp_io::allocator", "free_version_1"),
-            || {
-                // reason: sp-io's `free` panics on a refusal with this message (`io/src/lib.rs:1780`).
-                context
-                    .deallocate_memory(Pointer::new(pointer))
-                    .expect("Failed to deallocate memory");
-                Ok(())
-            },
-        )
-    })
+    count_host_call();
+    within_host_call(
+        || tracing::trace_span!(target: "sp_io::allocator", "free_version_1"),
+        || {
+            let Some((bytes, heap)) = borrow_heap(&mut caller) else {
+                return refused_free(Err(HostError::MissingHeap));
+            };
+            heap.allocating = true;
+            let freed = heap
+                .allocator
+                .deallocate(&mut Linear { bytes, pages: heap.pages }, Pointer::new(pointer));
+            heap.allocating = false;
+            match freed {
+                Ok(()) => Ok(()),
+                Err(error) => refused_free(Err(HostError::Deallocate(error))),
+            }
+        },
+    )
 }
 
 macro_rules! hashing {
@@ -1380,17 +1464,54 @@ fn traced<R>(span: impl FnOnce() -> tracing::Span, call: impl FnOnce() -> R) -> 
     span().in_scope(call)
 }
 
+/// `call` within the span sp-runtime-interface's generated host function enters, catching panics
+/// on the cold traced path so allocator calls without an outer `catch_unwind` still turn tracing
+/// subscriber panics into the SDK's host-panic trap.
+fn within_host_call<R>(
+    span: impl Fn() -> tracing::Span,
+    call: impl FnOnce() -> wasmtime::Result<R>,
+) -> wasmtime::Result<R> {
+    spanned(&span);
+    if tracing::Level::TRACE <= tracing::level_filters::STATIC_MAX_LEVEL
+        && tracing::Level::TRACE <= tracing::level_filters::LevelFilter::current()
+    {
+        traced_host_call(span, call)
+    } else {
+        call()
+    }
+}
+
+/// Out of line, so an allocator host call's hot path holds neither span storage nor `catch_unwind`.
+// reason: the trace level is off in a node's runs, so this branch is never taken and the
+// allocator host call's frame stays free of both the span's storage and `catch_unwind`.
+#[cold]
+#[inline(never)]
+fn traced_host_call<R>(
+    span: impl FnOnce() -> tracing::Span,
+    call: impl FnOnce() -> wasmtime::Result<R>,
+) -> wasmtime::Result<R> {
+    catch_wasmtime_call(|| span().in_scope(call))
+}
+
 /// The generated host function's wrapper (`host_function_interface.rs:403-432` of
 /// sp-runtime-interface's macros): an error's text is the trap's, and so is a panic's message after
 /// the SDK's prefix.
+fn host_call<R>(call: impl FnOnce() -> Result<R, HostError>) -> wasmtime::Result<R> {
+    count_host_call();
+    catch_host_call(call)
+}
+
+fn catch_host_call<R>(call: impl FnOnce() -> Result<R, HostError>) -> wasmtime::Result<R> {
+    catch_wasmtime_call(|| call().map_err(wasmtime::Error::msg))
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "a host panic becomes the runtime's trap, as the SDK's generated host function does"
 )]
-fn host_call<R>(call: impl FnOnce() -> Result<R, HostError>) -> wasmtime::Result<R> {
-    count_host_call();
+fn catch_wasmtime_call<R>(call: impl FnOnce() -> wasmtime::Result<R>) -> wasmtime::Result<R> {
     match std::panic::catch_unwind(AssertUnwindSafe(call)) {
-        Ok(result) => result.map_err(wasmtime::Error::msg),
+        Ok(result) => result,
         Err(panic) => {
             let message = if let Some(message) = panic.downcast_ref::<String>() {
                 format!("host code panicked while being called by the runtime: {message}")
@@ -1463,7 +1584,7 @@ impl HostCall<'_> {
     fn allocate(&mut self, size: WordSize) -> Result<Pointer<u8>, HostError> {
         let (bytes, heap) = self.heap()?;
         heap.allocating = true;
-        let pointer = heap.allocator.allocate(&mut Linear(bytes), size);
+        let pointer = heap.allocator.allocate(&mut Linear { bytes, pages: heap.pages }, size);
         heap.allocating = false;
         pointer.map_err(HostError::Allocate)
     }
@@ -1472,7 +1593,7 @@ impl HostCall<'_> {
     fn deallocate(&mut self, pointer: Pointer<u8>) -> Result<(), HostError> {
         let (bytes, heap) = self.heap()?;
         heap.allocating = true;
-        let freed = heap.allocator.deallocate(&mut Linear(bytes), pointer);
+        let freed = heap.allocator.deallocate(&mut Linear { bytes, pages: heap.pages }, pointer);
         heap.allocating = false;
         freed.map_err(HostError::Deallocate)
     }
@@ -1516,11 +1637,11 @@ impl FunctionContext for HostCall<'_> {
 
 impl sc_allocator::Memory for Linear<'_> {
     fn with_access_mut<R>(&mut self, run: impl FnOnce(&mut [u8]) -> R) -> R {
-        run(self.0)
+        run(self.bytes)
     }
 
     fn with_access<R>(&self, run: impl FnOnce(&[u8]) -> R) -> R {
-        run(self.0)
+        run(self.bytes)
     }
 
     // claim(erased-error): the allocator's `Memory` trait declares `Result<(), ()>`.
@@ -1529,11 +1650,11 @@ impl sc_allocator::Memory for Linear<'_> {
     }
 
     fn pages(&self) -> u32 {
-        u32::try_from(self.0.len() / PAGE_SIZE).expect("a wasm32 memory holds at most 65536 pages")
+        self.pages
     }
 
     fn max_pages(&self) -> Option<u32> {
-        Some(self.pages())
+        Some(self.pages)
     }
 }
 

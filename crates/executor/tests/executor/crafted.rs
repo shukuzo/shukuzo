@@ -835,3 +835,230 @@ fn disabled_wasm_features_are_refused_as_the_sdk() {
     }
     assert_answers(pair.onchain(&allowed, "echo", b"ok"), "Ok([111, 107])");
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanPhase {
+    NewSpan,
+    Enter,
+    Exit,
+}
+
+struct AllocatorTraceSubscriber {
+    level: tracing::level_filters::LevelFilter,
+    span_name: &'static str,
+    phase: SpanPhase,
+}
+
+impl AllocatorTraceSubscriber {
+    const TARGET_ID: u64 = 1;
+    const OTHER_ID: u64 = 2;
+}
+
+impl tracing::Subscriber for AllocatorTraceSubscriber {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= self.level
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(self.level)
+    }
+
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let metadata = span.metadata();
+        let matched = metadata.target() == "sp_io::allocator" && metadata.name() == self.span_name;
+        assert!(
+            !(matched && self.phase == SpanPhase::NewSpan),
+            "trace subscriber panicked in new_span on {}",
+            self.span_name
+        );
+        tracing::span::Id::from_u64(if matched { Self::TARGET_ID } else { Self::OTHER_ID })
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, _: &tracing::Event<'_>) {}
+
+    fn enter(&self, span: &tracing::span::Id) {
+        assert!(
+            !(span.into_u64() == Self::TARGET_ID && self.phase == SpanPhase::Enter),
+            "trace subscriber panicked in enter on {}",
+            self.span_name
+        );
+    }
+
+    fn exit(&self, span: &tracing::span::Id) {
+        assert!(
+            !(span.into_u64() == Self::TARGET_ID && self.phase == SpanPhase::Exit),
+            "trace subscriber panicked in exit on {}",
+            self.span_name
+        );
+    }
+}
+
+/// A tracing subscriber that panics inside `sp_io::allocator`'s trace spans must turn into the
+/// SDK's host-panic trap (in ordinary calls, legacy `Core_version`, and `start` functions),
+/// leaving the runtime usable afterwards and surviving Substrate's panic hook; below trace level
+/// the subscriber is never entered.
+#[test]
+fn allocator_trace_subscriber_panics_answer_as_the_sdk() {
+    shukuzo_test_utils::process::alone(|| {
+        sp_panic_handler::set("", "test");
+        let pair = Pair::new();
+        let malloc = r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#;
+        let free = r#"(import "env" "ext_allocator_free_version_1" (func $free (param i32)))"#;
+        let body = r#"(func (export "alloc_and_free") (param i32 i32) (result i64)
+            (call $free (call $malloc (i32.const 8)))
+            (i64.const 0))"#;
+        let wasm = runtime(&[malloc, free, MEMORY, HEAP_BASE, body]);
+        let legacy_wasm = legacy(&[
+            malloc,
+            free,
+            MEMORY,
+            HEAP_BASE,
+            r#"(func (export "Core_version") (param i32 i32) (result i64)
+                (call $free (call $malloc (i32.const 8)))
+                (i64.const 0))"#,
+        ]);
+        let start_wasm = runtime(&[
+            malloc,
+            MEMORY,
+            HEAP_BASE,
+            "(func $start (drop (call $malloc (i32.const 8))))",
+            "(start $start)",
+            ECHO,
+        ]);
+
+        for (span_name, phase) in [
+            ("malloc_version_1", SpanPhase::NewSpan),
+            ("malloc_version_1", SpanPhase::Enter),
+            ("malloc_version_1", SpanPhase::Exit),
+            ("free_version_1", SpanPhase::NewSpan),
+            ("free_version_1", SpanPhase::Enter),
+            ("free_version_1", SpanPhase::Exit),
+        ] {
+            let subscriber = || AllocatorTraceSubscriber {
+                level: tracing::level_filters::LevelFilter::TRACE,
+                span_name,
+                phase,
+            };
+            let answers = tracing::subscriber::with_default(subscriber(), || {
+                tracing::callsite::rebuild_interest_cache();
+                pair.onchain(&wasm, "alloc_and_free", &[])
+            });
+            let trapped = assert_refusals(
+                answers,
+                r#"Err(AbortedDueToTrap(MessageWithBacktrace { message: "host code panicked while being called by the runtime: trace subscriber panicked"#,
+            );
+            assert!(trapped.contains(span_name), "{span_name}: {trapped}");
+
+            // The runtime stays usable once the subscriber no longer panics.
+            assert_answers(pair.onchain(&wasm, "alloc_and_free", &[]), "Ok([])");
+
+            // Below trace level the subscriber is not entered and both executors succeed.
+            let debug_subscriber = AllocatorTraceSubscriber {
+                level: tracing::level_filters::LevelFilter::DEBUG,
+                span_name,
+                phase,
+            };
+            let debug_answers = tracing::subscriber::with_default(debug_subscriber, || {
+                tracing::callsite::rebuild_interest_cache();
+                pair.onchain(&wasm, "alloc_and_free", &[])
+            });
+            assert_answers(debug_answers, "Ok([])");
+
+            let [sdk, ours, sdk_read, ours_read] =
+                tracing::subscriber::with_default(subscriber(), || {
+                    tracing::callsite::rebuild_interest_cache();
+                    pair.versions(&legacy_wasm)
+                });
+            assert_eq!(sdk, r#"Err(ApiError("Unknown version"))"#, "{span_name}: {sdk}");
+            assert_eq!(ours, sdk, "{span_name}: ours={ours} vs sdk={sdk}");
+            assert!(
+                sdk_read.contains(
+                    "host code panicked while being called by the runtime: trace subscriber panicked"
+                ),
+                "{span_name}: {sdk_read}"
+            );
+            assert_eq!(
+                ours_read, sdk_read,
+                "{span_name}: ours_read={ours_read} vs sdk_read={sdk_read}"
+            );
+        }
+
+        let start_subscriber = AllocatorTraceSubscriber {
+            level: tracing::level_filters::LevelFilter::TRACE,
+            span_name: "malloc_version_1",
+            phase: SpanPhase::NewSpan,
+        };
+        let [sdk_start, ours_start] = tracing::subscriber::with_default(start_subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            pair.onchain(&start_wasm, "echo", &[]).map(|answer| format!("{answer:?}"))
+        });
+        assert!(
+            sdk_start.starts_with(
+                r#"Err(RuntimeConstruction(Other("failed to instantiate a new WASM module instance: "#
+            ),
+            "{sdk_start}"
+        );
+        assert!(
+            sdk_start.contains(
+                "host code panicked while being called by the runtime: trace subscriber panicked"
+            ),
+            "{sdk_start}"
+        );
+        assert!(
+            ours_start.starts_with(
+                r#"Err(RuntimeConstruction(Other("failed to instantiate a new WASM module instance: "#
+            ),
+            "{ours_start}"
+        );
+        assert!(
+            ours_start.contains(
+                "host code panicked while being called by the runtime: trace subscriber panicked"
+            ),
+            "{ours_start}"
+        );
+    });
+}
+
+/// Static heaps fix `min == max` pages, so guest `memory.grow` always fails (`-1`) and the
+/// allocator's cached page count stays identical to the memory's live size.
+#[test]
+fn static_memory_grow_refusal_keeps_allocator_pages_as_the_sdk() {
+    let pair = Pair::new();
+    let malloc = r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#;
+    let free = r#"(import "env" "ext_allocator_free_version_1" (func $free (param i32)))"#;
+    let wasm = runtime(&[
+        malloc,
+        free,
+        MEMORY,
+        HEAP_BASE,
+        r#"(func (export "grow_and_alloc") (param i32 i32) (result i64)
+            (local $grown i32)
+            (local $pages i32)
+            (local $ptr i32)
+            (local.set $grown (memory.grow (i32.const 1)))
+            (local.set $pages (memory.size))
+            (local.set $ptr (call $malloc (i32.const 16)))
+            (call $free (local.get $ptr))
+            (i32.store (i32.const 0) (local.get $grown))
+            (i32.store (i32.const 4) (local.get $pages))
+            (i32.store (i32.const 8) (local.get $ptr))
+            (i64.const 0xc00000000))"#,
+    ]);
+    let [sdk, ours] = pair.call(&wasm, Some(1), CallContext::Onchain, "grow_and_alloc", &[]);
+    let sdk = sdk.expect("SDK grow_and_alloc");
+    let ours = ours.expect("Shukuzo grow_and_alloc");
+    assert_eq!(ours, sdk);
+    assert_eq!(ours.get(0..4), Some((-1_i32).to_le_bytes().as_slice()));
+    assert_eq!(ours.get(4..8), Some(2_u32.to_le_bytes().as_slice()));
+}

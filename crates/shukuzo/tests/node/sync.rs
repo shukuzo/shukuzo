@@ -5470,13 +5470,15 @@ async fn a_forced_change_beyond_the_held_blocks_awaits_its_declaration() {
         "the node holds its blocks awaiting the forced change's declaration",
         &mut [("SDK", &mut source.tasks), ("Shukuzo", &mut node.tasks)],
         async || {
-            held.borrow().is_some_and(|held| {
-                held.awaiting == shukuzo_store::Awaiting::Declaration { block: 1300 }
-            })
+            matches!(
+                held.borrow().as_ref(),
+                Some(shukuzo_store::ImportHold::Limit(held))
+                    if held.awaiting == shukuzo_store::Awaiting::Declaration { block: 1300 }
+            )
         },
     )
     .await;
-    let line = held.borrow().map(|held| held.to_string());
+    let line = held.borrow().as_ref().map(ToString::to_string);
     assert_eq!(
         line.as_deref(),
         Some(
