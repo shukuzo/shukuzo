@@ -55,6 +55,9 @@ impl CallApiAt<Block> for RuntimeCalls {
     }
 }
 
+/// A verified first successor handed from the bound's proof task to the prepared import.
+pub(crate) const PROVEN_SUCCESSOR: &[u8] = b"shukuzo-proven-successor";
+
 /// The live import keeps one private execution context; all clones serialize on the Store.
 #[derive(Clone)]
 pub struct Import {
@@ -257,7 +260,16 @@ impl BlockImport<Block> for Import {
         )
         .map_err(|failure| sp_consensus::Error::ClientImport(format!("{}", api_error(failure))))?;
         check_state_root(&changes.transaction_storage_root, &block.header.state_root)?;
-        let _published_guard = self.context.backend.publish(&hash, result);
+        let _published_guard = if block.intermediates.contains_key(PROVEN_SUCCESSOR) {
+            let target = block
+                .remove_intermediate::<shukuzo_store::finality::Finalized>(PROVEN_SUCCESSOR)?;
+            if target.hash() != hash {
+                return Err(sp_consensus::Error::InvalidIntermediate);
+            }
+            self.context.backend.publish_successor(result, target)
+        } else {
+            self.context.backend.publish(&hash, result)
+        };
         block.state_action =
             StateAction::ApplyChanges(sc_consensus::StorageChanges::Changes(changes));
         self.inner.import_block(block).await

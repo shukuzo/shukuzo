@@ -717,6 +717,46 @@ impl Tree {
         Ok(update)
     }
 
+    /// Admits the verified child of the finalized head while GRANDPA still owns its finalization.
+    /// Every held block is on a different fork when the child itself is absent. The executed
+    /// child and the displacement of those forks are written in the same transaction.
+    pub(crate) fn proven_successor(
+        &self,
+        mut block: Imported,
+        proof: &[u8],
+    ) -> Result<TreeUpdate, StoreError> {
+        let hash = block.hash;
+        if self.blocks.contains_key(&hash)
+            || !self.children(&hash).is_empty()
+            || block.state.is_none()
+        {
+            return Err(StoreError::InvalidBlock { hash });
+        }
+        if indexed(&block) > UNFINALIZED_INDICES {
+            return Err(StoreError::TooManyIndexNodes);
+        }
+        let justification = (sp_consensus_grandpa::GRANDPA_ENGINE_ID, Vec::from(proof));
+        if let Some(proofs) = &mut block.justifications {
+            if !proofs.append(justification)
+                && proofs.get(sp_consensus_grandpa::GRANDPA_ENGINE_ID).map(Vec::as_slice)
+                    != Some(proof)
+            {
+                return Err(StoreError::InvalidHeaderPath);
+            }
+        } else {
+            block.justifications = Some(Justifications::from(justification));
+        }
+        let mut leaves = Leaves::new();
+        let _ = leaves.import(hash, block.header.number, block.header.parent_hash);
+        let mut update = TreeUpdate::new(leaves, Some(&hash));
+        block.order = self.imported + 1;
+        let child = Arc::new(block);
+        update.changes = Some(Arc::clone(&child));
+        update.imported = Some(child);
+        update.displaced.extend(self.blocks.values().cloned());
+        Ok(update)
+    }
+
     /// The imported block and the block with new or upgraded state as the tree holds them
     /// afterwards, refused beyond the bounds on held blocks and index nodes.
     fn admitted(&self, imported: Option<Imported>) -> Result<Admitted, StoreError> {

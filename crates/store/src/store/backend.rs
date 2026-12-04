@@ -121,6 +121,7 @@ struct VerifiedImport {
 struct Imports<'store> {
     recording: Option<FinalizedReimport<'store>>,
     imported: Option<Imported>,
+    successor: Option<crate::finality::Finalized>,
     pending: Option<(Imported, Option<Vec<u8>>)>,
     best: Option<H256>,
 }
@@ -1124,8 +1125,9 @@ impl Store {
         justifications: Option<Justifications>,
         changes: Option<(StorageCollection, ChildStorageCollection)>,
         transaction: BackendTransaction<BlakeTwo256>,
-    ) -> Result<Imported, StoreError> {
+    ) -> Result<(Imported, Option<crate::finality::Finalized>), StoreError> {
         let hash = header.hash();
+        let mut successor = None;
         let state = match (changes, parent) {
             (Some((main, child)), Some(parent)) => {
                 let (version, extrinsics) = parent.execution_version()?;
@@ -1133,19 +1135,20 @@ impl Store {
                     *prepared == hash
                         && matches!(
                             handoff,
-                            crate::prepare::Handoff::Prepared { key: _, update: _ }
+                            crate::prepare::Handoff::Prepared { result: _, successor: _ }
                         )
                 });
                 let built = match prepared {
-                    Some((_, crate::prepare::Handoff::Prepared { key, update })) => {
+                    Some((_, crate::prepare::Handoff::Prepared { result, successor: proven })) => {
                         drop(transaction);
+                        successor = proven;
                         Materialized::from_prepared(
                             parent,
                             header.clone(),
                             &hash,
                             (&main, &child),
                             version,
-                            crate::prepare::Prepared::new(&key, update),
+                            result,
                         )
                     }
                     // reason: the take above accepts only a prepared result.
@@ -1171,7 +1174,10 @@ impl Store {
             }
             (None, _) => None,
         };
-        Ok(Imported { header, hash, body: body.map(Arc::new), justifications, state, order: 0 })
+        Ok((
+            Imported { header, hash, body: body.map(Arc::new), justifications, state, order: 0 },
+            successor,
+        ))
     }
 
     /// Reloads authenticated block changes in import order without executing trie updates.
@@ -1356,7 +1362,8 @@ impl Store {
             finalized,
             head,
         } = operation;
-        let mut imports = Imports { recording: None, imported: None, pending: None, best: head };
+        let mut imports =
+            Imports { recording: None, imported: None, successor: None, pending: None, best: head };
         if let Some(submission) = block {
             self.import_block(
                 submission,
@@ -1365,7 +1372,7 @@ impl Store {
                 &mut imports,
             )?;
         }
-        let Imports { recording, imported, pending, best } = imports;
+        let Imports { recording, imported, successor, pending, best } = imports;
         let (mut chain, disposition) = self.finalizing_chain(finalized, pending)?;
         if let Some(last) = chain.pop() {
             let FinalizingFold { authorities, blocks, changes: enacted } =
@@ -1396,12 +1403,18 @@ impl Store {
         } else {
             let live = imported.as_ref().map(|new| (new.header.number, new.hash.0));
             self.write_held(&aux, recording, |unfinalized, finalized_head| {
-                let mut update = unfinalized.update(
-                    imported,
-                    Finality::None,
-                    best.as_ref(),
-                    finalized_head.as_ref().map(|(_, hash)| hash),
-                )?;
+                let mut update = match (imported, successor) {
+                    (Some(block), Some(target)) => {
+                        self.admit_successor(unfinalized, finalized_head, block, &target)?
+                    }
+                    (block, None) => unfinalized.update(
+                        block,
+                        Finality::None,
+                        best.as_ref(),
+                        finalized_head.as_ref().map(|(_, hash)| hash),
+                    )?,
+                    (None, Some(_)) => return Err(StoreError::InvalidHeaderPath),
+                };
                 if let Some(live) = &live {
                     update.clear_staged_of(live);
                 }
@@ -1409,6 +1422,37 @@ impl Store {
             })?;
         }
         Ok(())
+    }
+
+    /// Rechecks the proof at the head the commit lock protects. The ordinary GRANDPA import
+    /// still owns finality and its auxiliary writes after this transaction admits the child.
+    fn admit_successor(
+        &self,
+        tree: &Tree,
+        head: Option<(u32, H256)>,
+        block: Imported,
+        target: &crate::finality::Finalized,
+    ) -> Result<TreeUpdate, StoreError> {
+        let Some((number, hash)) = head else { return Err(StoreError::InvalidHeaderPath) };
+        let waiting = self.holding.watch();
+        let awaiting = matches!(waiting.borrow().as_ref(), Some(crate::ImportHold::Limit(held))
+            if held.awaiting == crate::Awaiting::Proof && held.finalized == (hash, number));
+        if !awaiting
+            || block.header.parent_hash != hash
+            || number.checked_add(1) != Some(block.header.number)
+            || block.hash != target.hash()
+        {
+            return Err(StoreError::InvalidHeaderPath);
+        }
+        let Some(proof) = target.justification() else {
+            return Err(StoreError::MissingJustification { block: block.header.number });
+        };
+        let verified =
+            self.authority_set().advance(core::slice::from_ref(&block.header), Some(proof))?;
+        if verified.as_ref().is_none_or(|child| child.hash() != block.hash) {
+            return Err(StoreError::InvalidHeaderPath);
+        }
+        tree.proven_successor(block, proof)
     }
 
     /// Imports the genesis block of an operation: the store bootstraps from it where the first
@@ -1584,10 +1628,15 @@ impl Store {
                 imports.best = imports.best.or(Some(hash));
             }
         } else {
-            if !leaf.is_final() {
+            let has_successor = matches!(
+                self.prepared.lock().as_ref(),
+                Some((prepared, crate::prepare::Handoff::Prepared { result: _, successor: Some(_) }))
+                    if *prepared == hash
+            );
+            if !leaf.is_final() && !has_successor {
                 self.held_admission()?;
             }
-            let admitted =
+            let (admitted, successor) =
                 self.hold(parent.as_ref(), header, body, justifications, changes, transaction)?;
             drop(parent.take());
             // reason: a marked head wins over the block's own leaf state, as
@@ -1599,6 +1648,7 @@ impl Store {
                 imports.pending = Some((admitted, justification));
             } else {
                 imports.imported = Some(admitted);
+                imports.successor = successor;
             }
         }
         Ok(())
@@ -1750,7 +1800,7 @@ impl backend::Backend<Block> for Store {
             Some((hash, crate::prepare::Handoff::Received(completed))) => {
                 Some((*hash, Arc::clone(completed)))
             }
-            Some((_, crate::prepare::Handoff::Prepared { key: _, update: _ })) | None => None,
+            Some((_, crate::prepare::Handoff::Prepared { result: _, successor: _ })) | None => None,
         };
         Ok(BlockImportOperation { received, ..BlockImportOperation::default() })
     }

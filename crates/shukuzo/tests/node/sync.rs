@@ -5573,3 +5573,145 @@ async fn a_proven_final_block_this_node_refuses_ends_it() {
     proving.stop().await;
     held.stop().await;
 }
+
+/// The first block of the proven fork is itself an enactment. Store and SDK must adopt the same
+/// signing set before the next justification, and keep it across reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proven_first_successor_advances_grandpa_and_survives_reopen() {
+    let held_directory = shukuzo_test_utils::directory::scratch();
+    let proving_directory = shukuzo_test_utils::directory::scratch();
+    let target_directory = shukuzo_test_utils::directory::scratch();
+    let input = document(&[(genesis().hash(), 0)]);
+    let held_blocks = proven_chain(&genesis(), 1, 1025, 0, &[]);
+    let mut held = sdk_node::<Litep2pNetworkBackend>(
+        &input,
+        held_directory.path(),
+        &["--sync=full"],
+        Role::Full,
+        false,
+    );
+    held.imports.import_blocks(BlockOrigin::Own, incoming(&held_blocks));
+    until(
+        "the stock peer holds the unproven chain",
+        &mut [("held SDK", &mut held.tasks)],
+        &held.client,
+        |info| info.best_number == 1025,
+    )
+    .await;
+
+    let (config, partial) = open(
+        target_directory.path(),
+        &input,
+        &["--sync=full", &format!("--bootnodes={}", held.address())],
+    );
+    let store = Arc::clone(&partial.parts.backend);
+    let closed = store.closed();
+    let client = Arc::clone(&partial.parts.client);
+    let authorities = partial.parts.link.shared_authority_set().clone();
+    let mut consensus = partial.parts.consensus.clone();
+    let (mut node, network, _, _) = Running::start(config, partial);
+    let holding = store.holding().watch();
+    holds(
+        "the store refuses the next unproven block",
+        &mut [("held SDK", &mut held.tasks), ("Shukuzo", &mut node)],
+        async || {
+            matches!(
+                holding.borrow().as_ref(),
+                Some(shukuzo_store::ImportHold::Limit(hold))
+                    if hold.awaiting == shukuzo_store::Awaiting::Proof
+            )
+        },
+    )
+    .await;
+    assert_eq!((client.info().best_number, client.info().finalized_number), (1024, 0));
+
+    let first = aura(&genesis(), 1, vec![scheduled_change()]);
+    let proof = justify(&first, &SEED, 0);
+    let mut proving = sdk_node::<Litep2pNetworkBackend>(
+        &input,
+        proving_directory.path(),
+        &["--sync=full"],
+        Role::Full,
+        false,
+    );
+    proving
+        .imports
+        .import_blocks(BlockOrigin::Own, incoming(&[(first.clone(), Some(proof.clone()))]));
+    until(
+        "the proving SDK finalizes the enactment",
+        &mut [("proving SDK", &mut proving.tasks)],
+        &proving.client,
+        |info| info.finalized_hash == first.hash(),
+    )
+    .await;
+    assert_eq!(proving.authorities.set_id(), 1);
+
+    let tails = proven_chain(&first, 2, 1026, 0, &[]);
+    let second = &tails[0].0;
+    let third = &tails[1].0;
+    proving.imports.import_blocks(BlockOrigin::Own, incoming(&tails));
+    until(
+        "the proving SDK announces a best beyond the held peer",
+        &mut [("proving SDK", &mut proving.tasks)],
+        &proving.client,
+        |info| info.best_number == 1026,
+    )
+    .await;
+    network.add_reserved_peer(proving.address()).unwrap();
+    holds(
+        "Shukuzo commits the proved first block with its justification",
+        &mut [("proving SDK", &mut proving.tasks), ("Shukuzo", &mut node)],
+        async || {
+            client.info().finalized_hash == first.hash()
+                && client.justifications(first.hash()).unwrap().is_some()
+        },
+    )
+    .await;
+    assert_eq!(
+        (store.authority_set().set_id(), authorities.set_id()),
+        (proving.authorities.set_id(), proving.authorities.set_id()),
+        "store and SDK after the proved first successor enacted"
+    );
+
+    until(
+        "Shukuzo imports the next set's blocks",
+        &mut [("proving SDK", &mut proving.tasks), ("Shukuzo", &mut node)],
+        &client,
+        |info| info.best_number >= third.number,
+    )
+    .await;
+    sc_consensus::JustificationImport::import_justification(
+        &mut consensus,
+        second.hash(),
+        second.number,
+        (GRANDPA_ENGINE_ID, justify(second, &SEED, 1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.info().finalized_hash, second.hash());
+    drop((holding, network, consensus, authorities, client, store));
+    node.stop().await;
+    shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
+
+    let (config, partial) = open(target_directory.path(), &input, &["--sync=full"]);
+    let client = Arc::clone(&partial.parts.client);
+    let store = Arc::clone(&partial.parts.backend);
+    let authorities = partial.parts.link.shared_authority_set().clone();
+    let mut consensus = partial.parts.consensus.clone();
+    assert_eq!(client.info().finalized_hash, second.hash());
+    assert_eq!((store.authority_set().set_id(), authorities.set_id()), (1, 1));
+    let (node, _, _, _) = Running::start(config, partial);
+    sc_consensus::JustificationImport::import_justification(
+        &mut consensus,
+        third.hash(),
+        third.number,
+        (GRANDPA_ENGINE_ID, justify(third, &SEED, 1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.info().finalized_hash, third.hash());
+    drop((consensus, authorities, client, store));
+    node.stop().await;
+    proving.stop().await;
+    held.stop().await;
+}

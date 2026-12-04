@@ -271,7 +271,7 @@ async fn settle(
             store.holding().undeclared(block);
             Ok(true)
         }
-        Linked::Above { ancestry } => final_import(store, peers, peer, ancestry, &target).await,
+        Linked::Above { ancestry } => final_import(peers, peer, ancestry, &target).await,
         Linked::Apart => Ok(false),
     }
 }
@@ -280,7 +280,6 @@ async fn settle(
 /// head: finality moves to it and displaces the held blocks off the proven chain. The block is
 /// `target` itself where the proven block is the head's child, and keeps its proof.
 async fn final_import(
-    store: &Store,
     peers: &Peers,
     peer: &PeerId,
     ancestry: Ancestry,
@@ -318,16 +317,22 @@ async fn final_import(
         .verify(block)
         .await
         .map_err(|error| refusal(number, proven, Box::from(error)))?;
-    block.finalized = true;
-    let _ = peers
+    let justified = hash == target.hash() && target.justification().is_some();
+    if justified {
+        block.insert_intermediate(crate::prepared::PROVEN_SUCCESSOR, target.clone());
+    } else {
+        block.finalized = true;
+    }
+    let result = peers
         .consensus
         .import_block(block)
         .await
         .map_err(|error| refusal(number, proven, Box::new(error)))?;
-    if let (true, Some(proof)) = (hash == target.hash(), target.justification()) {
-        let justification = (GRANDPA_ENGINE_ID, Vec::from(proof));
-        sc_client_api::backend::Backend::append_justification(store, hash, justification)
-            .map_err(StoreError::from)?;
+    if !matches!(result, ImportResult::Imported(_) | ImportResult::AlreadyInChain) {
+        return Err(refusal(number, proven, Box::from(format!("its import answered {result:?}"))));
+    }
+    if justified {
+        return imported(peers, target).await;
     }
     event::Finality::Proven { block: number, target: proven }.emit();
     Ok(true)

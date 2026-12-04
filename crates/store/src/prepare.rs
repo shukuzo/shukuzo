@@ -218,7 +218,7 @@ fn sorted(rows: &sp_state_machine::StorageCollection) -> bool {
 )]
 pub(crate) enum Handoff {
     /// A checked execution result for the block's changes.
-    Prepared { key: Key, update: TrieUpdate },
+    Prepared { result: Prepared, successor: Option<crate::finality::Finalized> },
     /// The completed reception of the block's state, imported in place of its pairs.
     Received(Arc<crate::execution::Completed>),
 }
@@ -234,9 +234,6 @@ impl fmt::Debug for Prepared {
     }
 }
 impl Prepared {
-    pub(crate) const fn new(key: &Key, update: TrieUpdate) -> Self {
-        Self { key: *key, update }
-    }
     pub(crate) fn checked(
         self,
         root: &H256,
@@ -277,7 +274,16 @@ impl Backend {
     }
     /// Hands the checked result to the state import of the block `hash` names.
     pub fn publish(&self, hash: &H256, result: Prepared) -> Handed<'_> {
-        self.hand(hash, Handoff::Prepared { key: result.key, update: result.update })
+        self.hand(hash, Handoff::Prepared { result, successor: None })
+    }
+    /// Hands the checked execution of a justified first successor to its import. The store
+    /// rechecks the proof against its current finalized parent before displacing any held fork.
+    pub fn publish_successor(
+        &self,
+        result: Prepared,
+        target: crate::finality::Finalized,
+    ) -> Handed<'_> {
+        self.hand(&target.hash(), Handoff::Prepared { result, successor: Some(target) })
     }
     /// Hands the target's completed reception to the state import of the block `hash` names.
     pub fn hand_received(
