@@ -212,33 +212,32 @@ struct Flattened {
     row: RawRow,
 }
 
-/// A stored row as its merkle entry with its key, threshold flag and value, or `None` for a
-/// deletion.
+/// A head row as its merkle entry with its key, threshold flag and value.
 fn flat_row(
+    trie: &flat::Trie<'_, flat::MainKey>,
     row: Result<
         (AccessGuard<'_, &'static [u8]>, AccessGuard<'_, flat::Row<'static>>),
         redb::StorageError,
     >,
-) -> Option<Result<Flattened, redb::StorageError>> {
-    let (key, value) = match row {
-        Ok(row) => row,
-        Err(error) => return Some(Err(error)),
-    };
-    let StorageBytes { hashed, bytes: value } = value.value().value?;
-    Some(Ok(Flattened {
-        entry: Entry::of(key.value()).into_owned(),
+) -> Result<Flattened, StoreError> {
+    let (key, head) = row?;
+    let key = key.value();
+    let value = flat::value(&trie.values, key, &head.value())?;
+    let StorageBytes { hashed, bytes: value } = value.get();
+    Ok(Flattened {
+        entry: Entry::of(key).into_owned(),
         row: RawRow {
-            key: Vec::from(key.value()),
+            key: Vec::from(key),
             value: StorageBytes { hashed, bytes: Vec::from(value) },
         },
-    }))
+    })
 }
 
-/// Rebuilds the merkle values of a table.
+/// Rebuilds the merkle values of a main trie's flat state.
 pub(crate) fn merkle(
-    table: &redb::Table<'_, &'static [u8], flat::Row<'static>>,
+    trie: &flat::Trie<'_, flat::MainKey>,
 ) -> Result<(MerkleValues, MemoryDB<BlakeTwo256>), StoreError> {
-    let mut rows = table.iter()?.filter_map(flat_row).peekable();
+    let mut rows = trie.head.iter()?.map(|row| flat_row(trie, row)).peekable();
     let mut db = MemoryDB::<BlakeTwo256>::default();
     let mut elements = Vec::new();
     while let Some(row) = rows.next() {
@@ -298,7 +297,7 @@ fn bootstrap_merkle_matches_full_rebuild() {
         let directory = tempfile::tempdir().unwrap();
         let db = redb::Database::create(directory.path().join("state.redb")).unwrap();
         let write = db.begin_write().unwrap();
-        let mut table = write.open_table(STATE).unwrap();
+        let mut tables = flat::Trie::open(&write, &flat::MAIN).unwrap();
         let rows: Vec<_> = input
             .iter()
             .enumerate()
@@ -309,12 +308,12 @@ fn bootstrap_merkle_matches_full_rebuild() {
                         1 => true,
                         _ => index % 2 == 0,
                     };
-                let _ = table
-                    .insert(
-                        key.as_slice(),
-                        flat::Row::at(Some(StorageBytes { hashed, bytes: value.as_slice() }), 0),
-                    )
-                    .unwrap();
+                flat::tests::set(
+                    &mut tables,
+                    &key.as_slice(),
+                    Some(StorageBytes { hashed, bytes: value.as_slice() }),
+                    flat::History::at(0),
+                );
                 RawRow { key: key.clone(), value: StorageBytes { hashed, bytes: value.clone() } }
             })
             .collect();
@@ -354,7 +353,7 @@ fn bootstrap_merkle_matches_full_rebuild() {
             elements.push(merkle::Row { entry, value: StorageBytes { hashed, bytes: value } });
         }
         let expected = MerkleValues::new(elements).unwrap();
-        let result = merkle(&table);
+        let result = merkle(&tables);
         assert!(result.is_ok());
         let (actual, nodes) = result.unwrap();
         assert_eq!(actual.root(), root, "layout {layout}");
@@ -367,13 +366,13 @@ fn bootstrap_merkle_matches_full_rebuild() {
             assert!(read.is_ok());
             assert_eq!(read.unwrap(), Some(value.clone()));
         }
-        assert_eq!(table.len().unwrap(), rows.len() as u64);
+        assert_eq!(tables.head.len().unwrap(), rows.len() as u64);
     }
     let directory = tempfile::tempdir().unwrap();
     let db = redb::Database::create(directory.path().join("state.redb")).unwrap();
     let write = db.begin_write().unwrap();
-    let table = write.open_table(STATE).unwrap();
-    let (values, nodes) = merkle(&table).unwrap();
+    let trie = flat::Trie::open(&write, &flat::MAIN).unwrap();
+    let (values, nodes) = merkle(&trie).unwrap();
     assert_eq!(values.elements(), []);
     assert_eq!(values.root(), merkle::EMPTY_TRIE_ROOT);
     assert_eq!(nodes.get(&values.root(), EMPTY_PREFIX), Some(vec![0]));

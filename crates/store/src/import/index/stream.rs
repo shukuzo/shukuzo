@@ -607,14 +607,13 @@ mod tests {
             (left.key(), left.block).cmp(&(right.key(), right.block))
         });
         crate::store::tests::stated(&store, |write| {
-            let _ = write
-                .open_table(crate::state::STATE)
-                .unwrap()
-                .insert(
-                    [prefix.bytes(), alice.as_slice()].concat().as_slice(),
-                    crate::state::flat::Row::at(Some(StorageBytes::inline(&[][..])), 0),
-                )
-                .unwrap();
+            crate::state::flat::tests::insert(
+                write,
+                crate::state::flat::MAIN,
+                [prefix.bytes(), alice.as_slice()].concat().as_slice(),
+                Some(StorageBytes::inline(&[][..])),
+                0,
+            );
         });
         let write = store.core().db.begin_write().unwrap();
         inventory(&write, prefix.bytes());
@@ -718,14 +717,13 @@ mod tests {
         let _ = output.persist(directory.path().join(identity.name())).unwrap();
         let record = file::tests::record(&store, identity, &kind, 1);
         crate::store::tests::stated(&store, |write| {
-            let _ = write
-                .open_table(crate::state::STATE)
-                .unwrap()
-                .insert(
-                    key.as_slice(),
-                    crate::state::flat::Row::at(Some(StorageBytes::inline(&[][..])), 0),
-                )
-                .unwrap();
+            crate::state::flat::tests::insert(
+                write,
+                crate::state::flat::MAIN,
+                key.as_slice(),
+                Some(StorageBytes::inline(&[][..])),
+                0,
+            );
         });
         let write = store.core().db.begin_write().unwrap();
         let mut publication = store.core().facts();
@@ -825,14 +823,15 @@ mod tests {
             &[shukuzo_test_support::spec::small_genesis()],
         );
         crate::store::tests::stated(&store, |write| {
-            let mut state = write.open_table(crate::state::STATE).unwrap();
+            let mut state =
+                crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
             for key in present {
-                let _ = state
-                    .insert(
-                        key.as_slice(),
-                        crate::state::flat::Row::at(Some(StorageBytes::inline(&[][..])), 0),
-                    )
-                    .unwrap();
+                crate::state::flat::tests::set(
+                    &mut state,
+                    &key.as_slice(),
+                    Some(StorageBytes::inline(&[][..])),
+                    crate::state::flat::History::at(0),
+                );
             }
         });
         let write = store.core().db.begin_write().unwrap();

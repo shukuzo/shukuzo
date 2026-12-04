@@ -417,7 +417,7 @@ impl VersionCursor {
         let mut flat = self
             .flat
             .as_ref()
-            .and_then(|row| row.value().next(first))
+            .and_then(|row| row.history().next(first))
             .filter(|range| *range <= last);
         while let Some(range) = flat {
             let Some(row) = self.flat.as_ref() else { break };
@@ -426,7 +426,7 @@ impl VersionCursor {
             }
             flat = range
                 .checked_add(1)
-                .and_then(|next| row.value().next(next))
+                .and_then(|next| row.history().next(next))
                 .filter(|range| *range <= last);
         }
         let indexed = self.indexes.find_in(

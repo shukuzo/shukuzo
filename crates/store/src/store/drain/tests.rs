@@ -479,15 +479,22 @@ impl History {
         self,
         change: impl FnOnce(&redb::WriteTransaction, &redb::WriteTransaction),
     ) -> Self {
+        self.reopened_over(|directory| {
+            let db = redb::Database::open(directory.join("store.redb")).unwrap();
+            let state = redb::Database::open(directory.join(crate::store::view::FILE)).unwrap();
+            let (write, stated) = (db.begin_write().unwrap(), state.begin_write().unwrap());
+            change(&write, &stated);
+            stated.commit().unwrap();
+            write.commit().unwrap();
+        })
+    }
+
+    /// This history with its store closed, `closed` run over its directory, and the store
+    /// opened again over it.
+    pub(crate) fn reopened_over(self, closed: impl FnOnce(&std::path::Path)) -> Self {
         let Self { store, states, chain, sdk, authorities, _directory } = self;
         drop(store);
-        let db = redb::Database::open(_directory.path().join("store.redb")).unwrap();
-        let state = redb::Database::open(_directory.path().join(crate::store::view::FILE)).unwrap();
-        let (write, stated) = (db.begin_write().unwrap(), state.begin_write().unwrap());
-        change(&write, &stated);
-        stated.commit().unwrap();
-        write.commit().unwrap();
-        drop((db, state));
+        closed(_directory.path());
         let pool =
             || std::sync::Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
         let store = crate::Store::open_existing(
@@ -678,14 +685,10 @@ fn drain_writes_only_its_segment() {
     }
     let store = &history.store;
     let rows = || {
-        let published = store.core.published.load();
-        let state = published.state().unwrap();
+        let read = store.core.state.begin_read().unwrap();
         [&first, &second].map(|key| {
-            state.get(key.as_slice()).unwrap().map(|row| {
-                let row = row.value();
-                let value = row.value.map(|value| value.bytes.to_vec());
-                (value, row.block, row.runs().collect::<Vec<_>>())
-            })
+            crate::state::flat::tests::fact(&read, crate::state::flat::MAIN, key.as_slice())
+                .map(|fact| (fact.value.map(|value| value.bytes), fact.block, fact.runs))
         })
     };
     let branches = || {

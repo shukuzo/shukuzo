@@ -484,7 +484,7 @@ impl<R: StorageRow> HistoryRows<R> {
     }
 
     pub(crate) fn buffered(&mut self) -> Option<<Self as Iterator>::Item> {
-        self.buffered_position().map(|row| row.map(|row| self.pair(row)))
+        self.buffered_position().map(|row| row.and_then(|row| self.pair(row)))
     }
 
     /// The selected row's key in this cursor's capture.
@@ -503,8 +503,8 @@ impl<R: StorageRow> HistoryRows<R> {
             .expect("a returned held place names a present row")
     }
 
-    /// Borrows the value from the flat guard at the current position.
-    pub(crate) fn flat_value(&self) -> StorageBytes<&[u8]> {
+    /// The value of the head row at the current position.
+    pub(crate) fn flat_value(&self) -> Result<crate::state::flat::Value<'_>, StoreError> {
         self.flat_position().value()
     }
 
@@ -517,8 +517,8 @@ impl<R: StorageRow> HistoryRows<R> {
         branch.changes(place)
     }
 
-    fn pair(&self, row: PositionedRow<R::Value>) -> (Vec<u8>, R::Value) {
-        match row {
+    fn pair(&self, row: PositionedRow<R::Value>) -> Result<(Vec<u8>, R::Value), StoreError> {
+        Ok(match row {
             PositionedRow::Ready { key, value } => (key, value),
             PositionedRow::File { key, value } => {
                 let stored = match value {
@@ -528,23 +528,34 @@ impl<R: StorageRow> HistoryRows<R> {
                 (Vec::from(key.key()), R::value(stored))
             }
             PositionedRow::Flat => {
-                (Vec::from(self.flat_position().key()), Self::owned_value(|| self.flat_value()))
+                let position = self.flat_position();
+                let value = if R::VALUES {
+                    Self::owned_value(&position.value()?.get())
+                } else {
+                    Self::no_value()
+                };
+                (Vec::from(position.key()), value)
             }
             PositionedRow::Held(place) => {
                 let key = Vec::from(self.position_key(&row));
-                (key, Self::owned_value(|| self.held_value(place)))
+                let value = if R::VALUES {
+                    Self::owned_value(&self.held_value(place))
+                } else {
+                    Self::no_value()
+                };
+                (key, value)
             }
-        }
+        })
     }
 
-    fn owned_value<'row>(value: impl FnOnce() -> StorageBytes<&'row [u8]>) -> R::Value {
-        let value = if R::VALUES {
-            let value = value();
-            StorageBytes { hashed: value.hashed, bytes: Vec::from(value.bytes) }
-        } else {
-            StorageBytes::inline(Vec::new())
-        };
-        R::value(value)
+    /// The owned copy of a value.
+    fn owned_value(value: &StorageBytes<&[u8]>) -> R::Value {
+        R::value(StorageBytes { hashed: value.hashed, bytes: Vec::from(value.bytes) })
+    }
+
+    /// The value of a key projection, which reads none.
+    fn no_value() -> R::Value {
+        R::value(StorageBytes::inline(Vec::new()))
     }
 
     fn buffered_position(&mut self) -> Option<Result<PositionedRow<R::Value>, StoreError>> {
@@ -867,7 +878,7 @@ impl<R: StorageRow> Iterator for HistoryRows<R> {
     type Item = Result<(Vec<u8>, R::Value), StoreError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.next_position().map(|row| row.map(|row| self.pair(row)))
+        self.next_position().map(|row| row.and_then(|row| self.pair(row)))
     }
 }
 
@@ -976,16 +987,17 @@ pub(crate) fn node(
     if prefix.1.is_none() {
         exact_probe();
     }
+    let view = &tables.published.view;
     if prefix.1.is_none()
-        && let Some(row) = tables.state()?.get(prefix.0)?
-        && let Some(value) = row.value().value
-        && let Some(node) = leaf(hash, prefix, prefix.0, &value, cache)
+        && let Some(row) = view.head()?.get(prefix.0)?
+        && let Some(node) =
+            leaf(hash, prefix, prefix.0, &row.value(), view.values()?, &prefix.0, cache)?
     {
         return Ok(Some(node));
     }
     let (from, to) = super::node_bounds(prefix);
     range_probe();
-    let main = tables.state()?.range::<&[u8]>((
+    let mut main = view.head()?.range::<&[u8]>((
         Bound::Included(from.as_slice()),
         match &to {
             Bound::Included(end) => Bound::Included(end.as_slice()),
@@ -993,15 +1005,11 @@ pub(crate) fn node(
             Bound::Unbounded => Bound::Unbounded,
         },
     ))?;
-    let mut present = main.filter(crate::state::flat::present);
-    let first = present.next().transpose()?;
-    if let Some((found, value)) = first
-        && let Some(value) = value.value().value
+    if let Some((found, row)) = main.next().transpose()?
+        && let found = found.value()
+        && let Some(node) = leaf(hash, prefix, found, &row.value(), view.values()?, &found, cache)?
     {
-        let node = leaf(hash, prefix, found.value(), &value, cache);
-        if node.is_some() {
-            return Ok(node);
-        }
+        return Ok(Some(node));
     }
     child_node(&tables, hash, prefix, cache)
 }
@@ -1016,13 +1024,13 @@ fn child_node(
     cache: &crate::nodes::SharedCache,
 ) -> Result<Option<Vec<u8>>, StoreError> {
     let root_prefix = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
-    let roots = tables.state()?;
+    let view = &tables.published.view;
+    let roots = view.head()?;
     let mut child = [root_prefix, prefix.0].concat();
     for length in (0..=prefix.0.len()).rev() {
         child.truncate(root_prefix.len() + length);
         exact_probe();
-        let Some(root) = roots.get(child.as_slice())? else { continue };
-        if root.value().value.is_none() {
+        if roots.get(child.as_slice())?.is_none() {
             continue;
         }
         let child = child.as_slice();
@@ -1035,15 +1043,14 @@ fn child_node(
             Bound::Unbounded => Bound::Unbounded,
         };
         range_probe();
-        let mut rows = tables
-            .children()?
-            .range::<(&[u8], &[u8])>((Bound::Included((child, child_from.as_slice())), upper))?
-            .filter(crate::state::flat::present);
-        let first_child = rows.next().transpose()?;
-        if let Some((found, value)) = first_child
-            && found.value().0 == child
-            && let Some(value) = value.value().value
-            && let Some(node) = leaf(hash, &position, found.value().1, &value, cache)
+        let mut rows = view
+            .child_head()?
+            .range::<(&[u8], &[u8])>((Bound::Included((child, child_from.as_slice())), upper))?;
+        if let Some((found, row)) = rows.next().transpose()?
+            && let key = found.value()
+            && key.0 == child
+            && let Some(node) =
+                leaf(hash, &position, key.1, &row.value(), view.child_values()?, &key, cache)?
         {
             return Ok(Some(node));
         }
@@ -1051,46 +1058,46 @@ fn child_node(
     Ok(None)
 }
 
-fn raw_value(
+/// The node at `hash` that `key`'s head row `row`, stored at `stored`, makes at `prefix`: its
+/// value node where `hash` is the value's, else its leaf. The leaf is the row's: a long hashed
+/// value's hash is in the row, so only a value node, or a long value the trie keeps inline,
+/// reads `values`.
+fn leaf<K: redb::Key + 'static>(
     hash: &H256,
     prefix: &hash_db::Prefix<'_>,
     key: &[u8],
-    stored: &StorageBytes<&[u8]>,
-) -> Option<Vec<u8>> {
-    let StorageBytes { hashed, bytes: value } = *stored;
-    let whole = prefix.1.is_none() && key == prefix.0;
-    if whole && hashed && BlakeTwo256::hash(value) == *hash {
-        return Some(Vec::from(value));
-    }
-    None
-}
-
-fn leaf(
-    hash: &H256,
-    prefix: &hash_db::Prefix<'_>,
-    key: &[u8],
-    stored: &StorageBytes<&[u8]>,
+    row: &crate::state::flat::Row<'_>,
+    values: &redb::ReadOnlyTable<K, &'static [u8]>,
+    stored: &K::SelfType<'_>,
     cache: &crate::nodes::SharedCache,
-) -> Option<Vec<u8>> {
-    if let Some(value) = raw_value(hash, prefix, key, stored) {
-        return Some(value);
+) -> Result<Option<Vec<u8>>, StoreError> {
+    use crate::state::flat::Held;
+    let value_hash = match row.held {
+        Held::Out(out) if row.hashed => Some(H256(*out)),
+        Held::Inline(value) if row.hashed => Some(BlakeTwo256::hash(value)),
+        Held::Out(_) | Held::Inline(_) => None,
+    };
+    if prefix.1.is_none() && key == prefix.0 && value_hash == Some(*hash) {
+        let value = crate::state::flat::value(values, stored, row)?;
+        return Ok(Some(Vec::from(value.get().bytes)));
     }
-    let StorageBytes { hashed, bytes: value } = *stored;
     let partial = trie_db::NibbleSlice::new_offset(key, super::nibbles(prefix));
-    let value_hash;
-    let value = if hashed {
-        value_hash = BlakeTwo256::hash(value);
-        trie_db::node::Value::Node(value_hash.as_bytes())
-    } else {
-        trie_db::node::Value::Inline(value)
+    let long;
+    let value = match (&value_hash, row.held) {
+        (Some(value_hash), _) => trie_db::node::Value::Node(value_hash.as_bytes()),
+        (None, Held::Inline(value)) => trie_db::node::Value::Inline(value),
+        (None, Held::Out(_)) => {
+            long = crate::state::flat::value(values, stored, row)?;
+            trie_db::node::Value::Inline(long.get().bytes)
+        }
     };
     let node =
         sp_trie::NodeCodec::<BlakeTwo256>::leaf_node(partial.right_iter(), partial.len(), value);
     if BlakeTwo256::hash(&node) != *hash {
-        return None;
+        return Ok(None);
     }
     cache.insert_copy(hash, &node);
-    Some(node)
+    Ok(Some(node))
 }
 
 /// The merkle values after `block`, reconstructed and checked against its header's `root`.
@@ -1244,7 +1251,8 @@ fn flat_value<T>(
     let row = match child {
         None => {
             reads::record(|counts| counts.flat_probes += 1);
-            published.state()?.get(key)?
+            let view = &published.published.view;
+            crate::state::flat::live(view.head()?, view.values()?, &key)?
         }
         Some(_) => {
             let mut selections = publication.selections.lock();
@@ -1259,14 +1267,10 @@ fn flat_value<T>(
         }
     };
     reads::record(|counts| counts.flat_answers += 1);
-    let found = if let Some(row) = &row
-        && let Some(value) = row.value().value
-    {
-        Some(StorageBytes { hashed: value.hashed, bytes: Cow::Borrowed(value.bytes) })
-    } else {
-        None
-    };
-    receive(found)
+    let found = row.as_ref().and_then(crate::state::flat::Found::value);
+    receive(
+        found.map(|value| StorageBytes { hashed: value.hashed, bytes: Cow::Borrowed(value.bytes) }),
+    )
 }
 
 /// Whether the published indexes hold `target`'s entry at `block`.
@@ -1380,8 +1384,28 @@ impl Selections {
     }
 }
 
-type Children =
-    redb::ReadOnlyTable<Stored<(&'static [u8], &'static [u8])>, crate::state::flat::Row<'static>>;
+/// A child trie table read by encoded key.
+type ChildTable<V> = redb::ReadOnlyTable<Stored<crate::state::flat::ChildKey>, V>;
+
+/// A child entry's flat tables, `values` and `graves` opened by the first read that needs them,
+/// and the encoded key of its last read: its prefixed child storage key and the key.
+struct ChildFlat {
+    head: ChildTable<crate::state::flat::Row<'static>>,
+    values: Option<ChildTable<&'static [u8]>>,
+    graves: Option<ChildTable<crate::state::flat::History<'static>>>,
+    encoded: Vec<u8>,
+    /// The length of the encoded prefixed child storage key.
+    prefix: usize,
+}
+
+/// `table` of the child tries, read by encoded key.
+fn child_table<V: redb::Value + 'static>(
+    published: &Committed,
+    table: redb::TableDefinition<'_, crate::state::flat::ChildKey, V>,
+) -> Result<ChildTable<V>, StoreError> {
+    let table = redb::TableDefinition::<Stored<crate::state::flat::ChildKey>, V>::new(table.name());
+    Ok(published.published.view.read.open_table(table)?)
+}
 
 /// One entry's sources at a block: the inventory's proof of its absence, its boundary and
 /// snapshot, and its changes files of each file range a read selected from, each with the reader
@@ -1393,7 +1417,7 @@ pub(crate) struct Selection {
     snapshot: Option<(u32, Opened)>,
     /// The entry's changes files starting in each file range, oldest first.
     ranges: Vec<(u32, Vec<Opened>)>,
-    child: Option<(Children, Vec<u8>, usize)>,
+    child: Option<ChildFlat>,
     /// What the selection holds besides its open readers, each of which holds its own.
     charge: Charge,
 }
@@ -1443,15 +1467,16 @@ impl Selection {
                     prefixed.as_slice(),
                     &[][..],
                 ));
-                let prefix_len = encoded.len();
+                let stem = encoded.len();
                 charge.reserve(&mut encoded, key_bytes)?;
-                let definition = redb::TableDefinition::<
-                    Stored<(&'static [u8], &'static [u8])>,
-                    crate::state::flat::Row<'static>,
-                >::new(crate::state::CHILDREN.name());
-                charge.grow(definition.name().len())?;
-                let table = published.published.view.read.open_table(definition)?;
-                Some((table, encoded, prefix_len))
+                let tables = crate::state::flat::CHILDREN;
+                charge.grow(
+                    tables.head.name().len()
+                        + tables.values.name().len()
+                        + tables.graves.name().len(),
+                )?;
+                let head = child_table(published, tables.head)?;
+                Some(ChildFlat { head, values: None, graves: None, encoded, prefix: stem })
             }
             Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => None,
         };
@@ -1465,6 +1490,7 @@ impl Selection {
         })
     }
 
+    /// `key`'s flat state in the entry: its live row, or else its grave.
     pub(crate) fn flat(
         &mut self,
         published: &Committed,
@@ -1473,17 +1499,32 @@ impl Selection {
         admit: &mut Charge,
     ) -> Result<Option<crate::import::history::point::FlatRow>, StoreError> {
         match &mut self.child {
-            Some((table, encoded, prefix)) => {
+            Some(child) => {
                 reads::record(|counts| counts.flat_probes += 1);
                 crate::history::point_got();
-                encoded.truncate(*prefix);
-                self.charge.reserve(encoded, key.len())?;
-                encoded.extend_from_slice(key);
-                Ok(table.get(encoded.as_slice())?)
+                child.encoded.truncate(child.prefix);
+                self.charge.reserve(&mut child.encoded, key.len())?;
+                child.encoded.extend_from_slice(key);
+                let tables = crate::state::flat::CHILDREN;
+                let values = match child.values.take() {
+                    Some(values) => values,
+                    None => child_table(published, tables.values)?,
+                };
+                let values = child.values.insert(values);
+                let encoded = child.encoded.as_slice();
+                if let Some(found) = crate::state::flat::live(&child.head, values, &encoded)? {
+                    return Ok(Some(found));
+                }
+                let graves = match child.graves.take() {
+                    Some(graves) => graves,
+                    None => child_table(published, tables.graves)?,
+                };
+                let graves = child.graves.insert(graves);
+                Ok(graves.get(encoded)?.map(crate::state::flat::Found::dead))
             }
             None => {
                 let point = crate::import::history::point::EntryKey { entry, key };
-                Ok(crate::import::history::point::flat(published, &point, admit)?)
+                crate::import::history::point::flat(published, &point, admit)
             }
         }
     }
@@ -2065,19 +2106,20 @@ pub(crate) mod tests {
         let (code, inline) = (vec![5; 64], vec![7]);
         let write = store.core().state.begin_write().unwrap();
         {
-            let mut state = write.open_table(crate::state::STATE).unwrap();
-            let _ = state
-                .insert(
-                    b"hashed".as_slice(),
-                    crate::state::flat::Row::at(Some(StorageBytes::hashed(code.as_slice())), 0),
-                )
-                .unwrap();
-            let _ = state
-                .insert(
-                    b"inline".as_slice(),
-                    crate::state::flat::Row::at(Some(StorageBytes::inline(inline.as_slice())), 0),
-                )
-                .unwrap();
+            let mut state =
+                crate::state::flat::Trie::open(&write, &crate::state::flat::MAIN).unwrap();
+            crate::state::flat::tests::set(
+                &mut state,
+                &b"hashed".as_slice(),
+                Some(StorageBytes::hashed(code.as_slice())),
+                crate::state::flat::History::at(0),
+            );
+            crate::state::flat::tests::set(
+                &mut state,
+                &b"inline".as_slice(),
+                Some(StorageBytes::inline(inline.as_slice())),
+                crate::state::flat::History::at(0),
+            );
         }
         write.commit().unwrap();
         let merkle = MerkleValues::new(vec![
@@ -2268,14 +2310,13 @@ pub(crate) mod tests {
         );
         let large = vec![7; 400 << 10];
         crate::store::tests::stated(&store, |write| {
-            let _ = write
-                .open_table(crate::state::STATE)
-                .unwrap()
-                .insert(
-                    b"flat".as_slice(),
-                    crate::state::flat::Row::at(Some(StorageBytes::inline(large.as_slice())), 1),
-                )
-                .unwrap();
+            crate::state::flat::tests::insert(
+                write,
+                crate::state::flat::MAIN,
+                b"flat".as_slice(),
+                Some(StorageBytes::inline(large.as_slice())),
+                1,
+            );
         });
         let write = store.core().db.begin_write().unwrap();
         let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (1, [1; 32])).unwrap();
@@ -4010,18 +4051,19 @@ pub(crate) mod tests {
         let child_lengths = [0, 1, 230, 231, 232, 65_512, 65_513, 65_514];
         let key_lengths = [0, 1, 253, 254, 65_535, 65_536];
         crate::store::tests::stated(&store, |write| {
-            let mut table = write.open_table(crate::state::CHILDREN).unwrap();
+            let mut table =
+                crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN).unwrap();
             for child_length in child_lengths {
                 let child = ChildInfo::new_default(&vec![7; child_length]);
                 let prefixed = child.prefixed_storage_key();
                 for key_length in key_lengths {
                     let key = vec![9; key_length];
-                    let _ = table
-                        .insert(
-                            (prefixed.as_slice(), key.as_slice()),
-                            crate::state::flat::Row::at(Some(StorageBytes::inline(b"value")), 1),
-                        )
-                        .unwrap();
+                    crate::state::flat::tests::set(
+                        &mut table,
+                        &(prefixed.as_slice(), key.as_slice()),
+                        Some(StorageBytes::inline(b"value")),
+                        crate::state::flat::History::at(1),
+                    );
                 }
             }
         });
@@ -4041,18 +4083,10 @@ pub(crate) mod tests {
                     .flat(&published, &entry, &key, &mut Charge::default())
                     .unwrap()
                     .unwrap();
-                let (_, encoded, _) = selection.child.as_ref().unwrap();
+                let encoded = &selection.child.as_ref().unwrap().encoded;
                 assert_eq!(*encoded, expected, "child={child_length} key={key_length}");
-                assert_eq!(
-                    actual.value(),
-                    published
-                        .children()
-                        .unwrap()
-                        .get((prefixed.as_slice(), key.as_slice()))
-                        .unwrap()
-                        .unwrap()
-                        .value()
-                );
+                assert_eq!(actual.value(), Some(StorageBytes::inline(b"value".as_slice())));
+                assert_eq!(actual.history().block, 1);
             }
         }
     }
@@ -4069,13 +4103,13 @@ pub(crate) mod tests {
         let budget = Arc::new(Budget::new(1024).unwrap());
         let available = budget.remaining_shared();
         let mut selection = Selection::new(&published, 0, &entry, 4, Some(&budget)).unwrap();
-        let capacity = selection.child.as_ref().unwrap().1.capacity();
+        let capacity = selection.child.as_ref().unwrap().encoded.capacity();
         let remaining = budget.remaining_shared();
         let longer = vec![9; 256];
         assert!(
             selection.flat(&published, &entry, &longer, &mut Charge::default()).unwrap().is_none()
         );
-        let grown = selection.child.as_ref().unwrap().1.capacity();
+        let grown = selection.child.as_ref().unwrap().encoded.capacity();
         assert!(grown > capacity);
         assert_eq!(remaining - budget.remaining_shared(), grown - capacity);
         for key in [longer.as_slice(), &[9; 4]] {
@@ -4093,7 +4127,7 @@ pub(crate) mod tests {
             .map(|row| row.is_some())
             .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
-        assert_eq!(selection.child.as_ref().unwrap().1.capacity(), grown);
+        assert_eq!(selection.child.as_ref().unwrap().encoded.capacity(), grown);
         assert_eq!(budget.remaining_shared(), remaining);
         drop(selection);
         assert_eq!(budget.remaining_shared(), available);

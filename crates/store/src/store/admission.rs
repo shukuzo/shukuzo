@@ -20,7 +20,7 @@ use crate::chain::Persisted;
 use crate::file::{self, Kind, Range, Storage};
 use crate::import::index::identity::{self, Interpretation};
 use crate::pruning::Pruning;
-use crate::state::{CHILDREN, STATE, flat};
+use crate::state::flat;
 use crate::store::block_times::BlockTimeOrder;
 use crate::store::{
     CHAIN, DRAINED, FLAT_ROWS, KEY_LOOKUP, Lock, METADATA, PRUNING, RAW_FILES, RAW_PENDING,
@@ -332,27 +332,29 @@ fn state_identity(chain: &ReadTransaction, state: &ReadTransaction) -> Result<()
 }
 
 fn flat_rows(chain: &ReadTransaction, state: &ReadTransaction) -> Result<(), StoreError> {
-    let layout = state.open_table(view::METADATA)?.get(view::FLAT_LAYOUT)?.map(|row| row.value());
-    if layout != Some(flat::LAYOUT) {
-        return Err(StoreError::UnsupportedFlatLayout { found: layout });
-    }
     let revision = chain.open_table(METADATA)?.get(FLAT_ROWS)?.map(|row| row.value());
     if revision != Some(flat::VERSION) {
         return Err(StoreError::UnsupportedFlatRevision { found: revision });
     }
-    check_flat(state, STATE)?;
-    check_flat(state, CHILDREN)
+    // reason: the open upgrades a flat state of the earlier layout, checking each row it moves.
+    if view::layout(state)? == Some(flat::upgrade::FROM) {
+        return Ok(());
+    }
+    check_flat(state, flat::MAIN.head, flat::admit_head)?;
+    check_flat(state, flat::MAIN.graves, flat::admit_grave)?;
+    check_flat(state, flat::CHILDREN.head, flat::admit_head)?;
+    check_flat(state, flat::CHILDREN.graves, flat::admit_grave)
 }
 
-fn check_flat<K: redb::Key + 'static>(
+fn check_flat<K: redb::Key + 'static, V: redb::Value + 'static>(
     state: &ReadTransaction,
-    table: TableDefinition<'_, K, flat::Row<'static>>,
+    table: TableDefinition<'_, K, V>,
+    admit: fn(&[u8]) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    let rows =
-        state.open_table(TableDefinition::<K, Stored<flat::Row<'static>>>::new(table.name()))?;
+    let rows = state.open_table(TableDefinition::<K, Stored<V>>::new(table.name()))?;
     for row in rows.iter()? {
         let (_, row) = row?;
-        flat::admit(row.value())?;
+        admit(row.value())?;
     }
     Ok(())
 }

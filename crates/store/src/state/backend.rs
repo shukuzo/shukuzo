@@ -3777,16 +3777,16 @@ pub(crate) mod tests {
     /// The rows of a store that its root updates read beside its merkle values: every positioned
     /// branch, and every child trie row.
     /// The branch rows, and each child row's value, block and ranges.
-    type RootRows = (
-        Vec<(Vec<u8>, (i32, Vec<u8>))>,
-        Vec<((Vec<u8>, Vec<u8>), (Option<StorageBytes<Vec<u8>>>, u32, Vec<u32>))>,
-    );
+    type RootRows =
+        (Vec<(Vec<u8>, (i32, Vec<u8>))>, Vec<(Vec<u8>, crate::state::flat::tests::Fact)>);
 
     /// Removes `store`'s root rows and its cached nodes, and returns the removed rows.
     fn remove_root_rows(store: &crate::Store) -> RootRows {
+        let read = store.core().state.begin_read().unwrap();
+        let (children, _) = crate::state::flat::tests::facts(&read, crate::state::flat::CHILDREN);
+        drop(read);
         let rows = crate::store::tests::stated(store, |write| {
             let mut branches = write.open_table(crate::nodes::branches::BRANCHES).unwrap();
-            let mut children = write.open_table(crate::state::CHILDREN).unwrap();
             let rows: RootRows = (
                 branches
                     .iter()
@@ -3797,20 +3797,14 @@ pub(crate) mod tests {
                         (key.value().to_vec(), (count, node.to_vec()))
                     })
                     .collect(),
-                children
-                    .iter()
-                    .unwrap()
-                    .map(|row| {
-                        let (key, value) = row.unwrap();
-                        let ((child, key), row) = (key.value(), value.value());
-                        let value = row.value.map(StorageBytes::into_owned);
-                        let ranges = row.runs().flatten().collect();
-                        ((child.to_vec(), key.to_vec()), (value, row.block, ranges))
-                    })
-                    .collect(),
+                children.into_iter().collect(),
             );
             branches.retain(|_, _| false).unwrap();
-            children.retain(|_, _| false).unwrap();
+            let mut children =
+                crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN).unwrap();
+            children.head.retain(|_, _| false).unwrap();
+            children.values.retain(|_, _| false).unwrap();
+            children.graves.retain(|_, _| false).unwrap();
             rows
         });
         crate::nodes::tests::clear(store.nodes());
@@ -3825,16 +3819,17 @@ pub(crate) mod tests {
             for (key, (count, node)) in branches {
                 let _ = table.insert(key.as_slice(), (*count, node.as_slice())).unwrap();
             }
-            let mut table = write.open_table(crate::state::CHILDREN).unwrap();
-            for ((child, key), (value, block, ranges)) in children {
-                let ranges = crate::state::flat::Ranges::ascending(ranges.iter().copied());
-                let value = value.as_ref().map(StorageBytes::as_slice);
-                let _ = table
-                    .insert(
-                        (child.as_slice(), key.as_slice()),
-                        crate::state::flat::Row::new(value, *block, &ranges),
-                    )
-                    .unwrap();
+            let mut trie =
+                crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN).unwrap();
+            for (key, fact) in children {
+                let key = <crate::state::flat::ChildKey as redb::Value>::from_bytes(key);
+                let ranges = crate::state::flat::Ranges::of(fact.runs.iter().cloned());
+                crate::state::flat::tests::set(
+                    &mut trie,
+                    &key,
+                    fact.value.as_ref().map(StorageBytes::as_slice),
+                    crate::state::flat::History::new(fact.block, &ranges),
+                );
             }
         });
     }

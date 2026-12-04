@@ -548,7 +548,6 @@ mod tests {
     use crate::close::SNAPSHOT_FILES;
     use crate::close::snapshot::{Counts, Current, Live, Previous, Selecting};
     use crate::file::{Kind, LogicalWrites, Range, Storage};
-    use crate::state::{CHILDREN, STATE};
     use crate::store::{RESUME, tests::open};
     use parity_scale_codec::Encode as _;
     use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -901,14 +900,13 @@ mod tests {
                 .unwrap()
                 .insert(entry.encode().as_slice(), 99)
                 .unwrap();
-            let _ = write
-                .open_table(STATE)
-                .unwrap()
-                .insert(
-                    b"a".as_slice(),
-                    crate::state::flat::Row::at(Some(StorageBytes::inline(b"value".as_slice())), 0),
-                )
-                .unwrap();
+            crate::state::flat::tests::insert(
+                write,
+                crate::state::flat::MAIN,
+                b"a".as_slice(),
+                Some(StorageBytes::inline(b"value".as_slice())),
+                0,
+            );
         });
         for (rows, expected) in
             [(&[8192, 8193, 12286][..], false), (&[8192, 8193, 12286, 12287][..], true)]
@@ -1073,26 +1071,21 @@ mod tests {
         let namespace = child.prefixed_storage_key();
         let entry = Entry::Child(child.storage_key().into());
         let merkle = crate::store::tests::stated(&store, |write| {
-            let _ = write
-                .open_table(CHILDREN)
-                .unwrap()
-                .insert(
-                    (namespace.as_slice(), b"key".as_slice()),
-                    crate::state::flat::Row::at(Some(StorageBytes::inline(b"value".as_slice())), 0),
-                )
-                .unwrap();
+            crate::state::flat::tests::insert(
+                write,
+                crate::state::flat::CHILDREN,
+                (namespace.as_slice(), b"key".as_slice()),
+                Some(StorageBytes::inline(b"value".as_slice())),
+                0,
+            );
             for key in 0u8..10 {
-                let _ = write
-                    .open_table(CHILDREN)
-                    .unwrap()
-                    .insert(
-                        (neighbour.as_slice(), [key].as_slice()),
-                        crate::state::flat::Row::at(
-                            Some(StorageBytes::inline(b"value".as_slice())),
-                            0,
-                        ),
-                    )
-                    .unwrap();
+                crate::state::flat::tests::insert(
+                    write,
+                    crate::state::flat::CHILDREN,
+                    (neighbour.as_slice(), [key].as_slice()),
+                    Some(StorageBytes::inline(b"value".as_slice())),
+                    0,
+                );
             }
             for (namespace, rows) in [
                 (namespace.as_slice(), vec![(b"key".to_vec(), b"value".to_vec())]),
@@ -1105,16 +1098,19 @@ mod tests {
                     rows,
                     sp_storage::StateVersion::V1,
                 );
-                let _ = write
-                    .open_table(STATE)
-                    .unwrap()
-                    .insert(
-                        namespace,
-                        crate::state::flat::Row::at(Some(StorageBytes::inline(root.as_bytes())), 0),
-                    )
-                    .unwrap();
+                crate::state::flat::tests::insert(
+                    write,
+                    crate::state::flat::MAIN,
+                    namespace,
+                    Some(StorageBytes::inline(root.as_bytes())),
+                    0,
+                );
             }
-            crate::state::tests::merkle(&write.open_table(STATE).unwrap()).unwrap().0
+            crate::state::tests::merkle(
+                &crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap(),
+            )
+            .unwrap()
+            .0
         });
         let write = store.core().db.begin_write().unwrap();
         let _ = write.open_table(RESUME).unwrap().insert(0, (4095, [0; 32])).unwrap();

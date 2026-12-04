@@ -11,7 +11,6 @@ use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 use crate::Store;
 use crate::close::tests::{native, segment_rows, written};
 use crate::file::{self, Kind, raw};
-use crate::state::{CHILDREN, STATE};
 use crate::store::RESUME;
 
 type Payload<'a> = StorageBytes<&'a [u8]>;
@@ -223,28 +222,34 @@ fn snapshot_preserves_point_state_and_empty_entries() {
     let prefix = [7; 32];
     let key = [prefix.as_slice(), b"key"].concat();
     let merkle = crate::store::tests::stated(&current, |write| {
-        let mut table = write.open_table(STATE).unwrap();
+        let mut table = crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
         for (key, value) in [
             (b"a".as_slice(), StorageBytes::inline(b"short".as_slice())),
             (b"ab".as_slice(), StorageBytes::inline(b"longer".as_slice())),
             (child_root.as_slice(), StorageBytes::inline(b"root".as_slice())),
             (key.as_slice(), StorageBytes::hashed([9; 64].as_slice())),
         ] {
-            let _ = table.insert(key, crate::state::flat::Row::at(Some(value), 0)).unwrap();
+            crate::state::flat::tests::set(
+                &mut table,
+                &key,
+                Some(value),
+                crate::state::flat::History::at(0),
+            );
         }
-        let mut children = write.open_table(CHILDREN).unwrap();
-        let _ = children
-            .insert(
-                (child_root.as_slice(), b"key".as_slice()),
-                crate::state::flat::Row::at(Some(StorageBytes::inline(b"".as_slice())), 0),
-            )
-            .unwrap();
-        let _ = children
-            .insert(
-                (next_child.prefixed_storage_key().as_slice(), b"key".as_slice()),
-                crate::state::flat::Row::at(Some(StorageBytes::inline(b"neighbour".as_slice())), 0),
-            )
-            .unwrap();
+        let mut children =
+            crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN).unwrap();
+        crate::state::flat::tests::set(
+            &mut children,
+            &(child_root.as_slice(), b"key".as_slice()),
+            Some(StorageBytes::inline(b"".as_slice())),
+            crate::state::flat::History::at(0),
+        );
+        crate::state::flat::tests::set(
+            &mut children,
+            &(next_child.prefixed_storage_key().as_slice(), b"key".as_slice()),
+            Some(StorageBytes::inline(b"neighbour".as_slice())),
+            crate::state::flat::History::at(0),
+        );
         crate::state::tests::merkle(&table).unwrap().0
     });
     let write = current.core().db.begin_write().unwrap();

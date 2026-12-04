@@ -1207,7 +1207,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
         .map(|entry| (entry.clone(), BTreeSet::new()))
         .collect();
     let merkle = crate::store::tests::stated(&store, |write| {
-        let mut flat = write.open_table(crate::state::STATE).unwrap();
+        let mut flat = crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
         for number in 0..128_u32 {
             let mut account = [0_u8; 32];
             account[..4].copy_from_slice(&number.to_le_bytes());
@@ -1221,20 +1221,21 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
                 ("Repeated", [account.as_slice(), &other].concat()),
             ] {
                 let key = [encode_storage_key_prefix("Keys", name).as_slice(), &suffix].concat();
-                let _ = flat
-                    .insert(
-                        key.as_slice(),
-                        crate::state::flat::Row::at(
-                            Some(StorageBytes::inline([0_u8; 4].as_slice())),
-                            0,
-                        ),
-                    )
-                    .unwrap();
+                crate::state::flat::tests::set(
+                    &mut flat,
+                    &key.as_slice(),
+                    Some(StorageBytes::inline([0_u8; 4].as_slice())),
+                    crate::state::flat::History::at(0),
+                );
                 let _ = keys.get_mut(&entry(name)).unwrap().insert(suffix);
             }
         }
         drop(flat);
-        crate::state::tests::merkle(&write.open_table(crate::state::STATE).unwrap()).unwrap().0
+        crate::state::tests::merkle(
+            &crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap(),
+        )
+        .unwrap()
+        .0
     });
     let write = store.core().db.begin_write().unwrap();
     let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (10, [0; 32])).unwrap();
@@ -1315,7 +1316,11 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     let removed = [encode_storage_key_prefix("Keys", "First").as_slice(), &[0_u8; 32]].concat();
     store.commit_flushed(write, publication).unwrap();
     crate::store::tests::stated(&store, |write| {
-        let _ = write.open_table(crate::state::STATE).unwrap().remove(removed.as_slice()).unwrap();
+        let _ = crate::state::flat::Trie::open(write, &crate::state::flat::MAIN)
+            .unwrap()
+            .head
+            .remove(removed.as_slice())
+            .unwrap();
     });
     let held = index::snapshot(&store, None, &index, &schemas, 10, Some(&budget), None).unwrap();
     let from_files = index::Rows::Snapshot { snapshot: &held, active: None }

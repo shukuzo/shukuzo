@@ -157,18 +157,38 @@ fn flat_value(row: &FlatHead) -> crate::state::flat::Row<'_> {
     }
 }
 
-/// A present flat row at the merge's selected position.
-pub(crate) struct FlatPosition(FlatHead);
+/// The value of the head row `row` of a flat state read through `view`: the row's own, or its
+/// `values` row.
+fn flat_bytes<'row>(
+    view: &'row crate::store::view::View,
+    row: &'row FlatHead,
+) -> Result<crate::state::flat::Value<'row>, StoreError> {
+    match row {
+        Either::Left((key, head)) => {
+            crate::state::flat::value(view.values()?, key.value(), &head.value())
+        }
+        Either::Right((key, head)) => {
+            crate::state::flat::value(view.child_values()?, key.value(), &head.value())
+        }
+    }
+}
+
+/// A head row at the merge's selected position and the view it was read through, whose
+/// `values` a long value is read from only when the value is asked for.
+pub(crate) struct FlatPosition {
+    row: FlatHead,
+    view: Arc<crate::store::view::View>,
+}
 
 impl FlatPosition {
     /// The exact storage key, without the child trie's name.
     pub(crate) fn key(&self) -> &[u8] {
-        flat_key(&self.0)
+        flat_key(&self.row)
     }
 
-    /// Borrows the value and hash bit from the selected row's guard.
-    pub(crate) fn value(&self) -> StorageBytes<&[u8]> {
-        flat_value(&self.0).value.expect("a selected flat row is present")
+    /// The value and hash bit of the selected row.
+    pub(crate) fn value(&self) -> Result<crate::state::flat::Value<'_>, StoreError> {
+        flat_bytes(&self.view, &self.row)
     }
 }
 
@@ -203,12 +223,15 @@ enum Source<'file> {
     Indexed(Indexed),
 }
 
-/// The entry's flat rows, where the flat state serves the block.
+/// The entry's head rows, where the flat state serves the block.
 pub(crate) struct Flat {
     child: Option<Vec<u8>>,
     capacity: usize,
     native: FlatRows,
-    /// The least row, the block it reports and its length, its value read only if its key wins.
+    /// The view the rows are read through, whose `values` a long value is read from.
+    view: Arc<crate::store::view::View>,
+    /// The least row, the block it reports and its length, its value read only if its key wins;
+    /// the length of a long value's row counts its hash.
     head: Option<(FlatHead, u32, usize)>,
 }
 
@@ -1128,7 +1151,7 @@ fn require_boundary(boundary: Option<u32>, block: u32) -> Result<(), StoreError>
 }
 
 fn flat_rows(
-    tables: &crate::store::view::View,
+    tables: &Arc<crate::store::view::View>,
     entry: &Entry,
     prefix: &[u8],
     from: &Bound<&[u8]>,
@@ -1159,13 +1182,13 @@ fn flat_rows(
         .and_then(|bytes| bytes.checked_mul(2));
     reserve(sum.ok_or(StoreError::SizeOverflow)?)?;
     let native = match child.as_ref() {
-        None => Either::Left(tables.state()?.range::<&[u8]>((lower, to))?),
-        Some(child) => Either::Right(tables.children()?.range((
+        None => Either::Left(tables.head()?.range::<&[u8]>((lower, to))?),
+        Some(child) => Either::Right(tables.child_head()?.range((
             lower.map(|key| (child.as_slice(), key)),
             to.map(|key| (child.as_slice(), key)),
         ))?),
     };
-    Ok(Flat { child, capacity: 0, native, head: None })
+    Ok(Flat { child, capacity: 0, native, view: Arc::clone(tables), head: None })
 }
 
 /// The bytes redb holds for `bound` of a flat range: it serializes each variable tuple component
@@ -1360,9 +1383,8 @@ impl Fenced {
 }
 
 impl Flat {
-    /// Steps to the next row in the prefix. A deleted row is absence at the drained block, as no
-    /// row is. A row is decoded once here and once more only if its key wins. `applied` is the
-    /// block an applied row is written at.
+    /// Steps to the next row in the prefix. A row is decoded once here and once more only if its
+    /// key wins. `applied` is the block an applied row is written at.
     fn advance<R: StorageRow>(
         &mut self,
         entry: &Entry,
@@ -1371,34 +1393,31 @@ impl Flat {
         applied: u32,
     ) -> Result<(), StoreError> {
         let child = self.child.as_deref();
-        self.head = loop {
-            let row = match &mut self.native {
-                Either::Left(rows) => rows.next().transpose()?.map(Either::Left),
-                Either::Right(rows) => match rows.next().transpose()? {
-                    Some((key, row)) if Some(key.value().0) == child => {
-                        Some(Either::Right((key, row)))
-                    }
-                    Some(_) | None => None,
-                },
-            };
-            let Some(row) = row else { break None };
-            let value = flat_value(&row);
-            let Some(stored) = value.value else { continue };
-            let key = flat_key(&row);
-            if !key.starts_with(prefix)
-                || matches!(entry, Entry::Main(wanted) if *wanted != Entry::of(key))
-            {
-                break None;
-            }
-            // reason: a value-only row orders at the applied block, below every later indexed or
-            // held write or deletion; only a block projection reads its write.
-            let written = match provenance {
-                Provenance::Reported => value.block,
-                Provenance::Applied => applied,
-            };
-            let length = key.len() + R::payload_bytes(Some(stored));
-            break Some((row, written, length));
+        let row = match &mut self.native {
+            Either::Left(rows) => rows.next().transpose()?.map(Either::Left),
+            Either::Right(rows) => match rows.next().transpose()? {
+                Some((key, row)) if Some(key.value().0) == child => Some(Either::Right((key, row))),
+                Some(_) | None => None,
+            },
         };
+        self.head = None;
+        if let Some(row) = row {
+            let value = flat_value(&row);
+            let key = flat_key(&row);
+            if key.starts_with(prefix)
+                && !matches!(entry, Entry::Main(wanted) if *wanted != Entry::of(key))
+            {
+                // reason: a value-only row orders at the applied block, below every later indexed
+                // or held write or deletion; only a block projection reads its write.
+                let written = match provenance {
+                    Provenance::Reported => value.history.block,
+                    Provenance::Applied => applied,
+                };
+                let held = StorageBytes { hashed: value.hashed, bytes: value.payload() };
+                let length = key.len() + R::payload_bytes(Some(held));
+                self.head = Some((row, written, length));
+            }
+        }
         if self.head.is_some() {
             examined();
         }
@@ -1419,10 +1438,19 @@ impl Flat {
     ) -> Result<R, StoreError> {
         let (row, written, required) = self.take_head(reserve)?;
         let key = flat_key(&row);
-        // reason: a flat head is a present row, so a key projection decodes no value.
-        let value = if R::VALUES { flat_value(&row).value } else { Some(StorageBytes::default()) };
+        // reason: a key projection decodes no value.
+        if !R::VALUES {
+            valued();
+            return R::storage(key, written, Some(StorageBytes::default()), required);
+        }
+        let value = flat_bytes(&self.view, &row)?;
+        let value = value.get();
+        // reason: the head's length counted a long value's hash; its value is admitted here.
+        let required =
+            projection_bytes(key.len(), key.len() + R::payload_bytes(Some(value)))?.max(required);
+        grow(&mut self.capacity, required, reserve)?;
         valued();
-        R::storage(key, written, value, required)
+        R::storage(key, written, Some(value), required)
     }
 
     /// Admits the row's storage projection before handing its guards to the cursor.
@@ -1833,8 +1861,8 @@ pub(crate) enum Selected<'catalogue, 'selection> {
     },
 }
 
-/// A flat row a read got.
-pub(crate) type FlatRow = redb::AccessGuard<'static, crate::state::flat::Row<'static>>;
+/// A key's flat state a read got.
+pub(crate) type FlatRow = crate::state::flat::Found;
 
 /// A catalogue entry: a file's identity and its held file.
 #[derive(Clone, Copy)]
@@ -2189,17 +2217,17 @@ impl<'catalogue> Reading<'_, 'catalogue> {
                 .is_some_and(|unvalidated| unindexed < *unvalidated.start());
             return Ok(self.selected(selection).filter(|_| starting));
         };
-        let held = row.value();
+        let held = row.history();
         if held.block <= block {
             // reason: an inventory proving the entry empty after the row's write serves the point;
             // a snapshot at or after a deletion holds the key's absence, which needs no read.
             if self.absent.is_some_and(|at| at > held.block) {
                 return Ok(self.selected(selection));
             }
-            if held.value.is_none() && boundary.is_some_and(|at| at >= held.block) {
+            let written = held.block;
+            if row.value().is_none() && boundary.is_some_and(|at| at >= written) {
                 return Ok(None);
             }
-            let written = held.block;
             return Ok(Some(Selected::Flat { row, written }));
         }
         let mut range = last.and_then(|last| held.latest(last));
@@ -2287,7 +2315,7 @@ fn chosen<'catalogue, 'selection>(
     Ok(Some(Selected::File { source, written, keys: Some(reader) }))
 }
 
-/// The flat row of `key` in `entry`, admitting a child entry's prefixed storage key first.
+/// The flat state of `key` in `entry`, admitting a child entry's prefixed storage key first.
 pub(crate) fn flat(
     tables: &Committed,
     point: &EntryKey<'_>,
@@ -2296,8 +2324,11 @@ pub(crate) fn flat(
     let EntryKey { entry, key } = *point;
     crate::state::kept::reads::record(|counts| counts.flat_probes += 1);
     crate::history::point_got();
+    let view = &tables.published.view;
     match entry {
-        Entry::Main(_) => Ok(tables.state()?.get(key)?),
+        Entry::Main(_) => {
+            crate::state::flat::find(view.head()?, view.values()?, view.graves()?, &key)
+        }
         Entry::Child(child) => {
             crate::finality::admission(
                 admit,
@@ -2306,7 +2337,12 @@ pub(crate) fn flat(
             let child =
                 [sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, child.as_ref()]
                     .concat();
-            Ok(tables.children()?.get((child.as_slice(), key))?)
+            crate::state::flat::find(
+                view.child_head()?,
+                view.child_values()?,
+                view.child_graves()?,
+                &(child.as_slice(), key),
+            )
         }
         // reason: History::point_row admits only main and child storage entries.
         Entry::Extrinsics | Entry::Index(_) => {
@@ -2619,8 +2655,8 @@ fn flat_answer(
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Option<file::Row>, StoreError> {
     let EntryKey { entry, key } = *point;
-    let Some(flat) = flat(published, point, admit)? else { return Ok(None) };
-    let flat = flat.value();
+    let Some(found) = flat(published, point, admit)? else { return Ok(None) };
+    let (wrote, value) = (found.history().block, found.value());
     let snapshot = crate::state::kept::source(
         &published.published,
         &published.published.catalogue,
@@ -2631,16 +2667,16 @@ fn flat_answer(
     .snapshot()
     .map(|catalogued| catalogued.key.1);
     // reason: a snapshot at or after a deletion holds the key's absence.
-    if flat.value.is_none() && snapshot.is_some_and(|at| at >= flat.block) {
+    if value.is_none() && snapshot.is_some_and(|at| at >= wrote) {
         return Ok(None);
     }
     // reason: a value-only read never reads `block`, left at the flat state's applied block; a
     // statement selecting `block` reads the row's write.
     let written = match provenance {
-        Provenance::Reported => flat.block,
+        Provenance::Reported => wrote,
         Provenance::Applied => published.published.view.applied,
     };
-    flat_row(key, written, flat.value.as_ref(), admit).map(Some)
+    flat_row(key, written, value.as_ref(), admit).map(Some)
 }
 
 /// Counts a value read for the tests.
@@ -2822,7 +2858,7 @@ fn selected_file(
         Some(Selected::File { source, written, keys }) => (source, written, keys),
         Some(Selected::Flat { row, written }) => {
             crate::state::kept::reads::record(|counts| counts.flat_answers += 1);
-            return flat_row(key, written, row.value().value.as_ref(), admit).map(Some);
+            return flat_row(key, written, row.value().as_ref(), admit).map(Some);
         }
         Some(Selected::Held { opened, written, chosen }) => {
             return read_held(core, opened, written, chosen, point, admit, stats);
@@ -3211,14 +3247,18 @@ pub(crate) mod tests {
         let keys = [0, 1, 2, 3].map(|suffix| [&[7; 32][..], &[suffix]].concat());
         let large = vec![3; 1 << 20];
         crate::store::tests::stated(&store, |write| {
-            let mut table = write.open_table(crate::state::STATE).unwrap();
+            let mut table =
+                crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
             for (index, key) in keys.iter().enumerate().take(3) {
                 let small = [index as u8];
                 let value =
                     StorageBytes::inline(if index == 2 { large.as_slice() } else { &small });
-                let _ = table
-                    .insert(key.as_slice(), crate::state::flat::Row::at(Some(value), 1))
-                    .unwrap();
+                crate::state::flat::tests::set(
+                    &mut table,
+                    &key.as_slice(),
+                    Some(value),
+                    crate::state::flat::History::at(1),
+                );
             }
         });
         let write = store.core().db.begin_write().unwrap();
@@ -4748,20 +4788,20 @@ pub(crate) mod tests {
         let entry = Entry::Main(Entry::of(&keys[0]).into_owned());
         let merkle = crate::store::tests::stated(&store, |write| {
             for key in &keys {
-                let _ = write
-                    .open_table(crate::state::STATE)
-                    .unwrap()
-                    .insert(
-                        key.as_slice(),
-                        crate::state::flat::Row::at(
-                            Some(StorageBytes::inline(b"value".as_slice())),
-                            1,
-                        ),
-                    )
-                    .unwrap();
+                crate::state::flat::tests::insert(
+                    write,
+                    crate::state::flat::MAIN,
+                    key.as_slice(),
+                    Some(StorageBytes::inline(b"value".as_slice())),
+                    1,
+                );
             }
             crate::store::tests::applied(write, 1);
-            crate::state::tests::merkle(&write.open_table(crate::state::STATE).unwrap()).unwrap().0
+            crate::state::tests::merkle(
+                &crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap(),
+            )
+            .unwrap()
+            .0
         });
         let write = store.core().db.begin_write().unwrap();
         let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (1, [0; 32])).unwrap();
@@ -4851,20 +4891,20 @@ pub(crate) mod tests {
         let entry = Entry::Main(Entry::of(&keys[0]).into_owned());
         let merkle = crate::store::tests::stated(&store, |write| {
             for key in &keys {
-                let _ = write
-                    .open_table(crate::state::STATE)
-                    .unwrap()
-                    .insert(
-                        key.as_slice(),
-                        crate::state::flat::Row::at(
-                            Some(StorageBytes::inline(b"value".as_slice())),
-                            1,
-                        ),
-                    )
-                    .unwrap();
+                crate::state::flat::tests::insert(
+                    write,
+                    crate::state::flat::MAIN,
+                    key.as_slice(),
+                    Some(StorageBytes::inline(b"value".as_slice())),
+                    1,
+                );
             }
             crate::store::tests::applied(write, 1);
-            crate::state::tests::merkle(&write.open_table(crate::state::STATE).unwrap()).unwrap().0
+            crate::state::tests::merkle(
+                &crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap(),
+            )
+            .unwrap()
+            .0
         });
         let (snapshot, drained) = (3, 4);
         let write = store.core().db.begin_write().unwrap();
@@ -5099,14 +5139,15 @@ pub(crate) mod tests {
             let keys =
                 (0..8_u8).map(|suffix| [prefix.as_slice(), &[suffix]].concat()).collect::<Vec<_>>();
             crate::store::tests::stated(&store, |write| {
-                let mut flat = write.open_table(crate::state::STATE).unwrap();
+                let mut flat =
+                    crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
                 for key in &keys {
-                    let _ = flat
-                        .insert(
-                            key.as_slice(),
-                            crate::state::flat::Row::at(Some(StorageBytes::inline(&[1_u8][..])), 1),
-                        )
-                        .unwrap();
+                    crate::state::flat::tests::set(
+                        &mut flat,
+                        &key.as_slice(),
+                        Some(StorageBytes::inline(&[1_u8][..])),
+                        crate::state::flat::History::at(1),
+                    );
                 }
                 drop(flat);
                 crate::store::tests::applied(write, 1);

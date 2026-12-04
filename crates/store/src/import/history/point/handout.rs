@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::StoreError;
 use crate::file::Row;
 use crate::file::raw::{KeyRow, RowFacts, StorageRow};
@@ -71,7 +73,7 @@ impl<R: StorageRow> Handout<R> for Handed<R> {
         match &mut input.source {
             Source::Flat(flat) => {
                 let (row, _, _) = flat.take_head(reserve)?;
-                Ok(Self::Flat { row: FlatPosition(row), bytes })
+                Ok(Self::Flat { row: FlatPosition { row, view: Arc::clone(&flat.view) }, bytes })
             }
             Source::Held(held) => {
                 let place = held.take_place(bytes, reserve)?;

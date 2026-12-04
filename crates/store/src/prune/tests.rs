@@ -18,7 +18,6 @@ use crate::availability::tests::same;
 use crate::block::BLOCKS;
 use crate::file::{self, File, Kind, READ_BYTES, raw};
 use crate::pruning::Pruning;
-use crate::state::STATE;
 use crate::store::{FILES, RESUME};
 use crate::{ErrorKind, Store, StoreError};
 
@@ -127,17 +126,13 @@ fn seed(store: &Store) {
     let finalized = authorities.advance(&[header(8196)], None).unwrap().unwrap();
     crate::store::tests::stated(store, |write| {
         for key in [CODE, b"a", b"b"] {
-            let _ = write
-                .open_table(STATE)
-                .unwrap()
-                .insert(
-                    key,
-                    crate::state::flat::Row::at(
-                        Some(StorageBytes::inline(value(key).as_slice())),
-                        8196,
-                    ),
-                )
-                .unwrap();
+            crate::state::flat::tests::insert(
+                write,
+                crate::state::flat::MAIN,
+                key,
+                Some(StorageBytes::inline(value(key).as_slice())),
+                8196,
+            );
         }
         crate::store::tests::applied_header(write, &header(8196));
     });
@@ -317,10 +312,7 @@ fn recorded(store: &Store, kind: &Kind, blocks: RangeInclusive<u32>, segment: bo
         }
         crate::store::tests::stated(store, |write| {
             crate::close::testing::applied(
-                &mut crate::state::flat::Tables {
-                    main: write.open_table(STATE).unwrap(),
-                    children: write.open_table(crate::state::CHILDREN).unwrap(),
-                },
+                &mut crate::state::flat::Tables::open(write).unwrap(),
                 kind,
                 from,
                 store.chain().blocks_per_file(),
@@ -428,7 +420,12 @@ fn pruning_preserves_pins() {
     let second = store.pin(&code, 4000).unwrap();
     let read = store.core().db.begin_read().unwrap();
     let before = (
-        store.core().state.begin_read().unwrap().open_table(STATE).unwrap().len().unwrap(),
+        crate::state::flat::tests::facts(
+            &store.core().state.begin_read().unwrap(),
+            crate::state::flat::MAIN,
+        )
+        .0
+        .len(),
         read.open_table(crate::changes::CHANGES).unwrap().len().unwrap(),
         read.open_table(crate::store::MERKLE).unwrap().len().unwrap(),
     );
@@ -449,26 +446,26 @@ fn pruning_preserves_pins() {
     assert_eq!(
         before,
         (
-            store.core().state.begin_read().unwrap().open_table(STATE).unwrap().len().unwrap(),
+            crate::state::flat::tests::facts(
+                &store.core().state.begin_read().unwrap(),
+                crate::state::flat::MAIN,
+            )
+            .0
+            .len(),
             read.open_table(crate::changes::CHANGES).unwrap().len().unwrap(),
             read.open_table(crate::store::MERKLE).unwrap().len().unwrap(),
         )
     );
     assert_eq!(read.open_table(BLOCKS).unwrap().len().unwrap(), 3);
     assert_eq!(
-        store
-            .core()
-            .state
-            .begin_read()
-            .unwrap()
-            .open_table(STATE)
-            .unwrap()
-            .get(CODE)
-            .unwrap()
-            .unwrap()
-            .value()
-            .value,
-        Some(StorageBytes::inline(seeded_code().as_slice()))
+        crate::state::flat::tests::fact(
+            &store.core().state.begin_read().unwrap(),
+            crate::state::flat::MAIN,
+            CODE
+        )
+        .unwrap()
+        .value,
+        Some(StorageBytes::inline(seeded_code()))
     );
 }
 
@@ -658,13 +655,16 @@ fn pruning_deletes_history_by_range() {
     }
     let rows = || {
         let read = store.core().state.begin_read().unwrap();
-        let table = read.open_table(crate::state::CHILDREN).unwrap();
         entries.each_ref().map(|entry| {
             let Entry::Child(child) = entry else { unreachable!("child entries") };
             let child = [DEFAULT_CHILD_STORAGE_KEY_PREFIX, child.as_ref()].concat();
-            let row = table.get((child.as_slice(), b"a".as_slice())).unwrap().unwrap();
-            let row = row.value();
-            (row.value.is_some(), row.block, row.runs().collect::<Vec<_>>())
+            let fact = crate::state::flat::tests::fact(
+                &read,
+                crate::state::flat::CHILDREN,
+                (child.as_slice(), b"a".as_slice()),
+            )
+            .unwrap();
+            (fact.value.is_some(), fact.block, fact.runs)
         })
     };
     assert_eq!(
@@ -719,13 +719,20 @@ fn pruning_forgets_ranges_before_unlinking() {
     .map(|(kind, blocks)| (*blocks.start() == 4096, file(&store, &kind, blocks)));
     head(&store, 8196);
     let ranges = |published: &crate::store::Committed| {
-        let state = published.state().unwrap();
-        let children = published.children().unwrap();
-        let code = state.get(CODE).unwrap().unwrap().value().runs().collect();
+        let view = &published.published.view;
+        let code =
+            view.head().unwrap().get(CODE).unwrap().unwrap().value().history.runs().collect();
         let children = [b"first".as_slice(), b"second", b"third"].map(|name| {
             let child = [DEFAULT_CHILD_STORAGE_KEY_PREFIX, name].concat();
-            let row = children.get((child.as_slice(), b"a".as_slice())).unwrap().unwrap();
-            row.value().runs().collect::<Vec<_>>()
+            let found = crate::state::flat::find(
+                view.child_head().unwrap(),
+                view.child_values().unwrap(),
+                view.child_graves().unwrap(),
+                &(child.as_slice(), b"a".as_slice()),
+            )
+            .unwrap()
+            .unwrap();
+            found.history().runs().collect::<Vec<_>>()
         });
         (code, children)
     };
@@ -763,7 +770,7 @@ fn pruning_two_files_of_a_range_drops_a_deleted_row_once() {
     let key = [DEFAULT_CHILD_STORAGE_KEY_PREFIX, b"gone"].concat();
     let _ = crate::store::tests::stated(&store, |write| {
         crate::state::flat::write(
-            &mut write.open_table(crate::state::CHILDREN).unwrap(),
+            &mut crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN).unwrap(),
             &(key.as_slice(), b"a".as_slice()),
             None,
             4095,
@@ -779,7 +786,7 @@ fn pruning_two_files_of_a_range_drops_a_deleted_row_once() {
         published
             .published
             .view
-            .children()
+            .child_graves()
             .unwrap()
             .get((key.as_slice(), b"a".as_slice()))
             .unwrap()
@@ -1214,21 +1221,9 @@ fn empty_retirement_queue_needs_no_catalogue_transaction() {
 /// Every flat row's key and row.
 fn rows(store: &Store) -> Vec<String> {
     let read = store.core().state.begin_read().unwrap();
-    let state = read.open_table(STATE).unwrap();
-    let children = read.open_table(crate::state::CHILDREN).unwrap();
-    let mut rows = state
-        .iter()
-        .unwrap()
-        .map(|row| {
-            let (key, row) = row.unwrap();
-            format!("{:?} {:?}", key.value(), row.value())
-        })
-        .collect::<Vec<_>>();
-    rows.extend(children.iter().unwrap().map(|row| {
-        let (key, row) = row.unwrap();
-        format!("{:?} {:?}", key.value(), row.value())
-    }));
-    rows
+    let (main, _) = crate::state::flat::tests::facts(&read, crate::state::flat::MAIN);
+    let (children, _) = crate::state::flat::tests::facts(&read, crate::state::flat::CHILDREN);
+    main.iter().chain(&children).map(|(key, fact)| format!("{key:?} {fact:?}")).collect()
 }
 
 /// Block-window pruning leaves the segments below the window to their range merge, which reads

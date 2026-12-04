@@ -502,7 +502,7 @@ fn flat_empty(
         Entry::Index(_) | Entry::Extrinsics => return Ok(()),
     };
     let present = if child && published.published.view.applied == from {
-        published.state()?.get(key)?.is_some_and(|row| row.value().value.is_some())
+        published.published.view.head()?.get(key)?.is_some()
     } else if child {
         let mut admission = working.split(0);
         let (row, _) = point::exact_in(

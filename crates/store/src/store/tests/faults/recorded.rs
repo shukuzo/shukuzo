@@ -663,7 +663,7 @@ fn history_prefix(chain: &Signed, headers: &[Header], store: &Store, maximum: u3
             .state
             .begin_read()
             .unwrap()
-            .open_table(crate::state::CHILDREN)
+            .open_table(crate::state::flat::CHILDREN.head)
             .unwrap()
             .is_empty()
             .unwrap()
@@ -681,7 +681,7 @@ fn history_prefix(chain: &Signed, headers: &[Header], store: &Store, maximum: u3
                 .state
                 .begin_read()
                 .unwrap()
-                .open_table(crate::state::STATE)
+                .open_table(crate::state::flat::MAIN.head)
                 .unwrap()
                 .is_empty()
                 .unwrap()
@@ -1639,15 +1639,10 @@ fn closing_drops_the_key_index_atomically() {
 
 /// The flat rows of `state` and the files `db` catalogues.
 fn pruned(state: &redb::ReadTransaction, db: &redb::ReadTransaction) -> (Vec<String>, Vec<String>) {
-    let rows = state
-        .open_table(crate::state::STATE)
-        .unwrap()
+    let rows = crate::state::flat::tests::facts(state, crate::state::flat::MAIN)
+        .0
         .iter()
-        .unwrap()
-        .map(|row| {
-            let (key, row) = row.unwrap();
-            format!("{:?} {:?}", key.value(), row.value())
-        })
+        .map(|(key, fact)| format!("{key:?} {fact:?}"))
         .collect();
     let files = db
         .open_table(crate::store::FILES)
@@ -2027,7 +2022,7 @@ fn state_import_writes_the_state_database_first() {
             .unwrap()
             .begin_read()
             .unwrap()
-            .open_table(crate::state::STATE)
+            .open_table(crate::state::flat::MAIN.head)
             .unwrap()
             .len()
             .unwrap();

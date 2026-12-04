@@ -6,7 +6,7 @@ use crate::file::{Kind, Storage};
 use crate::store::counts::Presence;
 use crate::store::view::{APPLIED, View};
 use crate::{Store, StoreError};
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::Entry;
 use sp_core::H256;
 use sp_storage::ChildInfo;
 use std::collections::BTreeMap;
@@ -59,8 +59,7 @@ fn fill(
     let first = end / blocks_per_file * blocks_per_file;
     let range = end / blocks_per_file;
     let chain = store.chain().genesis_hash();
-    let mut state = write.open_table(crate::state::STATE)?;
-    let mut children = write.open_table(crate::state::CHILDREN)?;
+    let mut flat = crate::state::flat::Tables::open(write)?;
     let mut live = write.open_table(crate::store::counts::LIVE)?;
     if let Some(index) = published.published.indexes.get(&first) {
         for (entry, keys) in index.entries() {
@@ -89,8 +88,22 @@ fn fill(
                 let value = crate::file::storage(row.payload())?;
                 let child = child.as_ref().map(|child| child.as_slice());
                 let block = selected.block();
-                let before =
-                    write_key(&mut state, &mut children, child, key, value.as_ref(), block, range)?;
+                let before = match child {
+                    None => crate::state::flat::write(
+                        &mut flat.main,
+                        &&**key,
+                        value.as_ref(),
+                        block,
+                        range,
+                    )?,
+                    Some(child) => crate::state::flat::write(
+                        &mut flat.children,
+                        &(child, &**key),
+                        value.as_ref(),
+                        block,
+                        range,
+                    )?,
+                };
                 crate::store::counts::changed(
                     &mut live,
                     entry,
@@ -105,28 +118,6 @@ fn fill(
         crate::nodes::file::apply(nodes, &mut branches)?;
     }
     Ok(())
-}
-
-/// Writes `value` of `key` into the main table, or into the table of `child` when it names one.
-/// The version is `block`'s, written from file range `range`. Returns whether the key held a
-/// value before.
-fn write_key(
-    state: &mut redb::Table<'_, &'static [u8], crate::state::flat::Row<'static>>,
-    children: &mut redb::Table<
-        '_,
-        (&'static [u8], &'static [u8]),
-        crate::state::flat::Row<'static>,
-    >,
-    child: Option<&[u8]>,
-    key: &[u8],
-    value: Option<&StorageBytes<&[u8]>>,
-    block: u32,
-    range: u32,
-) -> Result<bool, StoreError> {
-    match child {
-        None => crate::state::flat::write(state, &key, value, block, range),
-        Some(child) => crate::state::flat::write(children, &(child, key), value, block, range),
-    }
 }
 
 /// The reader of the segment starting at block `segment` that `readers` holds, opened first when

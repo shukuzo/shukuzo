@@ -195,8 +195,8 @@ fn first_kept_block_replays_from_its_private_parent_after_reopen() {
     // reason: the bootstrap wrote `:code` and no block after it changed it, so its flat row names
     // the bootstrap block, below the first kept block's parent.
     let read = store.core().state.begin_read().unwrap();
-    let state = read.open_table(crate::state::STATE).unwrap();
-    assert_eq!(state.get(CODE).unwrap().unwrap().value().block, chain.headers[0].number);
+    let code = crate::state::flat::tests::fact(&read, crate::state::flat::MAIN, CODE).unwrap();
+    assert_eq!(code.block, chain.headers[0].number);
 }
 
 #[track_caller]

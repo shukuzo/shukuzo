@@ -1,4 +1,4 @@
-//! The state database: `state.redb`, holding the flat rows, `branches/1` and the live counts after
+//! The state database: `state.redb`, holding the flat state, `branches/1` and the live counts after
 //! the last applied file range, and the row naming that range's last block. It changes once per
 //! range, at the close, and at the state import and pruning, so the per-block commits of
 //! the chain database never pay for it.
@@ -26,12 +26,14 @@ pub(crate) const FILE: &str = "state.redb";
 /// The branch rows by SDK prefixed key.
 pub(crate) type BranchTable = ReadOnlyTable<&'static [u8], (i32, &'static [u8])>;
 
-/// The flat rows of the main trie by key.
-pub(crate) type StateTable = ReadOnlyTable<&'static [u8], crate::state::flat::Row<'static>>;
+/// A trie kind's head rows.
+pub(crate) type HeadTable<K> = ReadOnlyTable<K, crate::state::flat::Row<'static>>;
 
-/// The flat rows of child tries by child key and key.
-pub(crate) type ChildTable =
-    ReadOnlyTable<(&'static [u8], &'static [u8]), crate::state::flat::Row<'static>>;
+/// A trie kind's long values.
+pub(crate) type ValueTable<K> = ReadOnlyTable<K, &'static [u8]>;
+
+/// A trie kind's graves.
+pub(crate) type GraveTable<K> = ReadOnlyTable<K, crate::state::flat::History<'static>>;
 
 /// One snapshot of the state database with the tables reads open from it, each by the first read
 /// that needs it. Every publication between two closes shares one: within a publication the flat
@@ -45,8 +47,12 @@ pub(crate) struct View {
     pub applied: u32,
     pub read: ReadTransaction,
     pub branches: OnceLock<BranchTable>,
-    pub state: OnceLock<StateTable>,
-    pub children: OnceLock<ChildTable>,
+    pub head: OnceLock<HeadTable<crate::state::flat::MainKey>>,
+    pub values: OnceLock<ValueTable<crate::state::flat::MainKey>>,
+    pub graves: OnceLock<GraveTable<crate::state::flat::MainKey>>,
+    pub child_head: OnceLock<HeadTable<crate::state::flat::ChildKey>>,
+    pub child_values: OnceLock<ValueTable<crate::state::flat::ChildKey>>,
+    pub child_graves: OnceLock<GraveTable<crate::state::flat::ChildKey>>,
     /// After `read` and its tables: redb's database drop closes the memory they use.
     pub _db: Arc<Database>,
 }
@@ -81,8 +87,12 @@ impl View {
             applied,
             read,
             branches: OnceLock::new(),
-            state: OnceLock::new(),
-            children: OnceLock::new(),
+            head: OnceLock::new(),
+            values: OnceLock::new(),
+            graves: OnceLock::new(),
+            child_head: OnceLock::new(),
+            child_values: OnceLock::new(),
+            child_graves: OnceLock::new(),
             _db: Arc::clone(db),
         }
     }
@@ -93,29 +103,68 @@ impl View {
         })
     }
 
-    pub(crate) fn state(&self) -> Result<&StateTable, StoreError> {
-        super::opened(&self.state, || Ok(self.read.open_table(crate::state::STATE)?))
+    pub(crate) fn head(&self) -> Result<&HeadTable<crate::state::flat::MainKey>, StoreError> {
+        super::opened(&self.head, || Ok(self.read.open_table(crate::state::flat::MAIN.head)?))
     }
 
-    pub(crate) fn children(&self) -> Result<&ChildTable, StoreError> {
-        super::opened(&self.children, || Ok(self.read.open_table(crate::state::CHILDREN)?))
+    pub(crate) fn values(&self) -> Result<&ValueTable<crate::state::flat::MainKey>, StoreError> {
+        super::opened(&self.values, || Ok(self.read.open_table(crate::state::flat::MAIN.values)?))
+    }
+
+    pub(crate) fn graves(&self) -> Result<&GraveTable<crate::state::flat::MainKey>, StoreError> {
+        super::opened(&self.graves, || Ok(self.read.open_table(crate::state::flat::MAIN.graves)?))
+    }
+
+    pub(crate) fn child_head(
+        &self,
+    ) -> Result<&HeadTable<crate::state::flat::ChildKey>, StoreError> {
+        super::opened(&self.child_head, || {
+            Ok(self.read.open_table(crate::state::flat::CHILDREN.head)?)
+        })
+    }
+
+    pub(crate) fn child_values(
+        &self,
+    ) -> Result<&ValueTable<crate::state::flat::ChildKey>, StoreError> {
+        super::opened(&self.child_values, || {
+            Ok(self.read.open_table(crate::state::flat::CHILDREN.values)?)
+        })
+    }
+
+    pub(crate) fn child_graves(
+        &self,
+    ) -> Result<&GraveTable<crate::state::flat::ChildKey>, StoreError> {
+        super::opened(&self.child_graves, || {
+            Ok(self.read.open_table(crate::state::flat::CHILDREN.graves)?)
+        })
     }
 }
 
 /// Opens the state database of the existing store in `directory`. A store is named only after
 /// its state database (`create`), so a store without one lost it, and opening refuses it: its
-/// flat rows are the state every read below the key indexes answers from.
+/// flat state is the state every read below the key indexes answers from. A flat state of the
+/// layout before this one is upgraded first.
 pub(crate) fn open(
     directory: &Path,
     builder: &redb::Builder,
     writes: &crate::metrics::Writes,
 ) -> Result<Database, StoreError> {
-    match super::existing(directory.join(FILE), builder, writes.database("state")) {
+    let writes = writes.database("state");
+    let db = match super::existing(directory.join(FILE), builder, writes.clone()) {
         Err(StoreError::Open(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err(StoreError::MissingStore)
+            return Err(StoreError::MissingStore);
         }
-        opened => opened,
+        opened => opened?,
+    };
+    if layout(&db.begin_read()?)? == Some(crate::state::flat::upgrade::FROM) {
+        crate::state::flat::upgrade::upgrade(&db, &writes)?;
     }
+    Ok(db)
+}
+
+/// The flat layout the state database read by `read` records.
+pub(crate) fn layout(read: &ReadTransaction) -> Result<Option<u32>, StoreError> {
+    Ok(read.open_table(METADATA)?.get(FLAT_LAYOUT)?.map(|row| row.value()))
 }
 
 /// Creates the empty state database of a store being created in `directory`, synchronized

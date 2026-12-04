@@ -18,7 +18,6 @@ use sp_trie::{LayoutV0, LayoutV1, MemoryDB, TrieConfiguration as _};
 
 use crate::availability::{Provenance, Report, Row, Rows};
 use crate::file::{Chain, Kind, Storage};
-use crate::state::{CHILDREN, STATE};
 use crate::store::RESUME;
 use crate::store::tests::{entry_key, merkle_from_trie, open};
 use crate::{ErrorKind, File, Store, StoreError};
@@ -130,10 +129,7 @@ fn install(
     }
     crate::store::tests::stated(store, |write| {
         crate::close::testing::applied(
-            &mut crate::state::flat::Tables {
-                main: write.open_table(STATE).unwrap(),
-                children: write.open_table(CHILDREN).unwrap(),
-            },
+            &mut crate::state::flat::Tables::open(write).unwrap(),
             kind,
             from,
             store.chain().blocks_per_file(),
@@ -329,20 +325,16 @@ fn seed_from(
         .collect();
     crate::store::tests::stated(store, |write| {
         for (key, value) in &main {
-            let _ = write
-                .open_table(STATE)
-                .unwrap()
-                .insert(
-                    key.as_slice(),
-                    crate::state::flat::Row::at(
-                        value.as_ref().map(|value| StorageBytes {
-                            hashed: value.len() >= 33,
-                            bytes: value.as_slice(),
-                        }),
-                        block,
-                    ),
-                )
-                .unwrap();
+            crate::state::flat::tests::insert(
+                write,
+                crate::state::flat::MAIN,
+                key.as_slice(),
+                value.as_ref().map(|value| StorageBytes {
+                    hashed: value.len() >= 33,
+                    bytes: value.as_slice(),
+                }),
+                block,
+            );
         }
     });
     let removed: BTreeSet<_> = previous
@@ -497,17 +489,13 @@ fn availability_is_computed_from_child_roots() {
         let root = LayoutV1::<BlakeTwo256>::trie_root([(b"a".to_vec(), value.clone())]);
         seed(&store, base + block, &BTreeMap::from([(key.clone(), root.as_bytes().to_vec())]));
         crate::store::tests::stated(&store, |write| {
-            let _ = write
-                .open_table(CHILDREN)
-                .unwrap()
-                .insert(
-                    (key.as_slice(), b"a".as_slice()),
-                    crate::state::flat::Row::at(
-                        Some(StorageBytes::inline(value.as_slice())),
-                        base + block,
-                    ),
-                )
-                .unwrap();
+            crate::state::flat::tests::insert(
+                write,
+                crate::state::flat::CHILDREN,
+                (key.as_slice(), b"a".as_slice()),
+                Some(StorageBytes::inline(value.as_slice())),
+                base + block,
+            );
         });
         let write = store.core().db.begin_write().unwrap();
         let change =

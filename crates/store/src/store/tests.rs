@@ -3134,8 +3134,14 @@ fn bootstrap_wrong_roots_roll_back() {
         assert!(chain_read.open_table(MERKLE).unwrap().is_empty().unwrap());
         drop(chain_read);
         let state_read = store.core.state.begin_read().unwrap();
-        assert!(state_read.open_table(STATE).unwrap().is_empty().unwrap());
-        assert!(state_read.open_table(CHILDREN).unwrap().is_empty().unwrap());
+        assert!(
+            crate::state::flat::tests::facts(&state_read, crate::state::flat::MAIN).0.is_empty()
+        );
+        assert!(
+            crate::state::flat::tests::facts(&state_read, crate::state::flat::CHILDREN)
+                .0
+                .is_empty()
+        );
         assert!(
             state_read.open_table(crate::nodes::branches::BRANCHES).unwrap().is_empty().unwrap()
         );
@@ -3202,33 +3208,29 @@ fn materialize_resolves_by_hash() {
                     key: Vec::from(child.prefixed_storage_key().as_slice()),
                     value: StorageBytes::inline(Vec::from(root.as_bytes())),
                 });
-                let mut table = write.open_table(CHILDREN).unwrap();
+                let mut table =
+                    crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN).unwrap();
                 for RawRow { key, value: StorageBytes { hashed, bytes: value } } in child_rows {
-                    let _ = table
-                        .insert(
-                            (child.prefixed_storage_key().as_slice(), key.as_slice()),
-                            crate::state::flat::Row::at(
-                                Some(StorageBytes { hashed, bytes: value.as_slice() }),
-                                0,
-                            ),
-                        )
-                        .unwrap();
+                    crate::state::flat::tests::set(
+                        &mut table,
+                        &(child.prefixed_storage_key().as_slice(), key.as_slice()),
+                        Some(StorageBytes { hashed, bytes: value.as_slice() }),
+                        crate::state::flat::History::at(0),
+                    );
                 }
             }
             rows.sort_unstable_by(|left, right| left.key.cmp(&right.key));
             let root = shukuzo_core::merkle::rebuild(&mut expected, &rows).unwrap();
             let merkle = {
-                let mut table = write.open_table(STATE).unwrap();
+                let mut table =
+                    crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
                 for RawRow { key, value: StorageBytes { hashed, bytes: value } } in &rows {
-                    let _ = table
-                        .insert(
-                            key.as_slice(),
-                            crate::state::flat::Row::at(
-                                Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
-                                0,
-                            ),
-                        )
-                        .unwrap();
+                    crate::state::flat::tests::set(
+                        &mut table,
+                        &key.as_slice(),
+                        Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
+                        crate::state::flat::History::at(0),
+                    );
                 }
                 let (merkle, _) = crate::state::tests::merkle(&table).unwrap();
                 assert_eq!(merkle.root(), root);
@@ -3304,33 +3306,29 @@ fn write_rows(store: &Store, rows: &[Row]) -> MerkleValues {
     let merkle = stated(store, |write| {
         let mut child_rows = BTreeMap::<&ChildInfo, Vec<_>>::new();
         let merkle = {
-            let mut state = write.open_table(STATE).unwrap();
-            let mut children = write.open_table(CHILDREN).unwrap();
+            let mut state =
+                crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
+            let mut children =
+                crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN).unwrap();
             for Row { child, key, value: StorageBytes { hashed, bytes: value } } in rows {
                 if let Some(child) = child {
                     child_rows.entry(child).or_insert(Vec::new()).push(RawRow {
                         key: key.clone(),
                         value: StorageBytes { hashed: *hashed, bytes: value.clone() },
                     });
-                    let _ = children
-                        .insert(
-                            (child.prefixed_storage_key().as_slice(), key.as_slice()),
-                            crate::state::flat::Row::at(
-                                Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
-                                0,
-                            ),
-                        )
-                        .unwrap();
+                    crate::state::flat::tests::set(
+                        &mut children,
+                        &(child.prefixed_storage_key().as_slice(), key.as_slice()),
+                        Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
+                        crate::state::flat::History::at(0),
+                    );
                 } else {
-                    let _ = state
-                        .insert(
-                            key.as_slice(),
-                            crate::state::flat::Row::at(
-                                Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
-                                0,
-                            ),
-                        )
-                        .unwrap();
+                    crate::state::flat::tests::set(
+                        &mut state,
+                        &key.as_slice(),
+                        Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
+                        crate::state::flat::History::at(0),
+                    );
                 }
             }
             let (merkle, nodes) = crate::state::tests::merkle(&state).unwrap();
@@ -4878,8 +4876,8 @@ fn admission_refuses_malformed_flat_rows_with_a_store_error() {
     drop(chain.open(directory.path(), Some(100)));
     let db = Database::open(directory.path().join("state.redb")).unwrap();
     let write = db.begin_write().unwrap();
-    let rows = TableDefinition::<&[u8], Stored<crate::state::flat::Row<'static>>>::new("state");
-    // A deletion carries no payload. The flag byte also has an undefined bit.
+    let rows = TableDefinition::<&[u8], Stored<crate::state::flat::Row<'static>>>::new("head");
+    // The flag byte has an undefined bit.
     let _ = write
         .open_table(rows)
         .unwrap()
@@ -5445,18 +5443,12 @@ pub(crate) fn derived(store: &Store) -> BTreeMap<String, Vec<String>> {
         format!("{:?} {:?}", key.value(), value.value())
     });
     let _ = derived.insert(crate::nodes::branches::BRANCHES.name().to_owned(), rows.collect());
-    let rows = stated.open_table(STATE).unwrap();
-    let rows = rows.iter().unwrap().map(|row| {
-        let (key, value) = row.unwrap();
-        format!("{:?} {:?}", key.value(), value.value())
-    });
-    let _ = derived.insert(STATE.name().to_owned(), rows.collect());
-    let rows = stated.open_table(CHILDREN).unwrap();
-    let rows = rows.iter().unwrap().map(|row| {
-        let (key, value) = row.unwrap();
-        format!("{:?} {:?}", key.value(), value.value())
-    });
-    let _ = derived.insert(CHILDREN.name().to_owned(), rows.collect());
+    let (main, _) = crate::state::flat::tests::facts(&stated, crate::state::flat::MAIN);
+    let rows = main.iter().map(|(key, fact)| format!("{key:?} {fact:?}"));
+    let _ = derived.insert(crate::state::flat::MAIN.head.name().to_owned(), rows.collect());
+    let (children, _) = crate::state::flat::tests::facts(&stated, crate::state::flat::CHILDREN);
+    let rows = children.iter().map(|(key, fact)| format!("{key:?} {fact:?}"));
+    let _ = derived.insert(crate::state::flat::CHILDREN.head.name().to_owned(), rows.collect());
     let rows = read.open_table(code::history::IDENTITIES).unwrap();
     let rows = rows.iter().unwrap().map(|row| {
         let (key, value) = row.unwrap();

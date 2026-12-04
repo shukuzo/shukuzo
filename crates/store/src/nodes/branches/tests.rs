@@ -19,7 +19,6 @@ use trie_db::node::{Node, NodeHandle, decode_hash};
 use trie_db::{NibbleSlice, NibbleVec, NodeCodec as _, TrieDBNodeIterator};
 
 use crate::nodes::branches::{BRANCHES, Delta, apply, held};
-use crate::state::STATE;
 use crate::store::tests::{Signed, drain, finalize, import, open};
 use crate::unfinalized::Materialized;
 use crate::{Store, StoreError, Unfinalized};
@@ -177,16 +176,15 @@ fn rebuild_refuses_malformed_child_namespaces() {
         let directory = shukuzo_test_utils::directory::scratch();
         let database = redb::Database::create(directory.path().join("state.redb")).unwrap();
         let source = database.begin_write().unwrap();
-        let _ = source.open_table(STATE).unwrap();
+        crate::state::flat::create(&source).unwrap();
         let _ = source.open_table(BRANCHES).unwrap();
-        let _ = source
-            .open_table(crate::state::CHILDREN)
-            .unwrap()
-            .insert(
-                (namespace, b"key".as_slice()),
-                crate::state::flat::Row::at(Some(StorageBytes::inline(b"value".as_slice())), 0),
-            )
-            .unwrap();
+        crate::state::flat::tests::insert(
+            &source,
+            crate::state::flat::CHILDREN,
+            (namespace, b"key".as_slice()),
+            Some(StorageBytes::inline(b"value".as_slice())),
+            0,
+        );
         source.commit().unwrap();
         let read = database.begin_read().unwrap();
         let write = database.begin_write().unwrap();
@@ -379,20 +377,24 @@ fn rebuild_matches_sdk_rows_counts_roots_and_proofs() {
             };
             assert_eq!(stored(), expected, "adoption layout={layout} size={size}");
             crate::store::tests::stated(&store, |write| {
-                let _ = write
-                    .open_table(STATE)
-                    .unwrap()
-                    .insert(&[1][..], crate::state::flat::Row::at(None, 1))
-                    .unwrap();
+                crate::state::flat::tests::insert(
+                    write,
+                    crate::state::flat::MAIN,
+                    &[1][..],
+                    None,
+                    1,
+                );
                 if size == 2 {
-                    let mut table = write.open_table(crate::state::CHILDREN).unwrap();
-                    for child in &children {
-                        let _ = table
-                            .insert(
-                                (child.prefixed_storage_key().as_slice(), b"removed".as_slice()),
-                                crate::state::flat::Row::at(None, 1),
-                            )
+                    let mut table =
+                        crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN)
                             .unwrap();
+                    for child in &children {
+                        crate::state::flat::tests::set(
+                            &mut table,
+                            &(child.prefixed_storage_key().as_slice(), b"removed".as_slice()),
+                            None,
+                            crate::state::flat::History::at(1),
+                        );
                     }
                 }
             });
@@ -483,16 +485,13 @@ fn branches(
 fn shapes(store: &Store) -> Branches {
     let read = store.core().state.begin_read().unwrap();
     let mut entries = BTreeMap::<[u8; 32], Vec<RawRow>>::new();
-    for row in read.open_table(STATE).unwrap().iter().unwrap() {
-        let (key, value) = row.unwrap();
-        let key = key.value();
-        if let (Key::Prefix(id), Some(StorageBytes { hashed, bytes: value })) =
-            (Entry::of(key), value.value().value)
-        {
-            entries.entry(id).or_default().push(RawRow {
-                key: key[32..].to_vec(),
-                value: StorageBytes { hashed, bytes: value.to_vec() },
-            });
+    for (key, value) in
+        crate::state::flat::tests::live(&read, crate::state::flat::MAIN, |key: &[u8]| {
+            Vec::from(key)
+        })
+    {
+        if let Key::Prefix(id) = Entry::of(&key) {
+            entries.entry(id).or_default().push(RawRow { key: key[32..].to_vec(), value });
         }
     }
     let mut shapes = Branches::new();
@@ -507,20 +506,12 @@ fn shapes(store: &Store) -> Branches {
 /// Full-trie positions from the SDK iterator, independent of entry partitioning.
 fn expected(store: &Store) -> Rows {
     let read = store.core().state.begin_read().unwrap();
-    let rows = read
-        .open_table(STATE)
-        .unwrap()
-        .iter()
-        .unwrap()
-        .filter_map(|row| {
-            let (key, value) = row.unwrap();
-            let StorageBytes { hashed, bytes: value } = value.value().value?;
-            Some(RawRow {
-                key: key.value().to_vec(),
-                value: StorageBytes { hashed, bytes: value.to_vec() },
-            })
-        })
-        .collect::<Vec<_>>();
+    let rows = crate::state::flat::tests::live(&read, crate::state::flat::MAIN, |key: &[u8]| {
+        Vec::from(key)
+    })
+    .into_iter()
+    .map(|(key, value)| RawRow { key, value })
+    .collect::<Vec<_>>();
     let mut nodes = MemoryDB::<BlakeTwo256>::default();
     let root = shukuzo_core::merkle::rebuild(&mut nodes, &rows).unwrap();
     branches(&nodes, &root, &[])
@@ -1020,38 +1011,25 @@ fn rebuild(
     table: &mut redb::Table<'_, &'static [u8], (i32, &'static [u8])>,
     read: &redb::ReadTransaction,
 ) -> Result<(), StoreError> {
-    let state = read.open_table(STATE)?;
-    let main_rows = state.iter()?.filter_map(|row| match row {
-        Ok((key, value)) => {
-            value.value().value.map(|value| Ok(crate::nodes::bootstrap::row(key.value(), &value)))
-        }
-        Err(error) => Some(Err(StoreError::from(error))),
+    let main = crate::state::flat::tests::live(read, crate::state::flat::MAIN, |key: &[u8]| {
+        Vec::from(key)
     });
+    let main_rows =
+        main.iter().map(|(key, value)| Ok(crate::nodes::bootstrap::row(key, &value.as_slice())));
     let _ = crate::nodes::bootstrap::build(table, &[], main_rows, None)?;
-    let children = read.open_table(crate::state::CHILDREN)?;
-    let mut children = children.iter()?.peekable();
-    while let Some(first) = children.next() {
-        let (first_key, first_value) = first?;
-        let namespace = Vec::from(first_key.value().0);
+    let children = crate::state::flat::tests::live(read, crate::state::flat::CHILDREN, |key| {
+        (key.0.to_vec(), key.1.to_vec())
+    });
+    for rows in children.chunk_by(|((left, _), _), ((right, _), _)| left == right) {
+        let ((namespace, _), _) = rows.first().expect("a chunk holds a row");
         let Some(child) =
             namespace.strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
         else {
             return Err(StoreError::MalformedRecord);
         };
-        let child_rows = core::iter::once(Ok((first_key, first_value)))
-            .chain(core::iter::from_fn(|| {
-                children.next_if(|row| match row {
-                    Ok((key, _)) => key.value().0 == namespace.as_slice(),
-                    Err(_) => true,
-                })
-            }))
-            .filter_map(|row| match row {
-                Ok((key, value)) => value
-                    .value()
-                    .value
-                    .map(|value| Ok(crate::nodes::bootstrap::row(key.value().1, &value))),
-                Err(error) => Some(Err(StoreError::from(error))),
-            });
+        let child_rows = rows
+            .iter()
+            .map(|((_, key), value)| Ok(crate::nodes::bootstrap::row(key, &value.as_slice())));
         let _ = crate::nodes::bootstrap::build(table, child, child_rows, None)?;
     }
     Ok(())

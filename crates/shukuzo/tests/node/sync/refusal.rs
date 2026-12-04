@@ -174,11 +174,11 @@ async fn altered_parent_state_is_refused_by_sdk_root_check() {
         let database = redb::Database::open(&database).unwrap();
         let write = database.begin_write().unwrap();
         let mut state =
-            write.open_table(redb::TableDefinition::<&[u8], FlatRow>::new("state")).unwrap();
-        // reason: a genesis key's row is its present flag, its block and no file range, then
-        // its value; the replacement keeps all but the value.
+            write.open_table(redb::TableDefinition::<&[u8], FlatRow>::new("head")).unwrap();
+        // reason: a short genesis value's head row is its flags, its block and no file range,
+        // then the value; the replacement keeps all but the value.
         let row = state.get(INPUT).unwrap().unwrap().value().to_vec();
-        assert_eq!((row[0], row[5]), (1, 0));
+        assert_eq!((row[0], row[5]), (0, 0));
         let replaced = [&row[..6], value].concat();
         let _ = state.insert(INPUT, replaced.as_slice()).unwrap();
         drop(state);
@@ -366,11 +366,17 @@ async fn opening_a_head_that_runs_code_this_binary_cannot_prepare_is_refused() {
             let database = redb::Database::open(path.join("state.redb")).unwrap();
             let write = database.begin_write().unwrap();
             let mut state =
-                write.open_table(redb::TableDefinition::<&[u8], FlatRow>::new("state")).unwrap();
+                write.open_table(redb::TableDefinition::<&[u8], FlatRow>::new("head")).unwrap();
+            // reason: the code's head row ends with its hash, its bytes being in `values`.
             let row = state.get(CODE).unwrap().unwrap().value().to_vec();
-            let replaced = [&row[..6], &missing[..]].concat();
+            let hash = BlakeTwo256::hash(&missing);
+            let replaced = [&row[..row.len() - 32], hash.as_bytes()].concat();
             let _ = state.insert(CODE, replaced.as_slice()).unwrap();
             drop(state);
+            let mut values =
+                write.open_table(redb::TableDefinition::<&[u8], &[u8]>::new("values")).unwrap();
+            let _ = values.insert(CODE, missing.as_slice()).unwrap();
+            drop(values);
             write.commit().unwrap();
         }
         {
@@ -396,7 +402,7 @@ async fn opening_a_head_that_runs_code_this_binary_cannot_prepare_is_refused() {
     }
 }
 
-/// The store's flat row as its bytes, so a test can alter a value the store committed.
+/// The store's head row as its bytes, so a test can alter a value the store committed.
 #[derive(Debug)]
 struct FlatRow;
 
@@ -423,6 +429,6 @@ impl redb::Value for FlatRow {
     }
 
     fn type_name() -> redb::TypeName {
-        redb::TypeName::new("shukuzo::state::flat::Row")
+        redb::TypeName::new("shukuzo::state::flat::Head")
     }
 }

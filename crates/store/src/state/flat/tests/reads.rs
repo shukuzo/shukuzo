@@ -4,11 +4,12 @@
 
 use crate::import::history::point::tests::exact;
 use crate::import::history::point::{Absent, Provenance, Reads};
-use crate::state::flat::Row;
+use crate::state::flat::tests::{Fact, fact, facts};
+use crate::state::flat::{CHILDREN, MAIN};
 use crate::store::drain::tests::{History, drain_frozen};
 use core::iter;
 use core::ops::RangeInclusive;
-use redb::{ReadableDatabase as _, ReadableTable as _, TableHandle as _};
+use redb::{ReadableDatabase as _, TableHandle as _};
 use shukuzo_core::merkle::Entry;
 use sp_storage::ChildInfo;
 
@@ -33,12 +34,8 @@ struct Flat {
     ranges: Vec<RangeInclusive<u32>>,
 }
 
-fn flat(row: &Row<'_>) -> Flat {
-    Flat {
-        value: row.value.map(|value| Vec::from(value.bytes)),
-        block: row.block,
-        ranges: row.runs().collect(),
-    }
+fn flat(fact: Fact) -> Flat {
+    Flat { value: fact.value.map(|value| value.bytes), block: fact.block, ranges: fact.runs }
 }
 
 /// The flat rows of `keys` and of `child`'s `keys`, read from the store's database.
@@ -48,15 +45,11 @@ fn rows(
     child: &ChildInfo,
 ) -> (Vec<Option<Flat>>, Vec<Option<Flat>>) {
     let read = store.core().state.begin_read().unwrap();
-    let state = read.open_table(crate::state::STATE).unwrap();
-    let children = read.open_table(crate::state::CHILDREN).unwrap();
     let prefixed = child.prefixed_storage_key();
     (
-        keys.iter().map(|key| state.get(*key).unwrap().map(|row| flat(&row.value()))).collect(),
+        keys.iter().map(|key| fact(&read, MAIN, key).map(flat)).collect(),
         keys.iter()
-            .map(|key| {
-                children.get((prefixed.as_slice(), *key)).unwrap().map(|row| flat(&row.value()))
-            })
+            .map(|key| fact(&read, CHILDREN, (prefixed.as_slice(), *key)).map(flat))
             .collect(),
     )
 }
@@ -430,17 +423,16 @@ fn measured<'costs>(
 /// Every flat row, main then child, by key.
 fn all(store: &crate::Store) -> Vec<(Vec<u8>, Vec<u8>, Flat)> {
     let read = store.core().state.begin_read().unwrap();
-    let state = read.open_table(crate::state::STATE).unwrap();
-    let children = read.open_table(crate::state::CHILDREN).unwrap();
+    let (main, main_stray) = facts(&read, MAIN);
+    let (children, child_stray) = facts(&read, CHILDREN);
+    assert_eq!((main_stray, child_stray), (0, 0));
     let mut rows = Vec::new();
-    for row in state.iter().unwrap() {
-        let (key, row) = row.unwrap();
-        rows.push((Vec::new(), Vec::from(key.value()), flat(&row.value())));
+    for (key, fact) in main {
+        rows.push((Vec::new(), key, flat(fact)));
     }
-    for row in children.iter().unwrap() {
-        let (key, row) = row.unwrap();
-        let (child, key) = key.value();
-        rows.push((Vec::from(child), Vec::from(key), flat(&row.value())));
+    for (key, fact) in children {
+        let (child, key) = <crate::state::flat::ChildKey as redb::Value>::from_bytes(&key);
+        rows.push((Vec::from(child), Vec::from(key), flat(fact)));
     }
     rows
 }

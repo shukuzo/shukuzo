@@ -760,17 +760,13 @@ mod tests {
         let crate::store::LiveGeneration { ordinal, blocks, generation } =
             store.overlay.read().frozen().unwrap();
         let write = store.core.state.begin_write().unwrap();
-        let _ = write
-            .open_table(crate::state::STATE)
-            .unwrap()
-            .insert(
-                b"short".as_slice(),
-                crate::state::flat::Row::at(
-                    Some(StorageBytes::inline(b"uncommitted".as_slice())),
-                    0,
-                ),
-            )
-            .unwrap();
+        crate::state::flat::tests::insert(
+            &write,
+            crate::state::flat::MAIN,
+            b"short".as_slice(),
+            Some(StorageBytes::inline(b"uncommitted".as_slice())),
+            0,
+        );
         assert_eq!(snapshot(&store), before);
         assert_eq!(recovery.pairs(&held), expected);
         drop(write);

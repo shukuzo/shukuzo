@@ -625,15 +625,10 @@ fn historical_execution_never_moves_the_head() {
                 table.get(crate::store::SNAPSHOT).unwrap().map(|row| row.value()),
             );
             let stated = store.core().state.begin_read().unwrap();
-            let state = stated
-                .open_table(crate::state::STATE)
-                .unwrap()
+            let state = crate::state::flat::tests::facts(&stated, crate::state::flat::MAIN)
+                .0
                 .iter()
-                .unwrap()
-                .map(|row| {
-                    let (key, value) = row.unwrap();
-                    format!("{:?} {:?}", key.value(), value.value())
-                })
+                .map(|(key, fact)| format!("{key:?} {fact:?}"))
                 .collect::<Vec<_>>();
             let blocks = read
                 .open_table(crate::block::BLOCKS)
@@ -645,15 +640,10 @@ fn historical_execution_never_moves_the_head() {
                     format!("{:?} {:?}", key.value(), value.value())
                 })
                 .collect::<Vec<_>>();
-            let children = stated
-                .open_table(crate::state::CHILDREN)
-                .unwrap()
+            let children = crate::state::flat::tests::facts(&stated, crate::state::flat::CHILDREN)
+                .0
                 .iter()
-                .unwrap()
-                .map(|row| {
-                    let (key, value) = row.unwrap();
-                    format!("{:?} {:?}", key.value(), value.value())
-                })
+                .map(|(key, fact)| format!("{key:?} {fact:?}"))
                 .collect::<Vec<_>>();
             let bodies = read
                 .open_table(crate::block::BODIES)

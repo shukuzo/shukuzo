@@ -904,10 +904,7 @@ fn forget_removals<'removal>(
     let mut files = write.open_table(FILES)?;
     {
         let mut flat = match &state {
-            Some(state) => Some(crate::state::flat::Tables {
-                main: state.open_table(crate::state::STATE)?,
-                children: state.open_table(crate::state::CHILDREN)?,
-            }),
+            Some(state) => Some(crate::state::flat::Tables::open(state)?),
             None => None,
         };
         // reason: the catalogue left after each removal determines whether a key still

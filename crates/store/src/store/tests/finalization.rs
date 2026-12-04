@@ -21,7 +21,6 @@ use crate::block::BLOCKS;
 use crate::chain::tests::chain;
 use crate::generation::Direction;
 use crate::state::held::Trie;
-use crate::state::{CHILDREN, STATE};
 use crate::store::backend::tests::{finalize, import};
 use crate::store::{CHAIN, FILES, METADATA, RESUME};
 use crate::{Store, StoreError, Unfinalized, nodes};
@@ -95,23 +94,18 @@ pub(crate) fn snapshot(store: &Store) -> Vec<Vec<u8>> {
     }
     let stated = store.core.state.begin_read().unwrap();
     macro_rules! flat {
-        ($table:expr) => {
-            stated
-                .open_table($table)
-                .unwrap()
-                .iter()
-                .unwrap()
-                .map(|row| {
-                    let (key, row) = row.unwrap();
-                    (key.value().encode(), format!("{:?}", row.value()))
-                })
+        ($tables:expr) => {
+            crate::state::flat::tests::facts(&stated, $tables)
+                .0
+                .into_iter()
+                .map(|(key, fact)| (key, format!("{fact:?}")))
                 .collect::<Vec<_>>()
                 .encode()
         };
     }
     vec![
-        flat!(STATE),
-        flat!(CHILDREN),
+        flat!(crate::state::flat::MAIN),
+        flat!(crate::state::flat::CHILDREN),
         rows!(BLOCKS),
         rows!(crate::changes::CHANGES),
         rows!(crate::changes::ORDER),
@@ -432,11 +426,12 @@ fn commits_in_one_transaction() {
             Some((header1.number, Some(StorageBytes::hashed(vec![7; 48]))))
         );
         let stated = store.core.state.begin_read().unwrap();
-        let children = stated.open_table(CHILDREN).unwrap();
-        assert_eq!(
-            children.get((child_key.as_slice(), b"b".as_slice())).unwrap().unwrap().value().value,
-            Some(StorageBytes::inline(&[6; 64][..]))
+        let fact = crate::state::flat::tests::fact(
+            &stated,
+            crate::state::flat::CHILDREN,
+            (child_key.as_slice(), b"b".as_slice()),
         );
+        assert_eq!(fact.unwrap().value, Some(StorageBytes::inline(vec![6; 64])));
         assert_eq!(read.open_table(FILES).unwrap().len().unwrap(), closed);
         assert_eq!(
             read.open_table(RESUME).unwrap().get(0).unwrap().unwrap().value(),
@@ -629,30 +624,15 @@ fn commits_in_one_transaction() {
     reopened.close_all().unwrap();
     {
         let read = reopened.core.state.begin_read().unwrap();
-        // A deleted child key keeps its row, without a value, while kept files hold its history.
-        let children = read
-            .open_table(CHILDREN)
-            .unwrap()
-            .iter()
-            .unwrap()
-            .map(|row| row.unwrap().1.value().value.is_some())
-            .collect::<Vec<_>>();
-        assert_eq!(children.iter().filter(|present| **present).count(), 2);
+        // A deleted child key keeps its grave while kept files hold its history.
+        let (children, _) = crate::state::flat::tests::facts(&read, crate::state::flat::CHILDREN);
+        assert_eq!(children.values().filter(|fact| fact.value.is_some()).count(), 2);
         assert_eq!(children.len(), 3);
-        assert_eq!(
-            read.open_table(STATE).unwrap().get(&[1; 33][..]).unwrap().unwrap().value().value,
-            Some(StorageBytes::hashed(&[10; 64][..]))
-        );
-        assert_eq!(
-            read.open_table(STATE)
-                .unwrap()
-                .get(b"short".as_slice())
-                .unwrap()
-                .unwrap()
-                .value()
-                .value,
-            Some(StorageBytes::hashed(&[7; 48][..]))
-        );
+        let main = |key: &[u8]| {
+            crate::state::flat::tests::fact(&read, crate::state::flat::MAIN, key).unwrap().value
+        };
+        assert_eq!(main(&[1; 33]), Some(StorageBytes::hashed(vec![10; 64])));
+        assert_eq!(main(b"short"), Some(StorageBytes::hashed(vec![7; 48])));
     }
 
     // The SDK client's finality operation commits the route it marks, with the operation's

@@ -1767,7 +1767,7 @@ pub(crate) fn record(
         None
     })
     .transpose()?;
-    let mut flat = state.as_ref().map(flat_tables).transpose()?;
+    let mut flat = state.as_ref().map(crate::state::flat::Tables::open).transpose()?;
     // reason: every written file replaces one removal, so the two lists have one length.
     for (file, old) in written.into_iter().zip(&mut removed) {
         record_file(store.core(), &mut files, &mut next, flat.as_mut(), head, file, old)?;
@@ -1800,16 +1800,6 @@ pub(crate) fn record(
 /// The kind and first block of each written file.
 fn written_starts(written: &[Written]) -> impl Iterator<Item = (&Kind, u32)> {
     written.iter().map(|file| (&file.kind, *file.record.range.blocks().start()))
-}
-
-/// The main and child flat tables of the state database's write transaction.
-fn flat_tables(
-    state: &redb::WriteTransaction,
-) -> Result<crate::state::flat::Tables<'_>, StoreError> {
-    Ok(crate::state::flat::Tables {
-        main: state.open_table(crate::state::STATE)?,
-        children: state.open_table(crate::state::CHILDREN)?,
-    })
 }
 
 /// Records `file` in place of `removed`; executed history joins its keys to `flat`, the flat

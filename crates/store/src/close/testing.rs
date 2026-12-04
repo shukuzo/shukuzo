@@ -172,7 +172,7 @@ fn apply_fixture(
     let newest = newest_of(pin)?;
     let state = store.core().state.begin_write()?;
     applied(
-        &mut crate::close::flat_tables(&state)?,
+        &mut crate::state::flat::Tables::open(&state)?,
         pin.kind(),
         *range.blocks().start(),
         store.chain().blocks_per_file(),
@@ -545,19 +545,27 @@ struct Version<'value> {
 
 /// Applies one key's newest version to its row; see [`applied`].
 fn apply<K: redb::Key + 'static>(
-    table: &mut redb::Table<'_, K, crate::state::flat::Row<'static>>,
+    trie: &mut crate::state::flat::Trie<'_, K>,
     key: &K::SelfType<'_>,
     version: &Version<'_>,
     range: u32,
 ) -> Result<(), StoreError> {
     let Version { changes, block, value } = *version;
-    let held = table.get(key)?.map(|row| row.value().block);
-    match (changes, held) {
-        (true, Some(held)) if held >= block => crate::state::flat::join(table, key, block, range),
-        (true, _) => crate::state::flat::write(table, key, value.as_ref(), block, range).map(drop),
-        (false, Some(_)) => Ok(()),
-        (false, None) => {
-            let _ = table.insert(key, crate::state::flat::Row::at(value, block))?;
+    let held = match trie.head.get(key)? {
+        Some(row) => Some(row.value().history.block),
+        None => trie.graves.get(key)?.map(|grave| grave.value().block),
+    };
+    match (changes, held, value) {
+        (true, Some(held), _) if held >= block => crate::state::flat::join(trie, key, block, range),
+        (true, _, value) => {
+            crate::state::flat::write(trie, key, value.as_ref(), block, range).map(drop)
+        }
+        (false, Some(_), _) => Ok(()),
+        (false, None, Some(value)) => {
+            crate::state::flat::import(trie, key, &value, block).map(drop)
+        }
+        (false, None, None) => {
+            let _ = trie.graves.insert(key, crate::state::flat::History::at(block))?;
             Ok(())
         }
     }

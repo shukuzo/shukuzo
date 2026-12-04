@@ -15,7 +15,6 @@ use std::thread::ThreadId;
 
 use crossbeam_utils::atomic::AtomicCell;
 use hash_db::{EMPTY_PREFIX, HashDB as _, Prefix};
-use redb::TableDefinition;
 use shukuzo_core::error::report;
 use shukuzo_core::merkle;
 use shukuzo_core::merkle::{
@@ -83,12 +82,6 @@ impl redb::Value for MerkleBytes {
         <(bool, &'static [u8]) as redb::Value>::type_name()
     }
 }
-/// The flat rows of the main trie by key.
-pub(crate) const STATE: TableDefinition<'_, &'static [u8], flat::Row<'static>> =
-    TableDefinition::new("state");
-/// The flat rows of child tries by prefixed child storage key and key.
-pub(crate) const CHILDREN: TableDefinition<'_, (&'static [u8], &'static [u8]), flat::Row<'static>> =
-    TableDefinition::new("children");
 
 /// A finalized block's captured facts: the store with the publication they were captured from and
 /// the hold of whose read the state serves, the block, its header's state root and its held merkle
@@ -1683,9 +1676,16 @@ impl FlatStorage {
     ) -> Option<Result<T, StoreError>> {
         let loan = self.cursor.get()?.lend()?;
         let cursor = loan.cursor.as_ref()?;
+        let flat;
         let value = match cursor.at(child, key)? {
             kept::PositionedRow::Held(place) => cursor.rows.held_value(*place),
-            kept::PositionedRow::Flat => cursor.rows.flat_value(),
+            kept::PositionedRow::Flat => match cursor.rows.flat_value() {
+                Ok(value) => {
+                    flat = value;
+                    flat.get()
+                }
+                Err(error) => return Some(Err(error)),
+            },
             kept::PositionedRow::File { key: _, value } => {
                 // reason: this cursor reads pairs, whose positions all have values.
                 value.as_ref().expect("a pair position has a value").value()

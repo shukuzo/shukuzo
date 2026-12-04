@@ -25,7 +25,6 @@ use crate::availability::tests::caused_by;
 use crate::block::BLOCKS;
 use crate::file::{self, File, Kind};
 use crate::generation::KeyRef;
-use crate::state::STATE;
 use crate::store::tests::{Signed, finalize, import, update_storage};
 use crate::store::{FILES, RESUME};
 use crate::{Store, StoreError, close};
@@ -699,18 +698,15 @@ pub(crate) fn seed(store: &Store) {
     // reason: the flat rows hold the snapshot's state, as a state import leaves them, which the
     // range's close applies its segments to.
     crate::store::tests::stated(store, |write| {
-        let mut state = write.open_table(STATE).unwrap();
+        let mut state = crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
         let mut live = write.open_table(crate::store::counts::LIVE).unwrap();
         for RawRow { key, value: StorageBytes { hashed, bytes: value } } in &parent {
-            let _ = state
-                .insert(
-                    key.as_slice(),
-                    crate::state::flat::Row::at(
-                        Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
-                        28,
-                    ),
-                )
-                .unwrap();
+            crate::state::flat::tests::set(
+                &mut state,
+                &key.as_slice(),
+                Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
+                crate::state::flat::History::at(28),
+            );
             let _ = live
                 .insert(Entry::Main(Entry::of(key).into_owned()).encode().as_slice(), 1)
                 .unwrap();
@@ -1475,28 +1471,22 @@ fn closing_keeps_head_readers() {
     assert_eq!(store.state().unwrap().storage(b"a").unwrap(), Some(b"later".to_vec()));
     // The drain leaves the flat rows at the closed range, which the close applied.
     let stated = store.core().state.begin_read().unwrap();
+    let fact = |key: &[u8]| {
+        crate::state::flat::tests::fact(&stated, crate::state::flat::MAIN, key).unwrap().value
+    };
+    assert_eq!(fact(b"a"), Some(StorageBytes::inline(31u32.to_le_bytes().to_vec())));
+    // A deleted key keeps its grave, naming its deletion.
+    assert_eq!(fact(b"d"), None);
+    let child = ChildInfo::new_default(b"child").prefixed_storage_key();
     assert_eq!(
-        stated.open_table(STATE).unwrap().get(b"a".as_slice()).unwrap().unwrap().value().value,
-        Some(StorageBytes::inline(31u32.to_le_bytes().as_slice()))
-    );
-    // A deleted key keeps its row, naming its deletion.
-    assert_eq!(
-        stated.open_table(STATE).unwrap().get(b"d".as_slice()).unwrap().unwrap().value().value,
-        None
-    );
-    assert_eq!(
-        stated
-            .open_table(crate::state::CHILDREN)
-            .unwrap()
-            .get((
-                ChildInfo::new_default(b"child").prefixed_storage_key().as_slice(),
-                b"c".as_slice()
-            ))
-            .unwrap()
-            .unwrap()
-            .value()
-            .value,
-        Some(StorageBytes::inline(b"child".as_slice()))
+        crate::state::flat::tests::fact(
+            &stated,
+            crate::state::flat::CHILDREN,
+            (child.as_slice(), b"c".as_slice())
+        )
+        .unwrap()
+        .value,
+        Some(StorageBytes::inline(b"child".to_vec()))
     );
     let current = store.core().db.begin_read().unwrap();
     assert_eq!(current.open_table(BLOCKS).unwrap().len().unwrap(), 1);
@@ -3351,10 +3341,7 @@ pub(crate) fn drained_rows(
         }
     }
     applied(
-        &mut crate::state::flat::Tables {
-            main: write.open_table(STATE)?,
-            children: write.open_table(crate::state::CHILDREN)?,
-        },
+        &mut crate::state::flat::Tables::open(write)?,
         &kind,
         from,
         store.chain().blocks_per_file(),

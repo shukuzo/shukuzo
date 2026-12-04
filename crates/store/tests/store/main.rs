@@ -783,11 +783,15 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
         [
             "applied",
             "branches/1",
-            "children",
+            "child_graves",
+            "child_head",
+            "child_values",
+            "graves",
+            "head",
             "live_counts",
-            "state",
             "state_metadata",
-            "store_identity"
+            "store_identity",
+            "values"
         ]
     );
 }

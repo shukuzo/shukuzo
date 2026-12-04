@@ -55,7 +55,7 @@ use crate::metrics::Metrics;
 use crate::nodes::SharedCache;
 use crate::pruning::Pruning;
 use crate::state::held::{Branch, HeldBlocks};
-use crate::state::{BlockTrie, CHILDREN, FlatStorage, STATE};
+use crate::state::{BlockTrie, FlatStorage};
 use crate::unfinalized::{
     Finality, FinalityDisposition, Imported, Materialized, Tree, Unfinalized,
 };
@@ -857,14 +857,6 @@ impl Committed {
 
     pub(crate) fn branches(&self) -> Result<&view::BranchTable, StoreError> {
         self.published.view.branches()
-    }
-
-    pub(crate) fn state(&self) -> Result<&view::StateTable, StoreError> {
-        self.published.view.state()
-    }
-
-    pub(crate) fn children(&self) -> Result<&view::ChildTable, StoreError> {
-        self.published.view.children()
     }
 
     pub(crate) fn blocks(
@@ -1744,8 +1736,6 @@ macro_rules! state_tables {
         $required($transaction, view::METADATA)?;
         $required($transaction, STORE_ID)?;
         $required($transaction, view::APPLIED)?;
-        $required($transaction, STATE)?;
-        $required($transaction, CHILDREN)?;
         $required($transaction, crate::nodes::branches::BRANCHES)?;
         $required($transaction, counts::LIVE)?;
     };
@@ -1809,6 +1799,16 @@ fn open_required<K: redb::Key + 'static, V: redb::Value + 'static>(
         return Ok(());
     }
     inventory.read.open_table(table).map(drop).map_err(|error| required(table.name(), error))
+}
+
+/// Opens the tables of one trie kind of the current flat layout.
+fn open_trie<K: redb::Key + 'static>(
+    inventory: &mut Inventory<'_>,
+    tables: &crate::state::flat::Definitions<K>,
+) -> Result<(), StoreError> {
+    open_required(inventory, tables.head)?;
+    open_required(inventory, tables.values)?;
+    open_required(inventory, tables.graves)
 }
 
 /// The refusal of a database in which the table `name` its format names does not open with
@@ -1946,7 +1946,7 @@ fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
 fn create_state_tables(write: &WriteTransaction) -> Result<(), StoreError> {
     let created = write;
     state_tables!(created, create);
-    Ok(())
+    crate::state::flat::create(write)
 }
 
 /// Commits a new store's first transaction: every table, each derived family at the version this
@@ -2126,6 +2126,17 @@ fn open_state_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     let mut inventory = Inventory { read, names: BTreeSet::new() };
     let held = &mut inventory;
     state_tables!(held, open_required);
+    match view::layout(read)? {
+        Some(crate::state::flat::LAYOUT) => {
+            open_trie(held, &crate::state::flat::MAIN)?;
+            open_trie(held, &crate::state::flat::CHILDREN)?;
+        }
+        Some(crate::state::flat::upgrade::FROM) => {
+            open_required(held, crate::state::flat::upgrade::STATE)?;
+            open_required(held, crate::state::flat::upgrade::CHILDREN)?;
+        }
+        layout => return Err(StoreError::UnsupportedFlatLayout { found: layout }),
+    }
     undeclared(read, &inventory.names, &[crate::nodes::branches::BRANCHES.name()])
 }
 
@@ -2810,13 +2821,24 @@ fn decode_fragment<'proof>(
     Ok((shukuzo_core::scale::decode_all(header)?, proof))
 }
 
+/// `key`'s value in the imported main trie `trie`, as `read` takes it, or `None` for an absent
+/// key.
+fn imported<T>(
+    trie: &crate::state::flat::Trie<'_, crate::state::flat::MainKey>,
+    key: &[u8],
+    read: impl FnOnce(&[u8]) -> Result<T, StoreError>,
+) -> Result<Option<T>, StoreError> {
+    let Some(row) = trie.head.get(key)? else { return Ok(None) };
+    let value = crate::state::flat::value(&trie.values, key, &row.value())?;
+    read(value.get().bytes).map(Some)
+}
+
 /// Writes `rows` into the state tables of a state import, each value as of block `imported`: the
 /// main rows, the child rows and the counts of the live entries.
 fn import_rows(
     rows: impl Iterator<Item = Result<Row, StoreError>>,
     imported: u32,
-    state: &mut Table<'_, &'static [u8], crate::state::flat::Row<'static>>,
-    children: &mut Table<'_, (&'static [u8], &'static [u8]), crate::state::flat::Row<'static>>,
+    flat: &mut crate::state::flat::Tables<'_>,
     live: &mut Table<'_, &'static [u8], u64>,
 ) -> Result<(), StoreError> {
     // reason: the imported state supplies each value at its own block; no kept file
@@ -2831,29 +2853,31 @@ fn import_rows(
         match child {
             Some(child) => {
                 let child_key = child.prefixed_storage_key();
-                let before = children.get((child_key.as_slice(), key.as_slice()))?.is_some();
+                let before = crate::state::flat::import(
+                    &mut flat.children,
+                    &(child_key.as_slice(), key.as_slice()),
+                    &value.as_slice(),
+                    imported,
+                )?;
                 counts::changed(
                     live,
                     &Entry::Child(Box::from(child.storage_key())),
                     counts::Presence::from(before),
                     counts::Presence::from(true),
                 )?;
-                let _ = children.insert(
-                    (child_key.as_slice(), key.as_slice()),
-                    crate::state::flat::Row::at(Some(value.as_slice()), imported),
-                )?;
             }
             None => {
-                let before = state.get(key.as_slice())?.is_some();
+                let before = crate::state::flat::import(
+                    &mut flat.main,
+                    &key.as_slice(),
+                    &value.as_slice(),
+                    imported,
+                )?;
                 counts::changed(
                     live,
                     &Entry::Main(Entry::of(&key).into_owned()),
                     counts::Presence::from(before),
                     counts::Presence::from(true),
-                )?;
-                let _ = state.insert(
-                    key.as_slice(),
-                    crate::state::flat::Row::at(Some(value.as_slice()), imported),
                 )?;
             }
         }
@@ -4829,16 +4853,14 @@ impl Store {
         // reason: the state database is written first; a chain database holding no state names
         // none of it, so whatever it holds is an interrupted import's, which this one replaces.
         let stated = self.core.state.begin_write()?;
-        let _ = stated.delete_table(STATE)?;
-        let _ = stated.delete_table(CHILDREN)?;
+        crate::state::flat::delete(&stated)?;
         let _ = stated.delete_table(counts::LIVE)?;
         let _ = stated.delete_table(crate::nodes::branches::BRANCHES)?;
         let result = {
-            let mut state = stated.open_table(STATE)?;
-            let mut children = stated.open_table(CHILDREN)?;
+            let mut flat = crate::state::flat::Tables::open(&stated)?;
             let mut live = stated.open_table(counts::LIVE)?;
-            import_rows(rows, finalized.header().number, &mut state, &mut children, &mut live)?;
-            let merkle = crate::nodes::bootstrap::write(&stated, &state, &children)?;
+            import_rows(rows, finalized.header().number, &mut flat, &mut live)?;
+            let merkle = crate::nodes::bootstrap::write(&stated, &flat)?;
             let header = finalized.header();
             let _ = stated
                 .open_table(view::APPLIED)?
@@ -4851,19 +4873,18 @@ impl Store {
                 }
             }
             let proven = crate::verify::roots(vec![(merkle, finalized.clone())])?;
-            let heap_row = state.get(sp_storage::well_known_keys::HEAP_PAGES)?;
-            let heap_pages = match heap_row {
-                Some(row) => row.value().value.and_then(|stored| HeapPages::identity(stored.bytes)),
-                None => None,
-            };
+            let heap_pages =
+                imported(&flat.main, sp_storage::well_known_keys::HEAP_PAGES, |stored| {
+                    Ok(HeapPages::identity(stored))
+                })?
+                .flatten();
             let identity = proven.code_hash(header.number)?;
             if let Some(identity) = &identity {
-                let row = state.get(sp_storage::well_known_keys::CODE)?;
+                let prepared = imported(&flat.main, sp_storage::well_known_keys::CODE, |blob| {
+                    self.runtimes.prepare(identity, blob, heap_pages).map(drop)
+                })?;
                 // reason: the proven root binds the identity to the `:code` row imported with it.
-                let Some(blob) = row.as_ref().and_then(|row| row.value().value) else {
-                    unreachable!("a proven code identity has its row")
-                };
-                self.runtimes.prepare(identity, blob.bytes, heap_pages)?;
+                let Some(()) = prepared else { unreachable!("a proven code identity has its row") };
             }
             code::history::record::<code::history::CodeHash>(
                 &mut write.open_table(code::history::IDENTITIES)?,

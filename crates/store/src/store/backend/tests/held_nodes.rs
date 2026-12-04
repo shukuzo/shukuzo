@@ -38,7 +38,7 @@ fn persisted_branches_read_no_flat_rows() {
         let branch_bytes = store.core.state_writes.database_reads.get() - branch_before;
         assert!(branch_bytes > 0, "uncached branch reads reach the database");
         let flat_before = store.core.state_writes.database_reads.get();
-        drop(published.state().unwrap().get(prefix).unwrap());
+        drop(published.published.view.head().unwrap().get(prefix).unwrap());
         assert!(
             store.core.state_writes.database_reads.get() > flat_before,
             "uncached exact flat gets reach the database"

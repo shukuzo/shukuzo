@@ -17,12 +17,12 @@ type Elements = Vec<Row>;
 /// The caller's adoption transaction owns every flat row and positioned branch until root checking.
 pub(crate) fn write(
     transaction: &WriteTransaction,
-    state: &redb::Table<'_, &'static [u8], crate::state::flat::Row<'static>>,
-    children: &redb::Table<'_, (&'static [u8], &'static [u8]), crate::state::flat::Row<'static>>,
+    flat: &crate::state::flat::Tables<'_>,
 ) -> Result<MerkleValues, StoreError> {
     let mut table = transaction.open_table(branches::BRANCHES)?;
-    let mut child_rows = children.iter()?.peekable();
-    for main_row in state.range(DEFAULT_CHILD_STORAGE_KEY_PREFIX..)? {
+    let (main, children) = (&flat.main, &flat.children);
+    let mut child_rows = children.head.iter()?.peekable();
+    for main_row in main.head.range(DEFAULT_CHILD_STORAGE_KEY_PREFIX..)? {
         let (main_key, main_value) = main_row?;
         let child = main_key.value();
         let Some(namespace) = child.strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX) else { break };
@@ -38,14 +38,15 @@ pub(crate) fn write(
                     Err(_) => true,
                 })
                 .map(|candidate| {
-                    candidate
-                        .map(|(key, value)| row(key.value().1, &imported(&value.value())))
-                        .map_err(StoreError::from)
+                    let (key, value) = candidate?;
+                    let key = key.value();
+                    let value = crate::state::flat::value(&children.values, key, &value.value())?;
+                    Ok(row(key.1, &value.get()))
                 })
         });
         let actual = build(&mut table, namespace, rows, None)?;
-        let expected = imported(&main_value.value()).bytes;
-        if expected != actual.as_bytes() {
+        let expected = crate::state::flat::value(&main.values, child, &main_value.value())?;
+        if expected.get().bytes != actual.as_bytes() {
             return Err(StoreError::ChildRootMismatch);
         }
     }
@@ -53,20 +54,15 @@ pub(crate) fn write(
         let _ = orphan_row?;
         return Err(StoreError::MissingChildRoot);
     }
-    let rows = state.iter()?.map(|entry| {
-        entry
-            .map(|(key, value)| row(key.value(), &imported(&value.value())))
-            .map_err(StoreError::from)
+    let rows = main.head.iter()?.map(|entry| {
+        let (key, value) = entry?;
+        let key = key.value();
+        let value = crate::state::flat::value(&main.values, key, &value.value())?;
+        Ok(row(key, &value.get()))
     });
     let mut elements = Vec::new();
     let _ = build(&mut table, &[], rows, Some(&mut elements))?;
     Ok(MerkleValues::new(elements)?)
-}
-
-/// An imported row's value: an import writes no deletion.
-fn imported<'bytes>(row: &crate::state::flat::Row<'bytes>) -> StorageBytes<&'bytes [u8]> {
-    // reason: the adoption transaction found the tables empty and wrote only values.
-    row.value.expect("an imported flat row holds a value")
 }
 
 pub(crate) fn row(key: &[u8], stored_value: &StorageBytes<&[u8]>) -> (Vec<u8>, Vec<u8>) {
@@ -149,7 +145,6 @@ mod tests {
     use sp_storage::ChildInfo;
 
     use crate::nodes::{bootstrap, branches};
-    use crate::state::{CHILDREN, STATE};
 
     fn rows(transaction: &WriteTransaction) -> Vec<(Vec<u8>, i32, Vec<u8>)> {
         transaction
@@ -170,9 +165,8 @@ mod tests {
         let directory = shukuzo_test_utils::directory::scratch();
         let database = redb::Database::create(directory.path().join("state.redb")).unwrap();
         let transaction = database.begin_write().unwrap();
-        let state = transaction.open_table(STATE).unwrap();
-        let children = transaction.open_table(CHILDREN).unwrap();
-        let actual = bootstrap::write(&transaction, &state, &children).unwrap();
+        let flat = crate::state::flat::Tables::open(&transaction).unwrap();
+        let actual = bootstrap::write(&transaction, &flat).unwrap();
         assert_eq!(actual.root(), shukuzo_core::merkle::EMPTY_TRIE_ROOT);
         assert_eq!(actual.elements(), []);
         assert_eq!(rows(&transaction), []);
@@ -199,8 +193,8 @@ mod tests {
             let directory = shukuzo_test_utils::directory::scratch();
             let database = redb::Database::create(directory.path().join("state.redb")).unwrap();
             let transaction = database.begin_write().unwrap();
-            let mut state = transaction.open_table(STATE).unwrap();
-            let mut children = transaction.open_table(CHILDREN).unwrap();
+            let mut flat = crate::state::flat::Tables::open(&transaction).unwrap();
+            let (state, children) = (&mut flat.main, &mut flat.children);
             let data = [
                 (Vec::new(), vec![1; 80]),
                 (vec![0x10], vec![2; 96]),
@@ -219,15 +213,12 @@ mod tests {
                         1 => true,
                         _ => index % 2 == 0,
                     };
-                let _ = state
-                    .insert(
-                        key.as_slice(),
-                        crate::state::flat::Row::at(
-                            Some(StorageBytes { hashed, bytes: value.as_slice() }),
-                            0,
-                        ),
-                    )
-                    .unwrap();
+                crate::state::flat::tests::set(
+                    state,
+                    &key.as_slice(),
+                    Some(StorageBytes { hashed, bytes: value.as_slice() }),
+                    crate::state::flat::History::at(0),
+                );
             }
             let child_rows = (0..32u8)
                 .map(|index| shukuzo_core::merkle::RawRow {
@@ -245,34 +236,31 @@ mod tests {
                 let mut nodes = sp_trie::MemoryDB::<BlakeTwo256>::default();
                 let root = shukuzo_core::merkle::rebuild(&mut nodes, child_rows).unwrap();
                 let key = child.prefixed_storage_key();
-                let _ = state
-                    .insert(
-                        key.as_slice(),
-                        crate::state::flat::Row::at(Some(StorageBytes::inline(root.as_bytes())), 0),
-                    )
-                    .unwrap();
+                crate::state::flat::tests::set(
+                    state,
+                    &key.as_slice(),
+                    Some(StorageBytes::inline(root.as_bytes())),
+                    crate::state::flat::History::at(0),
+                );
                 for shukuzo_core::merkle::RawRow {
                     key,
                     value: StorageBytes { hashed, bytes: value },
                 } in child_rows
                 {
-                    let _ = children
-                        .insert(
-                            (child.prefixed_storage_key().as_slice(), key.as_slice()),
-                            crate::state::flat::Row::at(
-                                Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
-                                0,
-                            ),
-                        )
-                        .unwrap();
+                    crate::state::flat::tests::set(
+                        children,
+                        &(child.prefixed_storage_key().as_slice(), key.as_slice()),
+                        Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
+                        crate::state::flat::History::at(0),
+                    );
                 }
                 branches::tests::child(&transaction, child.keyspace(), root, &nodes).unwrap();
             }
-            let (expected, nodes) = crate::state::tests::merkle(&state).unwrap();
+            let (expected, nodes) = crate::state::tests::merkle(state).unwrap();
             branches::tests::bootstrap(&transaction, &expected, &nodes).unwrap();
             let expected_rows = rows(&transaction);
             transaction.open_table(branches::BRANCHES).unwrap().retain(|_, _| false).unwrap();
-            let actual = bootstrap::write(&transaction, &state, &children).unwrap();
+            let actual = bootstrap::write(&transaction, &flat).unwrap();
             assert_eq!(actual.root(), expected.root(), "layout {layout}");
             assert_eq!(actual.encode(1), expected.encode(1), "layout {layout}");
             for index in 0..actual.elements().len() {
