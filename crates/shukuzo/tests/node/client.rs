@@ -411,6 +411,7 @@ async fn check_cell(
             service::Parts {
                 client,
                 backend: _,
+                genesis: _,
                 keystore_container: _,
                 import_queue: _,
                 transaction_pool: _,
@@ -960,6 +961,7 @@ fn upgrade(
             service::Parts {
                 client,
                 backend: _,
+                genesis: _,
                 keystore_container: _,
                 import_queue: _,
                 transaction_pool: _,
@@ -1108,6 +1110,7 @@ fn upgraded(path: &Path) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H25
             service::Parts {
                 client,
                 backend: _,
+                genesis: _,
                 keystore_container: _,
                 import_queue: _,
                 transaction_pool: _,
@@ -1416,6 +1419,7 @@ async fn calls_pin_their_block() {
             service::Parts {
                 client,
                 backend: _,
+                genesis: _,
                 keystore_container: _,
                 import_queue: _,
                 transaction_pool: _,

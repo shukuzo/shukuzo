@@ -139,7 +139,7 @@ async fn historical_worker_records_its_terminal_partial_range() {
             Arc::clone(&store),
             crate::execution::worker::Setup {
                 slots: core::num::NonZeroUsize::new(1).unwrap(),
-                genesis: storage,
+                genesis: Arc::new(storage),
                 sync,
                 clock: tokio::time::interval(Duration::from_secs(1)),
             },

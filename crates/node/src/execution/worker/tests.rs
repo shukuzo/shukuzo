@@ -304,7 +304,7 @@ async fn reception_keeps_worker_events_live(saved: bool) {
         store,
         Setup {
             slots: NonZeroUsize::new(1).unwrap(),
-            genesis: storage,
+            genesis: Arc::new(storage),
             sync,
             clock: tokio::time::interval(Duration::from_secs(1)),
         },
@@ -1124,7 +1124,7 @@ async fn executes_window(window: u32, target_number: u32, rise: u32) -> Vec<u32>
         Arc::clone(&store),
         Setup {
             slots: NonZeroUsize::new(1).unwrap(),
-            genesis: storage,
+            genesis: Arc::new(storage),
             sync,
             clock: tokio::time::interval(Duration::from_secs(1)),
         },

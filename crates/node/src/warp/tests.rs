@@ -3039,11 +3039,17 @@ async fn warp_proofs_wait_for_required_peers_then_follow_the_median_and_cursor()
         &status,
     );
     tokio::pin!(proving);
+    assert!(futures::poll!(&mut proving).is_pending());
+    let ToServiceCommand::EventStream(_events) =
+        sync_received.next().now_or_never().unwrap().unwrap()
+    else {
+        panic!("warp subscribes to sync peer events");
+    };
     for count in 0..=3 {
         if count > 0 {
             tokio::time::advance(crate::warp::PEERS).await;
+            assert!(futures::poll!(&mut proving).is_pending());
         }
-        assert!(futures::poll!(&mut proving).is_pending());
         list(&mut sync_received, &listed[..count]);
         assert!(futures::poll!(&mut proving).is_pending());
         if count < 3 {
@@ -3087,4 +3093,189 @@ async fn warp_proofs_wait_for_required_peers_then_follow_the_median_and_cursor()
         core::task::Poll::Ready(Ok(header)) if header == target
     ));
     assert!(network_received.next().now_or_never().is_none());
+}
+
+/// Warp proof discovery wakes as soon as a peer connects instead of waiting for the next poll tick.
+#[tokio::test(start_paused = true)]
+async fn warp_proofs_wake_on_peer_connected_without_waiting_for_poll_interval() {
+    let (_directory, store, _) = crate::tests::closing_store();
+    let service = shukuzo_test_support::network::unbound_peer(&store.chain().genesis_hash());
+    let (sync_commands, mut sync_received) = sc_utils::mpsc::tracing_unbounded("warp-peers", 16);
+    let (network_commands, mut network_received) =
+        sc_utils::mpsc::tracing_unbounded("warp-requests", 16);
+    let requests = Arc::new(
+        shukuzo_store::execution::Requests::open(
+            Arc::clone(&store),
+            crate::service::STATE_REQUEST_CACHE_BYTES,
+        )
+        .unwrap(),
+    );
+    let network = Network {
+        sync: Arc::new(SyncingService::new(
+            sync_commands,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(true)),
+        )),
+        handle: NetworkServiceHandle::new(network_commands),
+        announce: "/announces/1".into(),
+        service: Arc::clone(service.network()),
+        state: ("/state/2".into(), config(store.chain().genesis_hash()).0.request_timeout),
+        parallel: 1,
+        blocks: crate::request::Downloader::new(
+            Recording::new(),
+            Arc::clone(&store),
+            Arc::clone(&requests),
+        ),
+        requests,
+    };
+    let peer = PeerId::random();
+    let target = header(100, sp_core::H256::repeat_byte(1));
+    let (status, shown) = tokio::sync::watch::channel(None);
+    let proving = proofs(
+        Proving {
+            provider: Arc::new(Steps { target: target.clone() }),
+            begin: declared(),
+            set_id: 2,
+            authorities: Vec::new(),
+            protocol: "/warp/1".into(),
+            required: 1,
+        },
+        &network,
+        &status,
+    );
+    tokio::pin!(proving);
+    assert!(futures::poll!(&mut proving).is_pending());
+    let ToServiceCommand::EventStream(events) =
+        sync_received.next().now_or_never().unwrap().unwrap()
+    else {
+        panic!("warp subscribes to sync peer events");
+    };
+    let ToServiceCommand::PeersInfo(initial) =
+        sync_received.next().now_or_never().unwrap().unwrap()
+    else {
+        panic!("warp lists initial peers");
+    };
+    initial.send(Vec::new()).unwrap();
+    assert!(futures::poll!(&mut proving).is_pending());
+    assert_eq!(
+        *shown.borrow(),
+        Some(Warping::Proving(WarpSyncPhase::AwaitingPeers { required_peers: 1 })),
+    );
+    assert!(network_received.next().now_or_never().is_none());
+
+    // Advance far less than the poll interval; peer connection alone must wake proof dispatch.
+    tokio::time::advance(core::time::Duration::from_millis(10)).await;
+    events.unbounded_send(sc_network_sync::SyncEvent::PeerConnected(peer)).unwrap();
+    assert!(futures::poll!(&mut proving).is_pending());
+    let ToServiceCommand::PeersInfo(after_connect) =
+        sync_received.next().now_or_never().unwrap().unwrap()
+    else {
+        panic!("warp lists peers immediately after PeerConnected");
+    };
+    after_connect
+        .send(vec![(
+            peer,
+            ExtendedPeerInfo {
+                roles: sc_network::Roles::FULL,
+                best_hash: target.hash(),
+                best_number: target.number,
+            },
+        )])
+        .unwrap();
+    assert!(futures::poll!(&mut proving).is_pending());
+    let sc_network_sync::service::network::ToServiceCommand::StartRequest(
+        asked,
+        protocol,
+        _,
+        reply,
+        _,
+    ) = network_received.next().now_or_never().unwrap().unwrap()
+    else {
+        panic!("warp sends a proof request immediately after PeerConnected");
+    };
+    assert_eq!(asked, peer);
+    assert_eq!(protocol, ProtocolName::from("/warp/1"));
+    reply.send(Ok((b"last".to_vec(), "/warp/1".into()))).unwrap();
+    assert!(matches!(
+        futures::poll!(&mut proving),
+        core::task::Poll::Ready(Ok(proven)) if proven == target
+    ));
+}
+
+/// Warp state reception wakes as soon as a serving peer connects instead of waiting for the poll tick.
+#[tokio::test(start_paused = true)]
+async fn warp_follow_wakes_on_peer_connected_without_waiting_for_poll_interval() {
+    let (_directory, store, _) = crate::tests::closing_store();
+    let service = shukuzo_test_support::network::unbound_peer(&store.chain().genesis_hash());
+    let (sync_commands, mut sync_received) = sc_utils::mpsc::tracing_unbounded("warp-follow", 16);
+    let requests = Arc::new(
+        shukuzo_store::execution::Requests::open(
+            Arc::clone(&store),
+            crate::service::STATE_REQUEST_CACHE_BYTES,
+        )
+        .unwrap(),
+    );
+    let network = Network {
+        sync: Arc::new(SyncingService::new(
+            sync_commands,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(true)),
+        )),
+        handle: NetworkServiceProvider::new().handle(),
+        announce: "/announces/1".into(),
+        service: Arc::clone(service.network()),
+        state: ("/state/2".into(), config(store.chain().genesis_hash()).0.request_timeout),
+        parallel: 1,
+        blocks: crate::request::Downloader::new(
+            Recording::new(),
+            Arc::clone(&store),
+            Arc::clone(&requests),
+        ),
+        requests,
+    };
+    let connected = Mutex::new(std::collections::BTreeMap::new());
+    let (wake, mut woken) = tokio::sync::watch::channel(false);
+    let (_progress_tx, shown) =
+        tokio::sync::watch::channel(crate::execution::state::Progress::default());
+    let (status, _status_rx) = tokio::sync::watch::channel(None);
+    let following = super::follow(&network, 100, &connected, &wake, &shown, &status);
+    tokio::pin!(following);
+    assert!(futures::poll!(&mut following).is_pending());
+    let ToServiceCommand::EventStream(events) =
+        sync_received.next().now_or_never().unwrap().unwrap()
+    else {
+        panic!("follow subscribes to sync peer events");
+    };
+    let ToServiceCommand::PeersInfo(initial) =
+        sync_received.next().now_or_never().unwrap().unwrap()
+    else {
+        panic!("follow lists initial peers");
+    };
+    initial.send(Vec::new()).unwrap();
+    assert!(futures::poll!(&mut following).is_pending());
+    assert!(connected.lock().is_empty());
+
+    let peer = PeerId::random();
+    tokio::time::advance(core::time::Duration::from_millis(10)).await;
+    events.unbounded_send(sc_network_sync::SyncEvent::PeerConnected(peer)).unwrap();
+    assert!(futures::poll!(&mut following).is_pending());
+    let ToServiceCommand::PeersInfo(after_connect) =
+        sync_received.next().now_or_never().unwrap().unwrap()
+    else {
+        panic!("follow refreshes peers immediately after PeerConnected");
+    };
+    after_connect
+        .send(vec![(
+            peer,
+            ExtendedPeerInfo {
+                roles: sc_network::Roles::FULL,
+                best_hash: sp_core::H256::repeat_byte(2),
+                best_number: 100,
+            },
+        )])
+        .unwrap();
+    assert!(futures::poll!(&mut following).is_pending());
+    assert!(connected.lock().contains_key(&peer));
+    assert!(woken.has_changed().unwrap());
+    drop(woken.borrow_and_update());
 }

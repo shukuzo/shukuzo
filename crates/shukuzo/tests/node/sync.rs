@@ -1539,6 +1539,7 @@ fn voter_finalization_commits() {
                     link,
                     voter: registration,
                     backend: _,
+                    genesis: _,
                     serving: _,
                     consensus: _,
                 },

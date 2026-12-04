@@ -942,3 +942,203 @@ async fn a_base_path_that_cannot_be_made_is_refused_by_the_node() {
     assert!(refused.contains(&format!("{}: ", base.display())), "{refused}");
     assert!(!refused.contains("is not created"), "{refused}");
 }
+
+/// Head runtime warmup prepares the best block runtime for both default and custom `:heappages`,
+/// skips genesis and substituted runtimes, and releases its store reference before compilation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_runtime_warmup_prepares_matching_cache_key_and_skips_genesis_or_substitutes() {
+    use parity_scale_codec::Encode as _;
+    use sc_client_api::{CallExecutor as _, ExecutorProvider as _};
+    use sp_runtime::traits::{BlakeTwo256, Hash as _};
+    use sp_storage::StateVersion;
+    use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Clone, Default)]
+    struct PreparedCount(Arc<AtomicUsize>);
+
+    impl tracing::field::Visit for PreparedCount {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+            if field.name() == "message"
+                && format!("{value:?}").starts_with("Prepared new runtime version ")
+            {
+                let _ = self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PreparedCount {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "wasm-runtime" {
+                event.record(&mut self.clone());
+            }
+        }
+    }
+
+    let second = generated::versioned(2, &[]);
+    let first = generated::versioned(1, &[(CODE, &second)]);
+    for heap_pages in [None, Some(1024_u64)] {
+        let encoded_pages = heap_pages.map(|pages| pages.encode());
+        let state = |code: &[u8]| {
+            core::iter::once((CODE.to_vec(), code.to_vec()))
+                .chain(encoded_pages.as_ref().map(|pages| (HEAP_PAGES.to_vec(), pages.clone())))
+                .collect::<Vec<_>>()
+        };
+        let genesis = history::header(
+            0,
+            sp_core::H256::zero(),
+            BlakeTwo256::trie_root(state(&first), StateVersion::V1),
+        );
+        let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
+            "warmup-test",
+            state(&first),
+            &[shukuzo_test_support::spec::fork(0, (genesis.hash(), 0))],
+        ))
+        .unwrap();
+        let directory = shukuzo_test_utils::directory::scratch();
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let base = root.join("base");
+        let config = configured_over(&root, &base, &document, "--sync=full");
+        let (chain, storage) =
+            crate::service::chain(&config, &document, None, core::num::NonZeroU32::new(32))
+                .unwrap();
+        let (store, _) = crate::service::open(
+            &config,
+            chain,
+            shukuzo_store::pruning::Request::default(),
+            crate::tests::pools(),
+            &crate::tests::RANDOMNESS,
+        )
+        .unwrap();
+        let partial =
+            crate::service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+        assert!(crate::service::head_runtime(&store).is_none(), "genesis is not warmed");
+        assert!(partial.parts.genesis.top.contains_key(CODE));
+
+        let header = history::header(
+            1,
+            genesis.hash(),
+            BlakeTwo256::trie_root(state(&second), StateVersion::V1),
+        );
+        let mut block = BlockImportParams::new(sp_consensus::BlockOrigin::File, header.clone());
+        block.body = Some(Vec::new());
+        block.finalized = true;
+        block.fork_choice = Some(ForkChoiceStrategy::Custom(true));
+        let _ = partial.parts.client.import_block(block).await.unwrap();
+        drop(partial.parts);
+        shukuzo_test_support::service::shutdown(partial.task_manager).await;
+        drop(store);
+
+        // Reopen with a fresh executor so the head runtime is cold.
+        let config = configured_over(&root, &base, &document, "--sync=full");
+        let (chain, storage) =
+            crate::service::chain(&config, &document, None, core::num::NonZeroU32::new(32))
+                .unwrap();
+        let (store, _) = crate::service::open(
+            &config,
+            chain,
+            shukuzo_store::pruning::Request::default(),
+            crate::tests::pools(),
+            &crate::tests::RANDOMNESS,
+        )
+        .unwrap();
+        let partial =
+            crate::service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+        let prepared = PreparedCount::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::new("wasm-runtime=debug"))
+            .with(prepared.clone());
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let _tracing = tracing::dispatcher::set_default(&dispatch);
+
+        let target = crate::service::head_runtime(&store).expect("head at height 1 is warmed");
+        assert_eq!(target.heap_pages, heap_pages);
+        crate::service::warm_runtime(target);
+        assert_eq!(prepared.0.load(Ordering::Relaxed), 1, "warmup prepares the head runtime once");
+        let version = partial.parts.client.executor().runtime_version(header.hash()).unwrap();
+        assert_eq!(version.spec_version, 2);
+        assert_eq!(
+            prepared.0.load(Ordering::Relaxed),
+            1,
+            "warmed runtime must satisfy the client without recompiling"
+        );
+        drop(partial.parts);
+        shukuzo_test_support::service::shutdown(partial.task_manager).await;
+        drop(store);
+    }
+
+    // Substituted head code is already compiled by LocalCallExecutor and skipped by warmup.
+    let state = |code: &[u8]| vec![(CODE.to_vec(), code.to_vec())];
+    let genesis = history::header(
+        0,
+        sp_core::H256::zero(),
+        BlakeTwo256::trie_root(state(&first), StateVersion::V1),
+    );
+    let mut document = shukuzo_test_support::spec::document(
+        "warmup-sub",
+        state(&first),
+        &[shukuzo_test_support::spec::fork(0, (genesis.hash(), 0))],
+    );
+    document["codeSubstitutes"] = serde_json::json!({
+        "1": format!("0x{}", hex::encode(&second)),
+    });
+    let document = serde_json::to_vec(&document).unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let base = root.join("base");
+    let config = configured_over(&root, &base, &document, "--sync=full");
+    let (chain, storage) =
+        crate::service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
+    let (store, _) = crate::service::open(
+        &config,
+        chain,
+        shukuzo_store::pruning::Request::default(),
+        crate::tests::pools(),
+        &crate::tests::RANDOMNESS,
+    )
+    .unwrap();
+    let partial = crate::service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+    let header = history::header(
+        1,
+        genesis.hash(),
+        BlakeTwo256::trie_root(state(&second), StateVersion::V1),
+    );
+    let mut block = BlockImportParams::new(sp_consensus::BlockOrigin::File, header);
+    block.body = Some(Vec::new());
+    block.finalized = true;
+    block.fork_choice = Some(ForkChoiceStrategy::Custom(true));
+    let _ = partial.parts.client.import_block(block).await.unwrap();
+    assert!(crate::service::head_runtime(&store).is_none(), "substituted head runtime is skipped");
+    drop(partial.parts);
+    shukuzo_test_support::service::shutdown(partial.task_manager).await;
+}
+
+/// A queued warmup task releases its weak reference so dropping the store does not wait on it.
+#[test]
+fn runtime_warmup_releases_store_when_queued() {
+    let (_directory, store, _) = crate::tests::closing_store();
+    let weak = Arc::downgrade(&store);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (release, stopped) = mpsc::sync_channel::<()>(0);
+    let (started, began) = mpsc::sync_channel(0);
+    let occupied = runtime.spawn_blocking(move || {
+        started.send(()).unwrap();
+        let _stopped = wait::receive("the occupied blocking worker is released", &stopped);
+    });
+    wait::receive("the blocking worker starts", &began).unwrap();
+    let tasks = sc_service::TaskManager::new(runtime.handle().clone(), None).unwrap();
+    crate::service::spawn_runtime_warmup(&tasks.spawn_handle(), &store);
+    drop(store);
+    assert!(weak.upgrade().is_none(), "queued warmup must not keep the store open");
+    drop(tasks);
+    drop(release);
+    runtime.block_on(wait::completed("the occupied blocking worker ends", occupied)).unwrap();
+}

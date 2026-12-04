@@ -154,7 +154,7 @@ pub struct Setup {
     /// The most history executions held at once.
     pub slots: NonZeroUsize,
     /// The genesis storage a run from the first block is seeded with.
-    pub genesis: sp_storage::Storage,
+    pub genesis: Arc<sp_storage::Storage>,
     /// Sync, asked whether it is major syncing, which pauses receptions.
     pub sync: Arc<SyncingService<Block>>,
     /// How often sync is asked again.
@@ -469,7 +469,7 @@ pub(crate) async fn worker<
                 let _ = receiving.spawn(reception(
                     Arc::clone(&store),
                     reservation,
-                    genesis.clone(),
+                    Arc::clone(&genesis),
                     wire.clone(),
                     paused.clone(),
                     Arc::clone(&connected),
@@ -528,7 +528,7 @@ async fn restored(
 async fn reception(
     store: Arc<Store>,
     reservation: crate::execution::Reservation,
-    genesis: sp_storage::Storage,
+    genesis: Arc<sp_storage::Storage>,
     wire: Wire,
     stop: tokio::sync::watch::Receiver<bool>,
     connected: Arc<Mutex<Latencies>>,

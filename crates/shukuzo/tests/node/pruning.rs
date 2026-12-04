@@ -85,6 +85,7 @@ async fn block_requests_match_the_sdk(bodies: Option<u32>, below: [Vec<u32>; 3])
             shukuzo_node::service::Parts {
                 client: ours,
                 backend: _,
+                genesis: _,
                 keystore_container: _,
                 import_queue: _,
                 transaction_pool: _,

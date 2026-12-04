@@ -13,7 +13,9 @@ use crate::execution::state::{Peers, Progress, RECEPTION_CACHE_BYTES, Ran, Recep
 use core::convert::Infallible;
 use core::time::Duration;
 use core::{error, fmt};
+use futures::StreamExt as _;
 use futures::channel::oneshot;
+use futures::stream::FusedStream as _;
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sc_consensus::{BlockImportError, BlockImportStatus, ImportedState, IncomingBlock};
@@ -21,7 +23,6 @@ use sc_network::request_responses::{OutboundFailure, RequestFailure};
 use sc_network::service::traits::NetworkService;
 use sc_network::{IfDisconnected, PeerId, ProtocolName};
 use sc_network_common::sync::message::{BlockAnnounce, BlockData, BlockRequest};
-use sc_network_sync::SyncingService;
 use sc_network_sync::block_relay_protocol::BlockResponseError;
 use sc_network_sync::service::network::NetworkServiceHandle;
 use sc_network_sync::strategy::warp::{
@@ -30,6 +31,7 @@ use sc_network_sync::strategy::warp::{
 };
 use sc_network_sync::strategy::{StrategyKey, SyncingAction, SyncingStrategy};
 use sc_network_sync::types::{BadPeer, SyncState, SyncStatus};
+use sc_network_sync::{SyncEvent, SyncEventStream as _, SyncingService};
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::Store;
 use shukuzo_store::execution::{Completed, Pool, Requests};
@@ -599,6 +601,7 @@ async fn proofs(
     let mut asks = 0;
     let mut started = false;
     let mut pending = None::<futures::future::BoxFuture<'static, (PeerId, ProofAnswer)>>;
+    let mut events = network.sync.event_stream("warp-proofs").fuse();
     let mut clock = tokio::time::interval(PEERS);
     loop {
         if started
@@ -645,6 +648,13 @@ async fn proofs(
                     None => {
                         let _ = left.insert(peer);
                     }
+                }
+            }
+            event = events.next(), if !events.is_terminated() => {
+                if matches!(event, Some(SyncEvent::PeerConnected(_))) {
+                    listed = listed_peers(network).await?;
+                    // reason: the SDK's waiting phase ends once and for all (`warp.rs:313-327`).
+                    started |= listed.len() >= required;
                 }
             }
             _ = clock.tick() => {
@@ -725,6 +735,7 @@ async fn download<C: sp_blockchain::HeaderBackend<Block> + 'static>(
     let mut pending = None::<Pending>;
     let mut known = BTreeSet::new();
     let mut excluded = Excluded::default();
+    let mut events = network.sync.event_stream("warp-download").fuse();
     let mut clock = tokio::time::interval(PEERS);
     loop {
         if let Some(result) = apply_actions(warp, network, &mut pending) {
@@ -744,6 +755,14 @@ async fn download<C: sp_blockchain::HeaderBackend<Block> + 'static>(
                     }
                     Ok(Err(failure)) => refuse(warp, network, &peer, &failure, &mut excluded),
                     Err(oneshot::Canceled) => cancel(warp, network, &peer, &mut excluded),
+                }
+            }
+            event = events.next(), if !events.is_terminated() => {
+                if matches!(
+                    event,
+                    Some(SyncEvent::PeerConnected(_) | SyncEvent::PeerDisconnected(_))
+                ) {
+                    refresh(warp, network, &mut pending, &mut known, &mut excluded).await?;
                 }
             }
             _ = clock.tick() => {
@@ -1014,45 +1033,67 @@ async fn follow(
     shown: &tokio::sync::watch::Receiver<Progress>,
     status: &tokio::sync::watch::Sender<Option<Warping>>,
 ) -> Result<Infallible, WarpError> {
+    let mut events = network.sync.event_stream("warp-follow").fuse();
     let mut clock = tokio::time::interval(PEERS);
     loop {
-        let _ = clock.tick().await;
-        let Ok(peers) = network.sync.peers_info().await else { return Err(WarpError::Stopped) };
-        let serving: BTreeSet<PeerId> = peers
-            .iter()
-            .filter(|(_, info)| info.best_number >= number)
-            .map(|(peer, _)| *peer)
-            .collect();
-        let changed = {
-            let mut connected = connected.lock();
-            let before = connected.len();
-            connected.retain(|peer, _| serving.contains(peer));
-            let removed = connected.len() != before;
-            let kept = connected.len();
-            for peer in serving {
-                let _ = connected.entry(peer).or_insert(None);
+        tokio::select! {
+            event = events.next(), if !events.is_terminated() => {
+                if matches!(
+                    event,
+                    Some(SyncEvent::PeerConnected(_) | SyncEvent::PeerDisconnected(_))
+                ) {
+                    refresh_serving(network, number, connected, wake).await?;
+                }
             }
-            removed || connected.len() != kept
-        };
-        if changed {
-            let _ = wake.send_replace(true);
+            _ = clock.tick() => {
+                refresh_serving(network, number, connected, wake).await?;
+                let _ = status.send_if_modified(|current| match current {
+                    Some(Warping::Receiving { progress, number: _, hash: _ }) => {
+                        let now = *shown.borrow();
+                        let moved = *progress != now;
+                        *progress = now;
+                        moved
+                    }
+                    Some(
+                        Warping::Proving(_)
+                        | Warping::Unproven
+                        | Warping::Waiting { number: _, hash: _ }
+                        | Warping::Importing { number: _, hash: _ },
+                    )
+                    | None => false,
+                });
+            }
         }
-        let _ = status.send_if_modified(|current| match current {
-            Some(Warping::Receiving { progress, number: _, hash: _ }) => {
-                let now = *shown.borrow();
-                let moved = *progress != now;
-                *progress = now;
-                moved
-            }
-            Some(
-                Warping::Proving(_)
-                | Warping::Unproven
-                | Warping::Waiting { number: _, hash: _ }
-                | Warping::Importing { number: _, hash: _ },
-            )
-            | None => false,
-        });
     }
+}
+
+async fn refresh_serving(
+    network: &Network,
+    number: u32,
+    connected: &Mutex<BTreeMap<PeerId, Option<Duration>>>,
+    wake: &tokio::sync::watch::Sender<bool>,
+) -> Result<(), WarpError> {
+    let Ok(peers) = network.sync.peers_info().await else { return Err(WarpError::Stopped) };
+    let serving: BTreeSet<PeerId> = peers
+        .iter()
+        .filter(|(_, info)| info.best_number >= number)
+        .map(|(peer, _)| *peer)
+        .collect();
+    let changed = {
+        let mut connected = connected.lock();
+        let before = connected.len();
+        connected.retain(|peer, _| serving.contains(peer));
+        let removed = connected.len() != before;
+        let kept = connected.len();
+        for peer in serving {
+            let _ = connected.entry(peer).or_insert(None);
+        }
+        removed || connected.len() != kept
+    };
+    if changed {
+        let _ = wake.send_replace(true);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
