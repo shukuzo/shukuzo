@@ -10,7 +10,9 @@ publish.workspace = true
 bench = false
 
 [dependencies]
-wasmtime = { workspace = true, features = ["cache", "cranelift", "jitdump", "parallel-compilation", "pooling-allocator"] }
+wasm-encoder.workspace = true
+wasmparser.workspace = true
+wasmtime = { workspace = true, features = ["cache", "cranelift", "demangle", "parallel-compilation", "pooling-allocator", "profiling", "runtime"] }
 sc-allocator.workspace = true
 sc-executor.workspace = true
 sc-executor-common.workspace = true
@@ -20,11 +22,10 @@ sp-externalities = { workspace = true, features = ["std"] }
 sp-io = { workspace = true, features = ["std"] }
 sp-runtime-interface = { workspace = true, features = ["std"] }
 sp-version = { workspace = true, features = ["std"] }
-sp-wasm-interface = { workspace = true, features = ["std", "wasmtime"] }
+sp-wasm-interface = { workspace = true, features = ["std"] }
 parity-scale-codec.workspace = true
 schnellru.workspace = true
 parking_lot.workspace = true
-tempfile.workspace = true
 tracing.workspace = true
 
 [features]
@@ -54,6 +55,7 @@ sp-trie.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["std"] }
 zstd.workspace = true
+tempfile.workspace = true
 wat.workspace = true
 
 [lints]

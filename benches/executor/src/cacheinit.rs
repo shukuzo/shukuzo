@@ -8,7 +8,6 @@ use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{CodeExecutor, RuntimeCode, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
 use std::borrow::Cow;
-use std::io::Write as _;
 use std::path::Path;
 
 const CALLS: u32 = 4;
@@ -112,10 +111,11 @@ fn configure(path: &Path) -> wasmtime::Config {
     let root = path.join("wasmtime");
     std::fs::create_dir_all(&root).unwrap();
     let root = root.canonicalize().unwrap();
-    let mut file = tempfile::NamedTempFile::new_in(&root).unwrap();
-    writeln!(file, "[cache]\nenabled = true\ndirectory = \"{}\"", root.display()).unwrap();
+    let mut cache_config = wasmtime::CacheConfig::new();
+    let _ = cache_config.with_directory(root);
+    let cache = wasmtime::Cache::new(cache_config).unwrap();
     let mut config = wasmtime::Config::new();
-    let _ = config.cache_config_load(file.path()).unwrap();
+    let _ = config.cache(Some(cache));
     config
 }
 

@@ -6,12 +6,13 @@
 
 #![forbid(unsafe_code)]
 
+mod wide_multiply;
+
 /// The counters that the tests of other packages read. They count on every thread of the process,
 /// since a node makes its runtime calls on threads its tests do not own.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-use core::any::{Any as _, TypeId};
 use core::fmt;
 use core::hash::BuildHasherDefault;
 use core::marker::PhantomData;
@@ -31,15 +32,18 @@ use sp_core::traits::{
     ReadRuntimeVersion, RuntimeCode,
 };
 use sp_version::RuntimeVersion;
-use sp_wasm_interface::{FunctionContext, HostFunctionRegistry, HostFunctions, Pointer, WordSize};
+use sp_wasm_interface::{
+    Function, FunctionContext, HostFunctions, Pointer, Value, ValueType, WordSize,
+};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::DefaultHasher;
 use std::path::Path;
 use std::sync::Arc;
 use wasmtime::{
-    Caller, Engine, ExternType, FuncType, InstanceAllocationStrategy, InstancePre, IntoFunc,
-    Linker, Module, OptLevel, PoolingAllocationConfig, ProfilingStrategy, Store,
+    Cache, CacheConfig, Caller, Engine, ExternType, FuncType, InstanceAllocationStrategy,
+    InstancePre, Linker, Module, OptLevel, PoolingAllocationConfig, ProfilingStrategy, Store, Val,
+    ValType, WasmFeatures,
 };
 
 type AdmitOutput = Box<dyn FnOnce(usize) -> bool + Send>;
@@ -77,8 +81,16 @@ const PAGE_SIZE: usize = 65536;
 const NATIVE_STACK: usize = 1024 * 1024;
 const WARM_SLOTS: u32 = 4;
 const INSTANCE_BYTES: usize = 128 * 1024;
-const TABLE_ELEMENTS: u32 = 8192;
-const MEMORY_PAGES: u64 = 0x10000;
+const TABLE_ELEMENTS: usize = 8192;
+const MEMORY_BYTES: usize = 0x10000 * PAGE_SIZE;
+
+/// The WebAssembly features `sc-executor-wasmtime` at the pinned SDK revision keeps enabled after
+/// disabling reference types, SIMD, bulk memory, multi-value, multi-memory, threads and memory64
+/// (`runtime.rs:270-296`).
+const WASM_FEATURES: WasmFeatures = WasmFeatures::FLOATS
+    .union(WasmFeatures::MUTABLE_GLOBAL)
+    .union(WasmFeatures::SIGN_EXTENSION)
+    .union(WasmFeatures::SATURATING_FLOAT_TO_INT);
 
 /// A host call made while no heap exists, which only a start function can make.
 const NO_HEAP: &str = "the runtime called the host before its instance existed";
@@ -445,15 +457,6 @@ struct HostCall<'caller> {
 struct Linear<'memory> {
     bytes: &'memory mut [u8],
     pages: u32,
-}
-
-/// A module's function imports that the host functions have yet to satisfy (`imports.rs:90-123`).
-struct Imports<'linker, 'names> {
-    linker: &'linker mut Linker<Guest>,
-    pending: BTreeMap<&'names str, FuncType>,
-    /// The type of the SDK's implementation of each of the specialized functions, once the SDK
-    /// has registered it.
-    sdk: [Option<TypeId>; SPECIALIZED.len()],
 }
 
 impl<H> Clone for Executor<H> {
@@ -922,7 +925,7 @@ fn call_entry(
 fn trapped(store: &mut Store<Guest>, trap: &wasmtime::Error) -> CallError {
     let backtrace = trap
         .downcast_ref::<wasmtime::WasmBacktrace>()
-        .map(|backtrace| Backtrace { backtrace_string: format!("{backtrace}") });
+        .map(|backtrace| Backtrace { backtrace_string: format_backtrace(backtrace) });
     match store.data_mut().panic_message.take() {
         Some(message) => CallError::Panic(Box::new(MessageWithBacktrace { message, backtrace })),
         None => CallError::Trap(Box::new(MessageWithBacktrace {
@@ -930,6 +933,37 @@ fn trapped(store: &mut Store<Guest>, trap: &wasmtime::Error) -> CallError {
             backtrace,
         })),
     }
+}
+
+/// Formats a Wasmtime backtrace with the six-character hex offset column and fourteen-space
+/// inlined-frame indent `sc-executor-wasmtime` emits, keeping trap text byte-identical.
+fn format_backtrace(backtrace: &wasmtime::WasmBacktrace) -> String {
+    let raw = format!("{backtrace}");
+    let mut formatted = String::with_capacity(raw.len());
+    for (index, line) in raw.split('\n').enumerate() {
+        if index > 0 {
+            formatted.push('\n');
+        }
+        if let Some(rest) = line.strip_prefix("                - ") {
+            formatted.push_str("              - ");
+            formatted.push_str(rest);
+        } else if let Some((prefix, rest)) = line.split_once(": ")
+            && let Some((offset, tail)) = rest.split_once(" - ")
+            && offset.len() == 8
+            && offset.trim_ascii_start().starts_with("0x")
+        {
+            let trimmed =
+                offset.strip_prefix("  ").or_else(|| offset.strip_prefix(' ')).unwrap_or(offset);
+            formatted.push_str(prefix);
+            formatted.push_str(": ");
+            formatted.push_str(trimmed);
+            formatted.push_str(" - ");
+            formatted.push_str(tail);
+        } else {
+            formatted.push_str(line);
+        }
+    }
+    formatted
 }
 
 /// The SDK's error for `failure` of a call of `method`, in `sc-executor`'s words.
@@ -979,7 +1013,10 @@ fn function_imports(module: &Module) -> Result<BTreeMap<&str, FuncType>, WasmErr
             ExternType::Func(function) => {
                 let _ = pending.insert(name, function);
             }
-            ExternType::Global(_) | ExternType::Table(_) | ExternType::Memory(_) => {
+            ExternType::Global(_)
+            | ExternType::Table(_)
+            | ExternType::Memory(_)
+            | ExternType::Tag(_) => {
                 return Err(WasmError::Other(format!(
                     "host doesn't provide any non function imports: {}:{name}",
                     import.module(),
@@ -1008,26 +1045,33 @@ fn instance_pre<H: HostFunctions>(
     heap_pages: u32,
     missing_imports: MissingImports,
 ) -> Result<InstancePre<Guest>, Refused> {
-    let binary = sized(blob, heap_pages)?;
+    let mut binary = sized(blob, heap_pages)?;
     created(&binary);
-    let module = Module::new(engine, binary)
-        .map_err(|error| WasmError::Other(format!("cannot create module: {error:#}")))?;
+    wide_multiply::lower(&mut binary);
+    let module = Module::new(engine, binary).map_err(|error| format_module_error(&error))?;
     let mut linker = Linker::new(engine);
-    let pending = function_imports(&module)?;
-    let mut imports =
-        Imports { linker: &mut linker, pending: BTreeMap::new(), sdk: [None; SPECIALIZED.len()] };
-    // reason: the SDK callbacks capture no values; registering them through the same registry
-    // type first makes their concrete types identify the implementations we can specialize.
-    // claim(wide-tuple): the SDK registers its host functions as one tuple of interfaces
-    <(
-        sp_io::allocator::HostFunctions,
-        sp_io::hashing::HostFunctions,
-        sp_io::crypto::HostFunctions,
-        sp_io::storage::HostFunctions,
-    )>::register_static(&mut imports)?;
-    imports.pending = pending;
-    H::register_static(&mut imports)?;
-    let missing = imports.pending;
+    let mut pending = function_imports(&module)?;
+    let sdk = sdk_specialized();
+    for function in H::host_functions() {
+        let name = function.name();
+        if pending.remove(name).is_none() {
+            continue;
+        }
+        let own = SPECIALIZED
+            .iter()
+            .zip(sdk)
+            .find(|((specialized, _), _)| *specialized == name)
+            .filter(|(_, expected)| {
+                expected.is_some_and(|sdk_function| same_function(function, sdk_function))
+            })
+            .map(|((_, register), _)| register);
+        let registered = match own {
+            Some(register) => register(&mut linker, name),
+            None => register_dynamic(engine, &mut linker, function),
+        };
+        registered.map_err(|error| register_error(name, &error))?;
+    }
+    let missing = pending;
     if missing_imports == MissingImports::Stub {
         for (name, function) in missing {
             let error = format!("call to a missing function env:{name}");
@@ -1044,6 +1088,24 @@ fn instance_pre<H: HostFunctions>(
     Ok(linker
         .instantiate_pre(&module)
         .map_err(|error| WasmError::Other(format!("cannot preinstantiate module: {error:#}")))?)
+}
+
+/// Formats a `Module::new` error, mapping Wasmtime 50's `wasmparser` offset suffix back to
+/// `sc-executor-wasmtime`'s prefix wording so module-construction refusals stay byte-identical.
+fn format_module_error(error: &wasmtime::Error) -> WasmError {
+    const MARKER: &str = "failed to parse WebAssembly module: ";
+    const SUFFIX: &str = " (at offset 0x";
+    let rendered = format!("{error:#}");
+    if let Some((before, after)) = rendered.split_once(MARKER)
+        && let Some((message, offset_hex)) = after.rsplit_once(SUFFIX)
+        && let Some(hex_digits) = offset_hex.strip_suffix(')')
+        && let Ok(offset) = usize::from_str_radix(hex_digits, 16)
+    {
+        return WasmError::Other(format!(
+            "cannot create module: {before}{MARKER}Invalid input WebAssembly code at offset {offset}: {message}"
+        ));
+    }
+    WasmError::Other(format!("cannot create module: {rendered}"))
 }
 
 /// The SDK host functions this executor specializes, each with the registration of its own
@@ -1114,42 +1176,113 @@ fn register_error(fn_name: &str, error: &wasmtime::Error) -> WasmError {
     ))
 }
 
-impl<'linker> HostFunctionRegistry for Imports<'linker, '_> {
-    type State = Guest;
-    type Error = WasmError;
-    type FunctionContext = HostCall<'linker>;
-
-    fn with_function_context<R>(
-        mut caller: Caller<'_, Guest>,
-        callback: impl FnOnce(&mut dyn FunctionContext) -> R,
-    ) -> R {
-        callback(&mut HostCall::of(&mut caller))
-    }
-
-    /// Specialized SDK host functions borrow the caller once and reach the allocator and input
-    /// directly; supplied overrides keep their own callbacks.
-    fn register_static<Params, Results>(
-        &mut self,
-        fn_name: &str,
-        func: impl IntoFunc<Guest, Params, Results> + 'static,
-    ) -> Result<(), WasmError> {
-        let id = func.type_id();
-        let slot = SPECIALIZED.iter().position(|(name, _)| *name == fn_name);
-        if let Some(sdk) = slot.and_then(|slot| self.sdk.get_mut(slot)) {
-            let _ = sdk.get_or_insert(id);
+/// The SDK implementations of [`SPECIALIZED`], used to tell un-overridden SDK host functions from
+/// caller overrides in [`instance_pre`].
+fn sdk_specialized() -> [Option<&'static dyn Function>; SPECIALIZED.len()] {
+    let mut sdk = [None; SPECIALIZED.len()];
+    // claim(wide-tuple): the SDK registers its host functions as one tuple of interfaces
+    let functions = <(
+        sp_io::allocator::HostFunctions,
+        sp_io::hashing::HostFunctions,
+        sp_io::crypto::HostFunctions,
+        sp_io::storage::HostFunctions,
+    )>::host_functions();
+    for function in functions {
+        let name = function.name();
+        if let Some(slot) = SPECIALIZED.iter().position(|(specialized, _)| *specialized == name)
+            && let Some(entry) = sdk.get_mut(slot)
+        {
+            let _ = entry.get_or_insert(function);
         }
-        if self.pending.remove(fn_name).is_some() {
-            let own = slot
-                .filter(|&slot| self.sdk.get(slot) == Some(&Some(id)))
-                .and_then(|slot| SPECIALIZED.get(slot));
-            let registered = match own {
-                Some((_, register)) => register(self.linker, fn_name),
-                None => self.linker.func_wrap("env", fn_name, func).map(drop),
-            };
-            registered.map_err(|error| register_error(fn_name, &error))?;
-        }
-        Ok(())
     }
+    sdk
+}
+
+fn same_function(left: &'static dyn Function, right: &'static dyn Function) -> bool {
+    core::ptr::eq(left, right)
+}
+
+fn val_type(value_type: ValueType) -> ValType {
+    match value_type {
+        ValueType::I32 => ValType::I32,
+        ValueType::I64 => ValType::I64,
+        ValueType::F32 => ValType::F32,
+        ValueType::F64 => ValType::F64,
+    }
+}
+
+fn to_interface_value(value: &Val) -> Result<Value, &'static str> {
+    match *value {
+        Val::I32(inner) => Ok(Value::I32(inner)),
+        Val::I64(inner) => Ok(Value::I64(inner)),
+        Val::F32(inner) => Ok(Value::F32(inner)),
+        Val::F64(inner) => Ok(Value::F64(inner)),
+        Val::V128(_)
+        | Val::FuncRef(_)
+        | Val::ExternRef(_)
+        | Val::AnyRef(_)
+        | Val::ExnRef(_)
+        | Val::ContRef(_) => Err("unsupported WebAssembly value type at host boundary"),
+    }
+}
+
+fn from_interface_value(value: Value) -> Val {
+    match value {
+        Value::I32(inner) => Val::I32(inner),
+        Value::I64(inner) => Val::I64(inner),
+        Value::F32(inner) => Val::F32(inner),
+        Value::F64(inner) => Val::F64(inner),
+    }
+}
+
+fn register_dynamic(
+    engine: &Engine,
+    linker: &mut Linker<Guest>,
+    function: &'static dyn Function,
+) -> wasmtime::Result<()> {
+    let signature = function.signature();
+    let func_type = FuncType::new(
+        engine,
+        signature.args.iter().copied().map(val_type),
+        signature.return_value.into_iter().map(val_type),
+    );
+    let _ = linker.func_new(
+        "env",
+        function.name(),
+        func_type,
+        move |mut caller, params, results| {
+            dynamic_host_call(function, &mut caller, params, results)
+        },
+    )?;
+    Ok(())
+}
+
+fn dynamic_host_call(
+    function: &'static dyn Function,
+    caller: &mut Caller<'_, Guest>,
+    params: &[Val],
+    results: &mut [Val],
+) -> wasmtime::Result<()> {
+    let mut context = HostCall::of(caller);
+    let returned = catch_host_panic(|| {
+        let mut converted = [Value::I32(0); 16];
+        let count = params.len();
+        let Some(target) = converted.get_mut(..count) else {
+            return Err(String::from("host function called with too many arguments"));
+        };
+        for (slot, param) in target.iter_mut().zip(params) {
+            *slot = to_interface_value(param).map_err(String::from)?;
+        }
+        let mut args = target.iter().copied();
+        function.execute(&mut context, &mut args)
+    })?
+    .map_err(wasmtime::Error::msg)?;
+    if let Some(value) = returned
+        && let Some(slot) = results.first_mut()
+    {
+        *slot = from_interface_value(value);
+    }
+    Ok(())
 }
 
 /// Borrows linear memory and the heap directly from `caller` without touching `panic_message`.
@@ -1502,27 +1635,30 @@ fn host_call<R>(call: impl FnOnce() -> Result<R, HostError>) -> wasmtime::Result
 }
 
 fn catch_host_call<R>(call: impl FnOnce() -> Result<R, HostError>) -> wasmtime::Result<R> {
-    catch_wasmtime_call(|| call().map_err(wasmtime::Error::msg))
+    catch_host_panic(call)?.map_err(wasmtime::Error::msg)
+}
+
+fn catch_wasmtime_call<R>(call: impl FnOnce() -> wasmtime::Result<R>) -> wasmtime::Result<R> {
+    catch_host_panic(call)?
 }
 
 #[expect(
     clippy::disallowed_methods,
     reason = "a host panic becomes the runtime's trap, as the SDK's generated host function does"
 )]
-fn catch_wasmtime_call<R>(call: impl FnOnce() -> wasmtime::Result<R>) -> wasmtime::Result<R> {
-    match std::panic::catch_unwind(AssertUnwindSafe(call)) {
-        Ok(result) => result,
-        Err(panic) => {
-            let message = if let Some(message) = panic.downcast_ref::<String>() {
-                format!("host code panicked while being called by the runtime: {message}")
-            } else if let Some(message) = panic.downcast_ref::<&'static str>() {
-                format!("host code panicked while being called by the runtime: {message}")
-            } else {
-                String::from("host code panicked while being called by the runtime")
-            };
-            Err(wasmtime::Error::msg(message))
+fn catch_host_panic<R>(call: impl FnOnce() -> R) -> wasmtime::Result<R> {
+    std::panic::catch_unwind(AssertUnwindSafe(call)).map_err(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&'static str>().copied());
+        match message {
+            Some(message) => wasmtime::Error::msg(format!(
+                "host code panicked while being called by the runtime: {message}"
+            )),
+            None => wasmtime::Error::msg("host code panicked while being called by the runtime"),
         }
-    }
+    })
 }
 
 impl<'caller> HostCall<'caller> {
@@ -1717,11 +1853,6 @@ fn config(cache_path: Option<&Path>) -> Result<wasmtime::Config, WasmError> {
     let mut config = wasmtime::Config::new();
     let _ = config.cranelift_opt_level(OptLevel::SpeedAndSize);
     let _ = config.cranelift_nan_canonicalization(false);
-    #[expect(
-        deprecated,
-        reason = "the SDK turns egraphs off: they regress the contracts pallet (`runtime.rs:237-240`)"
-    )]
-    let _ = config.cranelift_use_egraphs(false);
     let _ = config.profiler(match std::env::var_os("WASMTIME_PROFILING_STRATEGY") {
         None => ProfilingStrategy::None,
         Some(value) if value == "jitdump" => ProfilingStrategy::JitDump,
@@ -1733,13 +1864,10 @@ fn config(cache_path: Option<&Path>) -> Result<wasmtime::Config, WasmError> {
     });
     let _ = config.max_wasm_stack(NATIVE_STACK);
     let _ = config.parallel_compilation(true);
-    let _ = config.wasm_reference_types(false);
-    let _ = config.wasm_simd(false);
-    let _ = config.wasm_bulk_memory(false);
-    let _ = config.wasm_multi_value(false);
-    let _ = config.wasm_multi_memory(false);
-    let _ = config.wasm_threads(false);
-    let _ = config.wasm_memory64(false);
+    let _ = config.wasm_features(WasmFeatures::all(), false);
+    let _ = config.wasm_features(WASM_FEATURES, true);
+    // RuntimeBlob admits chain input before the executor lowers known integer products.
+    let _ = config.wasm_wide_arithmetic(true);
     let _ = config.memory_guaranteed_dense_image_size(u64::MAX);
     if let Some(path) = cache_path {
         cache(path, &mut config)?;
@@ -1755,24 +1883,17 @@ pub fn create_cache_directory(path: &Path) -> Result<std::path::PathBuf, WasmErr
     Ok(root)
 }
 
-/// The SDK's on-disk cache of compiled modules (`runtime.rs:194-230`). Wasmtime reads its
-/// configuration once, from a file; this one is private to the call, so no other executor's write
-/// of the SDK's shared `cache-config.toml` can be read half done.
+/// The on-disk cache of compiled modules under `path/wasmtime`.
 fn cache(path: &Path, config: &mut wasmtime::Config) -> Result<(), WasmError> {
     let root = create_cache_directory(path)?;
     let root = root
         .canonicalize()
         .map_err(|error| refused(&format!("failed to canonicalize the path: {error}")))?;
-    let mut file = tempfile::NamedTempFile::new_in(&root)
-        .map_err(|error| refused(&format!("cannot write the cache config: {error}")))?;
-    std::io::Write::write_all(
-        &mut file,
-        format!("[cache]\nenabled = true\ndirectory = \"{}\"\n", root.display()).as_bytes(),
-    )
-    .map_err(|error| refused(&format!("cannot write the cache config: {error}")))?;
-    let _ = config
-        .cache_config_load(file.path())
-        .map_err(|error| refused(&format!("failed to parse the config: {error:#}")))?;
+    let mut cache_config = CacheConfig::new();
+    let _ = cache_config.with_directory(root);
+    let cache = Cache::new(cache_config)
+        .map_err(|error| refused(&format!("failed to initialize the cache: {error:#}")))?;
+    let _ = config.cache(Some(cache));
     Ok(())
 }
 
@@ -1784,10 +1905,15 @@ fn pooling(count: u32) -> InstanceAllocationStrategy {
     let mut pooling = PoolingAllocationConfig::default();
     let _ = pooling
         .max_unused_warm_slots(WARM_SLOTS)
-        .instance_size(INSTANCE_BYTES)
-        .instance_table_elements(TABLE_ELEMENTS)
-        .instance_memory_pages(MEMORY_PAGES);
-    let _ = pooling.instance_tables(1).instance_memories(1).instance_count(count);
+        .max_core_instance_size(INSTANCE_BYTES)
+        .table_elements(TABLE_ELEMENTS)
+        .max_memory_size(MEMORY_BYTES)
+        .max_tables_per_module(1)
+        .max_memories_per_module(1)
+        .total_core_instances(count)
+        .total_tables(count)
+        .total_memories(count)
+        .total_component_instances(0);
     InstanceAllocationStrategy::Pooling(pooling)
 }
 
@@ -1805,8 +1931,7 @@ fn reuse_restores_memory(config: &wasmtime::Config) -> Result<bool, WasmError> {
     let _ = probe.allocation_strategy(pooling(1));
     let engine = engine(&probe)?;
     created(&PROBE);
-    let module = Module::new(&engine, PROBE)
-        .map_err(|error| WasmError::Other(format!("cannot create module: {error:#}")))?;
+    let module = Module::new(&engine, PROBE).map_err(|error| format_module_error(&error))?;
     {
         let mut store = Store::new(&engine, ());
         let memory = instantiate(&module, &mut store)?;

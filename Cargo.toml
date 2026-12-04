@@ -171,10 +171,10 @@ url = { version = "=2.5.9", default-features = false }
 futures = { version = "=0.3.31", default-features = false }
 event-listener = { version = "=2.5.3", default-features = false }
 async-channel = { version = "=1.9.0", default-features = false }
-wat = { version = "=1.258.0", default-features = false }
-# sc-executor-wasmtime's engine; shukuzo-executor enables exactly its features, so it builds once.
-wasmtime = { version = "=8.0.1", default-features = false }
-wasmparser = { version = "=0.258.3", default-features = false }
+wat = { version = "=1.261.0", default-features = false }
+wasmtime = { version = "=50.0.3", default-features = false }
+wasm-encoder = { version = "=0.261.0", default-features = false }
+wasmparser = { version = "=0.261.0", default-features = false }
 hash-db = { version = "=0.16.0", default-features = false }
 redb = { version = "=4.2.0", default-features = false }
 either = { version = "=1.15.0", default-features = false }

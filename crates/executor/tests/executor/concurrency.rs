@@ -8,7 +8,9 @@ use parity_scale_codec::Encode as _;
 use sc_executor::RuntimeVersionOf;
 use sp_core::traits::{CallContext, CodeExecutor, ReadRuntimeVersionExt, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
-use sp_wasm_interface::{HostFunctionRegistry, HostFunctions};
+use sp_wasm_interface::{
+    Function, FunctionContext, HostFunctionRegistry, HostFunctions, Signature, Value,
+};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -18,6 +20,30 @@ use crate::wasm::{HEAP_BASE, MEMORY, code, legacy, runtime, version};
 const TWO: NonZeroU32 = NonZeroU32::new(2).expect("two is not zero");
 const ONE: NonZeroU32 = NonZeroU32::new(1).expect("one is not zero");
 
+struct VoidFunction {
+    name: &'static str,
+    call: fn(),
+}
+
+impl Function for VoidFunction {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> Signature {
+        Signature::new_with_args(&[][..])
+    }
+
+    fn execute(
+        &self,
+        _context: &mut dyn FunctionContext,
+        _args: &mut dyn Iterator<Item = Value>,
+    ) -> sp_wasm_interface::Result<Option<Value>> {
+        (self.call)();
+        Ok(None)
+    }
+}
+
 /// `pair`: two calls meet inside their instances before either returns.
 struct Pairs;
 
@@ -25,17 +51,23 @@ static INSIDE: AtomicU32 = AtomicU32::new(0);
 static MOST_INSIDE: AtomicU32 = AtomicU32::new(0);
 static PAIR: Gate = Gate::new(2);
 
+fn call_pair() {
+    let inside = INSIDE.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = MOST_INSIDE.fetch_max(inside, Ordering::SeqCst);
+    PAIR.wait().expect("paired calls entered");
+    let _ = INSIDE.fetch_sub(1, Ordering::SeqCst);
+}
+
+static PAIR_FN: VoidFunction = VoidFunction { name: "pair", call: call_pair };
+
 impl HostFunctions for Pairs {
-    fn host_functions() -> Vec<&'static dyn sp_wasm_interface::Function> {
-        Vec::new()
+    fn host_functions() -> Vec<&'static dyn Function> {
+        vec![&PAIR_FN]
     }
 
     fn register_static<T: HostFunctionRegistry>(registry: &mut T) -> Result<(), T::Error> {
-        registry.register_static("pair", |_: wasmtime::Caller<'_, T::State>| {
-            let inside = INSIDE.fetch_add(1, Ordering::SeqCst) + 1;
-            let _ = MOST_INSIDE.fetch_max(inside, Ordering::SeqCst);
-            PAIR.wait().expect("paired calls entered");
-            let _ = INSIDE.fetch_sub(1, Ordering::SeqCst);
+        registry.register_static("pair", |_: sp_wasm_interface::wasmtime::Caller<'_, T::State>| {
+            call_pair();
         })
     }
 }
@@ -87,20 +119,34 @@ static PREPARED: AtomicU32 = AtomicU32::new(0);
 static HOLDS: AtomicBool = AtomicBool::new(true);
 static MEET: Gate = Gate::new(2);
 
+fn call_held_hold() {
+    if HOLDS.swap(false, Ordering::SeqCst) {
+        MEET.wait().expect("preparation entered");
+        MEET.wait().expect("preparation released");
+    }
+}
+
+fn call_held_count() {
+    let _ = PREPARED.fetch_add(1, Ordering::SeqCst);
+}
+
+static HELD_HOLD_FN: VoidFunction = VoidFunction { name: "hold", call: call_held_hold };
+static HELD_COUNT_FN: VoidFunction = VoidFunction { name: "count", call: call_held_count };
+
 impl HostFunctions for Held {
-    fn host_functions() -> Vec<&'static dyn sp_wasm_interface::Function> {
-        Vec::new()
+    fn host_functions() -> Vec<&'static dyn Function> {
+        vec![&HELD_HOLD_FN, &HELD_COUNT_FN]
     }
 
     fn register_static<T: HostFunctionRegistry>(registry: &mut T) -> Result<(), T::Error> {
-        registry.register_static("hold", |_: wasmtime::Caller<'_, T::State>| {
-            if HOLDS.swap(false, Ordering::SeqCst) {
-                MEET.wait().expect("preparation entered");
-                MEET.wait().expect("preparation released");
-            }
-        })?;
-        registry.register_static("count", |_: wasmtime::Caller<'_, T::State>| {
-            let _ = PREPARED.fetch_add(1, Ordering::SeqCst);
+        registry.register_static(
+            "hold",
+            |_: sp_wasm_interface::wasmtime::Caller<'_, T::State>| {
+                call_held_hold();
+            },
+        )?;
+        registry.register_static("count", |_: sp_wasm_interface::wasmtime::Caller<'_, T::State>| {
+            call_held_count();
         })
     }
 }
@@ -182,20 +228,34 @@ static WAITED: AtomicU32 = AtomicU32::new(0);
 static WAITS: AtomicBool = AtomicBool::new(true);
 static FIRST: Gate = Gate::new(2);
 
+fn call_waits_hold() {
+    if WAITS.swap(false, Ordering::SeqCst) {
+        FIRST.wait().expect("first preparation entered");
+        FIRST.wait().expect("first preparation released");
+    }
+}
+
+fn call_waits_count() {
+    let _ = WAITED.fetch_add(1, Ordering::SeqCst);
+}
+
+static WAITS_HOLD_FN: VoidFunction = VoidFunction { name: "hold", call: call_waits_hold };
+static WAITS_COUNT_FN: VoidFunction = VoidFunction { name: "count", call: call_waits_count };
+
 impl HostFunctions for Waits {
-    fn host_functions() -> Vec<&'static dyn sp_wasm_interface::Function> {
-        Vec::new()
+    fn host_functions() -> Vec<&'static dyn Function> {
+        vec![&WAITS_HOLD_FN, &WAITS_COUNT_FN]
     }
 
     fn register_static<T: HostFunctionRegistry>(registry: &mut T) -> Result<(), T::Error> {
-        registry.register_static("hold", |_: wasmtime::Caller<'_, T::State>| {
-            if WAITS.swap(false, Ordering::SeqCst) {
-                FIRST.wait().expect("first preparation entered");
-                FIRST.wait().expect("first preparation released");
-            }
-        })?;
-        registry.register_static("count", |_: wasmtime::Caller<'_, T::State>| {
-            let _ = WAITED.fetch_add(1, Ordering::SeqCst);
+        registry.register_static(
+            "hold",
+            |_: sp_wasm_interface::wasmtime::Caller<'_, T::State>| {
+                call_waits_hold();
+            },
+        )?;
+        registry.register_static("count", |_: sp_wasm_interface::wasmtime::Caller<'_, T::State>| {
+            call_waits_count();
         })
     }
 }
@@ -225,14 +285,20 @@ struct Reads;
 
 static READS: Gate = Gate::new(2);
 
+fn call_reads_pair() {
+    READS.wait().expect("both readers entered");
+}
+
+static READS_PAIR_FN: VoidFunction = VoidFunction { name: "pair", call: call_reads_pair };
+
 impl HostFunctions for Reads {
-    fn host_functions() -> Vec<&'static dyn sp_wasm_interface::Function> {
-        Vec::new()
+    fn host_functions() -> Vec<&'static dyn Function> {
+        vec![&READS_PAIR_FN]
     }
 
     fn register_static<T: HostFunctionRegistry>(registry: &mut T) -> Result<(), T::Error> {
-        registry.register_static("pair", |_: wasmtime::Caller<'_, T::State>| {
-            READS.wait().expect("both readers entered");
+        registry.register_static("pair", |_: sp_wasm_interface::wasmtime::Caller<'_, T::State>| {
+            call_reads_pair();
         })
     }
 }
