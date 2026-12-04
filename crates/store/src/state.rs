@@ -38,7 +38,7 @@ use crate::nodes::SharedCache;
 use crate::nodes::delta::Delta;
 use crate::nodes::stored::StoredRow;
 use crate::state::diff::TransitionKeys;
-use crate::state::held::{Branch, HeldBlocks, Trie};
+use crate::state::held::{Branch, HeldBlocks};
 use crate::store::{Core, Reconstructed, inverted, named, open_leaf};
 use crate::unfinalized::{Materialized, MerkleDelta};
 use crate::{StoreError, block, code, runtime};
@@ -1216,7 +1216,7 @@ impl BlockTrie<FlatStorage> {
         for block in blocks {
             branch = Arc::new(branch.child(&block.hash, &block.changes));
         }
-        self.extended(blocks, branch)
+        Ok(self.extended(blocks, branch))
     }
 
     /// The state after `blocks` over this state, the last of which `held` holds.
@@ -1228,7 +1228,7 @@ impl BlockTrie<FlatStorage> {
         let top = self.following(blocks)?;
         // reason: a publication holds its base and every block with state that its tree answers.
         let branch = Arc::clone(held.branch(&top).expect("the last block is held"));
-        self.extended(blocks, branch)
+        Ok(self.extended(blocks, branch))
     }
 
     /// The last of `blocks`, or this state's block where there are none, each extending the one
@@ -1250,8 +1250,8 @@ impl BlockTrie<FlatStorage> {
     /// The state after `blocks`, whose last block's held part is `branch`. Each was materialized
     /// once at its import over the block before it, so no root is computed again. Their handles
     /// own the journals of every held block this state reads.
-    fn extended(self, blocks: &[&Materialized], branch: Arc<Branch>) -> Result<Self, StoreError> {
-        let Some(top) = blocks.last() else { return Ok(self) };
+    fn extended(self, blocks: &[&Materialized], branch: Arc<Branch>) -> Self {
+        let Some(top) = blocks.last() else { return self };
         let mut flat = self.trie.into_storage();
         flat.cursor.clear();
         let prior = flat.unfinalized.take();
@@ -1271,7 +1271,7 @@ impl BlockTrie<FlatStorage> {
             code: top.code,
         };
         flat.unfinalized = Some(Arc::new(applied));
-        Ok(Self::over(flat))
+        Self::over(flat)
     }
 }
 

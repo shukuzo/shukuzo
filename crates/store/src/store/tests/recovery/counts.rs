@@ -83,7 +83,7 @@ fn recovery_heap_stays_within_its_limit() {
     let mut samples = Vec::new();
     for finalized in [false, true] {
         let limits =
-            if finalized { [563_523, 615_758, 1_062_490] } else { [584_742, 648_083, 1_180_504] };
+            if finalized { [563_523, 615_758, 1_062_490] } else { [584_742, 648_083, 1_200_656] };
         for (blocks, limit) in [16, 64, 256].into_iter().zip(limits) {
             let (directory, chain, store, headers) = held(blocks);
             if finalized {

@@ -185,6 +185,25 @@ fn check_state_root(executed: &H256, declared: &H256) -> Result<(), sp_consensus
     Ok(())
 }
 
+/// Hands `result` to the import of `hash`, as the proven first successor when the bound's proof
+/// task handed one.
+fn publish<'backend>(
+    backend: &'backend prepare::Backend,
+    block: &mut BlockImportParams<Block>,
+    hash: &H256,
+    result: prepare::Prepared,
+) -> Result<prepare::Handed<'backend>, sp_consensus::Error> {
+    if !block.intermediates.contains_key(PROVEN_SUCCESSOR) {
+        return Ok(backend.publish(hash, result));
+    }
+    let target =
+        block.remove_intermediate::<shukuzo_store::finality::Finalized>(PROVEN_SUCCESSOR)?;
+    if target.hash() != *hash {
+        return Err(sp_consensus::Error::InvalidIntermediate);
+    }
+    Ok(backend.publish_successor(result, target))
+}
+
 #[jsonrpsee::core::async_trait]
 impl BlockImport<Block> for Import {
     type Error = sp_consensus::Error;
@@ -260,16 +279,7 @@ impl BlockImport<Block> for Import {
         )
         .map_err(|failure| sp_consensus::Error::ClientImport(format!("{}", api_error(failure))))?;
         check_state_root(&changes.transaction_storage_root, &block.header.state_root)?;
-        let _published_guard = if block.intermediates.contains_key(PROVEN_SUCCESSOR) {
-            let target = block
-                .remove_intermediate::<shukuzo_store::finality::Finalized>(PROVEN_SUCCESSOR)?;
-            if target.hash() != hash {
-                return Err(sp_consensus::Error::InvalidIntermediate);
-            }
-            self.context.backend.publish_successor(result, target)
-        } else {
-            self.context.backend.publish(&hash, result)
-        };
+        let _published_guard = publish(&self.context.backend, &mut block, &hash, result)?;
         block.state_action =
             StateAction::ApplyChanges(sc_consensus::StorageChanges::Changes(changes));
         self.inner.import_block(block).await

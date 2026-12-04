@@ -456,8 +456,10 @@ impl<R: StorageRow> Rows<'_, R> {
             self.merge.take().filter(|merge| core::ptr::eq(Arc::as_ptr(&merge.tables), published));
         let counters = self.reads.capacity() * READ_ROW_BYTES;
         let (carried, spare) = carried(resumed.as_deref_mut());
-        let mut used = 0_usize;
-        batch_reserve(counters + carried, &mut used, &mut self.reserved, &mut self.admit)?;
+        let (mut used, mut handed) = (0_usize, 0_usize);
+        let mut reserve =
+            |bytes| batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit);
+        reserve(counters + carried)?;
         let (mut inputs, boundary, opened) = match resumed {
             Some(merge) => (merge.inputs, merge.boundary, None),
             None => {
@@ -471,17 +473,13 @@ impl<R: StorageRow> Rows<'_, R> {
                     self.block,
                     self.absent,
                     self.provenance,
-                    &mut |bytes| {
-                        batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit)
-                    },
+                    &mut reserve,
                 )?;
                 (Vec::new(), boundary, Some(Opened { held: self.held_cursor.take(), ..opened }))
             }
         };
-        #[expect(clippy::disallowed_methods, reason = "an unbounded cursor has no kept lower key")]
-        let from_bytes = bound_key(&self.from).map_or(0, <[u8]>::len);
-        let mut handed = 0_usize;
         let branch = held_part(self.layers.as_ref(), published, self.block);
+        #[expect(clippy::disallowed_methods, reason = "an unbounded cursor has no kept lower key")]
         let frame = Frame {
             provenance: self.provenance,
             published,
@@ -491,28 +489,24 @@ impl<R: StorageRow> Rows<'_, R> {
             prefix: self.prefix.as_slice(),
             from: &self.from,
             to: self.to.as_ref().map(Vec::as_slice),
-            from_bytes,
+            from_bytes: bound_key(&self.from).map_or(0, <[u8]>::len),
             chain: self.chain,
             blocks_per_file: self.core.chain.blocks_per_file(),
             boundary,
             core: &self.core,
             active,
         };
-        let limit = Limit { rows: self.rows, bytes: self.limit.bytes };
         let result = fill::<R, T>(
             &frame,
             &mut inputs,
             opened,
             &mut self.seen,
-            limit,
-            &mut |bytes| batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit),
+            Limit { rows: self.rows, bytes: self.limit.bytes },
+            &mut reserve,
             &mut handed,
         );
-        let next = match &result {
-            Ok(Some(output)) => output.last().map(|last| Vec::from(last.key(branch))),
-            _ => None,
-        };
-        self.resume_after(next);
+        let last = result.as_ref().ok().and_then(Option::as_ref).and_then(|output| output.last());
+        self.resume_after(last.map(|last| Vec::from(last.key(branch))));
         measured(&mut inputs, &mut self.reads);
         // reason: only a State's cursor keeps its sources between batches: the State holds
         // the publication anyway, while a cursor that escapes its call (SQL) holds no

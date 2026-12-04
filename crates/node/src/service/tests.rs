@@ -943,10 +943,11 @@ async fn a_base_path_that_cannot_be_made_is_refused_by_the_node() {
     assert!(!refused.contains("is not created"), "{refused}");
 }
 
-/// Head runtime warmup prepares the best block runtime for both default and custom `:heappages`,
-/// skips genesis and substituted runtimes, and releases its store reference before compilation.
+/// Head runtime warmup asks for the best block runtime under the cache key that opening the store
+/// prepared, for both default and custom `:heappages`, skips genesis and substituted runtimes, and
+/// releases its store reference before compilation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn head_runtime_warmup_prepares_matching_cache_key_and_skips_genesis_or_substitutes() {
+async fn head_runtime_warmup_reuses_the_opened_cache_key_and_skips_genesis_or_substitutes() {
     use parity_scale_codec::Encode as _;
     use sc_client_api::{CallExecutor as _, ExecutorProvider as _};
     use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -1010,7 +1011,10 @@ async fn head_runtime_warmup_prepares_matching_cache_key_and_skips_genesis_or_su
             &config,
             chain,
             shukuzo_store::pruning::Request::default(),
-            crate::tests::pools(),
+            crate::service::resources(
+                crate::tests::pools(),
+                shukuzo_store::SeedableRandomState::fixed(),
+            ),
             &crate::tests::RANDOMNESS,
         )
         .unwrap();
@@ -1033,7 +1037,7 @@ async fn head_runtime_warmup_prepares_matching_cache_key_and_skips_genesis_or_su
         shukuzo_test_support::service::shutdown(partial.task_manager).await;
         drop(store);
 
-        // Reopen with a fresh executor so the head runtime is cold.
+        // Reopen with a fresh executor. Opening prepares the code of the finalized head.
         let config = configured_over(&root, &base, &document, "--sync=full");
         let (chain, storage) =
             crate::service::chain(&config, &document, None, core::num::NonZeroU32::new(32))
@@ -1042,7 +1046,10 @@ async fn head_runtime_warmup_prepares_matching_cache_key_and_skips_genesis_or_su
             &config,
             chain,
             shukuzo_store::pruning::Request::default(),
-            crate::tests::pools(),
+            crate::service::resources(
+                crate::tests::pools(),
+                shukuzo_store::SeedableRandomState::fixed(),
+            ),
             &crate::tests::RANDOMNESS,
         )
         .unwrap();
@@ -1058,13 +1065,17 @@ async fn head_runtime_warmup_prepares_matching_cache_key_and_skips_genesis_or_su
         let target = crate::service::head_runtime(&store).expect("head at height 1 is warmed");
         assert_eq!(target.heap_pages, heap_pages);
         crate::service::warm_runtime(target);
-        assert_eq!(prepared.0.load(Ordering::Relaxed), 1, "warmup prepares the head runtime once");
+        assert_eq!(
+            prepared.0.load(Ordering::Relaxed),
+            0,
+            "warmup finds the runtime opening prepared"
+        );
         let version = partial.parts.client.executor().runtime_version(header.hash()).unwrap();
         assert_eq!(version.spec_version, 2);
         assert_eq!(
             prepared.0.load(Ordering::Relaxed),
-            1,
-            "warmed runtime must satisfy the client without recompiling"
+            0,
+            "the client runs the runtime opening prepared without recompiling"
         );
         drop(partial.parts);
         shukuzo_test_support::service::shutdown(partial.task_manager).await;
@@ -1097,7 +1108,10 @@ async fn head_runtime_warmup_prepares_matching_cache_key_and_skips_genesis_or_su
         &config,
         chain,
         shukuzo_store::pruning::Request::default(),
-        crate::tests::pools(),
+        crate::service::resources(
+            crate::tests::pools(),
+            shukuzo_store::SeedableRandomState::fixed(),
+        ),
         &crate::tests::RANDOMNESS,
     )
     .unwrap();

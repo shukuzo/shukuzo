@@ -1404,11 +1404,11 @@ impl Store {
             let live = imported.as_ref().map(|new| (new.header.number, new.hash.0));
             self.write_held(&aux, recording, |unfinalized, finalized_head| {
                 let mut update = match (imported, successor) {
-                    (Some(block), Some(target)) => {
-                        self.admit_successor(unfinalized, finalized_head, block, &target)?
+                    (Some(child), Some(target)) => {
+                        self.admit_successor(unfinalized, finalized_head.as_ref(), child, &target)?
                     }
-                    (block, None) => unfinalized.update(
-                        block,
+                    (child, None) => unfinalized.update(
+                        child,
                         Finality::None,
                         best.as_ref(),
                         finalized_head.as_ref().map(|(_, hash)| hash),
@@ -1429,11 +1429,11 @@ impl Store {
     fn admit_successor(
         &self,
         tree: &Tree,
-        head: Option<(u32, H256)>,
+        head: Option<&(u32, H256)>,
         block: Imported,
         target: &crate::finality::Finalized,
     ) -> Result<TreeUpdate, StoreError> {
-        let Some((number, hash)) = head else { return Err(StoreError::InvalidHeaderPath) };
+        let Some(&(number, hash)) = head else { return Err(StoreError::InvalidHeaderPath) };
         let waiting = self.holding.watch();
         let awaiting = matches!(waiting.borrow().as_ref(), Some(crate::ImportHold::Limit(held))
             if held.awaiting == crate::Awaiting::Proof && held.finalized == (hash, number));
@@ -1629,7 +1629,7 @@ impl Store {
             }
         } else {
             let has_successor = matches!(
-                self.prepared.lock().as_ref(),
+                self.core.prepared.lock().as_ref(),
                 Some((prepared, crate::prepare::Handoff::Prepared { result: _, successor: Some(_) }))
                     if *prepared == hash
             );

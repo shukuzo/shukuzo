@@ -19,6 +19,7 @@ use sp_trie::{LayoutV1, MemoryDB, TrieDBBuilder};
 use trie_db::TrieDBNodeIterator;
 
 use crate::state::backend::tests::{child_keys, choice, compare, top, value};
+use crate::state::held::Trie;
 use crate::store::tests::open;
 use crate::{Store, Unfinalized};
 

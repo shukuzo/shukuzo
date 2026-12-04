@@ -458,8 +458,12 @@ fn trusted_execution_samples_one_read_while_untrusted_times_every_read() {
         Vec::new(),
         Some(crate::pruning::Pruning::default()),
         crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets { cache_bytes: 16 << 20, open_files: 256 },
+            budgets: crate::Budgets {
+                cache_bytes: 16 << 20,
+                open_files: crate::store::tests::OPEN_FILES,
+            },
         },
         Some(&registry),
         &crate::Randomness { identity: [3; 32] },

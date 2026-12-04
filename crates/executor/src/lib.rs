@@ -13,6 +13,7 @@ mod wide_multiply;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+use core::any::TypeId;
 use core::fmt;
 use core::hash::BuildHasherDefault;
 use core::marker::PhantomData;
@@ -876,7 +877,7 @@ fn invoke(
     )]
     slot.copy_from_slice(data);
     store.data_mut().heap = Some(Heap { memory, pages, allocator, allocating: false });
-    let result = call_entry(&mut store, entry, (u32::from(pointer), length))?;
+    let result = call_entry(&mut store, &entry, (u32::from(pointer), length))?;
     let (output, output_length) = sp_runtime_interface::unpack_ptr_and_len(result);
     let output_bytes = memory.data(&store);
     let output = usize::try_from(output).expect("a usize holds every u32 pointer");
@@ -895,7 +896,7 @@ fn invoke(
 /// Calls `entry` once and asserts the allocator did not unwind out of an active operation.
 fn call_entry(
     store: &mut Store<Guest>,
-    entry: wasmtime::TypedFunc<(u32, u32), u64>,
+    entry: &wasmtime::TypedFunc<(u32, u32), u64>,
     input: (u32, u32),
 ) -> Result<u64, CallError> {
     #[expect(
@@ -1101,6 +1102,14 @@ fn format_module_error(error: &wasmtime::Error) -> WasmError {
         && let Some(hex_digits) = offset_hex.strip_suffix(')')
         && let Ok(offset) = usize::from_str_radix(hex_digits, 16)
     {
+        // reason: a chain's `:heappages` reaches this limit; Wasmtime 8's validator, which the SDK
+        // executor runs, words it this way.
+        let message = match message {
+            "memory size must be at most 0x10000 65536-byte pages" => {
+                "memory size must be at most 65536 pages (4GiB)"
+            }
+            other => other,
+        };
         return WasmError::Other(format!(
             "cannot create module: {before}{MARKER}Invalid input WebAssembly code at offset {offset}: {message}"
         ));

@@ -280,8 +280,8 @@ impl FlatStorage {
         counted_old_read();
         let _read_guard = self.reads.start();
         let Some(at) = self.hash() else { return Ok(false) };
-        if self.stepped(child, key).is_some() {
-            return Ok(true);
+        if let Some(result) = self.with_position(child, key, &mut |outcome| Ok(outcome.is_some())) {
+            return result;
         }
         let child_key = child.map(ChildInfo::storage_key);
         let values = &self.core().values;
@@ -309,8 +309,10 @@ impl FlatStorage {
         counted_old_read();
         let _read_guard = self.reads.start();
         let Some(at) = self.hash() else { return Ok(None) };
-        if let Some(StorageBytes { hashed: _, bytes }) = self.stepped(child, key) {
-            return Ok(Some(digest_value(child, &bytes)));
+        if let Some(result) = self.with_position(child, key, &mut |outcome| {
+            Ok(outcome.map(|value| digest_value(child, value.bytes.as_ref())))
+        }) {
+            return result;
         }
         let child_key = child.map(ChildInfo::storage_key);
         let values = &self.core().values;
