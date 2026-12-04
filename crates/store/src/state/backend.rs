@@ -221,6 +221,10 @@ pub(crate) trait ValueSource {
 }
 
 impl FlatStorage {
+    pub(crate) fn sample_reads(&self) {
+        self.reads.sample_per_block();
+    }
+
     pub(crate) fn with_storage<T>(
         &self,
         child: Option<&ChildInfo>,
@@ -240,8 +244,7 @@ impl FlatStorage {
         receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         counted_old_read();
-        let _read_guard =
-            self.reads.as_ref().map(substrate_prometheus_endpoint::Histogram::start_timer);
+        let _read_guard = self.reads.start();
         let Some(at) = self.hash() else { return receive(None) };
         if let Some(result) = self.with_position(child, key, receive) {
             return result;
@@ -275,8 +278,7 @@ impl FlatStorage {
         key: &[u8],
     ) -> Result<bool, StoreError> {
         counted_old_read();
-        let _read_guard =
-            self.reads.as_ref().map(substrate_prometheus_endpoint::Histogram::start_timer);
+        let _read_guard = self.reads.start();
         let Some(at) = self.hash() else { return Ok(false) };
         if self.stepped(child, key).is_some() {
             return Ok(true);
@@ -305,8 +307,7 @@ impl FlatStorage {
         key: &[u8],
     ) -> Result<Option<H256>, StoreError> {
         counted_old_read();
-        let _read_guard =
-            self.reads.as_ref().map(substrate_prometheus_endpoint::Histogram::start_timer);
+        let _read_guard = self.reads.start();
         let Some(at) = self.hash() else { return Ok(None) };
         if let Some(StorageBytes { hashed: _, bytes }) = self.stepped(child, key) {
             return Ok(Some(digest_value(child, &bytes)));

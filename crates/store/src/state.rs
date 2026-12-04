@@ -703,7 +703,7 @@ pub struct FlatStorage {
     chain: Arc<Chain>,
     cache: Arc<SharedCache>,
     runtimes: Arc<runtime::Cache>,
-    reads: Option<Histogram>,
+    reads: crate::metrics::ReadTiming,
     cursor: ThreadLocal<CursorSlot>,
 }
 
@@ -1203,7 +1203,7 @@ impl BlockTrie<FlatStorage> {
             chain,
             cache,
             runtimes,
-            reads,
+            reads: crate::metrics::ReadTiming::new(reads),
             cursor: ThreadLocal::new(),
         }))
     }

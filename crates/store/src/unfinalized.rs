@@ -329,17 +329,20 @@ impl Materialized {
         Self::build(state, block.header, &hash, block.version, update)
     }
 
-    /// `block` built from the update `result` prepared over `state`, canonicalized.
+    /// `header` built from the update `result` prepared over `state`, canonicalized.
     pub(crate) fn from_prepared(
         state: &BlockTrie<FlatStorage>,
-        block: Unfinalized,
+        header: Header,
+        hash: &H256,
+        changes: (&StorageCollection, &ChildStorageCollection),
+        version: StateVersion,
         result: crate::prepare::Prepared,
     ) -> Result<Self, StoreError> {
+        let (main, children) = changes;
         let update = result
-            .checked(state.root(), &block.changes, &block.children, block.version)?
-            .canonicalized(block.version, &|hash, prefix| state.flat().node(None, hash, &prefix))?;
-        let hash = block.header.hash();
-        Self::build(state, block.header, &hash, block.version, update)
+            .checked(state.root(), main, children, version)?
+            .canonicalized(version, &|node, prefix| state.flat().node(None, node, &prefix))?;
+        Self::build(state, header, hash, version, update)
     }
 
     /// Replays the recorded storage rows of `changes` over `parent`, checks the header root and

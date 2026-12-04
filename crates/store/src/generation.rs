@@ -309,10 +309,9 @@ pub(crate) struct Rows {
     changes: Arc<Changes>,
     item: u32,
     end: u32,
-    key: (u32, u32),
 }
 
-const _: () = assert!(size_of::<Rows>() == 24, "the DiffCursor heap entry stays at 24 bytes");
+const _: () = assert!(size_of::<Rows>() == 16, "the DiffCursor heap entry stays at 16 bytes");
 
 impl Rows {
     pub(crate) fn new(
@@ -331,13 +330,12 @@ impl Rows {
         if item >= end {
             return None;
         }
-        let key = changes.storage_extent(item);
         visited();
-        Some(Self { changes, item, end, key })
+        Some(Self { changes, item, end })
     }
 
     pub(crate) fn key(&self) -> &[u8] {
-        self.changes.span(self.key.0, self.key.1)
+        self.changes.storage_key(self.item)
     }
 
     pub(crate) fn advance(mut self) -> Option<Self> {
@@ -345,7 +343,6 @@ impl Rows {
         if self.item == self.end {
             return None;
         }
-        self.key = self.changes.storage_extent(self.item);
         visited();
         Some(self)
     }
@@ -399,7 +396,7 @@ fn merkle_point(changes: &Changes, before: impl Fn(&[u8]) -> bool) -> usize {
     let (mut low, mut high) = (0, changes.merkle_len());
     while low < high {
         let middle = low + (high - low) / 2;
-        if before(changes.merkle(middle).key) {
+        if before(changes.merkle_key(middle)) {
             low = middle + 1;
         } else {
             high = middle;
@@ -480,7 +477,7 @@ pub(crate) fn rows_from(
 /// The row of `changes` that wrote `key` in `child`'s namespace.
 pub(crate) fn written(changes: &Changes, child: Option<&[u8]>, key: &[u8]) -> Option<u32> {
     let index = storage_from(changes, child, &Bound::Included(key))?;
-    if self::key(changes, index) == (KeyRef::Storage { child, key }) { Some(index) } else { None }
+    if changes.storage_key(index) == key { Some(index) } else { None }
 }
 
 /// The number of change rows counted against finality admission.
@@ -494,7 +491,7 @@ pub(crate) fn storage_indices(changes: &Changes) -> core::ops::Range<u32> {
 
 pub(crate) fn key(changes: &Changes, index: u32) -> KeyRef<'_> {
     if index >= changes.merkle_item() {
-        return KeyRef::Merkle(changes.merkle(merkle_position(changes, index)).key);
+        return KeyRef::Merkle(changes.merkle_key(merkle_position(changes, index)));
     }
     let child = changes.child_of(index).map(|child| changes.child(child).0);
     KeyRef::Storage { child, key: changes.storage_key(index) }
@@ -502,13 +499,11 @@ pub(crate) fn key(changes: &Changes, index: u32) -> KeyRef<'_> {
 
 pub(crate) fn value(changes: &Changes, index: u32) -> Option<StorageBytes<&[u8]>> {
     if index >= changes.merkle_item() {
-        let value = changes.merkle(merkle_position(changes, index)).value;
-        return value;
+        return changes.merkle(merkle_position(changes, index)).value;
     }
-    let (_, value) = changes.storage_row(index);
-    value.map(|value| StorageBytes {
-        hashed: crate::state::hashed(changes.version(), value.len()),
-        bytes: value,
+    changes.storage_value(index).map(|bytes| StorageBytes {
+        hashed: crate::state::hashed(changes.version(), bytes.len()),
+        bytes,
     })
 }
 
@@ -540,7 +535,7 @@ fn storage_index(
                     }),
                 )
             }?;
-            let (key, _) = rows.get(index)?;
+            let key = rows.key_at(index)?;
             if key.starts_with(prefix) && (!short || key == entry.bytes()) {
                 Some(rows.item(index))
             } else {
@@ -566,7 +561,7 @@ fn storage_index(
                         key < prefix || after.is_some_and(|after| key <= after)
                     }))
                 }?;
-            rows.get(index).filter(|(key, _)| key.starts_with(prefix)).map(|_| rows.item(index))
+            rows.key_at(index).filter(|key| key.starts_with(prefix)).map(|_| rows.item(index))
         }
         merkle::Entry::Extrinsics | merkle::Entry::Index(_) => None,
     }

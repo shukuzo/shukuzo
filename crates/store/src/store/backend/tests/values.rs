@@ -425,3 +425,99 @@ fn head_value_cache_tracks_imports_forks_reorgs_reverts_and_closes() {
     assert_matches_model(&opened(&store, &b1), &child_info, &keys, &main_b1, &base_child);
     assert_matches_model(&pinned, &child_info, &keys, &base_main, &base_child);
 }
+
+fn head_read_samples(registry: &substrate_prometheus_endpoint::Registry) -> u64 {
+    let mut total = 0;
+    for family in registry.gather() {
+        if family.get_name() != "shukuzo_state_read_time" {
+            continue;
+        }
+        for metric in family.get_metric() {
+            let is_head = metric
+                .get_label()
+                .iter()
+                .any(|pair| pair.get_name() == "block" && pair.get_value() == "head");
+            if is_head {
+                total += metric.get_histogram().get_sample_count();
+            }
+        }
+    }
+    total
+}
+
+/// Trusted block execution records one sampled read per block while untrusted states time every
+/// point read.
+#[test]
+fn trusted_execution_samples_one_read_while_untrusted_times_every_read() {
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let registry = substrate_prometheus_endpoint::Registry::new();
+    let store = Store::open(
+        directory.path(),
+        chain.chain(),
+        Vec::new(),
+        Some(crate::pruning::Pruning::default()),
+        crate::Resources {
+            pools: crate::store::tests::pools(),
+            budgets: crate::Budgets { cache_bytes: 16 << 20, open_files: 256 },
+        },
+        Some(&registry),
+        &crate::Randomness { identity: [3; 32] },
+    )
+    .unwrap();
+    chain.bootstrap(&store);
+    let hash = chain.headers[0].hash();
+    let keys: Vec<_> = (0_u8..16).map(key).collect();
+
+    let trusted_before = head_read_samples(&registry);
+    let trusted = Backend::state_at(&*store, hash, TrieCacheContext::Trusted).unwrap();
+    for read in &keys {
+        let _ = trusted.storage(read).unwrap();
+    }
+    assert_eq!(head_read_samples(&registry) - trusted_before, 1, "trusted state samples one read");
+
+    let untrusted_before = head_read_samples(&registry);
+    let untrusted = Backend::state_at(&*store, hash, TrieCacheContext::Untrusted).unwrap();
+    for read in &keys {
+        let _ = untrusted.storage(read).unwrap();
+    }
+    assert_eq!(
+        head_read_samples(&registry) - untrusted_before,
+        u64::try_from(keys.len()).expect("key count fits u64"),
+        "untrusted state times every read"
+    );
+}
+
+/// Reads above the finalized head short-circuit absent 32-byte prefixes via the finalized merkle
+/// table without probing flat storage, while still returning brand-new prefixes written in
+/// unfinalized blocks.
+#[test]
+fn finalized_head_merkle_short_circuits_absent_base_without_hiding_unfinalized_prefix() {
+    let existing = map_key(0x71, 1);
+    let unfinalized_only = map_key(0x72, 1);
+    let absent_prefix = map_key(0x73, 1);
+    let (chain, directory) = (Signed::new(), shukuzo_test_utils::directory::scratch());
+    let store = chain.open(directory.path(), None);
+    let first = child(
+        &store,
+        &chain.headers[0],
+        vec![(existing.clone(), Some(vec![5; 16]))],
+        Vec::new(),
+        NewBlockState::Best,
+    );
+    let base = close_through_segment(&store, &chain, &chain.headers[0], vec![first]);
+    let tip = child(
+        &store,
+        &base,
+        vec![(unfinalized_only.clone(), Some(vec![9; 16]))],
+        Vec::new(),
+        NewBlockState::Best,
+    );
+    let state = opened(&store, &tip);
+    assert_eq!(state.storage(&existing).unwrap(), Some(vec![5; 16]));
+    assert_eq!(state.storage(&unfinalized_only).unwrap(), Some(vec![9; 16]));
+    let (_, counts) = crate::state::kept::reads::tests::measure(|| {
+        assert_eq!(state.storage(&absent_prefix).unwrap(), None);
+    });
+    assert_eq!(counts.flat_probes, 0, "absent finalized prefix should not probe state.redb");
+}

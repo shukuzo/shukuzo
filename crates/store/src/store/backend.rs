@@ -1129,13 +1129,6 @@ impl Store {
         let state = match (changes, parent) {
             (Some((main, child)), Some(parent)) => {
                 let (version, extrinsics) = parent.execution_version()?;
-                let unfinalized = Unfinalized::new(
-                    header.clone(),
-                    main,
-                    child,
-                    version,
-                    crate::Parents::seeded(*self.hasher()),
-                );
                 let prepared = self.core.prepared.lock().take_if(|(prepared, handoff)| {
                     *prepared == hash
                         && matches!(
@@ -1148,7 +1141,10 @@ impl Store {
                         drop(transaction);
                         Materialized::from_prepared(
                             parent,
-                            unfinalized,
+                            header.clone(),
+                            &hash,
+                            (&main, &child),
+                            version,
                             crate::prepare::Prepared::new(&key, update),
                         )
                     }
@@ -1158,6 +1154,13 @@ impl Store {
                     }
                     None => {
                         drop(transaction);
+                        let unfinalized = Unfinalized::new(
+                            header.clone(),
+                            main,
+                            child,
+                            version,
+                            crate::Parents::seeded(*self.hasher()),
+                        );
                         Materialized::new(parent, unfinalized)
                     }
                 };
@@ -1945,6 +1948,7 @@ impl backend::Backend<Block> for Store {
         if let Some(state) = held {
             return Ok(match trie_cache_context {
                 TrieCacheContext::Trusted => {
+                    state.flat().sample_reads();
                     state.executing(self.timer(|metrics| &metrics.execution))
                 }
                 TrieCacheContext::Untrusted => state,
@@ -6889,25 +6893,28 @@ pub(crate) mod tests {
                 ),
             )
             .unwrap();
-            // reason: a held block is its changes' one exact-size buffer, which every import of
-            // it builds; its row is compressed from that buffer, never from a second encoding.
+            // reason: a held block builds its exact-size flat values buffer once and streams its
+            // changes row into zstd without allocating an intermediate full SCALE encoding.
+            let values_size = held.changes.values_len();
             let encoded_size = held.changes.encoded().len();
             let written = io.written.load(Ordering::Relaxed);
-            let (result, calls) = crate::tests::allocations_of(encoded_size, || {
-                let mut operation = store.begin_operation()?;
-                store.begin_state_operation(&mut operation, header.parent_hash)?;
-                update_storage(&mut operation, changes, Vec::new(), StateVersion::V1)?;
-                operation.set_block_data(
-                    header.clone(),
-                    Some(Vec::new()),
-                    None,
-                    justifications,
-                    NewBlockState::Best,
-                )?;
-                Ok::<_, StoreError>(store.commit_operation(operation)?)
-            });
+            let (result, _, [calls, scale_calls]) =
+                crate::tests::allocated_sizes([values_size, encoded_size], || {
+                    let mut operation = store.begin_operation()?;
+                    store.begin_state_operation(&mut operation, header.parent_hash)?;
+                    update_storage(&mut operation, changes, Vec::new(), StateVersion::V1)?;
+                    operation.set_block_data(
+                        header.clone(),
+                        Some(Vec::new()),
+                        None,
+                        justifications,
+                        NewBlockState::Best,
+                    )?;
+                    Ok::<_, StoreError>(store.commit_operation(operation)?)
+                });
             result.unwrap();
-            (encoded_size, calls, io.written.load(Ordering::Relaxed) - written)
+            assert_eq!(scale_calls, 0, "changes::row must not allocate a full SCALE buffer");
+            (values_size, calls, io.written.load(Ordering::Relaxed) - written)
         };
         let (first, changes) = chain.child(&store, &genesis, (b"first", vec![1; 384 * 1024]), &[]);
         let first_size = observed_import(&first, changes, None);

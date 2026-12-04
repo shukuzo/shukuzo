@@ -1188,6 +1188,14 @@ pub(crate) fn value_of<T>(
                 bytes: Cow::Borrowed(value.bytes),
             }));
         }
+        let finalized_merkle = published.published.finalized.is_some_and(|(head, _)| head == block)
+            && !published.published.merkle.elements().is_empty();
+        if merkle.is_none()
+            && finalized_merkle
+            && published.published.merkle.position(entry.bytes()).is_none()
+        {
+            return receive(None);
+        }
         let flat = flat_available(&published.published, block);
         let indexed = flat
             && !published.published.indexes.is_empty()

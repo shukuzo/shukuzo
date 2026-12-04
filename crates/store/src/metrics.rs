@@ -7,8 +7,10 @@
 //! Occupancy is sampled as each gather reads it; a reader derives per-block rates from these and
 //! the block heights.
 
+use core::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 
+use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::prometheus::core::{Collector, Desc};
 use substrate_prometheus_endpoint::prometheus::proto::MetricFamily;
 use substrate_prometheus_endpoint::{
@@ -98,6 +100,74 @@ pub fn histograms(
     label: &str,
 ) -> Result<HistogramVec, PrometheusError> {
     register(HistogramVec::new(options(name, help)?, &[label])?, registry)
+}
+
+const TIMING_DISABLED: u8 = 0;
+const TIMING_EVERY: u8 = 1;
+const TIMING_ONCE_PENDING: u8 = 2;
+const TIMING_ONCE_DONE: u8 = 3;
+
+/// Per-state read timer mode: every read for untrusted/RPC states, one sampled read per block for
+/// trusted block execution, or disabled when no registry is attached.
+pub(crate) struct ReadTiming {
+    histogram: Option<Histogram>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "BlockTrie is Sync and tracks whether a trusted block already sampled one read"
+    )]
+    mode: AtomicU8,
+}
+
+impl ReadTiming {
+    pub(crate) fn new(histogram: Option<Histogram>) -> Self {
+        let mode = match histogram {
+            Some(_) => TIMING_EVERY,
+            None => TIMING_DISABLED,
+        };
+        #[expect(
+            clippy::disallowed_types,
+            reason = "BlockTrie is Sync and tracks whether a trusted block already sampled one read"
+        )]
+        let mode = AtomicU8::new(mode);
+        Self { histogram, mode }
+    }
+
+    /// Switches an enabled timer to record one sampled read for this state rather than every read.
+    pub(crate) fn sample_per_block(&self) {
+        if self.histogram.is_some() {
+            // reason: called once on the single owner before execution reads begin; the mode flag
+            // governs no other memory.
+            self.mode.store(TIMING_ONCE_PENDING, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn start(&self) -> Option<HistogramTimer> {
+        // reason: the mode flag synchronizes no other memory; each trusted block needs at most one
+        // timing sample.
+        match self.mode.load(Ordering::Relaxed) {
+            TIMING_EVERY => self.histogram.as_ref().map(Histogram::start_timer),
+            TIMING_ONCE_PENDING => {
+                // reason: at most one thread wins the single sample per block; no other memory
+                // depends on the transition.
+                if self
+                    .mode
+                    .compare_exchange(
+                        TIMING_ONCE_PENDING,
+                        TIMING_ONCE_DONE,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    self.histogram.as_ref().map(Histogram::start_timer)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The store's operations, timed from before its open's first phase and registered once the open
@@ -453,8 +523,7 @@ impl Collector for Occupancy {
     fn collect(&self) -> Vec<MetricFamily> {
         let Some(store) = self.store.upgrade() else { return Vec::new() };
         // reason: the count is a standalone statistic; no other memory is published through it.
-        self.publications
-            .set(store.core().publications.load(core::sync::atomic::Ordering::Relaxed));
+        self.publications.set(store.core().publications.load(Ordering::Relaxed));
         let (active, frozen, borrowed) = store.overlay().read().statuses();
         // reason: both sides are three-element arrays.
         for (gauge, count) in self.generations.iter().zip([active, frozen, borrowed]) {

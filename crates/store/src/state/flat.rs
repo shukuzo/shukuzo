@@ -91,6 +91,14 @@ impl<'bytes> Row<'bytes> {
         let (&flags, rest) = data.split_first().ok_or("a flat row's flags")?;
         let (block, rest) = rest.split_first_chunk::<4>().ok_or("a flat row's block")?;
         let block = u32::from_le_bytes(*block);
+        if !CHECK && let Some((&0, value_bytes)) = rest.split_first() {
+            let value = if flags & PRESENT != 0 {
+                Some(StorageBytes { hashed: flags & HASHED != 0, bytes: value_bytes })
+            } else {
+                None
+            };
+            return Ok(Self { value, block, ranges: NONE });
+        }
         data = rest;
         let start = data;
         let count = Compact::<u32>::decode(&mut data)?.0;
