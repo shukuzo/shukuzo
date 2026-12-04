@@ -227,7 +227,7 @@ fn workspace_measurement(entries: u32) -> Workspace {
     assert_eq!(rows_live, 0);
     assert!(drained);
     assert_eq!(super::merkle::inventory(&held.store), expected);
-    assert_eq!(held.store.core.published.load().published.drained, 63);
+    assert_eq!(held.store.core.published.load().published.drained(), 63);
     assert_eq!(
         held.store
             .core
@@ -325,7 +325,7 @@ fn measure(held: &Held, cache_bytes: u64) -> Vec<Counts> {
         )
         .unwrap();
         assert_eq!(store.core.published.load().commit, commit + 1);
-        assert!(generation.cleared());
+        assert!(generation.payloads().is_none());
         assert!(payloads.iter().all(|payload| payload.upgrade().is_none()));
         let Poll::Ready(woken) = Pin::new(&mut changed).poll(&mut context) else {
             panic!("a recorded segment did not wake progress");
@@ -348,7 +348,7 @@ fn segment_samples(cache_bytes: u64) -> (Counts, Vec<(u32, Vec<Counts>)>) {
         let samples = measure(&held, cache_bytes);
         let published = held.store.core.published.load();
         assert_eq!(
-            published.published.drained,
+            published.published.drained(),
             (16 + blocks) / SEGMENT_BLOCKS * SEGMENT_BLOCKS - 1
         );
         assert_eq!(held.store.overlay.read().undrained().0, if blocks == 16 { 0 } else { 16 });
@@ -449,7 +449,7 @@ fn close_drains_every_eligible_segment_before_marking_the_head() {
         let mut ends = Vec::new();
         while let Some(closed) = held.store.close().unwrap() {
             if held.store.chain().is_file_range_end(*closed.end()) {
-                assert_eq!(held.store.core.published.load().published.drained, *closed.end());
+                assert_eq!(held.store.core.published.load().published.drained(), *closed.end());
                 ends.push(*closed.end());
             }
         }
@@ -460,7 +460,7 @@ fn close_drains_every_eligible_segment_before_marking_the_head() {
                 .collect::<Vec<_>>()
         );
         assert_eq!(held.store.head(), head);
-        assert_eq!(held.store.core.published.load().published.drained, 255);
+        assert_eq!(held.store.core.published.load().published.drained(), 255);
         assert_eq!(held.store.overlay.read().statuses(), (1, 0, 0));
         assert_eq!(held.store.close().unwrap(), None);
         verify(&held);
@@ -537,18 +537,18 @@ fn changed_spilled_journal_records_no_drain_and_reopens_held() {
         scratch.write_all_at(&last, length - 1).unwrap();
     }
     scratch.write_all_at(&[last[0] ^ 0x5A], length - 1).unwrap();
-    assert_eq!(before.published.drained, 31);
+    assert_eq!(before.published.drained(), 31);
     drop(scratch);
     drop(handles);
     drop(generation);
     drop(before);
     let history = history.reopened();
-    assert_eq!(history.store.core.published.load().published.drained, 31);
+    assert_eq!(history.store.core.published.load().published.drained(), 31);
     history.verify(core::slice::from_ref(&key), &[]);
     {
         let closing = history.store.closing.lock();
         assert!(history.store.drain(&closing, None).unwrap());
     }
-    assert_eq!(history.store.core.published.load().published.drained, 63);
+    assert_eq!(history.store.core.published.load().published.drained(), 63);
     history.verify(core::slice::from_ref(&key), &[]);
 }

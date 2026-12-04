@@ -475,7 +475,7 @@ fn awaiting(
         return Ok(None);
     };
     let Some(closing) =
-        boundary_at(origin, head, published.published.drained, &store_metadata, blocks_per_file)?
+        boundary_at(origin, head, published.published.drained(), &store_metadata, blocks_per_file)?
     else {
         return Ok(None);
     };

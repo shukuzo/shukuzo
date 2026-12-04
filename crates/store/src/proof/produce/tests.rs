@@ -275,7 +275,7 @@ fn a_public_anchor_survives_the_head_becoming_historical() {
         head = append(&chain, &store, &head, Vec::new(), Vec::new());
     }
     assert_eq!(store.core().facts().first_kept, 63);
-    assert!(store.core().facts().drained > floor.number);
+    assert!(store.core().facts().drained() > floor.number);
     assert_eq!(store.pin(&snapshot, 31).unwrap().file(), file);
     assert!(!crate::prune::tests::retirements(&store).contains_key(&(snapshot, 31)));
     assert_eq!(store.value(&head.hash(), key).unwrap(), Some(vec![4; 40]));

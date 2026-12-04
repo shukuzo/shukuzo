@@ -310,12 +310,11 @@ fn replay_entry(
     if fold.member() {
         let base = parent_base(read, state, entry, key)?;
         let (mut merge, _merge_guard) = Merge::entry(
-            core,
             &genesis,
             entry,
             base,
             range,
-            &crate::close::merge::Selection::captured(published, |installed| installed),
+            crate::close::merge::Selection::new(published, |installed| installed),
             budget,
         )?;
         replay(&mut merge, fold, emit, active)
@@ -927,6 +926,12 @@ mod tests {
         let generation = crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
         generation.append(&changes).unwrap();
         let mut published = store.core().facts();
+        // reason: `resume` names the head it finalizes by a zero hash.
+        published.held = crate::state::held::tests::undrained(
+            published.drained(),
+            Some(&(*blocks.end(), H256::zero())),
+            &changes,
+        );
         published.generations = Arc::new(vec![crate::store::LiveGeneration {
             ordinal: 1,
             blocks,
@@ -1138,6 +1143,52 @@ mod tests {
         });
         assert_eq!(actual, transitions(&writes, |suffix| vec![suffix.to_vec()]));
         assert_eq!(reads, [1, 9]);
+    }
+
+    /// The index's member rows come from the captured held scope, through its selected end.
+    #[test]
+    fn index_streaming_reads_a_scoped_held_publication() {
+        let source = entry("First");
+        let Entry::Main(prefix) = &source else { unreachable!("main storage source") };
+        let key = |account: u8| [prefix.bytes(), &[account; 32]].concat();
+        let (_directory, store) = kept(&[key(3)], prefix.bytes());
+        let writes = [(key(5), 1, true), (key(7), 2, true)];
+        let _ = generation(&store, &writes, 1..=2);
+        resume(&store, 2);
+        let (index, schemas) = accounts(&[&source], 2);
+        let published = store.core().published.load_full();
+        let captured = Arc::new(
+            published.history(None, &(1..=1), store.chain().blocks_per_file(), None).unwrap(),
+        );
+        let mut actual = Vec::new();
+        super::rows(
+            store.core(),
+            Some(&captured),
+            store.chain(),
+            &index,
+            None,
+            &schemas,
+            &[],
+            1..=1,
+            0,
+            None,
+            1,
+            None,
+            &mut |rows: Vec<file::Row>, _charge: Charge| {
+                actual.extend(rows.into_iter().map(|row| {
+                    crate::import::Row {
+                        key: row.key().to_vec(),
+                        block: row.block,
+                        value: file::storage(row.payload())
+                            .unwrap()
+                            .map(|_| StorageBytes::inline(Vec::new())),
+                    }
+                }));
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(actual, transitions(&writes[..1], |suffix| vec![suffix.to_vec()]));
     }
 
     /// Index streaming folds a key longer than a file page, and than a reader's default

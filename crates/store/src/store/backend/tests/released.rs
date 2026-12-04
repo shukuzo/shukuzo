@@ -134,9 +134,105 @@ fn finalize(store: &Store, chain: &Signed, headers: &[Header]) {
 
 /// Drains every generation at or below `block`.
 fn drain_through(store: &Store, block: u32) {
-    while store.core.published.load().published.drained < block {
+    while store.core.published.load().published.drained() < block {
         crate::store::tests::drain(store);
     }
+}
+
+/// A point and cursor serve the captured endpoints through drain and refuse the next block.
+#[test]
+fn narrow_history_respects_both_point_endpoints_across_drain() {
+    use shukuzo_core::merkle::Entry;
+
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let wanted = key(0);
+    let mut parent = chain.headers[0].clone();
+    let mut headers = Vec::new();
+    for tag in 1..=4_u8 {
+        parent = child(
+            &store,
+            &parent,
+            vec![(wanted.clone(), Some(vec![tag; 40]))],
+            NewBlockState::Best,
+        );
+        headers.push(parent.clone());
+    }
+    finalize(&store, &chain, &headers);
+    let [first, last, outside, top] = headers.as_slice() else {
+        panic!("the four imported blocks")
+    };
+    let entry = Entry::Main(Entry::of(&wanted).into_owned());
+    let entries = std::collections::BTreeSet::from([entry.clone()]);
+    let head = store.finalized(None).unwrap().unwrap();
+    let history = store
+        .history(
+            &head,
+            &[crate::import::Requested {
+                entries: Some(entries.clone()),
+                blocks: first.number..=last.number,
+            }],
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        history.rows(&entries, outside.number..=outside.number, None),
+        Err(crate::StoreError::MissingHistory { block }) if block == outside.number
+    ));
+    let endpoints = [(first.number, 1), (last.number, 2)];
+    check_history_points(&history, &entry, &wanted, endpoints, outside.number);
+    drain_through(&store, top.number);
+    check_history_points(&history, &entry, &wanted, endpoints, outside.number);
+}
+
+fn check_history_points(
+    history: &crate::import::History,
+    entry: &shukuzo_core::merkle::Entry,
+    key: &[u8],
+    endpoints: [(u32, u8); 2],
+    outside: u32,
+) {
+    use crate::availability::Provenance;
+    use shukuzo_core::memory::Charge;
+
+    let point = |block| {
+        history.point_row(entry, block, key, Provenance::Reported, &mut Charge::default()).0
+    };
+    let scan = |block| -> Result<Vec<crate::file::Row>, crate::StoreError> {
+        let rows = history.point_rows(
+            entry.clone(),
+            block,
+            Vec::from(key),
+            16,
+            1 << 20,
+            Provenance::Reported,
+            Charge::default(),
+        )?;
+        let mut collected = Vec::new();
+        for (batch, _) in rows {
+            collected.extend(batch?);
+        }
+        Ok(collected)
+    };
+    for (block, tag) in endpoints {
+        let row = point(block).unwrap().unwrap();
+        assert_eq!(row.key(), key);
+        assert_eq!(row.write_block(), Some(block));
+        assert_eq!(
+            crate::file::storage(row.payload()).unwrap(),
+            Some(StorageBytes::hashed([tag; 40].as_slice()))
+        );
+        assert_eq!(scan(block).unwrap(), [row]);
+    }
+    assert!(matches!(
+        point(outside),
+        Err(crate::StoreError::MissingHistory { block }) if block == outside
+    ));
+    assert!(matches!(
+        scan(outside),
+        Err(crate::StoreError::MissingHistory { block }) if block == outside
+    ));
 }
 
 /// A writer paused at a point of its retirement, and the readers' classifications since.
@@ -185,8 +281,8 @@ fn pause(store: &Store, point: OverlayEvent, nth: usize) -> Paused {
     Paused { reached, resume, classified }
 }
 
-/// Starts the lookup while the writer is paused at retirement, then resumes the writer before
-/// joining the reader. Its selected index entries remain available through both steps.
+/// The lookup finishes while the writer is paused after publication. The captured payloads
+/// survive the handoff.
 fn read_across_removal<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     state: &'scope BlockTrie<FlatStorage>,
@@ -196,11 +292,12 @@ fn read_across_removal<'scope>(
     let reader = std::thread::Builder::new()
         .spawn_scoped(scope, move || send.send(values(state)).unwrap())
         .unwrap();
-    paused.classified.recv_timeout(ANSWER).unwrap();
+    let classified = paused.classified.recv_timeout(ANSWER);
+    let answer = answered.recv_timeout(ANSWER);
     paused.resume.send(()).unwrap();
-    let answer = answered.recv_timeout(ANSWER).unwrap();
     reader.join().unwrap();
-    answer
+    classified.unwrap();
+    answer.unwrap()
 }
 
 /// The writer relinquishes its finalized payloads at drain; the State and cursor retain the
@@ -240,75 +337,56 @@ fn captured_payloads_outlive_drain_and_drop_with_the_last_reader() {
         released.iter().all(|payload| payload.upgrade().is_none()),
         "the last reader releases its payloads"
     );
-    assert_eq!(store.core.held.len(), 0, "the last reader releases its storage index entries");
 }
 
-/// Dropping the last captured source removes exactly its retired storage-index entries.
+/// Point reads and a partly consumed cursor progress with the drain paused after taking a
+/// payload, and keep the same sources after drain.
 #[test]
-fn last_capture_drop_releases_held_index_entries() {
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test owns the draining writer and the reader it interleaves"
+)]
+fn readers_keep_sources_while_drain_takes_payload() {
     let chain = Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let headers = held(&store, &chain.headers[0]);
     let top = headers.last().unwrap();
     let state = opened(&store, top);
-    let selected = store.core.held.len();
-    assert!(selected > 0);
-    finalize_reimporting(&store, &chain, &headers);
-    drain_through(&store, top.number);
-    assert_eq!(store.core.held.len(), selected, "retirement preserves selected entries");
-    drop(state);
-    assert_eq!(store.core.held.len(), 0, "release removes the retired storage-index entries");
-}
-
-/// Point reads and a partly consumed cursor keep the same sources while the writer is paused
-/// after taking a payload or retiring its index ownership, and after the whole drain completes.
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test owns the draining writer and the reader it interleaves"
-)]
-fn readers_keep_sources_at_each_release_step() {
-    for step in [OverlayEvent::Taken, OverlayEvent::Retired] {
-        let chain = Signed::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), None);
-        let headers = held(&store, &chain.headers[0]);
-        let top = headers.last().unwrap();
-        let state = opened(&store, top);
-        let expected = values(&state);
-        let all =
-            pairs(state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap());
-        let mut cursor =
-            state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap();
-        let mut read = pairs(cursor.by_ref().take(1));
-        finalize(&store, &chain, &headers);
-        // reason: the third block overwrites key 0 that the first wrote.
-        let paused = pause(&store, step, 3);
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(|| drain_through(&store, top.number));
-            paused.reached.recv_timeout(ANSWER).unwrap();
-            // The two pauses cover the writer taking its payload and retiring index ownership.
-            let answer = if step == OverlayEvent::Retired {
-                read_across_removal(scope, &state, &paused)
-            } else {
-                let answer = values(&state);
-                read.extend(pairs(cursor.by_ref()));
-                paused.resume.send(()).unwrap();
-                answer
-            };
-            writer.join().unwrap();
-            assert_eq!(answer, expected, "{step:?}");
+    let expected = values(&state);
+    let all = pairs(state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap());
+    let mut cursor = state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap();
+    let mut read = pairs(cursor.by_ref().take(1));
+    finalize(&store, &chain, &headers);
+    // reason: the third block overwrites key 0 that the first wrote.
+    let paused = pause(&store, OverlayEvent::Taken, 3);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| drain_through(&store, top.number));
+        paused.reached.recv_timeout(ANSWER).unwrap();
+        let (send, answered) = std::sync::mpsc::sync_channel(1);
+        let captured = &state;
+        let reading = &mut cursor;
+        let reader = scope.spawn(move || {
+            let answer = values(captured);
+            let remaining = pairs(reading.by_ref());
+            send.send((answer, remaining)).unwrap();
         });
-        read.extend(pairs(cursor));
-        assert_eq!(read, all, "{step:?}");
-        assert_eq!(values(&state), expected, "{step:?}");
-    }
+        let progress = answered.recv_timeout(ANSWER);
+        paused.resume.send(()).unwrap();
+        reader.join().unwrap();
+        writer.join().unwrap();
+        let (answer, remaining) = progress.unwrap();
+        assert_eq!(answer, expected);
+        read.extend(remaining);
+    });
+    store.core.held.set_points(None);
+    read.extend(pairs(cursor));
+    assert_eq!(read, all);
+    assert_eq!(values(&state), expected);
 }
 
-/// A State on a fork that finality displaces answers as before while the writer retires the
-/// fork's versions from the index, then through the fork's final unpin and the drain of its
-/// shared canonical prefix: point reads, a cursor, versions and transition keys.
+/// A State on a fork reads across displacement, final unpin and the drain of its shared
+/// canonical prefix. It keeps point reads, cursor rows, versions and transition keys.
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -331,8 +409,7 @@ fn displaced_fork_reads_through_unpin_and_drain() {
     let expected = observe(&state, &canonical, &headers);
     assert_eq!(expected.changed, [key(0), key(1), key(3), key(4)]);
     Backend::pin_block(&*store, fork.hash()).unwrap();
-    // Finality displaces the fork while its captured sources retain their index entries.
-    let paused = pause(&store, OverlayEvent::Retired, 1);
+    let paused = pause(&store, OverlayEvent::Displaced, 1);
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| finalize(&store, &chain, &headers));
         paused.reached.recv_timeout(ANSWER).unwrap();
@@ -386,16 +463,9 @@ fn observe(
     Observed { values: values(state), rows, versions: versions(state, headers[0].number), changed }
 }
 
-/// A generation's point and version reads that loaded its root before the drain report stale,
-/// without calling back, once the drain cleared it and removed the entries their lookups would
-/// have found. A finalized State and a cursor opened before the drain answer the newest values,
-/// deletions included, after it.
+/// A finalized State and partly consumed cursor keep values and deletions through drain.
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test owns the generation readers it pauses across the drain"
-)]
-fn generation_readers_report_stale_before_calling_back() {
+fn finalized_state_and_cursor_survive_generation_clear() {
     let chain = Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
@@ -407,63 +477,9 @@ fn generation_readers_report_stale_before_calling_back() {
     );
     finalize(&store, &chain, &headers);
     let state = opened(&store, top);
-    let generation = Arc::clone(
-        &store
-            .core
-            .published
-            .load()
-            .published
-            .generations
-            .iter()
-            .find(|crate::store::LiveGeneration { ordinal: _, blocks: range, generation: _ }| {
-                range.contains(&headers[2].number)
-            })
-            .unwrap()
-            .generation,
-    );
     let mut cursor = state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap();
     let mut read = pairs(cursor.by_ref().take(2));
-    let (loading, loaded) = std::sync::mpsc::channel();
-    let (resume, resumed) = std::sync::mpsc::channel::<()>();
-    let loading = parking_lot::Mutex::new(loading);
-    let resumed = parking_lot::Mutex::new(resumed);
-    store.core.held.set_points(Some(Arc::new(move |at| {
-        if at == OverlayEvent::Loaded {
-            loading.lock().send(()).unwrap();
-            resumed.lock().recv().unwrap();
-        }
-    })));
-    std::thread::scope(|scope| {
-        // reason: the third block overwrote key 0, and the fourth deleted key 2.
-        let point = scope.spawn(|| {
-            let mut called = false;
-            let found = generation
-                .get(None, key(0).as_slice(), top.number, |_, _, _| {
-                    called = true;
-                    Ok(())
-                })
-                .unwrap();
-            (found == crate::generation::Lookup::Cleared, called)
-        });
-        loaded.recv_timeout(ANSWER).unwrap();
-        let scan = scope.spawn(|| {
-            let mut called = false;
-            let found = generation
-                .versions(None, key(2).as_slice(), 0..=top.number, |_, _| {
-                    called = true;
-                    Ok(ControlFlow::Continue(()))
-                })
-                .unwrap();
-            (found.is_none(), called)
-        });
-        loaded.recv_timeout(ANSWER).unwrap();
-        drain_through(&store, top.number);
-        resume.send(()).unwrap();
-        resume.send(()).unwrap();
-        assert_eq!(point.join().unwrap(), (true, false), "a loaded root's point read");
-        assert_eq!(scan.join().unwrap(), (true, false), "a loaded root's version read");
-    });
-    store.core.held.set_points(None);
+    drain_through(&store, top.number);
     assert_eq!(values(&state), expected);
     read.extend(pairs(cursor));
     assert_eq!(read, all);
@@ -748,4 +764,210 @@ fn refuse(store: &Store, block: &Header) {
     };
     assert!(matches!(&error, sp_blockchain::Error::UnknownBlock(cause)
         if *cause == format!("State already discarded for {:?}", block.hash())));
+}
+
+/// A typed index needs the private execution parent and its membership when the public floor
+/// falls on a deletion. A narrow capture keeps those inputs across drain.
+#[test]
+fn pruned_typed_history_holds_only_its_lookup_sources() {
+    use crate::import::Requested;
+    use crate::import::index::tests::{entry, metadata, path};
+    use parity_scale_codec::Encode as _;
+    use scale_info::TypeInfo as _;
+    use shukuzo_core::merkle::Entry;
+    use sp_core::crypto::AccountId32;
+
+    let declared = metadata(false);
+    let chain = typed_lookup_chain(&declared);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let pruning = crate::pruning::Pruning { states: core::num::NonZeroU32::new(4), blocks: None };
+    let store = chain.open_pruned(directory.path(), pruning);
+    let alice = [3_u8; 32];
+    let source = entry("First");
+    let Entry::Main(prefix) = &source else { panic!("main storage source") };
+    let member = [prefix.bytes(), &alice].concat();
+    let index = Entry::Index(path(AccountId32::type_info()));
+
+    let parent = child(
+        &store,
+        &chain.headers[0],
+        vec![(member.clone(), Some(1_u32.encode()))],
+        NewBlockState::Best,
+    );
+    let first = child(&store, &parent, vec![(member.clone(), None)], NewBlockState::Best);
+    finalize(&store, &chain, &[parent.clone(), first.clone()]);
+    drain_through(&store, first.number);
+    store.close_all().unwrap();
+
+    let last =
+        child(&store, &first, vec![(member.clone(), Some(2_u32.encode()))], NewBlockState::Best);
+    let younger = child(&store, &last, vec![(key(2), Some(vec![2; 40]))], NewBlockState::Best);
+    let top = child(&store, &younger, vec![(key(3), Some(vec![3; 40]))], NewBlockState::Best);
+    let mut observed = payloads(&store, &[last.clone(), younger.clone(), top.clone()]);
+    finalize(&store, &chain, &[last.clone(), younger, top.clone()]);
+    let fork = child(&store, &top, vec![(key(4), Some(vec![4; 40]))], NewBlockState::Normal);
+    observed.extend(payloads(&store, core::slice::from_ref(&fork)));
+    let live = || observed.iter().map(|payload| payload.strong_count() != 0).collect::<Vec<_>>();
+    assert_eq!(store.prune().unwrap(), Some(first.number));
+    let head = store.finalized(None).unwrap().unwrap();
+    check_pruned_lookup_parent(&store, &first, &parent, &member);
+
+    let blocks = first.number..=last.number;
+    let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+    let history = store
+        .history(
+            &head,
+            &[Requested {
+                entries: Some(std::collections::BTreeSet::from([index.clone()])),
+                blocks: blocks.clone(),
+            }],
+            Some(&budget),
+        )
+        .unwrap();
+    let posting = (&alice[..], &source, &alice[..]).encode();
+    let verify = || {
+        check_typed_lookup(&history, &store, &index, &declared, &posting, &blocks, &budget);
+    };
+    verify();
+    let retained = budget.limit() - budget.remaining_shared();
+    assert!(retained > 0);
+    Backend::remove_leaf_block(&*store, fork.hash()).unwrap();
+    drain_through(&store, top.number);
+    verify();
+    let after_drain = live();
+    let writer = store.overlay.read().statuses();
+    drop(history);
+    let after_drop = live();
+    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(writer, (0, 0, 0));
+    assert_eq!(after_drop, [false; 4]);
+    assert_eq!(after_drain, [true, false, false, false]);
+}
+
+/// A signed scratch chain with a runtime declaring the typed key index.
+fn typed_lookup_chain(declared: &crate::runtime::Metadata) -> Signed {
+    use parity_scale_codec::Encode as _;
+    use sp_storage::well_known_keys::CODE;
+
+    let code = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        shukuzo_core::scale::decode_all(&declared.original().encode()).unwrap(),
+    );
+    Signed::bootstrapped(vec![(None, vec![(Vec::from(CODE), Some(code))])])
+}
+
+/// The public floor discards the ordinary State and keeps the authenticated replay parent.
+fn check_pruned_lookup_parent(store: &Store, first: &Header, parent: &Header, key: &[u8]) {
+    use parity_scale_codec::Encode as _;
+
+    {
+        let current = store.core().published.load_full();
+        assert_eq!(current.published.first_kept, first.number);
+        assert_eq!(current.published.drained(), first.number);
+    }
+    assert!(!store.have_state_at(parent.hash(), parent.number));
+
+    let replay = store.replay_parent(first).unwrap().unwrap();
+    assert_eq!(*replay.root(), parent.state_root);
+    assert_eq!(replay.storage(key).unwrap(), Some(1_u32.encode()));
+}
+
+/// Reads the execution metadata and membership of the same scoped lookup.
+fn check_typed_lookup(
+    history: &crate::import::History,
+    store: &Store,
+    index: &shukuzo_core::merkle::Entry,
+    declared: &crate::runtime::Metadata,
+    posting: &[u8],
+    blocks: &core::ops::RangeInclusive<u32>,
+    budget: &Arc<shukuzo_core::memory::Budget>,
+) {
+    use crate::import::Occurrence;
+
+    let (first, last) = (*blocks.start(), *blocks.end());
+    // SQL key lookups resolve names starting at the predecessor of their first row.
+    let typed = first - 1..=last;
+    let (runs, _metadata_charge) = history.lookup_metadata(store, typed.clone()).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].blocks, typed);
+    assert_eq!(runs[0].metadata.as_ref().unwrap().identity(), declared.identity());
+    let outside = last + 2;
+    assert!(matches!(
+        history.lookup_metadata(store, outside..=outside),
+        Err(crate::StoreError::MissingHistory { block }) if block == last + 1
+    ));
+    let mut membership = Vec::new();
+    history
+        .stream_index(
+            index,
+            Some(Occurrence::Keys),
+            blocks.clone(),
+            16,
+            Some(budget),
+            None,
+            &mut |rows, _postings_charge| {
+                for row in rows {
+                    assert_eq!(row.key(), posting);
+                    let present = crate::file::storage(row.payload())?.is_some();
+                    membership.push((row.block, present));
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+    assert_eq!(membership, [(first, false), (last, true)]);
+}
+
+/// Only a narrow History's selected payloads survive through its last point cursor.
+#[test]
+fn narrow_history_releases_unselected_payloads_and_writer_capacity() {
+    use crate::availability::Provenance;
+    use shukuzo_core::memory::Charge;
+    use shukuzo_core::merkle::Entry;
+
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let headers = held(&store, &chain.headers[0]);
+    let selected = headers[1].number;
+    let top = headers.last().unwrap();
+    let mut observed = payloads(&store, &headers);
+    finalize(&store, &chain, &headers);
+    let fork = child(&store, top, vec![(key(4), Some(vec![8; 40]))], NewBlockState::Normal);
+    observed.extend(payloads(&store, core::slice::from_ref(&fork)));
+    let live = || observed.iter().map(|payload| payload.strong_count() != 0).collect::<Vec<_>>();
+    let wanted = key(0);
+    let entry = Entry::Main(Entry::of(&wanted).into_owned());
+    let head = store.finalized(None).unwrap().unwrap();
+    let requested = crate::import::Requested {
+        entries: Some(std::collections::BTreeSet::from([entry.clone()])),
+        blocks: selected..=selected,
+    };
+    let history = store.history(&head, &[requested], None).unwrap();
+    let (row, _) =
+        history.point_row(&entry, selected, &wanted, Provenance::Reported, &mut Charge::default());
+    let row = row.unwrap().unwrap();
+    assert_eq!(row.key(), &wanted);
+    assert_eq!(row.write_block(), Some(headers[0].number));
+    let mut cursor = history
+        .point_rows(entry, selected, wanted, 16, 1 << 20, Provenance::Reported, Charge::default())
+        .unwrap();
+
+    Backend::remove_leaf_block(&*store, fork.hash()).unwrap();
+    drain_through(&store, top.number);
+    let after_drain = live();
+    let writer = store.overlay.read().statuses();
+    drop(history);
+    let after_history = live();
+    let (batch, _) = cursor.next().unwrap();
+    assert_eq!(batch.unwrap(), [row]);
+    assert!(cursor.next().is_none());
+    drop(cursor);
+    let after_cursor = live();
+
+    assert_eq!(writer, (0, 0, 0));
+    assert_eq!(after_drain, [true, true, false, false, false]);
+    assert_eq!(after_history, after_drain);
+    assert_eq!(after_cursor, [false; 5]);
 }

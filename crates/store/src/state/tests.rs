@@ -2,7 +2,7 @@ use super::*;
 use parity_scale_codec::Encode as _;
 
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt as _;
 use std::sync::mpsc;
 
@@ -120,10 +120,6 @@ impl NonCanonicalOverlay {
             std::path::PathBuf::new(),
             Arc::new(SharedCache::new(u64::MAX, crate::SeedableRandomState::fixed())),
         )
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.rows.read().len()
     }
 
     pub(crate) fn nodes(&self) -> usize {
@@ -774,317 +770,9 @@ fn held_overlay_cursors_match_sdk_across_finality() {
     assert_eq!(store.state().unwrap().merkle().unwrap().root(), *finalizing.root());
 }
 
-/// Rows order by key, block number and their changes' allocation, consistently with
-/// equality and through borrowed bounds: sibling forks at one number keep a row each, and a
-/// bound at that number finds both.
+/// Each bounded map walk returns the newest writes, including tombstones.
 #[test]
-fn rows_order_sibling_forks_by_their_changes() {
-    let blocks = [journal_changes(7, 1), journal_changes(7, 2), journal_changes(8, 1)];
-    let versions = || {
-        blocks.iter().flat_map(|changes| {
-            crate::generation::storage_indices(changes)
-                .map(move |index| IndexedVersion::new(changes, index))
-        })
-    };
-    for (at, left) in versions().enumerate() {
-        for (other, right) in versions().enumerate() {
-            assert_eq!(left.cmp(&right), right.cmp(&left).reverse());
-            assert_eq!(left == right, at == other);
-            assert_eq!(left == right, left.cmp(&right).is_eq());
-        }
-    }
-    let rows = versions().collect::<BTreeSet<_>>();
-    assert_eq!(rows.len(), 3);
-    let key = crate::generation::KeyRef::Storage { child: None, key: &[0x42; 36] };
-    let start = Position { key, at: (7, 0) };
-    let end = Position { key, at: (7, usize::MAX) };
-    let found = rows_of(&rows, Bound::Included(&start), Bound::Included(&end))
-        .map(|row| row.position().1.0)
-        .collect::<Vec<_>>();
-    assert_eq!(found, [7, 7]);
-}
-
-/// The index as it was before rows carried their key's extent: each row its changes and item,
-/// ordered through the decoded key. The differential test below holds the index to it.
-struct Reference(Arc<Changes>, u32);
-
-impl Reference {
-    fn position(&self) -> (crate::generation::KeyRef<'_>, (u32, usize)) {
-        (crate::generation::key(&self.0, self.1), (self.0.number(), Arc::as_ptr(&self.0) as usize))
-    }
-}
-
-impl PartialEq for Reference {
-    fn eq(&self, other: &Self) -> bool {
-        self.position() == other.position()
-    }
-}
-impl Eq for Reference {}
-impl PartialOrd for Reference {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Reference {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.position().cmp(&other.position())
-    }
-}
-
-type Found = (u32, usize, u32);
-
-fn found((changes, index): (Arc<Changes>, u32)) -> Found {
-    (changes.number(), Arc::as_ptr(&changes) as usize, index)
-}
-
-fn reference_found(row: &Reference) -> Found {
-    found((Arc::clone(&row.0), row.1))
-}
-
-/// The previous index's newest version of `key` at or below `at` among `held`'s blocks.
-fn reference_version(
-    rows: &BTreeSet<Reference>,
-    held: &[BlockOverlay],
-    child: Option<&[u8]>,
-    key: &[u8],
-    at: u32,
-) -> Option<Found> {
-    let key = crate::generation::KeyRef::Storage { child, key };
-    let first = held[0].number();
-    rows.iter()
-        .rev()
-        .find(|row| {
-            let (written, (number, slot)) = row.position();
-            written == key && number <= at && number >= first && held_visible(held, number, slot)
-        })
-        .map(reference_found)
-}
-
-/// The previous index's oldest version of `key` within `blocks` among `held`'s blocks.
-fn reference_version_from(
-    rows: &BTreeSet<Reference>,
-    held: &[BlockOverlay],
-    child: Option<&[u8]>,
-    key: &[u8],
-    blocks: RangeInclusive<u32>,
-) -> Option<Found> {
-    let key = crate::generation::KeyRef::Storage { child, key };
-    let (first, last) = (held[0].number(), held[held.len() - 1].number());
-    rows.iter()
-        .find(|row| {
-            let (written, (number, slot)) = row.position();
-            written == key
-                && blocks.contains(&number)
-                && (first..=last).contains(&number)
-                && held_visible(held, number, slot)
-        })
-        .map(reference_found)
-}
-
-/// The previous index's least key of `child` from `from` among every held row, with its
-/// newest version `held` wrote at or below `at`, else its first version.
-fn reference_next(
-    rows: &BTreeSet<Reference>,
-    held: &[BlockOverlay],
-    child: Option<&[u8]>,
-    from: Bound<&[u8]>,
-    at: u32,
-) -> Option<(Found, bool)> {
-    let least = rows.iter().find_map(|row| match row.position().0 {
-        crate::generation::KeyRef::Storage { child: written, key }
-            if written == child
-                && match from {
-                    Bound::Included(from) => key >= from,
-                    Bound::Excluded(from) => key > from,
-                    Bound::Unbounded => true,
-                } =>
-        {
-            Some(crate::generation::KeyRef::Storage { child: written, key })
-        }
-        crate::generation::KeyRef::Storage { child: _, key: _ }
-        | crate::generation::KeyRef::Merkle(_) => None,
-    })?;
-    let versions = rows.iter().filter(|row| row.position().0 == least).collect::<Vec<_>>();
-    let newest = versions.iter().rev().find(|row| {
-        let (_, (number, slot)) = row.position();
-        number <= at && held_visible(held, number, slot)
-    });
-    Some(match newest {
-        Some(row) => (reference_found(row), true),
-        None => (reference_found(versions[0]), false),
-    })
-}
-
-fn handle(blocks: &[(Option<BlockOverlay>, Option<usize>, bool)], at: usize) -> &BlockOverlay {
-    blocks[at].0.as_ref().unwrap()
-}
-
-/// Random imports with forks, retirements, releases, dropped handles and every held read:
-/// the index answers each read as the previous index over the same rows did.
-#[test]
-fn held_reads_equal_the_previous_index() {
-    let rows = Arc::new(NonCanonicalOverlay::unbounded());
-    let mut reference = BTreeSet::new();
-    let mut seed = 0x2545_F491_u32;
-    let mut random = move |bound: u32| {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        seed % bound
-    };
-    let namespaces = [b":child_storage:default:a".to_vec(), b":child_storage:default:b".to_vec()];
-    // Short keys, keys extending another, keys past a one-byte compact length, the empty key.
-    let key = |byte: u32| match byte % 4 {
-        0 => vec![0x50, byte as u8],
-        1 => vec![0x50, byte as u8 - 1, 7],
-        2 => [vec![0x50; 70], vec![byte as u8]].concat(),
-        _ if byte == 3 => Vec::new(),
-        _ => vec![0x50, byte as u8],
-    };
-    // Each block: its handle until dropped, its parent's position, and whether it is still
-    // indexed.
-    let mut blocks: Vec<(Option<BlockOverlay>, Option<usize>, bool)> = Vec::new();
-    let mut checked = 0;
-    for step in 0..400_u32 {
-        let live = (0..blocks.len()).filter(|at| blocks[*at].2).collect::<Vec<_>>();
-        let parent = if !live.is_empty() && random(8) != 0 {
-            Some(live[random(live.len() as u32) as usize])
-        } else {
-            None
-        };
-        let number = match parent {
-            Some(parent) => handle(&blocks, parent).number() + 1,
-            None => 1,
-        };
-        let mut main = BTreeMap::new();
-        for _ in 0..random(12) {
-            let _ = main.insert(
-                key(random(24)),
-                if random(4) != 0 { Some(vec![step as u8]) } else { None },
-            );
-        }
-        let mut children = Vec::new();
-        for namespace in &namespaces {
-            if random(3) == 0 {
-                let mut written = BTreeMap::new();
-                for _ in 0..random(6) {
-                    let _ = written.insert(
-                        key(random(24)),
-                        if random(4) != 0 { Some(vec![step as u8]) } else { None },
-                    );
-                }
-                children.push((namespace.clone(), written.into_iter().collect()));
-            }
-        }
-        let merkle = match random(2) {
-            0 => {
-                vec![(
-                    Key::Short(vec![0x50, step as u8].as_slice().into()),
-                    Some(StorageBytes::inline(vec![1])),
-                )]
-            }
-            _ => Vec::new(),
-        };
-        let changes = Arc::new(
-            Changes::new(number, StateVersion::V1, main.into_iter().collect(), children, merkle)
-                .unwrap(),
-        );
-        for index in crate::generation::storage_indices(&changes) {
-            let _ = reference.insert(Reference(Arc::clone(&changes), index));
-        }
-        let overlay =
-            BlockOverlay::new(Arc::clone(&rows), changes, crate::changes::Journal::default())
-                .unwrap();
-        blocks.push((Some(overlay), parent, true));
-        if random(5) == 0 {
-            let live = (0..blocks.len()).filter(|at| blocks[*at].2).collect::<Vec<_>>();
-            let at = live[random(live.len() as u32) as usize];
-            let changes = handle(&blocks, at).payload().unwrap();
-            reference.retain(|row| !Arc::ptr_eq(&row.0, &changes));
-            let parent = Some(at);
-            match random(3) {
-                0 => handle(&blocks, at).retire(),
-                1 => handle(&blocks, at).release(),
-                // A block no writer retired goes with its last handle, as one whose commit
-                // never installed: only a leaf, so no chain holds it.
-                _ if blocks.iter().all(|block| block.1 != parent) => blocks[at].0 = None,
-                _ => handle(&blocks, at).retire(),
-            }
-            blocks[at].2 = false;
-        }
-        // A chain from a root to a random block, as a reader holds it.
-        let kept = (0..blocks.len()).filter(|at| blocks[*at].0.is_some()).collect::<Vec<_>>();
-        if kept.is_empty() {
-            continue;
-        }
-        let mut chain = vec![kept[random(kept.len() as u32) as usize]];
-        while let Some(parent) = blocks[*chain.last().unwrap()].1 {
-            chain.push(parent);
-        }
-        chain.reverse();
-        let start = random(chain.len() as u32) as usize;
-        let held = chain[start..].iter().map(|at| handle(&blocks, *at).clone()).collect::<Vec<_>>();
-        let last = held[held.len() - 1].number();
-        assert_eq!(rows.len(), reference.len());
-        for _ in 0..8 {
-            let namespace = match random(3) {
-                2 => None,
-                at => Some(namespaces[at as usize].as_slice()),
-            };
-            let wanted = key(random(26));
-            let at = random(last + 2);
-            assert_eq!(
-                held_version(&held, namespace, &wanted, at).map(found),
-                reference_version(&reference, &held, namespace, &wanted, at),
-                "held_version {namespace:?} {wanted:?} at {at}"
-            );
-            let from = random(last + 2);
-            let to = from + random(4);
-            assert_eq!(
-                held_version_from(&held, namespace, &wanted, from..=to).map(found),
-                reference_version_from(&reference, &held, namespace, &wanted, from..=to),
-                "held_version_from {namespace:?} {wanted:?} {from}..={to}"
-            );
-            let bound = match random(3) {
-                0 => Bound::Included(wanted.as_slice()),
-                1 => Bound::Excluded(wanted.as_slice()),
-                _ => Bound::Unbounded,
-            };
-            assert_eq!(
-                held_next(&held, namespace, &bound, at, |_| true)
-                    .map(|next| (found(next.version), next.visible)),
-                reference_next(&reference, &held, namespace, bound, at),
-                "held_next {namespace:?} {bound:?} at {at}"
-            );
-            checked += 1;
-        }
-    }
-    assert!(checked > 3000, "{checked} reads");
-}
-
-fn journal_changes(number: u32, value_bytes: usize) -> Arc<Changes> {
-    Arc::new(
-        Changes::new(
-            number,
-            StateVersion::V1,
-            vec![(vec![0x42; 36], Some(vec![number as u8; value_bytes]))],
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap(),
-    )
-}
-
-fn payloads(held: &[BlockOverlay]) -> Vec<Arc<Changes>> {
-    held.iter().map(|block| block.payload().unwrap()).collect()
-}
-
-/// A merge over a held chain's blocks hands out, from any start and up to any end, each key
-/// one of them wrote once, with its newest version, deletions included, as a map that
-/// applies the blocks in order holds them.
-#[test]
-fn held_merge_takes_each_written_key_once_newest_first() {
-    let rows = Arc::new(NonCanonicalOverlay::unbounded());
+fn held_walk_takes_each_written_key_once_newest_first() {
     let mut seed = 0x9E37_79B9_u32;
     let mut random = move || {
         seed ^= seed << 13;
@@ -1092,7 +780,7 @@ fn held_merge_takes_each_written_key_once_newest_first() {
         seed ^= seed << 5;
         seed
     };
-    let mut chain = Vec::new();
+    let mut branch = Branch::drained(Arc::new(block::Key { number: 0, hash: [0; 32] }));
     let mut applied = BTreeMap::new();
     for number in 1..=40_u32 {
         let mut main = BTreeMap::new();
@@ -1110,16 +798,8 @@ fn held_merge_takes_each_written_key_once_newest_first() {
             Vec::new(),
         )
         .unwrap();
-        chain.push(
-            BlockOverlay::new(
-                Arc::clone(&rows),
-                Arc::new(changes),
-                crate::changes::Journal::default(),
-            )
-            .unwrap(),
-        );
+        branch = branch.child(&H256::zero(), &Arc::new(changes));
     }
-    let payloads = payloads(&chain);
     let keys = applied.keys().cloned().collect::<Vec<_>>();
     let bounds = [Bound::Unbounded]
         .into_iter()
@@ -1133,10 +813,20 @@ fn held_merge_takes_each_written_key_once_newest_first() {
         for to in &bounds {
             let from = from.as_ref().map(Vec::as_slice);
             let to = to.as_ref().map(Vec::as_slice);
-            let mut merge = HeldMerge::seeded(&payloads, None, &from);
+            let mut cursor = branch.cursor(Trie::Main, &from);
             let mut merged = Vec::new();
-            while let Some(ReadRow { key, value }) = merge.next(&payloads, &to) {
-                merged.push((key, value.map(|value| value.bytes)));
+            while let Some((key, place)) = cursor.write() {
+                let covered = match to {
+                    Bound::Included(bound) => key <= bound,
+                    Bound::Excluded(bound) => key < bound,
+                    Bound::Unbounded => true,
+                };
+                if !covered {
+                    break;
+                }
+                let value = crate::generation::value(branch.changes(place), place.item());
+                merged.push((key.to_vec(), value.map(|value| value.bytes.to_vec())));
+                cursor.advance();
             }
             let expected = if inverted(&from, &to) {
                 Vec::new()
@@ -1151,276 +841,59 @@ fn held_merge_takes_each_written_key_once_newest_first() {
     }
 }
 
-/// A merge reads every captured payload after the writer releases an older block.
+/// The branch resolves original value bytes and shares a key across overwrites. Dropping
+/// owners releases exactly the payloads they held.
 #[test]
-fn held_merge_keeps_captured_rows_after_release() {
-    let rows = Arc::new(NonCanonicalOverlay::unbounded());
-    let chain = (1..=3_u8)
-        .map(|number| {
-            let main = vec![
-                (vec![0x50, 1], Some(vec![number])),
-                (vec![0x50, number + 1], Some(vec![number])),
-            ];
-            let changes =
-                Changes::new(u32::from(number), StateVersion::V1, main, Vec::new(), Vec::new())
-                    .unwrap();
-            BlockOverlay::new(
-                Arc::clone(&rows),
-                Arc::new(changes),
-                crate::changes::Journal::default(),
-            )
-            .unwrap()
-        })
-        .collect::<Vec<_>>();
-    let source = Lineage::new(chain.into_boxed_slice());
-    let mut merge = HeldMerge::seeded(&source.payloads, None, &Bound::Unbounded);
-    source.blocks[0].release();
-    let mut merged = Vec::new();
-    while let Some(ReadRow { key, value }) = merge.next(&source.payloads, &Bound::Unbounded) {
-        merged.push((key, value.map(|value| value.bytes)));
-    }
-    assert_eq!(
-        merged,
-        [
-            (vec![0x50, 1], Some(vec![3])),
-            (vec![0x50, 2], Some(vec![1])),
-            (vec![0x50, 3], Some(vec![2])),
-            (vec![0x50, 4], Some(vec![3]))
-        ]
-    );
-}
-
-/// A held cursor selects from its own chain's blocks: it answers, newest version first,
-/// while the store's held index is write-locked and holds many other blocks' keys.
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test owns the reader thread that seeks while the index is write-locked."
-)]
-fn held_cursor_takes_no_index_guard() {
-    let rows = Arc::new(NonCanonicalOverlay::unbounded());
-    let _foreign = (1..=64_u32)
-        .map(|number| {
-            let main = (0..256_u16)
-                .map(|key| ([&[0x41][..], &key.to_be_bytes()].concat(), Some(vec![1])))
-                .collect();
-            BlockOverlay::new(
-                Arc::clone(&rows),
-                Arc::new(
-                    Changes::new(number, StateVersion::V1, main, Vec::new(), Vec::new()).unwrap(),
-                ),
-                crate::changes::Journal::default(),
-            )
-            .unwrap()
-        })
-        .collect::<Vec<_>>();
-    let chain = Arc::new(vec![
-        BlockOverlay::new(
-            Arc::clone(&rows),
-            journal_changes(65, 8),
-            crate::changes::Journal::default(),
-        )
-        .unwrap(),
-        BlockOverlay::new(
-            Arc::clone(&rows),
-            journal_changes(66, 8),
-            crate::changes::Journal::default(),
-        )
-        .unwrap(),
-    ]);
-    let payloads = payloads(&chain);
-    let guard = rows.rows.write();
-    let (send, receive) = mpsc::sync_channel(1);
-    std::thread::scope(|scope| {
-        let _ = scope.spawn(|| {
-            let run = HeldMerge::seeded(&payloads, None, &Bound::Unbounded)
-                .next(&payloads, &Bound::Unbounded)
-                .map(|step| (step.value.unwrap().bytes[0], step.key));
-            send.send(run).unwrap();
-        });
-        let found = receive.recv_timeout(Duration::from_secs(30));
-        drop(guard);
-        assert_eq!(found.unwrap(), Some((66, vec![0x42; 36])));
-    });
-}
-
-/// A generation's version scan visits only its own blocks' versions of a key, though another
-/// generation's blocks wrote the same key into the same held index, and stops at a break.
-#[test]
-fn generation_versions_stay_within_their_blocks() {
-    let rows = Arc::new(NonCanonicalOverlay::unbounded());
-    let older = crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
-    let newer = crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
-    let held = |numbers: RangeInclusive<u32>| {
-        numbers
-            .map(|number| {
-                BlockOverlay::new(
-                    Arc::clone(&rows),
-                    journal_changes(number, 8),
-                    crate::changes::Journal::default(),
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>()
-    };
-    older.install(&older.prepare(&held(1..=4)));
-    newer.install(&newer.prepare(&held(5..=8)));
-    let key = [0x42; 36].as_slice();
-    let mut visited = Vec::new();
-    let _ = newer
-        .versions(None, key, 0..=u32::MAX, |number, _| {
-            visited.push(number);
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
-    assert_eq!(visited, [5, 6, 7, 8]);
-    let mut first = Vec::new();
-    let _ = older
-        .versions(None, key, 2..=u32::MAX, |number, _| {
-            first.push(number);
-            Ok(ControlFlow::Break(()))
-        })
-        .unwrap();
-    assert_eq!(first, [2]);
-}
-
-#[test]
-fn held_versions_own_only_their_changes_and_index() {
-    let mut observations = Vec::new();
+fn held_writes_share_payload_values_and_map_keys() {
+    let key = [0x42; 36];
     for keep in [false, true] {
         for value_bytes in [64, 4096] {
-            let rows = Arc::new(NonCanonicalOverlay::unbounded());
-            let mut roots: Vec<BlockOverlay> = Vec::new();
-            let mut shared = true;
-            let mut weak = Vec::new();
+            let mut branch = Branch::drained(Arc::new(block::Key { number: 0, hash: [0; 32] }));
+            let mut payloads = Vec::new();
             for number in 1..=128 {
-                let changes = journal_changes(number, value_bytes);
-                weak.push(Arc::downgrade(&changes));
-                let row = changes.main().row(0).0.as_ptr();
-                let value = changes.main().row(0).1.unwrap().as_ptr();
-                let next = BlockOverlay::new(
-                    Arc::clone(&rows),
-                    changes.clone(),
-                    crate::changes::Journal::default(),
-                )
-                .unwrap();
-                let index = next.0.rows.rows.read();
-                let (stored, position) =
-                    index.iter().find(|key| Arc::ptr_eq(&key.changes, &changes)).unwrap().found();
-                shared &= Arc::ptr_eq(&stored, &changes)
-                    && matches!(crate::generation::key(&stored, position),
-                        crate::generation::KeyRef::Storage { child: _, key } if key.as_ptr() == row)
-                    && crate::generation::value(&stored, position)
-                        .is_some_and(|stored| stored.bytes.as_ptr() == value);
-                drop((index, stored, changes));
-                if !keep {
-                    roots.clear();
-                }
-                roots.push(next);
-                if [8, 32, 128].contains(&number) {
-                    let count = if keep { number as usize } else { 1 };
-                    let live = weak.iter().filter(|changes| changes.strong_count() > 0).count();
-                    observations.push((
-                        keep,
-                        value_bytes,
+                let changes = Arc::new(
+                    Changes::new(
                         number,
-                        count,
-                        live,
-                        roots.last().unwrap().0.rows.rows.read().len(),
-                        shared,
-                    ));
+                        StateVersion::V1,
+                        vec![(key.to_vec(), Some(vec![number as u8; value_bytes]))],
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                    .unwrap(),
+                );
+                payloads.push(Arc::downgrade(&changes));
+                if !keep {
+                    let base = block::Key { number: number - 1, hash: [0; 32] };
+                    branch = Branch::drained(Arc::new(base));
+                }
+                let next = branch.child(&H256::zero(), &changes);
+                let place = next.get(Trie::Main, &key).unwrap();
+                assert_eq!(place.number(), number);
+                assert!(Arc::ptr_eq(next.changes(place), &changes));
+                let found = crate::generation::value(next.changes(place), place.item()).unwrap();
+                let value = changes.main().row(0).1.unwrap();
+                assert!(core::ptr::eq(found.bytes, value));
+                let current = next.cursor(Trie::Main, &Bound::Unbounded);
+                let (held, _) = current.write().unwrap();
+                assert_eq!(held, key);
+                let previous = branch.cursor(Trie::Main, &Bound::Unbounded);
+                if let Some((earlier, _)) = previous.write() {
+                    assert!(core::ptr::eq(earlier, held));
+                }
+                branch = next;
+                drop(changes);
+                if [8, 32, 128].contains(&number) {
+                    let expected = if keep { number as usize } else { 1 };
+                    assert_eq!(
+                        payloads.iter().filter(|payload| payload.strong_count() != 0).count(),
+                        expected,
+                    );
                 }
             }
-            drop(roots);
-            let live = weak.iter().filter(|changes| changes.strong_count() > 0).count();
-            observations.push((keep, value_bytes, 0, 0, live, 0, shared));
+            drop(branch);
+            assert!(payloads.iter().all(|payload| payload.strong_count() == 0));
         }
     }
-    for (keep, value_bytes, blocks, versions, live, rows, shared) in &observations {
-        eprintln!(
-            "journal keep={keep} value_bytes={value_bytes} blocks={blocks} expected_versions={versions} live_changes={live} observed_versions={rows} expected_shared=true observed_shared={shared}"
-        );
-    }
-    assert!(
-        observations.iter().all(|(_, _, blocks, versions, live, rows, shared)| versions == live
-            && (*blocks == 0 || versions == rows)
-            && *shared)
-    );
-}
-
-#[test]
-fn held_searches_read_the_newest_captured_version_first() {
-    let mut observations = Vec::new();
-    let mut ranges = Vec::new();
-    for blocks in [8, 32, 128] {
-        let rows = Arc::new(NonCanonicalOverlay::unbounded());
-        let mut roots: Vec<BlockOverlay> = Vec::new();
-        for number in 1..=2 * blocks {
-            let root = BlockOverlay::new(
-                Arc::clone(&rows),
-                journal_changes(number, 64),
-                crate::changes::Journal::default(),
-            )
-            .unwrap();
-            roots.push(root);
-        }
-        let foreign = journal_changes(blocks, 64);
-        let (mut main, children, merkle) = foreign.parts();
-        main[0].1 = Some(vec![0xFE; 64]);
-        let foreign =
-            Arc::new(Changes::new(blocks, foreign.version(), main, children, merkle).unwrap());
-        let _sibling =
-            BlockOverlay::new(Arc::clone(&rows), foreign, crate::changes::Journal::default())
-                .unwrap();
-        let child = ChildInfo::new_default(b"absent");
-        for at in [1, blocks / 2, blocks] {
-            let held = Arc::new(roots[..at as usize].to_vec());
-            for child in [None, Some(&child)] {
-                for byte in [0x41, 0x42, 0x43] {
-                    let point =
-                        held_version(&held, child.map(ChildInfo::storage_key), &[byte; 36], at)
-                            .map(|(changes, index)| {
-                                (
-                                    changes.number(),
-                                    crate::generation::value(&changes, index)
-                                        .unwrap()
-                                        .bytes
-                                        .to_vec(),
-                                )
-                            });
-                    let expected = if child.is_none() && byte == 0x42 {
-                        Some((at, vec![at as u8; 64]))
-                    } else {
-                        None
-                    };
-                    observations.push((blocks, at, child.is_some(), byte, expected, point));
-                }
-            }
-            let payloads = payloads(&held);
-            let mut merge = HeldMerge::seeded(&payloads, None, &Bound::Unbounded);
-            let step = merge.next(&payloads, &Bound::Unbounded).unwrap();
-            let number = u32::from(step.value.unwrap().bytes[0]);
-            let end = merge.next(&payloads, &Bound::Unbounded).is_none();
-            ranges.push((blocks, at, number, end));
-        }
-    }
-    for (blocks, at, child, byte, expected, point) in &observations {
-        eprintln!(
-            "held-search blocks={blocks} written_blocks={} captured={at} child={child} key_byte={byte} expected={expected:?} observed={point:?}",
-            2 * blocks
-        );
-    }
-    eprintln!(
-        "held-range (blocks,captured,observed_version,observed_end)={ranges:?}; expected_version=captured expected_end=true"
-    );
-    assert!(
-        ranges.iter().all(|(_, at, number, end)| at == number && *end),
-        "all ranges: {ranges:?}"
-    );
-    assert!(
-        observations.iter().all(|(_, _, _, _, expected, point)| expected == point),
-        "all point observations: {observations:?}"
-    );
 }
 
 #[test]
@@ -2045,10 +1518,4 @@ fn unfinalized_merge_matches_ext() {
         compare(&state, reference, &children, &keys);
     }
     let _ = store.state().unwrap().above(&[&blocks[3]]).unwrap_err();
-}
-
-impl BlockOverlay {
-    pub(crate) fn reached(&self, point: OverlayEvent) {
-        reach(&self.0.rows, point);
-    }
 }

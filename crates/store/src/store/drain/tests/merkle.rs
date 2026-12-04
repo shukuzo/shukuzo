@@ -79,7 +79,7 @@ fn drain_repositions_equal_bytes_from_different_depths() {
         let closing = history.store.closing.lock();
         assert!(history.store.drain(&closing, None).unwrap());
     }
-    assert_eq!(history.store.core.published.load().published.drained, 63);
+    assert_eq!(history.store.core.published.load().published.drained(), 63);
     assert_eq!(inventory(&history.store), expected);
     history.verify(&[old.clone(), new.clone()], &[]);
     drop(blocks);

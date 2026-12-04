@@ -452,9 +452,9 @@ fn finish(
         body_source.prepare_bodies()?;
     }
     let first_point = crate::store::metadata_row(metadata, crate::store::FIRST)?;
-    // The public window can exclude the state just before its first block.
+    // The physical catalogue can still answer the execution state below the public window.
     let lookup_raw = if published.published.first_kept != 0 && !indices.is_empty() {
-        Some(Arc::clone(published))
+        Some(Arc::new(published.lookup_history(*blocks.end(), budget)?))
     } else {
         None
     };
@@ -982,6 +982,7 @@ impl History {
     }
 
     /// Runtime declarations resolved from the same captured publication as lookup source rows.
+    /// The execution state of each block must lie at or before the captured end.
     pub fn lookup_metadata(
         &self,
         store: &Store,
@@ -989,6 +990,9 @@ impl History {
     ) -> Result<(Vec<LookupMetadata>, shukuzo_core::memory::Charge), StoreError> {
         if !Arc::ptr_eq(&self.core, store.core()) {
             return Err(StoreError::InvalidSource);
+        }
+        if blocks.end().saturating_sub(1) > *self.blocks.end() {
+            return Err(StoreError::MissingHistory { block: self.blocks.end().saturating_add(1) });
         }
         let published = self.lookup_raw.as_ref().unwrap_or(&self.sources);
         let (runs, _temporary) =
@@ -1460,6 +1464,7 @@ impl History {
     ) -> Result<(), StoreError> {
         availability::requested(blocks, self.head.header().number)?;
         let outside = *blocks.start() < *self.blocks.start()
+            || *blocks.end() > *self.blocks.end()
             || (!self.all && self.entries.binary_search(entry).is_err());
         if outside {
             return Err(StoreError::MissingHistory { block: *blocks.start() });

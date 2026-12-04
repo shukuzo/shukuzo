@@ -2,8 +2,8 @@
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
-    pub generation_probes: usize,
-    pub generation_answers: usize,
+    pub held_probes: usize,
+    pub held_answers: usize,
     /// Direct segment positions used, also included in `changes_answers`.
     pub positioned: usize,
     pub changes_answers: usize,
@@ -175,7 +175,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
         store.close_all().unwrap();
-        assert!(store.core().published.load().published.drained > headers[2].number);
+        assert!(store.core().published.load().published.drained() > headers[2].number);
         (directory, store, headers, states)
     }
 
@@ -204,7 +204,7 @@ pub(crate) mod tests {
             }
         });
         assert_eq!(counts.snapshot_answers, 32);
-        assert_eq!(counts.generation_probes, 0);
+        assert_eq!(counts.held_probes, 0);
         assert_eq!(counts.flat_probes, 0);
         assert_eq!(counts.range_probes, 0);
         assert_eq!(counts.file_candidates, 0);

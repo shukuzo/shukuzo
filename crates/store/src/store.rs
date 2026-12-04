@@ -54,6 +54,7 @@ use crate::import::index::identity::Interpretation;
 use crate::metrics::Metrics;
 use crate::nodes::SharedCache;
 use crate::pruning::Pruning;
+use crate::state::held::{Branch, HeldBlocks};
 use crate::state::{BlockTrie, CHILDREN, FlatStorage, STATE};
 use crate::unfinalized::{
     Finality, FinalityDisposition, Imported, Materialized, Tree, Unfinalized,
@@ -381,7 +382,9 @@ pub(crate) struct Published {
     pub authorities: Arc<AuthoritySet>,
     pub finalized: Option<(u32, H256)>,
     pub merkle: MerkleValues,
-    pub drained: u32,
+    /// The held blocks over the last drained block: the finalized blocks that have not drained and
+    /// every block with state that the tree answers.
+    pub held: HeldBlocks,
     pub revision: u64,
     /// The [`APPENDED`] count of this commit: the proofs this publication's reads select.
     pub appended: u32,
@@ -454,7 +457,7 @@ impl Published {
             authorities: Arc::new(chain.authority_set().with_hasher(hasher)),
             finalized: None,
             merkle: MerkleValues::new(Vec::new())?,
-            drained: 0,
+            held: HeldBlocks::new(&crate::block::Key { number: 0, hash: chain.genesis_hash().0 }),
             revision,
             appended,
             catalogue: Catalogue::new_sync(),
@@ -469,6 +472,21 @@ impl Published {
             requested_first: None,
             first_kept: 0,
         })
+    }
+
+    /// The number of the last drained block.
+    pub(crate) fn drained(&self) -> u32 {
+        self.held.base().number
+    }
+
+    /// The held part of the finalized state after `block`, which is empty once it has drained.
+    pub(crate) fn branch_at(&self, block: u32) -> &Arc<Branch> {
+        match self.finalized {
+            Some((number, hash)) if block > self.drained() => {
+                self.held.ancestor(&crate::block::Key { number, hash: hash.0 }, block)
+            }
+            Some(_) | None => self.held.drained(),
+        }
     }
 
     /// Refuses `block`, the block a client's read serves, below [`Self::first_kept`].
@@ -573,6 +591,8 @@ pub(crate) enum HeadCode {
 pub(crate) struct Committed {
     pub published: Published,
     pub sources: IndexedRanges,
+    /// A history capture's canonical roots through its last selected block, above the drained base.
+    pub held_roots: Option<Box<[Arc<Branch>]>>,
     pub read: Arc<ReadTransaction>,
     /// The tables block reads open from `read`, each opened by the first read that needs it.
     pub blocks: OnceLock<Arc<ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>>>,
@@ -650,6 +670,7 @@ impl Committed {
         Self {
             published,
             sources,
+            held_roots: None,
             read,
             blocks: OnceLock::new(),
             bodies: OnceLock::new(),
@@ -699,21 +720,53 @@ impl Committed {
         facts.nodes = crate::nodes::file::NodeRanges::new_sync();
         facts.catalogue = self.published.catalogue.history(entries, blocks);
         charge.grow(facts.catalogue.slice_bytes()?)?;
-        let kept = self.sources.partition_point(|(_, range, _)| range.start() <= blocks.end());
-        let mut sources = Vec::new();
-        charge.reserve(&mut sources, kept)?;
-        sources.extend(self.sources.iter().take(kept).cloned());
-        // reason: the publication captures one lineage for each generation. Share its generation
-        // list whenever every lineage is kept.
-        if kept < facts.generations.len() {
-            let mut generations = Vec::new();
-            charge.reserve(&mut generations, kept)?;
-            generations.extend(facts.generations.iter().take(kept).cloned());
-            facts.generations = Arc::new(generations);
-        }
         let first_range = *blocks.start() / blocks_per_file * blocks_per_file;
         facts.indexes = self.published.indexes.select(first_range..=*blocks.end(), None);
         charge.grow(facts.indexes.slice_bytes()?)?;
+        self.history_scope(facts, *blocks.end(), charge)
+    }
+
+    /// The physical replay inputs for a typed lookup, with the same upper bound as its history.
+    pub(crate) fn lookup_history(
+        &self,
+        through: u32,
+        budget: Option<&Arc<shukuzo_core::memory::Budget>>,
+    ) -> Result<Self, StoreError> {
+        self.history_scope(self.published.clone(), through, import::charge(budget, 0)?)
+    }
+
+    /// Holds the canonical roots and generation sources a history read can name.
+    fn history_scope(
+        &self,
+        mut facts: Published,
+        through: u32,
+        mut charge: shukuzo_core::memory::Charge,
+    ) -> Result<Self, StoreError> {
+        let roots = self.history_roots(through, &mut charge)?;
+        facts.held = self.published.held.only_base();
+        let kept = self.sources.partition_point(|(_, range, _)| *range.start() <= through);
+        let mut sources = Vec::new();
+        charge.reserve(&mut sources, kept)?;
+        sources.extend(self.sources.iter().take(kept).cloned());
+        let clips_last = match sources.last_mut() {
+            Some((_, range, lineage)) if through < *range.end() => {
+                *lineage = lineage.through(through, &mut charge)?;
+                *range = *range.start()..=through;
+                true
+            }
+            Some(_) | None => false,
+        };
+        // reason: the publication captures one lineage for each generation. Share the list
+        // whenever the capture needs every generation through its end.
+        if clips_last || kept < facts.generations.len() {
+            let mut generations = Vec::new();
+            charge.reserve(&mut generations, kept)?;
+            generations.extend(facts.generations.iter().take(kept).cloned());
+            if let Some(last) = generations.last_mut() {
+                last.blocks = *last.blocks.start()..=(*last.blocks.end()).min(through);
+            }
+            facts.generations = Arc::new(generations);
+        }
         charge.grow(
             size_of::<Self>() + size_of::<shukuzo_core::memory::Charge>() + 2 * size_of::<usize>(),
         )?;
@@ -726,10 +779,61 @@ impl Committed {
             &self.db,
             &self.publications,
         );
-        if budget.is_some() {
+        captured.held_roots = Some(roots);
+        if charge.budget().is_some() {
             captured.source_charge = Some(Box::new(charge));
         }
         Ok(captured)
+    }
+
+    /// The finalized held roots a scoped history can name, in block order.
+    fn history_roots(
+        &self,
+        through: u32,
+        charge: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Box<[Arc<Branch>]>, StoreError> {
+        let drained = self.published.drained();
+        let mut roots = Vec::new();
+        let through = match self.published.finalized {
+            Some((head, _)) => through.min(head),
+            None => drained,
+        };
+        if through > drained {
+            // reason: the finalized path through the requested end is held before it drains.
+            let _ = self.published.branch_at(through);
+            let count =
+                usize::try_from(through - drained).expect("the held block count fits usize");
+            charge.reserve(&mut roots, count)?;
+            for block in drained + 1..=through {
+                roots.push(Arc::clone(self.published.branch_at(block)));
+            }
+        }
+        Ok(roots.into_boxed_slice())
+    }
+
+    /// The held part of a finalized block within this publication's read scope.
+    pub(crate) fn branch_at(&self, block: u32) -> &Arc<Branch> {
+        let Some(roots) = &self.held_roots else { return self.published.branch_at(block) };
+        let drained = self.published.drained();
+        if block <= drained {
+            return self.published.held.drained();
+        }
+        let index = usize::try_from(block - drained - 1).expect("a held block offset fits usize");
+        roots.get(index).expect("the requested block lies in the captured history")
+    }
+
+    /// The last held part a reader can name in this publication.
+    pub(crate) fn held_tip(&self) -> &Arc<Branch> {
+        if let Some(roots) = &self.held_roots {
+            return match roots.last() {
+                Some(root) => root,
+                None => self.published.held.drained(),
+            };
+        }
+        match self.published.finalized {
+            Some((head, _)) => self.published.branch_at(head),
+            None => self.published.held.drained(),
+        }
     }
 
     pub(crate) fn lineage(
@@ -1475,6 +1579,25 @@ impl Core {
 
     pub(crate) fn install(&self, committed: Committed) {
         self.published.store(Arc::new(committed));
+    }
+
+    /// Installs the current publication with `held` in the place of its held blocks. The caller
+    /// holds writing, or recovers the store before any other owner of it exists.
+    pub(crate) fn install_held(&self, held: HeldBlocks) -> Result<(), StoreError> {
+        let commit = self.identifier()?;
+        let current = self.published.load_full();
+        let mut published = current.published.clone();
+        published.held = held;
+        self.install(Committed::with_sources(
+            published,
+            current.sources.clone(),
+            Arc::clone(&current.read),
+            &current.code,
+            commit,
+            &self.db,
+            &self.publications,
+        ));
+        Ok(())
     }
 
     /// `published` with an execution's own pending records, which only that execution reads:
@@ -2764,6 +2887,13 @@ struct StateTables<'tables, 'write> {
     metadata: &'tables mut Table<'write, u8, u32>,
 }
 
+/// What the finalized blocks that have not drained add to a recovered publication.
+struct Undrained {
+    overlay: GenerationQueue,
+    merkle: MerkleValues,
+    held: HeldBlocks,
+}
+
 /// The publication recovery settled on, with the read snapshot and tables it read it from.
 struct Reopened {
     published: Published,
@@ -3533,10 +3663,10 @@ impl Store {
         published.authorities = authorities;
         published.finalized = finalized;
         published.merkle = merkle;
-        published.drained = drained;
         self.core.restore_facts(&mut published, &read)?;
-        let (derived_overlay, derived_merkle) =
-            self.derived(&published, ordinal, &block_rows, &change_rows)?;
+        let Undrained { overlay: derived_overlay, merkle: derived_merkle, held } =
+            self.derived(&published, drained, ordinal, &block_rows, &change_rows)?;
+        published.held = held;
         if let Some((number, hash)) = finalized {
             let Some(finality::Row { header, proof: _, encoded: _ }) = finality::header(
                 self,
@@ -3755,7 +3885,7 @@ impl Store {
             self.write_imported(&write, &mut update, rows, import, floor, body.as_ref())?;
         // reason: write_state verifies exactly one header and keeps its merkle values.
         next.merkle = proven.first().0.clone();
-        next.drained = finalized.header().number;
+        next.held = HeldBlocks::new(&crate::block::Key { number, hash: hash.0 });
         next.view = Arc::new(view::View::new(&self.core.state)?);
         next.generations = Arc::default();
         // reason: the state database already holds the imported state, so the block's BABE
@@ -4277,6 +4407,14 @@ impl Store {
         let (overlay, replacement) = self.overlay.read().prepare(&held)?;
         next.generations = Arc::new(overlay.generations.iter().cloned().collect());
         next.merkle = merkle;
+        for Finalizing { held: block, body: _, blob, finalized: _ } in blocks.blocks() {
+            if blob.is_some() {
+                next.held = block.committed(&next.held);
+            }
+        }
+        if let Some(block) = update.extending_state() {
+            next.held = block.committed(&next.held);
+        }
         let recorder = match step {
             Step::Archive | Step::HardFork => Recorder::Store,
             Step::Client => Recorder::Client,
@@ -4556,14 +4694,20 @@ impl Store {
         (head, tree.subscribe_best_heads())
     }
 
-    /// Installs a committed tree and publication together, while the caller holds writing.
-    fn install_tree(&self, update: crate::unfinalized::TreeUpdate, committed: Committed) {
+    /// Installs a committed tree and publication together, while the caller holds writing. The
+    /// publication holds no block that the tree's update did not keep.
+    fn install_tree(&self, update: crate::unfinalized::TreeUpdate, mut committed: Committed) {
         let mut tree = self.tree.write();
         let before = tree
             .best_head_sender()
             .filter(|sender| sender.receiver_count() != 0)
             .map(|_| self.best_in(&tree, &self.core.published.load()));
         let left = tree.apply(update);
+        for block in &left {
+            if tree.get(&block.hash).is_none() {
+                committed.published.held = committed.published.held.without(&block.key());
+            }
+        }
         let after = before.map(|_| self.best_in(&tree, &committed));
         self.core.install(committed);
         if let Some(after) = after
@@ -4574,7 +4718,11 @@ impl Store {
             let _ = sender.send(after).unwrap_or(0);
         }
         drop(tree);
-        crate::unfinalized::retire(left);
+        #[cfg(test)]
+        if left.iter().any(|block| block.state.is_some()) {
+            crate::state::reach(&self.core.held, crate::state::OverlayEvent::Displaced);
+        }
+        drop(left);
         if let Some(head) = self.core.published.load().published.authorities.head() {
             self.holding.passed(head.header().number);
         }
@@ -4733,18 +4881,20 @@ impl Store {
     fn derived(
         &self,
         published: &Published,
+        drained: u32,
         ordinal: u32,
         blocks: &ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
         changes: &ReadOnlyTable<crate::block::Key, Option<&'static [u8]>>,
-    ) -> Result<(GenerationQueue, MerkleValues), StoreError> {
+    ) -> Result<Undrained, StoreError> {
         let mut overlay = GenerationQueue::new(
             Arc::clone(self.progress.committed()),
             self.chain().blocks_per_file(),
         );
         overlay.next = ordinal;
-        let drained = published.drained;
         let mut merkle = published.merkle.clone();
-        let Some((finalized, _)) = published.finalized else { return Ok((overlay, merkle)) };
+        let Some((finalized, head)) = published.finalized else {
+            return Ok(Undrained { overlay, merkle, held: published.held.clone() });
+        };
         let rows = changes
             .range((
                 Bound::Excluded(crate::block::Key { number: drained, hash: [u8::MAX; HASH_LEN] }),
@@ -4752,12 +4902,20 @@ impl Store {
             ))?
             .map(|row| self.changed_row(blocks, published, finalized, row));
         let mut rows = rows.filter_map(Result::transpose);
-        let Some(first) = rows.next().transpose()? else { return Ok((overlay, merkle)) };
+        let Some(first) = rows.next().transpose()? else {
+            if drained != finalized {
+                return Err(StoreError::RecordMismatch);
+            }
+            let held = HeldBlocks::new(&crate::block::Key { number: drained, hash: head.0 });
+            return Ok(Undrained { overlay, merkle, held });
+        };
         let parent = first.0.parent_hash;
+        let mut held = HeldBlocks::new(&crate::block::Key { number: drained, hash: parent.0 });
         let mut state = {
             let mut base = published.clone();
             base.finalized = Some((drained, parent));
             base.generations = Arc::default();
+            base.held = held.clone();
             // reason: the base reads the drained state the recovered publication's facts
             // describe, so it derives none of them again.
             let base = self.core.executing(base)?;
@@ -4783,14 +4941,15 @@ impl Store {
             let number = header.number;
             let block = Materialized::reloaded(&state, header, &row_changes)
                 .map_err(|error| unsupported::refusal(number, error))?;
-            state = state.above(&[&block])?;
+            held = block.committed(&held);
+            state = state.held_above(&[&block], &held)?;
             let next = merkle.apply(block.changes.merkle_delta(), |key, _| key.len() * 2)?;
             let _ = overlay.admitted(1)?;
             let (next_overlay, replacement) = overlay.prepare(&[block.overlay])?;
             overlay.install(next_overlay, replacement);
             merkle = next;
         }
-        Ok((overlay, merkle))
+        Ok(Undrained { overlay, merkle, held })
     }
 
     /// The header and changes of one row of the changes table that the drain has not applied, or

@@ -1145,7 +1145,7 @@ fn drain_publications_are_atomic() {
     let reference = shukuzo_test_utils::directory::scratch();
     let store = prepare(reference.path());
     assert_eq!(store.overlay.read().frozen_generations().count(), GENERATIONS as usize);
-    let mut prefixes = vec![(store.core.published.load().published.drained, project(&store))];
+    let mut prefixes = vec![(store.core.published.load().published.drained(), project(&store))];
     for remaining in (0..GENERATIONS).rev() {
         let crate::store::LiveGeneration { ordinal: _, blocks, generation: _ } =
             store.overlay.read().frozen().unwrap();
@@ -1155,7 +1155,7 @@ fn drain_publications_are_atomic() {
             assert!(store.drain(&closing, None).unwrap());
         }
         assert_eq!(store.core.published.load().commit, commit + 1);
-        assert_eq!(store.core.published.load().published.drained, *blocks.end());
+        assert_eq!(store.core.published.load().published.drained(), *blocks.end());
         assert_eq!(store.overlay.read().undrained().0, remaining as usize);
         prefixes.push((*blocks.end(), project(&store)));
     }
@@ -1194,7 +1194,7 @@ fn drain_publications_are_atomic() {
             let recovered = open_gap(chain.chain(), restored.path());
             history_prefix(&chain, &headers, &recovered, headers.last().unwrap().number, false);
             let at = segment.load(Ordering::SeqCst);
-            let drained = recovered.core.published.load().published.drained;
+            let drained = recovered.core.published.load().published.drained();
             let actual = (drained, project(&recovered));
             assert!(
                 actual == prefixes[at] || actual == prefixes[at + 1],
@@ -1230,7 +1230,7 @@ fn drain_publications_are_atomic() {
         restore(restored.path(), &completed);
         let recovered = open_gap(chain.chain(), restored.path());
         history_prefix(&chain, &headers, &recovered, headers.last().unwrap().number, false);
-        let drained = recovered.core.published.load().published.drained;
+        let drained = recovered.core.published.load().published.drained();
         assert_eq!(
             (drained, project(&recovered)),
             prefixes[at + 1],

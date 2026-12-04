@@ -1,6 +1,6 @@
 pub(crate) mod latest;
 
-use core::ops::{Bound, ControlFlow, RangeInclusive};
+use core::ops::{Bound, ControlFlow};
 use core::{fmt, mem};
 use std::sync::Arc;
 
@@ -13,8 +13,8 @@ use crate::StoreError;
 pub(crate) use crate::availability::Provenance;
 use crate::file::raw::StorageRow;
 use crate::file::{self, Kind, Storage};
-use crate::generation::KeyRef;
 use crate::import::cursor::FileReads;
+use crate::state::held::{Branch, Cursor, Place, Trie};
 use crate::store::{Committed, Core, Published};
 
 pub(crate) const NATIVE_TUPLE_LENGTH_BYTES: usize = 2 * 5;
@@ -84,9 +84,9 @@ pub struct Rows<'borrow, R: StorageRow> {
     ended: bool,
     reads: Reads,
     seen: Option<&'borrow mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send + 'borrow)>,
-    /// The publication of the State whose read this cursor serves; otherwise each batch reads
-    /// the current publication under the files lock.
-    publication: Option<Arc<crate::state::kept::Publication>>,
+    /// The publication this cursor reads for its whole life and the held part it reads over the
+    /// block's files; otherwise each batch reads the block through the current publication.
+    layers: Option<(Arc<crate::state::kept::Publication>, Arc<Branch>)>,
     /// A test's signal that the first read captured its tables.
     captured: [Option<std::sync::mpsc::SyncSender<()>>; capture_signals()],
     /// The sources the last batch merged, each at its saved head, which the next batch resumes
@@ -141,9 +141,6 @@ type FlatHead = Either<
         redb::AccessGuard<'static, crate::state::flat::Row<'static>>,
     ),
 >;
-
-/// A captured transition a held source stands at: its changes and the item within them.
-type HeldHead = Option<(Arc<crate::changes::Changes>, u32)>;
 
 /// The key a flat head holds, past its child trie's name where it is a child's.
 fn flat_key(row: &FlatHead) -> &[u8] {
@@ -202,14 +199,12 @@ pub(crate) struct Flat {
     head: Option<(FlatHead, u32, usize)>,
 }
 
-/// Captured transitions walked in key order. Payloads are read only when their key wins.
+/// The held part's writes walked in key order. A value is read only when its key wins.
 struct Held {
-    source: Arc<crate::state::Lineage>,
-    from: Bound<Vec<u8>>,
-    /// The least key at or after the cursor with a version this source serves.
-    head: HeldHead,
-    /// The last head, after whose key the walk resumes.
-    after: HeldHead,
+    branch: Arc<Branch>,
+    cursor: Cursor,
+    /// Whether the cursor stands at a key this source serves.
+    stands: bool,
     capacity: usize,
 }
 
@@ -285,7 +280,7 @@ impl<R: StorageRow> Rows<'static, R> {
             ended: false,
             reads: Vec::new(),
             seen: None,
-            publication: None,
+            layers: None,
             captured: [const { None }; capture_signals()],
             merge: None,
             hold,
@@ -295,11 +290,22 @@ impl<R: StorageRow> Rows<'static, R> {
 }
 
 impl<R: StorageRow> Rows<'_, R> {
+    /// Reads the block's finalized state through `publication` alone.
     pub(crate) fn with_publication(
-        mut self,
+        self,
         publication: Arc<crate::state::kept::Publication>,
     ) -> Self {
-        self.publication = Some(publication);
+        let branch = Arc::clone(publication.layers(self.block).branch);
+        self.with_layers(publication, branch)
+    }
+
+    /// Reads `branch` over the block's files through `publication` alone.
+    pub(crate) fn with_layers(
+        mut self,
+        publication: Arc<crate::state::kept::Publication>,
+        branch: Arc<Branch>,
+    ) -> Self {
+        self.layers = Some((publication, branch));
         self
     }
 
@@ -411,8 +417,8 @@ impl<R: StorageRow> Rows<'_, R> {
     /// that escapes its call loads the current publication for each batch, which its lease keeps
     /// serving its block.
     fn tables(&self) -> Result<Arc<Committed>, StoreError> {
-        Ok(match &self.publication {
-            Some(publication) => arc_swap::Guard::into_inner(publication.at(self.block)?),
+        Ok(match &self.layers {
+            Some((publication, _)) => arc_swap::Guard::into_inner(publication.at(self.block)?),
             None => self.core.published.load_full(),
         })
     }
@@ -474,6 +480,7 @@ impl<R: StorageRow> Rows<'_, R> {
         let frame = Frame {
             provenance: self.provenance,
             published,
+            branch: held_part(self.layers.as_ref(), published, self.block),
             entry: &self.entry,
             block: self.block,
             prefix: self.prefix.as_slice(),
@@ -502,7 +509,7 @@ impl<R: StorageRow> Rows<'_, R> {
         // the publication anyway, while a cursor that escapes its call (SQL) holds no
         // publication between batches, as a read transaction lives exactly as long as its
         // publication. An ended source stays: a run it handed reads its value through it.
-        if matches!(result, Ok(Some(_))) && self.publication.is_some() {
+        if matches!(result, Ok(Some(_))) && self.layers.is_some() {
             self.merge = Some(Box::new(Merge {
                 tables,
                 boundary,
@@ -512,6 +519,19 @@ impl<R: StorageRow> Rows<'_, R> {
             }));
         }
         result
+    }
+}
+
+/// The held part a batch reads: its cursor's own, or the block's in `published`, the publication
+/// the batch loaded.
+fn held_part<'read>(
+    layers: Option<&'read (Arc<crate::state::kept::Publication>, Arc<Branch>)>,
+    published: &'read Committed,
+    block: u32,
+) -> &'read Arc<Branch> {
+    match layers {
+        Some((_, branch)) => branch,
+        None => published.branch_at(block),
     }
 }
 
@@ -529,6 +549,8 @@ fn carried(resumed: Option<&mut Merge>) -> (usize, Vec<u8>) {
 struct Frame<'frame> {
     provenance: Provenance,
     published: &'frame Committed,
+    /// The held part of the state read.
+    branch: &'frame Arc<Branch>,
     /// The entry read.
     entry: &'frame Entry,
     /// The block read at.
@@ -767,7 +789,7 @@ pub(crate) fn batch<T, Counted: Default + PartialEq>(
 
 /// Opens the sources a batch merges above the frame's boundary the first time it reads: the
 /// entry's flat rows where they are a source, its changes files and snapshot, and the
-/// generations and key indexes of the unapplied ranges.
+/// held part and the key indexes of the unapplied ranges.
 fn open_sources<'frame>(
     frame: &Frame<'frame>,
     inputs: &mut Vec<Input<'static>>,
@@ -791,7 +813,7 @@ fn open_sources<'frame>(
         });
     }
     open_files(frame, inputs, snapshot, from_bytes, seen, reserve)?;
-    open_held(frame, inputs, from_bytes, reserve)?;
+    open_held(frame, inputs, reserve)?;
     open_indexed(frame, inputs, from_bytes, reserve)
 }
 
@@ -881,32 +903,31 @@ fn open_files<'frame>(
     )
 }
 
-/// Opens the captured generations of the unapplied ranges as sources.
+/// Opens the held part as a source, unless it wrote nothing in the entry's trie.
 fn open_held(
     frame: &Frame<'_>,
     inputs: &mut Vec<Input<'static>>,
-    from_bytes: usize,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    let (block, from) = (frame.block, frame.from);
-    let (published, boundary, active) = (frame.published, frame.boundary, frame.active);
-    for (_, range, source) in &published.sources {
-        crate::import::require_active(active)?;
-        if *range.start() > block || boundary.is_some_and(|at| *range.end() <= at) {
-            continue;
-        }
-        reserve(3 * size_of::<Input<'static>>() + from_bytes)?;
-        inputs.push(Input {
-            source: Source::Held(Held {
-                source: Arc::clone(source),
-                from: from.clone(),
-                head: None,
-                after: None,
-                capacity: 0,
-            }),
-            ended: false,
-        });
+    let (child, _) = storage(frame.entry, &[]);
+    let trie = Trie::of(child);
+    if !frame.branch.wrote(trie) {
+        return Ok(());
     }
+    reserve(3 * size_of::<Input<'static>>() + Cursor::BYTES)?;
+    let from = match frame.from {
+        Bound::Unbounded => Bound::Included(frame.prefix),
+        bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound.as_ref().map(Vec::as_slice),
+    };
+    inputs.push(Input {
+        source: Source::Held(Held {
+            branch: Arc::clone(frame.branch),
+            cursor: frame.branch.cursor(trie, &from),
+            stands: false,
+            capacity: 0,
+        }),
+        ended: false,
+    });
     Ok(())
 }
 
@@ -1182,10 +1203,6 @@ fn files<'published>(
     Ok(())
 }
 
-fn generation(range: &RangeInclusive<u32>, block: u32, boundary: Option<u32>) -> bool {
-    *range.start() <= block && boundary.is_none_or(|at| *range.end() > at)
-}
-
 impl Keys<'_> {
     /// A Keys source over `region` of `pin`'s file, found with the reads `opening`, its walk
     /// starting at `from` and serving the versions from block `lower`.
@@ -1357,7 +1374,7 @@ impl Flat {
                 break None;
             }
             // reason: a value-only row orders at the applied block, below every later indexed or
-            // generation write or deletion; only a block projection reads its write.
+            // held write or deletion; only a block projection reads its write.
             let written = match provenance {
                 Provenance::Reported => value.block,
                 Provenance::Applied => applied,
@@ -1401,58 +1418,47 @@ impl Flat {
 }
 
 impl Held {
-    /// Steps to the next key that a version this source serves names.
+    /// Steps to the first key from the cursor on whose newest write this source serves.
     fn advance(&mut self, frame: &Frame<'_>) -> Result<(), StoreError> {
-        let (entry, block) = (frame.entry, frame.block);
-        let (prefix, to) = (frame.prefix, frame.to);
-        let (child, _) = storage(entry, &[]);
-        self.head = loop {
+        self.stands = loop {
             crate::import::require_active(frame.active)?;
-            let lower = match &self.after {
-                Some((changes, item)) => Bound::Excluded(held_key(changes, *item)),
-                None => match &self.from {
-                    Bound::Unbounded => Bound::Included(prefix),
-                    bound @ (Bound::Included(_) | Bound::Excluded(_)) => {
-                        bound.as_ref().map(Vec::as_slice)
-                    }
-                },
-            };
-            let Some(crate::state::HeldNext { version: (changes, item), visible }) = self
-                .source
-                .next_key(child, &lower, block, |key: &[u8]| !past_bounds(key, prefix, &to))
-            else {
-                break None;
-            };
-            let key = held_key(&changes, item);
-            let served = visible
-                && frame.boundary.is_none_or(|at| changes.number() > at)
-                && !matches!(entry, Entry::Main(wanted) if *wanted != Entry::of(key));
-            if served {
-                break Some((changes, item));
+            let Some((key, place)) = self.cursor.write() else { break false };
+            if past_bounds(key, frame.prefix, &frame.to) {
+                break false;
             }
-            self.after = Some((changes, item));
+            if frame.boundary.is_none_or(|at| place.number() > at)
+                && !matches!(frame.entry, Entry::Main(wanted) if *wanted != Entry::of(key))
+            {
+                break true;
+            }
+            self.cursor.advance();
         };
-        if self.head.is_some() {
+        if self.stands {
             examined();
         }
         Ok(())
     }
 
+    /// The key this source stands at and its newest write.
+    fn served(&self) -> Option<(&[u8], Place)> {
+        if self.stands { self.cursor.write() } else { None }
+    }
+
     fn head(&self) -> Option<(&[u8], u32)> {
-        self.head.as_ref().map(|(changes, item)| (held_key(changes, *item), changes.number()))
+        self.served().map(|(key, place)| (key, place.number()))
     }
 
     fn length<R: StorageRow>(&self) -> Option<usize> {
-        self.head.as_ref().map(|(changes, item)| {
-            held_key(changes, *item).len()
-                + R::payload_bytes(crate::generation::value(changes, *item))
-        })
+        let (key, place) = self.served()?;
+        let value = crate::generation::value(self.branch.changes(place), place.item());
+        Some(key.len() + R::payload_bytes(value))
     }
 
-    /// Drops the head, which lost the merge; the walk resumes after its key.
+    /// Leaves the key this source stands at, which lost the merge.
     fn release(&mut self) {
-        if let Some(head) = self.head.take() {
-            self.after = Some(head);
+        if self.stands {
+            self.stands = false;
+            self.cursor.advance();
         }
     }
 
@@ -1461,18 +1467,19 @@ impl Held {
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<R, StoreError> {
         // reason: the merge takes only a source that has a head.
-        let (changes, item) = self.head.take().expect("a merge source holds a row");
-        let key = held_key(&changes, item);
-        let value = crate::generation::value(&changes, item);
+        let (key, place) = self.served().expect("a merge source holds a row");
+        let value = crate::generation::value(self.branch.changes(place), place.item());
         let required = key
             .len()
             .checked_mul(3)
             .and_then(|bytes| bytes.checked_add(R::payload_bytes(value)))
             .ok_or(StoreError::SizeOverflow)?;
-        grow(&mut self.capacity, required, reserve)?;
+        let mut capacity = self.capacity;
+        grow(&mut capacity, required, reserve)?;
         valued();
-        let row = R::storage(key, changes.number(), value, required)?;
-        self.after = Some((changes, item));
+        let row = R::storage(key, place.number(), value, required)?;
+        self.capacity = capacity;
+        self.release();
         Ok(row)
     }
 }
@@ -1723,20 +1730,6 @@ fn bound_key(bound: &Bound<Vec<u8>>) -> Option<&[u8]> {
     match bound {
         Bound::Included(key) | Bound::Excluded(key) => Some(key),
         Bound::Unbounded => None,
-    }
-}
-
-fn envelope<'point>(entry: &'point Entry, key: &'point [u8]) -> KeyRef<'point> {
-    let (child, key) = storage(entry, key);
-    KeyRef::Storage { child, key }
-}
-
-/// The key of a generation's storage row.
-fn held_key(changes: &crate::changes::Changes, item: u32) -> &[u8] {
-    match crate::generation::key(changes, item) {
-        KeyRef::Storage { child: _, key } => key,
-        // reason: the held index's storage walk yields storage rows only.
-        KeyRef::Merkle(_) => unreachable!("a generation's storage row"),
     }
 }
 
@@ -2506,7 +2499,7 @@ fn flat_row(
 /// Whether the flat rows are the source of an entry's values at `block`: the flat state is
 /// available there and no inventory proves the entry empty after the applied block. The point
 /// read and the scan choose their source by this one rule, so they give one answer for each key
-/// at each block; above the applied block the open ranges' key indexes and the generations hold
+/// at each block; above the applied block the open ranges' key indexes and the held blocks hold
 /// the later versions, and a snapshot below it never replaces the rows, which may hold changes
 /// no catalogued file does.
 fn flat_source(published: &Published, block: u32, absent: Option<u32>) -> bool {
@@ -2535,17 +2528,16 @@ pub(crate) fn exact_in(
         let facts = &published.published;
         let absent = proof.at(facts, entry, block);
         let point = EntryKey { entry, key };
-        if let Some(row) = crate::state::kept::generation_write(
-            &published,
-            block,
-            &storage(entry, key),
-            absent,
-            |written, value| flat_row(key, written, value.as_ref(), admit),
-        )? {
-            return Ok(Some(row));
+        let (child, _) = storage(entry, key);
+        let branch = published.branch_at(block);
+        if let Some(place) = branch.get(Trie::of(child), key)
+            && absent.is_none_or(|at| place.number() > at)
+        {
+            let value = crate::generation::value(branch.changes(place), place.item());
+            return flat_row(key, place.number(), value.as_ref(), admit).map(Some);
         }
         if crate::state::kept::flat_available(facts, block)
-            && absent.is_some_and(|at| at > facts.drained)
+            && absent.is_some_and(|at| at > facts.drained())
         {
             return Ok(None);
         }
@@ -2922,6 +2914,7 @@ pub(crate) fn read(
     let from = after.map_or(Bound::Unbounded, |key| Bound::Excluded(Vec::from(key)));
     let core = Arc::clone(publication.core());
     let block = hold.block();
+    let branch = Arc::clone(publication.layers(block).branch);
     let mut rows = Rows {
         core,
         chain: *chain,
@@ -2939,7 +2932,7 @@ pub(crate) fn read(
         ended: false,
         reads: Vec::new(),
         seen: Some(seen),
-        publication: Some(publication),
+        layers: Some((publication, branch)),
         captured: [const { None }; capture_signals()],
         merge: None,
         hold,
@@ -3140,6 +3133,7 @@ pub(crate) mod tests {
         let frame = Frame {
             provenance: Provenance::Applied,
             published: &published,
+            branch: published.published.held.drained(),
             entry: &entry,
             block: 105,
             prefix: &prefix,
@@ -3184,20 +3178,21 @@ pub(crate) mod tests {
         let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (1, [1; 32])).unwrap();
         write.commit().unwrap();
         let generation = crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
-        generation
-            .append(&[Arc::new(
-                crate::changes::Changes::new(
-                    1,
-                    sp_storage::StateVersion::V1,
-                    vec![(keys[1].clone(), Some(vec![9])), (keys[3].clone(), Some(large))],
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .unwrap(),
-            )])
-            .unwrap();
+        let changes = [Arc::new(
+            crate::changes::Changes::new(
+                1,
+                sp_storage::StateVersion::V1,
+                vec![(keys[1].clone(), Some(vec![9])), (keys[3].clone(), Some(large))],
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap(),
+        )];
+        generation.append(&changes).unwrap();
         let mut published = store.core().facts();
         published.finalized = Some((1, H256([1; 32])));
+        published.held =
+            crate::state::held::tests::undrained(0, published.finalized.as_ref(), &changes);
         published.generations =
             Arc::new(vec![crate::store::LiveGeneration { ordinal: 0, blocks: 1..=1, generation }]);
         store.core().install(store.core().opened(published).unwrap());
@@ -3310,7 +3305,7 @@ pub(crate) mod tests {
                 .unwrap();
         let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
         let mut published = store.core().facts();
-        published.drained = 2;
+        published.held = crate::state::held::tests::over(2);
         published
             .insert(
                 store.core(),
@@ -4726,7 +4721,7 @@ pub(crate) mod tests {
         store.commit_flushed(write, store.core().facts()).unwrap();
         crate::store::tests::overlay(&store, merkle);
         let mut published = store.core().facts();
-        published.drained = 1;
+        published.held = crate::state::held::tests::over(1);
         store.core().install(store.core().opened(published).unwrap());
         let mut admit = shukuzo_core::memory::Charge::default();
         let mut seen = |_| Ok(());
@@ -4862,7 +4857,7 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
-        published.drained = drained;
+        published.held = crate::state::held::tests::over(drained);
         commit_files(&store, store.core().db.begin_write().unwrap(), published);
         assert_eq!(store.core().published.load().published.view.applied, 1);
         let mut admit = shukuzo_core::memory::Charge::default();
@@ -5014,7 +5009,7 @@ pub(crate) mod tests {
         agree(head);
         agree(head - 1);
         let _ = store.close().unwrap();
-        assert!(store.core().published.load().published.drained > head - 1);
+        assert!(store.core().published.load().published.drained() > head - 1);
         agree(head - 1);
         // reason: a store cut during native synchronization reopens with an entry whose snapshot
         // is below the applied block and whose later changes the flat rows alone hold.
@@ -5076,7 +5071,7 @@ pub(crate) mod tests {
             let empty = crate::File::import(&mut &[][..]).unwrap();
             let mut published = store.core().facts();
             published.finalized = Some((1, H256([1; 32])));
-            published.drained = 1;
+            published.held = crate::state::held::tests::over(1);
             for number in 0..unrelated {
                 let mut other = [0_u8; 32];
                 other[..4].copy_from_slice(&number.to_be_bytes());

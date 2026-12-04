@@ -600,7 +600,7 @@ fn closing_counts_no_written_file_back() {
 fn closed_code_read_moves_its_value_once() {
     let (_directory, store, codes) = alternating_from_with_blocks_per_file(0, &[8], 36, None, 32);
     assert!(
-        store.core().published.load().published.drained > 1,
+        store.core().published.load().published.drained() > 1,
         "block 1 is read from its range's files"
     );
     crate::file::raw::tests::reads::MOVED.set(0);
@@ -803,7 +803,7 @@ fn native_code_history_is_kept_code_history() {
         "one segment holds each of the open range's drained generations"
     );
     let last = open_files[8].0;
-    assert_eq!(published.published.drained, open + 287);
+    assert_eq!(published.published.drained(), open + 287);
     assert!(
         published
             .published

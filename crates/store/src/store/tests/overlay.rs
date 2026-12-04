@@ -239,15 +239,11 @@ fn latest(store: &crate::Store, key: &[u8]) -> Option<bool> {
     for crate::store::LiveGeneration { ordinal: _, blocks: _, generation } in
         published.published.generations.iter().rev()
     {
-        match generation
-            .get(None, key, u32::MAX, |_, _, value| {
-                Ok(value.map(|StorageBytes { hashed, bytes: _ }| hashed))
-            })
-            .unwrap()
-        {
-            crate::generation::Lookup::Found(row) => return row,
-            crate::generation::Lookup::Cleared => panic!("loaded test generation"),
-            crate::generation::Lookup::Absent => {}
+        let source = generation.source().expect("loaded test generation");
+        for changes in source.changes().iter().rev() {
+            if let Some(row) = crate::generation::written(changes, None, key) {
+                return crate::generation::value(changes, row).map(|value| value.hashed);
+            }
         }
     }
     panic!("key is present in a captured generation")

@@ -77,7 +77,7 @@ fn drain_preserves_every_main_and_child_native_version() {
         }
         assert!(drained > 0);
     }
-    assert_eq!(store.core.published.load().published.drained, 4095);
+    assert_eq!(store.core.published.load().published.drained(), 4095);
     for (index, (entry, key)) in entries.iter().zip(keys).enumerate() {
         let published = store.core.published.load_full();
         assert_eq!(store.chain().blocks_per_file(), 32);
@@ -708,7 +708,7 @@ fn drain_writes_only_its_segment() {
     let before = (branches(), state.database_bytes.get(), state.flushed.get());
     crate::store::tests::drain(store);
     crate::store::tests::drain(store);
-    assert_eq!(store.core.published.load().published.drained, 2 * blocks_per_file - 1);
+    assert_eq!(store.core.published.load().published.drained(), 2 * blocks_per_file - 1);
     assert_eq!(rows(), [None, None], "the drain wrote flat rows");
     assert_eq!(
         (branches(), state.database_bytes.get(), state.flushed.get()),
@@ -993,7 +993,7 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
     }
     let store = &history.store;
     let first = blocks_per_file;
-    assert_eq!(store.core.published.load().published.drained, 2 * first + 31);
+    assert_eq!(store.core.published.load().published.drained(), 2 * first + 31);
     assert_eq!(
         store.core.published.load().published.indexes.keys().copied().collect::<Vec<_>>(),
         vec![first, 2 * first],

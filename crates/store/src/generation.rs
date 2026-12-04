@@ -19,15 +19,6 @@ pub enum Direction {
     Reverse,
 }
 
-/// Whether a seek starts at the row it is given or after it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Start {
-    /// At the row.
-    At,
-    /// After the row.
-    After,
-}
-
 /// What a lookup in a generation finds.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Lookup<T> {
@@ -55,8 +46,7 @@ pub(crate) enum KeyRef<'key> {
     Merkle(&'key [u8]),
 }
 
-/// A generation's finalized blocks, each through the held handle that keeps its versions in the
-/// store's held index until the generation clears and its last reader drops.
+/// The finalized blocks of one generation and its writer-capacity token.
 struct Map {
     source: Arc<crate::state::Lineage>,
     token: Arc<WriterToken>,
@@ -111,16 +101,16 @@ impl Generation {
     }
 
     /// Builds one unpublished successor for the complete finality batch's part in this generation.
-    /// The blocks' versions are already in the held index, so it inserts nothing.
+    /// Earlier captures keep their own payloads while the successor is prepared.
     pub(crate) fn prepare(&self, blocks: &[crate::state::BlockOverlay]) -> Arc<Self> {
         // reason: the writing owner prepares only its active, undrained generation.
         let root = self.map.load_full().expect("active generation has a map");
         let token = &root.token;
         let previous = root.sources().overlays();
-        let indexed: Box<[_]> = previous.iter().chain(blocks).cloned().collect();
+        let selected: Box<[_]> = previous.iter().chain(blocks).cloned().collect();
         Arc::new(Self {
             map: ArcSwapOption::from_pointee(Map {
-                source: Arc::new(crate::state::Lineage::new(indexed)),
+                source: Arc::new(crate::state::Lineage::new(selected)),
                 token: Arc::clone(token),
             }),
         })
@@ -164,18 +154,6 @@ impl Generation {
         Arc::downgrade(&root.token)
     }
 
-    /// Whether a drain cleared this generation, after installing the publication that replaces it.
-    /// The first row at `key` and `block` in key and block order, or after it, as `start` says.
-    pub(crate) fn seek<T>(
-        &self,
-        key: &KeyRef<'_>,
-        block: u32,
-        start: Start,
-        receive: impl FnOnce(KeyRef<'_>, u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
-    ) -> Result<Lookup<T>, StoreError> {
-        self.seek_from(Some(&Place { key: *key, block }), start, receive)
-    }
-
     /// Visits one row in block/key order with its generation kept through `receive`: a storage
     /// row of `entry` under `prefix`, or a Merkle row where there is no entry.
     /// Main keys are complete storage keys; child keys are complete within their child trie.
@@ -199,73 +177,6 @@ impl Generation {
             receive,
         )?))
     }
-
-    /// The first row at `query`, or after it as `start` says, in key and block order: the least
-    /// of each block's first such row, found in its sorted changes.
-    fn seek_from<T>(
-        &self,
-        query: Option<&Place<'_>>,
-        start: Start,
-        receive: impl FnOnce(KeyRef<'_>, u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
-    ) -> Result<Lookup<T>, StoreError> {
-        let Some(root) = self.map.load_full() else { return Ok(Lookup::Cleared) };
-        seek(root.sources(), query, start, receive).map(Lookup::held)
-    }
-}
-
-/// Seeks a captured lineage or its live generation, where closing can still replace it.
-pub(crate) fn seek_held<T>(
-    lineage: Option<&crate::state::Lineage>,
-    generation: Option<&Generation>,
-    place: &Place<'_>,
-    start: Start,
-    receive: impl FnOnce(KeyRef<'_>, u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
-) -> Result<Lookup<T>, StoreError> {
-    match (lineage, generation) {
-        (Some(lineage), _) => seek(lineage, Some(place), start, receive).map(Lookup::held),
-        (None, Some(generation)) => generation.seek(&place.key, place.block, start, receive),
-        (None, None) => Ok(Lookup::Cleared),
-    }
-}
-
-pub(crate) fn seek<T>(
-    lineage: &crate::state::Lineage,
-    query: Option<&Place<'_>>,
-    start: Start,
-    receive: impl FnOnce(KeyRef<'_>, u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
-) -> Result<Option<T>, StoreError> {
-    let payloads = lineage.changes();
-    let mut found: Option<(&Changes, u32)> = None;
-    for changes in payloads {
-        // reason: within one block a key has one row, so a block below the query's
-        // block starts after the query's key and a block above it starts at that key.
-        let bound = query.map(|&Place { key, block }| Lower {
-            key,
-            strict: match start {
-                Start::At => changes.number() < block,
-                Start::After => changes.number() <= block,
-            },
-        });
-        let Some(index) = first_from(changes, bound.as_ref()) else { continue };
-        if matches!(key(changes, index), KeyRef::Storage { child: _, key: _ }) {
-            visited();
-        }
-        let candidate: &Changes = changes;
-        found = match found {
-            Some((best, at))
-                if (key(best, at), best.number())
-                    <= (key(candidate, index), candidate.number()) =>
-            {
-                Some((best, at))
-            }
-            Some(_) | None => Some((candidate, index)),
-        };
-    }
-    found
-        .map(|(changes, index)| {
-            receive(key(changes, index), changes.number(), value(changes, index))
-        })
-        .transpose()
 }
 
 /// The next row of immutable payloads in block and key order.
@@ -401,6 +312,8 @@ pub(crate) struct Rows {
     key: (u32, u32),
 }
 
+const _: () = assert!(size_of::<Rows>() == 24, "the DiffCursor heap entry stays at 24 bytes");
+
 impl Rows {
     pub(crate) fn new(
         changes: Arc<Changes>,
@@ -479,52 +392,6 @@ fn find_row(
             if index < changes.merkle_len() { Some(merkle_row(changes, index)) } else { None }
         }
     }
-}
-
-/// A row's place in key and block order, which a seek starts from.
-#[derive(Clone, Copy)]
-pub(crate) struct Place<'key> {
-    /// The row's key.
-    pub key: KeyRef<'key>,
-    /// The block whose version the row is.
-    pub block: u32,
-}
-
-/// The key a search of one block's sorted rows starts from.
-#[derive(Clone, Copy)]
-struct Lower<'key> {
-    /// The first key the search can return.
-    key: KeyRef<'key>,
-    /// Whether the search starts after `key` rather than at it.
-    strict: bool,
-}
-
-/// Whether `row` sorts before `bound`'s key, or at it where `bound` is strict.
-fn precedes(row: &KeyRef<'_>, bound: Option<&Lower<'_>>) -> bool {
-    match bound {
-        Some(&Lower { key, strict: true }) => *row <= key,
-        Some(&Lower { key, strict: false }) => *row < key,
-        None => false,
-    }
-}
-
-/// The first of `changes`' rows in key order: from `bound`'s key on, or after it where `bound`
-/// is strict.
-fn first_from(changes: &Changes, bound: Option<&Lower<'_>>) -> Option<u32> {
-    let main = changes.main();
-    let row = main.partition_point(|key| precedes(&KeyRef::Storage { child: None, key }, bound));
-    if row < main.len() {
-        return Some(main.item(row));
-    }
-    for (info, rows) in changes.children() {
-        let index = rows
-            .partition_point(|key| precedes(&KeyRef::Storage { child: Some(info), key }, bound));
-        if index < rows.len() {
-            return Some(rows.item(index));
-        }
-    }
-    let low = merkle_point(changes, |key| precedes(&KeyRef::Merkle(key), bound));
-    if low < changes.merkle_len() { Some(merkle_row(changes, low)) } else { None }
 }
 
 /// The first position of `changes`' merkle rows that `before` does not hold for.
@@ -616,8 +483,8 @@ pub(crate) fn written(changes: &Changes, child: Option<&[u8]>, key: &[u8]) -> Op
     if self::key(changes, index) == (KeyRef::Storage { child, key }) { Some(index) } else { None }
 }
 
-/// The entries a block adds to the held index: one per change row.
-pub(crate) fn indexed(changes: &Changes) -> usize {
+/// The number of change rows counted against finality admission.
+pub(crate) fn change_count(changes: &Changes) -> usize {
     usize::try_from(changes.items()).expect("a row count fits the address space")
 }
 
@@ -724,10 +591,6 @@ fn before_reverse(
 #[cfg(test)]
 pub(crate) mod tests {
     impl Generation {
-        pub(crate) fn cleared(&self) -> bool {
-            self.map.load().is_none()
-        }
-
         pub(crate) fn rows(
             &self,
             blocks: &RangeInclusive<u32>,
@@ -753,84 +616,12 @@ pub(crate) mod tests {
             }
             Some(rows)
         }
-
-        /// Visits only this key's intersecting versions, with the root held for this call.
-        /// Outer absence asks the caller to restart against the matching published catalogue.
-        pub(crate) fn versions(
-            &self,
-            child: Option<&[u8]>,
-            wanted: &[u8],
-            blocks: RangeInclusive<u32>,
-            mut receive: impl FnMut(
-                u32,
-                Option<StorageBytes<&[u8]>>,
-            ) -> Result<core::ops::ControlFlow<()>, StoreError>,
-        ) -> Result<Option<core::ops::ControlFlow<()>>, StoreError> {
-            let Some(root) = self.map.load_full() else { return Ok(None) };
-            let Some(first) = root.sources().overlays().first() else {
-                return Ok(Some(core::ops::ControlFlow::Continue(())));
-            };
-            first.reached(crate::state::OverlayEvent::Loaded);
-            let mut from = *blocks.start();
-            loop {
-                let found = crate::state::held_version_from(
-                    root.sources().overlays(),
-                    child,
-                    wanted,
-                    from..=*blocks.end(),
-                );
-                // reason: as `get`: a selection that missed a retired entry sees the clear first.
-                if self.cleared() {
-                    return Ok(None);
-                }
-                let Some((changes, index)) = found else { break };
-                if receive(changes.number(), value(&changes, index))?.is_break() {
-                    return Ok(Some(core::ops::ControlFlow::Break(())));
-                }
-                let Some(next) = changes.number().checked_add(1) else { break };
-                from = next;
-            }
-            Ok(Some(core::ops::ControlFlow::Continue(())))
-        }
-
-        /// The newest version of one storage key at or below `block`.
-        pub(crate) fn get<T>(
-            &self,
-            child: Option<&[u8]>,
-            wanted: &[u8],
-            block: u32,
-            receive: impl FnOnce(KeyRef<'_>, u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
-        ) -> Result<Lookup<T>, StoreError> {
-            let Some(root) = self.map.load_full() else { return Ok(Lookup::Cleared) };
-            let Some(last) = root.sources().overlays().last() else { return Ok(Lookup::Absent) };
-            last.reached(crate::state::OverlayEvent::Loaded);
-            let found = crate::state::held_version(
-                root.sources().overlays(),
-                child,
-                wanted,
-                block.min(last.number()),
-            );
-            // reason: a drain clears a generation before it retires the generation's entries, so a
-            // lookup that missed a retired entry sees the clear.
-            if self.cleared() {
-                return Ok(Lookup::Cleared);
-            }
-            Ok(Lookup::held(
-                found
-                    .map(|(changes, index)| {
-                        receive(key(&changes, index), changes.number(), value(&changes, index))
-                    })
-                    .transpose()?,
-            ))
-        }
     }
 
     use super::merkle::{Entry, Key};
     use sp_storage::StateVersion;
 
     use super::*;
-
-    type Row = (Position, Option<StorageBytes<Vec<u8>>>);
 
     std::thread_local! {
         #[expect(
@@ -841,14 +632,6 @@ pub(crate) mod tests {
             const { core::cell::Cell::new(0) };
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-    pub(crate) enum GenerationKey {
-        Storage(Option<Vec<u8>>, Vec<u8>),
-        Merkle(Key<Box<[u8]>>),
-    }
-
-    pub(crate) type Position = (GenerationKey, u32);
-
     /// What a lookup in a generation no drain cleared found.
     pub(crate) fn held<T>(lookup: Lookup<T>) -> Option<T> {
         match lookup {
@@ -858,18 +641,9 @@ pub(crate) mod tests {
         }
     }
 
-    impl GenerationKey {
-        pub(crate) fn as_ref(&self) -> KeyRef<'_> {
-            match self {
-                Self::Storage(child, key) => KeyRef::Storage { child: child.as_deref(), key },
-                Self::Merkle(key) => KeyRef::Merkle(key.bytes()),
-            }
-        }
-    }
-
     impl Generation {
         pub(crate) fn append(&self, blocks: &[Arc<Changes>]) -> Result<(), StoreError> {
-            // reason: a generation's blocks share one held index; its first block starts one.
+            // reason: a generation's blocks use one journal owner.
             let rows = match self
                 .map
                 .load_full()
@@ -912,30 +686,6 @@ pub(crate) mod tests {
                 None => Vec::new(),
             }
         }
-
-        /// A cursor keeps only its owned position between calls.
-        pub(crate) fn next<T>(
-            &self,
-            after: Option<&Position>,
-            receive: impl FnOnce(KeyRef<'_>, u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
-        ) -> Result<Lookup<T>, StoreError> {
-            let query = after.map(|(key, block)| Place { key: key.as_ref(), block: *block });
-            self.seek_from(query.as_ref(), Start::After, receive)
-        }
-    }
-
-    fn owned(
-        key: KeyRef<'_>,
-        block: u32,
-        value: Option<StorageBytes<&[u8]>>,
-    ) -> Result<Row, StoreError> {
-        let key = match key {
-            KeyRef::Storage { child, key } => {
-                GenerationKey::Storage(child.map(<[u8]>::to_vec), key.to_vec())
-            }
-            KeyRef::Merkle(key) => GenerationKey::Merkle(Entry::of(key).into_owned()),
-        };
-        Ok(((key, block), value.map(StorageBytes::into_owned)))
     }
 
     pub(crate) fn changes(number: u32) -> Arc<Changes> {
@@ -957,12 +707,31 @@ pub(crate) mod tests {
         )
     }
 
-    fn rows(generation: &Arc<Generation>) -> Vec<Row> {
-        let mut rows: Vec<Row> = Vec::new();
-        while let Some(row) = held(generation.next(rows.last().map(|row| &row.0), owned).unwrap()) {
-            rows.push(row);
-        }
-        rows
+    /// The native row for an exact key in one block of a generation.
+    fn storage_at(
+        generation: &Generation,
+        child: Option<&[u8]>,
+        key: &[u8],
+        block: u32,
+    ) -> Lookup<Option<StorageBytes<Vec<u8>>>> {
+        let entry = match child {
+            Some(child) => Entry::Child(child.into()),
+            None => Entry::Main(Entry::of(key).into_owned()),
+        };
+        generation
+            .ordered_next(
+                Some(&entry),
+                Some(key),
+                block..=block,
+                None,
+                Direction::Forward,
+                |found, number, value| {
+                    assert_eq!(found, key);
+                    assert_eq!(number, block);
+                    Ok(value.map(StorageBytes::into_owned))
+                },
+            )
+            .unwrap()
     }
 
     #[test]
@@ -975,26 +744,27 @@ pub(crate) mod tests {
         let second = Arc::new(Changes::new(10, second.version(), main, children, merkle).unwrap());
         let generation = Generation::new(Arc::new(Event::new()));
         generation.append(&[first, second]).unwrap();
-        let key = b"a".as_slice();
         assert_eq!(
-            held(generation.get(None, key, 9, owned).unwrap()).unwrap().1,
-            Some(StorageBytes::hashed(vec![7; 64]))
+            storage_at(&generation, None, b"a", 9),
+            Lookup::Found(Some(StorageBytes::hashed(vec![7; 64])))
         );
-        assert_eq!(held(generation.get(None, key, 10, owned).unwrap()).unwrap().1, None);
+        assert_eq!(storage_at(&generation, None, b"a", 10), Lookup::Found(None));
         assert_eq!(
-            held(generation.get(Some(b"child".as_slice()), b"a".as_slice(), 9, owned).unwrap())
-                .unwrap()
-                .1,
-            Some(StorageBytes::inline(vec![]))
+            storage_at(&generation, Some(b"child"), b"a", 9),
+            Lookup::Found(Some(StorageBytes::inline(vec![])))
         );
-        assert_eq!(
-            generation.get(Some(b"missing".as_slice()), b"a".as_slice(), 10, owned).unwrap(),
-            Lookup::Absent
-        );
-        assert_eq!(rows(&generation).len(), 12);
+        assert_eq!(storage_at(&generation, Some(b"missing"), b"a", 10), Lookup::Absent);
+        let rows: u32 = generation.payloads().unwrap().iter().map(|changes| changes.items()).sum();
+        assert_eq!(rows, 12);
         let _ = generation.clear();
-        assert_eq!(generation.get(None, key, 10, owned).unwrap(), Lookup::Cleared);
-        assert_eq!(generation.next(None, owned).unwrap(), Lookup::Cleared);
+        // The receiver in storage_at would also fail if the cleared generation called it.
+        let found = generation
+            .ordered_next(None, None, 0..=u32::MAX, None, Direction::Forward, |_, _, _| {
+                panic!("a cleared generation calls no receiver")
+            })
+            .unwrap();
+        assert_eq!(found, Lookup::<()>::Cleared);
+        assert_eq!(storage_at(&generation, None, b"a", 10), Lookup::Cleared);
     }
 
     #[test]
@@ -1292,7 +1062,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn selected_sources_release_payloads_and_index_entries_on_drop() {
+    fn selected_sources_release_payloads_on_last_drop() {
         let changes = changes(9);
         let weak = Arc::downgrade(&changes);
         let generation = Generation::new(Arc::new(Event::new()));
@@ -1302,31 +1072,44 @@ pub(crate) mod tests {
         drop((payloads, changes));
         let old = generation.map.load_full().unwrap();
         let held = Arc::clone(old.sources().overlays()[0].rows());
+        let later = tests::changes(10);
+        let later_payload = Arc::downgrade(&later);
         let next = generation.prepare(&[crate::state::BlockOverlay::new(
-            Arc::clone(&held),
-            tests::changes(10),
+            held,
+            later,
             crate::changes::Journal::default(),
         )
         .unwrap()]);
-        // Preparation builds its successor while the published root still answers the old rows.
-        assert_eq!(rows(&generation).len(), 6);
-        assert_eq!(rows(&next).len(), 12);
+        let rows = |generation: &Generation| {
+            generation.payloads().unwrap().iter().map(|changes| changes.items()).sum::<u32>()
+        };
+        assert_eq!(rows(&generation), 6);
+        assert_eq!(rows(&next), 12);
+        assert_eq!(storage_at(&generation, None, b"a", 10), Lookup::Absent);
+        let answer = Lookup::Found(Some(StorageBytes::hashed(vec![7; 64])));
+        assert_eq!(storage_at(&next, None, b"a", 10), answer);
         generation.install(&next);
-        assert_eq!(rows(&generation).len(), 12);
+        assert_eq!(rows(&generation), 12);
+        assert_eq!(storage_at(&generation, None, b"a", 10), answer);
         let _ = generation.clear();
         assert!(weak.upgrade().is_some(), "the selected root owns its original payload");
-        assert_eq!(held.len(), 4, "only the selected block's storage versions remain");
+        assert!(later_payload.upgrade().is_none(), "the selected root never owns the later block");
+        let entry = Entry::Main(Entry::of(b"a").into_owned());
         assert_eq!(
-            old.source
-                .get(None, b"a", 9, |_, block, value| {
-                    Ok((block, value.map(|value| value.bytes.to_vec())))
-                })
-                .unwrap(),
+            lineage_next(
+                old.source.changes(),
+                Some(&entry),
+                Some(b"a"),
+                9..=9,
+                None,
+                Direction::Forward,
+                |_, block, value| { Ok((block, value.map(|value| value.bytes.to_vec()))) },
+            )
+            .unwrap(),
             Some((9, Some(vec![7; 64]))),
-            "the selected root's index visibility survives clear"
+            "the selected root's rows survive clear"
         );
         drop(old);
         assert!(weak.upgrade().is_none(), "the last source releases its payload");
-        assert_eq!(held.len(), 0, "the last source releases its lookup entries");
     }
 }

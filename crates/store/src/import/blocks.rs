@@ -149,7 +149,7 @@ impl TimestampSources {
         let kind = Kind::Chain(file::Chain::Merkle);
         let files = facts.catalogue.blocks(&[kind], blocks);
         charge.grow(files.slice_bytes()?)?;
-        let from = facts.drained;
+        let from = facts.drained();
         let flat = if from <= *blocks.end() {
             let mut writes = Vec::new();
             for (_, range, source) in &published.sources {

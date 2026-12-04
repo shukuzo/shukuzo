@@ -818,28 +818,30 @@ impl Store {
         {
             let parent = first.header.parent_hash;
             drop(lease);
-            let below = self.finalized_state(&parent, headers)?;
-            return match below {
-                Some(state) => Ok(Some(state.above(&held)?)),
-                None => Ok(None),
-            };
+            return self.displaced_state(hash, &parent, headers);
         }
         self.state_above(hash, lease, number, &published, &held, headers)
     }
 
-    /// The state after a finalized block, which the tree does not hold, so no held block lies
-    /// between it and its state.
-    fn finalized_state(
+    /// The state after `hash`, a displaced block over the finalized block `parent`, or none once
+    /// the tree has let it go. The lease at `parent` precedes the one publication that names the
+    /// block's held part and the files beneath it.
+    fn displaced_state(
         &self,
         hash: &H256,
+        parent: &H256,
         headers: Option<&mut crate::finality::Headers<'_>>,
     ) -> Result<Option<BlockTrie<FlatStorage>>, StoreError> {
-        let (lease, number) = self.lease_of(hash)?;
-        let published = {
-            let _tree_guard = self.tree.read();
-            self.core.published.load_full()
-        };
-        self.state_above(hash, lease, number, &published, &[], headers)
+        let (lease, parent_number) = self.lease_of(parent)?;
+        let Resolved { lease, number: _, published, chain } = self.resolve_held(hash, lease);
+        let held: Option<Vec<_>> =
+            chain.iter().map(|block| block.state.as_ref().map(|(held, _)| &**held)).collect();
+        let Some(held) = held.filter(|held| !held.is_empty()) else { return Ok(None) };
+        let below = self.state_above(parent, lease, parent_number, &published, &[], headers)?;
+        match below {
+            Some(state) => Ok(Some(state.held_above(&held, &published.published.held)?)),
+            None => Ok(None),
+        }
     }
 
     /// The state after block `hash`, of `number` where the store knows it, whose `held` blocks
@@ -855,7 +857,8 @@ impl Store {
     ) -> Result<Option<BlockTrie<FlatStorage>>, StoreError> {
         if !held.is_empty() || head_number(published, hash).is_some() {
             return Ok(Some(
-                self.head_state(published, crate::store::Hold::Read(lease))?.above(held)?,
+                self.head_state(published, crate::store::Hold::Read(lease))?
+                    .held_above(held, &published.published.held)?,
             ));
         }
         let Some(number) = Self::kept(published, hash, number)? else { return Ok(None) };
@@ -1207,6 +1210,12 @@ impl Store {
                     let Some(parent) = parent else { return Err(StoreError::MissingRecord) };
                     let materialized = Materialized::reloaded(&parent, header.clone(), &changes)
                         .map_err(|error| super::unsupported::refusal(header.number, error))?;
+                    let held = &self.core.published.load_full().published.held;
+                    let Some(held) = held.commit(&header.parent_hash, &hash, &materialized.changes)
+                    else {
+                        return Err(StoreError::MissingRecord);
+                    };
+                    self.core.install_held(held)?;
                     Some((Arc::new(materialized), version))
                 }
                 None => None,
@@ -1286,10 +1295,13 @@ impl Store {
             &mut write.open_table(crate::block::BODIES)?,
             &mut write.open_table(crate::changes::CHANGES)?,
         )?;
-        let (next, durability) = match next {
+        let (mut next, durability) = match next {
             Some(next) => (next, crate::store::Durability::Flushed),
             None => (self.core.facts(), crate::store::Durability::Unflushed),
         };
+        if let Some(block) = update.extending_state() {
+            next.held = block.committed(&next.held);
+        }
         let committed = self.core.commit(write, next, durability)?;
         self.install_tree(update, committed);
         if let Some(recording) = recording {
@@ -1900,7 +1912,19 @@ impl backend::Backend<Block> for Store {
 
     fn unpin_block(&self, hash: H256) {
         let _writing_guard = self.core.writing.lock();
-        self.tree.write().unpin(&hash);
+        let mut tree = self.tree.write();
+        let released = tree.unpin(&hash);
+        if !released.is_empty() {
+            let mut held = self.core.published.load().published.held.clone();
+            for block in &released {
+                held = held.without(&block.key());
+            }
+            // reason: the trait returns no error, so the store ends with this one.
+            if let Err(error) = self.core.install_held(held) {
+                let _ = self.progress.fail(error);
+            }
+        }
+        drop(tree);
         self.progress.notify();
     }
 
@@ -2007,6 +2031,7 @@ impl LocalBackend<Block> for Store {}
 #[cfg(test)]
 pub(crate) mod tests {
     mod backlog;
+    mod held_blocks;
     mod held_nodes;
     mod held_pages;
     mod released;
@@ -3786,7 +3811,7 @@ pub(crate) mod tests {
         drop((historical, held, head, pending));
         settle(&store).unwrap();
         let kept = Backend::state_at(&*store, first.hash(), TrieCacheContext::Untrusted).unwrap();
-        assert!(store.core.published.load().published.drained >= first.number);
+        assert!(store.core.published.load().published.drained() >= first.number);
         check(&kept, &first, None, original);
     }
 
@@ -4575,7 +4600,7 @@ pub(crate) mod tests {
             let last = headers.last().unwrap();
             finalize(&store, &headers.iter().collect::<Vec<_>>(), chain.justify(last), Vec::new())
                 .unwrap();
-            assert!(store.core.published.load().published.drained < headers[0].number);
+            assert!(store.core.published.load().published.drained() < headers[0].number);
             let header = &headers[damaged_at];
             let key = crate::block::Key { number: header.number, hash: header.hash().0 };
             let row = store
@@ -4665,7 +4690,7 @@ pub(crate) mod tests {
         let headers = held_chain(&chain, &store, 3);
         finalize(&store, &[&headers[0], &headers[1]], chain.justify(&headers[1]), Vec::new())
             .unwrap();
-        assert!(store.core.published.load().published.drained < headers[0].number);
+        assert!(store.core.published.load().published.drained() < headers[0].number);
         let write = store.core.db.begin_write().unwrap();
         {
             let mut table = write.open_table(crate::changes::CHANGES).unwrap();
@@ -4718,7 +4743,7 @@ pub(crate) mod tests {
         let closing = store.closing.lock();
         while store.drain(&closing, None).unwrap() {}
         drop(closing);
-        assert_eq!(store.core.published.load().published.drained, headers[1].number);
+        assert_eq!(store.core.published.load().published.drained(), headers[1].number);
         drop(store);
         {
             let database = redb::Database::open(directory.path().join("store.redb")).unwrap();
@@ -4778,7 +4803,7 @@ pub(crate) mod tests {
         for (index, header) in headers.iter().enumerate() {
             assert!(store.drain(&closing, None).unwrap());
             let published = store.core.published.load();
-            assert_eq!(published.published.drained, header.number);
+            assert_eq!(published.published.drained(), header.number);
             assert_eq!(store.overlay.read().generations.len(), headers.len() - index - 1);
             assert_eq!(published.commit, commit + index as u64 + 1);
         }
@@ -4826,7 +4851,7 @@ pub(crate) mod tests {
             while let Some(closed) = store.close().unwrap() {
                 // reason: the bootstrap snapshot closes once finality passes its block.
                 if store.chain().is_file_range_end(*closed.end()) {
-                    steps.push((store.core.published.load().published.drained, *closed.end()));
+                    steps.push((store.core.published.load().published.drained(), *closed.end()));
                 }
             }
             assert_eq!(
@@ -4835,7 +4860,7 @@ pub(crate) mod tests {
                 "each drain stops at the range awaiting closing"
             );
             assert_eq!(store.overlay.read().frozen_generations().count(), 0);
-            assert_eq!(store.core.published.load().published.drained, *ends.last().unwrap());
+            assert_eq!(store.core.published.load().published.drained(), *ends.last().unwrap());
         }
     }
 
@@ -5048,7 +5073,7 @@ pub(crate) mod tests {
                 chain.headers.push(header);
             }
             let published = store.core.published.load_full();
-            let drained = published.published.drained;
+            let drained = published.published.drained();
             let head = chain.headers.last().unwrap();
             assert!(published.published.catalogue.keys().any(|(kind, _)| matches!(
                 kind,
@@ -6518,7 +6543,7 @@ pub(crate) mod tests {
         let after = store.core.published.load_full();
         assert_eq!(after.published.finalized, latest.published.finalized);
         assert_eq!(after.published.merkle, latest.published.merkle);
-        assert_eq!(after.published.drained, latest.published.drained);
+        assert_eq!(after.published.drained(), latest.published.drained());
         assert_eq!(after.published.generations.len(), latest.published.generations.len());
         for (
             crate::store::LiveGeneration { ordinal, blocks: range, generation },

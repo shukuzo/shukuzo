@@ -340,7 +340,7 @@ fn head(store: &Store, number: u32, values: &[(Vec<u8>, bool, Vec<u8>)]) {
     store.commit_flushed(write, store.core().facts()).unwrap();
     crate::store::tests::overlay(store, merkle);
     let mut published = store.core().facts();
-    published.drained = number;
+    published.held = crate::state::held::tests::over(number);
     store.core().install(store.core().opened(published).unwrap());
 }
 

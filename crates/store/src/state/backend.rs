@@ -17,7 +17,7 @@ use sp_trie::{LayoutV1, MerkleValue};
 
 use crate::StoreError;
 use crate::nodes::delta::Delta;
-use crate::state::{BlockTrie, FlatBacking, FlatStorage};
+use crate::state::{BlockTrie, FlatBacking, FlatStorage, OverlayEvent, reach};
 use crate::unfinalized::normalize;
 
 /// The length of a block hash in bytes.
@@ -26,13 +26,6 @@ const BLOCK_HASH_LENGTH: usize = 32;
 fn counted_old_read() {
     cfg_select! {
         test => crate::changes::tests::OLD_VALUE_READS.with(|reads| reads.set(reads.get() + 1)),
-        _ => {}
-    }
-}
-
-fn counted_kept_read() {
-    cfg_select! {
-        test => super::kept::tests::VALUE_READS.set(super::kept::tests::VALUE_READS.get() + 1),
         _ => {}
     }
 }
@@ -279,21 +272,21 @@ impl FlatStorage {
         }
     }
 
-    /// `key`'s value in the finalized state after `block`, beneath any held chain; `merkle`, when
+    /// `key`'s value in the state of `layers`, or absence where there are none; `merkle`, when
     /// given, answers absence.
-    pub(crate) fn base_storage<T>(
+    pub(crate) fn layered<T>(
         &self,
-        block: Option<u32>,
+        layers: Option<super::kept::Layers<'_>>,
         merkle: Option<&shukuzo_core::merkle::MerkleValues>,
         child: Option<&ChildInfo>,
         key: &[u8],
         receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let Some(block) = block else { return receive(None) };
-        super::kept::value(
+        let Some(layers) = layers else { return receive(None) };
+        super::kept::value_of(
             &self.publication,
             &self.chain.genesis_hash(),
-            block,
+            layers,
             merkle,
             &super::kept::Target { child, key },
             &mut shukuzo_core::memory::Charge::default(),
@@ -303,27 +296,15 @@ impl FlatStorage {
 }
 
 impl ValueSource for FlatStorage {
-    /// `key`'s value in this state, from its unfinalized blocks or the finalized state beneath.
+    /// `key`'s value in this state, from its held part or the files beneath.
     fn resolve<T, R: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>>(
         &self,
         child: Option<&ChildInfo>,
         key: &[u8],
         receive: &mut R,
     ) -> Result<T, StoreError> {
-        if let Some(applied) = &self.unfinalized
-            && let Some((changes, index)) =
-                applied.source.version(child.map(ChildInfo::storage_key), key, applied.at.number)
-        {
-            counted_kept_read();
-            return receive(crate::generation::value(&changes, index).map(
-                |StorageBytes { hashed, bytes: value }| StorageBytes {
-                    hashed,
-                    bytes: Cow::Borrowed(value),
-                },
-            ));
-        }
-        let block = self.at.map(|at| at.number);
-        self.base_storage(block, self.held_merkle(), child, key, receive)
+        reach(self.overlay(), OverlayEvent::Classified);
+        self.layered(self.layers(self.branch()), self.held_merkle(), child, key, receive)
     }
 }
 
@@ -1117,7 +1098,7 @@ pub(crate) mod tests {
         crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
             .unwrap();
         crate::store::tests::drain(&store);
-        assert!(store.core().published.load().published.drained > chain.headers[0].number);
+        assert!(store.core().published.load().published.drained() > chain.headers[0].number);
         // reason: the earlier State keeps reading its own publication's rows; a State captured
         // after the drain reads the native files.
         let state = sc_client_api::backend::Backend::state_at(
@@ -1228,7 +1209,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         crate::store::tests::drain(&store);
-        assert_eq!(store.core().published.load().published.drained, second.number);
+        assert_eq!(store.core().published.load().published.drained(), second.number);
         // Eight rewrites and eight insertions.
         let written: Vec<_> = (0..8).chain(1 << 21..(1 << 21) + 8).map(&key).collect();
         let delta: Vec<_> = written.iter().map(|key| (key.as_slice(), Some(&[9][..]))).collect();
@@ -3016,7 +2997,7 @@ pub(crate) mod tests {
         crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
             .unwrap();
         crate::store::tests::drain(&store);
-        assert_eq!(store.core().published.load().published.drained, header.number);
+        assert_eq!(store.core().published.load().published.drained(), header.number);
         assert!(store.state().unwrap().flat().child_root(&child).unwrap().is_none());
         let key = sp_trie::prefixed_key::<BlakeTwo256>(&root, (child.keyspace(), None));
         assert!(crate::store::tests::journal_node(&store, &key).is_none());
@@ -3158,7 +3139,7 @@ pub(crate) mod tests {
                     Some(new.clone())
                 );
             }
-            assert!(store.core().published.load().published.drained >= header.number);
+            assert!(store.core().published.load().published.drained() >= header.number);
             check(&held, &sdk);
             check(&current, &next);
             assert_eq!(held.storage(&key(0)).unwrap(), Some(vec![1; 64]));
@@ -4322,7 +4303,7 @@ pub(crate) mod tests {
         };
 
         let published = store.core().published.load();
-        assert_eq!(published.published.drained, first);
+        assert_eq!(published.published.drained(), first);
         drop(published);
         let frozen =
             store.overlay().read().frozen().map(
@@ -4334,7 +4315,7 @@ pub(crate) mod tests {
 
         let store = open(directory.path(), &forks);
         let published = store.core().published.load();
-        assert_eq!(published.published.drained, first);
+        assert_eq!(published.published.drained(), first);
         drop(published);
         compare(&store, "reopened", first..=last);
         let crate::store::LiveGeneration { ordinal: _, blocks: _, generation } =
@@ -4346,7 +4327,7 @@ pub(crate) mod tests {
         assert!(generation.blocks().is_empty(), "the drain clears the generation's map");
         drop(generation);
         let published = store.core().published.load();
-        assert_eq!(published.published.drained, BLOCKS_PER_FILE - 1);
+        assert_eq!(published.published.drained(), BLOCKS_PER_FILE - 1);
         assert!(
             published
                 .published
@@ -4482,7 +4463,7 @@ pub(crate) mod tests {
             while store.drain(&closing, None).unwrap() {}
         }
         let published = store.core().published.load();
-        assert_eq!(published.published.drained, last);
+        assert_eq!(published.published.drained(), last);
         drop(published);
 
         let root = |header: &Header| {
@@ -4790,7 +4771,7 @@ pub(crate) mod tests {
         );
         drop(state);
         let published = store.core().published.load();
-        assert_eq!(published.published.drained, BLOCKS_PER_FILE - 1);
+        assert_eq!(published.published.drained(), BLOCKS_PER_FILE - 1);
         assert!(
             !published.published.catalogue.keys().any(
                 |(kind, _)| matches!(kind, crate::file::Kind::Storage(
@@ -4895,7 +4876,7 @@ pub(crate) mod tests {
             while store.drain(&closing, None).unwrap() {}
         }
         store.close_all().unwrap();
-        assert!(store.core().published.load().published.drained > headers[4].number);
+        assert!(store.core().published.load().published.drained() > headers[4].number);
         let files: Vec<_> = store
             .core()
             .published
@@ -4963,7 +4944,7 @@ pub(crate) mod tests {
         let last = BLOCKS_PER_FILE + 3;
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, headers, states) = items_after_snapshot(directory.path());
-        assert!(store.core().published.load().published.drained < last);
+        assert!(store.core().published.load().published.drained() < last);
         let state = store
             .state_at(headers[(last - first) as usize].hash(), TrieCacheContext::Untrusted)
             .unwrap();

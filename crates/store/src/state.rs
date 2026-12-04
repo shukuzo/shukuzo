@@ -1,6 +1,7 @@
 pub(crate) mod backend;
 pub(crate) mod diff;
 pub(crate) mod flat;
+pub(crate) mod held;
 pub(crate) mod index;
 pub(crate) mod journal;
 pub(crate) mod kept;
@@ -8,7 +9,6 @@ pub(crate) mod versions;
 
 use core::cmp::Ordering;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
-use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use hash_db::{EMPTY_PREFIX, HashDB as _, Prefix};
@@ -34,6 +34,7 @@ use crate::nodes::SharedCache;
 use crate::nodes::delta::Delta;
 use crate::nodes::stored::StoredRow;
 use crate::state::diff::TransitionKeys;
+use crate::state::held::{Branch, HeldBlocks, Trie};
 use crate::store::{Core, Reconstructed, inverted, named, open_leaf};
 use crate::unfinalized::{Materialized, MerkleDelta};
 use crate::{StoreError, block, code, runtime};
@@ -103,135 +104,6 @@ pub(crate) struct FinalizedView {
 }
 /// An owned row of a trie, with its value.
 pub(crate) type StoragePair = Result<(StorageKey, StorageBytes<StorageValue>), StoreError>;
-/// A held block's storage row in the store's index: its changes and its key's extent in their
-/// encoding, 16 bytes, so ordering compares the key's bytes in place without decoding the row.
-/// Rows order by key, then block number, then the changes' allocation, which the block's handle
-/// keeps for as long as it lives.
-struct IndexedVersion {
-    changes: Arc<Changes>,
-    start: u32,
-    length: u32,
-}
-
-const _: () = assert!(size_of::<IndexedVersion>() == 16);
-
-impl IndexedVersion {
-    fn new(changes: &Arc<Changes>, index: u32) -> Self {
-        let (start, length) = changes.storage_extent(index);
-        Self { changes: Arc::clone(changes), start, length }
-    }
-
-    /// The row's item in its changes.
-    fn item(&self) -> u32 {
-        self.changes.item_of(self.start)
-    }
-
-    /// The row's changes and item, as readers return them.
-    fn found(&self) -> (Arc<Changes>, u32) {
-        (Arc::clone(&self.changes), self.item())
-    }
-}
-
-/// The position of the storage row `index` of `changes`, which bounds a removal without taking
-/// the changes.
-fn position_of(changes: &Arc<Changes>, index: u32) -> Position<'_> {
-    Position {
-        key: crate::generation::key(changes, index),
-        at: (changes.number(), Arc::as_ptr(changes).addr()),
-    }
-}
-
-/// Anything ordered as a row: a stored row, or a bound a lookup borrows.
-trait Ordered {
-    fn position(&self) -> (crate::generation::KeyRef<'_>, (u32, usize));
-}
-
-impl Ordered for IndexedVersion {
-    fn position(&self) -> (crate::generation::KeyRef<'_>, (u32, usize)) {
-        let changes = &*self.changes;
-        (
-            crate::generation::KeyRef::Storage {
-                child: changes.namespace_at(self.start),
-                key: changes.span(self.start, self.length),
-            },
-            (changes.number(), Arc::as_ptr(&self.changes).addr()),
-        )
-    }
-}
-
-/// A lookup bound: a key at a block number and slot.
-struct Position<'key> {
-    key: crate::generation::KeyRef<'key>,
-    at: (u32, usize),
-}
-
-impl Ordered for Position<'_> {
-    fn position(&self) -> (crate::generation::KeyRef<'_>, (u32, usize)) {
-        (self.key, self.at)
-    }
-}
-
-// claim(banned-trait-impl): the ordered set finds a row by a borrowed bound only through `Borrow`
-impl<'ordered> core::borrow::Borrow<dyn Ordered + 'ordered> for IndexedVersion {
-    fn borrow(&self) -> &(dyn Ordered + 'ordered) {
-        self
-    }
-}
-
-impl PartialEq for dyn Ordered + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.position() == other.position()
-    }
-}
-impl Eq for dyn Ordered + '_ {}
-impl PartialOrd for dyn Ordered + '_ {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for dyn Ordered + '_ {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.position().cmp(&other.position())
-    }
-}
-
-impl PartialEq for IndexedVersion {
-    fn eq(&self, other: &Self) -> bool {
-        self.position() == other.position()
-    }
-}
-impl Eq for IndexedVersion {}
-impl PartialOrd for IndexedVersion {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for IndexedVersion {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.position().cmp(&other.position())
-    }
-}
-
-/// The rows of `key` within `bounds` of block number and slot.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "callers bound one key's rows by block numbers that start at or below where they end"
-)]
-fn rows_of<'rows, 'bounds>(
-    rows: &'rows BTreeSet<IndexedVersion>,
-    start: Bound<&'bounds Position<'bounds>>,
-    end: Bound<&'bounds Position<'bounds>>,
-) -> std::collections::btree_set::Range<'rows, IndexedVersion> {
-    rows.range::<dyn Ordered + 'bounds, _>((ordered(start), ordered(end)))
-}
-
-/// A lookup bound as the ordered set compares it.
-fn ordered<'bound>(
-    bound: Bound<&'bound Position<'bound>>,
-) -> Bound<&'bound (dyn Ordered + 'bound)> {
-    bound.map(|position| -> &(dyn Ordered + 'bound) { position })
-}
-
 /// A slot as a position in the slot list.
 fn widen(slot: u32) -> usize {
     usize::try_from(slot).expect("a slot fits in a pointer width")
@@ -390,11 +262,8 @@ struct NodeIndex {
 /// The journals in memory by creation order, each with its bytes.
 type MemoryJournals = std::collections::BTreeMap<u64, (Arc<arc_swap::ArcSwap<BlockJournal>>, u64)>;
 
-/// The store's one index of every held block's storage versions and journal nodes, from its
-/// import until its writer and every captured source relinquish it. The drain releases finalized
-/// blocks; removal, revert and discard retire other blocks that leave the tree.
+/// The store's index of the held block journals.
 pub(crate) struct NonCanonicalOverlay {
-    rows: parking_lot::RwLock<BTreeSet<IndexedVersion>>,
     /// One entry per node an indexed block's journal inserted; journals sharing a node each keep
     /// their own entry, as the SDK's noncanonical overlay keeps each block's insertions
     /// (`noncanonical.rs:39`).
@@ -434,14 +303,13 @@ pub(crate) struct NonCanonicalOverlay {
 /// The points of a retirement and of the reads that race it, at which a test pauses one side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverlayEvent {
-    /// The drain took the payload; the index still holds the block's entries.
+    /// The drain took the payload after publishing the new base.
     Taken,
-    /// The writer retired the block; captured sources still keep its entries.
-    Retired,
+    /// The writer published a tree update that displaced a block.
+    #[cfg(test)]
+    Displaced,
     /// A captured State is about to look up a key or node through its selected sources.
     Classified,
-    /// A generation's point or version read loaded its root, before its lookup.
-    Loaded,
     /// A node lookup took its candidates' slots, before taking any candidate's journal.
     Candidates,
     /// A node read loaded a journal's storage, before reading its record.
@@ -451,7 +319,7 @@ pub(crate) enum OverlayEvent {
 }
 
 /// Calls the hook of the pause points, which only tests set.
-fn reach(rows: &NonCanonicalOverlay, point: OverlayEvent) {
+pub(crate) fn reach(rows: &NonCanonicalOverlay, point: OverlayEvent) {
     cfg_select! {
         test => tests::reached(rows, point),
         _ => {
@@ -474,7 +342,6 @@ impl NonCanonicalOverlay {
             core::sync::atomic::AtomicU64::new(cache.capacity()),
         );
         Self {
-            rows: parking_lot::RwLock::default(),
             nodes: parking_lot::RwLock::default(),
             memory: parking_lot::Mutex::default(),
             created,
@@ -505,14 +372,8 @@ impl NonCanonicalOverlay {
         core::hash::BuildHasher::hash_one(self.cache.hasher(), key)
     }
 
-    /// Indexes the block whose payload is `changes` and whose journal lies in `journal`,
-    /// returning the journal's slot.
-    fn insert(
-        &self,
-        changes: &Arc<Changes>,
-        created: u64,
-        journal: &Arc<arc_swap::ArcSwap<BlockJournal>>,
-    ) -> u32 {
+    /// Indexes `journal`'s nodes and returns the journal's slot.
+    fn insert(&self, created: u64, journal: &Arc<arc_swap::ArcSwap<BlockJournal>>) -> u32 {
         let entries = journal.load().entries(self);
         let mut nodes = self.nodes.write();
         let owner = Some((created, Arc::clone(journal)));
@@ -531,11 +392,6 @@ impl NonCanonicalOverlay {
             let _ = nodes
                 .table
                 .insert_unique(hash, NodeEntry { slot, offset, hash }, |entry| entry.hash);
-        }
-        drop(nodes);
-        let mut rows = self.rows.write();
-        for index in crate::generation::storage_indices(changes) {
-            let _ = rows.insert(IndexedVersion::new(changes, index));
         }
         slot
     }
@@ -586,33 +442,6 @@ impl NonCanonicalOverlay {
         }
         *nodes.slots.get_mut(widen(slot)).expect("an indexed journal has a slot") = None;
         nodes.free.push(slot);
-    }
-
-    /// Relinquishes the writer's index ownership. A captured source prevents removal until
-    /// its last owner drops, without a retirement counter or read-side retry.
-    fn retire(&self, block: &OverlayEntry, changes: &Arc<Changes>) {
-        // reason: the store publishes the retirement to the last source's drop, which loads it
-        // with `Acquire` before it removes the block's entries.
-        block.retired.store(true, core::sync::atomic::Ordering::Release);
-        reach(self, OverlayEvent::Retired);
-        self.remove_unowned(block, changes);
-    }
-
-    /// Removes the block's storage versions once no source reads them. Its journal's nodes stay
-    /// indexed until its last handle drops.
-    fn remove_unowned(&self, block: &OverlayEntry, changes: &Arc<Changes>) {
-        let mut rows = self.rows.write();
-        // reason: a zero count, read after the sources' decrements, and the one swap that clears
-        // `indexed` make exactly one caller remove the entries.
-        if block.readers.load(core::sync::atomic::Ordering::Acquire) != 0
-            || !block.indexed.swap(false, core::sync::atomic::Ordering::AcqRel)
-        {
-            return;
-        }
-        for index in crate::generation::storage_indices(changes) {
-            let bound: &dyn Ordered = &position_of(changes, index);
-            let _ = rows.remove(bound);
-        }
     }
 
     /// Writes the oldest in-memory journals to scratch while they and the derived sets alive
@@ -698,14 +527,12 @@ impl NonCanonicalOverlay {
     }
 }
 
-/// A held block's identity, its payload until the drain releases it, its journal for as long as
-/// any handle holds it, and whether its storage versions and journal nodes are still in the
-/// store's held index. Writers retire blocks; their last source removes the index entries.
+/// A held block's payload until the drain releases it and its indexed journal until
+/// the last handle drops.
 #[clippy::has_significant_drop]
 struct OverlayEntry {
     number: u32,
-    /// The payload's allocation, kept so its address, which orders the block's rows, is never
-    /// reused while the block lives.
+    /// Finds the payload when a previously captured source still owns it after drain.
     #[expect(
         clippy::disallowed_types,
         reason = "the block must not keep its payload alive, and an index into a `Vec` cannot tell whether the allocation is gone"
@@ -716,38 +543,12 @@ struct OverlayEntry {
     /// The journal's slot in the index and its creation order.
     index: u32,
     created: u64,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "writers and the drops of sources race to clear the flag"
-    )]
-    indexed: core::sync::atomic::AtomicBool,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the writer sets the flag that the drop of the last source reads"
-    )]
-    retired: core::sync::atomic::AtomicBool,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "sources of any thread count themselves against the block"
-    )]
-    readers: core::sync::atomic::AtomicUsize,
     rows: Arc<NonCanonicalOverlay>,
 }
 
 impl Drop for OverlayEntry {
     fn drop(&mut self) {
         self.rows.forget(self.created);
-        // reason: a writer retires every block that leaves the tree or a drained generation, so
-        // only a block no writer retired reaches here with its versions indexed: one whose commit
-        // never installed, or one in a generation a state import replaced undrained.
-        if *self.indexed.get_mut() {
-            let changes = self.changes.load_full().expect("an indexed block keeps its payload");
-            let mut rows = self.rows.rows.write();
-            for index in crate::generation::storage_indices(&changes) {
-                let bound: &dyn Ordered = &position_of(&changes, index);
-                let _ = rows.remove(bound);
-            }
-        }
         self.rows.unindex(self.index, &self.journal);
     }
 }
@@ -755,15 +556,11 @@ impl Drop for OverlayEntry {
 #[derive(Clone)]
 pub(crate) struct BlockOverlay(Arc<OverlayEntry>);
 
-/// A fixed lineage's payloads, lookup visibility and journal owners. Its blocks remain in the
-/// shared index until both the writer and every source owner have relinquished them.
+/// A fixed lineage's payloads and journal owners. Each can outlive the writer.
 #[clippy::has_significant_drop]
 pub(crate) struct Lineage {
     blocks: Box<[BlockOverlay]>,
     payloads: Box<[Arc<Changes>]>,
-    /// Blocks whose versions were already outside the shared index when captured, in chain
-    /// order.
-    retired: Box<[usize]>,
 }
 
 impl Lineage {
@@ -772,24 +569,29 @@ impl Lineage {
     }
 
     pub(crate) fn new(blocks: Box<[BlockOverlay]>) -> Self {
-        let mut retired = Vec::new();
         let mut payloads = Vec::with_capacity(blocks.len());
-        for (position, block) in blocks.iter().enumerate() {
-            let _rows_guard = block.0.rows.rows.read();
+        for block in &blocks {
             // reason: finality and materialization own the supplied payloads; a previous
             // source owns every block carried into its successor.
             let payload = block.0.slot.upgrade().expect("selected transitions own their payloads");
-            // reason: the count keeps the block's entries in the index until the last source drops,
-            // and orders with the decrements and the swap of `remove_unowned`.
-            let _ = block.0.readers.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-            // reason: the flag is cleared under the rows lock held here, so the load sees whether
-            // the entries were removed before this source counted itself.
-            if !block.0.indexed.load(core::sync::atomic::Ordering::Acquire) {
-                retired.push(position);
-            }
             payloads.push(payload);
         }
-        Self { blocks, payloads: payloads.into_boxed_slice(), retired: retired.into_boxed_slice() }
+        Self { blocks, payloads: payloads.into_boxed_slice() }
+    }
+
+    /// Restricts the selected generation to the blocks through the capture's end.
+    pub(crate) fn through(
+        &self,
+        end: u32,
+        charge: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Arc<Self>, StoreError> {
+        let count = self.blocks.partition_point(|block| block.number() <= end);
+        let mut blocks = Vec::new();
+        charge.reserve(&mut blocks, count)?;
+        charge
+            .grow(count * size_of::<Arc<Changes>>() + size_of::<Self>() + 2 * size_of::<usize>())?;
+        blocks.extend(self.blocks.iter().take(count).cloned());
+        Ok(Arc::new(Self::new(blocks.into_boxed_slice())))
     }
 
     pub(crate) fn payloads(&self) -> Vec<Arc<Changes>> {
@@ -799,105 +601,6 @@ impl Lineage {
     /// The captured payloads in block order.
     pub(crate) fn changes(&self) -> &[Arc<Changes>] {
         &self.payloads
-    }
-
-    pub(crate) fn get<T>(
-        &self,
-        child: Option<&[u8]>,
-        key: &[u8],
-        block: u32,
-        receive: impl FnOnce(
-            crate::generation::KeyRef<'_>,
-            u32,
-            Option<StorageBytes<&[u8]>>,
-        ) -> Result<T, StoreError>,
-    ) -> Result<Option<T>, StoreError> {
-        let Some(last) = self.blocks.last() else { return Ok(None) };
-        reach(&last.0.rows, OverlayEvent::Loaded);
-        self.version(child, key, block.min(last.number()))
-            .map(|(changes, item)| {
-                receive(
-                    crate::generation::key(&changes, item),
-                    changes.number(),
-                    crate::generation::value(&changes, item),
-                )
-            })
-            .transpose()
-    }
-
-    /// The next key of the fixed lineage. Captures made before retirement keep their entries
-    /// in the shared index; already retired blocks supply their own sorted rows.
-    pub(crate) fn next_key(
-        &self,
-        child: Option<&[u8]>,
-        from: &Bound<&[u8]>,
-        block: u32,
-        within: impl Fn(&[u8]) -> bool,
-    ) -> Option<HeldNext> {
-        if self.blocks.is_empty() {
-            return None;
-        }
-        reach(held_rows(&self.blocks), OverlayEvent::Loaded);
-        let mut found = held_next(&self.blocks, child, from, block, &within);
-        if self.retired.is_empty() {
-            return found;
-        }
-        for position in self.retired.iter().copied() {
-            let changes = self.payloads.get(position).expect("a retired position names a payload");
-            let Some(item) = crate::generation::storage_from(changes, child, from) else {
-                continue;
-            };
-            let key = changes.storage_key(item);
-            if within(key)
-                && found
-                    .as_ref()
-                    .is_none_or(|next| key < next.version.0.storage_key(next.version.1))
-            {
-                found = Some(HeldNext { version: (Arc::clone(changes), item), visible: false });
-            }
-        }
-        let candidate = found?.version;
-        let key = candidate.0.storage_key(candidate.1);
-        Some(match self.version(child, key, block) {
-            Some(version) => HeldNext { version, visible: true },
-            None => HeldNext { version: candidate, visible: false },
-        })
-    }
-
-    fn version(&self, child: Option<&[u8]>, key: &[u8], at: u32) -> Option<(Arc<Changes>, u32)> {
-        if self.blocks.is_empty() {
-            return None;
-        }
-        reach(held_rows(&self.blocks), OverlayEvent::Classified);
-        let indexed = held_version(&self.blocks, child, key, at);
-        for position in self.retired.iter().rev().copied() {
-            let changes = self.payloads.get(position).expect("a retired position names a payload");
-            if changes.number() > at {
-                continue;
-            }
-            if indexed.as_ref().is_some_and(|(newer, _)| newer.number() > changes.number()) {
-                break;
-            }
-            if let Some(item) = crate::generation::written(changes, child, key) {
-                return Some((Arc::clone(changes), item));
-            }
-        }
-        indexed
-    }
-}
-
-impl Drop for Lineage {
-    fn drop(&mut self) {
-        // reason: sources keep one payload for each block.
-        for (block, changes) in self.blocks.iter().zip(self.payloads.iter()) {
-            // reason: the decrement orders with the other sources' decrements, so the last one
-            // sees every earlier source's reads of the block finished.
-            let last = block.0.readers.fetch_sub(1, core::sync::atomic::Ordering::AcqRel) == 1;
-            // reason: pairs with the `Release` store of the retirement.
-            if last && block.0.retired.load(core::sync::atomic::Ordering::Acquire) {
-                block.0.rows.remove_unowned(&block.0, changes);
-            }
-        }
     }
 }
 
@@ -912,31 +615,23 @@ impl BlockOverlay {
     }
 
     /// The block's payload until the drain releases it.
+    #[cfg(test)]
     pub(crate) fn payload(&self) -> Option<Arc<Changes>> {
         self.0.changes.load_full()
     }
 
     /// Relinquishes the writer's payload after installing the publication whose DRAINED covers
-    /// it. Captured lineages retain their payloads and index entries independently.
+    /// it. Previously captured lineages keep their payloads.
     pub(crate) fn release(&self) {
         // reason: a block is drained once, while its generation still holds its payload.
         let changes =
             self.0.changes.swap(None).expect("a drained block keeps its payload until its release");
         reach(&self.0.rows, OverlayEvent::Taken);
-        self.0.rows.retire(&self.0, &changes);
+        drop(changes);
     }
 
-    /// Retires a block that left the tree unfinalized. Its entries leave the index when no
-    /// captured source needs them; every handle keeps its payload and journal.
-    pub(crate) fn retire(&self) {
-        // reason: only a finalized block's release takes a payload, and a block leaves the tree
-        // once, either finalized or not.
-        let changes = self.payload().expect("an unfinalized block keeps its payload");
-        self.0.rows.retire(&self.0, &changes);
-    }
-
-    /// The block whose payload is `changes` and whose update built `journal`, indexed; then the
-    /// oldest in-memory journals beyond the store's capacity spill.
+    /// A block with its payload and indexed journal. Spills the oldest journals above
+    /// the store's memory limit.
     pub(crate) fn new(
         rows: Arc<NonCanonicalOverlay>,
         changes: Arc<Changes>,
@@ -947,22 +642,13 @@ impl BlockOverlay {
         let journal = Arc::new(arc_swap::ArcSwap::from_pointee(BlockJournal::Memory(journal)));
         // reason: the number only orders journals; no other memory is published through it.
         let created = rows.created.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let index = rows.insert(&changes, created, &journal);
+        let index = rows.insert(created, &journal);
         {
             let mut memory = rows.memory.lock();
             let _ = memory.insert(created, (Arc::clone(&journal), bytes));
             rows.cache.hold(bytes);
         }
         rows.cache.yield_to_journals();
-        #[expect(
-            clippy::disallowed_types,
-            reason = "the flags and the count that the fields of `OverlayEntry` declare"
-        )]
-        let (indexed, retired, readers) = (
-            core::sync::atomic::AtomicBool::new(true),
-            core::sync::atomic::AtomicBool::new(false),
-            core::sync::atomic::AtomicUsize::new(0),
-        );
         let held = Arc::new(OverlayEntry {
             number: changes.number(),
             slot: Arc::downgrade(&changes),
@@ -970,154 +656,11 @@ impl BlockOverlay {
             journal,
             index,
             created,
-            indexed,
-            retired,
-            readers,
             rows,
         });
         held.rows.spill()?;
         Ok(Self(held))
     }
-}
-
-fn held_rows(held: &[BlockOverlay]) -> &Arc<NonCanonicalOverlay> {
-    // reason: above captures only a chain with a last block.
-    &held.last().expect("held chain has a last block").0.rows
-}
-
-/// Whether the version at `number` written by `slot` is one of `held`'s blocks.
-pub(crate) fn held_visible(held: &[BlockOverlay], number: u32, slot: usize) -> bool {
-    held.binary_search_by_key(&number, BlockOverlay::number)
-        .ok()
-        .and_then(|index| held.get(index))
-        .is_some_and(|block| block.0.slot.as_ptr().addr() == slot)
-}
-
-fn held_newest<'versions>(
-    held: &[BlockOverlay],
-    mut versions: impl Iterator<Item = &'versions IndexedVersion>,
-) -> Option<&'versions IndexedVersion> {
-    versions.find(|row| written_by_held(held, row))
-}
-
-/// Whether `row` was written by one of `held`'s blocks.
-fn written_by_held(held: &[BlockOverlay], row: &IndexedVersion) -> bool {
-    let (_, (number, slot)) = row.position();
-    held_visible(held, number, slot)
-}
-
-/// Whether `candidate` is a version of `key` written at or above block `first`.
-fn of_key_from(
-    candidate: &IndexedVersion,
-    key: &crate::generation::KeyRef<'_>,
-    first: u32,
-) -> bool {
-    let (candidate, (number, _)) = candidate.position();
-    candidate == *key && number >= first
-}
-
-/// The newest version of `key` at or below `at` that one of `held`'s indexed blocks wrote.
-pub(crate) fn held_version(
-    held: &[BlockOverlay],
-    child: Option<&[u8]>,
-    key: &[u8],
-    at: u32,
-) -> Option<(Arc<Changes>, u32)> {
-    let key = crate::generation::KeyRef::Storage { child, key };
-    // reason: every caller's chain has a first block.
-    let first = held.first().expect("held chain has a first block").number();
-    let rows = held_rows(held).rows.read();
-    let end = Position { key, at: (at, usize::MAX) };
-    held_newest(
-        held,
-        rows_of(&rows, Bound::Unbounded, Bound::Included(&end))
-            .rev()
-            .take_while(|candidate| of_key_from(candidate, &key, first)),
-    )
-    .map(IndexedVersion::found)
-}
-
-/// A held index key's version and whether a block of the walk's generation at or below its block
-/// wrote it.
-pub(crate) struct HeldNext {
-    pub version: (Arc<Changes>, u32),
-    pub visible: bool,
-}
-
-/// The least storage key of `child` from `from` in the held index, a key `within` refuses ending
-/// the walk: with its newest version one of `held`'s blocks at or below `at` wrote, and `true`;
-/// or, when none did, its first version and `false`, so the caller steps past it with the index
-/// released between keys. The held index's key order, so no block is searched.
-pub(crate) fn held_next(
-    held: &[BlockOverlay],
-    child: Option<&[u8]>,
-    from: &Bound<&[u8]>,
-    at: u32,
-    within: impl Fn(&[u8]) -> bool,
-) -> Option<HeldNext> {
-    let (key, block) = match *from {
-        Bound::Included(key) => (key, (0, 0)),
-        Bound::Excluded(key) => (key, (u32::MAX, usize::MAX)),
-        Bound::Unbounded => (&[][..], (0, 0)),
-    };
-    let start = Position { key: crate::generation::KeyRef::Storage { child, key }, at: block };
-    let start = match from {
-        Bound::Excluded(_) => Bound::Excluded(&start),
-        Bound::Included(_) | Bound::Unbounded => Bound::Included(&start),
-    };
-    let rows = held_rows(held).rows.read();
-    let mut first: Option<(&[u8], &IndexedVersion)> = None;
-    let mut newest: Option<&IndexedVersion> = None;
-    for row in rows_of(&rows, start, Bound::Unbounded) {
-        let (crate::generation::KeyRef::Storage { child: written, key: row_key }, (number, slot)) =
-            row.position()
-        else {
-            break;
-        };
-        if written != child {
-            break;
-        }
-        match first {
-            Some((found, _)) if found != row_key => break,
-            Some(_) => {}
-            None if !within(row_key) => break,
-            None => first = Some((row_key, row)),
-        }
-        if number <= at && held_visible(held, number, slot) {
-            newest = Some(row);
-        }
-    }
-    let (_, first) = first?;
-    let (row, visible) = match newest {
-        Some(row) => (row, true),
-        None => (first, false),
-    };
-    Some(HeldNext { version: row.found(), visible })
-}
-
-/// The oldest version of `key` within `blocks` that one of `held`'s blocks wrote. The range is
-/// fenced to `held`'s first and last blocks, and the guard covers one selection.
-pub(crate) fn held_version_from(
-    held: &[BlockOverlay],
-    child: Option<&[u8]>,
-    key: &[u8],
-    blocks: RangeInclusive<u32>,
-) -> Option<(Arc<Changes>, u32)> {
-    // reason: every caller's chain has a first and a last block.
-    let (first, last) = (
-        held.first().expect("held chain has a first block").number(),
-        held.last().expect("held chain has a last block").number(),
-    );
-    let (start, end) = ((*blocks.start()).max(first), (*blocks.end()).min(last));
-    if start > end {
-        return None;
-    }
-    let key = crate::generation::KeyRef::Storage { child, key };
-    let rows = held_rows(held).rows.read();
-    let (start, end) = (Position { key, at: (start, 0) }, Position { key, at: (end, usize::MAX) });
-    rows_of(&rows, Bound::Included(&start), Bound::Included(&end))
-        .find(|candidate| written_by_held(held, candidate))
-        .map(IndexedVersion::found)
 }
 
 /// The state at one block, served through the SDK trie backend over `S`.
@@ -1150,6 +693,8 @@ pub struct FlatStorage {
     code: OnceLock<Option<H256>>,
     /// Concurrent first uses must read the code-identity row only once.
     resolving_code: parking_lot::Mutex<()>,
+    /// The held part of the finalized state after `at`.
+    branch: Arc<Branch>,
     unfinalized: Option<Arc<LineageHead>>,
     chain: Arc<Chain>,
     cache: Arc<SharedCache>,
@@ -1201,6 +746,8 @@ fn resumes(cursor: &ReadCursor, child: Option<&ChildInfo>, key: &[u8]) -> bool {
 /// The fixed lineage over the captured finalized base, shared by this State and its cursors.
 struct LineageHead {
     source: Arc<Lineage>,
+    /// The held part of the state after `at`.
+    branch: Arc<Branch>,
     at: block::Key,
     #[expect(
         clippy::disallowed_types,
@@ -1537,6 +1084,13 @@ impl BlockTrie<FlatStorage> {
             Some(block::Key { number, hash: _ }) => number,
             None => 0,
         };
+        let branch = match at {
+            Some(at) if at.number <= published.published.drained() => {
+                Arc::new(Branch::drained(Arc::new(at)))
+            }
+            Some(at) => Arc::clone(published.branch_at(at.number)),
+            None => Arc::clone(published.published.held.drained()),
+        };
         #[expect(clippy::disallowed_types, reason = "the cell that the `merkle` field declares")]
         let merkle = match merkle {
             Some(merkle) => OnceLock::from(merkle),
@@ -1559,6 +1113,7 @@ impl BlockTrie<FlatStorage> {
             merkle,
             code,
             resolving_code: parking_lot::Mutex::new(()),
+            branch,
             unfinalized: None,
             chain,
             cache,
@@ -1568,11 +1123,32 @@ impl BlockTrie<FlatStorage> {
         }))
     }
 
-    /// The state after `blocks` over this finalized head's state, each block extending the one
-    /// before it and the first extending the head, each materialized once at its import over the
-    /// block before it, so no root is computed again. Their handles own the journals of every
-    /// held block this state reads.
+    /// The state after `blocks` over this state, which no publication need hold: their held
+    /// parts are made here.
     pub(crate) fn above(self, blocks: &[&Materialized]) -> Result<Self, StoreError> {
+        let _ = self.following(blocks)?;
+        let mut branch = Arc::clone(self.flat().branch());
+        for block in blocks {
+            branch = Arc::new(branch.child(&block.hash, &block.changes));
+        }
+        self.extended(blocks, branch)
+    }
+
+    /// The state after `blocks` over this state, the last of which `held` holds.
+    pub(crate) fn held_above(
+        self,
+        blocks: &[&Materialized],
+        held: &HeldBlocks,
+    ) -> Result<Self, StoreError> {
+        let top = self.following(blocks)?;
+        // reason: a publication holds its base and every block with state that its tree answers.
+        let branch = Arc::clone(held.branch(&top).expect("the last block is held"));
+        self.extended(blocks, branch)
+    }
+
+    /// The last of `blocks`, or this state's block where there are none, each extending the one
+    /// before it and the first extending this state's block.
+    fn following(&self, blocks: &[&Materialized]) -> Result<block::Key, StoreError> {
         let mut position = self.flat().position()?;
         for block in blocks {
             let header = &block.header;
@@ -1583,6 +1159,13 @@ impl BlockTrie<FlatStorage> {
             }
             position = block::Key { number: header.number, hash: block.hash.0 };
         }
+        Ok(position)
+    }
+
+    /// The state after `blocks`, whose last block's held part is `branch`. Each was materialized
+    /// once at its import over the block before it, so no root is computed again. Their handles
+    /// own the journals of every held block this state reads.
+    fn extended(self, blocks: &[&Materialized], branch: Arc<Branch>) -> Result<Self, StoreError> {
         let Some(top) = blocks.last() else { return Ok(self) };
         let mut flat = self.trie.into_storage();
         *flat.cursor.get_mut() = None;
@@ -1596,6 +1179,7 @@ impl BlockTrie<FlatStorage> {
         let merkle = OnceLock::new();
         let applied = LineageHead {
             source: Arc::new(Lineage::new(runs.into_boxed_slice())),
+            branch,
             at: block::Key { number: top.header.number, hash: top.hash.0 },
             merkle,
             header_root: top.header.state_root,
@@ -1645,6 +1229,20 @@ impl FlatStorage {
                 Ok(at)
             }
         }
+    }
+
+    /// The held part of this state.
+    pub(crate) fn branch(&self) -> &Arc<Branch> {
+        match &self.unfinalized {
+            Some(applied) => &applied.branch,
+            None => &self.branch,
+        }
+    }
+
+    /// The layers of this state, or of the finalized state beneath any held chain where `branch`
+    /// is that state's, and none before the first block.
+    fn layers<'state>(&self, branch: &'state Arc<Branch>) -> Option<kept::Layers<'state>> {
+        self.at.map(|at| kept::Layers { block: at.number, branch })
     }
 
     pub(crate) fn merkle(&self) -> Result<&MerkleValues, StoreError> {
@@ -1794,8 +1392,8 @@ impl FlatStorage {
             if let Element::Short { key: _, hashed: true, value } = element
                 && value.as_ref() == hash.as_bytes()
             {
-                return self.base_storage(
-                    self.at.map(|at| at.number),
+                return self.layered(
+                    self.layers(&self.branch),
                     Some(merkle),
                     None,
                     element.key(),
@@ -1839,10 +1437,10 @@ impl FlatStorage {
             };
             let base = if short { 0 } else { element.key().len() };
             let rows = self
-                .rows_over(
+                .rows_of(
                     None,
                     &(Bound::Included(start.as_slice()), end.as_ref().map(Vec::as_slice)),
-                    None,
+                    &self.branch,
                 )?
                 .map(|row| without_base(row, base));
             let depth = if short { 0 } else { nibbles(prefix) - 2 * base };
@@ -1869,8 +1467,8 @@ impl FlatStorage {
             let Some((keyspace, relative)) = prefix.0.split_at_checked(length) else { break };
             let child = ChildInfo::new_default(keyspace);
             // reason: a stored child root is the 32-byte root the store computed for it.
-            let root = self.base_storage(
-                self.at.map(|at| at.number),
+            let root = self.layered(
+                self.layers(&self.branch),
                 Some(merkle),
                 None,
                 &child.prefixed_storage_key(),
@@ -1893,8 +1491,11 @@ impl FlatStorage {
         prefix: &Prefix<'_>,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let mut rows = Vec::new();
-        let listed =
-            self.rows_over(Some(child), &(Bound::Included(prefix.0), Bound::Unbounded), None)?;
+        let listed = self.rows_of(
+            Some(child),
+            &(Bound::Included(prefix.0), Bound::Unbounded),
+            &self.branch,
+        )?;
         for row in listed {
             let (key, StorageBytes { hashed, bytes: value }) = row?;
             match below(&key, prefix) {
@@ -2073,36 +1674,29 @@ impl FlatStorage {
         child: Option<&ChildInfo>,
         bounds: &(Bound<&[u8]>, Bound<&[u8]>),
     ) -> Result<Rows, StoreError> {
-        self.rows_over(child, bounds, self.unfinalized.as_ref())
+        self.rows_of(child, bounds, self.branch())
     }
 
-    /// The rows within `bounds` of the captured finalized base, merged with the fixed lineage.
-    fn rows_over(
+    /// The rows within `bounds` of the state whose held part is `branch`: this state, or the
+    /// finalized state beneath any held chain.
+    fn rows_of(
         &self,
         child: Option<&ChildInfo>,
         bounds: &(Bound<&[u8]>, Bound<&[u8]>),
-        applied: Option<&Arc<LineageHead>>,
+        branch: &Arc<Branch>,
     ) -> Result<Rows, StoreError> {
         let genesis = self.chain.genesis_hash();
-        let block = self.at.map(|at| at.number);
-        let held = applied.map(|applied| HeldRun {
-            source: Arc::clone(&applied.source),
-            child: child.cloned(),
-            from: bounds.0.map(Vec::from),
-            merge: None,
-            next: None,
-        });
         let entries = entries(child, bounds, || Ok(self.held()?.clone()))?;
         if matches!(entries, kept::Entries::Single(_)) && self.merkle.get().is_none() {
             let _ = self.position()?;
         }
+        let layers = self.layers(branch);
         let current =
-            kept::HistoryRows::new(&self.publication, &genesis, block, entries, None, bounds)?;
+            kept::HistoryRows::of(&self.publication, &genesis, layers, entries, None, bounds)?;
         let end = bounds.1.map(Vec::from);
         let ended = inverted(&bounds.0, &bounds.1);
         Ok(Rows {
             current: Some(Current::Pairs { rows: current, next: None }),
-            held,
             end,
             last: None,
             ended,
@@ -2110,12 +1704,11 @@ impl FlatStorage {
     }
 }
 
-/// The existing finalized/held merge, with one position shared by key and pair iteration.
+/// A state's rows, with one position shared by key and pair iteration.
 pub struct Rows {
     current: Option<Current>,
-    held: Option<HeldRun>,
     end: Bound<Vec<u8>>,
-    /// Changing read mode also resumes after consumed held deletions.
+    /// The last key handed out, after which a change of read mode resumes.
     last: Option<Vec<u8>>,
     ended: bool,
 }
@@ -2130,20 +1723,22 @@ impl core::fmt::Debug for Rows {
 }
 
 enum Current {
-    Pairs { rows: kept::HistoryRows<crate::file::raw::Row>, next: Option<StoragePair> },
-    Keys { rows: kept::HistoryRows<crate::file::raw::KeyRow>, next: Option<KeyOwned> },
+    /// Pairs, and the pair read ahead while a change to keys waits for the batch's last.
+    Pairs {
+        rows: kept::HistoryRows<crate::file::raw::Row>,
+        next: Option<StoragePair>,
+    },
+    Keys(kept::HistoryRows<crate::file::raw::KeyRow>),
 }
 
-type KeyOwned = Result<(Vec<u8>, ()), StoreError>;
-
-/// A row of a merge, owned: the key, and its value with the threshold flag or `None` for a
-/// deletion or a projection to keys.
+/// A row of a walk, owned: the key, and its value with the threshold flag or `None` for a
+/// projection to keys.
 struct ReadRow {
     key: Vec<u8>,
     value: Option<StorageBytes<Vec<u8>>>,
 }
 
-/// What a step of the merge hands out: keys alone, or keys with their values.
+/// What a step hands out: keys alone, or keys with their values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadMode {
     Keys,
@@ -2151,56 +1746,24 @@ enum ReadMode {
 }
 
 impl Current {
-    fn head(&mut self) -> Result<Option<&[u8]>, StoreError> {
-        match self {
-            Self::Pairs { rows, next } => peeked(rows, next),
-            Self::Keys { rows, next } => peeked(rows, next),
-        }
-    }
-
-    fn take(&mut self) -> Option<Result<ReadRow, StoreError>> {
-        match self {
-            Self::Pairs { rows: _, next } => {
-                next.take().map(|row| row.map(|(key, value)| ReadRow { key, value: Some(value) }))
+    fn next(&mut self) -> Result<Option<ReadRow>, StoreError> {
+        Ok(match self {
+            Self::Pairs { rows, next } => match next.take().or_else(|| rows.next()) {
+                Some(row) => row.map(|(key, value)| Some(ReadRow { key, value: Some(value) }))?,
+                None => None,
+            },
+            Self::Keys(rows) => {
+                rows.next().transpose()?.map(|(key, ())| ReadRow { key, value: None })
             }
-            Self::Keys { rows: _, next } => {
-                next.take().map(|row| row.map(|(key, ())| ReadRow { key, value: None }))
-            }
-        }
+        })
     }
-}
-
-/// The key of `rows`' next row, read into `next` where it holds none; a failed read is returned
-/// and leaves `next` empty.
-fn peeked<'next, V>(
-    rows: &mut impl Iterator<Item = Result<(Vec<u8>, V), StoreError>>,
-    next: &'next mut Option<Result<(Vec<u8>, V), StoreError>>,
-) -> Result<Option<&'next [u8]>, StoreError> {
-    if next.is_none() {
-        *next = rows.next();
-    }
-    if let Some(Err(error)) = next.take_if(|row| row.is_err()) {
-        return Err(error);
-    }
-    Ok(next.as_ref().and_then(|row| row.as_ref().ok()).map(|(key, _)| key.as_slice()))
 }
 
 impl Rows {
-    /// Continues the merge over the captured lineage, keeping its position across drain.
-    fn follow(&mut self) {
-        let Some(run) = &mut self.held else { return };
-        if run.next.is_none() {
-            run.next = run.seek(self.last.as_deref(), &self.end.as_ref().map(Vec::as_slice));
-            if run.next.is_none() {
-                self.held = None;
-            }
-        }
-    }
-
-    /// Projects the base rows to pairs for `Pairs`, or to keys once no pair is buffered.
+    /// Projects the rows to pairs for `Pairs`, or to keys once no pair is buffered.
     fn project(&mut self, projection: ReadMode) -> Result<(), StoreError> {
         let projected = match &mut self.current {
-            Some(Current::Keys { rows: _, next: _ }) => projection == ReadMode::Pairs,
+            Some(Current::Keys(_)) => projection == ReadMode::Pairs,
             Some(Current::Pairs { rows, next }) if projection == ReadMode::Keys => {
                 if next.is_none() {
                     *next = rows.buffered();
@@ -2212,12 +1775,8 @@ impl Rows {
         if projected {
             let after = self.last.as_deref();
             self.current = Some(match self.current.take().expect("a live cursor keeps its rows") {
-                Current::Keys { rows, next: _ } => {
-                    Current::Pairs { rows: rows.project(after)?, next: None }
-                }
-                Current::Pairs { rows, next: _ } => {
-                    Current::Keys { rows: rows.project(after)?, next: None }
-                }
+                Current::Keys(rows) => Current::Pairs { rows: rows.project(after)?, next: None },
+                Current::Pairs { rows, next: _ } => Current::Keys(rows.project(after)?),
             });
         }
         Ok(())
@@ -2228,42 +1787,18 @@ impl Rows {
             return None;
         }
         let result = (|| {
-            loop {
-                self.follow();
-                self.project(projection)?;
-                let current =
-                    self.current.as_mut().expect("a live cursor keeps its rows until it ends");
-                let candidate = self
-                    .held
-                    .as_ref()
-                    .and_then(|run| run.next.as_ref())
-                    .map(|selected| selected.key.as_slice());
-                let key = current.head()?;
-                let select =
-                    candidate.is_some_and(|selected| key.is_none_or(|key| selected <= key));
-                let consume = select && key == candidate;
-                if consume {
-                    drop(current.take());
-                }
-                let next = if select {
-                    match self.take_held(projection) {
-                        Some(row) => row,
-                        None => continue,
-                    }
-                } else {
-                    match current.take() {
-                        Some(row) => row?,
-                        None => return Ok(None),
-                    }
-                };
-                self.remember(&next.key);
-                return Ok(Some(next));
+            self.project(projection)?;
+            let current =
+                self.current.as_mut().expect("a live cursor keeps its rows until it ends");
+            let next = current.next()?;
+            if let Some(row) = &next {
+                self.remember(&row.key);
             }
+            Ok(next)
         })();
         if !matches!(result, Ok(Some(_))) {
             self.ended = true;
             self.current = None;
-            self.held = None;
         }
         result.transpose()
     }
@@ -2276,30 +1811,6 @@ impl Rows {
                 last.extend_from_slice(key);
             }
             None => self.last = Some(Vec::from(key)),
-        }
-    }
-
-    /// The chain's selected row, or `None` for a deletion, which is passed over while projection
-    /// resumes after it.
-    fn take_held(&mut self, projection: ReadMode) -> Option<ReadRow> {
-        // reason: the caller selected the chain's next row.
-        let ReadRow { key, value } = self
-            .held
-            .as_mut()
-            .and_then(|run| run.next.take())
-            .expect("the selected chain row is present");
-        match value {
-            Some(value) => Some(ReadRow {
-                key,
-                value: match projection {
-                    ReadMode::Pairs => Some(value),
-                    ReadMode::Keys => None,
-                },
-            }),
-            None => {
-                self.last = Some(key);
-                None
-            }
         }
     }
 
@@ -2321,101 +1832,6 @@ impl Iterator for Rows {
         self.step(ReadMode::Pairs).map(|row| {
             row.map(|step| (step.key, step.value.expect("a pair step projects its value")))
         })
-    }
-}
-
-/// A cursor's fixed lineage, merge position and next row.
-struct HeldRun {
-    source: Arc<Lineage>,
-    child: Option<ChildInfo>,
-    from: Bound<Vec<u8>>,
-    merge: Option<HeldMerge>,
-    next: Option<ReadRow>,
-}
-
-impl HeldRun {
-    fn seek(&mut self, last: Option<&[u8]>, to: &Bound<&[u8]>) -> Option<ReadRow> {
-        let child = self.child.as_ref().map(ChildInfo::storage_key);
-        let from = match last {
-            Some(last) => Bound::Excluded(last),
-            None => self.from.as_ref().map(Vec::as_slice),
-        };
-        let merge = self
-            .merge
-            .get_or_insert_with(|| HeldMerge::seeded(&self.source.payloads, child, &from));
-        merge.next(&self.source.payloads, to)
-    }
-}
-
-/// One block's next row in a merge: its key, owned, the block's position in the merged blocks,
-/// the row's item and the end of the block's rows in the merged namespace. Heads order by the
-/// least key first and, among equal keys, the newest block, so `BinaryHeap`, a max-heap, pops
-/// the version a read selects.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Head {
-    key: core::cmp::Reverse<Vec<u8>>,
-    position: usize,
-    item: u32,
-    end: u32,
-}
-
-/// An ordered merge of the captured payloads in one namespace. Each step visits only the
-/// blocks that wrote its key, without taking an index guard.
-struct HeldMerge(std::collections::BinaryHeap<Head>);
-
-impl HeldMerge {
-    /// Each selected block's first row in `child`, positioned by binary search.
-    fn seeded(held: &[Arc<Changes>], child: Option<&[u8]>, from: &Bound<&[u8]>) -> Self {
-        let mut heads = std::collections::BinaryHeap::with_capacity(held.len());
-        for (position, changes) in held.iter().enumerate() {
-            let Some(rows) = crate::generation::namespace(changes, child) else { continue };
-            let Some(item) = crate::generation::rows_from(&rows, from) else { continue };
-            heads.push(Head {
-                key: core::cmp::Reverse(Vec::from(changes.storage_key(item))),
-                position,
-                item,
-                end: rows.item(rows.len()),
-            });
-        }
-        Self(heads)
-    }
-
-    /// The newest version of the least key, advancing every block that wrote it.
-    fn next(&mut self, held: &[Arc<Changes>], to: &Bound<&[u8]>) -> Option<ReadRow> {
-        let peeked = self.0.peek()?;
-        if match *to {
-            Bound::Included(to) => peeked.key.0.as_slice() > to,
-            Bound::Excluded(to) => peeked.key.0.as_slice() >= to,
-            Bound::Unbounded => false,
-        } {
-            return None;
-        }
-        // reason: peeked above.
-        let newest = self.0.pop().expect("a peeked head is still in the heap");
-        let changes = held.get(newest.position).expect("a head names a selected block");
-        let value = crate::generation::value(changes, newest.item).map(
-            |StorageBytes { hashed, bytes: value }| StorageBytes {
-                hashed,
-                bytes: Vec::from(value),
-            },
-        );
-        let key = newest.key.0.clone();
-        self.advance(changes, newest);
-        while self.0.peek().is_some_and(|older| older.key.0 == key) {
-            // reason: peeked above.
-            let older = self.0.pop().expect("a peeked head is still in the heap");
-            self.advance(held.get(older.position).expect("a head names a selected block"), older);
-        }
-        Some(ReadRow { key, value })
-    }
-
-    fn advance(&mut self, changes: &Changes, mut head: Head) {
-        head.item += 1;
-        if head.item < head.end {
-            head.key.0.clear();
-            head.key.0.extend_from_slice(changes.storage_key(head.item));
-            self.0.push(head);
-        }
     }
 }
 

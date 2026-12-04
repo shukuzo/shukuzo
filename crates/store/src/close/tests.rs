@@ -646,7 +646,7 @@ fn install_drained(store: &Store, number: u32, rows: &[RawRow], header: &Header)
     store.commit_flushed(write, store.core().facts()).unwrap();
     crate::store::tests::overlay(store, merkle(rows));
     let mut published = store.core().facts();
-    published.drained = number;
+    published.held = crate::state::held::tests::over(number);
     store.core().install(store.core().opened(published).unwrap());
 }
 /// Names the absent `:code` and `:heappages` of the state at `block` in code history.
@@ -1252,7 +1252,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
         );
         if accepted {
             let store = reopened.unwrap();
-            assert_eq!(store.core().published.load().published.drained, drained);
+            assert_eq!(store.core().published.load().published.drained(), drained);
             assert_eq!(store.core().published.load().published.finalized, head);
             assert_eq!(records(&store.core().db), before);
             drop(store);

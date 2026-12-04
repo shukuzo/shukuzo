@@ -320,22 +320,6 @@ impl Changes {
             .expect("a span lies within the encoding")
     }
 
-    /// The item of the storage row whose key starts at `start`.
-    pub(crate) fn item_of(&self, start: u32) -> u32 {
-        // reason: a row's key starts after its row's offset, and the first row's offset is the
-        // least, so at least one offset lies below `start`.
-        narrow(self.items.partition_point(|offset| *offset < start)) - 1
-    }
-
-    /// The child whose namespace holds the storage row whose key starts at `start`: none for the
-    /// main trie's rows, found without a search when the changes write no child.
-    pub(crate) fn namespace_at(&self, start: u32) -> Option<&[u8]> {
-        if self.children.is_empty() {
-            return None;
-        }
-        self.child_of(self.item_of(start)).map(|child| self.child(child).0)
-    }
-
     /// The storage row at `item`, which `walked` accepted.
     pub(crate) fn storage_row(&self, item: u32) -> (&[u8], Option<&[u8]>) {
         let mut input = self.at(item);

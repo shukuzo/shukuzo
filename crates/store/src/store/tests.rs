@@ -553,7 +553,9 @@ fn minimum_blocks_per_file_prepares_a_bounded_finality_batch() {
     reason = "the test owns the reader thread that holds a root across finality and drain."
 )]
 fn reader_holding_a_root_still_bounds_the_overlay() {
-    use crate::generation::tests::changes;
+    use crate::generation::{Direction, tests::changes};
+
+    let entry = Entry::Main(Entry::of(b"a").into_owned());
     let mut overlay = GenerationQueue::new(Arc::new(Event::new()), SEGMENT_BLOCKS);
     let (first_next, first_replacement) = overlay.prepare(&held(&[changes(0)])).unwrap();
     overlay.install(first_next, first_replacement);
@@ -569,7 +571,7 @@ fn reader_holding_a_root_still_bounds_the_overlay() {
         // Only the reader holds the generation: the overlay keeps none once drained.
         let reader = scope.spawn(move || {
             generation
-                .get(None, b"a".as_slice(), 0, |_, _, _| {
+                .ordered_next(Some(&entry), None, 0..=0, None, Direction::Forward, |_, _, _| {
                     let _ = parked.wait();
                     let _ = release.wait();
                     Ok(())
@@ -726,6 +728,19 @@ fn overlay_preparation_preserves_live_roots_ranges_and_ordinals_until_install() 
     overlay.install(first_next, first_replacement);
     let original = Arc::clone(&overlay.generations[0].generation);
     let original_payloads = original.payloads().map(|payloads| payloads.len());
+    let entry = Entry::Main(Entry::of(b"key").into_owned());
+    let read = |generation: &crate::generation::Generation, through| {
+        generation
+            .ordered_next(
+                Some(&entry),
+                None,
+                start..=through,
+                None,
+                crate::generation::Direction::Reverse,
+                |_, block, _| Ok(block),
+            )
+            .unwrap()
+    };
     let batch = [
         numbered_changes(start + 1),
         numbered_changes(start + 2),
@@ -743,17 +758,9 @@ fn overlay_preparation_preserves_live_roots_ranges_and_ordinals_until_install() 
     assert_eq!(overlay.active, Some(0));
     assert_eq!(overlay.next, 1);
     assert_eq!(original.payloads().map(|payloads| payloads.len()), original_payloads);
+    assert_eq!(read(&original, start + 2), crate::generation::Lookup::Found(start));
     assert_eq!(
-        original.get(None, b"key".as_slice(), start + 2, |_, block, _| Ok(block)).unwrap(),
-        crate::generation::Lookup::Found(start)
-    );
-    assert_eq!(
-        replacement
-            .as_ref()
-            .unwrap()
-            .candidate
-            .get(None, b"key".as_slice(), start + 2, |_, block, _| Ok(block))
-            .unwrap(),
+        read(&replacement.as_ref().unwrap().candidate, start + 2),
         crate::generation::Lookup::Found(start + 2)
     );
     // Dropping an unpublished candidate leaves the live overlay unchanged.
@@ -765,15 +772,9 @@ fn overlay_preparation_preserves_live_roots_ranges_and_ordinals_until_install() 
     overlay.install(installed, installed_replacement);
     assert!(Arc::ptr_eq(&original, &overlay.generations[0].generation));
     assert_eq!(overlay.generations[0].blocks, start..=start + 2);
+    assert_eq!(read(&original, start + 2), crate::generation::Lookup::Found(start + 2));
     assert_eq!(
-        original.get(None, b"key".as_slice(), start + 2, |_, block, _| Ok(block)).unwrap(),
-        crate::generation::Lookup::Found(start + 2)
-    );
-    assert_eq!(
-        overlay.generations[1]
-            .generation
-            .get(None, b"key".as_slice(), start + 4, |_, block, _| Ok(block))
-            .unwrap(),
+        read(&overlay.generations[1].generation, start + 4),
         crate::generation::Lookup::Found(start + 4)
     );
 }
@@ -2007,7 +2008,14 @@ pub(crate) fn overlay(store: &Store, merkle: MerkleValues) {
 /// A State over directly written rows, whose Merkle values supply its root without a header.
 pub(crate) fn state(store: &Store) -> Result<BlockTrie<FlatStorage>, StoreError> {
     let hold = Hold::Work(store.head_lease());
-    let published = store.core.published.load_full();
+    let mut facts = store.core.facts();
+    // reason: directly written rows describe the head, so without a generation it has drained.
+    if facts.generations.is_empty()
+        && let Some((number, hash)) = facts.finalized
+    {
+        facts.held = HeldBlocks::new(&crate::block::Key { number, hash: hash.0 });
+    }
+    let published = Arc::new(store.core.opened(facts)?);
     BlockTrie::new(
         crate::state::FinalizedView {
             core: Arc::clone(&store.core),
@@ -2688,7 +2696,7 @@ fn finalization_keeps_head_readers() {
         let closing = store.closing.lock();
         assert!(store.drain(&closing, None).unwrap());
     }
-    assert_eq!(store.core.published.load().published.drained, second.number);
+    assert_eq!(store.core.published.load().published.drained(), second.number);
     assert_eq!(old.merkle().unwrap().root(), first.state_root);
     assert_eq!(old.storage(b"a").unwrap(), Some(Vec::from(b"old")));
     assert_eq!(old.child_storage(&child_a, b"bc").unwrap(), Some(Vec::from(b"one")));
@@ -3788,7 +3796,7 @@ fn open_computes_one_root_update_per_held_block() {
         Vec::new(),
     )
     .unwrap();
-    assert!(store.core.published.load().published.drained < headers[0].number);
+    assert!(store.core.published.load().published.drained() < headers[0].number);
     drop(store);
     let reopened = chain.reopen_pruned(directory.path(), Pruning { states: None, blocks: None });
     assert_eq!(reopened.root_updates(), 5, "3 finalized and 2 unfinalized held blocks");

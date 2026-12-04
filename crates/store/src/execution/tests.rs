@@ -690,7 +690,7 @@ fn historical_execution_never_moves_the_head() {
                 metadata,
                 state,
                 blocks,
-                store.core().published.load().published.drained,
+                store.core().published.load().published.drained(),
                 (children, bodies, counts, segments),
                 (info.best_number, info.best_hash, info.finalized_number, info.finalized_hash),
             )
@@ -1456,7 +1456,7 @@ fn below_the_warp_target() {
     let entry =
         shukuzo_core::merkle::Entry::Main(shukuzo_core::merkle::Entry::of(&key).into_owned());
     let published = store.core().published.load_full();
-    assert!(published.published.drained > WARP as u32, "W is below the flat state");
+    assert!(published.published.drained() > WARP as u32, "W is below the flat state");
     let snapshot = crate::file::Kind::Storage(crate::file::Storage::Snapshot(entry.clone()));
     assert!(
         !published.published.catalogue.contains_key(&(snapshot.clone(), STARTING)),
@@ -1748,7 +1748,7 @@ fn read_at_the_warp_target(written: u8, transient: bool, failures: &mut Vec<Stri
         "validation is below the starting state"
     );
     assert!(
-        store.core().published.load().published.drained > WARP as u32,
+        store.core().published.load().published.drained() > WARP as u32,
         "W is below the flat state"
     );
     // reason: the execution from the starting state records its ranges through its own record

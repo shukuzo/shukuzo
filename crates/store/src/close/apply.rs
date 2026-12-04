@@ -276,7 +276,7 @@ mod tests {
             let _ = history.store.close().unwrap();
         }
         drain_frozen(&history.store);
-        assert_eq!(history.store.core().published.load().published.drained, 2 * N - 1);
+        assert_eq!(history.store.core().published.load().published.drained(), 2 * N - 1);
         // reason: the first range after the bootstrap starts after its history head.
         assert!(matches!(
             boundary(&history),
@@ -572,7 +572,7 @@ mod tests {
             }
             let before = counted();
             drain_frozen(&store);
-            assert_eq!(store.core().published.load().published.drained, first + N - 1);
+            assert_eq!(store.core().published.load().published.drained(), first + N - 1);
             let drained = counted();
             assert_eq!(
                 drained[..4],

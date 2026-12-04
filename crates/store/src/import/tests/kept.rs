@@ -474,7 +474,7 @@ fn captured_reads_before_an_entrys_first_file_equal_the_sdk() {
     assert_eq!(published.published.complete, Some(1));
     assert_eq!(published.published.validated, Some(63));
     assert_eq!(published.published.states(63), vec![1..=63]);
-    assert_eq!(published.published.drained, 63);
+    assert_eq!(published.published.drained(), 63);
     assert_eq!(published.published.first_kept, 0);
     assert!(published.published.catalogue.keys().any(|(kind, from)| {
         matches!(kind, Kind::Storage(Storage::Changes(current)) if current == &entry) && *from > 2

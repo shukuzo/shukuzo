@@ -142,7 +142,7 @@ fn are_counted_where_their_files_are_written() {
         "{bootstrapped:?}"
     );
     let bootstrap = chain.headers[0].number;
-    assert_eq!(store.core.published.load().published.drained, bootstrap);
+    assert_eq!(store.core.published.load().published.drained(), bootstrap);
     assert_eq!(drained(&store), f64::from(bootstrap));
 
     let mut parent = chain.headers[0].clone();
@@ -201,7 +201,7 @@ fn are_counted_where_their_files_are_written() {
     assert_eq!(delta(("syncs", "directory")), 2);
     assert!(delta(("syncs", "database")) > 0 && delta(("bytes", "database")) > 0);
     assert_eq!((delta(("syncs", "state")), delta(("bytes", "state"))), (0, 0));
-    assert_eq!(store.core.published.load().published.drained, parent.number);
+    assert_eq!(store.core.published.load().published.drained(), parent.number);
     assert_eq!(drained(&store), f64::from(parent.number));
 
     settle(&store).unwrap();
@@ -237,7 +237,7 @@ fn a_refused_open_leaves_its_registry_to_a_retry() {
     for (key, count) in observed.counts() {
         assert_eq!(before[&key] + retried[&key], count, "{key:?}");
     }
-    assert_eq!(drained(&store), f64::from(store.core.published.load().published.drained));
+    assert_eq!(drained(&store), f64::from(store.core.published.load().published.drained()));
 }
 
 /// A store refused while it loads, after its open's checks, leaves its registry to a retry, and

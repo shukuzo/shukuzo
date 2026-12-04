@@ -270,7 +270,7 @@ fn survive_reopen_and_forks() {
     ));
     assert_eq!(read_at(&reopened, &second, &child), reverted_pairs);
     crate::store::tests::drain(&reopened);
-    assert_eq!(reopened.core.published.load().published.drained, second.number);
+    assert_eq!(reopened.core.published.load().published.drained(), second.number);
     assert_eq!(indexed(&reopened), 0);
     assert_eq!(read_at(&reopened, &second, &child), reverted_pairs);
 }
@@ -296,7 +296,7 @@ fn pinned_fork_opens_after_displacement() {
     super::finalize(&store, &[&canonical], chain.justify(&canonical), Vec::new()).unwrap();
     assert_eq!(read_both(&store, [&parent, &tip], &child), expected);
     crate::store::tests::drain(&store);
-    assert_eq!(store.core.published.load().published.drained, canonical.number);
+    assert_eq!(store.core.published.load().published.drained(), canonical.number);
     assert_eq!(read_both(&store, [&parent, &tip], &child), expected);
     Backend::unpin_block(&*store, tip.hash());
     assert!(matches!(
@@ -334,7 +334,7 @@ fn a_value_read_answers_a_displaced_block_as_its_state() {
         .collect();
     assert_values_match_state(&store, &displaced, &keys);
     crate::store::tests::drain(&store);
-    assert_eq!(store.core.published.load().published.drained, canonical.number);
+    assert_eq!(store.core.published.load().published.drained(), canonical.number);
     assert_values_match_state(&store, &displaced, &keys);
     Backend::unpin_block(&*store, displaced.hash());
     let Err(refused) = Backend::state_at(&*store, displaced.hash(), TrieCacheContext::Untrusted)
@@ -384,13 +384,13 @@ fn finalized_head_reads_its_journal_before_the_drain() {
         read(&state, &child)
     };
     super::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
-    assert!(store.core.published.load().published.drained < header.number);
+    assert!(store.core.published.load().published.drained() < header.number);
     let head = store.state().unwrap().uncached();
     assert_eq!(read(&head, &child), expected);
     let selected = indexed(&store);
     assert!(selected > 0);
     crate::store::tests::drain(&store);
-    assert_eq!(store.core.published.load().published.drained, header.number);
+    assert_eq!(store.core.published.load().published.drained(), header.number);
     assert_eq!(indexed(&store), selected, "the capture keeps its journal indexed");
     assert_eq!(read(&head, &child), expected);
     assert_eq!(read(&store.state().unwrap().uncached(), &child), expected);
@@ -418,7 +418,7 @@ fn read_proof_survives_base_advance() {
     }
     super::finalize(&store, &[&held], chain.justify(&held), Vec::new()).unwrap();
     crate::store::tests::drain(&store);
-    assert_eq!(store.core.published.load().published.drained, held.number);
+    assert_eq!(store.core.published.load().published.drained(), held.number);
     for (root, tag, state) in paused {
         let trie = state.as_trie_backend();
         let main = tagged_keys(tag);
@@ -516,7 +516,7 @@ fn missing_journal_node_is_refused_above_a_historical_base() {
     Backend::pin_block(&*store, fork.hash()).unwrap();
     super::finalize(&store, &[&canonical], chain.justify(&canonical), Vec::new()).unwrap();
     crate::store::tests::drain(&store);
-    assert!(store.core.published.load().published.drained > genesis.number);
+    assert!(store.core.published.load().published.drained() > genesis.number);
     let child_root = {
         let state = opened(&store, &fork);
         assert_eq!(read(&state, &child).1.len(), 24);
@@ -591,7 +591,6 @@ fn without(
         journal,
     )
     .unwrap();
-    overlay.retire();
     crate::unfinalized::Materialized {
         before_ethereum: held.before_ethereum,
         header: held.header.clone(),
@@ -645,7 +644,7 @@ fn fork_state_outlives_discard_and_unpin_at(capacity: u64) {
     assert_eq!(rows_in(&expected.0, 33), rows(33, 24));
     super::finalize(&store, &[&canonical], chain.justify(&canonical), Vec::new()).unwrap();
     crate::store::tests::drain(&store);
-    assert_eq!(store.core.published.load().published.drained, canonical.number);
+    assert_eq!(store.core.published.load().published.drained(), canonical.number);
     Backend::unpin_block(&*store, tip.hash());
     assert!(matches!(
         Backend::state_at(&*store, tip.hash(), TrieCacheContext::Untrusted).unwrap_err(),
@@ -739,7 +738,7 @@ fn built_journals_equal_derived_journals() {
     let (fork, _) =
         import_child(&store, &second, rows(23, 16), &child, rows(22, 16), NewBlockState::Normal);
     super::finalize(&store, &[&first, &second], chain.justify(&second), Vec::new()).unwrap();
-    assert!(store.core.published.load().published.drained < first.number);
+    assert!(store.core.published.load().published.drained() < first.number);
     let headers = [&first, &second, &third, &fork];
     let built = journals(&store, &headers);
     assert!(built.iter().all(|journal| journal.node_count() > 0));
@@ -766,7 +765,7 @@ fn journals(store: &Store, headers: &[&Header; 4]) -> [crate::changes::Journal; 
 }
 
 /// A held State reads every node of its root across its blocks' release: with the writer paused
-/// after taking a payload, with the writer paused after retirement, and with the reader paused
+/// after taking a payload and with the reader paused
 /// before lookup while the whole release and drain run.
 #[test]
 #[expect(
@@ -777,10 +776,8 @@ fn node_reads_follow_a_release_at_each_step() {
     const ANSWER: core::time::Duration = core::time::Duration::from_secs(30);
     for (paused, writer_paused, capacity) in [
         (OverlayEvent::Taken, true, u64::MAX),
-        (OverlayEvent::Retired, true, u64::MAX),
         (OverlayEvent::Classified, false, u64::MAX),
         (OverlayEvent::Taken, true, 0),
-        (OverlayEvent::Retired, true, 0),
         (OverlayEvent::Classified, false, 0),
     ] {
         let chain = Signed::new();
@@ -838,7 +835,7 @@ fn node_reads_follow_a_release_at_each_step() {
 
 /// Drains every generation at or below `block`.
 fn drain_through(store: &Store, block: u32) {
-    while store.core.published.load().published.drained < block {
+    while store.core.published.load().published.drained() < block {
         crate::store::tests::drain(store);
     }
 }
@@ -886,7 +883,7 @@ fn old_reader_keeps_its_journals_and_frees_the_others_at(capacity: u64) {
         };
         super::finalize(&store, &route, chain.justify(&header), Vec::new()).unwrap();
         crate::store::tests::drain(&store);
-        assert_eq!(store.core.published.load().published.drained, header.number);
+        assert_eq!(store.core.published.load().published.drained(), header.number);
         assert_eq!(read(&state, &child), expected, "after round {round}");
         parent = header;
     }
@@ -1165,7 +1162,6 @@ fn held_handles_keep_their_memory_count() {
     assert_eq!(store.core.held.in_memory(), 0);
     assert_eq!(store.nodes.journals(), 0);
     assert_eq!(indexed(&store), 0);
-    assert_eq!(store.core.held.len(), 0);
     assert_eq!(std::fs::read_dir(directory.path().join("pending")).unwrap().count(), 0);
 }
 

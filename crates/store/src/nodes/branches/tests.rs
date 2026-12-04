@@ -713,7 +713,7 @@ fn entry_rows_keep_creation_and_emptying_boundaries() {
             import(&store, &head, changes, Vec::new(), NewBlockState::Best).unwrap();
             finalize(&store, &[&header, &head], chain.justify(&head), Vec::new()).unwrap();
             drain(&store);
-            assert_eq!(store.core().published.load().published.drained, head.number);
+            assert_eq!(store.core().published.load().published.drained(), head.number);
             let expected = branches(sdk.backend_storage(), sdk.root(), &[])
                 .into_iter()
                 .map(|((bytes, nibble), (hash, node))| {

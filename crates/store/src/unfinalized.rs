@@ -19,6 +19,7 @@ use tokio::sync::broadcast;
 
 use crate::StoreError;
 use crate::changes::Changes;
+use crate::state::held::HeldBlocks;
 use crate::state::{BlockTrie, FlatStorage};
 
 /// The imported block and the block with new or upgraded state, as the tree holds them.
@@ -194,10 +195,10 @@ fn folded<K: PartialEq, V>(
 /// finality transaction may cross several file ranges.
 pub const UNFINALIZED_BLOCKS: usize = 1024;
 
-/// Index nodes the held blocks bring to generations when finality commits them, as
-/// `generation::indexed` counts them. Import refuses a block beyond them, as beyond
-/// `UNFINALIZED_BLOCKS`, so the index one finality write adds is bounded by count. The bound is
-/// the power of two above twice the 3,387,423 nodes of 1,024 consecutive recorded Finney blocks.
+/// The change rows the held blocks can hand to one finality commit, as
+/// `generation::change_count` counts them. Import refuses a block past either this count or
+/// `UNFINALIZED_BLOCKS`. The bound is the power of two above twice the 3,387,423 rows of
+/// 1,024 consecutive recorded Finney blocks.
 pub(crate) const UNFINALIZED_INDICES: usize = 1 << 23;
 
 /// The SCALE header of each block finality or a revert displaced, by hash, as `sc-client-db`
@@ -365,6 +366,13 @@ impl Materialized {
         let hash = header.hash();
         Self::build(parent, header, &hash, changes.version(), update)
     }
+
+    /// `held` with this block, which extends the finalized head or a block with state that the
+    /// tree keeps.
+    pub(crate) fn committed(&self, held: &HeldBlocks) -> HeldBlocks {
+        held.commit(&self.header.parent_hash, &self.hash, &self.changes)
+            .expect("the finalized head and each block with state that the tree keeps are held")
+    }
 }
 
 /// A block imported above the finalized head, held until finality commits or displaces it.
@@ -390,6 +398,11 @@ pub(crate) struct Imported {
 }
 
 impl Imported {
+    /// The block's key in the block rows and among the held blocks.
+    pub(crate) fn key(&self) -> crate::block::Key {
+        crate::block::Key { number: self.header.number, hash: self.hash.0 }
+    }
+
     /// Whether the producing runtime of this no-digest block was authenticated without Ethereum.
     pub(crate) fn before_ethereum(&self) -> bool {
         self.state.as_ref().is_some_and(|(materialized, _)| materialized.before_ethereum)
@@ -477,6 +490,16 @@ impl TreeUpdate {
         &self.leaves
     }
 
+    /// The block whose state is new, where it descends from the finalized head. A block that does
+    /// not is displaced by the update that imports it, and no block extends it.
+    pub(crate) fn extending_state(&self) -> Option<&Materialized> {
+        let block = self.changes.as_ref()?;
+        if self.displaced.iter().any(|displaced| displaced.hash == block.hash) {
+            return None;
+        }
+        block.state.as_ref().map(|(held, _)| &**held)
+    }
+
     /// Writes the update through `write` and its open `rows` and `changes` tables.
     pub(crate) fn write(
         &mut self,
@@ -554,16 +577,6 @@ impl TreeUpdate {
             None => best.remove(())?,
         };
         write_leaves(write, &mut self.leaves)
-    }
-}
-
-/// Retires the held versions of `blocks`, which left the tree unfinalized, one block per guard
-/// of the held index; their handles keep their payloads for the States that still read them.
-pub(crate) fn retire(blocks: Vec<Arc<Imported>>) {
-    for block in blocks {
-        if let Some((materialized, _)) = &block.state {
-            materialized.overlay.retire();
-        }
     }
 }
 
@@ -1024,24 +1037,29 @@ impl Tree {
         self.update_lowest();
     }
 
-    /// Releases one pin of `hash`; its last releases a displaced block.
-    pub(crate) fn unpin(&mut self, hash: &H256) {
+    /// Releases one pin of `hash`. Its last releases a displaced block; returns the blocks it
+    /// released.
+    #[must_use = "the publication holds no block that the tree released"]
+    pub(crate) fn unpin(&mut self, hash: &H256) -> Vec<Arc<Imported>> {
+        let mut released = Vec::new();
         if let Some((_, count, _)) = self.pins.get_mut(hash) {
             *count -= 1;
             if *count == 0 {
                 let _ = self.pins.remove(hash);
-                self.release(*hash);
+                self.release(*hash, &mut released);
             }
         }
         self.update_lowest();
+        released
     }
 
-    /// Drops the displaced block `hash` and then its displaced ancestors, up to one that is pinned
-    /// or that a displaced block descends from.
-    fn release(&mut self, mut hash: H256) {
+    /// Moves the displaced block `hash` and then its displaced ancestors to `released`, up to one
+    /// that is pinned or that a displaced block descends from.
+    fn release(&mut self, mut hash: H256, released: &mut Vec<Arc<Imported>>) {
         while !self.displaced.values().any(|child| child.header.parent_hash == hash) {
             let Some(block) = self.displaced.remove(&hash) else { return };
             hash = block.header.parent_hash;
+            released.push(block);
             if self.pins.contains_key(&hash) {
                 return;
             }
@@ -1065,10 +1083,10 @@ impl Tree {
     }
 }
 
-/// Index nodes `block` brings to generations when finality commits it; none without state.
+/// The change rows `block` brings to finality, zero without state.
 fn indexed(block: &Imported) -> usize {
     match &block.state {
-        Some((materialized, _)) => crate::generation::indexed(&materialized.changes),
+        Some((materialized, _)) => crate::generation::change_count(&materialized.changes),
         None => 0,
     }
 }
@@ -1087,6 +1105,16 @@ mod tests {
                 .chain(self.displaced.values())
                 .filter_map(|block| block.state.as_ref())
                 .map(|(held, _)| held.overlay.clone())
+                .collect()
+        }
+
+        /// The blocks with state that the tree answers, unfinalized or displaced.
+        pub(crate) fn stateful(&self) -> Vec<crate::block::Key> {
+            self.blocks
+                .values()
+                .chain(self.displaced.values())
+                .filter(|block| block.state.is_some())
+                .map(|block| block.key())
                 .collect()
         }
     }
@@ -2666,7 +2694,7 @@ mod tests {
         };
         // Each held block shares one materialization whose rows make `per` key-index nodes.
         let shared = materialized(changes(per));
-        assert_eq!(crate::generation::indexed(&shared.changes), per);
+        assert_eq!(crate::generation::change_count(&shared.changes), per);
         let mut tree = crate::unfinalized::Tree::new(
             crate::unfinalized::Leaves::new(),
             None,
@@ -2683,7 +2711,7 @@ mod tests {
             None,
             None,
         ) else {
-            panic!("a block beyond the held index nodes is refused");
+            panic!("a block beyond the held change count is refused");
         };
         assert_eq!(refused.kind(), crate::ErrorKind::Exhausted);
         assert!(matches!(refused, StoreError::TooManyIndexNodes), "{refused}");

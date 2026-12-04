@@ -221,7 +221,7 @@ pub(crate) fn merkle_source(published: &Published, at: u32) -> Option<MerkleSour
 }
 
 pub(crate) fn flat_available(published: &Published, block: u32) -> bool {
-    published.finalized.is_some_and(|(head, _)| published.drained <= block && block <= head)
+    published.finalized.is_some_and(|(head, _)| published.drained() <= block && block <= head)
 }
 
 /// The block from which a store keeping every entry keeps every entry's history at `block`: W

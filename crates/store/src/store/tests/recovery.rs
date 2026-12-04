@@ -1002,7 +1002,7 @@ mod tests {
         assert!(store.overlay.read().frozen().is_some());
         assert_eq!(store.close().unwrap(), None);
         assert!(store.overlay.read().frozen().is_none());
-        assert_eq!(store.core.published.load().published.drained, recovery.headers[3].number);
+        assert_eq!(store.core.published.load().published.drained(), recovery.headers[3].number);
         assert_eq!(store.head(), head);
     }
 
@@ -1020,14 +1020,14 @@ mod tests {
         store.close_all().unwrap();
         recovery.commit(&store, 2).unwrap();
         assert_eq!(store.close().unwrap(), None);
-        let drained = store.core.published.load().published.drained;
+        let drained = store.core.published.load().published.drained();
         store.overlay.write().active = None;
         assert_eq!(store.close().unwrap(), None);
-        assert_eq!(store.core.published.load().published.drained, drained);
+        assert_eq!(store.core.published.load().published.drained(), drained);
         assert!(store.overlay.read().frozen().is_some());
         recovery.commit(&store, 3).unwrap();
         assert_eq!(store.close().unwrap(), None);
-        assert_eq!(store.core.published.load().published.drained, recovery.headers[3].number);
+        assert_eq!(store.core.published.load().published.drained(), recovery.headers[3].number);
     }
 
     /// Appending a proof to an open finalized row wakes listeners after it is flushed.

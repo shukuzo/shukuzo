@@ -99,7 +99,7 @@ fn redb_transactions_per_read() {
         super::extend(&chain, &store, &mut headers, index);
     }
     let published = store.core.published.load_full();
-    let drained = published.published.drained;
+    let drained = published.published.drained();
     let blocks_per_file = store.chain().blocks_per_file();
     let open_range = drained - drained % blocks_per_file;
     let [oldest, closed, open, head] = [0, 21, 41, 52].map(|index| &headers[index]);

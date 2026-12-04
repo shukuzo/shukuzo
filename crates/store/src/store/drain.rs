@@ -60,10 +60,13 @@ impl Store {
             removed,
             None,
             |write, next, _, _| {
-                if next.drained.checked_add(1) != Some(first) {
+                if next.drained().checked_add(1) != Some(first) {
                     return Err(StoreError::CatalogueMismatch);
                 }
-                next.drained = *blocks.end();
+                let (number, hash) =
+                    next.finalized.expect("a frozen generation holds only finalized blocks");
+                let head = crate::block::Key { number, hash: hash.0 };
+                next.held = next.held.drain(&head, *blocks.end());
                 next.generations = Arc::new(
                     next.generations
                         .iter()

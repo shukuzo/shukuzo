@@ -2,6 +2,7 @@ use crate::StoreError;
 use crate::file::raw::StorageRow;
 use crate::file::{self, Kind};
 use crate::import::history::point::{Catalogued, Handed, NATIVE_TUPLE_LENGTH_BYTES};
+use crate::state::held::{Branch, Trie};
 use crate::store::{Committed, Core, MERKLE, Published, Stored};
 use core::ops::Bound;
 use redb::{ReadableTable as _, TableHandle as _};
@@ -224,6 +225,11 @@ impl Publication {
         &self.installed
     }
 
+    /// The layers of the finalized state after `block`.
+    pub(crate) fn layers(&self, block: u32) -> Layers<'_> {
+        Layers { block, branch: self.installed.branch_at(block) }
+    }
+
     /// The same committed value for every read through this capture.
     pub(crate) fn at(&self, block: u32) -> Result<arc_swap::Guard<Arc<Committed>>, StoreError> {
         let published = &self.installed;
@@ -296,12 +302,16 @@ const AHEAD: usize = 64;
 pub(crate) struct HistoryRows<R: StorageRow> {
     publication: Arc<Publication>,
     chain: H256,
-    block: Option<u32>,
+    /// The layers read, or none before the first block.
+    layers: Option<(u32, Arc<Branch>)>,
     entries: Entries,
     budget: Option<Arc<Budget>>,
     from: Bound<Vec<u8>>,
     to: Bound<Vec<u8>>,
+    /// The next listed entry.
     entry: usize,
+    /// The last main entry opened, listed or not, with the charge of a short one's key.
+    opened: Option<(Key<Box<[u8]>>, Charge)>,
     rows: Option<crate::import::history::point::Rows<'static, R>>,
     /// The first batch of the next cursor this reader opens: one row, then where the last
     /// cursor's growth reached, so a projection between keys and pairs keeps its batch size.
@@ -316,12 +326,27 @@ pub(crate) struct HistoryRows<R: StorageRow> {
 }
 
 impl<R: StorageRow> HistoryRows<R> {
-    /// The selected main entries or child trie at the leased block, through the reader's
-    /// publication.
+    /// The selected main entries or child trie of the finalized state after the leased block,
+    /// through the reader's publication.
     pub(crate) fn new(
         publication: &Arc<Publication>,
         chain: &H256,
         block: Option<u32>,
+        entries: Entries,
+        budget: Option<&Arc<Budget>>,
+        bounds: &(Bound<&[u8]>, Bound<&[u8]>),
+    ) -> Result<Self, StoreError> {
+        let layers = block.map(|block| publication.layers(block));
+        Self::of(publication, chain, layers, entries, budget, bounds)
+    }
+
+    /// The selected main entries or child trie of the state of `layers`, through the reader's
+    /// publication. Listed entries are those of the finalized state beneath the held part, which
+    /// adds its own.
+    pub(crate) fn of(
+        publication: &Arc<Publication>,
+        chain: &H256,
+        layers: Option<Layers<'_>>,
         entries: Entries,
         budget: Option<&Arc<Budget>>,
         bounds: &(Bound<&[u8]>, Bound<&[u8]>),
@@ -344,28 +369,29 @@ impl<R: StorageRow> HistoryRows<R> {
             0
         };
         let ended = crate::store::inverted(&from, &to)
-            || match (&entries, block) {
+            || match (&entries, layers) {
                 (_, None) => true,
-                (Entries::Child(child), Some(block)) => {
-                    !child_held(publication, chain, block, None, child)?
+                (Entries::Child(child), Some(layers)) => {
+                    !child_held(publication, chain, layers, None, child)?
                 }
                 (Entries::Listed(_) | Entries::Single(_), Some(_)) => false,
             };
         Ok(Self {
             publication: Arc::clone(publication),
             chain: *chain,
-            block,
+            layers: layers.map(|layers| (layers.block, Arc::clone(layers.branch))),
             entries,
             budget: budget.cloned(),
             from: from.map(Vec::from),
             to: to.map(Vec::from),
             entry,
+            opened: None,
             rows: None,
             batch: 1,
             page: Vec::new().into_iter(),
             charge,
             page_charge: Charge::default(),
-            hold: block.map(|block| publication.hold(block)),
+            hold: layers.map(|layers| publication.hold(layers.block)),
             ended,
         })
     }
@@ -401,12 +427,13 @@ impl<R: StorageRow> HistoryRows<R> {
         Ok(HistoryRows {
             publication: self.publication,
             chain: self.chain,
-            block: self.block,
+            layers: self.layers,
             entries: self.entries,
             budget: self.budget,
             from: self.from,
             to: self.to,
             entry,
+            opened: None,
             rows: None,
             batch: self.batch,
             page: Vec::new().into_iter(),
@@ -483,32 +510,61 @@ impl<R: StorageRow> HistoryRows<R> {
         result.transpose()
     }
 
-    /// The page of a short entry, which is its one key, whose value `get` answers from the
-    /// block's merkle values or authenticated history.
+    /// The first main entry past the last opened one that `branch` wrote, where it comes before
+    /// `listed`, the next listed one.
+    fn unlisted(&self, branch: &Branch, listed: Option<&[u8]>) -> Option<Key<Box<[u8]>>> {
+        let end;
+        let from = match &self.opened {
+            None => self.from.as_ref().map(Vec::as_slice),
+            Some((Key::Short(key), _)) => Bound::Excluded(&**key),
+            Some((entry @ (Key::Prefix(_) | Key::ChildRoots), _)) => {
+                end = crate::state::prefix_end(entry.bytes(), Vec::from)?;
+                Bound::Included(end.as_slice())
+            }
+        };
+        let cursor = branch.cursor(Trie::Main, &from);
+        let (key, _) = cursor.write()?;
+        let entry = Entry::of(key);
+        if listed.is_none_or(|listed| entry.bytes() < listed) {
+            Some(entry.into_owned())
+        } else {
+            None
+        }
+    }
+
+    /// The page of a short entry, which is its one key: its value is the held part's write,
+    /// otherwise what `get` answers from the block's merkle values or authenticated history.
     fn short_page(
         &self,
         key: &[u8],
-        element: &Element,
-        block: u32,
+        element: Option<&Element>,
+        layers: Layers<'_>,
         merkle: Option<&MerkleValues>,
     ) -> Result<(Vec<Handed<R>>, Charge), StoreError> {
-        let held = if R::VALUES {
-            get(
-                &self.publication,
-                &self.chain,
-                Some(block),
-                merkle,
-                self.budget.as_ref(),
-                None,
-                key,
-            )?
-        } else {
-            None
-        };
-        let value = match &held {
-            Some(Charged { value, charge: _ }) => value.as_slice(),
-            None if !R::VALUES => element.value(),
-            None => return Ok((Vec::new(), Charge::default())),
+        let Layers { block, branch } = layers;
+        let held;
+        let value = match branch.get(Trie::Main, key) {
+            Some(place) => match crate::generation::value(branch.changes(place), place.item()) {
+                Some(value) => value,
+                None => return Ok((Vec::new(), Charge::default())),
+            },
+            None if R::VALUES => {
+                held = get(
+                    &self.publication,
+                    &self.chain,
+                    Some(block),
+                    merkle,
+                    self.budget.as_ref(),
+                    None,
+                    key,
+                )?;
+                match &held {
+                    Some(Charged { value, charge: _ }) => value.as_slice(),
+                    None => return Ok((Vec::new(), Charge::default())),
+                }
+            }
+            // reason: an entry the held part did not write is a listed one.
+            None => element.expect("an unwritten entry is listed").value(),
         };
         let bytes = key.len() + R::payload_bytes(Some(value));
         let added = bytes.checked_add(size_of::<Handed<R>>()).ok_or(StoreError::SizeOverflow)?;
@@ -533,16 +589,23 @@ impl<R: StorageRow> HistoryRows<R> {
             Entries::Listed(merkle) => Some(merkle),
             Entries::Single(_) | Entries::Child(_) => None,
         };
+        let Some((block, branch)) = &self.layers else { return Ok(false) };
+        let layers = Layers { block: *block, branch };
+        let unlisted;
         let (key, element) = match &self.entries {
             Entries::Child(trie) if self.entry == 0 => (trie.storage_key(), None),
             Entries::Single(key) if self.entry == 0 => (key.bytes(), None),
             Entries::Child(_) | Entries::Single(_) => return Ok(false),
             Entries::Listed(listed) => {
-                let Some(element) = listed.elements().get(self.entry) else { return Ok(false) };
-                (element.key(), Some(element))
+                let element = listed.elements().get(self.entry);
+                unlisted = self.unlisted(branch, element.map(Element::key));
+                match (&unlisted, element) {
+                    (Some(entry), _) => (entry.bytes(), None),
+                    (None, Some(element)) => (element.key(), Some(element)),
+                    (None, None) => return Ok(false),
+                }
             }
         };
-        let Some(block) = self.block else { return Ok(false) };
         if child.is_none()
             && match self.to.as_ref().map(Vec::as_slice) {
                 Bound::Included(to) => key > to,
@@ -552,23 +615,28 @@ impl<R: StorageRow> HistoryRows<R> {
         {
             return Ok(false);
         }
-        if let Some(element) = element
-            && matches!(Entry::of(key), Key::Short(_))
-        {
-            if matches!(&self.from, Bound::Excluded(from) if key == from.as_slice()) {
-                self.entry += 1;
-                return Ok(true);
+        let listed = element.is_some() || merkle.is_none();
+        let opened = match merkle {
+            Some(_) => {
+                let entry = Entry::of(key);
+                let bytes = if matches!(entry, Key::Short(_)) { key.len() } else { 0 };
+                let charge = crate::import::charge(self.budget.as_ref(), bytes)?;
+                Some((entry.into_owned(), charge))
             }
-
-            let (page, charge) = self.short_page(key, element, block, merkle)?;
-            self.page_charge = charge;
-            self.page = page.into_iter();
-            self.entry += 1;
-            return Ok(true);
+            None => None,
+        };
+        if merkle.is_some() && matches!(Entry::of(key), Key::Short(_)) {
+            if !matches!(&self.from, Bound::Excluded(from) if key == from.as_slice()) {
+                let (page, charge) = self.short_page(key, element, layers, merkle)?;
+                self.page_charge = charge;
+                self.page = page.into_iter();
+            }
+        } else {
+            let rows = self.batch_of(key, layers, child)?;
+            self.rows = Some(rows);
         }
-        let rows = self.batch_of(key, block, child)?;
-        self.rows = Some(rows);
-        self.entry += 1;
+        self.entry += usize::from(listed);
+        self.opened = opened;
         Ok(true)
     }
 
@@ -576,9 +644,10 @@ impl<R: StorageRow> HistoryRows<R> {
     fn batch_of(
         &self,
         key: &[u8],
-        block: u32,
+        layers: Layers<'_>,
         child: Option<&ChildInfo>,
     ) -> Result<crate::import::history::point::Rows<'static, R>, StoreError> {
+        let Layers { block, branch } = layers;
         let admit =
             crate::import::charge(self.budget.as_ref(), 2 * key.len() + size_of::<Entry>())?;
         let entry = match child {
@@ -611,7 +680,7 @@ impl<R: StorageRow> HistoryRows<R> {
             },
             self.publication.hold(block),
         )
-        .with_publication(Arc::clone(&self.publication))
+        .with_layers(Arc::clone(&self.publication), Arc::clone(branch))
         .growing(self.batch);
         rows.seek(&from, &self.to.as_ref().map(Vec::as_slice))?;
         Ok(rows)
@@ -657,6 +726,7 @@ impl<R: StorageRow> Iterator for HistoryRows<R> {
             self.ended = true;
             self.page = Vec::new().into_iter();
             self.rows = None;
+            self.opened = None;
         }
         result.transpose()
     }
@@ -670,19 +740,19 @@ fn bound_bytes(bound: &Bound<&[u8]>) -> usize {
     }
 }
 
-/// Whether the captured main state holds the root of `child` after `block`.
+/// Whether the state of `layers` holds the root of `child`.
 pub(crate) fn child_held(
     publication: &Publication,
     chain: &H256,
-    block: u32,
+    layers: Layers<'_>,
     merkle: Option<&MerkleValues>,
     child: &ChildInfo,
 ) -> Result<bool, StoreError> {
     let key = child.prefixed_storage_key();
-    value(
+    value_of(
         publication,
         chain,
-        block,
+        layers,
         merkle,
         &Target { child: None, key: key.as_slice() },
         &mut Charge::default(),
@@ -900,6 +970,15 @@ fn owned(
     Ok(Some(StorageBytes { hashed, bytes: Vec::from(bytes) }))
 }
 
+/// The two layers of a block's state: the files at `block`, under what `branch` wrote.
+#[derive(Clone, Copy)]
+pub(crate) struct Layers<'layers> {
+    /// The finalized block whose files are read, at or above the base of `branch`.
+    pub block: u32,
+    /// The held part of the state, whose writes hide what the files hold.
+    pub branch: &'layers Arc<Branch>,
+}
+
 /// The key a read targets: its bytes in the main trie or in one child trie.
 #[derive(Clone, Copy)]
 pub(crate) struct Target<'target> {
@@ -909,10 +988,7 @@ pub(crate) struct Target<'target> {
     pub key: &'target [u8],
 }
 
-/// Supplies a captured block's current value only for the duration of `receive`: from a
-/// generation or the flat tables where the publication holds the block above its drained state,
-/// otherwise from the history files it selects, whose reader workspace and payload `admit`
-/// admits before they are allocated.
+/// [`value_of`] the finalized state after `block`.
 pub(crate) fn value<T>(
     publication: &Publication,
     chain: &H256,
@@ -922,7 +998,23 @@ pub(crate) fn value<T>(
     admit: &mut Charge,
     receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
+    value_of(publication, chain, publication.layers(block), merkle, target, admit, receive)
+}
+
+/// Supplies a value of the state of `layers` only for the duration of `receive`: from its held
+/// part, then from the flat tables where they hold its block, otherwise from the history files it
+/// selects, whose reader workspace and payload `admit` admits before they are allocated.
+pub(crate) fn value_of<T>(
+    publication: &Publication,
+    chain: &H256,
+    layers: Layers<'_>,
+    merkle: Option<&MerkleValues>,
+    target: &Target<'_>,
+    admit: &mut Charge,
+    receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
     let Target { child, key } = *target;
+    let Layers { block, branch } = layers;
     value_entered();
     value_read();
     if child.is_none() && key == sp_storage::well_known_keys::CODE {
@@ -938,15 +1030,17 @@ pub(crate) fn value<T>(
     }
     let row = {
         let published = publication.at(block)?;
-        if absent && block >= published.published.drained {
+        if absent && block >= published.published.drained() {
             return receive(None);
         }
-        let flat = flat_available(&published.published, block);
-        if flat
-            && let Some(result) = generation_value(publication, &published, block, target, receive)?
-        {
-            return Ok(result);
+        if let Some(place) = branch.get(Trie::of(child.map(ChildInfo::storage_key)), key) {
+            let value = crate::generation::value(branch.changes(place), place.item());
+            return receive(value.map(|value| StorageBytes {
+                hashed: value.hashed,
+                bytes: Cow::Borrowed(value.bytes),
+            }));
         }
+        let flat = flat_available(&published.published, block);
         let indexed = flat
             && !published.published.indexes.is_empty()
             && indexes_hold(publication, &published, block, target)?;
@@ -1019,68 +1113,6 @@ fn flat_value<T>(
     receive(found)
 }
 
-/// The answer of the newest held generation that covers `block` and holds `target`.
-fn generation_value<T>(
-    publication: &Publication,
-    published: &Arc<Committed>,
-    block: u32,
-    target: &Target<'_>,
-    receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
-) -> Result<Option<T>, StoreError> {
-    let Target { child, key } = *target;
-    generation_write(
-        published,
-        block,
-        &(child.map(ChildInfo::storage_key), key),
-        None,
-        |_, value| {
-            if child.is_some() {
-                let mut selections = publication.selections.lock();
-                let _ = Selections::of(
-                    &mut selections,
-                    published,
-                    block,
-                    target,
-                    publication.budget.as_ref(),
-                )?;
-            }
-            receive(value.map(|value| StorageBytes {
-                hashed: value.hashed,
-                bytes: Cow::Borrowed(value.bytes),
-            }))
-        },
-    )
-}
-
-/// Receives the newest captured write to a main or child key after its last proven absence.
-/// The source owns both the key and value throughout the callback.
-pub(crate) fn generation_write<T>(
-    published: &Committed,
-    block: u32,
-    target: &(Option<&[u8]>, &[u8]),
-    absent: Option<u32>,
-    mut receive: impl FnMut(u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
-) -> Result<Option<T>, StoreError> {
-    let (child, key) = *target;
-    for (_, range, source) in published.sources.iter().rev() {
-        if *range.start() > block || absent.is_some_and(|at| *range.end() <= at) {
-            continue;
-        }
-        reads::record(|counts| counts.generation_probes += 1);
-        let found = source.get(child, key, block, |_, written, value| {
-            if absent.is_some_and(|at| written <= at) {
-                return Ok(None);
-            }
-            reads::record(|counts| counts.generation_answers += 1);
-            receive(written, value).map(Some)
-        })?;
-        if let Some(Some(answer)) = found {
-            return Ok(Some(answer));
-        }
-    }
-    Ok(None)
-}
-
 /// Whether the published indexes hold `target`'s entry at `block`.
 fn indexes_hold(
     publication: &Publication,
@@ -1104,7 +1136,7 @@ fn indexes_hold(
 /// entry is snapshotted, so an entry without a snapshot at or before `block` was empty there; its
 /// kept history records each key a child trie's deletion removes.
 pub(crate) fn baseline(published: &Published, block: u32, entry: &Entry) -> Option<u32> {
-    if block >= published.drained {
+    if block >= published.drained() {
         return None;
     }
     proven(published, block, latest(&published.catalogue, entry, block))
@@ -1112,7 +1144,8 @@ pub(crate) fn baseline(published: &Published, block: u32, entry: &Entry) -> Opti
 
 /// [`baseline`], given the entry's latest snapshot at or before `block`.
 fn proven(published: &Published, block: u32, latest: Option<Catalogued<'_>>) -> Option<u32> {
-    if block >= published.drained || bounded(published, latest, block, None).snapshot().is_some() {
+    if block >= published.drained() || bounded(published, latest, block, None).snapshot().is_some()
+    {
         return None;
     }
     start(published, block)
@@ -1849,7 +1882,7 @@ pub(crate) mod tests {
         }
         let head = store.state().unwrap();
         let child = ChildInfo::new_default(b"absent-child");
-        assert!(100 < store.core().published.load().published.drained);
+        assert!(100 < store.core().published.load().published.drained());
         let error = super::get(
             &Publication::current(store.core()),
             &store.chain().genesis_hash(),
@@ -2092,20 +2125,21 @@ pub(crate) mod tests {
         let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (1, [1; 32])).unwrap();
         write.commit().unwrap();
         let generation = Generation::new(Arc::new(event_listener::Event::new()));
-        generation
-            .append(&[Arc::new(
-                Changes::new(
-                    1,
-                    sp_storage::StateVersion::V1,
-                    vec![(b"changed".to_vec(), Some(vec![3])), (b"gone".to_vec(), None)],
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .unwrap(),
-            )])
-            .unwrap();
+        let changes = [Arc::new(
+            Changes::new(
+                1,
+                sp_storage::StateVersion::V1,
+                vec![(b"changed".to_vec(), Some(vec![3])), (b"gone".to_vec(), None)],
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap(),
+        )];
+        generation.append(&changes).unwrap();
         let mut published = store.core().facts();
         published.finalized = Some((1, H256([1; 32])));
+        published.held =
+            crate::state::held::tests::undrained(0, published.finalized.as_ref(), &changes);
         published.generations =
             Arc::new(vec![crate::store::LiveGeneration { ordinal: 0, blocks: 1..=1, generation }]);
         store.core().install(store.core().opened(published).unwrap());
@@ -2577,7 +2611,7 @@ pub(crate) mod tests {
         let expected = state(&store, block.number).closest_merkle_value(&key(1)).unwrap();
         assert!(expected.is_some());
         crate::store::tests::drain(&store);
-        assert!(store.core().published.load().published.drained > block.number);
+        assert!(store.core().published.load().published.drained() > block.number);
         let root = sp_trie::prefixed_key::<BlakeTwo256>(&block.state_root, hash_db::EMPTY_PREFIX);
         assert!(
             crate::store::tests::journal_node(&store, &root).is_some(),
@@ -2599,7 +2633,7 @@ pub(crate) mod tests {
         let captured = state(&store, block.number);
         let commit = captured.flat().publication.installed.commit;
         crate::store::tests::drain(&store);
-        assert!(store.core().published.load().published.drained > block.number);
+        assert!(store.core().published.load().published.drained() > block.number);
         assert_ne!(store.core().published.load().commit, commit);
         store.core().values.clear();
         AT_RETURN.set(Some(Box::new(move |used| {
@@ -2623,7 +2657,7 @@ pub(crate) mod tests {
 
         finalize(&store, &chain, &headers[1..]);
         crate::store::tests::drain(&store);
-        assert_eq!(store.core().published.load().published.drained, headers[2].number);
+        assert_eq!(store.core().published.load().published.drained(), headers[2].number);
         let (after, payloads) = captured.flat().resolved();
         assert_eq!(after, base, "finality and drain never move a captured base");
         assert_eq!(
@@ -2681,7 +2715,7 @@ pub(crate) mod tests {
             rows.next().unwrap().unwrap(),
             (writes[0].0.clone(), StorageBytes::hashed(writes[0].1.clone()))
         );
-        while store.core().published.load().published.drained < top.number {
+        while store.core().published.load().published.drained() < top.number {
             crate::store::tests::drain(&store);
         }
         ACQUIRED.set(None);
@@ -2702,7 +2736,7 @@ pub(crate) mod tests {
         finalize(&store, &chain, &headers[1..]);
         let captured = state(&store, headers[1].number);
         assert!(captured.flat().held_merkle().is_none());
-        while store.core().published.load().published.drained < headers[2].number {
+        while store.core().published.load().published.drained() < headers[2].number {
             crate::store::tests::drain(&store);
         }
         ACQUIRED.set(None);
@@ -2966,16 +3000,24 @@ pub(crate) mod tests {
         }
         assert_eq!(first.blocks.len(), 1, "later finality extends no capture");
         assert!(
-            first.get(None, &writes[1].0, headers[2].number, |_, _, _| Ok(())).unwrap().is_none(),
+            crate::generation::lineage_next(
+                first.changes(),
+                Some(&Entry::Main(Entry::of(&writes[1].0).into_owned())),
+                Some(&writes[1].0),
+                headers[2].number..=headers[2].number,
+                None,
+                crate::generation::Direction::Forward,
+                |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .is_none(),
             "later blocks never enter the selected lineage"
         );
     }
 
-    /// Finality hands its blocks' held versions to their generation instead of indexing them
-    /// again: each generation owns its blocks' payloads and one handle per block, no entry per
-    /// changed key, and every read at those blocks answers as it did while they were held.
+    /// Finality reuses the original held handles and payloads in its generations.
     #[test]
-    fn finality_reuses_the_held_index() {
+    fn finality_reuses_held_handles_and_payloads() {
         let writes: Vec<_> = (0..4_u8).map(|block| (vec![0x43, block], vec![block; 40])).collect();
         let (_directory, chain, store, headers) = imported(&writes);
         let read = || {
@@ -3001,10 +3043,8 @@ pub(crate) mod tests {
             .iter()
             .map(|handle| (handle.number(), handle.payload().unwrap()))
             .collect::<Vec<_>>();
-        let entries = store.core().held.len();
         finalize(&store, &chain, &headers[1..]);
         assert_eq!(read(), held);
-        assert_eq!(store.core().held.len(), entries, "finality inserts no index entry");
         let published = store.core().published.load();
         assert!(!published.published.generations.is_empty());
         let finalized = published
@@ -3084,7 +3124,7 @@ pub(crate) mod tests {
                 finalize(&store, &chain, core::slice::from_ref(drained));
             }
             crate::store::tests::drain(&store);
-            assert_eq!(store.core().published.load().published.drained, drained.number);
+            assert_eq!(store.core().published.load().published.drained(), drained.number);
             read();
             read();
         }
@@ -3217,7 +3257,7 @@ pub(crate) mod tests {
             assert_eq!(low.flat().publication.installed.commit, commit);
             assert_eq!(high.flat().publication.installed.commit, commit);
         }
-        assert_eq!(store.core().published.load().published.drained, higher + 1);
+        assert_eq!(store.core().published.load().published.drained(), higher + 1);
         assert_eq!(answers(&state(&store, lower)), low_answers);
         assert_eq!(answers(&state(&store, higher)), high_answers);
     }
@@ -3294,7 +3334,7 @@ pub(crate) mod tests {
             assert_acquired(&captured);
             assert!(Arc::ptr_eq(&publication, &captured.flat().publication.installed));
         }
-        assert_eq!(store.core().published.load().published.drained, block);
+        assert_eq!(store.core().published.load().published.drained(), block);
         let fresh = state(&store, block);
         for ((key, _), expected) in writes.iter().zip(&expected) {
             assert_eq!(&captured.storage(key).unwrap(), expected);
@@ -3657,6 +3697,10 @@ pub(crate) mod tests {
             );
             crate::close::tests::segment_rows(&store, rows).unwrap();
         }
+        let mut published = store.core().facts();
+        published.finalized = Some((2 * blocks - 1, H256::zero()));
+        published.held = crate::state::held::tests::over(2 * blocks - 1);
+        store.core().install(store.core().opened(published).unwrap());
         let merkle = Kind::Chain(file::Chain::Merkle);
         assert_eq!(
             store
@@ -3907,7 +3951,7 @@ pub(crate) mod tests {
         let (history, keys) = entry_history();
         let store = &history.store;
         let block = crate::store::SEGMENT_BLOCKS + 8;
-        assert!(store.core().published.load().published.drained > block);
+        assert!(store.core().published.load().published.drained() > block);
         let state = state(store, block);
         file::raw::tests::reads::reset(
             [crate::store::tests::pool(store), store.closing_pool()],
@@ -4036,7 +4080,7 @@ pub(crate) mod tests {
             }
         }
         let store = &history.store;
-        assert_eq!(store.core().published.load().published.drained, start + 5);
+        assert_eq!(store.core().published.load().published.drained(), start + 5);
         store.core().cache.clear();
         file::raw::tests::reads::reset(
             [crate::store::tests::pool(store), store.closing_pool()],
@@ -4127,12 +4171,11 @@ pub(crate) mod tests {
         assert!(published.published.indexes.contains_key(&start));
         let budget = Arc::new(Budget::new(1 << 30).unwrap());
         let (mut merge, charge) = crate::close::merge::Merge::entry(
-            store.core(),
             &store.chain().genesis_hash(),
             &entry,
             None,
             start..=2 * start - 1,
-            &crate::close::merge::Selection::new(&published.published, crate::pin::Pin::owned),
+            crate::close::merge::Selection::new(&published, crate::pin::Pin::owned),
             Some(&budget),
         )
         .unwrap();
@@ -4218,12 +4261,11 @@ pub(crate) mod tests {
         assert!(published.published.indexes.contains_key(&interval));
         let budget = Arc::new(Budget::new(1 << 30).unwrap());
         let (mut merge, charge) = crate::close::merge::Merge::entry(
-            store.core(),
             &store.chain().genesis_hash(),
             &entry,
             None,
             interval..=2 * interval - 1,
-            &crate::close::merge::Selection::new(&published.published, crate::pin::Pin::owned),
+            crate::close::merge::Selection::new(&published, crate::pin::Pin::owned),
             Some(&budget),
         )
         .unwrap();

@@ -212,7 +212,7 @@ pub(crate) fn open_names(
     charge: &mut Charge,
     filed: Option<&BTreeSet<Entry>>,
 ) -> Result<(), StoreError> {
-    if published.published.drained > *blocks.end() {
+    if published.published.drained() > *blocks.end() {
         return Ok(());
     }
     // reason: an initial bootstrap reports its named storage as filed only after the
@@ -413,8 +413,8 @@ pub(crate) fn empty_windows(
     let mut empty = Vec::new();
     let chain = core.chain.genesis_hash();
     let flat = crate::state::kept::flat_available(facts, end)
-        && facts.complete.is_some_and(|from| from <= facts.drained);
-    let native = if flat { facts.drained.checked_sub(1) } else { Some(end) };
+        && facts.complete.is_some_and(|from| from <= facts.drained());
+    let native = if flat { facts.drained().checked_sub(1) } else { Some(end) };
     if let Some(last) = native.filter(|last| last >= blocks.start()) {
         native_for(&chain, &facts.catalogue, entry, last, &mut empty, working)?;
     }
@@ -490,7 +490,7 @@ fn flat_empty(
 ) -> Result<(), StoreError> {
     use crate::import::history::point;
     let mut prefixed = Vec::new();
-    let from = published.published.drained;
+    let from = published.published.drained();
     let (key, child) = match entry {
         Entry::Main(key) => (key.bytes(), false),
         Entry::Child(child) => {

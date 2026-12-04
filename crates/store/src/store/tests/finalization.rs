@@ -1,5 +1,5 @@
 use core::slice;
-use shukuzo_core::merkle::StorageBytes;
+use shukuzo_core::merkle::{Entry, StorageBytes};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -19,6 +19,8 @@ use sp_storage::{ChildInfo, StateVersion};
 
 use crate::block::BLOCKS;
 use crate::chain::tests::chain;
+use crate::generation::Direction;
+use crate::state::held::Trie;
 use crate::state::{CHILDREN, STATE};
 use crate::store::backend::tests::{finalize, import};
 use crate::store::{CHAIN, FILES, METADATA, RESUME};
@@ -413,18 +415,11 @@ fn commits_in_one_transaction() {
             Some(justification.encode())
         );
         let published = store.core.published.load_full();
+        let branch = published.published.branch_at(header1.number);
         let change = |key: &[u8]| {
-            published.published.generations.iter().rev().find_map(
-                |crate::store::LiveGeneration { ordinal: _, blocks: _, generation }| {
-                    crate::generation::tests::held(
-                        generation
-                            .get(None, key, header1.number, |_, block, value| {
-                                Ok((block, value.map(StorageBytes::into_owned)))
-                            })
-                            .unwrap(),
-                    )
-                },
-            )
+            let place = branch.get(Trie::Main, key)?;
+            let value = crate::generation::value(branch.changes(place), place.item());
+            Some((place.number(), value.map(StorageBytes::into_owned)))
         };
         assert_eq!(change(&[2; 33]), Some((header1.number, None)));
         assert_eq!(
@@ -453,17 +448,28 @@ fn commits_in_one_transaction() {
         assert_eq!(store.close().unwrap(), Some(header1.number..=header1.number));
         let closing = store.closing.lock();
         let frozen = store.overlay.read().frozen().unwrap();
-        assert_eq!(store.core.published.load().published.drained, header0.number);
+        assert_eq!(store.core.published.load().published.drained(), header0.number);
         assert_eq!(
             frozen
                 .generation
-                .get(None, &[2; 33][..], header1.number, |_, block, _| Ok(block))
+                .ordered_next(
+                    Some(&Entry::Main(Entry::of(&[2; 33]).into_owned())),
+                    Some(&[2; 33]),
+                    header1.number..=header1.number,
+                    None,
+                    Direction::Forward,
+                    |key, block, value| {
+                        assert_eq!(key, &[2; 33]);
+                        assert_eq!(value, None);
+                        Ok(block)
+                    },
+                )
                 .unwrap(),
             crate::generation::Lookup::Found(header1.number)
         );
         drop(frozen);
         assert!(store.drain(&closing, None).unwrap());
-        assert_eq!(store.core.published.load().published.drained, header1.number);
+        assert_eq!(store.core.published.load().published.drained(), header1.number);
     }
     let closed = store.core.db.begin_read().unwrap().open_table(FILES).unwrap().len().unwrap();
     let committed = snapshot(&store);
@@ -537,30 +543,16 @@ fn commits_in_one_transaction() {
             None
         );
         let published = store.core.published.load_full();
-        let removed = published.published.generations.iter().rev().find_map(
-            |crate::store::LiveGeneration { ordinal: _, blocks: _, generation }| {
-                let wanted = crate::generation::KeyRef::Merkle(
-                    sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX,
-                );
-                crate::generation::tests::held(
-                    generation
-                        .seek(
-                            &wanted,
-                            header2.number,
-                            crate::generation::Start::At,
-                            |key, block, value| {
-                                Ok(if key == wanted {
-                                    Some((block, value.map(StorageBytes::into_owned)))
-                                } else {
-                                    None
-                                })
-                            },
-                        )
-                        .unwrap(),
-                )
-                .flatten()
-            },
-        );
+        let wanted = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
+        let removed = published
+            .sources
+            .iter()
+            .flat_map(|(_, _, source)| source.changes())
+            .find(|changes| changes.number() == header2.number)
+            .and_then(|changes| {
+                let row = crate::generation::merkle_written(changes, wanted)?;
+                Some((changes.number(), row.value.map(StorageBytes::into_owned)))
+            });
         assert_eq!(removed, Some((header2.number, None)));
         assert_eq!(read.open_table(FILES).unwrap().len().unwrap(), closed);
     }

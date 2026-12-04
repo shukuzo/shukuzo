@@ -7,12 +7,11 @@ use sp_core::H256;
 
 use crate::StoreError;
 use crate::file::{self, Kind, Storage};
-use crate::generation::KeyRef;
 use crate::import::cursor;
 use crate::import::history::point::{
-    self, KeyAt, Limit, bound_key, envelope, files, flat_rows, generation, require_boundary,
-    source_boundary,
+    self, KeyAt, Limit, bound_key, files, flat_rows, require_boundary, source_boundary, storage,
 };
+use crate::state::held::{Branch, Cursor, Place, Trie};
 use crate::store::view::View;
 use crate::store::{Committed, Core};
 
@@ -93,7 +92,8 @@ type ResolvedSource = either::Either<crate::pin::Pin<'static>, StateSource>;
 
 enum StateSource {
     Flat,
-    Generation(Arc<crate::state::Lineage>),
+    /// The held part of the finalized head's state, whose writes the windows select.
+    Held(Arc<Branch>),
 }
 
 struct Resolved {
@@ -106,25 +106,28 @@ struct Input<'source> {
     /// The source's current row, read ahead of the merge.
     row: Option<file::Row>,
     descriptors: &'source [Descriptor],
-    after_block: Option<u32>,
     head: Option<Vec<u8>>,
     head_bytes: usize,
 }
 
-/// A source of a latest read: the flat rows, a held generation or a file's scan.
+/// A source of a latest read: the flat rows, the held part or a file's scan.
 #[expect(
     clippy::large_enum_variant,
     reason = "the input buffer already owns each source slot; boxing the flat reader allocates on every latest batch"
 )]
 enum Native<'source> {
     Flat(point::Flat),
-    /// The selected generation's captured transitions, walked from `from`.
-    Held {
-        source: &'source crate::state::Lineage,
-        from: Bound<Vec<u8>>,
-        capacity: usize,
-    },
+    Held(Held<'source>),
     File(Box<File<'source>>),
+}
+
+/// The held writes of one trie in key order, each key's oldest first.
+struct Held<'source> {
+    branch: &'source Branch,
+    cursor: Cursor,
+    /// The writes still to hand out of the last key read, newest first.
+    places: Vec<Place>,
+    capacity: usize,
 }
 
 /// A file's scan in key order and the logical windows its versions serve.
@@ -550,10 +553,6 @@ impl<'published> Merge<'_, 'published> {
                 native,
                 row,
                 descriptors: &part.descriptors,
-                after_block: match &*self.mode {
-                    Output::Latest => None,
-                    Output::History(versions) => versions.position.after(),
-                },
                 head: None,
                 head_bytes: 0,
             });
@@ -590,30 +589,36 @@ impl<'published> Merge<'_, 'published> {
                 )?;
                 Ok((Native::Flat(flat), None))
             }
-            either::Either::Right(StateSource::Generation(generation)) => {
-                Ok((self.held(generation, reserve)?, None))
+            either::Either::Right(StateSource::Held(branch)) => {
+                Ok((Native::Held(self.held(branch, descriptors, reserve)?), None))
             }
             either::Either::Left(pin) => self.scan(pin, descriptors, reserve),
         }
     }
 
+    /// Opens the held part from the bound. A history batch resumes within the key it stopped at.
     fn held(
         &self,
-        source: &'published crate::state::Lineage,
+        branch: &'published Branch,
+        descriptors: &[Descriptor],
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-    ) -> Result<Native<'published>, StoreError> {
+    ) -> Result<Held<'published>, StoreError> {
         let from = match &*self.from {
-            Bound::Unbounded => Bound::Unbounded,
-            Bound::Included(key) => {
-                reserve(key.len())?;
-                Bound::Included(key.clone())
-            }
-            Bound::Excluded(key) => {
-                reserve(key.len())?;
-                Bound::Excluded(key.clone())
-            }
+            Bound::Unbounded => Bound::Included(self.prefix),
+            bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound.as_ref().map(Vec::as_slice),
         };
-        Ok(Native::Held { source, from, capacity: 0 })
+        reserve(Cursor::BYTES)?;
+        let (child, _) = storage(self.entry, &[]);
+        let cursor = branch.cursor(Trie::of(child), &from);
+        let mut held = Held { branch, cursor, places: Vec::new(), capacity: 0 };
+        if let (Output::History(versions), Bound::Included(resumed)) = (&*self.mode, from)
+            && let Some(after) = versions.position.after()
+            && let Some((key, newest)) = held.cursor.write()
+            && key == resumed
+        {
+            held.read_key(newest, after.saturating_add(1), descriptors, reserve)?;
+        }
+        Ok(held)
     }
 
     fn scan(
@@ -1268,14 +1273,12 @@ fn add(
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let existing = resolved.iter().position(|previous| match (&previous.source, &source) {
-        (either::Either::Right(StateSource::Flat), either::Either::Right(StateSource::Flat)) => {
-            true
-        }
+        (either::Either::Right(StateSource::Flat), either::Either::Right(StateSource::Flat))
+        | (
+            either::Either::Right(StateSource::Held(_)),
+            either::Either::Right(StateSource::Held(_)),
+        ) => true,
         (either::Either::Left(left), either::Either::Left(right)) => left.file() == right.file(),
-        (
-            either::Either::Right(StateSource::Generation(left)),
-            either::Either::Right(StateSource::Generation(right)),
-        ) => Arc::ptr_eq(left, right),
         _ => false,
     });
     let index = match existing {
@@ -1290,6 +1293,11 @@ fn add(
     file::raw::room(&mut target.descriptors, reserve)?;
     target.descriptors.push(descriptor);
     Ok(())
+}
+
+/// The newest held part within this capture's scope as a source.
+fn held_source(committed: &Committed) -> ResolvedSource {
+    either::Either::Right(StateSource::Held(Arc::clone(committed.held_tip())))
 }
 
 fn resolve(
@@ -1343,15 +1351,12 @@ fn resolve(
                     Descriptor { domain, blocks: range.clone() },
                     reserve,
                 )?,
-                cursor::Source::Generation(current) => {
-                    let lineage = committed.lineage(&current);
-                    add(
-                        &mut resolved,
-                        either::Either::Right(StateSource::Generation(Arc::clone(lineage))),
-                        Descriptor { domain, blocks: range.clone() },
-                        reserve,
-                    )?;
-                }
+                cursor::Source::Generation(_) => add(
+                    &mut resolved,
+                    held_source(committed),
+                    Descriptor { domain, blocks: range.clone() },
+                    reserve,
+                )?,
                 cursor::Source::Snapshot => add_snapshot(
                     &mut resolved,
                     scope,
@@ -1385,11 +1390,11 @@ fn add_snapshot(
     let point = *scope.physical.start();
     let (flat, boundary) = source_boundary(published, entry, point, scope.predecessor_absent);
     require_boundary(boundary, point)?;
-    if flat && scope.predecessor_absent.is_none_or(|absent| absent <= published.drained) {
+    if flat && scope.predecessor_absent.is_none_or(|absent| absent <= published.drained()) {
         add(
             resolved,
             either::Either::Right(StateSource::Flat),
-            Descriptor { domain, blocks: published.drained..=published.drained },
+            Descriptor { domain, blocks: published.drained()..=published.drained() },
             reserve,
         )?;
     }
@@ -1422,22 +1427,13 @@ fn add_snapshot(
             Ok(())
         },
     )?;
-    for (_, range, lineage) in &committed.sources {
-        if generation(range, point, boundary) {
-            let lower = match boundary {
-                Some(boundary) => boundary.saturating_add(1),
-                None => 0,
-            };
-            let blocks = lower.max(*range.start())..=point.min(*range.end());
-            if !blocks.is_empty() {
-                add(
-                    resolved,
-                    either::Either::Right(StateSource::Generation(Arc::clone(lineage))),
-                    Descriptor { domain, blocks },
-                    reserve,
-                )?;
-            }
-        }
+    let first = match boundary {
+        Some(boundary) => boundary.max(published.drained()).saturating_add(1),
+        None => published.drained().saturating_add(1),
+    };
+    if first <= point {
+        let blocks = first..=point;
+        add(resolved, held_source(committed), Descriptor { domain, blocks }, reserve)?;
     }
     Ok(())
 }
@@ -1566,8 +1562,9 @@ impl Input<'_> {
             Native::File(_) => {
                 unreachable!("file payloads follow a globally selected metadata key")
             }
-            Native::Held { source: _, from: _, capacity: _ } => {
-                self.advance_held(entry, prefix, reserve, cancelled)
+            Native::Held(held) => {
+                self.row = held.next(entry, prefix, self.descriptors, reserve, cancelled)?;
+                Ok(())
             }
             Native::Flat(flat) => {
                 flat.advance::<file::Row>(entry, prefix, point::Provenance::Reported, 0)?;
@@ -1580,129 +1577,72 @@ impl Input<'_> {
             }
         }
     }
+}
 
-    fn advance_held(
+impl Held<'_> {
+    /// Takes the writes of the cursor's key from `newest` back to block `first` that a window
+    /// selects, and moves the cursor past the key.
+    fn read_key(
+        &mut self,
+        newest: Place,
+        first: u32,
+        descriptors: &[Descriptor],
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        for place in self.branch.history(newest, first) {
+            if descriptors.iter().any(|descriptor| descriptor.blocks.contains(&place.number())) {
+                file::raw::room(&mut self.places, &mut *reserve)?;
+                self.places.push(place);
+            }
+        }
+        self.cursor.advance();
+        Ok(())
+    }
+
+    /// The next write of the entry that a window selects, or none past the entry's last or once
+    /// the read is cancelled.
+    fn next(
         &mut self,
         entry: &Entry,
         prefix: &[u8],
+        descriptors: &[Descriptor],
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), StoreError> {
-        let Native::Held { source, from, capacity } = &mut self.native else {
-            unreachable!("only a held source advances here");
-        };
+    ) -> Result<Option<file::Row>, StoreError> {
+        let first = descriptors.iter().map(|descriptor| *descriptor.blocks.start()).min();
+        let first = first.expect("a resolved source has a descriptor");
         loop {
             if cancelled() {
-                self.row = None;
-                return Ok(());
+                return Ok(None);
             }
-            let start = match bound_key(from) {
-                Some(bound) => bound,
-                None => prefix,
-            };
-            let target = envelope(entry, start);
-            let wanted = Wanted { entry, prefix };
-            let after = match self.after_block {
-                Some(block) => Some(block),
-                None if matches!(from, Bound::Excluded(_)) => Some(u32::MAX),
-                None => None,
-            };
-            let (from_block, seek_start) = match after {
-                Some(block) => (block, crate::generation::Start::After),
-                None => (0, crate::generation::Start::At),
-            };
-            let found = crate::generation::seek(
-                source,
-                Some(&crate::generation::Place { key: target, block: from_block }),
-                seek_start,
-                |key, block, value| {
-                    held_row(
-                        &key,
-                        block,
-                        value.as_ref(),
-                        &wanted,
-                        self.descriptors,
-                        capacity,
-                        reserve,
-                    )
-                },
-            )?;
-            match found {
-                Some(Some(Held { key, block, row })) => {
-                    *from = Bound::Excluded(key);
-                    self.after_block = Some(block);
-                    if row.is_some() {
-                        self.row = row;
-                        return Ok(());
-                    }
+            if let Some(place) = self.places.pop() {
+                let changes = self.branch.changes(place);
+                let key = changes.storage_key(place.item());
+                let value = crate::generation::value(changes, place.item());
+                let payload = match &value {
+                    Some(StorageBytes { hashed: _, bytes }) => 5 + bytes.len(),
+                    None => 1,
+                };
+                let required = key
+                    .len()
+                    .checked_mul(3)
+                    .and_then(|bytes| bytes.checked_add(payload))
+                    .ok_or(StoreError::SizeOverflow)?;
+                if required > self.capacity {
+                    reserve(required - self.capacity)?;
+                    self.capacity = required;
                 }
-                None | Some(None) => {
-                    self.row = None;
-                    return Ok(());
-                }
+                return file::raw::storage(key, place.number(), value, required).map(Some);
             }
+            let Some((key, newest)) = self.cursor.write() else { return Ok(None) };
+            if !key.starts_with(prefix)
+                || matches!(entry, Entry::Main(main) if *main != Entry::of(key))
+            {
+                return Ok(None);
+            }
+            self.read_key(newest, first, descriptors, reserve)?;
         }
     }
-}
-
-/// The key, the block and the row of one held version.
-struct Held {
-    key: Vec<u8>,
-    block: u32,
-    row: Option<file::Row>,
-}
-
-/// The entry a latest read reads and the prefix of its keys.
-#[derive(Clone, Copy)]
-struct Wanted<'wanted> {
-    /// The entry read.
-    entry: &'wanted Entry,
-    /// The prefix every key read starts with.
-    prefix: &'wanted [u8],
-}
-
-fn held_row(
-    key: &KeyRef<'_>,
-    block: u32,
-    value: Option<&StorageBytes<&[u8]>>,
-    wanted: &Wanted<'_>,
-    descriptors: &[Descriptor],
-    capacity: &mut usize,
-    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-) -> Result<Option<Held>, StoreError> {
-    let Wanted { entry, prefix } = *wanted;
-    let KeyRef::Storage { child, key: storage_key } = *key else { return Ok(None) };
-    let same = match entry {
-        Entry::Main(_) => child.is_none(),
-        Entry::Child(info) => child == Some(info.as_ref()),
-        Entry::Extrinsics | Entry::Index(_) => false,
-    };
-    if !same
-        || !storage_key.starts_with(prefix)
-        || matches!(entry,Entry::Main(main) if *main!=Entry::of(storage_key))
-    {
-        return Ok(None);
-    }
-    let selected = descriptors.iter().any(|descriptor| descriptor.blocks.contains(&block));
-    let payload = match value {
-        Some(StorageBytes { hashed: _, bytes }) => 5 + bytes.len(),
-        None => 1,
-    };
-    let required = storage_key
-        .len()
-        .checked_mul(3)
-        .and_then(|bytes| bytes.checked_add(if selected { payload } else { 0 }))
-        .ok_or(StoreError::SizeOverflow)?;
-    if required > *capacity {
-        reserve(required - *capacity)?;
-        *capacity = required;
-    }
-    let row = if selected {
-        Some(file::raw::storage(storage_key, block, value.copied(), required)?)
-    } else {
-        None
-    };
-    Ok(Some(Held { key: Vec::from(storage_key), block, row }))
 }
 
 impl<C: Fn() -> bool + Sync> Iterator for LatestRows<C> {
@@ -2471,5 +2411,75 @@ mod tests {
         assert_eq!(keys, vec![key(2), key(3)]);
         let refused = new_read().next().unwrap().0.unwrap_err();
         assert!(matches!(refused, crate::StoreError::MissingHistory { block: 10 }));
+    }
+
+    /// A history read of held blocks that resumes after every row hands out each held write of a
+    /// key once and oldest first, as one read in a single batch does.
+    #[test]
+    fn held_history_resumes_inside_a_key() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = store(directory.path());
+        let prefix = vec![7; 32];
+        let entry = Entry::Main(Entry::of(&prefix).into_owned());
+        let key = |suffix: u8| [prefix.as_slice(), &[suffix]].concat();
+        let writes = [
+            (1, vec![(key(1), Some(vec![1]))]),
+            (2, vec![(key(1), Some(vec![2])), (key(2), Some(vec![2]))]),
+            (3, vec![(key(1), Some(vec![3]))]),
+            (4, vec![(key(1), Some(vec![4])), (key(2), None)]),
+        ];
+        let changes: Vec<_> = writes
+            .into_iter()
+            .map(|(number, main)| {
+                let version = sp_storage::StateVersion::V1;
+                let made =
+                    crate::changes::Changes::new(number, version, main, Vec::new(), Vec::new());
+                Arc::new(made.unwrap())
+            })
+            .collect();
+        let generation = crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
+        generation.append(&changes).unwrap();
+        let mut published = store.core().facts();
+        published.finalized = Some((4, sp_core::H256::zero()));
+        published.held = crate::state::held::tests::undrained(
+            published.drained(),
+            published.finalized.as_ref(),
+            &changes,
+        );
+        published.generations =
+            Arc::new(vec![crate::store::LiveGeneration { ordinal: 1, blocks: 1..=4, generation }]);
+        store.core().install(store.core().opened(published).unwrap());
+        let cancelled = || false;
+        let read = |rows: usize| -> Vec<(Vec<u8>, u32, Vec<u8>)> {
+            let sources = [LatestSource {
+                kind: Storage::Changes(entry.clone()),
+                physical: 1..=4,
+                window: 1..=4,
+                absent: None,
+            }];
+            let cursor = LatestRows::new(
+                Arc::clone(store.core()),
+                &store.chain().genesis_hash(),
+                entry.clone(),
+                crate::store::Hold::Work(store.core().lease(4)),
+                prefix.clone(),
+                point::Limit { rows, bytes: 32 << 10 },
+                shukuzo_core::memory::Charge::default(),
+                &cancelled,
+                &sources,
+                |_| None,
+            )
+            .unwrap();
+            let history = cursor.versions(core::iter::empty()).unwrap();
+            let found = history.flat_map(|(batch, _)| batch.unwrap());
+            found.map(|row| (Vec::from(row.key()), row.block, Vec::from(row.payload()))).collect()
+        };
+        let whole = read(1024);
+        let written: Vec<_> = whole.iter().map(|(name, block, _)| (name.clone(), *block)).collect();
+        assert_eq!(
+            written,
+            [(key(1), 1), (key(1), 2), (key(1), 3), (key(1), 4), (key(2), 2), (key(2), 4)]
+        );
+        assert_eq!(read(1), whole);
     }
 }

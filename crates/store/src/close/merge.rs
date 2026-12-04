@@ -1,17 +1,16 @@
 use crate::StoreError;
 use crate::file::raw::{KeyRow, PayloadKind, key_order};
 use crate::file::{self, Kind, Range, raw};
-use crate::generation::{KeyRef, Lookup, Start};
 use crate::pin::Pin;
+use crate::state::held::{Branch, Cursor, Place, Trie};
 use crate::state::kept;
-use crate::store::Core;
 use core::cmp::{Ordering, Reverse};
 use core::ops::{Bound, RangeInclusive};
 use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
 use std::collections::{BTreeMap, BinaryHeap};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 /// Whether an input holds a derivation's parent state or its changes. A base row orders before a
 /// change row of the same key and block.
@@ -62,17 +61,10 @@ enum Rows<'pin> {
     /// The keys a reconstructed state holds at one block, with the charge of the last row built,
     /// held until the merge's consumer has taken it.
     Keys { rows: Box<kept::HistoryRows<KeyRow>>, block: u32, row: shukuzo_core::memory::Charge },
-    /// One storage entry's rows of a generation within a window.
-    Generation(Box<Generation>),
+    /// One storage entry's held rows within a window.
+    Held(Box<Held>),
     /// An unapplied file range's kept segments as one input, through their key index.
     Indexed(Box<Indexed<'pin>>),
-    /// A drained generation's rows from the files that replaced it, after its last row, with the
-    /// charge of those files' inputs.
-    Replaced {
-        merge: Box<Merge<'static>>,
-        after: Option<Position>,
-        _charge: shukuzo_core::memory::Charge,
-    },
 }
 
 /// One entry's rows within a window from a file range's kept segments, key by key through their
@@ -162,41 +154,19 @@ impl Indexed<'_> {
     }
 }
 
-/// A merged generation's last main-storage key and block, with the charge of its copied key.
-struct Position {
-    key: Vec<u8>,
-    block: u32,
-    _charge: shukuzo_core::memory::Charge,
-}
-
-/// What a generation's next step selected.
-enum Selected {
-    /// A row within the entry and window.
-    Row(file::Row),
-    /// The generation moved past the entry.
-    Past,
-    /// The generation drained.
-    Drained,
-}
-
-/// One storage entry's generation rows by key, resolved again through the current catalogue
-/// once the closing owner drains the generation.
-struct Generation {
-    core: Arc<Core>,
-    chain: H256,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the closing owner drops the generation while this reader lives, so the reader must not keep it alive"
-    )]
-    generation: Weak<crate::generation::Generation>,
-    lineage: Option<Arc<crate::state::Lineage>>,
+/// One storage entry's held rows within a window, in key order, each key's oldest first.
+struct Held {
+    /// The held part of the state after the window's last block.
+    branch: Arc<Branch>,
+    cursor: Cursor,
     entry: Entry,
     window: RangeInclusive<u32>,
-    /// The main-storage key and block of the last generation row read.
-    after: Option<Position>,
+    /// The writes still to hand out of the last key read, newest first.
+    places: Vec<Place>,
+    /// The charge of the cursor and of `places`.
+    charge: shukuzo_core::memory::Charge,
     /// The charge of the last row built, held until the merge's consumer has taken it.
     row: shukuzo_core::memory::Charge,
-    budget: Option<Arc<Budget>>,
 }
 
 /// The parent state of a merged entry, at one block.
@@ -210,26 +180,17 @@ pub(crate) enum Parent<'pin> {
 /// The published state a merge reads, and how a pin of it is held for the merge's own lifetime.
 #[derive(Clone, Copy)]
 pub(crate) struct Selection<'published, 'pin> {
-    published: &'published crate::store::Published,
+    committed: &'published crate::store::Committed,
     hold: fn(Pin<'published>) -> Pin<'pin>,
-    lineages: Option<&'published crate::store::IndexedRanges>,
 }
 
 impl<'published, 'pin> Selection<'published, 'pin> {
-    /// The selection of `published`, each pin of it held through `hold`.
+    /// The selection of `committed`, each pin of it held through `hold`.
     pub(crate) const fn new(
-        published: &'published crate::store::Published,
+        committed: &'published crate::store::Committed,
         hold: fn(Pin<'published>) -> Pin<'pin>,
     ) -> Self {
-        Self { published, hold, lineages: None }
-    }
-
-    /// The publication's immutable generation lineages are part of the source.
-    pub(crate) const fn captured(
-        published: &'published crate::store::Committed,
-        hold: fn(Pin<'published>) -> Pin<'pin>,
-    ) -> Self {
-        Self { published: &published.published, hold, lineages: Some(&published.sources) }
+        Self { committed, hold }
     }
 }
 
@@ -273,23 +234,7 @@ impl<'pin> Input<'pin> {
                     vec![raw::storage(&key, *block, Some(StorageBytes::inline(&[])), bytes)?]
                 }
                 Rows::Indexed(indexed) => return indexed.read(),
-                Rows::Generation(generation) => match generation.next()? {
-                    Selected::Row(row) => vec![row],
-                    Selected::Past => return Ok(None),
-                    Selected::Drained => {
-                        self.rows = generation.replaced()?;
-                        continue;
-                    }
-                },
-                Rows::Replaced { merge, after, _charge: _ } => loop {
-                    let Some(row) = merge.next().transpose()? else { return Ok(None) };
-                    if after.as_ref().is_none_or(|position| {
-                        (row.key(), row.block) > (position.key.as_slice(), position.block)
-                    }) {
-                        *after = None;
-                        break vec![row];
-                    }
-                },
+                Rows::Held(held) => return Ok(held.next()?.map(|row| vec![row])),
             };
             if !page.is_empty() {
                 return Ok(Some(page));
@@ -298,102 +243,64 @@ impl<'pin> Input<'pin> {
     }
 }
 
-impl Generation {
-    /// The next selected row, `Past` once the generation moved past the entry, `Drained` once it
-    /// drained.
-    fn next(&mut self) -> Result<Selected, StoreError> {
-        let Entry::Main(prefix) = &self.entry else {
-            unreachable!("the caller builds generation sources only for main storage entries");
+impl Held {
+    /// The rows of `entry`, a main storage entry, that `branch` holds within `window`.
+    fn new(
+        branch: &Arc<Branch>,
+        entry: &Entry,
+        window: RangeInclusive<u32>,
+        budget: Option<&Arc<Budget>>,
+    ) -> Result<Self, StoreError> {
+        let Entry::Main(prefix) = entry else {
+            unreachable!("the caller builds held sources only for main storage entries");
         };
-        let generation = self.generation.upgrade();
-        if self.lineage.is_none() && generation.is_none() {
-            return Ok(Selected::Drained);
-        }
+        let charge = crate::import::charge(budget, Cursor::BYTES)?;
+        Ok(Self {
+            branch: Arc::clone(branch),
+            cursor: branch.cursor(Trie::Main, &Bound::Included(prefix.bytes())),
+            entry: entry.clone(),
+            window,
+            places: Vec::new(),
+            charge,
+            row: crate::import::charge(budget, 0)?,
+        })
+    }
+
+    /// The next row of the entry within the window, or none past the entry's last.
+    fn next(&mut self) -> Result<Option<file::Row>, StoreError> {
+        let Entry::Main(prefix) = &self.entry else {
+            unreachable!("the caller builds held sources only for main storage entries");
+        };
         // reason: the merge reads an input again only once its consumer has taken its last row.
         self.row.shrink(self.row.bytes());
         loop {
-            let (key, block, start) = match &self.after {
-                None => (prefix.bytes(), 0, Start::At),
-                Some(position) => (position.key.as_slice(), position.block, Start::After),
-            };
-            let place =
-                crate::generation::Place { key: KeyRef::Storage { child: None, key }, block };
-            let found = crate::generation::seek_held(
-                self.lineage.as_deref(),
-                generation.as_deref(),
-                &place,
-                start,
-                |written_key, written_block, value| {
-                    receive(
-                        prefix,
-                        &self.window,
-                        self.budget.as_ref(),
-                        &mut self.row,
-                        &written_key,
-                        written_block,
-                        value.as_ref(),
-                    )
-                },
-            )?;
-            match found {
-                Lookup::Cleared => return Ok(Selected::Drained),
-                Lookup::Absent | Lookup::Found(None) => return Ok(Selected::Past),
-                Lookup::Found(Some((position, row))) => {
-                    self.after = Some(position);
-                    if let Some(row) = row {
-                        return Ok(Selected::Row(row));
-                    }
+            if let Some(place) = self.places.pop() {
+                let changes = self.branch.changes(place);
+                let key = changes.storage_key(place.item());
+                let value = crate::generation::value(changes, place.item());
+                let bytes = raw::storage_bytes(key, value.as_ref())?;
+                let built =
+                    bytes.checked_add(size_of::<file::Row>()).ok_or(StoreError::SizeOverflow)?;
+                self.row.grow(built)?;
+                return raw::storage(key, place.number(), value, bytes).map(Some);
+            }
+            let Some((key, newest)) = self.cursor.write() else { return Ok(None) };
+            if !key.starts_with(prefix.bytes()) {
+                return Ok(None);
+            }
+            let wanted = Entry::of(key) == *prefix;
+            self.cursor.advance();
+            if !wanted {
+                continue;
+            }
+            for place in self.branch.history(newest, *self.window.start()) {
+                if place.number() <= *self.window.end() {
+                    self.charge.reserve(&mut self.places, 1)?;
+                    self.places.push(place);
                 }
             }
         }
     }
-
-    /// The files the current catalogue holds for this window in place of the drained generation.
-    fn replaced(&mut self) -> Result<Rows<'static>, StoreError> {
-        let published = {
-            let _files_guard = self.core.files.read();
-            self.core.published.load_full()
-        };
-        let (merge, charge) = Merge::entry(
-            &self.core,
-            &self.chain,
-            &self.entry,
-            None,
-            self.window.clone(),
-            // reason: the replacement outlives the publication it selects from, so its inputs
-            // keep clones.
-            &Selection::new(&published.published, Pin::owned),
-            self.budget.as_ref(),
-        )?;
-        Ok(Rows::Replaced { merge: Box::new(merge), after: self.after.take(), _charge: charge })
-    }
-}
-
-/// The row a generation holds at `key`, built when it is `prefix`'s own and within `window`, with
-/// the position it leaves the cursor at. `None` for a key of another namespace or entry.
-fn receive(
-    prefix: &shukuzo_core::merkle::Key<impl AsRef<[u8]>>,
-    window: &RangeInclusive<u32>,
-    budget: Option<&Arc<Budget>>,
-    charge: &mut shukuzo_core::memory::Charge,
-    key: &KeyRef<'_>,
-    block: u32,
-    value: Option<&StorageBytes<&[u8]>>,
-) -> Result<Option<(Position, Option<file::Row>)>, StoreError> {
-    let KeyRef::Storage { child: None, key: storage_key } = *key else { return Ok(None) };
-    if !storage_key.starts_with(prefix.bytes()) {
-        return Ok(None);
-    }
-    let row = if window.contains(&block) && Entry::of(storage_key) == *prefix {
-        let bytes = raw::storage_bytes(storage_key, value)?;
-        let held = bytes.checked_add(size_of::<file::Row>()).ok_or(StoreError::SizeOverflow)?;
-        charge.grow(held)?;
-        Some(raw::storage(storage_key, block, value.copied(), bytes)?)
-    } else {
-        None
-    };
-    let held = crate::import::charge(budget, storage_key.len())?;
-    Ok(Some((Position { key: Vec::from(storage_key), block, _charge: held }, row)))
 }
 
 /// A kept publication names its in-memory index; an execution streams its spilled places.
@@ -620,7 +527,7 @@ pub(crate) struct Merge<'pin> {
 struct Inputs<'pin> {
     pins: Vec<(RangeInclusive<u32>, Pin<'pin>)>,
     indexed: BTreeMap<u32, (Segments<'pin>, RangeInclusive<u32>)>,
-    generations: Vec<Input<'pin>>,
+    held: Option<Input<'pin>>,
 }
 
 /// Adds `pin`, the kept segment starting at `start`, to the input of the file range `index`
@@ -641,19 +548,6 @@ fn keep_segment<'pin>(
     };
     *covered = *covered.start()..=*blocks.end();
     let _ = segments.pins.insert(start, pin);
-}
-
-fn owning_lineage(
-    published: &crate::store::Published,
-    lineages: &crate::store::IndexedRanges,
-    generation: &Arc<crate::generation::Generation>,
-) -> Arc<crate::state::Lineage> {
-    // reason: constructing a committed publication captures one lineage per generation.
-    let mut paired = published.generations.iter().zip(lineages);
-    let (_, (_, _, lineage)) = paired
-        .find(|(live, _)| Arc::ptr_eq(&live.generation, generation))
-        .expect("a selected generation belongs to the committed publication");
-    Arc::clone(lineage)
 }
 
 /// What one pin's reader and its rows may hold: the larger of its row bound, page and read size.
@@ -707,20 +601,19 @@ impl<'pin> Merge<'pin> {
 
     /// Merges `entry`'s `base` rows, if any, with its changes within `window` from the sources a
     /// chronological cursor selects at each block of `published`: kept changes files, segments
-    /// and generations. Returns the charge of the opened inputs.
+    /// and the held blocks. Returns the charge of the opened inputs.
     /// Each input borrows its identity from `published`, or keeps what `hold` gives a holder
     /// outliving it.
     pub(crate) fn entry(
-        core: &Arc<Core>,
         chain: &H256,
         entry: &Entry,
         base: Option<Parent<'pin>>,
         window: RangeInclusive<u32>,
-        selection: &Selection<'_, 'pin>,
+        selection: Selection<'_, 'pin>,
         budget: Option<&Arc<Budget>>,
     ) -> Result<(Self, shukuzo_core::memory::Charge), StoreError> {
-        let Inputs { pins, indexed, generations } =
-            Self::sources(core, chain, entry, &window, selection, budget)?;
+        let Inputs { pins, indexed, held: held_input } =
+            Self::sources(chain, entry, &window, selection, budget)?;
         // Each file input holds its own reader and page: one input's larger region charges only
         // that input, so the charge is the sum of what the open inputs hold.
         // A reconstructed base charges each row it builds as it reads it.
@@ -749,7 +642,7 @@ impl<'pin> Merge<'pin> {
         }
         let count = sized_pins.len()
             + sized_indexed.len()
-            + generations.len()
+            + usize::from(held_input.is_some())
             + usize::from(base.is_some());
         let sizes = sized_pins
             .iter()
@@ -766,29 +659,28 @@ impl<'pin> Merge<'pin> {
         Self::push_base(&mut inputs, base, budget)?;
         Self::push_pins(&mut inputs, sized_pins)?;
         Self::push_indexed(&mut inputs, sized_indexed, entry);
-        inputs.extend(generations);
+        inputs.extend(held_input);
         Ok((Self::new(inputs)?, charge))
     }
 
-    /// The kept files, segments and generations holding `entry`'s changes within `window`, as the
+    /// The kept files, segments and held blocks holding `entry`'s changes within `window`, as the
     /// chronological cursor selects them at each block of `published`.
     fn sources(
-        core: &Arc<Core>,
         chain: &H256,
         entry: &Entry,
         window: &RangeInclusive<u32>,
-        selection: &Selection<'_, 'pin>,
+        selection: Selection<'_, 'pin>,
         budget: Option<&Arc<Budget>>,
     ) -> Result<Inputs<'pin>, StoreError> {
-        let Selection { published, hold, lineages } = *selection;
+        let Selection { committed, hold } = selection;
+        let published = &committed.published;
         let Entry::Main(_) = entry else {
             unreachable!("the caller merges only main storage entries");
         };
         let entry_kind = (Kind::Storage(file::Storage::Changes(entry.clone())), 0);
         let mut pins = Vec::new();
         let mut indexed = BTreeMap::new();
-        let mut generations = Vec::new();
-        let _files_guard = if lineages.is_none() { Some(core.files.read()) } else { None };
+        let mut above: Option<RangeInclusive<u32>> = None;
         let mut next = *window.start();
         while let Some((source, blocks)) = crate::import::cursor::source(
             &entry_kind,
@@ -820,24 +712,13 @@ impl<'pin> Merge<'pin> {
                 crate::import::cursor::Source::File { kind, record } => {
                     pins.push((blocks, hold(record.held(chain, &kind))));
                 }
-                crate::import::cursor::Source::Generation(generation) => {
-                    let lineage =
-                        lineages.map(|lineages| owning_lineage(published, lineages, &generation));
-                    generations.push(Input::new(
-                        Rows::Generation(Box::new(Generation {
-                            core: Arc::clone(core),
-                            chain: *chain,
-                            generation: Arc::downgrade(&generation),
-                            lineage,
-                            entry: entry.clone(),
-                            window: blocks,
-                            after: None,
-                            row: crate::import::charge(budget, 0)?,
-                            budget: budget.cloned(),
-                        })),
-                        PayloadKind::Storage,
-                        Role::Change,
-                    ));
+                // reason: the generations hold consecutive blocks, whose writes are one input.
+                crate::import::cursor::Source::Generation(_) => {
+                    let first = match &above {
+                        Some(covered) => *covered.start(),
+                        None => *blocks.start(),
+                    };
+                    above = Some(first..=end);
                 }
                 crate::import::cursor::Source::Bodies | crate::import::cursor::Source::Snapshot => {
                     unreachable!(
@@ -850,7 +731,15 @@ impl<'pin> Merge<'pin> {
                 Some(_) | None => break,
             }
         }
-        Ok(Inputs { pins, indexed, generations })
+        let held = match above {
+            Some(covered) => {
+                let branch = committed.branch_at(*covered.end());
+                let rows = Rows::Held(Box::new(Held::new(branch, entry, covered, budget)?));
+                Some(Input::new(rows, PayloadKind::Storage, Role::Change))
+            }
+            None => None,
+        };
+        Ok(Inputs { pins, indexed, held })
     }
 
     fn push_base(
@@ -984,10 +873,9 @@ mod tests {
                     Rows::File { rows, allowance: _ } => {
                         [rows.reads().unit_decodes, rows.reads().cache_hits]
                     }
-                    Rows::Replaced { merge, after: _, _charge: _ } => merge.unit_decodes(),
-                    Rows::Keys { rows: _, block: _, row: _ }
-                    | Rows::Generation(_)
-                    | Rows::Indexed(_) => [0; 2],
+                    Rows::Keys { rows: _, block: _, row: _ } | Rows::Held(_) | Rows::Indexed(_) => {
+                        [0; 2]
+                    }
                 })
                 .fold([0; 2], |sum, reads| [sum[0] + reads[0], sum[1] + reads[1]])
         }

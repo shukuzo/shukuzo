@@ -270,7 +270,7 @@ fn captured_timestamps_keep_their_flat_merkle_rows() {
         }
         write.commit().unwrap();
         let mut published = store.core().facts();
-        published.drained = 1;
+        published.held = crate::state::held::tests::over(1);
         published.finalized = Some((1, header.hash()));
         store.core().install(store.core().opened(published).unwrap());
     };
@@ -370,7 +370,7 @@ fn kept_timestamps_fit_without_materializing_unrelated_merkle_rows() {
     let key = H256::repeat_byte(0x17);
     let (_directory, store, head) = setup(Some(key), 4);
     let mut publication = store.core().facts();
-    publication.drained = 4;
+    publication.held = crate::state::held::tests::over(4);
     publication.complete = Some(1);
     store.core().install(store.core().opened(publication).unwrap());
 

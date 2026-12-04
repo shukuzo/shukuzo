@@ -138,7 +138,7 @@ fn drained_rows_hold_their_write_block_ranges_and_deletions() {
         ],
     );
     let keys = [&kept[..], &every, &once, &gone, &back];
-    let drained = history.store.core().published.load().published.drained;
+    let drained = history.store.core().published.load().published.drained();
     assert_eq!(drained, 4 * N - 1, "every range drains");
     assert_eq!(rows(&history.store, &keys, &child), expected, "drained");
     history.store.close_all().unwrap();
@@ -298,7 +298,7 @@ fn point_reads_cost_the_same_by_class_at_every_block() {
     commit(&mut history, 4 * N..=4 * N + 40, class_writes, &child);
     let store = &history.store;
     let published = store.core().published.load_full();
-    assert_eq!(published.published.drained, 4 * N + crate::store::SEGMENT_BLOCKS - 1);
+    assert_eq!(published.published.drained(), 4 * N + crate::store::SEGMENT_BLOCKS - 1);
     assert!(crate::state::index::covering(&published.published.indexes, 4 * N).is_some());
     drop(published);
     let entry = Entry::Main(Entry::of(&kept).into_owned());

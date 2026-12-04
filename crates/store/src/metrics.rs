@@ -62,7 +62,7 @@ impl Status {
             }),
             first_complete_block: published.published.complete,
             lowest_block: published.published.lowest,
-            drained: published.published.drained,
+            drained: published.published.drained(),
             applied: published.published.view.applied,
             validated: published.published.validated,
             held: store.holding().watch().borrow().clone(),

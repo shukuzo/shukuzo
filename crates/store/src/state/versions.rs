@@ -1,11 +1,11 @@
 use core::fmt;
 use core::ops::{ControlFlow, RangeInclusive};
-use std::sync::Arc;
 
 use shukuzo_core::merkle::Entry;
 
 use crate::file::{self, Kind, Storage};
 use crate::state::FlatStorage;
+use crate::state::held::{Place, Trie};
 use crate::{BlockTrie, StoreError};
 
 /// The key's value at one block from the first source that answered, `Some(None)` where that
@@ -189,7 +189,7 @@ pub(crate) fn read<'read, F: FnMut() -> bool>(
         Some(child) => Entry::Child(Box::from(child)),
         None => Entry::Main(Entry::of(key).into_owned()),
     };
-    let (Some(base), payloads) = flat.resolved() else {
+    let Some(crate::block::Key { number: base, hash: _ }) = flat.at else {
         return Err(StoreError::MissingHistory { block: *blocks.start() });
     };
     let persisted_end = base.min(*blocks.end());
@@ -208,16 +208,22 @@ pub(crate) fn read<'read, F: FnMut() -> bool>(
         ControlFlow::Break(Some(uncovered)) => return Ok(ControlFlow::Break(uncovered)),
         ControlFlow::Break(None) => return Ok(ControlFlow::Continue(None)),
     }
+    let branch = flat.branch();
+    let newest = branch.get(Trie::of(child), key);
+    let held = newest
+        .into_iter()
+        .flat_map(|newest| branch.history(newest, *blocks.start()))
+        .filter(|place| place.number() <= *blocks.end())
+        .collect();
     let iterator = Versions {
         state,
-        child,
         key,
         entry,
         blocks: blocks.clone(),
         base,
         after: None,
         cursor: None,
-        payloads,
+        held,
         _hold: hold,
         cancelled: cancelled.into_inner(),
         done: false,
@@ -228,14 +234,14 @@ pub(crate) fn read<'read, F: FnMut() -> bool>(
 /// Iterator over the versions of one key across a block range.
 pub struct Versions<'read, F> {
     state: &'read BlockTrie<FlatStorage>,
-    child: Option<&'read [u8]>,
     key: &'read [u8],
     entry: Entry,
     blocks: RangeInclusive<u32>,
     base: u32,
     after: Option<u32>,
     cursor: Option<VersionCursor>,
-    payloads: Vec<Arc<crate::changes::Changes>>,
+    /// The held writes of the range still to hand out, newest first.
+    held: Vec<Place>,
     /// Bounded work retains its lease. A client owns the State's captured sources.
     _hold: crate::store::Hold,
     cancelled: F,
@@ -252,57 +258,6 @@ impl<F> fmt::Debug for Versions<'_, F> {
 }
 
 impl<F: FnMut() -> bool> Versions<'_, F> {
-    /// Uses the captured key index to find the next write in a committed lineage.
-    fn generation_first(
-        &mut self,
-        published: &crate::store::Committed,
-        floor: u32,
-        persisted_end: u32,
-    ) -> ControlFlow<(), Option<(Arc<crate::changes::Changes>, u32)>> {
-        if floor > persisted_end {
-            return ControlFlow::Continue(None);
-        }
-        for (_, range, lineage) in &published.sources {
-            if (self.cancelled)() {
-                return ControlFlow::Break(());
-            }
-            if *range.end() < floor || *range.start() > persisted_end {
-                continue;
-            }
-            if let Some(row) = crate::state::held_version_from(
-                lineage.overlays(),
-                self.child,
-                self.key,
-                floor..=persisted_end,
-            ) {
-                return ControlFlow::Continue(Some(row));
-            }
-        }
-        ControlFlow::Continue(None)
-    }
-
-    /// The first write in the State's unfinalized branch.
-    fn branch_first(
-        &mut self,
-        floor: u32,
-    ) -> ControlFlow<(), Option<(Arc<crate::changes::Changes>, u32)>> {
-        for changes in &self.payloads {
-            if (self.cancelled)() {
-                return ControlFlow::Break(());
-            }
-            if changes.number() < floor || changes.number() <= self.base {
-                continue;
-            }
-            if changes.number() > *self.blocks.end() {
-                break;
-            }
-            if let Some(index) = crate::generation::written(changes, self.child, self.key) {
-                return ControlFlow::Continue(Some((Arc::clone(changes), index)));
-            }
-        }
-        ControlFlow::Continue(None)
-    }
-
     fn step(&mut self) -> Result<Option<StorageVersion>, StoreError> {
         let flat = self.state.flat();
         let first = match self.after {
@@ -333,26 +288,20 @@ impl<F: FnMut() -> bool> Versions<'_, F> {
             },
             None => None,
         };
-        let ControlFlow::Continue(mut overlay) =
-            self.generation_first(published, floor, persisted_end)
+        let held = self.held.last().copied();
+        let Some(number) = [file_number, held.map(Place::number)].into_iter().flatten().min()
         else {
             return Ok(None);
         };
-        if file_number.is_none() && overlay.is_none() {
-            let ControlFlow::Continue(branch) = self.branch_first(floor) else { return Ok(None) };
-            overlay = branch;
-        }
-        let overlay_number = overlay.as_ref().map(|(changes, _)| changes.number());
-        let Some(number) = [file_number, overlay_number].into_iter().flatten().min() else {
-            return Ok(None);
-        };
         let mut value = None;
-        if overlay_number == Some(number)
-            && let Some((changes, index)) = overlay
+        if let Some(place) = held
+            && place.number() == number
         {
+            let _ = self.held.pop();
+            let changes = flat.branch().changes(place);
             answer(
                 &mut value,
-                crate::generation::value(&changes, index).map(|stored| stored.bytes),
+                crate::generation::value(changes, place.item()).map(|stored| stored.bytes),
             );
         }
         self.finish(number, file_number, value)
@@ -657,8 +606,8 @@ impl VersionCursor {
     }
 }
 
-/// Keeps `bytes` as the answer where no earlier source answered: the held lineage and the
-/// generations are read before the files, which hold the same versions.
+/// Keeps `bytes` as the answer where no earlier source answered: the held writes are read before
+/// the files, which hold the same versions.
 fn answer(current: &mut Answer, bytes: Option<&[u8]>) {
     if current.is_none() {
         *current = Some(bytes.map(Vec::from));

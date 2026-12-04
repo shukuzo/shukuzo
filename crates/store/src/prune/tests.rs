@@ -186,7 +186,10 @@ fn seed(store: &Store) {
     .unwrap();
     crate::store::tests::overlay(store, merkle);
     let mut published = store.core().facts();
-    published.drained = finalized.header().number;
+    published.held = crate::state::held::HeldBlocks::new(&crate::block::Key {
+        number: finalized.header().number,
+        hash: finalized.hash().0,
+    });
     store.core().install(store.core().opened(published).unwrap());
 }
 
@@ -893,7 +896,7 @@ fn a_prune_resume_does_not_retire_the_same_range_at_the_next_head() {
     let write = store.core().db.begin_write().unwrap();
     let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (4001, 0)).unwrap();
     let mut published = store.core().facts();
-    published.drained = 4001;
+    published.held = crate::state::held::tests::over(4001);
     store.commit_flushed(write, published).unwrap();
     let restored = shukuzo_test_utils::directory::scratch();
     let mut power = crate::store::tests::PowerLoss::new(source.path());

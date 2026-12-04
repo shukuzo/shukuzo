@@ -168,7 +168,7 @@ fn first_kept_block_replays_from_its_private_parent_after_reopen() {
     assert!(store.core().facts().first_kept < child.number);
     assert_eq!(store.prune().unwrap(), Some(child.number));
     assert_eq!(store.core().facts().first_kept, child.number);
-    assert!(child.number <= store.core().facts().drained);
+    assert!(child.number <= store.core().facts().drained());
     drop(store);
     let store = chain.reopen_pruned(directory.path(), pruning.clone());
     assert_eq!(store.core().facts().first_kept, child.number);
@@ -183,7 +183,7 @@ fn first_kept_block_replays_from_its_private_parent_after_reopen() {
 
     let later = follow(&chain, &store, headers.last().unwrap().clone(), 44..46, false);
     let requested = later.last().unwrap().number - (pruning.states.unwrap().get() - 1);
-    assert!(requested.min(store.core().facts().drained) > child.number);
+    assert!(requested.min(store.core().facts().drained()) > child.number);
     assert_eq!(store.core().facts().first_kept, child.number);
 
     drop(store);
@@ -535,7 +535,7 @@ fn a_deletion_after_an_older_snapshot_stays_private_for_replay() {
         head = append(&chain, &store, &head, Vec::new(), Vec::new());
     }
     assert_eq!(store.core().facts().first_kept, 32);
-    assert!(store.core().facts().drained > parent.number);
+    assert!(store.core().facts().drained() > parent.number);
     assert_eq!(store.value(&head.hash(), &removed).unwrap(), Some(vec![3; 40]));
     let replay = store.replay_parent(&child).unwrap().unwrap();
     assert_eq!(*replay.root(), parent.state_root);
