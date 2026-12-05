@@ -6,7 +6,7 @@ use std::sync::Arc;
 use hash_db::Prefix;
 use parity_scale_codec::{Decode, Encode as _};
 use parking_lot::Mutex;
-use redb::{ReadableDatabase as _, ReadableTable, TableDefinition};
+use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition};
 use shukuzo_core::block::Header;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
@@ -145,10 +145,10 @@ pub(crate) struct Scratch {
     commits: core::sync::atomic::AtomicUsize,
 }
 
-/// A checkpoint checked without a writable handle to its database.
+/// A checkpoint whose record matches the canonical finalized chain, read without a writable
+/// handle to its database.
 pub struct Stored {
     writes: crate::metrics::Writes,
-    inventory: trie::Inventory,
     store: Arc<Store>,
     directory: PathBuf,
     start: Header,
@@ -258,29 +258,24 @@ impl Stored {
     }
 
     fn state(self) -> Result<(Scratch, Execution, trie::Inventory), StoreError> {
-        let path = self.directory.join(CHECKPOINT_DATABASE);
-        let mut db = open(&self.writes, &path, &path, &Opening::Existing)?;
+        let Self { writes, store, directory, start, at: (number, hash, root), header: _ } = self;
+        let path = directory.join(CHECKPOINT_DATABASE);
+        let mut db = open(&writes, &path, &path, &Opening::Existing)?;
         if !db.check_integrity()? {
             return Err(StoreError::MalformedScratch);
         }
-        let (number, hash, root) = self.at;
-        reset_working(&db, &self.writes, &recorded_bytes(&self.start, number, &hash, &root))?;
+        reset_working(&db, &writes, &recorded_bytes(&start, number, &hash, &root))?;
         let db = Arc::new(db);
-        let nodes = View::new(&db, &db.begin_read()?, *self.store.hasher())?;
-        let execution = Execution {
-            nodes,
-            root,
-            number,
-            hash,
-            errors: Arc::default(),
-            _store: Arc::clone(&self.store),
-        };
+        let nodes = View::new(&db, &db.begin_read()?, *store.hasher())?;
+        let inventory = nodes.inventory(&root)?;
+        let execution =
+            Execution { nodes, root, number, hash, errors: Arc::default(), _store: store };
         Ok((
             Scratch {
-                writes: self.writes,
+                writes,
                 db,
-                directory: self.directory,
-                start: self.start,
+                directory,
+                start,
                 #[expect(
                     clippy::disallowed_types,
                     reason = "the counter that the `commits` field declares"
@@ -288,7 +283,7 @@ impl Stored {
                 commits: core::sync::atomic::AtomicUsize::default(),
             },
             execution,
-            self.inventory,
+            inventory,
         ))
     }
 }
@@ -462,7 +457,7 @@ fn recorded_bytes(start: &Header, number: u32, hash: &H256, root: &H256) -> Vec<
     bytes
 }
 
-/// Writes one bounded batch of trie positions or reference counts between redb commits.
+/// Writes one bounded batch of trie positions between redb commits.
 pub(crate) struct Batch<'db> {
     db: &'db redb::Database,
     writes: &'db crate::metrics::Writes,
@@ -721,11 +716,8 @@ impl Scratch {
         let read = read_checkpoint(&directory.join(CHECKPOINT_DATABASE), Roots::Opening)?;
         let Recorded { start, number, hash, root } = recorded(&read)?;
         let header = finalized_end(&store, &start, number, &hash, &root)?;
-        let writes = store.core().writes.database("execution");
-        let inventory = checked_inventory(&writes, &read, &root)?;
         Ok(Stored {
-            writes,
-            inventory,
+            writes: store.core().writes.database("execution"),
             store,
             directory: PathBuf::from(directory),
             start,
@@ -797,64 +789,6 @@ fn finalized_end(
         }
     }
     Ok(header)
-}
-
-/// The inventory of the trie at `root`, read from the saved nodes, whose reference counts must
-/// match the references the walk finds and which must all be reached.
-fn checked_inventory(
-    writes: &crate::metrics::Writes,
-    read: &redb::ReadTransaction,
-    root: &H256,
-) -> Result<trie::Inventory, StoreError> {
-    let nodes = read.open_table(NODES)?;
-    // reason: tallying references remains disk-bounded without writing to a checkpoint before admission.
-    let db = redb::Builder::new()
-        .set_cache_size(PAGE_CACHE_BYTES)
-        .create_file(tempfile::tempfile().map_err(StoreError::Create)?)?;
-    let mut tally = Batch::new(&db, writes, REFERENCES);
-    let inventory = trie::read(
-        |hash, prefix| {
-            if *hash == shukuzo_core::merkle::EMPTY_TRIE_ROOT {
-                return Ok(Some(vec![0]));
-            }
-            let key = sp_trie::prefixed_key::<BlakeTwo256>(hash, prefix);
-            let Some(node) = nodes.get(key.as_slice())? else { return Ok(None) };
-            let (bytes, count) = node.value();
-            if count <= 0_i32 {
-                return Err(StoreError::MalformedScratch);
-            }
-            Ok(Some(Vec::from(bytes)))
-        },
-        |source| {
-            trie::inventory_with(source, root, |space, hash, (prefix, nibble), _| {
-                let mut path = Vec::from(space);
-                path.extend_from_slice(prefix);
-                tally.push(sp_trie::prefixed_key::<BlakeTwo256>(&hash, (&path, nibble)), &[])
-            })
-        },
-    )?;
-    tally.flush()?;
-    let counts = db.begin_read()?;
-    let table = match counts.open_table(REFERENCES) {
-        Ok(table) => Some(table),
-        Err(redb::TableError::TableDoesNotExist(_)) => None,
-        Err(error) => return Err(StoreError::from(error)),
-    };
-    let mut found = table.as_ref().map(ReadableTable::iter).transpose()?;
-    for row in nodes.iter()? {
-        let (key, saved) = row?;
-        let Some(next) = found.as_mut().and_then(Iterator::next) else {
-            return Err(StoreError::MalformedScratch);
-        };
-        let (position, counted) = next?;
-        if key.value() != position.value() || saved.value().1 != counted.value().1 {
-            return Err(StoreError::MalformedScratch);
-        }
-    }
-    if found.as_mut().and_then(Iterator::next).transpose()?.is_some() {
-        return Err(StoreError::MalformedScratch);
-    }
-    Ok(inventory)
 }
 
 #[cfg(test)]

@@ -41,6 +41,7 @@ use shukuzo_test_support::{generated, history, runtime};
 use sp_core::offchain::storage::InMemOffchainStorage;
 use sp_core::traits::CallContext;
 use sp_core::{H256, OpaqueMetadata, Pair as _};
+use sp_runtime::BuildStorage as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, InMemoryBackend};
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
@@ -2856,7 +2857,12 @@ async fn archive_methods_answer_after_history_completes_without_restart() {
             .store
             .bootstrap(
                 shukuzo_store::genesis::rows(
-                    node.chain_spec.build_storage().unwrap(),
+                    sc_service::GenericChainSpec::<sc_service::NoExtension>::from_json_bytes(
+                        document(genesis()),
+                    )
+                    .unwrap()
+                    .build_storage()
+                    .unwrap(),
                     StateVersion::V1,
                 )
                 .map(Ok),

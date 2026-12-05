@@ -159,6 +159,61 @@ fn runtime_cache_hits_allocate_nothing() {
     );
 }
 
+/// `MODULE` with `tag` in its data, so each tag is a code of its own.
+fn tagged(tag: u32) -> Vec<u8> {
+    let key = r#"(data (i32.const 0) "key")"#;
+    let module = MODULE.replacen(key, &format!(r#"{key} (data (i32.const 32) "{tag}")"#), 1);
+    wat::parse_str(module).expect("module")
+}
+
+/// The modules created so far from `wasm` for the test executor's heap.
+fn made(wasm: &[u8]) -> usize {
+    crate::testing::made(wasm, 2)
+}
+
+/// An importer runs the runtime it ran last again without the cache: however many runtimes readers
+/// prepare past the cache's one place, it prepares that runtime once, and across an upgrade it
+/// prepares the new runtime once and lets the old one go.
+#[test]
+fn readers_never_make_an_importer_prepare_its_runtime_again() {
+    let reader = executor();
+    let importer = reader.importing();
+    let [old, new, first, second, third] = [1, 2, 3, 4, 5].map(tagged);
+    let run = |executor: &Executor<sp_io::SubstrateHostFunctions>, wasm: &[u8]| {
+        let fetcher = WrappedRuntimeCode(Cow::Borrowed(wasm));
+        drop(
+            executor
+                .call(
+                    &mut BasicExternalities::new_empty(),
+                    &code(&fetcher),
+                    "empty",
+                    &[],
+                    CallContext::Onchain,
+                )
+                .0
+                .expect("empty call"),
+        );
+    };
+    run(&importer, &old);
+    for wasm in [&first, &second, &third] {
+        run(&reader, wasm);
+    }
+    run(&importer, &old);
+    assert_eq!(made(&old), 1, "the importer ran its held runtime after the readers evicted it");
+    assert_eq!([made(&first), made(&second), made(&third)], [1, 1, 1]);
+    run(&reader, &old);
+    assert_eq!(made(&old), 2, "a reader finds only the cache");
+
+    run(&importer, &new);
+    for wasm in [&first, &second, &third] {
+        run(&reader, wasm);
+    }
+    run(&importer, &new);
+    assert_eq!(made(&new), 1, "the upgrade prepared the new runtime once");
+    run(&importer, &old);
+    assert_eq!(made(&old), 3, "the importer let the old runtime go");
+}
+
 #[test]
 fn storage_reads_allocate_only_the_returned_value() {
     storage_allocations("read", |ext| drop(ext.storage(b"key")));

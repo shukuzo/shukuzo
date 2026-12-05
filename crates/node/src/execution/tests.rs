@@ -7,7 +7,6 @@ use shukuzo_store::chain::{Chain, Request};
 
 use crate::execution::{
     Connection, ExecutionError, Pending, Phase, Run, Scheduler, Span, Step, Work, instances,
-    runtimes,
 };
 
 fn chain_with_blocks_per_file(blocks_per_file: u32) -> Arc<Chain> {
@@ -95,13 +94,10 @@ fn finish(mut run: Run, elapsed: Duration) {
     }
 }
 
-/// Each slot adds a runtime to the head's cache and a call to the head's 64, refusing
-/// either overflow instead of reducing the head's share.
+/// Each slot adds a call to the head's 64, refusing an overflow instead of reducing the head's
+/// share.
 #[test]
-fn execution_runtime_limits() {
-    assert_eq!(runtimes(4, 2).unwrap(), 6);
-    assert_eq!(runtimes(0, 2).unwrap(), 2);
-    assert_matches!(runtimes(254, 2), Err(ExecutionError::Cache));
+fn execution_instance_limits() {
     assert_eq!(instances(4).unwrap(), 68);
     assert_eq!(instances(0).unwrap(), 64);
     assert_matches!(instances(usize::MAX), Err(ExecutionError::Instances));

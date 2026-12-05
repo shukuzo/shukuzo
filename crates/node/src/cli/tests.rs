@@ -9,6 +9,7 @@ use clap::builder::TypedValueParser;
 use clap::parser::ValueSource;
 use futures::FutureExt as _;
 use sc_cli::{CliConfiguration as _, SubstrateCli as _, SyncMode};
+use sc_service::ChainSpec;
 use scale_info::Path;
 use shukuzo_core::merkle::Entry;
 use shukuzo_sql::sqlparser::dialect::{DatabricksDialect, GenericDialect};
@@ -753,6 +754,37 @@ fn chain_name_that_is_no_file_says_what_to_pass() {
     );
 }
 
+/// The loaded spec answers every field the service reads as the SDK's spec over Finney's raw spec,
+/// and builds no genesis storage itself.
+#[test]
+fn loaded_spec_answers_as_the_sdk_spec() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vectors/chain/finney/source.json");
+    let sdk = sc_service::GenericChainSpec::<sc_service::NoExtension>::from_json_file(path.into())
+        .unwrap();
+    let parsed = cli::Cli::try_from_iter(["shukuzo", "--chain", path]).unwrap();
+    let mut loaded = parsed.load_spec(path).unwrap();
+    for spec in [&*loaded, &*loaded.cloned_box()] {
+        assert_eq!(spec.name(), sdk.name());
+        assert_eq!(spec.id(), sdk.id());
+        assert_eq!(spec.chain_type(), ChainSpec::chain_type(&sdk));
+        assert_eq!(spec.boot_nodes(), sdk.boot_nodes());
+        assert_eq!(spec.telemetry_endpoints(), sdk.telemetry_endpoints());
+        assert_eq!(spec.protocol_id(), sdk.protocol_id());
+        assert_eq!(spec.fork_id(), sdk.fork_id());
+        assert_eq!(spec.properties(), sdk.properties());
+        assert_eq!(spec.code_substitutes(), ChainSpec::code_substitutes(&sdk));
+        assert_eq!(spec.code_substitutes().len(), 1);
+        let Err(refusal) = spec.as_storage_builder().build_storage() else {
+            panic!("the loaded spec built genesis storage");
+        };
+        assert_eq!(refusal, "Shukuzo's store builds genesis storage from the raw chain spec");
+        assert_eq!(spec.as_json(true), Err(String::from("Shukuzo writes no chain spec")));
+    }
+    let added = sdk.boot_nodes()[0].clone();
+    loaded.add_boot_node(added.clone());
+    assert_eq!(loaded.boot_nodes(), [added.clone(), added]);
+}
+
 /// No command line states a development seed: sc-cli's keyring flags and `--dev` are refused,
 /// and the configuration carries none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -797,13 +829,13 @@ fn check_store_tells_a_repair_from_a_clean_pass() {
     );
 }
 
-/// Absent `--history-executions`, one execution runs the whole window from its first block; zero
-/// and runtime cache overflow refuse the named flags.
+/// Absent `--history-executions`, one execution runs the whole window from its first block, and
+/// the executor keeps sc-cli's two runtimes beside those executions hold; zero refuses the flag.
 #[test]
 fn execution_slots_default_to_one() {
     let run = service(cli::Cli::try_from_iter(["shukuzo", "--chain=chain.json"]).unwrap());
     assert_eq!(run.history_executions.get(), 1);
-    assert_eq!(run.runtime_cache_size().unwrap(), 3);
+    assert_eq!(run.runtime_cache_size().unwrap(), 2);
     let error =
         cli::Cli::try_from_iter(["shukuzo", "--chain=chain.json", "--history-executions=0"])
             .unwrap_err()
@@ -813,17 +845,8 @@ fn execution_slots_default_to_one() {
         cli::Cli::try_from_iter(["shukuzo", "--chain=chain.json", "--history-executions=4"])
             .unwrap(),
     );
-    assert_eq!(run.runtime_cache_size().unwrap(), 6);
+    assert_eq!(run.runtime_cache_size().unwrap(), 2);
     assert_eq!(run.max_runtime_instances().unwrap(), Some(68));
-    let run = service(
-        cli::Cli::try_from_iter(["shukuzo", "--chain=chain.json", "--history-executions=254"])
-            .unwrap(),
-    );
-    let error = run.runtime_cache_size().unwrap_err().to_string();
-    assert!(
-        error.contains("--history-executions") && error.contains("the head's 2 runtimes"),
-        "{error}"
-    );
     let (_, help) = helps().swap_remove(0);
     let flag = help.split("--history-executions <N>").nth(1).unwrap();
     assert!(flag.contains("[default: 1]"), "{help}");

@@ -89,14 +89,14 @@ pub(crate) fn execution_client(
         shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions>,
     >,
 > {
+    let executor = store.chain().executor().importing();
     let genesis = sc_service::GenesisBlockBuilder::new_with_storage(
         sp_storage::Storage::default(),
         false,
         Arc::clone(&backend),
-        store.chain().executor().clone(),
+        executor.clone(),
     )
     .unwrap();
-    let executor = store.chain().executor().clone();
     let extensions = sc_client_api::execution_extensions::ExecutionExtensions::new(
         None,
         Arc::new(executor.clone()),
@@ -2034,8 +2034,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RuntimeEvents {
     }
 }
 
-/// Four independent execution clients share six runtime modules with the head, and all five run a
-/// call at once: each call waits inside the runtime until every caller has reached it.
+/// Four independent execution clients each hold the runtime module they ran last and run it again
+/// however many modules readers prepare past the cache's two places, and all five run a call at
+/// once: each call waits inside the runtime until every caller has reached it.
 #[test]
 fn execution_clients_share_runtimes() {
     node::run(async {
@@ -2068,7 +2069,7 @@ fn execution_clients_share_runtimes() {
             &["--sync=full", "--history-executions=4"],
             32,
         );
-        assert_eq!(config.executor.runtime_cache_size, 6);
+        assert_eq!(config.executor.runtime_cache_size, 2);
         assert_eq!(config.executor.max_runtime_instances, 68);
         let (store, storage) = node::store(&config, &command, &document, 1).unwrap();
         let mut service =
@@ -2156,18 +2157,28 @@ fn execution_clients_share_runtimes() {
         let events = RuntimeEvents::default();
         let dispatch = tracing::Dispatch::new(events.clone().subscriber());
         let tracing = shukuzo_test_support::capture::register(&dispatch);
-        let before = events.preparations();
-        for _ in 0..3 {
-            let _ = service.parts.client.runtime_api().version(headers[0].hash()).unwrap();
+        let executed = || {
             for (backend, client) in &executions {
                 let _ =
                     client.runtime_api().version(backend.blockchain().info().best_hash).unwrap();
             }
-            for code in &codes[..6] {
-                probe(code);
-            }
+        };
+        // The executions hold four modules; readers then fill the cache's two places with others.
+        executed();
+        for code in &codes[..6] {
+            probe(code);
         }
-        assert_eq!(events.preparations(), before);
+        for version in [8, 9] {
+            probe(&generated::aura_counting(version, 6000, "execution_runtime", None));
+        }
+        let before = events.preparations();
+        for _ in 0..3 {
+            executed();
+        }
+        assert_eq!(events.preparations(), before, "no execution prepared its held module again");
+        probe(&codes[1]);
+        assert_eq!(events.preparations() - before, 1, "a reader finds only the cache's modules");
+        let before = events.preparations();
         execute_client(client, backend, {
             let mut block = sc_consensus::BlockImportParams::new(
                 sp_consensus::BlockOrigin::File,
@@ -2177,16 +2188,10 @@ fn execution_clients_share_runtimes() {
             block
         })
         .unwrap();
-        let before = events.preparations();
+        assert_eq!(events.preparations(), before, "the parent's module is held");
         let _ = client.runtime_api().version(headers[6].hash()).unwrap();
-        assert_eq!(events.preparations() - before, 1);
-        let before = events.preparations();
-        for code in &codes[1..] {
-            probe(code);
-        }
-        assert_eq!(events.preparations(), before, "the other six modules stay cached");
-        probe(&codes[0]);
-        assert_eq!(events.preparations() - before, 1, "only the oldest module was evicted");
+        probe(&codes[6]);
+        assert_eq!(events.preparations() - before, 1, "the new module is prepared once");
         for (backend, client) in &executions[..3] {
             let first = backend.blockchain().info().best_number as usize;
             for header in &headers[first + 1..] {

@@ -52,8 +52,6 @@ impl error::Error for Mismatch {
 pub enum ExecutionError {
     /// A blockchain call of the SDK failed.
     Blockchain(Box<sp_blockchain::Error>),
-    /// `--history-executions` plus the head's 2 runtimes exceeds the SDK's `u8` cache capacity.
-    Cache,
     /// The runtime executor failed.
     Executor(Arc<shukuzo_executor::Failure>),
     /// `--history-executions` plus the head's 64 instances exceeds the executor's `u32` count.
@@ -99,9 +97,6 @@ impl fmt::Display for ExecutionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Blockchain(source) => fmt::Display::fmt(source, f),
-            Self::Cache => f.write_str(
-                "--history-executions plus the head's 2 runtimes exceeds the SDK u8 cache capacity",
-            ),
             Self::Executor(_) => f.write_str("historical runtime executor failed"),
             Self::Instances => f.write_str(
                 "--history-executions plus the head's 64 instances exceeds the executor's u32 instances",
@@ -135,8 +130,7 @@ impl error::Error for ExecutionError {
             Self::Refused(source) => error::Error::source(source),
             Self::Store(source) => error::Error::source(source),
             Self::Task(source) => Some(source),
-            Self::Cache
-            | Self::Instances
+            Self::Instances
             | Self::Overlap { parent: _, end: _, at: _, through: _ }
             | Self::Span { parent: _, end: _ }
             | Self::Stopped
@@ -311,14 +305,6 @@ pub struct Pending {
 }
 
 pub struct Complete(Run);
-
-/// The runtimes the executor keeps: the head's `cache`, and one beside it for each
-/// execution slot, whose blocks may run a runtime the head no longer does.
-pub fn runtimes(slots: usize, cache: u8) -> Result<u8, ExecutionError> {
-    let runtimes = usize::from(cache).checked_add(slots).ok_or(ExecutionError::Cache)?;
-    let Ok(runtimes) = u8::try_from(runtimes) else { return Err(ExecutionError::Cache) };
-    Ok(runtimes)
-}
 
 /// The calls the SDK executor runs at once of one runtime before a further call waits
 /// (`sc-executor-wasmtime` `runtime.rs:46,124`).
@@ -1023,7 +1009,7 @@ impl Import {
         backend: Arc<shukuzo_store::execution::Backend>,
         cache: usize,
     ) -> Result<Self, ExecutionError> {
-        let wasm = executor::Executor::new(store.chain().executor().clone(), backend.errors());
+        let wasm = executor::Executor::new(store.chain().executor().importing(), backend.errors());
         let executor = LocalCallExecutor::new(
             Arc::clone(&backend),
             wasm.clone(),

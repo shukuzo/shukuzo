@@ -42,6 +42,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "fs", "io-util", "sync", "macros"] }
 sc-executor.workspace = true
 sc-service.workspace = true
+sc-chain-spec.workspace = true
 sc-client-api.workspace = true
 sc-consensus.workspace = true
 sc-consensus-aura.workspace = true

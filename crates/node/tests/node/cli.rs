@@ -561,11 +561,8 @@ async fn service_flags_match_subtensor() {
         theirs.trie_cache_maximum_size = ours.trie_cache_maximum_size;
         theirs.warm_up_trie_cache = None;
         // reason: the executor runs the SDK's 64 calls of one runtime at once, across all runtimes,
-        // and the one history execution the service runs absent `--history-executions` adds a call
-        // and a compiled runtime of its own.
+        // and the one history execution the service runs absent `--history-executions` adds a call.
         theirs.executor.max_runtime_instances = shukuzo_node::execution::instances(1).unwrap();
-        theirs.executor.runtime_cache_size =
-            shukuzo_node::execution::runtimes(1, theirs.executor.runtime_cache_size).unwrap();
         assert_eq!(format!("{ours:?}"), format!("{theirs:?}"), "{args:?}");
     }
     for refused in [

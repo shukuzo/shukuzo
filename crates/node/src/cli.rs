@@ -14,18 +14,24 @@ use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, ValueEnum};
 use core::num::{NonZeroU32, NonZeroUsize};
 use frame_decode::storage::encode_storage_key_prefix;
+use sc_chain_spec::GetExtension;
 use sc_cli::{
     CliConfiguration, Database, NetworkParams, PrometheusParams, PruningParams, RpcEndpoint,
     RpcParams, RunCmd, SharedParams, SubstrateCli, TransactionPoolParams,
 };
+use sc_network::config::MultiaddrWithPeerId;
+use sc_service::config::TelemetryEndpoints;
 use sc_service::config::{
     DatabaseSource, IpNetwork, PrometheusConfig, RpcBatchRequestConfig, RpcMethods,
     TransactionPoolOptions, TransportConfig,
 };
-use sc_service::{ChainSpec, Configuration, GenericChainSpec, NoExtension};
+use sc_service::{ChainSpec, ChainType, Configuration, GenericChainSpec, NoExtension, Properties};
 use shukuzo_core::block::Block;
 use shukuzo_core::merkle::Entry;
+use sp_core::storage::Storage;
+use sp_runtime::BuildStorage;
 use sp_runtime::generic::BlockId;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// One complete command, after compatibility refusals.
@@ -213,6 +219,86 @@ impl CheckStore {
     }
 }
 
+/// The chain spec the service reads names, network settings and properties from. The store builds
+/// genesis storage from the raw spec itself, so this spec builds none and writes no JSON: the SDK
+/// spec's own builder would link its runtime genesis builder and with it a second Wasm engine.
+#[derive(Clone)]
+struct RawSpec(GenericChainSpec<NoExtension>);
+
+impl ChainSpec for RawSpec {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+
+    fn chain_type(&self) -> ChainType {
+        ChainSpec::chain_type(&self.0)
+    }
+
+    fn boot_nodes(&self) -> &[MultiaddrWithPeerId] {
+        self.0.boot_nodes()
+    }
+
+    fn telemetry_endpoints(&self) -> &Option<TelemetryEndpoints> {
+        self.0.telemetry_endpoints()
+    }
+
+    fn protocol_id(&self) -> Option<&str> {
+        self.0.protocol_id()
+    }
+
+    fn fork_id(&self) -> Option<&str> {
+        self.0.fork_id()
+    }
+
+    fn properties(&self) -> Properties {
+        self.0.properties()
+    }
+
+    fn extensions(&self) -> &dyn GetExtension {
+        self.0.extensions()
+    }
+
+    fn extensions_mut(&mut self) -> &mut dyn GetExtension {
+        self.0.extensions_mut()
+    }
+
+    fn add_boot_node(&mut self, addr: MultiaddrWithPeerId) {
+        self.0.add_boot_node(addr);
+    }
+
+    // claim(erased-error): `ChainSpec::as_json` fixes the error type as `String`.
+    fn as_json(&self, _: bool) -> Result<String, String> {
+        Err(String::from("Shukuzo writes no chain spec"))
+    }
+
+    fn as_storage_builder(&self) -> &dyn BuildStorage {
+        self
+    }
+
+    fn cloned_box(&self) -> Box<dyn ChainSpec> {
+        Box::new(self.clone())
+    }
+
+    fn set_storage(&mut self, storage: Storage) {
+        ChainSpec::set_storage(&mut self.0, storage);
+    }
+
+    fn code_substitutes(&self) -> BTreeMap<String, Vec<u8>> {
+        ChainSpec::code_substitutes(&self.0)
+    }
+}
+
+impl BuildStorage for RawSpec {
+    // claim(erased-error): `BuildStorage::assimilate_storage` fixes the error type as `String`.
+    fn assimilate_storage(&self, _: &mut Storage) -> Result<(), String> {
+        Err(String::from("Shukuzo's store builds genesis storage from the raw chain spec"))
+    }
+}
+
 impl SubstrateCli for Cli {
     fn impl_name() -> String {
         String::from("Shukuzo")
@@ -255,14 +341,14 @@ impl SubstrateCli for Cli {
     /// what to pass.
     // claim(erased-error): `SubstrateCli::load_spec` fixes the error type as `String`.
     fn load_spec(&self, id: &str) -> Result<Box<dyn ChainSpec>, String> {
-        Ok(Box::new(GenericChainSpec::<NoExtension>::from_json_file(PathBuf::from(id)).map_err(
+        Ok(Box::new(RawSpec(GenericChainSpec::from_json_file(PathBuf::from(id)).map_err(
             |error| {
                 format!(
                     "{error}; --chain takes a raw chain spec file, such as Subtensor's \
                      chainspecs/raw_spec_finney.json"
                 )
             },
-        )?))
+        )?)))
     }
 
     /// sc-cli's command setup (`lib.rs:241-257`) without its `Support:` line, as Shukuzo names no
@@ -295,7 +381,7 @@ pub const MAX_BLOCKS_PER_REQUEST: u32 = 128;
 /// It holds sc-cli's network, JSON-RPC, transaction-pool and Prometheus parameters, flattened as
 /// sc-cli's `RunCmd` flattens them for Subtensor's node, the store's pruning and Shukuzo's own
 /// listeners. Runtime controls are refused: the executor runs as many calls at once
-/// as `execution::instances` gives it and keeps as many runtimes as `execution::runtimes`.
+/// as `execution::instances` gives it and keeps sc-cli's runtimes beside those importers hold.
 #[derive(Debug, Args)]
 pub struct Run {
     /// How many historical blocks execute at once. One execution runs the whole window from its
@@ -591,13 +677,6 @@ impl CliConfiguration for Run {
     fn max_runtime_instances(&self) -> sc_cli::Result<Option<usize>> {
         crate::execution::instances(self.history_executions.get())
             .map(Some)
-            .map_err(|error| sc_cli::Error::Input(format!("{error}")))
-    }
-
-    fn runtime_cache_size(&self) -> sc_cli::Result<u8> {
-        // reason: the head keeps sc-cli's own two runtimes (`CliConfiguration::runtime_cache_size`,
-        // `config.rs:475`), and each execution one beside them.
-        crate::execution::runtimes(self.history_executions.get(), 2)
             .map_err(|error| sc_cli::Error::Input(format!("{error}")))
     }
 }

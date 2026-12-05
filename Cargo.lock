@@ -9758,6 +9758,7 @@ dependencies = [
  "rlp",
  "rocksdb",
  "rustix 1.1.6",
+ "sc-chain-spec",
  "sc-cli",
  "sc-client-api",
  "sc-client-db",

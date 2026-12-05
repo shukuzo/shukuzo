@@ -2345,6 +2345,12 @@ pub(crate) fn sdk_node<Net: NetworkBackend<Block, H256>>(
     gossips: bool,
 ) -> SdkNode {
     let (mut config, _) = node::configuration(input, directory, args, 32);
+    // reason: the stock node builds its genesis storage through the SDK's spec, which Shukuzo's
+    // raw spec refuses to do.
+    config.chain_spec = Box::new(
+        sc_service::GenericChainSpec::<sc_service::NoExtension>::from_json_bytes(input.to_vec())
+            .unwrap(),
+    );
     config.role = role;
     config.database = DatabaseSource::ParityDb { path: directory.join("db") };
     let (client, backend, keystore, tasks) = sc_service::new_full_parts::<

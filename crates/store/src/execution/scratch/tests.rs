@@ -194,10 +194,11 @@ fn flush_times_follow_database_files() {
     drop((scratch, requests));
 }
 
-/// The accepted name opens only a complete typed seed, and physical damage requires action.
+/// The accepted name opens only a complete typed seed, and physical damage requires action; a
+/// trie the saved record does not reach discards the checkpoint when it is restored.
 #[test]
 fn scratch_open_refuses_damage_on_second_start() {
-    for damage in ["root", "metadata", "rc", "rc_high", "physical", "hash", "key", "order"] {
+    for damage in ["root", "metadata", "rc", "physical", "hash", "order"] {
         let (_directory, store, backend) = crate::execution::tests::starting();
         if damage == "order" {
             prepare_crash_head(&store);
@@ -217,15 +218,10 @@ fn scratch_open_refuses_damage_on_second_start() {
                     .insert((), [1, 0, 0, 0, b'b', b'a', b'd'].as_slice())
                     .unwrap();
             }
-            "rc" | "rc_high" => {
+            "rc" => {
                 let mut table = write.open_table(NODES).unwrap();
                 let value = table.get(state.root.as_bytes()).unwrap().unwrap().value().0.to_vec();
-                let _ = table
-                    .insert(
-                        state.root.as_bytes(),
-                        (value.as_slice(), if damage == "rc_high" { i32::MAX } else { 0 }),
-                    )
-                    .unwrap();
+                let _ = table.insert(state.root.as_bytes(), (value.as_slice(), 0)).unwrap();
             }
             "hash" | "order" => {
                 let mut table = write.open_table(METADATA).unwrap();
@@ -250,13 +246,6 @@ fn scratch_open_refuses_damage_on_second_start() {
                 }
                 let _ = table.insert((), saved.encode().as_slice()).unwrap();
             }
-            "key" => {
-                let _ = write
-                    .open_table(NODES)
-                    .unwrap()
-                    .insert(b"x".as_slice(), (b"node".as_slice(), 1))
-                    .unwrap();
-            }
             "physical" => {}
             _ => unreachable!(),
         }
@@ -270,14 +259,25 @@ fn scratch_open_refuses_damage_on_second_start() {
             crate::sync::file(store.core().writes.sync, &file, &directory.join("state.redb"));
         }
         let error = match Scratch::inspect(Arc::clone(&store), &directory, 1 << 20) {
+            Ok(saved) if matches!(damage, "root" | "rc") => {
+                let crate::execution::Restored::Discarded(discarded) = saved.restore().unwrap()
+                else {
+                    panic!("damaged {damage} scratch restored")
+                };
+                assert!(!directory.exists());
+                *discarded.cause
+            }
             Ok(_) => panic!("damaged {damage} scratch was accepted"),
-            Err(error) => error,
+            Err(error) => {
+                assert!(directory.join("state.redb").exists());
+                error
+            }
         };
         match damage {
             "physical" => {
                 assert!(matches!(error, crate::StoreError::OpenDatabase(_)), "{damage}: {error:?}");
             }
-            "root" => {
+            "root" | "rc" => {
                 assert!(
                     matches!(error, crate::StoreError::InvalidMerkle(_)),
                     "{damage}: {error:?}"
@@ -290,7 +290,6 @@ fn scratch_open_refuses_damage_on_second_start() {
                 );
             }
         }
-        assert!(directory.join("state.redb").exists());
     }
 }
 

@@ -111,7 +111,20 @@ const PROBE_BYTE: u8 = 0x2A;
 pub struct Executor<H> {
     shared: Arc<Shared>,
     output_admission: bool,
+    /// An importer's hold on the runtime it ran last, which it runs again without the cache.
+    importer: Option<Arc<Held>>,
     host_functions: PhantomData<fn() -> H>,
+}
+
+/// The runtime one importer ran last. The importer finds it here first, so a reader's preparation
+/// that evicts it from the cache never makes the importer prepare it again.
+#[derive(Default)]
+struct Held(Mutex<Option<Hold>>);
+
+/// A held runtime with the code hash and heap pages it was prepared for.
+struct Hold {
+    id: Id<Vec<u8>>,
+    runtime: Arc<Runtime>,
 }
 
 struct Shared {
@@ -465,6 +478,7 @@ impl<H> Clone for Executor<H> {
         Self {
             shared: Arc::clone(&self.shared),
             output_admission: self.output_admission,
+            importer: self.importer.as_ref().map(Arc::clone),
             host_functions: PhantomData,
         }
     }
@@ -510,8 +524,18 @@ impl<H: HostFunctions> Executor<H> {
                 heap_pages,
             }),
             output_admission: false,
+            importer: None,
             host_functions: PhantomData,
         })
+    }
+
+    /// This executor for one importer: it runs the runtime it ran last again without the cache, so
+    /// preparations of other runtimes, a reader's above all, never make it prepare that runtime
+    /// again. Clones of the returned executor are the same importer.
+    pub fn importing(&self) -> Self {
+        let mut executor = self.clone();
+        executor.importer = Some(Arc::new(Held::default()));
+        executor
     }
 
     /// `CodeExecutor::call`, failing with the refusal of code this binary cannot prepare as its
@@ -662,9 +686,31 @@ impl<H: HostFunctions> Executor<H> {
         }
     }
 
+    /// `code`'s runtime with `heap_pages`: an importer's held runtime where it is that one, else the
+    /// cache's, which an importer then holds.
+    fn runtime(
+        &self,
+        ext: &mut dyn Externalities,
+        code: &RuntimeCode<'_>,
+        heap_pages: u32,
+    ) -> Result<Arc<Runtime>, CallError> {
+        let Some(importer) = &self.importer else { return self.cached(ext, code, heap_pages) };
+        let wanted = Id { code_hash: code.hash.as_slice(), heap_pages };
+        if let Some(hold) = importer.0.lock().as_ref()
+            && wanted == hold.id
+        {
+            return Ok(Arc::clone(&hold.runtime));
+        }
+        let runtime = self.cached(ext, code, heap_pages)?;
+        let id = Id { code_hash: code.hash.clone(), heap_pages };
+        let previous = importer.0.lock().replace(Hold { id, runtime: Arc::clone(&runtime) });
+        drop(previous);
+        Ok(runtime)
+    }
+
     /// `code`'s runtime with `heap_pages`, prepared once by its first caller while the cache stays
     /// free (`wasm_runtime.rs:236-285`).
-    fn runtime(
+    fn cached(
         &self,
         ext: &mut dyn Externalities,
         code: &RuntimeCode<'_>,
