@@ -1,6 +1,6 @@
 use super::version;
 use crate::rpc::eth::tests::block::block;
-use crate::rpc::eth::tests::read::{import, import_state};
+use crate::rpc::eth::tests::read::{committing, import_storage, import_storage_at};
 use crate::rpc::eth::tests::{Native, native, result};
 use ethereum::eip2930::TransactionSignature;
 use ethereum::{
@@ -10,9 +10,11 @@ use ethereum::{
 use parity_scale_codec::Encode as _;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use shukuzo_core::block::ethereum::{CURRENT_BLOCK, CURRENT_RECEIPTS, CURRENT_STATUSES};
 use shukuzo_test_support::runtime;
 use sp_core::{Bytes, H160, H256, U256};
 use sp_runtime::DigestItem;
+use sp_state_machine::StorageCollection;
 
 const STOCK: &str = "https://archive.sub.latent.to";
 const WEI_PER_RAO: u64 = 1_000_000_000;
@@ -219,19 +221,22 @@ fn statuses(transactions: &[Value]) -> Vec<Status> {
         .collect()
 }
 
-fn code(spec: u32, quote: U256, block: &BlockV3, calls: &[(&str, Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    let mut exports = vec![
-        ("EthereumRuntimeRPCApi_current_block", Vec::new(), Some(block).encode()),
-        ("EthereumRuntimeRPCApi_gas_price", Vec::new(), quote.encode()),
-    ];
+fn code(
+    spec: u32,
+    quote: U256,
+    block: &BlockV3,
+    calls: &[(&str, Vec<u8>, Vec<u8>)],
+) -> StorageCollection {
+    let mut exports = vec![("EthereumRuntimeRPCApi_gas_price", Vec::new(), quote.encode())];
     exports.extend_from_slice(calls);
-    runtime::checking(
+    let code = runtime::checking(
         &[
             ("Core_version", version(spec).encode()),
             ("Metadata_metadata", runtime::empty_metadata().encode().encode()),
         ],
         &exports,
-    )
+    );
+    committing(code, &[(CURRENT_BLOCK, Some(block.encode()))])
 }
 
 async fn mined_price(vector: u32, spec: u32, expected_price: u64) {
@@ -255,7 +260,7 @@ async fn mined_price(vector: u32, spec: u32, expected_price: u64) {
     let before_balance = quantity(before);
     let after_balance = quantity(after);
     let node = native(false);
-    let older = import(
+    let older = import_storage(
         &node,
         code(
             spec,
@@ -268,31 +273,23 @@ async fn mined_price(vector: u32, spec: u32, expected_price: u64) {
             )],
         ),
     );
-    let selected = import_state(
+    let mut changes = code(
+        spec,
+        quantity(&mined["baseFeePerGas"]),
+        &block,
+        &[(
+            "EthereumRuntimeRPCApi_account_basic",
+            sender.encode(),
+            (after_balance, U256::zero()).encode(),
+        )],
+    );
+    let receipts = receipts(transactions, index, receipt, block.header.gas_used);
+    changes.push((CURRENT_STATUSES.to_vec(), Some(statuses(transactions).encode())));
+    changes.push((CURRENT_RECEIPTS.to_vec(), Some(receipts.encode())));
+    let selected = import_storage_at(
         &node,
         &older,
-        code(
-            spec,
-            quantity(&mined["baseFeePerGas"]),
-            &block,
-            &[
-                (
-                    "EthereumRuntimeRPCApi_account_basic",
-                    sender.encode(),
-                    (after_balance, U256::zero()).encode(),
-                ),
-                (
-                    "EthereumRuntimeRPCApi_current_transaction_statuses",
-                    Vec::new(),
-                    Some(statuses(transactions)).encode(),
-                ),
-                (
-                    "EthereumRuntimeRPCApi_current_receipts",
-                    Vec::new(),
-                    Some(receipts(transactions, index, receipt, block.header.gas_used)).encode(),
-                ),
-            ],
-        ),
+        changes,
         vec![DigestItem::Consensus(*b"fron", (2_u8, &block).encode())],
     );
 
@@ -398,10 +395,10 @@ async fn block_headers_follow_the_parent_through_finney_base_fee_motion() {
     let predecessor =
         BlockV3 { header: header(parent), transactions: Vec::new(), ommers: Vec::new() };
     let mut previous = quantity(&parent["baseFeePerGas"]);
-    let _ = import(&node, code(497, previous, &predecessor, &[]));
+    let _ = import_storage(&node, code(497, previous, &predecessor, &[]));
     for (_, row) in blocks {
         let quote = quantity(&row["baseFeePerGas"]);
-        let selected = import(&node, code(497, quote, &block_from(row), &[]));
+        let selected = import_storage(&node, code(497, quote, &block_from(row), &[]));
         let actual =
             result(&node.module, "eth_getBlockByNumber", json!([selected.number, true])).await;
         assert_eq!(actual["baseFeePerGas"], json!(previous), "{}", row["number"]);
@@ -429,12 +426,12 @@ async fn fee_history_shifts_quotes_and_reports_paid_rewards() {
         let mut sample = block(1);
         sample.header.gas_limit = U256::from(75_000_000);
         let floor = U256::from(5_000_000_000_u64);
-        let _ = import(&node, code(497, floor, &sample, &[]));
+        let _ = import_storage(&node, code(497, floor, &sample, &[]));
         let mut height = 0;
         for (quote, ratio) in stock_fees.iter().zip(ratios) {
             sample.header.gas_used =
                 U256::from((ratio.as_f64().unwrap() * 75_000_000.0).round() as u64);
-            height = import(&node, code(497, quantity(quote), &sample, &[])).number;
+            height = import_storage(&node, code(497, quantity(quote), &sample, &[])).number;
         }
         let count = ratios.len();
         let actual =
@@ -449,4 +446,62 @@ async fn fee_history_shifts_quotes_and_reports_paid_rewards() {
         assert_ne!(actual["reward"], stock["reward"]);
         assert_eq!(actual["reward"], json!(vec![vec!["0x0"; points.len()]; count]));
     }
+}
+
+#[test]
+fn recorded_blooms_admit_every_log_their_block_and_receipt_accrue() {
+    use crate::rpc::eth::logs::Filter;
+    let bloom = |row: &Value| -> [u8; 256] {
+        let digits = row["logsBloom"].as_str().unwrap().strip_prefix("0x").unwrap();
+        hex::decode(digits).unwrap().try_into().unwrap()
+    };
+    let admits = |filter: Value, bloom: &[u8; 256]| {
+        serde_json::from_str::<Filter>(&filter.to_string()).unwrap().bloom().admits(bloom)
+    };
+    let (mut checked, mut empty) = (0, 0);
+    for vector in (1..=19).filter(|vector| *vector != 14) {
+        let rows = exchanges(vector);
+        let receipts = rows.iter().filter(|(_, row)| row["logs"].is_array());
+        for (_, receipt) in receipts {
+            let blocks = rows.iter().filter(|(_, row)| {
+                row["transactions"].is_array() && row["hash"] == receipt["blockHash"]
+            });
+            let blooms: Vec<_> =
+                core::iter::once(bloom(receipt)).chain(blocks.map(|(_, row)| bloom(row))).collect();
+            let logs = receipt["logs"].as_array().unwrap();
+            let decoded: Vec<Log> = logs
+                .iter()
+                .map(|log| Log {
+                    address: decode(&log["address"]),
+                    topics: decode(&log["topics"]),
+                    data: decode::<Bytes>(&log["data"]).0,
+                })
+                .collect();
+            assert_eq!(super::super::logs::accrued(&decoded), blooms[0], "V{vector}");
+            if logs.is_empty() {
+                assert!(blooms[0].iter().all(|byte| *byte == 0), "V{vector}");
+                assert!(!admits(json!({"address": H160::repeat_byte(1)}), &blooms[0]));
+                assert!(admits(json!({}), &blooms[0]));
+                empty += 1;
+            }
+            for log in logs {
+                let topics = log["topics"].as_array().unwrap();
+                let mut wildcard = topics.clone();
+                if let Some(first) = wildcard.first_mut() {
+                    *first = Value::Null;
+                }
+                for bloom in &blooms {
+                    for filter in [
+                        json!({"address": log["address"], "topics": topics}),
+                        json!({"address": [H160::zero(), log["address"]]}),
+                        json!({"topics": wildcard}),
+                    ] {
+                        assert!(admits(filter, bloom), "V{vector}: {log}");
+                    }
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 10 && empty >= 1, "{checked} logs, {empty} empty receipts");
 }

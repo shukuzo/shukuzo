@@ -1,34 +1,36 @@
 use crate::rpc::eth::tests::block::number::append;
 use crate::rpc::eth::tests::block::raw::typed;
 use crate::rpc::eth::tests::block::{block, transaction};
-use crate::rpc::eth::tests::read::{exports, import, plain};
+use crate::rpc::eth::tests::read::{committing, exports, import_storage, stored};
 use crate::rpc::eth::tests::{Native, invalid, native, raw_response, response, result};
-use crate::rpc::memo::{Answer, Key};
-use crate::rpc::state_metadata_module;
 use core::sync::atomic::Ordering;
 use ethereum::legacy::TransactionSignature;
-use ethereum::{BlockV0, BlockV3, Log, TransactionAction, TransactionV3};
+use ethereum::{BlockV3, Log, PartialHeader, TransactionAction, TransactionV3};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::{BlockBackend as _, Finalizer as _, HeaderBackend as _};
 use serde_json::{Value, json};
 use shukuzo_core::block::Block;
+use shukuzo_core::block::ethereum::{CURRENT_BLOCK, CURRENT_STATUSES};
 use shukuzo_test_support::runtime;
 use sp_core::{Bytes, H160, H256, Pair as _, U256};
 use sp_runtime::DigestItem;
 use sp_runtime::generic::BlockId;
+use sp_state_machine::StorageCollection;
 use std::sync::Arc;
 
 const METHOD: &str = "eth_getTransactionByBlockNumberAndIndex";
-const BLOCK: &str = "EthereumRuntimeRPCApi_current_block";
-const STATUSES: &str = "EthereumRuntimeRPCApi_current_transaction_statuses";
 
 type Status = (H256, u32, H160, Option<H160>, Option<H160>, Vec<Log>, [u8; 256]);
 
-fn code(seed: u8, version: u32, block: Vec<u8>, statuses: Vec<u8>) -> Vec<u8> {
-    runtime::checking(
-        &exports(seed, version),
-        &[(BLOCK, Vec::new(), block), (STATUSES, Vec::new(), statuses)],
+fn code(seed: u8, block: Option<Vec<u8>>, statuses: Option<Vec<u8>>) -> StorageCollection {
+    committing(
+        runtime::checking(&exports(seed, 6), &[]),
+        &[(CURRENT_BLOCK, block), (CURRENT_STATUSES, statuses)],
     )
+}
+
+fn holding(seed: u8, block: &BlockV3) -> StorageCollection {
+    code(seed, Some(block.encode()), Some(statuses(seed, block).encode()))
 }
 
 pub(crate) fn statuses(seed: u8, block: &BlockV3) -> Vec<Status> {
@@ -103,26 +105,19 @@ fn expected(block: &BlockV3, statuses: &[Status], index: usize) -> Value {
 }
 
 fn current(node: &Native, at: H256) -> (BlockV3, Vec<Status>) {
-    let block =
-        Option::<BlockV3>::decode_all(&mut &plain(node, BLOCK, &[], at)[..]).unwrap().unwrap();
-    let statuses = Option::<Vec<Status>>::decode_all(&mut &plain(node, STATUSES, &[], at)[..])
-        .unwrap()
-        .unwrap();
-    (block, statuses)
+    let block = stored(node, &CURRENT_BLOCK, at).unwrap();
+    let statuses = stored(node, &CURRENT_STATUSES, at).unwrap();
+    (
+        BlockV3::decode_all(&mut &block[..]).unwrap(),
+        Vec::<Status>::decode_all(&mut &statuses[..]).unwrap(),
+    )
 }
 
 #[tokio::test]
-async fn transaction_by_number_matches_runtime_blocks_and_statuses_at_the_head_and_an_older_block()
-{
+async fn transaction_by_number_matches_stored_blocks_and_statuses_at_the_head_and_an_older_block() {
     let node = native(false);
-    let previous = typed(1);
-    let older =
-        import(&node, code(1, 6, Some(&previous).encode(), Some(statuses(1, &previous)).encode()));
-    let committed = typed(2);
-    let head = import(
-        &node,
-        code(2, 6, Some(&committed).encode(), Some(statuses(2, &committed)).encode()),
-    );
+    let older = import_storage(&node, holding(1, &typed(1)));
+    let head = import_storage(&node, holding(2, &typed(2)));
     node.client.finalize_block(older.hash(), None, true).unwrap();
     for (hash, selectors) in [
         (
@@ -156,29 +151,24 @@ async fn transaction_by_number_matches_runtime_blocks_and_statuses_at_the_head_a
         result(&node.module, METHOD, json!({"number_or_hash":"latest","index":"0x1"})).await,
         expected(&block, &statuses, 1)
     );
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 6);
+    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
-async fn transaction_by_number_decodes_original_blocks_and_protected_legacy_signatures() {
+async fn transaction_by_number_decodes_protected_legacy_signatures() {
     let node = native(false);
     let mut signed = transaction(9);
     signed.signature =
         TransactionSignature::new(1925, H256::from_low_u64_be(1), H256::from_low_u64_be(2))
             .unwrap();
-    let original =
-        BlockV0 { header: block(3).header, transactions: vec![signed], ommers: Vec::new() };
-    let committed = BlockV3::from(original.clone());
-    let head =
-        import(&node, code(3, 1, Some(original).encode(), Some(statuses(3, &committed)).encode()));
-    let original = Option::<BlockV0>::decode_all(&mut &plain(&node, BLOCK, &[], head.hash())[..])
-        .unwrap()
-        .unwrap();
-    let status =
-        Option::<Vec<Status>>::decode_all(&mut &plain(&node, STATUSES, &[], head.hash())[..])
-            .unwrap()
-            .unwrap();
-    let expected = expected(&BlockV3::from(original), &status, 0);
+    let block = BlockV3::new(
+        PartialHeader::from(block(3).header),
+        vec![TransactionV3::Legacy(signed)],
+        Vec::new(),
+    );
+    let head = import_storage(&node, holding(3, &block));
+    let (block, status) = current(&node, head.hash());
+    let expected = expected(&block, &status, 0);
     assert_eq!(expected["chainId"], "0x3b1");
     assert_eq!(expected["v"], "0x785");
     assert_eq!(result(&node.module, METHOD, json!([head.number, 0])).await, expected);
@@ -192,10 +182,7 @@ async fn transaction_by_number_uses_finalized_coordinates_for_pre_block() {
     let mut supplied = committed.clone();
     supplied.header.number = 999.into();
     supplied.header.state_root = H256::repeat_byte(0xFF);
-    let _ = import(
-        &node,
-        code(1, 6, Some(&committed).encode(), Some(statuses(1, &committed)).encode()),
-    );
+    let _ = import_storage(&node, holding(1, &committed));
     let selected =
         append(&node, vec![DigestItem::PreRuntime(*b"fron", (3_u8, &supplied).encode())]);
     let (finalized, statuses) = current(&node, selected.hash());
@@ -205,7 +192,7 @@ async fn transaction_by_number_uses_finalized_coordinates_for_pre_block() {
         let answer = result(&node.module, METHOD, json!([selected.number, index])).await;
         assert_eq!(answer, expected(&finalized, &statuses, index));
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 3);
+    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
     assert_eq!(node.client.block_body(selected.hash()).unwrap(), Some(Vec::new()));
 
     let hash = supplied.transactions[0].hash();
@@ -229,46 +216,32 @@ async fn transaction_by_number_uses_finalized_coordinates_for_pre_block() {
 #[tokio::test]
 async fn transaction_by_number_returns_null_for_absent_positions_without_reading_statuses() {
     let node = native(false);
-    let _ = import(&node, code(1, 6, Some(typed(1)).encode(), vec![2]));
+    let _ = import_storage(&node, code(1, Some(typed(1).encode()), Some(vec![2])));
     for index in [json!(4), json!(100), json!(u64::MAX), json!("0xffffffffffffffff")] {
         assert_eq!(result(&node.module, METHOD, json!(["latest", index])).await, Value::Null);
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
-    let _ = import(&node, code(2, 6, None::<BlockV3>.encode(), vec![2]));
+    let _ = import_storage(&node, code(2, None, Some(vec![2])));
     assert_eq!(result(&node.module, METHOD, json!(["latest", 0])).await, Value::Null);
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 4);
+    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
-async fn transaction_by_number_refuses_missing_fee_sources_and_unknown_status_versions() {
+async fn transaction_by_number_refuses_missing_fee_sources() {
     let node = native(false);
-    let _ = import(&node, code(1, 6, Some(typed(1)).encode(), vec![2]));
+    let _ = import_storage(&node, code(1, Some(typed(1).encode()), Some(vec![2])));
     for index in [2, 3] {
         let answer = response(&node.module, METHOD, json!(["latest", index])).await;
         assert_eq!(answer["error"]["code"], -32001, "{answer}");
         assert_eq!(answer["error"]["message"], "Ethereum fee source is unavailable");
         assert!(answer.get("result").is_none());
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
-    let node = native(false);
-    let committed = typed(7);
-    let _ = import(
-        &node,
-        code(7, 7, Some(&committed).encode(), Some(statuses(7, &committed)).encode()),
-    );
-    let selected =
-        append(&node, vec![DigestItem::Consensus(*b"fron", (2_u8, &committed).encode())]);
-    let answer = response(&node.module, METHOD, json!([selected.number, 0])).await;
-    assert_eq!(answer["error"]["code"], -32001, "{answer}");
-    assert!(answer.get("result").is_none());
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
 async fn transaction_by_number_refuses_missing_malformed_or_mismatched_statuses() {
     let node = native(false);
     let block = typed(1);
-    let valid = Some(statuses(1, &block)).encode();
+    let valid = statuses(1, &block).encode();
     let mut trailing = valid.clone();
     trailing.push(0);
     let mut wrong_hash = statuses(1, &block);
@@ -276,15 +249,15 @@ async fn transaction_by_number_refuses_missing_malformed_or_mismatched_statuses(
     let mut wrong_index = statuses(1, &block);
     wrong_index[0].1 = 1;
     for bytes in [
-        None::<Vec<Status>>.encode(),
-        Some(Vec::<Status>::new()).encode(),
-        vec![2],
-        valid[..valid.len() - 1].to_vec(),
-        trailing,
-        Some(wrong_hash).encode(),
-        Some(wrong_index).encode(),
+        None,
+        Some(Vec::<Status>::new().encode()),
+        Some(vec![2]),
+        Some(valid[..valid.len() - 1].to_vec()),
+        Some(trailing),
+        Some(wrong_hash.encode()),
+        Some(wrong_index.encode()),
     ] {
-        let _ = import(&node, code(1, 6, Some(&block).encode(), bytes));
+        let _ = import_storage(&node, code(1, Some(block.encode()), bytes));
         let answer = response(&node.module, METHOD, json!(["latest", 0])).await;
         assert_eq!(answer["error"]["code"], -32603, "{answer}");
         assert!(answer.get("result").is_none());
@@ -295,10 +268,7 @@ async fn transaction_by_number_refuses_missing_malformed_or_mismatched_statuses(
 async fn transaction_by_number_cannot_reuse_statuses_below_the_state_window() {
     let node = native(false);
     let committed = typed(1);
-    let _ = import(
-        &node,
-        code(1, 6, Some(&committed).encode(), Some(statuses(1, &committed)).encode()),
-    );
+    let _ = import_storage(&node, holding(1, &committed));
     let selected =
         append(&node, vec![DigestItem::Consensus(*b"fron", (2_u8, &committed).encode())]);
     let (block, statuses) = current(&node, selected.hash());
@@ -306,99 +276,25 @@ async fn transaction_by_number_cannot_reuse_statuses_below_the_state_window() {
         result(&node.module, METHOD, json!([selected.number, 0])).await,
         expected(&block, &statuses, 0)
     );
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
     let head = append(&node, Vec::new());
     node.client.finalize_block(head.hash(), None, true).unwrap();
     node.store.record_first_kept_test(head.number).unwrap();
     let answer = response(&node.module, METHOD, json!([selected.number, 0])).await;
     assert_eq!(answer["error"]["code"], -32603, "{answer}");
     assert!(answer.get("result").is_none());
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
     for index in [4, usize::MAX] {
         assert_eq!(
             result(&node.module, METHOD, json!([selected.number, index])).await,
             Value::Null
         );
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
-}
-
-/// A drain while the request waits on another request's block answer leaves its statuses call
-/// reading the state the request captured, so its answer is that block's.
-#[tokio::test]
-async fn transaction_by_number_keeps_its_state_across_block_and_status_calls() {
-    let node = native(false);
-    let committed = typed(1);
-    let older = import(
-        &node,
-        code(1, 6, Some(&committed).encode(), Some(statuses(1, &committed)).encode()),
-    );
-    let later = typed(2);
-    let head = import(&node, code(2, 6, Some(&later).encode(), Some(statuses(2, &later)).encode()));
-    node.client.finalize_block(head.hash(), None, true).unwrap();
-    let (block, statuses) = current(&node, older.hash());
-    let expected = expected(&block, &statuses, 0);
-    let raw = plain(&node, BLOCK, &[], older.hash());
-    let calls = node.calls();
-    let extensions = jsonrpsee::Extensions::new();
-    let version = Bytes(Vec::new());
-    drop(calls.execute(&extensions, "Core_version".into(), version, Some(&older.hash())).await);
-    let (release, enter) = std::sync::mpsc::sync_channel(1);
-    let store = Arc::clone(&node.store);
-    let producer = node.memo.call(
-        Key { block: older.hash(), method: BLOCK.into(), arguments: Vec::new() },
-        None,
-        move |_| {
-            enter.recv_timeout(crate::rpc::eth::tests::ANSWER).unwrap();
-            store.record_first_kept_test(head.number).unwrap();
-            Ok(Answer::Bytes(raw.into()))
-        },
-    );
-    tokio::pin!(producer);
-    assert!(futures::poll!(producer.as_mut()).is_pending());
-    let request = json!({"jsonrpc": "2.0", "id": 1, "method": METHOD, "params": [older.number, 0]})
-        .to_string();
-    let answer = node.module.raw_json_request(&request, 1);
-    tokio::pin!(answer);
-    assert!(futures::poll!(answer.as_mut()).is_pending());
-    release.send(()).unwrap();
-    let (produced, answer) = tokio::time::timeout(crate::rpc::eth::tests::ANSWER, async {
-        tokio::join!(producer.as_mut(), answer.as_mut())
-    })
-    .await
-    .unwrap();
-    drop(produced.unwrap());
-    let answer: Value = serde_json::from_str(&answer.unwrap().0).unwrap();
-    assert_eq!(answer["result"], expected, "{answer}");
-}
-
-#[tokio::test]
-async fn transaction_by_number_shares_named_runtime_answers_with_state_call() {
-    let mut node = native(false);
-    let block = typed(1);
-    let head = import(&node, code(1, 6, Some(&block).encode(), Some(statuses(1, &block)).encode()));
-    let calls = node.calls();
-    node.module.merge(state_metadata_module(calls).unwrap()).unwrap();
-    for api in ["Core_version", BLOCK, STATUSES] {
-        assert_eq!(
-            result(&node.module, "state_call", json!([api, "0x", head.hash()])).await,
-            json!(Bytes(plain(&node, api, &[], head.hash())))
-        );
-    }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 3);
-    let (block, statuses) = current(&node, head.hash());
-    assert_eq!(
-        result(&node.module, METHOD, json!(["latest", 1])).await,
-        expected(&block, &statuses, 1)
-    );
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 3);
+    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
 async fn transaction_by_number_preserves_selector_and_index_validation() {
     let node = native(false);
-    let block = typed(1);
-    let head = import(&node, code(1, 6, Some(&block).encode(), Some(statuses(1, &block)).encode()));
+    let head = import_storage(&node, holding(1, &typed(1)));
     let pending = response(&node.module, METHOD, json!(["pending", 0])).await;
     assert_eq!(pending.get("result"), Some(&Value::Null));
     assert!(pending.get("error").is_none());
@@ -439,8 +335,7 @@ async fn transaction_by_number_preserves_selector_and_index_validation() {
 #[tokio::test]
 async fn transaction_by_number_admits_header_and_status_reads_with_one_serving_permit() {
     let node = native(false);
-    let block = typed(1);
-    let head = import(&node, code(1, 6, Some(&block).encode(), Some(statuses(1, &block)).encode()));
+    let head = import_storage(&node, holding(1, &typed(1)));
     let (block, statuses) = current(&node, head.hash());
     let expected = expected(&block, &statuses, 1);
     let configuration = crate::rpc::server::tests::configuration();
@@ -477,12 +372,12 @@ async fn transaction_by_number_admits_header_and_status_reads_with_one_serving_p
     assert_eq!(answer.status(), http::StatusCode::OK);
     let answer: Value = serde_json::from_slice(answer.body()).unwrap();
     assert_eq!(answer["result"], expected, "{answer}");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 3);
+    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
     assert_eq!(node.pool.available_permits(), 1);
     let answer =
         crate::rpc::eth::tests::waiting_http(address, &request, &node.pool, &registry).await;
     assert_eq!(answer["result"], expected, "{answer}");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 3);
+    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
     assert_eq!(node.pool.available_permits(), 1);
     drop((server, methods));
 }
@@ -544,7 +439,7 @@ async fn transaction_hash_resolves_the_committed_native_occurrence_and_status() 
     let node = native(false);
     let block = typed(3);
     let statuses = statuses(3, &block);
-    let _ = import(&node, code(3, 6, Some(&block).encode(), Some(&statuses).encode()));
+    let _ = import_storage(&node, holding(3, &block));
     let hashes: Vec<_> = block.transactions.iter().map(TransactionV3::hash).collect();
     let _ = append(
         &node,

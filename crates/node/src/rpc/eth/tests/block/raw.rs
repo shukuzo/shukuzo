@@ -1,17 +1,18 @@
 use crate::rpc::eth::tests::block::number::append;
 use crate::rpc::eth::tests::block::{block, code, transaction};
-use crate::rpc::eth::tests::read::{import, plain};
+use crate::rpc::eth::tests::read::{import_storage, stored};
 use crate::rpc::eth::tests::{Native, invalid, native, raw_response, response, result};
 use core::sync::atomic::Ordering;
 use ethereum::eip2930::{MalleableTransactionSignature, TransactionSignature};
 use ethereum::{
-    AccessListItem, AuthorizationListItem, BlockV0, BlockV3, EIP1559Transaction,
-    EIP2930Transaction, EIP7702Transaction, PartialHeader, TransactionAction, TransactionV3,
+    AccessListItem, AuthorizationListItem, BlockV3, EIP1559Transaction, EIP2930Transaction,
+    EIP7702Transaction, PartialHeader, TransactionAction, TransactionV3,
 };
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::{Finalizer as _, HeaderBackend as _};
 use serde_json::{Value, json};
 use shukuzo_core::block::Block;
+use shukuzo_core::block::ethereum::CURRENT_BLOCK;
 use sp_core::{Bytes, H160, H256};
 use sp_runtime::DigestItem;
 use sp_runtime::generic::BlockId;
@@ -21,8 +22,8 @@ const HEADER: &str = "debug_getRawHeader";
 const BLOCK: &str = "debug_getRawBlock";
 
 fn current(node: &Native, at: H256) -> BlockV3 {
-    let raw = plain(node, "EthereumRuntimeRPCApi_current_block", &[], at);
-    Option::<BlockV3>::decode_all(&mut &raw[..]).unwrap().unwrap()
+    let raw = stored(node, &CURRENT_BLOCK, at).unwrap();
+    BlockV3::decode_all(&mut &raw[..]).unwrap()
 }
 
 pub(crate) fn typed(seed: u8) -> BlockV3 {
@@ -90,8 +91,8 @@ pub(crate) fn typed(seed: u8) -> BlockV3 {
 #[tokio::test]
 async fn header_matches_runtime_rlp_at_the_head_and_an_older_kept_block() {
     let node = native(false);
-    let older = import(&node, code(1, 6, Some(block(1)).encode()));
-    let head = import(&node, code(2, 6, Some(block(2)).encode()));
+    let older = import_storage(&node, code(1, Some(block(1).encode())));
+    let head = import_storage(&node, code(2, Some(block(2).encode())));
     node.client.finalize_block(older.hash(), None, true).unwrap();
     let earlier = json!(Bytes(rlp::encode(&current(&node, older.hash()).header).to_vec()));
     let latest = json!(Bytes(rlp::encode(&current(&node, head.hash()).header).to_vec()));
@@ -113,17 +114,14 @@ async fn header_matches_runtime_rlp_at_the_head_and_an_older_kept_block() {
     let decoded: ethereum::Header = rlp::decode(&bytes.0).unwrap();
     assert_eq!(decoded.state_root, block(2).header.state_root);
     assert_ne!(decoded.state_root, head.state_root);
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 4);
-    let _ = result(&node.module, "eth_coinbase", json!([])).await;
-    let _ = result(&node.module, "eth_getBlockTransactionCountByNumber", json!(["latest"])).await;
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 4);
+    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
 async fn block_matches_runtime_rlp_and_envelopes_at_the_head_and_an_older_kept_block() {
     let node = native(false);
-    let older = import(&node, code(1, 6, Some(typed(1)).encode()));
-    let head = import(&node, code(2, 6, Some(typed(2)).encode()));
+    let older = import_storage(&node, code(1, Some(typed(1).encode())));
+    let head = import_storage(&node, code(2, Some(typed(2).encode())));
     node.client.finalize_block(older.hash(), None, true).unwrap();
     let earlier = json!(Bytes(rlp::encode(&current(&node, older.hash())).to_vec()));
     let committed = current(&node, head.hash());
@@ -153,35 +151,17 @@ async fn block_matches_runtime_rlp_and_envelopes_at_the_head_and_an_older_kept_b
     assert_eq!(envelopes[1][0], 1);
     assert_eq!(envelopes[2][0], 2);
     assert_eq!(envelopes[3][0], 4);
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 4);
     assert_eq!(
         result(&node.module, HEADER, json!(["latest"])).await,
         json!(Bytes(rlp::encode(&committed.header).to_vec()))
     );
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 4);
-}
-
-#[tokio::test]
-async fn reads_decode_the_original_runtime_block_encoding() {
-    let node = native(false);
-    let original =
-        BlockV0 { header: block(3).header, transactions: vec![transaction(7)], ommers: Vec::new() };
-    let head = import(&node, code(3, 1, Some(original).encode()));
-    let raw = plain(&node, "EthereumRuntimeRPCApi_current_block", &[], head.hash());
-    let original = Option::<BlockV0>::decode_all(&mut &raw[..]).unwrap().unwrap();
-    assert_eq!(original.transactions.len(), 1);
-    for (method, expected) in [
-        (HEADER, json!(Bytes(rlp::encode(&original.header).to_vec()))),
-        (BLOCK, json!(Bytes(rlp::encode(&original).to_vec()))),
-    ] {
-        assert_eq!(result(&node.module, method, json!([head.number])).await, expected);
-    }
+    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
 async fn reads_use_post_block_digests_below_the_state_window_without_runtime_calls() {
     let node = native(false);
-    let _ = import(&node, code(1, 6, Some(block(1)).encode()));
+    let _ = import_storage(&node, code(1, Some(block(1).encode())));
     let bytes = (2_u8, typed(4)).encode();
     let committed = BlockV3::decode_all(&mut &bytes[1..]).unwrap();
     let selected = append(&node, vec![DigestItem::Consensus(*b"fron", bytes)]);
@@ -208,7 +188,7 @@ async fn reads_take_pre_block_headers_from_finalized_runtime_output() {
         supplied.header.number = 999.into();
         supplied.header.state_root = H256::repeat_byte(0xFF);
         supplied.header.receipts_root = H256::repeat_byte(0xFE);
-        let _ = import(&node, code(2, 6, Some(&committed).encode()));
+        let _ = import_storage(&node, code(2, Some(committed.encode())));
         let selected =
             append(&node, vec![DigestItem::PreRuntime(*b"fron", (3_u8, &supplied).encode())]);
         let finalized = current(&node, selected.hash());
@@ -221,7 +201,6 @@ async fn reads_take_pre_block_headers_from_finalized_runtime_output() {
         ] {
             assert_eq!(result(&node.module, method, json!([selected.number])).await, expected);
         }
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
         let head = append(&node, Vec::new());
         node.client.finalize_block(head.hash(), None, true).unwrap();
         node.store.record_first_kept_test(head.number).unwrap();
@@ -230,18 +209,18 @@ async fn reads_take_pre_block_headers_from_finalized_runtime_output() {
             assert_eq!(answer["error"]["code"], -32603, "{answer}");
             assert!(answer.get("result").is_none());
         }
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
+        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
     }
 }
 
 #[tokio::test]
-async fn reads_require_kept_state_for_digest_hashes_even_after_a_memo_hit() {
+async fn reads_require_kept_state_for_digest_hashes() {
     for bytes in [
         (1_u8, H256::repeat_byte(3), vec![H256::repeat_byte(4); 2]).encode(),
         (3_u8, H256::repeat_byte(7)).encode(),
     ] {
         let node = native(false);
-        let _ = import(&node, code(1, 6, Some(block(1)).encode()));
+        let _ = import_storage(&node, code(1, Some(block(1).encode())));
         let selected = append(&node, vec![DigestItem::Consensus(*b"fron", bytes)]);
         let expected = current(&node, selected.hash());
         for (method, expected) in [
@@ -250,7 +229,6 @@ async fn reads_require_kept_state_for_digest_hashes_even_after_a_memo_hit() {
         ] {
             assert_eq!(result(&node.module, method, json!([selected.number])).await, expected);
         }
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
         let head = append(&node, Vec::new());
         node.client.finalize_block(head.hash(), None, true).unwrap();
         node.store.record_first_kept_test(head.number).unwrap();
@@ -259,47 +237,47 @@ async fn reads_require_kept_state_for_digest_hashes_even_after_a_memo_hit() {
             assert_eq!(answer["error"]["code"], -32603, "{answer}");
             assert!(answer.get("result").is_none());
         }
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
+        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
     }
 }
 
 #[tokio::test]
-async fn reads_preserve_absence_and_refuse_invalid_runtime_answers() {
+async fn reads_preserve_absence_and_refuse_invalid_stored_blocks() {
     let node = native(false);
-    let _ = import(&node, code(1, 6, None::<BlockV3>.encode()));
+    let _ = import_storage(&node, code(1, None));
     for method in [HEADER, BLOCK] {
         assert_eq!(result(&node.module, method, json!(["latest"])).await, Value::Null);
     }
-    let valid = Some(block(2)).encode();
-    let _ = import(&node, code(2, 6, valid.clone()));
+    let valid = block(2).encode();
+    let _ = import_storage(&node, code(2, Some(valid.clone())));
     for (method, expected) in [
         (HEADER, json!(Bytes(rlp::encode(&block(2).header).to_vec()))),
         (BLOCK, json!(Bytes(rlp::encode(&block(2)).to_vec()))),
     ] {
         assert_eq!(result(&node.module, method, json!(["latest"])).await, expected);
     }
+    let header = block(2).header.encode().len();
     let mut trailing = valid.clone();
     trailing.push(0);
-    for bytes in [vec![2], valid[..valid.len() - 1].to_vec(), trailing] {
-        let _ = import(&node, code(2, 6, bytes));
-        for method in [HEADER, BLOCK] {
+    for (bytes, methods) in [
+        (vec![2], &[HEADER, BLOCK][..]),
+        (valid[..header - 1].to_vec(), &[HEADER, BLOCK]),
+        (valid[..valid.len() - 1].to_vec(), &[BLOCK]),
+        (trailing, &[BLOCK]),
+    ] {
+        let _ = import_storage(&node, code(2, Some(bytes)));
+        for method in methods {
             let answer = response(&node.module, method, json!(["latest"])).await;
             assert_eq!(answer["error"]["code"], -32603, "{answer}");
             assert!(answer.get("result").is_none());
         }
-    }
-    let _ = import(&node, code(3, 7, valid));
-    for method in [HEADER, BLOCK] {
-        let answer = response(&node.module, method, json!(["latest"])).await;
-        assert_eq!(answer["error"]["code"], -32001, "{answer}");
-        assert!(answer.get("result").is_none());
     }
 }
 
 #[tokio::test]
 async fn reads_reject_malformed_or_ambiguous_digests_without_runtime_substitution() {
     let node = native(false);
-    let _ = import(&node, code(1, 6, Some(block(1)).encode()));
+    let _ = import_storage(&node, code(1, Some(block(1).encode())));
     let valid = (2_u8, block(4)).encode();
     let mut trailing = valid.clone();
     trailing.push(0);
@@ -325,7 +303,7 @@ async fn reads_reject_malformed_or_ambiguous_digests_without_runtime_substitutio
 #[tokio::test]
 async fn reads_preserve_selector_validation_and_reference_height_errors() {
     let node = native(false);
-    let head = import(&node, code(1, 6, Some(block(1)).encode()));
+    let head = import_storage(&node, code(1, Some(block(1).encode())));
     for method in [HEADER, BLOCK] {
         assert_eq!(result(&node.module, method, json!(["pending"])).await, Value::Null);
         let answer = response(
@@ -362,7 +340,7 @@ async fn reads_preserve_selector_validation_and_reference_height_errors() {
 async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
     for (method, header) in [(HEADER, true), (BLOCK, false)] {
         let node = native(false);
-        let head = import(&node, code(1, 6, Some(typed(1)).encode()));
+        let head = import_storage(&node, code(1, Some(typed(1).encode())));
         let encode = |block: &BlockV3| {
             if header { rlp::encode(&block.header).to_vec() } else { rlp::encode(block).to_vec() }
         };
@@ -389,10 +367,10 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
         )
         .unwrap();
         let address = server.listen_addrs()[0];
-        for (selector, expected, executions) in
-            [(json!(complete.number), encoded.clone(), 0), (json!("latest"), runtime, 2)]
+        for (selector, expected, appended) in
+            [(json!(complete.number), encoded.clone(), false), (json!("latest"), runtime, true)]
         {
-            if executions != 0 {
+            if appended {
                 let _ = append(&node, Vec::new());
             }
             let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[selector]});
@@ -411,14 +389,14 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
             assert_eq!(answer.status(), http::StatusCode::OK);
             let answer: Value = serde_json::from_slice(answer.body()).unwrap();
             assert_eq!(answer["result"], expected, "{answer}");
-            assert_eq!(node.memo.executions().load(Ordering::Relaxed), executions);
+            assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
             assert_eq!(node.pool.available_permits(), 1);
         }
         let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[complete.number]});
         let answer =
             crate::rpc::eth::tests::waiting_http(address, &request, &node.pool, &registry).await;
         assert_eq!(answer["result"], encoded, "{answer}");
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
+        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
         assert_eq!(node.pool.available_permits(), 1);
         drop((server, methods));
     }
@@ -428,7 +406,7 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
 async fn native_header_notification_uses_seconds_and_the_original_ethereum_hash() {
     let node = native(false);
     let block = typed(5);
-    let head = import(&node, code(1, 6, Some(&block).encode()));
+    let head = import_storage(&node, code(1, Some(block.encode())));
     let calls = node.calls();
     let ext = jsonrpsee::Extensions::new();
     let header = crate::rpc::eth::block::header(&calls, &ext, &head.hash()).await.unwrap();

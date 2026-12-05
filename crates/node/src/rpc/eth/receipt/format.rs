@@ -1,7 +1,6 @@
 //! Mined receipts, with cumulative gas and block-wide log positions retained at full width.
-use super::{GasAccounting, Log, LogInclusion, read};
-use crate::rpc::eth::block::{VERSION_FAILED, current, version};
-use crate::rpc::eth::{EthError, fee, read::capture, transaction};
+use super::{Log, LogInclusion, data, fields, gas_used};
+use crate::rpc::eth::{EthError, fee, stored, transaction};
 use crate::rpc::{RpcError, RuntimeCalls};
 use jsonrpsee::Extensions;
 use serde_json::{Value, json};
@@ -15,11 +14,9 @@ pub(crate) async fn at(
     native: &H256,
     only: Option<(usize, &H256)>,
 ) -> Result<Option<Vec<Value>>, RpcError> {
-    let at = capture(calls, native, VERSION_FAILED)?;
-    let Some(block) = current(calls, extensions, &at).await? else { return Ok(None) };
-    let block = block.either(ethereum::BlockV3::from, core::convert::identity);
+    let Some(block) = stored::block(calls, native)? else { return Ok(None) };
     let transaction_count = block.transactions.len();
-    let receipts = read(calls, extensions, &at).await?;
+    let receipts = stored::receipts(calls, native)?;
     if receipts.len() != transaction_count {
         return Err(RpcError::from(EthError::Internal(
             "Ethereum receipt count does not match the committed block",
@@ -29,26 +26,21 @@ pub(crate) async fn at(
     if count == 0 {
         return Ok(Some(Vec::new()));
     }
-    let statuses = transaction::statuses(calls, extensions, &at).await?;
+    let statuses = stored::statuses(calls, native)?;
     if statuses.len() != transaction_count {
         return Err(RpcError::from(EthError::Internal(
             "Ethereum status count does not match the committed block",
         )));
     }
     let prices = fee::at(calls, extensions, native).await?;
-    let accounting = if version(calls, extensions, &at).await? == 1 {
-        GasAccounting::PerTransaction
-    } else {
-        GasAccounting::Cumulative
-    };
     let block_hash = block.header.hash();
     let mut total = U256::zero();
     let mut offset = 0_u64;
     let mut answers = Vec::with_capacity(if only.is_some() { 1 } else { count });
-    for (index, status) in statuses.iter().take(count).enumerate() {
-        let (gas, cumulative) = receipts.gas_used(index, &total, accounting)?;
+    for (index, (status, receipt)) in statuses.iter().zip(&receipts).take(count).enumerate() {
+        let (gas, cumulative) = gas_used(&receipts, index, &total)?;
         total = cumulative;
-        let rows = receipts.logs(index)?;
+        let rows = &data(receipt).logs;
         let first = offset;
         offset += u64::try_from(rows.len()).expect("a SCALE vector count fits in u64");
         if only.is_some_and(|(found, _)| found != index) {
@@ -59,7 +51,7 @@ pub(crate) async fn at(
         ))?;
         status.check(transaction, index)?;
         let logs = formatted_logs(rows, status, &block_hash, &block.header.number, first);
-        let mut answer = receipts.fields(index)?;
+        let mut answer = fields(receipt);
         let fields = answer.as_object_mut().expect("receipt fields are an object");
         fields.extend([
             (String::from("transactionHash"), json!(status.hash())),

@@ -582,6 +582,28 @@ impl<H: HostFunctions> Executor<H> {
         }
     }
 
+    /// Whether the module `runtime_code` selects exports `method`, read from the prepared module
+    /// without instantiating it.
+    pub fn exports(
+        &self,
+        ext: &mut dyn Externalities,
+        runtime_code: &RuntimeCode<'_>,
+        method: &str,
+        context: CallContext,
+    ) -> Result<bool, Box<Error>> {
+        let runtime = self
+            .runtime(ext, runtime_code, self.context_heap_pages(runtime_code, context))
+            .map_err(|source| Box::new(sdk(source, method)))?;
+        Ok(runtime.instance_pre.module().get_export(method).is_some())
+    }
+
+    fn context_heap_pages(&self, runtime_code: &RuntimeCode<'_>, context: CallContext) -> u32 {
+        match context {
+            CallContext::Offchain => self.shared.heap_pages,
+            CallContext::Onchain => self.onchain_heap_pages(runtime_code),
+        }
+    }
+
     fn contextual_call(
         &self,
         ext: &mut dyn Externalities,
@@ -592,11 +614,13 @@ impl<H: HostFunctions> Executor<H> {
     ) -> Result<Vec<u8>, CallError> {
         tracing::trace!(target: "executor", %method, "Executing function");
         called(method);
-        let heap_pages = match context {
-            CallContext::Offchain => self.shared.heap_pages,
-            CallContext::Onchain => self.onchain_heap_pages(runtime_code),
-        };
-        self.execute(ext, runtime_code, heap_pages, method, data)
+        self.execute(
+            ext,
+            runtime_code,
+            self.context_heap_pages(runtime_code, context),
+            method,
+            data,
+        )
     }
 
     /// `WasmExecutor::uncached_call` (`executor.rs:378-449`): `export_name` of `runtime_blob`,

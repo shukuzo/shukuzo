@@ -1,6 +1,6 @@
 use crate::rpc::eth::tests::block::number::populated;
 use crate::rpc::eth::tests::block::raw::typed;
-use crate::rpc::eth::tests::read::import;
+use crate::rpc::eth::tests::read::{committing, import, import_storage};
 use crate::rpc::eth::tests::{Native, native, result};
 use ethereum::{BlockV3, EnvelopedDecodable as _, PartialHeader, TransactionV3};
 use jsonrpsee::RpcModule;
@@ -8,12 +8,12 @@ use parity_scale_codec::Encode as _;
 use sc_transaction_pool_api::{ChainEvent, MaintainedTransactionPool as _, TransactionPool as _};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use shukuzo_core::block::ethereum::CURRENT_BLOCK;
 use shukuzo_test_support::runtime;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H160, U256};
 use sp_runtime::transaction_validity::{TransactionSource, TransactionValidity, ValidTransaction};
 use sp_runtime::{ApplyExtrinsicResult, ExtrinsicInclusionMode, OpaqueExtrinsic};
-use std::sync::Arc;
 
 pub(crate) fn recorded() -> Value {
     serde_json::from_str(include_str!(
@@ -98,11 +98,7 @@ fn stock_block(vector: &Value) -> BlockV3 {
 
 async fn load(vector: &Value) -> (Native, RpcModule<()>) {
     let node = native(false);
-    let simulation = crate::rpc::tests::simulation(
-        node.calls(),
-        Arc::clone(&node.pool),
-        crate::rpc::server::input().unwrap(),
-    );
+    let simulation = node.simulation();
     let extrinsic = shukuzo_test_support::generated::development::extrinsic(37);
     let block = stock_block(vector);
     let status = (
@@ -142,7 +138,6 @@ async fn load(vector: &Value) -> (Native, RpcModule<()>) {
             ("BlockBuilder_inherent_extrinsics", Vec::<OpaqueExtrinsic>::new().encode()),
             ("BlockBuilder_apply_extrinsic", ApplyExtrinsicResult::Ok(Ok(())).encode()),
             ("BlockBuilder_finalize_block", parent.encode()),
-            ("EthereumRuntimeRPCApi_current_block", Some(child).encode()),
             (
                 "EthereumRuntimeRPCApi_gas_price",
                 field::<U256>(&vector["calls"][0]["result"], "baseFeePerGas").encode(),
@@ -162,7 +157,8 @@ async fn load(vector: &Value) -> (Native, RpcModule<()>) {
             (Some(block), Some(vec![status])).encode(),
         )],
     );
-    let best = import(&node, code).hash();
+    let best = import_storage(&node, committing(code, &[(CURRENT_BLOCK, Some(child.encode()))]));
+    let best = best.hash();
     simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
     let hash = simulation.pool.hash_of(&extrinsic);
     assert_eq!(
@@ -177,11 +173,7 @@ async fn load(vector: &Value) -> (Native, RpcModule<()>) {
 #[tokio::test]
 async fn block_passes_all_ready_extrinsics_before_the_futures() {
     let node = native(false);
-    let simulation = crate::rpc::tests::simulation(
-        node.calls(),
-        Arc::clone(&node.pool),
-        crate::rpc::server::input().unwrap(),
-    );
+    let simulation = node.simulation();
     let native = shukuzo_test_support::generated::development::extrinsic;
     let ethereum = |seed| {
         let transaction = typed(seed).transactions.remove(2);

@@ -60,7 +60,25 @@ pub fn log(digest: &Digest) -> Result<Option<Log<'_>>, Error> {
     Ok(Some(found))
 }
 
-/// The complete Ethereum identities decoded from an original runtime current-block answer.
+/// pallet-ethereum's `CurrentBlock` key, `twox_128(b"Ethereum") ++ twox_128(b"CurrentBlock")`.
+pub const CURRENT_BLOCK: [u8; 32] = [
+    0x20, 0x13, 0x75, 0x4d, 0xd0, 0x03, 0x84, 0x0a, 0xea, 0x66, 0xb3, 0x49, 0xf8, 0x24, 0x1e, 0x25,
+    0xc8, 0xc1, 0x56, 0xf8, 0x16, 0x4e, 0x04, 0x65, 0xc7, 0x4b, 0x89, 0x72, 0xea, 0x68, 0xb4, 0xb3,
+];
+
+/// pallet-ethereum's `CurrentReceipts` key.
+pub const CURRENT_RECEIPTS: [u8; 32] = [
+    0x20, 0x13, 0x75, 0x4d, 0xd0, 0x03, 0x84, 0x0a, 0xea, 0x66, 0xb3, 0x49, 0xf8, 0x24, 0x1e, 0x25,
+    0xb1, 0xef, 0x0b, 0x10, 0x89, 0x28, 0xf2, 0xa3, 0xc1, 0x49, 0x72, 0x8b, 0xbd, 0x19, 0xfb, 0x48,
+];
+
+/// pallet-ethereum's `CurrentTransactionStatuses` key.
+pub const CURRENT_STATUSES: [u8; 32] = [
+    0x20, 0x13, 0x75, 0x4d, 0xd0, 0x03, 0x84, 0x0a, 0xea, 0x66, 0xb3, 0x49, 0xf8, 0x24, 0x1e, 0x25,
+    0x82, 0xfb, 0xce, 0x23, 0x62, 0x36, 0xc6, 0x3b, 0x34, 0x35, 0x10, 0x52, 0xf9, 0x6f, 0x67, 0x51,
+];
+
+/// The complete Ethereum identities of a stored `CurrentBlock` value.
 #[derive(Debug)]
 pub struct Identities {
     /// The exact committed Ethereum header hash.
@@ -69,15 +87,28 @@ pub struct Identities {
     pub transactions: Vec<H256>,
 }
 
-/// Decodes only supported historical shapes. A successfully decoded None proves no Ethereum block.
-pub fn identities(api: u32, encoded: &[u8]) -> Result<Option<Identities>, Error> {
-    let block = match api {
-        1 => Option::<ethereum::BlockV0>::decode_all(&mut &encoded[..])?.map(BlockV3::from),
-        2..=6 => Option::<BlockV3>::decode_all(&mut &encoded[..])?,
-        _ => return Err(Error::from("unknown Ethereum runtime block encoding")),
-    };
-    Ok(block.map(|block| Identities {
+/// Decodes a stored `CurrentBlock`. Every Finney block holding one has storage schema V3.
+pub fn identities(encoded: &[u8]) -> Result<Identities, Error> {
+    let block = BlockV3::decode_all(&mut &encoded[..])?;
+    Ok(Identities {
         block: block.header.hash(),
         transactions: block.transactions.iter().map(ethereum::TransactionV3::hash).collect(),
-    }))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CURRENT_BLOCK, CURRENT_RECEIPTS, CURRENT_STATUSES};
+    use sp_crypto_hashing::twox_128;
+
+    #[test]
+    fn the_keys_are_the_pallet_storage_keys() {
+        for (key, item) in [
+            (CURRENT_BLOCK, &b"CurrentBlock"[..]),
+            (CURRENT_RECEIPTS, b"CurrentReceipts"),
+            (CURRENT_STATUSES, b"CurrentTransactionStatuses"),
+        ] {
+            assert_eq!(key[..], [twox_128(b"Ethereum"), twox_128(item)].concat());
+        }
+    }
 }

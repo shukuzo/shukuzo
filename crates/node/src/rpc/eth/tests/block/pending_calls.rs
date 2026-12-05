@@ -1,5 +1,5 @@
 use crate::rpc::eth::simulation::Simulation;
-use crate::rpc::eth::tests::read::import;
+use crate::rpc::eth::tests::read::{committing, import, import_storage};
 use crate::rpc::eth::tests::{Native, native, response, result};
 use core::{fmt::Write as _, sync::atomic::Ordering};
 use evm_core::{ExitError, ExitReason, ExitRevert, ExitSucceed};
@@ -8,6 +8,7 @@ use sc_transaction_pool_api::{
     ChainEvent, InPoolTransaction as _, MaintainedTransactionPool as _, TransactionPool as _,
 };
 use serde_json::json;
+use shukuzo_core::block::ethereum::CURRENT_BLOCK;
 use shukuzo_test_support::{generated::development::extrinsic, levels::logged_calls, runtime};
 use shukuzo_test_utils::process::alone;
 use sp_core::{H160, H256, U256};
@@ -15,12 +16,13 @@ use sp_runtime::transaction_validity::{
     InvalidTransaction, TransactionSource, TransactionValidity, ValidTransaction,
 };
 use sp_runtime::{ApplyExtrinsicResult, DispatchError, ExtrinsicInclusionMode, OpaqueExtrinsic};
+use sp_state_machine::StorageCollection;
 use std::sync::Arc;
 
 #[tokio::test]
 async fn pending_nonce_advances_only_matching_first_ready_tags() {
     let node = native(false);
-    let simulation = simulation(&node);
+    let simulation = node.simulation();
     let account = H160::repeat_byte(1);
     let other = H160::repeat_byte(2);
     let queued_account = H160::repeat_byte(3);
@@ -80,14 +82,6 @@ async fn pending_nonce_advances_only_matching_first_ready_tags() {
         "0x7",
     );
     assert_eq!(node.memo.executions().load(Ordering::Relaxed), 1);
-}
-
-fn simulation(node: &Native) -> Arc<Simulation> {
-    crate::rpc::tests::simulation(
-        node.calls(),
-        Arc::clone(&node.pool),
-        crate::rpc::server::input().unwrap(),
-    )
 }
 
 fn exports(
@@ -178,9 +172,9 @@ async fn pending_runtime(
     pending_gas: u64,
 ) -> (Native, jsonrpsee::RpcModule<()>) {
     let node = native(false);
-    let simulation = simulation(&node);
-    let code = execution_runtime(version, best_gas, pending_gas, false, &[]);
-    let best = import(&node, code).hash();
+    let simulation = node.simulation();
+    let changes = execution_runtime(version, best_gas, pending_gas, false, &[]);
+    let best = import_storage(&node, changes).hash();
     simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
     submit(&simulation, best, extrinsic(37)).await;
     assert_eq!(simulation.pool.status().ready, 1);
@@ -194,20 +188,11 @@ fn execution_runtime(
     pending_gas: u64,
     rejects_provider: bool,
     inherents: &[OpaqueExtrinsic],
-) -> Vec<u8> {
+) -> StorageCollection {
     let block = |gas| {
         let mut block = super::number::populated(11, 0);
         block.header.gas_limit = U256::from(gas);
-        if version == 1 {
-            Some(ethereum::BlockV0::new(
-                ethereum::PartialHeader::from(block.header),
-                Vec::new(),
-                Vec::new(),
-            ))
-            .encode()
-        } else {
-            Some(block).encode()
-        }
+        block.encode()
     };
     let create = Ok::<_, DispatchError>((
         ExitReason::Succeed(ExitSucceed::Returned),
@@ -236,6 +221,8 @@ fn execution_runtime(
     };
     let marker = put(b"pending:ready-write");
     let one = put(&[1]);
+    let current = put(&CURRENT_BLOCK);
+    let pending_block = put(&block(pending_gas));
     let applied = put(&ApplyExtrinsicResult::Ok(Ok(())).encode());
     let mut reject = String::new();
     let mut reject_leaked_write = String::new();
@@ -284,7 +271,6 @@ fn execution_runtime(
         .unwrap();
     }
     for (method, best, pending) in [
-        ("EthereumRuntimeRPCApi_current_block", block(best_gas), block(pending_gas)),
         ("EthereumRuntimeRPCApi_account_code_at", vec![0x11_u8].encode(), vec![0x22_u8].encode()),
         ("EthereumRuntimeRPCApi_call", call(0x11, 29_000), call(0x22, 38_000)),
         (
@@ -325,7 +311,7 @@ fn execution_runtime(
         write!(functions, "(i64.const {best}))").unwrap();
     }
     let data: String = data.iter().map(|byte| format!(r"\{byte:02x}")).collect();
-    wat::parse_str(format!(
+    let code = wat::parse_str(format!(
         r#"(module
             (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
             (import "env" "ext_storage_exists_version_1" (func $exists (param i64) (result i32)))
@@ -345,9 +331,11 @@ fn execution_runtime(
                 (param $input i32) (param i32) (result i64)
                 {reject}
                 (call $set (i64.const {marker}) (i64.const {one}))
+                (call $set (i64.const {current}) (i64.const {pending_block}))
                 (i64.const {applied})))"#
     ))
-    .unwrap()
+    .unwrap();
+    committing(code, &[(CURRENT_BLOCK, Some(block(best_gas)))])
 }
 
 #[tokio::test]
@@ -373,8 +361,8 @@ async fn pending_estimation_uses_the_best_block_gas_limit() {
 #[tokio::test]
 async fn pending_applies_a_dependent_after_rolling_back_its_invalid_provider() {
     let node = native(false);
-    let simulation = simulation(&node);
-    let best = import(&node, execution_runtime(6, 60_000, 40_000, true, &[])).hash();
+    let simulation = node.simulation();
+    let best = import_storage(&node, execution_runtime(6, 60_000, 40_000, true, &[])).hash();
     simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
     let provider = extrinsic(37);
     let dependent = extrinsic(38);
@@ -392,7 +380,7 @@ async fn pending_applies_a_dependent_after_rolling_back_its_invalid_provider() {
 
 fn parity_runtime(created_code: bool) -> (Native, jsonrpsee::RpcModule<()>) {
     let node = native(false);
-    let simulation = simulation(&node);
+    let simulation = node.simulation();
     let sender = H160::repeat_byte(2);
     let to = H160::repeat_byte(1);
     let gas = U256::from(21_000);
@@ -415,10 +403,7 @@ fn parity_runtime(created_code: bool) -> (Native, jsonrpsee::RpcModule<()>) {
     let create =
         Ok::<_, DispatchError>((reason.clone(), to, gas, Vec::<ethereum::Log>::new())).encode();
     let mut exports = exports(4, 2, &[]).to_vec();
-    exports.extend([
-        ("EthereumRuntimeRPCApi_current_block", Some(super::number::populated(11, 0)).encode()),
-        ("EthereumRuntimeRPCApi_account_basic", (U256::from(42_001), zero).encode()),
-    ]);
+    exports.push(("EthereumRuntimeRPCApi_account_basic", (U256::from(42_001), zero).encode()));
     if created_code {
         exports.push(("EthereumRuntimeRPCApi_account_code_at", vec![42_u8].encode()));
     }
@@ -469,7 +454,7 @@ fn parity_runtime(created_code: bool) -> (Native, jsonrpsee::RpcModule<()>) {
             ));
         }
     }
-    let _ = import(&node, runtime::checking(&exports, &cases));
+    let _ = import_storage(&node, stored_block(runtime::checking(&exports, &cases)));
     let rpc = simulation.module().unwrap();
     (node, rpc)
 }
@@ -547,6 +532,11 @@ async fn ordinary_upper_probe_keeps_its_verified_gas_when_used_gas_is_insufficie
     assert_eq!(result(&rpc, "eth_estimateGas", json!([request, "latest"])).await, "0x5dc0");
 }
 
+/// `code` over a state whose stored Ethereum block is the common empty block.
+fn stored_block(code: Vec<u8>) -> StorageCollection {
+    committing(code, &[(CURRENT_BLOCK, Some(super::number::populated(11, 0).encode()))])
+}
+
 fn midpoint_runtime(targets: [&str; 2], sufficient: u32) -> Vec<u8> {
     let mut data = Vec::new();
     let mut put = |bytes: &[u8]| {
@@ -557,10 +547,8 @@ fn midpoint_runtime(targets: [&str; 2], sufficient: u32) -> Vec<u8> {
         data.extend_from_slice(bytes);
         pointer
     };
-    let block =
-        ("EthereumRuntimeRPCApi_current_block", Some(super::number::populated(11, 0)).encode());
     let mut functions = String::new();
-    for (method, bytes) in exports(4, 2, &[]).into_iter().chain([block]) {
+    for (method, bytes) in exports(4, 2, &[]) {
         let packed = put(&bytes);
         write!(
             functions,
@@ -612,8 +600,9 @@ fn a_failed_final_midpoint_keeps_the_last_successful_midpoint() {
             let sufficient = 27_000;
             assert_eq!([logged_calls(passed), logged_calls(failed)], [0, 0]);
             let node = native(false);
-            let _ = import(&node, midpoint_runtime([passed, failed], sufficient));
-            let rpc = simulation(&node).module().unwrap();
+            let code = midpoint_runtime([passed, failed], sufficient);
+            let _ = import_storage(&node, stored_block(code));
+            let rpc = node.simulation().module().unwrap();
             let request = json!({"to": H160::repeat_byte(1), "gas": "0x6d60"});
             assert_eq!(
                 result(&rpc, "eth_estimateGas", json!([request, "latest"])).await,
@@ -657,12 +646,58 @@ async fn creation_estimate_verifies_gas_without_reading_the_created_code() {
 #[tokio::test]
 async fn pending_rolls_back_the_invalid_inherent_and_applies_the_next_one() {
     let node = native(false);
-    let simulation = simulation(&node);
+    let simulation = node.simulation();
     let inherents = [extrinsic(37), extrinsic(38)];
-    let best = import(&node, execution_runtime(6, 60_000, 40_000, true, &inherents)).hash();
+    let best = import_storage(&node, execution_runtime(6, 60_000, 40_000, true, &inherents)).hash();
     simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
     let rpc = crate::rpc::eth::read::module(simulation, crate::rpc::tests::clock).unwrap();
     let sender = H160::repeat_byte(1);
     assert_eq!(result(&rpc, "eth_getBalance", json!([sender, "latest"])).await, "0x0");
     assert_eq!(result(&rpc, "eth_getBalance", json!([sender, "pending"])).await, "0xa411");
+}
+
+#[tokio::test]
+async fn a_pending_transaction_poll_filters_the_waiting_extrinsics_of_a_block_in_one_call() {
+    let node = native(false);
+    let simulation = node.simulation();
+    let waiting = [extrinsic(7), extrinsic(8)];
+    let found = super::raw::typed(1).transactions;
+    let mut calls = vec![(
+        "EthereumRuntimeRPCApi_extrinsic_filter",
+        waiting.each_ref().to_vec().encode(),
+        found.encode(),
+    )];
+    for (tag, transaction) in waiting.iter().enumerate() {
+        calls.push((
+            "TaggedTransactionQueue_validate_transaction",
+            (TransactionSource::Local, transaction).encode(),
+            TransactionValidity::Ok(ValidTransaction {
+                provides: vec![vec![u8::try_from(tag).unwrap()]],
+                ..ValidTransaction::default()
+            })
+            .encode(),
+        ));
+    }
+    let best = import(&node, runtime::checking(&exports(6, 2, &[]), &calls)).hash();
+    simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let filters = crate::rpc::eth::filters::module(
+        node.calls(),
+        Arc::clone(&simulation.pool),
+        Arc::new(tasks.spawn_handle()),
+        crate::rpc::eth::filters::Owner {
+            maximum: 4,
+            budget: crate::rpc::server::input().unwrap(),
+        },
+        crate::rpc::tests::clock,
+        [7, 19],
+    )
+    .unwrap();
+    let id = result(&filters, "eth_newPendingTransactionFilter", json!([])).await;
+    for transaction in waiting {
+        submit(&simulation, best, transaction).await;
+    }
+    let hashes: Vec<_> = found.iter().map(ethereum::TransactionV3::hash).collect();
+    assert_eq!(result(&filters, "eth_getFilterChanges", json!([id])).await, json!(hashes));
+    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 1);
 }

@@ -1,11 +1,11 @@
 use crate::rpc::answer::{Response, ResponseLimit};
-use crate::rpc::concurrency::Subscription;
+use crate::rpc::concurrency::{Subscription, subscription_read};
 use crate::rpc::eth::receipt::LogInclusion;
 use crate::rpc::eth::wire::BlockNumberOrHash;
 use crate::rpc::eth::{EthError, block, receipt};
 use crate::rpc::{RpcError, RuntimeCalls, parameters};
 use core::time::Duration;
-pub(crate) use filter::Filter;
+pub(crate) use filter::{Bloom, Filter};
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::{Extensions, RpcModule};
 use serde::Deserialize;
@@ -136,7 +136,7 @@ pub(crate) async fn query(
     filter: &Filter,
     clock: fn() -> Instant,
 ) -> Result<Vec<Box<RawValue>>, RpcError> {
-    let mut output = Output::started(clock);
+    let mut output = Output::started(clock, filter);
     let Some(range) = range(calls, filter)? else { return Ok(output.rows) };
     let mut native = range.tip;
     for remaining in (1..=range.blocks).rev() {
@@ -147,22 +147,14 @@ pub(crate) async fn query(
             )));
         }
         let block_start = output.rows.len();
-        output.append(calls, extensions, filter, &native, LogInclusion::Included).await?;
         // The parent chain is stable even across a reorg. Reverse each block's rows here,
         // then the whole result, to return ascending blocks with their original log order.
+        native = output.append(calls, extensions, filter, &native, LogInclusion::Included).await?;
         output
             .rows
             .get_mut(block_start..)
             .expect("the block appended to its starting rows")
             .reverse();
-        if remaining > 1 {
-            native = calls
-                .client
-                .header(native)
-                .map_err(read)?
-                .ok_or(EthError::MissingHeader)?
-                .parent_hash;
-        }
     }
     timed(output.start, clock())?;
     output.rows.reverse();
@@ -188,11 +180,12 @@ pub(crate) struct Output {
     bytes: usize,
     start: Instant,
     clock: fn() -> Instant,
+    bloom: Bloom,
 }
 
 impl Output {
-    pub(crate) fn started(clock: fn() -> Instant) -> Self {
-        Self { rows: Vec::new(), bytes: 2, start: clock(), clock }
+    pub(crate) fn started(clock: fn() -> Instant, filter: &Filter) -> Self {
+        Self { rows: Vec::new(), bytes: 2, start: clock(), clock, bloom: filter.bloom() }
     }
 
     pub(crate) fn check(&self, extensions: &Extensions) -> Result<(), RpcError> {
@@ -203,6 +196,7 @@ impl Output {
         self.rows
     }
 
+    /// Appends the logs of block `native` that `filter` matches and answers its parent.
     pub(crate) async fn append(
         &mut self,
         calls: &RuntimeCalls,
@@ -210,49 +204,52 @@ impl Output {
         filter: &Filter,
         native: &H256,
         presence: LogInclusion,
-    ) -> Result<(), RpcError> {
+    ) -> Result<H256, RpcError> {
         let response = limit(extensions);
         let maximum = response.maximum();
-        let Self { rows, bytes, start, clock } = self;
+        let Self { rows, bytes, start, clock, bloom } = self;
         let subscription = extensions.get::<Arc<Subscription>>();
         let mut adjusted = None;
-        receipt::logs(calls, extensions, native, |log| {
-            let start = adjusted.get_or_insert_with(|| *start + wait_time(subscription));
-            timed(*start, clock())?;
-            if !filter.matches(&log.source.address, &log.source.topics) {
-                return Ok(());
-            }
-            if rows.len() == MAX_LOGS {
-                return Err(RpcError::from(EthError::Internal(
-                    "query returned more than 10000 results",
-                )));
-            }
-            let payload = log
-                .source
-                .data
-                .len()
-                .saturating_mul(2)
-                .saturating_add(log.source.topics.len().saturating_mul(2 * H256::len_bytes()));
-            if (*bytes).saturating_add(payload) > maximum {
-                return Err(RpcError::Exceeded { maximum });
-            }
-            let row =
-                serde_json::value::to_raw_value(&log.json(presence)).map_err(RpcError::Encode)?;
-            let next = (*bytes)
-                .saturating_add(usize::from(!rows.is_empty()))
-                .saturating_add(row.get().len());
-            if !response.fits(next) {
-                return Err(RpcError::Exceeded { maximum });
-            }
-            rows.push(row);
-            *bytes = next;
-            Ok(())
+        let parent = subscription_read(extensions, || {
+            let header =
+                calls.client.header(*native).map_err(read)?.ok_or(EthError::MissingHeader)?;
+            receipt::logs(calls, native, &header, bloom, |log| {
+                let start = adjusted.get_or_insert_with(|| *start + wait_time(subscription));
+                timed(*start, clock())?;
+                if !filter.matches(&log.source.address, &log.source.topics) {
+                    return Ok(());
+                }
+                if rows.len() == MAX_LOGS {
+                    return Err(RpcError::from(EthError::Internal(
+                        "query returned more than 10000 results",
+                    )));
+                }
+                let payload =
+                    log.source.data.len().saturating_mul(2).saturating_add(
+                        log.source.topics.len().saturating_mul(2 * H256::len_bytes()),
+                    );
+                if (*bytes).saturating_add(payload) > maximum {
+                    return Err(RpcError::Exceeded { maximum });
+                }
+                let row = serde_json::value::to_raw_value(&log.json(presence))
+                    .map_err(RpcError::Encode)?;
+                let next = (*bytes)
+                    .saturating_add(usize::from(!rows.is_empty()))
+                    .saturating_add(row.get().len());
+                if !response.fits(next) {
+                    return Err(RpcError::Exceeded { maximum });
+                }
+                rows.push(row);
+                *bytes = next;
+                Ok(())
+            })?;
+            Ok(header.parent_hash)
         })
         .await?;
         if subscription.is_some() {
             timed(self.start + wait_time(subscription), (self.clock)())?;
         }
-        Ok(())
+        Ok(parent)
     }
 }
 

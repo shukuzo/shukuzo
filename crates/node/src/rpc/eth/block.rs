@@ -1,72 +1,22 @@
 use crate::rpc::concurrency::{Connection, subscription_read};
-use crate::rpc::eth::EthError;
-use crate::rpc::eth::read::{block, call, capture};
+use crate::rpc::eth::read::block;
 use crate::rpc::eth::wire::BlockNumberOrHash;
-use crate::rpc::{Captured, RpcError, RuntimeCalls};
+use crate::rpc::eth::{EthError, stored};
+use crate::rpc::{RpcError, RuntimeCalls};
 use either::Either;
-use ethereum::{BlockV0, BlockV3};
+use ethereum::{BlockV3, EnvelopedEncodable as _};
 use jsonrpsee::Extensions;
 use rlp::Encodable;
 use shukuzo_store::ethereum::{Lookup, Scope, Target, lookup};
 use sp_blockchain::HeaderBackend as _;
-use sp_core::hashing::blake2_64;
 use sp_core::{Bytes, H256, U256};
-use sp_version::RuntimeVersion;
 
 pub(crate) mod digest;
 pub(crate) mod format;
 pub(crate) mod methods;
 
-/// The message of a request's first call, its runtime version, which a refused capture carries.
+/// The message of a request's first read, which a refused state carries.
 pub(crate) const VERSION_FAILED: &str = "Fetch runtime version failed";
-
-pub(crate) async fn current(
-    calls: &RuntimeCalls,
-    extensions: &Extensions,
-    at: &Captured,
-) -> Result<Option<Either<BlockV0, BlockV3>>, RpcError> {
-    match version(calls, extensions, at).await? {
-        1 => call::<Option<BlockV0>>(
-            calls,
-            extensions,
-            "EthereumRuntimeRPCApi_current_block",
-            Vec::new(),
-            at,
-            "Fetch Ethereum block failed",
-        )
-        .await
-        .map(|block| block.map(Either::Left)),
-        2..=6 => call::<Option<BlockV3>>(
-            calls,
-            extensions,
-            "EthereumRuntimeRPCApi_current_block",
-            Vec::new(),
-            at,
-            "Fetch Ethereum block failed",
-        )
-        .await
-        .map(|block| block.map(Either::Right)),
-        version @ (0 | 7..=u32::MAX) => Err(RpcError::from(EthError::UnavailableApi { version })),
-    }
-}
-
-pub(crate) async fn version(
-    calls: &RuntimeCalls,
-    extensions: &Extensions,
-    at: &Captured,
-) -> Result<u32, RpcError> {
-    let version: RuntimeVersion =
-        call(calls, extensions, "Core_version", Vec::new(), at, VERSION_FAILED).await?;
-    let api = blake2_64(b"EthereumRuntimeRPCApi");
-    let found = version
-        .apis
-        .iter()
-        .find_map(|(id, version)| if *id == api { Some(*version) } else { None });
-    let Some(found) = found else {
-        return Err(RpcError::from(EthError::Internal("Ethereum runtime API is unavailable")));
-    };
-    Ok(found)
-}
 
 pub(crate) async fn transaction_count(
     calls: &RuntimeCalls,
@@ -74,25 +24,22 @@ pub(crate) async fn transaction_count(
     selector: &BlockNumberOrHash,
 ) -> Result<Option<U256>, RpcError> {
     let (at, complete) = selected(calls, extensions, selector).await?;
-    count_at(calls, extensions, &at, complete).await
+    count_at(calls, &at, complete)
 }
 
-pub(crate) async fn count_at(
+pub(crate) fn count_at(
     calls: &RuntimeCalls,
-    extensions: &Extensions,
     at: &H256,
     complete: Option<digest::Block>,
 ) -> Result<Option<U256>, RpcError> {
-    match complete {
-        Some(Either::Left(count)) => Ok(Some(count)),
-        Some(Either::Right(block)) => Ok(Some(count(&block))),
-        None => current(calls, extensions, &capture(calls, at, VERSION_FAILED)?)
-            .await
-            .map(|block| block.map(|block| block.as_ref().either(count, count))),
-    }
+    Ok(match complete {
+        Some(Either::Left(count)) => Some(count),
+        Some(Either::Right(block)) => Some(count(&block)),
+        None => stored::block(calls, at)?.map(|block| count(&block)),
+    })
 }
 
-fn count<T>(block: &ethereum::Block<T>) -> U256 {
+fn count(block: &BlockV3) -> U256 {
     U256::from(block.transactions.len())
 }
 
@@ -108,9 +55,12 @@ pub(crate) async fn raw_header(
     if matches!(selector, BlockNumberOrHash::Pending) {
         return Ok(None);
     }
-    Ok(included(calls, extensions, selector)
-        .await?
-        .map(|block| block.either(|block| encode(&block.header), |block| encode(&block.header))))
+    let (at, complete) = selected(calls, extensions, selector).await?;
+    let header = match complete {
+        Some(Either::Right(block)) => Some(block.header),
+        Some(Either::Left(_)) | None => stored::header(calls, &at)?,
+    };
+    Ok(header.as_ref().map(encode))
 }
 
 pub(crate) async fn raw(
@@ -121,9 +71,7 @@ pub(crate) async fn raw(
     if matches!(selector, BlockNumberOrHash::Pending) {
         return Ok(None);
     }
-    Ok(included(calls, extensions, selector)
-        .await?
-        .map(|block| block.as_ref().either(encode, encode)))
+    Ok(included(calls, extensions, selector).await?.as_ref().map(encode))
 }
 
 pub(crate) async fn raw_receipts(
@@ -141,21 +89,19 @@ pub(crate) async fn raw_receipts(
         };
         hash(calls, selector)?
     };
-    let at = capture(calls, &at, VERSION_FAILED)?;
-    Ok(super::receipt::read(calls, extensions, &at).await?.encoded())
+    let receipts = stored::receipts(calls, &at)?;
+    Ok(receipts.iter().map(|receipt| Bytes(Vec::from(receipt.encode()))).collect())
 }
 
 async fn included(
     calls: &RuntimeCalls,
     extensions: &Extensions,
     selector: &BlockNumberOrHash,
-) -> Result<Option<Either<BlockV0, BlockV3>>, RpcError> {
+) -> Result<Option<BlockV3>, RpcError> {
     let (at, complete) = selected(calls, extensions, selector).await?;
     match complete {
-        Some(Either::Right(block)) => Ok(Some(Either::Right(block))),
-        Some(Either::Left(_)) | None => {
-            current(calls, extensions, &capture(calls, &at, VERSION_FAILED)?).await
-        }
+        Some(Either::Right(block)) => Ok(Some(block)),
+        Some(Either::Left(_)) | None => stored::block(calls, &at),
     }
 }
 
@@ -232,41 +178,29 @@ pub(crate) async fn ethereum_hash(
     native: &H256,
 ) -> Result<H256, RpcError> {
     use shukuzo_core::block::ethereum::{Log, log};
-    {
-        let _guard = match extensions.get::<Connection>() {
-            Some(connection) => Some(connection.acquire().await?),
-            None => None,
+    let _guard = match extensions.get::<Connection>() {
+        Some(connection) => Some(connection.acquire().await?),
+        None => None,
+    };
+    subscription_read(extensions, || {
+        let Some(header) = calls.client.header(*native).map_err(|source| EthError::Read {
+            message: "Fetch native header failed",
+            source: Box::new(source),
+        })?
+        else {
+            return Err(RpcError::from(EthError::MissingHeader));
         };
-        let native = subscription_read(extensions, || {
-            let Some(header) = calls.client.header(*native).map_err(|source| EthError::Read {
-                message: "Fetch native header failed",
-                source: Box::new(source),
-            })?
-            else {
-                return Err(RpcError::from(EthError::MissingHeader));
-            };
-            Ok(header)
-        })
-        .await?;
-        match log(&native.digest).map_err(EthError::DecodeDigest)? {
-            Some(Log::Hashes { block, transactions: _ } | Log::Hash(block)) => return Ok(block),
-            Some(Log::Block(block)) => return Ok(block.header.hash()),
-            Some(Log::PreBlock(_)) | None => {}
+        match log(&header.digest).map_err(EthError::DecodeDigest)? {
+            Some(Log::Hashes { block, transactions: _ } | Log::Hash(block)) => Ok(block),
+            Some(Log::Block(block)) => Ok(block.header.hash()),
+            Some(Log::PreBlock(_)) | None => Ok(stored_header(calls, native)?.hash()),
         }
-    }
-    Ok(runtime_header(calls, extensions, native).await?.hash())
+    })
+    .await
 }
 
-async fn runtime_header(
-    calls: &RuntimeCalls,
-    extensions: &Extensions,
-    native: &H256,
-) -> Result<ethereum::Header, RpcError> {
-    let at = subscription_read(extensions, || capture(calls, native, VERSION_FAILED)).await?;
-    Ok(current(calls, extensions, &at)
-        .await?
-        .ok_or(EthError::Internal("Ethereum block is unavailable"))?
-        .either(|block| block.header, |block| block.header))
+fn stored_header(calls: &RuntimeCalls, native: &H256) -> Result<ethereum::Header, RpcError> {
+    Ok(stored::header(calls, native)?.ok_or(EthError::Internal("Ethereum block is unavailable"))?)
 }
 
 /// The Ethereum header for a newHead notification. As in a block response, times are in seconds.
@@ -275,12 +209,14 @@ pub(crate) async fn header(
     extensions: &Extensions,
     native: &H256,
 ) -> Result<serde_json::Value, RpcError> {
-    let digest = subscription_read(extensions, || digest_at(calls, native)).await?;
-    let header = match digest {
-        Some(Either::Right(block)) => block.header,
-        Some(Either::Left(_)) | None => runtime_header(calls, extensions, native).await?,
-    };
-    Ok(header_json(&header))
+    subscription_read(extensions, || {
+        let header = match digest_at(calls, native)? {
+            Some(Either::Right(block)) => block.header,
+            Some(Either::Left(_)) | None => stored_header(calls, native)?,
+        };
+        Ok(header_json(&header))
+    })
+    .await
 }
 
 fn header_json(header: &ethereum::Header) -> serde_json::Value {

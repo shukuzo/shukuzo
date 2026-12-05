@@ -165,6 +165,15 @@ impl Native {
             store: Arc::clone(&self.store),
         }
     }
+
+    /// A simulation over this node's calls and pool with the default request input budget.
+    pub(crate) fn simulation(&self) -> Arc<crate::rpc::eth::simulation::Simulation> {
+        crate::rpc::tests::simulation(
+            self.calls(),
+            Arc::clone(&self.pool),
+            crate::rpc::server::input().unwrap(),
+        )
+    }
 }
 
 pub(crate) fn native(listening: bool) -> Native {

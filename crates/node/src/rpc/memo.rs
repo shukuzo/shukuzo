@@ -742,16 +742,6 @@ mod tests {
         }
     }
 
-    impl Memo {
-        pub(crate) fn is_running(&self, block: &H256, method: &str) -> bool {
-            self.entries
-                .lock()
-                .running
-                .keys()
-                .any(|key| &key.block == block && key.method == method)
-        }
-    }
-
     #[tokio::test]
     async fn memo_publishes_the_worker_panic_to_every_waiter() {
         let memo = Arc::new(Memo::new(

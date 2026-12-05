@@ -1,7 +1,5 @@
 use crate::rpc::eth::EthError;
-use crate::rpc::eth::block::{
-    VERSION_FAILED, current, raw_header, raw_receipts, transaction_count,
-};
+use crate::rpc::eth::block::{raw_header, raw_receipts, transaction_count};
 use crate::rpc::eth::simulation::Simulation;
 use crate::rpc::eth::transaction::by_number;
 use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
@@ -86,12 +84,11 @@ pub(crate) fn module(
 fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterMethodError> {
     let _ = module.register_async_method(
         "eth_getBlockTransactionCountByHash",
-        async |params, calls, ext| {
+        async |params, calls, _| {
             let named =
                 parameters(&params, |seq| Ok(HashParams { hash: seq.next().map_err(Box::new)? }))?;
             let Some(native) = super::block::by_hash(&calls, &named.hash)? else { return Ok(None) };
-            super::block::count_at(&calls, &ext, &native, super::block::digest_at(&calls, &native)?)
-                .await
+            super::block::count_at(&calls, &native, super::block::digest_at(&calls, &native)?)
         },
     )?;
     let _ = module.register_async_method(
@@ -169,14 +166,11 @@ fn register_pending_blocks(module: &mut RpcModule<Simulation>) -> Result<(), Reg
 
 /// The reads of the chain's runtime configuration and of the best block's author.
 fn register_chain(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterMethodError> {
-    let _ = module.register_async_method("eth_coinbase", async |_, calls, ext| {
-        let at = capture(&calls, &calls.client.info().best_hash, VERSION_FAILED)?;
-        let block = current(&calls, &ext, &at).await?;
+    let _ = module.register_async_method("eth_coinbase", async |_, calls, _| {
+        let header = super::stored::header(&calls, &calls.client.info().best_hash)?;
         let message = "fetching author through override failed";
-        let Some(block) = block else { return Err(RpcError::from(EthError::Internal(message))) };
-        Ok::<H160, RpcError>(
-            block.either(|block| block.header.beneficiary, |block| block.header.beneficiary),
-        )
+        let Some(header) = header else { return Err(RpcError::from(EthError::Internal(message))) };
+        Ok::<H160, RpcError>(header.beneficiary)
     })?;
     let _ = module.register_async_method("eth_chainId", async |_, calls, ext| {
         let id: u64 = query(
@@ -419,11 +413,7 @@ fn decode<R: DecodeAll>(
 ) -> Result<R, RpcError> {
     let bytes = match answer {
         memo::Answer::Bytes(bytes) => bytes,
-        memo::Answer::Rendered(rendered) => bytes::Bytes::from(
-            serde_json::from_str::<Bytes>(rendered.get())
-                .map_err(|source| EthError::Render { message, source })?
-                .0,
-        ),
+        memo::Answer::Rendered(_) => unreachable!("Ethereum runtime APIs return SCALE bytes"),
     };
     decode_bytes(function, &bytes, message)
 }

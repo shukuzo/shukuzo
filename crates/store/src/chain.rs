@@ -385,11 +385,7 @@ fn genesis_header(storage: &mut Storage, code: &Code) -> (Header, crate::ethereu
             }
         }
     }
-    let mut overlay = sp_state_machine::OverlayedChanges::default();
-    let ethereum = crate::ethereum::Genesis::read(
-        code,
-        &mut sp_state_machine::Ext::new(&mut overlay, &backend, None),
-    );
+    let ethereum = crate::ethereum::Genesis::read(storage);
     (
         Header {
             number: 0,

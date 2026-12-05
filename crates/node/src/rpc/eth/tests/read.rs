@@ -2,7 +2,9 @@ use crate::rpc::eth::tests::{Native, invalid, native, raw_response, response, re
 use crate::rpc::state_metadata_module;
 use core::sync::atomic::Ordering;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
-use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
+use sc_client_api::backend::{
+    Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
+};
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, Finalizer as _, HeaderBackend as _};
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
@@ -79,20 +81,22 @@ pub(crate) fn import_storage(node: &Native, changes: StorageCollection) -> Heade
     import_storage_at(node, &parent, changes, Vec::new())
 }
 
-pub(crate) fn import_at(node: &Native, parent: &Header, code: Vec<u8>) -> Header {
-    import_state(node, parent, code, Vec::new())
-}
-
-pub(crate) fn import_state(
-    node: &Native,
-    parent: &Header,
+/// The changes of a block whose runtime is `code` and whose Ethereum pallet holds `values`.
+pub(crate) fn committing(
     code: Vec<u8>,
-    logs: Vec<sp_runtime::DigestItem>,
-) -> Header {
-    import_storage_at(node, parent, vec![(CODE.to_vec(), Some(code))], logs)
+    values: &[([u8; 32], Option<Vec<u8>>)],
+) -> StorageCollection {
+    let mut changes = vec![(CODE.to_vec(), Some(code))];
+    changes.extend(values.iter().map(|(key, value)| (key.to_vec(), value.clone())));
+    changes
 }
 
-fn import_storage_at(
+/// The value at `key` in the state of block `hash`, read through the state trie.
+pub(crate) fn stored(node: &Native, key: &[u8], hash: H256) -> Option<Vec<u8>> {
+    node.store.state_at(hash, TrieCacheContext::Untrusted).unwrap().storage(key).unwrap()
+}
+
+pub(crate) fn import_storage_at(
     node: &Native,
     parent: &Header,
     changes: StorageCollection,

@@ -1,8 +1,8 @@
-use super::{VERSION_FAILED, digest, header_json};
+use super::{digest, header_json};
 use crate::pool::Snapshot;
 use crate::rpc::eth::read::{capture, decode_bytes};
 use crate::rpc::eth::simulation::Simulation;
-use crate::rpc::eth::{EthError, fee, transaction};
+use crate::rpc::eth::{EthError, fee, stored, transaction};
 use crate::rpc::{RpcError, RuntimeCalls, call_at, memo};
 use either::Either;
 use ethereum::{BlockV3, TransactionV3};
@@ -38,21 +38,18 @@ pub(crate) async fn included(
     complete: Option<digest::Block>,
     detail: Transactions,
 ) -> Result<Option<Value>, RpcError> {
-    let at = capture(calls, native, VERSION_FAILED)?;
     let block = match complete {
         Some(Either::Right(block)) => block,
         Some(Either::Left(_)) | None => {
-            let Some(block) = super::current(calls, extensions, &at).await? else {
-                return Ok(None);
-            };
-            block.either(BlockV3::from, core::convert::identity)
+            let Some(block) = stored::block(calls, native)? else { return Ok(None) };
+            block
         }
     };
     let mut answer = fields(&block);
     let block_hash = block.header.hash();
     let prices = fee::at(calls, extensions, native).await?;
     let transactions = if matches!(detail, Transactions::Full) && !block.transactions.is_empty() {
-        let statuses = transaction::statuses(calls, extensions, &at).await?;
+        let statuses = stored::statuses(calls, native)?;
         if statuses.len() != block.transactions.len() {
             return Err(RpcError::from(EthError::Internal(
                 "Ethereum status count does not match the committed block",

@@ -1,14 +1,13 @@
 //! Canonical Finney fee samples from the selected native ancestry.
 use crate::rpc::answer::Response;
-use crate::rpc::eth::block::{VERSION_FAILED, current, optional};
+use crate::rpc::eth::block::{VERSION_FAILED, optional};
 use crate::rpc::eth::fee::{Prices, producing, quote, unavailable};
 use crate::rpc::eth::read::capture;
-use crate::rpc::eth::receipt::GasAccounting;
+use crate::rpc::eth::receipt::gas_used;
 use crate::rpc::eth::runtime::error;
 use crate::rpc::eth::wire::BlockNumberOrHash;
-use crate::rpc::eth::{EthError, receipt};
-use crate::rpc::{Captured, RpcError, RuntimeCalls, parameters};
-use either::Either;
+use crate::rpc::eth::{EthError, stored};
+use crate::rpc::{RpcError, RuntimeCalls, parameters};
 use ethereum::BlockV3;
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::ErrorObjectOwned;
@@ -145,9 +144,8 @@ async fn priority(calls: &RuntimeCalls, ext: &Extensions, native: &H256) -> Resu
         if !prices.charges_tip {
             return Ok(U256::zero());
         }
-        let state = capture(calls, &at, VERSION_FAILED)?;
-        let (block, accounting) = current_block(calls, ext, &state).await?;
-        let rewards = weights(calls, ext, &state, &block, accounting, &prices).await?;
+        let block = current_block(calls, &at)?;
+        let rewards = weights(calls, &at, &block, &prices)?;
         minimum = minimum.min(percentile(&rewards, PRIORITY_PERCENTILE));
         if minimum.is_zero() {
             return Ok(minimum);
@@ -201,18 +199,26 @@ async fn history(
     for index in (0..count).rev() {
         let header = header(calls, &at)?;
         let prices = producing(calls, ext, &header).await?;
-        let state = capture(calls, &at, VERSION_FAILED)?;
-        let (block, accounting) = current_block(calls, ext, &state).await?;
-        let gas = &block.header;
-        if gas.gas_limit.is_zero() || gas.gas_used > gas.gas_limit {
+        let block = if reward.is_some() && prices.charges_tip {
+            Some(current_block(calls, &at)?)
+        } else {
+            None
+        };
+        let (used, limit) = match &block {
+            Some(block) => (block.header.gas_used, block.header.gas_limit),
+            None => {
+                let stored = stored::header(calls, &at)?
+                    .ok_or(EthError::Internal("Ethereum block is unavailable"))?;
+                (stored.gas_used, stored.gas_limit)
+            }
+        };
+        if limit.is_zero() || used > limit {
             return Err(RpcError::from(EthError::Internal("invalid Ethereum block gas ratio")));
         }
         fees.push(prices.base);
-        ratios.push(float(&gas.gas_used) / float(&gas.gas_limit));
-        if let Some(reward) = &mut reward
-            && prices.charges_tip
-        {
-            let weights = weights(calls, ext, &state, &block, accounting, &prices).await?;
+        ratios.push(float(&used) / float(&limit));
+        if let (Some(reward), Some(block)) = (&mut reward, &block) {
+            let weights = weights(calls, &at, block, &prices)?;
             if !weights.is_empty() {
                 reward.weighted.push((index, weights));
             }
@@ -231,18 +237,8 @@ async fn history(
     })
 }
 
-async fn current_block(
-    calls: &RuntimeCalls,
-    ext: &Extensions,
-    at: &Captured,
-) -> Result<(BlockV3, GasAccounting), RpcError> {
-    let block = current(calls, ext, at)
-        .await?
-        .ok_or(EthError::Internal("Ethereum block is unavailable"))?;
-    Ok(match block {
-        Either::Left(block) => (BlockV3::from(block), GasAccounting::PerTransaction),
-        Either::Right(block) => (block, GasAccounting::Cumulative),
-    })
+fn current_block(calls: &RuntimeCalls, at: &H256) -> Result<BlockV3, RpcError> {
+    Ok(stored::block(calls, at)?.ok_or(EthError::Internal("Ethereum block is unavailable"))?)
 }
 
 #[derive(Clone)]
@@ -251,18 +247,16 @@ struct Reward {
     gas: U256,
 }
 
-async fn weights(
+fn weights(
     calls: &RuntimeCalls,
-    ext: &Extensions,
-    at: &Captured,
+    at: &H256,
     block: &BlockV3,
-    accounting: GasAccounting,
     prices: &Prices,
 ) -> Result<Vec<Reward>, RpcError> {
     if block.transactions.is_empty() {
         return Ok(Vec::new());
     }
-    let receipts = receipt::read(calls, ext, at).await?;
+    let receipts = stored::receipts(calls, at)?;
     if receipts.len() != block.transactions.len() {
         return Err(RpcError::from(EthError::Internal(
             "Ethereum fee receipts do not match the committed block",
@@ -271,7 +265,7 @@ async fn weights(
     let mut rewards = Vec::with_capacity(receipts.len());
     let mut prior = U256::zero();
     for (index, transaction) in block.transactions.iter().enumerate() {
-        let (gas, cumulative) = receipts.gas_used(index, &prior, accounting)?;
+        let (gas, cumulative) = gas_used(&receipts, index, &prior)?;
         prior = cumulative;
         if !gas.is_zero() {
             rewards

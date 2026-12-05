@@ -266,7 +266,7 @@
         "State::execution_code",
         "State::code"
       ],
-      "value": "Producing executable identity and metadata for historical stored block, receipt and status bytes. Calls at a post-state select that state code separately.",
+      "value": "Producing executable identity and metadata for a mined block's fee rule. Calls at a post-state select that state code separately.",
       "comment": "Ethereum runtime API versions change block and receipt representations. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/primitives/rpc/src/lib.rs#L233 and https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/runtime/src/lib.rs#L2219 read the original stored Ethereum products."
     },
     "Ethereum.CurrentBlock": {
@@ -278,15 +278,6 @@
       "value": "Original authenticated Ethereum block, transactions and header; a full-block header digest can also supply it. Hash-only digests cannot supply payload bytes.",
       "comment": "Ethereum finalization writes CurrentBlock with receipts and statuses after constructing their commitments. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/frame/ethereum/src/lib.rs#L492"
     },
-    "EthereumRuntimeRPCApi.current_block": {
-      "reads": [
-        "Backend::state_at",
-        "StateBackend::storage",
-        "State::code"
-      ],
-      "value": "Selected runtime's committed Ethereum block, interpreted under its declared Ethereum API version.",
-      "comment": "current_block returns BlockV0 before API version 2 and BlockV3 thereafter through version 6. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/primitives/rpc/src/lib.rs#L233; the runtime reads Ethereum.CurrentBlock at https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/runtime/src/lib.rs#L2223."
-    },
     "Ethereum.CurrentReceipts": {
       "reads": [
         "Backend::state_at",
@@ -295,15 +286,6 @@
       "value": "Original authenticated receipt envelopes and their ordered logs, bloom, gas and outcome fields.",
       "comment": "Ethereum finalization stores the receipts whose envelope encodings commit to the Ethereum header receipts_root. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/frame/ethereum/src/lib.rs#L493"
     },
-    "EthereumRuntimeRPCApi.current_receipts": {
-      "reads": [
-        "Backend::state_at",
-        "StateBackend::storage",
-        "State::code"
-      ],
-      "value": "Selected runtime's ordered receipt envelopes, interpreted under its declared Ethereum API version.",
-      "comment": "current_receipts returns ReceiptV0 before API version 4 and ReceiptV4 thereafter through version 6. The older root-to-status conversion does not establish its original committed encoding. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/primitives/rpc/src/lib.rs#L238 https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/storage/src/overrides/runtime_api.rs#L109"
-    },
     "Ethereum.CurrentTransactionStatuses": {
       "reads": [
         "Backend::state_at",
@@ -311,15 +293,6 @@
       ],
       "value": "Original authenticated Ethereum sender, recipient, creation address, transaction hash and Ethereum position. Read only when the requested fields need them.",
       "comment": "TransactionStatus supplies transaction identity, Ethereum position, sender, recipient and creation address. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/primitives/rpc/src/lib.rs#L38"
-    },
-    "EthereumRuntimeRPCApi.current_transaction_statuses": {
-      "reads": [
-        "Backend::state_at",
-        "StateBackend::storage",
-        "State::code"
-      ],
-      "value": "Selected runtime's ordered Ethereum transaction identities, positions, senders and creation addresses.",
-      "comment": "current_transaction_statuses returns TransactionStatus values, whose SCALE fields are transaction_hash, transaction_index, from, to, contract_address, logs and logs_bloom. No changed signature is declared through API version 6. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/primitives/rpc/src/lib.rs#L244 https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/primitives/rpc/src/lib.rs#L38"
     },
     "Execution fees": {
       "reads": [
@@ -464,14 +437,13 @@
         "Info",
         "Header",
         "State",
-        "Ethereum.CurrentBlock",
-        "EthereumRuntimeRPCApi.current_block"
+        "Ethereum.CurrentBlock"
       ],
       "service_facts": [
-        "Core_version and EthereumRuntimeRPCApi_current_block use the state_call memo at one native best hash."
+        "The beneficiary is read from the stored Ethereum.CurrentBlock header at the native best hash, without executing the runtime."
       ],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "No changed beneficiary meaning. Propagate unavailable source/decoding failures through native availability errors because a missing block cannot identify a beneficiary. An uncovered runtime API version returns -32001.",
+      "intended_differences": "No changed beneficiary meaning. Propagate unavailable source/decoding failures through native availability errors because a missing block cannot identify a beneficiary.",
       "comment": "author reads current_block(best_hash).header.beneficiary. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/client.rs#L71"
     },
     {
@@ -630,12 +602,11 @@
         "Info",
         "Header",
         "State",
-        "Ethereum.CurrentBlock",
-        "EthereumRuntimeRPCApi.current_block"
+        "Ethereum.CurrentBlock"
       ],
       "service_facts": [
         "Pending reads the count from the ready pool publication.",
-        "Header counts use connection admission; runtime execution uses the shared state_call memo."
+        "Header counts use connection admission; Ethereum values are read from pallet storage without executing the runtime."
       ],
       "below_window": "Below the window a retained complete transaction-hash vector or full block digest answers the count without receipts, statuses or state. If the digest has only a block hash and no kept block payload, return unavailable. Null requires conclusive absence.",
       "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. No unrelated receipt/status/fee read is required.",
@@ -844,15 +815,13 @@
         "Header",
         "State",
         "Ethereum.CurrentBlock",
-        "EthereumRuntimeRPCApi.current_block",
         "Ethereum.CurrentTransactionStatuses",
-        "EthereumRuntimeRPCApi.current_transaction_statuses",
         "Execution fees",
         "Block execution"
       ],
       "service_facts": [
         "Mined type-2 and type-4 transactions report the charged price. Legacy and type-1 transactions preserve signed bids.",
-        "Block reads use connection admission; runtime execution uses the shared state_call memo. Status identity and position must match the selected transaction."
+        "Block reads use connection admission; Ethereum values are read from pallet storage without executing the runtime. Status identity and position must match the selected transaction."
       ],
       "below_window": "Below the window answer only where retained sources supply the complete requested transaction fields and any required execution price. A locator hit with discarded payload returns historical-data-unavailable; a miss returns null only with complete relevant coverage.",
       "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D2. Mined type-2 gasPrice matches the receipt price actually charged. Stock uses the next block quote and a nominal tip, which can both differ from the charge. D3. Mined type-4 gasPrice matches the receipt price actually charged. Stock reports the fee cap. The charging rule has test coverage for type 4 and the sampled Finney history contains no mined type-4 vector. Missing quotes or runtime versions raise an availability error. An out-of-range Ethereum position returns null rather than an internal error; it is ordinary absence, not a server failure.",
@@ -1649,11 +1618,10 @@
         "Info",
         "Header",
         "State",
-        "Ethereum.CurrentBlock",
-        "EthereumRuntimeRPCApi.current_block"
+        "Ethereum.CurrentBlock"
       ],
       "service_facts": [
-        "Retained header reads use connection admission; runtime execution uses the shared state_call memo."
+        "Retained header reads use connection admission; Ethereum values are read from pallet storage without executing the runtime."
       ],
       "below_window": "A retained PostLog::Block can supply the raw header/block below the window without fee/status supplements. A PreLog::Block supplies transactions but not the committed header; that requires runtime output. A hash-only digest cannot. Missing source returns unavailable; null requires conclusive absence.",
       "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Preserve original encodings and committed roots; raw output adds no tracing or alternate Ethereum proof trie.",
@@ -1676,11 +1644,10 @@
         "Info",
         "Header",
         "State",
-        "Ethereum.CurrentBlock",
-        "EthereumRuntimeRPCApi.current_block"
+        "Ethereum.CurrentBlock"
       ],
       "service_facts": [
-        "Retained block reads use connection admission; runtime execution uses the shared state_call memo."
+        "Retained block reads use connection admission; Ethereum values are read from pallet storage without executing the runtime."
       ],
       "below_window": "A retained PostLog::Block can supply the raw header/block below the window without fee/status supplements. A PreLog::Block supplies transactions but not the committed header; that requires runtime output. A hash-only digest cannot. Missing source returns unavailable; null requires conclusive absence.",
       "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Preserve original encodings and committed roots; raw output adds no tracing or alternate Ethereum proof trie.",
@@ -1728,12 +1695,11 @@
         "Info",
         "Header",
         "State",
-        "Ethereum.CurrentReceipts",
-        "EthereumRuntimeRPCApi.current_receipts"
+        "Ethereum.CurrentReceipts"
       ],
       "service_facts": [
-        "Runtime API versions 1 through 3 supply v0 receipts, which the RPC converts to EIP-658 legacy receipts. Versions 4 through 6 supply typed receipts. Other versions return an availability error.",
-        "Block resolution uses connection admission; runtime execution uses the shared state_call memo."
+        "Receipts are the stored typed receipts, which every Finney block that holds them wrote with storage schema V3.",
+        "Block resolution uses connection admission; Ethereum values are read from pallet storage without executing the runtime."
       ],
       "below_window": "Below the window discarded receipts return unavailable; never [] merely because they were pruned or decoding failed. A known empty set is []; an unknown explicit block is an error.",
       "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Missing receipt sources and unknown explicit blocks error instead of becoming []; only authenticated empty receipts or pending (no included set) return an empty array. Encode the same legacy conversion and typed receipts as stock. No fee projection or replay is needed.",

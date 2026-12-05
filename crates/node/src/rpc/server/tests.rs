@@ -21,7 +21,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 #[derive(Clone)]
 pub(crate) struct SubscriptionProbe {
     pub connections: mpsc::Sender<SubscriptionAccounting>,
-    pub memo: Option<Arc<crate::rpc::tests::MemoGate>>,
 }
 
 pub(crate) struct SubscriptionAccounting {
@@ -39,9 +38,6 @@ pub(crate) fn observe_subscription(calls: &call::Calls) {
             answers: Arc::clone(&calls.answers),
         };
         drop(probe.connections.try_send(accounting));
-        if let Some(gate) = &probe.memo {
-            let _ = calls.extensions.borrow_mut().insert(Arc::clone(gate));
-        }
     }
 }
 

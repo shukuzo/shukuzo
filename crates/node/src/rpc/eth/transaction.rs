@@ -1,8 +1,7 @@
-use crate::rpc::eth::EthError;
-use crate::rpc::eth::block::{VERSION_FAILED, current, selected, version};
-use crate::rpc::eth::read::{call, capture};
+use crate::rpc::eth::block::selected;
 use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
-use crate::rpc::{Captured, RpcError, RuntimeCalls};
+use crate::rpc::eth::{EthError, stored};
+use crate::rpc::{RpcError, RuntimeCalls};
 use either::Either;
 use ethereum::{EnvelopedEncodable as _, Log, TransactionV3};
 use jsonrpsee::Extensions;
@@ -65,17 +64,11 @@ pub(crate) async fn at(
     index: usize,
     expected: Option<&H256>,
 ) -> Result<Option<Value>, RpcError> {
-    // reason: the block and its statuses come from one captured state, taken at the request's
-    // first runtime call; a block its digest holds needs none for an absent position.
-    let (block, captured) = match complete {
-        Some(Either::Right(block)) => (Some(Either::Right(block)), None),
-        Some(Either::Left(_)) | None => {
-            let at = capture(calls, block_hash, VERSION_FAILED)?;
-            (current(calls, extensions, &at).await?, Some(at))
-        }
+    let block = match complete {
+        Some(Either::Right(block)) => Some(block),
+        Some(Either::Left(_)) | None => stored::block(calls, block_hash)?,
     };
     let Some(block) = block else { return Ok(None) };
-    let block = block.either(ethereum::BlockV3::from, core::convert::identity);
     let transaction = block.transactions.get(index);
     let Some(transaction) = transaction else { return Ok(None) };
     let price = match transaction {
@@ -85,20 +78,7 @@ pub(crate) async fn at(
             super::fee::at(calls, extensions, block_hash).await?.charged(transaction)
         }
     };
-    let at = match captured {
-        Some(at) => at,
-        None => {
-            let at = capture(calls, block_hash, VERSION_FAILED)?;
-            match version(calls, extensions, &at).await? {
-                1..=6 => {}
-                version @ (0 | 7..=u32::MAX) => {
-                    return Err(RpcError::from(EthError::UnavailableStatuses { version }));
-                }
-            }
-            at
-        }
-    };
-    let statuses = statuses(calls, extensions, &at).await?;
+    let statuses = stored::statuses(calls, block_hash)?;
     let status = statuses
         .get(index)
         .ok_or(EthError::Internal("Ethereum transaction status is unavailable"))?;
@@ -109,23 +89,6 @@ pub(crate) async fn at(
         )));
     }
     Ok(Some(status.transaction(transaction, &block.header.hash(), &block.header.number, &price)))
-}
-
-pub(crate) async fn statuses(
-    calls: &RuntimeCalls,
-    extensions: &Extensions,
-    at: &Captured,
-) -> Result<Vec<Status>, RpcError> {
-    let statuses: Option<Vec<Status>> = call(
-        calls,
-        extensions,
-        "EthereumRuntimeRPCApi_current_transaction_statuses",
-        Vec::new(),
-        at,
-        "Fetch Ethereum transaction statuses failed",
-    )
-    .await?;
-    Ok(statuses.ok_or(EthError::Internal("Ethereum transaction statuses are unavailable"))?)
 }
 
 impl Status {
@@ -198,11 +161,7 @@ pub(crate) fn occurrence(
     Ok(Some((native, usize::try_from(index).expect("a runtime transaction position fits usize"))))
 }
 
-pub(crate) async fn raw(
-    calls: &RuntimeCalls,
-    ext: &Extensions,
-    hash: &H256,
-) -> Result<Option<sp_core::Bytes>, RpcError> {
+pub(crate) fn raw(calls: &RuntimeCalls, hash: &H256) -> Result<Option<sp_core::Bytes>, RpcError> {
     use shukuzo_core::block::ethereum::{Log, log};
     let Some((native, index)) = occurrence(calls, hash)? else { return Ok(None) };
     let header = calls
@@ -212,13 +171,8 @@ pub(crate) async fn raw(
         .ok_or(EthError::MissingHeader)?;
     let block = match log(&header.digest).map_err(EthError::DecodeDigest)? {
         Some(Log::PreBlock(block) | Log::Block(block)) => *block,
-        _ => {
-            let at = capture(calls, &native, VERSION_FAILED)?;
-            current(calls, ext, &at)
-                .await?
-                .ok_or(EthError::Internal("included Ethereum transaction payload is unavailable"))?
-                .either(ethereum::BlockV3::from, core::convert::identity)
-        }
+        _ => stored::block(calls, &native)?
+            .ok_or(EthError::Internal("included Ethereum transaction payload is unavailable"))?,
     };
     let payload = block
         .transactions

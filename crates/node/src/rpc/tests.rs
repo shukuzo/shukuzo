@@ -614,27 +614,6 @@ shukuzo_store::SeedableRandomState::fixed() ,
     });
 }
 
-/// Stops the current-block runtime read between its state capture and memo lookup.
-#[derive(Default)]
-pub(crate) struct MemoGate {
-    pub reached: tokio::sync::Notify,
-    pub resume: tokio::sync::Notify,
-}
-
-pub(crate) fn before_block_memo<'extensions>(
-    extensions: &'extensions jsonrpsee::Extensions,
-    method: &str,
-) -> Option<&'extensions tokio::sync::Notify> {
-    if method == "EthereumRuntimeRPCApi_current_block"
-        && let Some(gate) = extensions.get::<Arc<MemoGate>>()
-        && extensions.get::<crate::rpc::concurrency::Connection>().is_none()
-    {
-        gate.reached.notify_one();
-        return Some(&gate.resume);
-    }
-    None
-}
-
 pub(crate) fn clock() -> std::time::Instant {
     tokio::time::Instant::now().into_std()
 }

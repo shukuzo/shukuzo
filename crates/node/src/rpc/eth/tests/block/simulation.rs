@@ -12,6 +12,7 @@ use jsonrpsee::RpcModule;
 use parity_scale_codec::Encode as _;
 use sc_transaction_pool_api::{ChainEvent, MaintainedTransactionPool as _, TransactionPool as _};
 use serde_json::{Value, json};
+use shukuzo_core::block::ethereum::CURRENT_BLOCK;
 use shukuzo_core::memory::Budget;
 use shukuzo_test_support::runtime;
 use sp_blockchain::HeaderBackend as _;
@@ -57,12 +58,12 @@ fn call_on(slots: u8, input: Arc<Budget>) -> (RpcModule<()>, Native) {
     ));
     let code = runtime::checking(
         &exports(11, 4),
-        &[
-            ("EthereumRuntimeRPCApi_current_block", Vec::new(), Some(populated(11, 0)).encode()),
-            ("EthereumRuntimeRPCApi_call", expected.encode(), output.encode()),
-        ],
+        &[("EthereumRuntimeRPCApi_call", expected.encode(), output.encode())],
     );
-    let mut state = vec![(CODE.to_vec(), Some(code))];
+    let mut state = vec![
+        (CODE.to_vec(), Some(code)),
+        (CURRENT_BLOCK.to_vec(), Some(populated(11, 0).encode())),
+    ];
     for slot in 0..slots {
         state.push((slot_key(slot), Some(vec![slot; H256::len_bytes()])));
     }

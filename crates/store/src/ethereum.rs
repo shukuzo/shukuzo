@@ -11,8 +11,8 @@ use shukuzo_core::block::ethereum::{Log, log};
 use sp_core::H256;
 use sp_runtime::DigestItem;
 
-/// The Ethereum block at the immutable chain genesis. A missing export or malformed
-/// runtime answer leaves the genesis uncovered, even when its native header has no digest.
+/// The Ethereum block at the immutable chain genesis. A malformed stored block leaves the genesis
+/// uncovered, even when its native header has no digest.
 #[derive(Clone)]
 pub(crate) enum Genesis {
     Empty,
@@ -21,22 +21,12 @@ pub(crate) enum Genesis {
 }
 
 impl Genesis {
-    pub(crate) fn read(
-        code: &crate::runtime::Code,
-        ext: &mut dyn sp_externalities::Externalities,
-    ) -> Self {
-        let Some(version) = api_version(code) else { return Self::Empty };
-        let Ok(bytes) = code.call_with(
-            ext,
-            &crate::runtime::OFFCHAIN,
-            "EthereumRuntimeRPCApi_current_block",
-            &[],
-        ) else {
-            return Self::Unavailable;
-        };
-        match shukuzo_core::block::ethereum::identities(version, &bytes) {
-            Ok(None) => Self::Empty,
-            Ok(Some(identities)) => Self::Block(std::sync::Arc::new(identities)),
+    /// pallet-ethereum's `CurrentBlock` in the genesis state, as the runtime's current block reads it.
+    pub(crate) fn read(storage: &sp_storage::Storage) -> Self {
+        use shukuzo_core::block::ethereum::{CURRENT_BLOCK, identities};
+        let Some(bytes) = storage.top.get(CURRENT_BLOCK.as_slice()) else { return Self::Empty };
+        match identities(bytes) {
+            Ok(identities) => Self::Block(std::sync::Arc::new(identities)),
             Err(_) => Self::Unavailable,
         }
     }

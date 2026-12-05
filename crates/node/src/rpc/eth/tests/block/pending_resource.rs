@@ -29,7 +29,7 @@ const WALL: u64 = UNROUNDED - SLOT_MILLIS;
 #[tokio::test]
 async fn a_canceled_pending_block_waiter_does_not_own_the_replaced_publication() {
     let node = native(false);
-    let simulation = simulation(&node);
+    let simulation = node.simulation();
     let best = import_parent(&node, &simulation, 6_000).await;
     let old = Arc::downgrade(&simulation.pool.snapshot());
     let _permit_guard = simulation.serving.try_acquire().unwrap();
@@ -54,7 +54,7 @@ async fn a_canceled_pending_block_waiter_does_not_own_the_replaced_publication()
 #[tokio::test]
 async fn pending_requests_reuse_the_prefix_until_the_slot_ready_view_or_parent_changes() {
     let node = native(false);
-    let simulation = simulation(&node);
+    let simulation = node.simulation();
     let best = import_parent(&node, &simulation, 6_000).await;
     let within = pending_module(&simulation, || WALL);
     let later_in_slot = pending_module(&simulation, || 17_999);
@@ -87,7 +87,7 @@ async fn pending_requests_reuse_the_prefix_until_the_slot_ready_view_or_parent_c
 #[tokio::test]
 async fn pending_transaction_count_includes_ready_native_extrinsics() {
     let node = native(false);
-    let simulation = simulation(&node);
+    let simulation = node.simulation();
     let best = import_parent(&node, &simulation, 6_000).await;
     let rpc = pending_module(&simulation, || WALL);
     let transaction = shukuzo_test_support::generated::development::extrinsic(37);
@@ -109,21 +109,13 @@ async fn pending_transaction_count_includes_ready_native_extrinsics() {
 #[tokio::test]
 async fn pending_requests_keep_the_original_timestamp_when_slot_start_is_too_early() {
     let node = native(false);
-    let simulation = simulation(&node);
+    let simulation = node.simulation();
     let _ = import_parent(&node, &simulation, 15_500).await;
     let rpc = pending_module(&simulation, || WALL);
 
     assert_eq!(pending_balance(&rpc).await, "0x13");
     assert_eq!(pending_balance(&rpc).await, "0x13");
     assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
-}
-
-fn simulation(node: &Native) -> Arc<Simulation> {
-    crate::rpc::tests::simulation(
-        node.calls(),
-        Arc::clone(&node.pool),
-        crate::rpc::server::input().unwrap(),
-    )
 }
 
 fn pending_module(simulation: &Simulation, timestamp: fn() -> u64) -> RpcModule<()> {

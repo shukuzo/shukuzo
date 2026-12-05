@@ -294,10 +294,13 @@ async fn pending(
         }
     }
     let mut hashes = Vec::new();
-    for (native, admitted) in waiting.iter() {
+    // The filter maps each extrinsic alone, so one call per block keeps the arrival order.
+    for group in waiting.chunk_by(|(left, _), (right, _)| left == right) {
+        let Some((native, _)) = group.first() else { continue };
         let at = capture(calls, native, VERSION_FAILED)?;
-        let found = submit::filtered(calls, ext, &at, &[admitted.data().as_ref()]).await?;
-        for transaction in found {
+        let extrinsics: Vec<_> =
+            group.iter().map(|(_, admitted)| admitted.data().as_ref()).collect();
+        for transaction in submit::filtered(calls, ext, &at, &extrinsics).await? {
             push_hash(&mut hashes, &transaction.hash(), maximum)?;
         }
     }
@@ -356,7 +359,7 @@ async fn log_changes(
     let route =
         route::to(calls, previous.as_ref(), &upper, floor, logs::limit(ext).maximum(), clock)?;
     let next_floor = route.delivered(*delivered);
-    let mut output = logs::Output::started(clock);
+    let mut output = logs::Output::started(clock, filter);
     for (presence, heads) in
         [(LogInclusion::Removed, route.retracted), (LogInclusion::Included, route.enacted)]
     {
@@ -365,7 +368,7 @@ async fn log_changes(
                 continue;
             }
             if exact.is_none_or(|expected| expected == Some(head.hash)) {
-                output.append(calls, ext, filter, &head.hash, presence).await?;
+                let _ = output.append(calls, ext, filter, &head.hash, presence).await?;
             }
         }
     }

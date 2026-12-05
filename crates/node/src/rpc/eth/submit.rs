@@ -1,4 +1,4 @@
-use crate::rpc::eth::block::{VERSION_FAILED, version};
+use crate::rpc::eth::block::VERSION_FAILED;
 use crate::rpc::eth::read::{HashParams, call, capture};
 use crate::rpc::eth::wire::Bytes;
 use crate::rpc::eth::{EthError, transaction};
@@ -98,7 +98,7 @@ pub(crate) async fn filtered(
 ) -> Result<Vec<TransactionV3>, RpcError> {
     let method = "EthereumRuntimeRPCApi_extrinsic_filter";
     let message = "Runtime call failed";
-    match version(calls, extensions, at).await? {
+    match super::stored::api(at)? {
         1 => {
             let legacy: Vec<LegacyTransaction> =
                 call(calls, extensions, method, extrinsics.encode(), at, message).await?;

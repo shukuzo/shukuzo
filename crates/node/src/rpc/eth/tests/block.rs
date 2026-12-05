@@ -1,14 +1,15 @@
-use crate::rpc::eth::tests::read::{exports, import, plain};
-use crate::rpc::eth::tests::{native, response, result};
-use crate::rpc::state_metadata_module;
+use crate::rpc::eth::tests::read::{committing, exports, import_storage, plain, stored};
+use crate::rpc::eth::tests::{Native, native, response, result};
 use core::sync::atomic::Ordering;
 use ethereum::legacy::TransactionSignature;
-use ethereum::{BlockV0, BlockV3, LegacyTransaction, PartialHeader, TransactionAction};
+use ethereum::{BlockV3, LegacyTransaction, PartialHeader, TransactionAction};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::{Finalizer as _, HeaderBackend as _};
 use serde_json::{Value, json};
+use shukuzo_core::block::ethereum::CURRENT_BLOCK;
 use shukuzo_test_support::runtime;
 use sp_core::{H160, H256, U256};
+use sp_state_machine::StorageCollection;
 use std::sync::Arc;
 
 mod fees;
@@ -61,39 +62,31 @@ fn block(seed: u8) -> BlockV3 {
     )
 }
 
-fn code(seed: u8, version: u32, bytes: Vec<u8>) -> Vec<u8> {
-    runtime::checking(
-        &exports(seed, version),
-        &[
-            ("EthereumRuntimeRPCApi_current_block", Vec::new(), bytes),
-            ("EthereumRuntimeRPCApi_author", Vec::new(), H160::repeat_byte(0xFE).encode()),
-        ],
-    )
+/// A block whose Ethereum pallet holds `block`, under a runtime with an author of its own.
+fn code(seed: u8, block: Option<Vec<u8>>) -> StorageCollection {
+    let author = ("EthereumRuntimeRPCApi_author", Vec::new(), H160::repeat_byte(0xFE).encode());
+    committing(runtime::checking(&exports(seed, 6), &[author]), &[(CURRENT_BLOCK, block)])
 }
 
-fn beneficiary(bytes: &[u8]) -> Value {
-    let block = Option::<BlockV3>::decode_all(&mut &bytes[..]).unwrap().unwrap();
+fn beneficiary(node: &Native, hash: H256) -> Value {
+    let bytes = stored(node, &CURRENT_BLOCK, hash).unwrap();
+    let block = BlockV3::decode_all(&mut &bytes[..]).unwrap();
     json!(format!("0x{}", hex::encode(block.header.beneficiary.as_bytes())))
 }
 
 #[tokio::test]
 async fn coinbase_matches_the_committed_block_at_each_best_head() {
     let node = native(false);
-    let older = import(&node, code(1, 6, Some(block(1)).encode()));
-    let earlier =
-        beneficiary(&plain(&node, "EthereumRuntimeRPCApi_current_block", &[], older.hash()));
+    let older = import_storage(&node, code(1, Some(block(1).encode())));
+    let earlier = beneficiary(&node, older.hash());
     assert_eq!(result(&node.module, "eth_coinbase", json!([])).await, earlier);
-    let head = import(&node, code(2, 6, Some(block(2)).encode()));
+    let head = import_storage(&node, code(2, Some(block(2).encode())));
     node.client.finalize_block(older.hash(), None, true).unwrap();
     assert_eq!(node.client.info().finalized_hash, older.hash());
     assert_eq!(node.client.info().best_hash, head.hash());
-    let latest =
-        beneficiary(&plain(&node, "EthereumRuntimeRPCApi_current_block", &[], head.hash()));
+    let latest = beneficiary(&node, head.hash());
     assert_ne!(earlier, latest);
-    assert_eq!(
-        beneficiary(&plain(&node, "EthereumRuntimeRPCApi_current_block", &[], older.hash(),)),
-        earlier
-    );
+    assert_eq!(beneficiary(&node, older.hash()), earlier);
     let author =
         H160::decode_all(&mut &plain(&node, "EthereumRuntimeRPCApi_author", &[], head.hash())[..])
             .unwrap();
@@ -104,44 +97,15 @@ async fn coinbase_matches_the_committed_block_at_each_best_head() {
 }
 
 #[tokio::test]
-async fn coinbase_decodes_the_original_runtime_block_encoding() {
-    let node = native(false);
-    let current = block(3);
-    let original = BlockV0 {
-        header: current.header,
-        transactions: vec![transaction(7)],
-        ommers: current.ommers,
-    };
-    let head = import(&node, code(3, 1, Some(original).encode()));
-    let raw = plain(&node, "EthereumRuntimeRPCApi_current_block", &[], head.hash());
-    let original = Option::<BlockV0>::decode_all(&mut &raw[..]).unwrap().unwrap();
-    assert_eq!(original.transactions.len(), 1);
-    assert_eq!(
-        result(&node.module, "eth_coinbase", json!([])).await,
-        json!(format!("0x{}", hex::encode(original.header.beneficiary.as_bytes())))
-    );
-}
-
-#[tokio::test]
-async fn coinbase_refuses_an_uncovered_runtime_api_version() {
-    let node = native(false);
-    let _ = import(&node, code(7, 7, Some(block(7)).encode()));
-    let answer = response(&node.module, "eth_coinbase", json!([])).await;
-    assert_eq!(answer["error"]["code"], -32001, "{answer}");
-    assert!(answer.get("result").is_none());
-}
-
-#[tokio::test]
 async fn coinbase_refuses_missing_or_malformed_blocks_and_preserves_zero() {
     let node = native(false);
     let answer = response(&node.module, "eth_coinbase", json!([])).await;
     assert_eq!(answer["error"]["code"], -32603, "{answer}");
-    let valid = Some(block(0)).encode();
-    let mut trailing = valid.clone();
-    trailing.push(0);
-    for bytes in [None::<BlockV3>.encode(), vec![2], valid[..valid.len() - 1].to_vec(), trailing] {
-        let missing = bytes == None::<BlockV3>.encode();
-        let _ = import(&node, code(0, 6, bytes));
+    let valid = block(0).encode();
+    let header = block(0).header.encode();
+    for bytes in [None, Some(vec![2]), Some(header[..header.len() - 1].to_vec())] {
+        let missing = bytes.is_none();
+        let _ = import_storage(&node, code(0, bytes));
         let answer = response(&node.module, "eth_coinbase", json!([])).await;
         assert_eq!(answer["error"]["code"], -32603, "{answer}");
         assert!(answer.get("result").is_none());
@@ -152,7 +116,7 @@ async fn coinbase_refuses_missing_or_malformed_blocks_and_preserves_zero() {
             );
         }
     }
-    let _ = import(&node, code(0, 6, valid));
+    let _ = import_storage(&node, code(0, Some(valid)));
     assert_eq!(
         result(&node.module, "eth_coinbase", json!([])).await,
         json!(format!("0x{}", hex::encode(H160::zero().as_bytes())))
@@ -160,31 +124,22 @@ async fn coinbase_refuses_missing_or_malformed_blocks_and_preserves_zero() {
 }
 
 #[tokio::test]
-async fn coinbase_shares_its_runtime_answers_with_state_call() {
-    let mut node = native(false);
-    let head = import(&node, code(1, 6, Some(block(1)).encode()));
-    let calls = node.calls();
-    node.module.merge(state_metadata_module(calls).unwrap()).unwrap();
-    for api in ["Core_version", "EthereumRuntimeRPCApi_current_block"] {
-        let raw = plain(&node, api, &[], head.hash());
-        assert_eq!(
-            result(&node.module, "state_call", json!([api, "0x", head.hash()])).await,
-            json!(format!("0x{}", hex::encode(raw)))
-        );
-    }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
-    let raw = plain(&node, "EthereumRuntimeRPCApi_current_block", &[], head.hash());
-    assert_eq!(result(&node.module, "eth_coinbase", json!([])).await, beneficiary(&raw));
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
+async fn coinbase_reads_the_stored_block_without_executing_the_runtime() {
+    let node = native(false);
+    let head = import_storage(&node, code(1, Some(block(1).encode())));
+    let author = plain(&node, "EthereumRuntimeRPCApi_author", &[], head.hash());
+    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    let answer = result(&node.module, "eth_coinbase", json!([])).await;
+    assert_eq!(answer, beneficiary(&node, head.hash()));
+    assert_ne!(answer, json!(format!("0x{}", hex::encode(&author))));
+    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
 async fn coinbase_answers_uncached_with_one_serving_permit() {
     let node = native(false);
-    let head = import(&node, code(1, 6, Some(block(1)).encode()));
-    let expected =
-        beneficiary(&plain(&node, "EthereumRuntimeRPCApi_current_block", &[], head.hash()));
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    let head = import_storage(&node, code(1, Some(block(1).encode())));
+    let expected = beneficiary(&node, head.hash());
     let configuration = crate::rpc::server::tests::configuration();
     let handle = tokio::runtime::Handle::current();
     let (server, methods) = crate::rpc::server::start(
@@ -218,7 +173,7 @@ async fn coinbase_answers_uncached_with_one_serving_permit() {
     assert_eq!(answer.status(), http::StatusCode::OK);
     let answer: Value = serde_json::from_slice(answer.body()).unwrap();
     assert_eq!(answer["result"], expected, "{answer}");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
+    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
     assert_eq!(node.pool.available_permits(), 1);
     drop((server, methods));
 }
@@ -230,12 +185,9 @@ async fn empty_fee_history_preserves_full_width_parent_and_next_quotes() {
     let price = (U256::one() << 127) + U256::from(17);
     let code = runtime::checking(
         &exports(4, 6),
-        &[
-            ("EthereumRuntimeRPCApi_current_block", Vec::new(), Some(&block).encode()),
-            ("EthereumRuntimeRPCApi_gas_price", Vec::new(), price.encode()),
-        ],
+        &[("EthereumRuntimeRPCApi_gas_price", Vec::new(), price.encode())],
     );
-    let _ = import(&node, code);
+    let _ = import_storage(&node, committing(code, &[(CURRENT_BLOCK, Some(block.encode()))]));
     let head = number::append(&node, Vec::new());
     let fees =
         result(&node.module, "eth_feeHistory", json!([0, "latest", [0.0, 59.5, 100.0]])).await;

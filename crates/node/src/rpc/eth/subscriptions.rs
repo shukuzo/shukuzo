@@ -231,7 +231,7 @@ impl Subscriptions {
                     .get::<Arc<Subscription>>()
                     .expect("acceptance installs the subscription admission");
                 subscription.start_update();
-                Some((filter, logs::Output::started(self.clock)))
+                Some((filter, logs::Output::started(self.clock, filter)))
             }
             None => None,
         };
@@ -279,7 +279,7 @@ impl Subscriptions {
                 {
                     continue;
                 }
-                rows.append(&self.calls, ext, log_filter, &head.hash, presence).await?;
+                let _ = rows.append(&self.calls, ext, log_filter, &head.hash, presence).await?;
             }
         }
         rows.check(ext)?;

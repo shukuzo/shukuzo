@@ -132,6 +132,36 @@ impl<'calls> Execution<'calls> {
             .transpose()
     }
 
+    /// `key`'s value as the request's runtime calls read it: the overlay's write, else the state's.
+    pub(crate) fn storage(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, RpcError> {
+        match self.changes.storage(key) {
+            Some(value) => Ok(value.map(Vec::from)),
+            None => self.captured.state.storage(key).map_err(error),
+        }
+    }
+
+    /// Whether the selected module exports `method`, read from the compiled module.
+    pub(crate) fn exports(&mut self, method: &str) -> Result<bool, RpcError> {
+        let code = self.selection.code();
+        let runtime = RuntimeCode {
+            code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(code.blob())),
+            hash: Vec::from(code.hash()),
+            heap_pages: self.heap_pages,
+        };
+        let state = self.captured.state.as_trie_backend();
+        self.calls
+            .store
+            .chain()
+            .executor()
+            .exports(
+                &mut Ext::new(&mut self.changes, state, None),
+                &runtime,
+                method,
+                self.selection.context(),
+            )
+            .map_err(error)
+    }
+
     /// An estimate probes several gas limits, each from the same unmodified initial state.
     pub(crate) fn discard<T>(
         &mut self,

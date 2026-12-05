@@ -23,6 +23,7 @@ mod read;
 mod receipt;
 pub(crate) mod runtime;
 pub(crate) mod simulation;
+mod stored;
 pub(crate) mod submit;
 pub(crate) mod subscriptions;
 mod transaction;
@@ -55,6 +56,12 @@ pub(crate) enum EthError {
     },
     /// The block an Ethereum read selects has no header.
     MissingHeader,
+    /// A stored Ethereum value does not decode.
+    Stored {
+        /// Frontier's message of the read.
+        message: &'static str,
+        source: parity_scale_codec::Error,
+    },
     /// The request's Ethereum overrides exceed the RPC input allowance.
     OverrideMemory(shukuzo_core::memory::MemoryError),
     /// An Ethereum read selected pending state that cannot be prepared.
@@ -65,19 +72,8 @@ pub(crate) enum EthError {
         message: &'static str,
         source: Box<sp_blockchain::Error>,
     },
-    /// A rendered Ethereum runtime result is not JSON bytes.
-    Render {
-        /// Frontier's message of the read.
-        message: &'static str,
-        source: serde_json::Error,
-    },
     /// The block's Ethereum runtime API has the unsupported `version`.
     UnavailableApi { version: u32 },
-    /// The block's Ethereum receipts are of runtime API `version`, whose encoding is not kept.
-    UnavailableReceipts { version: u32 },
-    /// The block's Ethereum transaction statuses are of runtime API `version`, which the node
-    /// does not decode.
-    UnavailableStatuses { version: u32 },
     /// No block of the native chain has the Ethereum read's `id`.
     UnknownBlock { id: sp_runtime::generic::BlockId<Block> },
     /// The producing state's fee source could not be read.
@@ -110,16 +106,10 @@ impl From<EthError> for ErrorObjectOwned {
                 unavailable("pending state is unavailable; select latest or finalized")
             }
             EthError::Read { message, source } => internal(message, &source),
-            EthError::Render { message, source } => internal(message, &source),
+            EthError::Stored { message, source } => internal(message, &source),
             EthError::UnavailableApi { version } => {
                 unavailable(format!("Ethereum runtime API version {version} is unavailable"))
             }
-            EthError::UnavailableReceipts { version } => unavailable(format!(
-                "Original Ethereum receipt encoding for runtime API version {version} is unavailable"
-            )),
-            EthError::UnavailableStatuses { version } => unavailable(format!(
-                "Ethereum transaction status encoding for runtime API version {version} is unavailable"
-            )),
             EthError::UnknownBlock { id } => {
                 Self::owned(-32603, format!("Expect block number from id: {id}"), None::<()>)
             }
@@ -139,6 +129,9 @@ fn internal(message: &str, source: &dyn core::fmt::Display) -> ErrorObjectOwned 
 fn unavailable(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(-32001, message, None::<()>)
 }
+
+/// The Ethereum runtime API's identifier, `blake2_64(b"EthereumRuntimeRPCApi")`.
+const API: [u8; 8] = [0x58, 0x22, 0x11, 0xf6, 0x5b, 0xb1, 0x4b, 0x89];
 
 /// Number of hashes in the work package that `eth_getWork` answers.
 const WORK_PACKAGE_LEN: usize = 3;

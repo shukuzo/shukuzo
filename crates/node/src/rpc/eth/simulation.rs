@@ -11,13 +11,14 @@ use evm_core::{ExitError, ExitReason};
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::{Extensions, RpcModule};
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Decode as _, Encode as _};
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use shukuzo_core::block::ethereum::CURRENT_BLOCK;
 use shukuzo_core::memory::Budget;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, U256};
-use sp_state_machine::OverlayedChanges;
+use sp_state_machine::{Backend as _, OverlayedChanges};
 use std::sync::Arc;
 
 mod abi;
@@ -77,7 +78,7 @@ impl Simulation {
                 .with_state(&ext, named.number_or_hash.as_ref(), move |state| {
                     let invocation =
                         Invocation { request: &named.request, version: version(state)?, fees };
-                    let limit = block_gas_limit(state, invocation.version)?;
+                    let limit = gas_limit(state.storage(&CURRENT_BLOCK)?)?;
                     let (high, _) = gas_allowances(state, &named.request, &limit)?;
                     if is_pending && invocation.version >= ACCESS_LIST && named.request.to.is_some()
                     {
@@ -210,17 +211,13 @@ fn version(state: &Execution<'_>) -> Result<u32, RpcError> {
     Ok(version)
 }
 
-fn block_gas_limit(state: &mut Execution<'_>, version: u32) -> Result<U256, RpcError> {
-    let method = "EthereumRuntimeRPCApi_current_block";
-    let limit = if version == 1 {
-        state.execute::<Option<ethereum::BlockV0>>(method, &[])?.map(|block| block.header.gas_limit)
-    } else {
-        state.execute::<Option<ethereum::BlockV3>>(method, &[])?.map(|block| block.header.gas_limit)
-    };
-    let Some(limit) = limit else {
+/// The gas limit of the stored Ethereum `block`'s leading header, as the runtime's current block
+/// answers it.
+fn gas_limit(block: Option<Vec<u8>>) -> Result<U256, RpcError> {
+    let Some(block) = block else {
         return Err(error("block unavailable, cannot query gas limit"));
     };
-    Ok(limit)
+    Ok(ethereum::Header::decode(&mut block.as_slice()).map_err(error)?.gas_limit)
 }
 
 /// The initial allowance and the block maximum, both bounded by any requested gas.
@@ -241,9 +238,7 @@ fn gas_allowances(
         }
         return Ok((gas, gas));
     }
-    let supported = state
-        .if_present::<()>("EthereumRuntimeRPCApi_gas_limit_multiplier_support", &[])?
-        .is_some();
+    let supported = state.exports("EthereumRuntimeRPCApi_gas_limit_multiplier_support")?;
     let allowance = if supported { maximum } else { *limit };
     Ok((allowance, maximum))
 }
@@ -251,10 +246,7 @@ fn gas_allowances(
 fn estimate(state: &mut Execution<'_>, request: &TransactionRequest) -> Result<U256, RpcError> {
     const MAX_REFINEMENTS: usize = 6;
     let version = version(state)?;
-    let changes = core::mem::take(state.changes());
-    let limit = block_gas_limit(state, version);
-    *state.changes() = changes;
-    let limit = limit?;
+    let limit = gas_limit(state.captured().state.storage(&CURRENT_BLOCK).map_err(error)?)?;
     let (mut high, maximum) = gas_allowances(state, request, &limit)?;
     let fees = Fees::new(request)?;
     let cap = fees.cap();

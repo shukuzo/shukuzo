@@ -965,9 +965,6 @@ impl RuntimeCalls {
         input: sp_core::Bytes,
         captured: &Captured,
     ) -> Result<memo::Answer, memo::Failure> {
-        if let Some(resume) = before_block_memo(ext, &method) {
-            resume.notified().await;
-        }
         let output = match ext.get::<Arc<concurrency::Subscription>>() {
             Some(subscription) => Some(memo::Output::Subscription(subscription)),
             None => ext.get::<answer::Response>().map(memo::Output::Scale),
@@ -1164,20 +1161,6 @@ fn call_at(
     .set_parent_hash(*block)
     .execute()
     .map_err(|error| Box::new(sp_blockchain::Error::from(error)))
-}
-
-/// Gives a test control at the boundary between state capture and a shared block lookup.
-fn before_block_memo<'extensions>(
-    extensions: &'extensions Extensions,
-    method: &str,
-) -> Option<&'extensions tokio::sync::Notify> {
-    cfg_select! {
-        test => tests::before_block_memo(extensions, method),
-        _ => {
-            let _ = (extensions, method);
-            None
-        }
-    }
 }
 
 /// The SDK's metadata, runtime-version and runtime-call parameters and errors.

@@ -1,0 +1,94 @@
+//! pallet-ethereum's values in the state after a native block, read as Frontier's storage
+//! override reads them: the stored bytes, decoded once with storage schema V3's types, which every
+//! Finney block that holds them was written with.
+use crate::rpc::eth::EthError;
+use crate::rpc::eth::block::VERSION_FAILED;
+use crate::rpc::eth::read::capture;
+use crate::rpc::eth::transaction::Status;
+use crate::rpc::{Captured, RpcError, RuntimeCalls};
+use ethereum::{BlockV3, ReceiptV4};
+use parity_scale_codec::{Decode as _, DecodeAll};
+use shukuzo_core::block::ethereum::{CURRENT_BLOCK, CURRENT_RECEIPTS, CURRENT_STATUSES};
+use sp_core::H256;
+use sp_core::traits::CallContext;
+use std::sync::Arc;
+
+/// The committed Ethereum block, or none where the block's runtime has the Ethereum API but no
+/// block was stored.
+pub(crate) fn block(calls: &RuntimeCalls, native: &H256) -> Result<Option<BlockV3>, RpcError> {
+    stored(calls, native, &CURRENT_BLOCK, "Fetch Ethereum block failed")
+}
+
+/// The committed Ethereum header, the leading field of the stored block.
+pub(crate) fn header(
+    calls: &RuntimeCalls,
+    native: &H256,
+) -> Result<Option<ethereum::Header>, RpcError> {
+    const MESSAGE: &str = "Fetch Ethereum block failed";
+    let Some(bytes) = value(calls, native, &CURRENT_BLOCK)? else {
+        absent(calls, native)?;
+        return Ok(None);
+    };
+    let header = ethereum::Header::decode(&mut bytes.as_slice())
+        .map_err(|source| EthError::Stored { message: MESSAGE, source })?;
+    Ok(Some(header))
+}
+
+/// The receipts of the committed block's transactions, in block order.
+pub(crate) fn receipts(calls: &RuntimeCalls, native: &H256) -> Result<Vec<ReceiptV4>, RpcError> {
+    let receipts = stored(calls, native, &CURRENT_RECEIPTS, "Fetch Ethereum receipts failed")?;
+    Ok(receipts.ok_or(EthError::Internal("Ethereum receipts are unavailable"))?)
+}
+
+/// The statuses of the committed block's transactions, in block order.
+pub(crate) fn statuses(calls: &RuntimeCalls, native: &H256) -> Result<Vec<Status>, RpcError> {
+    const MESSAGE: &str = "Fetch Ethereum transaction statuses failed";
+    let statuses = stored(calls, native, &CURRENT_STATUSES, MESSAGE)?;
+    Ok(statuses.ok_or(EthError::Internal("Ethereum transaction statuses are unavailable"))?)
+}
+
+fn stored<T: DecodeAll>(
+    calls: &RuntimeCalls,
+    native: &H256,
+    key: &[u8],
+    message: &'static str,
+) -> Result<Option<T>, RpcError> {
+    let Some(bytes) = value(calls, native, key)? else {
+        absent(calls, native)?;
+        return Ok(None);
+    };
+    let decoded = T::decode_all(&mut bytes.as_slice())
+        .map_err(|source| EthError::Stored { message, source })?;
+    Ok(Some(decoded))
+}
+
+/// The stored value, as `state_getStorage` reads it at the block.
+pub(crate) fn value(
+    calls: &RuntimeCalls,
+    native: &H256,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, RpcError> {
+    calls.store.value(native, key).map_err(|source| {
+        RpcError::from(EthError::Call {
+            message: VERSION_FAILED,
+            source: Arc::new(sp_blockchain::Error::from(source)),
+        })
+    })
+}
+
+/// A block without a stored Ethereum value answers none only where its runtime has the
+/// Ethereum API, as the runtime's own read of the value does.
+fn absent(calls: &RuntimeCalls, native: &H256) -> Result<(), RpcError> {
+    api(&capture(calls, native, VERSION_FAILED)?).map(drop)
+}
+
+/// The Ethereum API version of the runtime that answers calls on `at`.
+pub(crate) fn api(at: &Captured) -> Result<u32, RpcError> {
+    let selection =
+        at.state.execution_code(CallContext::Offchain).map_err(|source| EthError::Call {
+            message: VERSION_FAILED,
+            source: Arc::new(sp_blockchain::Error::from(source)),
+        })?;
+    let version = selection.code().version().api_version(&super::API);
+    Ok(version.ok_or(EthError::Internal("Ethereum runtime API is unavailable"))?)
+}
