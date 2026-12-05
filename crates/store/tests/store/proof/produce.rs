@@ -320,8 +320,7 @@ fn closed() -> Closed {
             panic!("interval")
         };
         assert_matches!(files.as_slice(), [_, ..]);
-        assert_eq!(merkle.first().unwrap().0, 4087);
-        assert_eq!(merkle.last().unwrap().0, block);
+        assert_eq!(merkle.blocks(), Some(4087..=block));
         let Either::Right(proven) = decode(&proof, store.chain()) else { panic!("interval") };
         assert_eq!(proven.blocks().len(), (block - 4087 + 1) as usize);
         for (_, finalized) in proven.blocks() {
@@ -425,8 +424,9 @@ fn proofs_offline_verified() {
     };
     let empty = shukuzo_core::merkle::MerkleValues::new(vec![]).unwrap();
     let actual = empty.root();
-    let block = merkle[1].0;
-    merkle[1].1 = empty.encode(block);
+    let block = merkle.first + 1;
+    let first = shukuzo_core::merkle::MerkleValues::decode(&merkle.values).unwrap();
+    merkle.changes[0] = first.changes(&empty).unwrap().encode();
     let expected =
         tampered.finality.iter().find(|(header, _)| header.number == block).unwrap().0.state_root;
     let Err(error) = tampered.verify(&local, &budget) else {

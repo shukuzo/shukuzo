@@ -35,11 +35,6 @@ pub const EMPTY_TRIE_ROOT: H256 = H256([
 /// Reasons merkle values or trie nodes are refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MerkleError {
-    /// A row's block differs from the block the rows were decoded for.
-    BlockMismatch {
-        /// The row's block.
-        found: u32,
-    },
     /// A trie node does not decode.
     Decode(sp_trie::Error<H256>),
     /// A descendant depth exceeds the nibbles of its prefix.
@@ -78,8 +73,7 @@ impl MerkleError {
     /// The class a caller acts on.
     pub const fn kind(&self) -> ErrorKind {
         match self {
-            Self::BlockMismatch { found: _ }
-            | Self::Decode(_)
+            Self::Decode(_)
             | Self::DepthTooLarge
             | Self::DuplicateKey
             | Self::HashLengthMismatch { found: _ }
@@ -117,7 +111,6 @@ impl From<ScaleError> for MerkleError {
 impl fmt::Display for MerkleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BlockMismatch { found } => write!(f, "merkle value row has block {found}"),
             Self::Decode(_) => f.write_str("trie node does not decode"),
             Self::DepthTooLarge => f.write_str("descendant depth exceeds its prefix"),
             Self::DuplicateKey => f.write_str("merkle value key repeats"),
@@ -143,8 +136,7 @@ impl error::Error for MerkleError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::InvalidRows(source) => Some(source),
-            Self::BlockMismatch { found: _ }
-            | Self::Decode(_)
+            Self::Decode(_)
             | Self::DepthTooLarge
             | Self::DuplicateKey
             | Self::HashLengthMismatch { found: _ }
@@ -664,12 +656,11 @@ pub struct RawRow {
     pub value: StorageBytes<Vec<u8>>,
 }
 
-/// A row as `MerkleValues::encode` writes it: the row with its block between the entry and the
-/// flag. It decodes field by field, as the tuple it replaced did, because a derived `Decode`
-/// prefixes every codec error with the name of the field that failed.
+/// A row as `MerkleValues::encode` writes it. It decodes field by field, as the tuple it replaced
+/// did, because a derived `Decode` prefixes every codec error with the name of the field that
+/// failed.
 struct Stored {
     entry: Key<Box<[u8]>>,
-    block: u32,
     hashed: bool,
     value: Vec<u8>,
 }
@@ -678,7 +669,6 @@ impl Decode for Stored {
     fn decode<I: Input>(input: &mut I) -> Result<Self, parity_scale_codec::Error> {
         Ok(Self {
             entry: Key::decode(input)?,
-            block: u32::decode(input)?,
             hashed: bool::decode(input)?,
             value: Vec::decode(input)?,
         })
@@ -887,8 +877,8 @@ impl MerkleValues {
         substitution.root.root.expect("trie_visit emitted its root")
     }
 
-    /// The SCALE rows of these values, each tagged with `block`.
-    pub fn encode(&self, block: u32) -> Vec<u8> {
+    /// The SCALE rows of these values.
+    pub fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         // reason: SCALE sequence lengths must fit u32, as the codec's slice encoder requires.
         let length = u32::try_from(self.elements.len()).expect("an element count fits in u32");
@@ -906,22 +896,64 @@ impl MerkleValues {
                 Element::ChildRoots { node: _ } => 2_u8.encode_to(&mut bytes),
             }
             let StorageBytes { hashed, bytes: value } = element.value();
-            (block, hashed, value).encode_to(&mut bytes);
+            (hashed, value).encode_to(&mut bytes);
         }
         bytes
     }
 
-    /// Verifies and decodes rows that `encode` wrote for `block`.
-    pub fn decode(block: u32, bytes: &[u8]) -> Result<Self, MerkleError> {
+    /// Verifies and decodes rows that `encode` wrote.
+    pub fn decode(bytes: &[u8]) -> Result<Self, MerkleError> {
         let rows: Vec<Stored> = crate::scale::decode_all(bytes)?;
         let mut values = Vec::with_capacity(rows.len());
-        for Stored { entry, block: found, hashed, value } in rows {
-            if found != block {
-                return Err(MerkleError::BlockMismatch { found });
-            }
+        for Stored { entry, hashed, value } in rows {
             values.push(Element::decoded(entry, StorageBytes { hashed, bytes: value })?);
         }
         Self::from_elements(values)
+    }
+
+    /// The changes that take these values to `next`, in key order, each changed node at its
+    /// key's own depth: the rows `apply` takes with `|key, _| key.len() * 2` to derive `next`.
+    #[expect(clippy::type_complexity, reason = "the changes have the shape `apply` takes")]
+    pub fn changes(
+        &self,
+        next: &Self,
+    ) -> Result<Vec<(Key<Box<[u8]>>, Option<StorageBytes<Vec<u8>>>)>, MerkleError> {
+        let mut changes = Vec::new();
+        let mut before = self.elements.iter().enumerate().peekable();
+        let mut after = next.elements.iter().enumerate().peekable();
+        loop {
+            let order = match (before.peek(), after.peek()) {
+                (None, None) => return Ok(changes),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some((_, old)), Some((_, new))) => old.key().cmp(new.key()),
+            };
+            if order.is_lt() {
+                let (_, old) = before.next().expect("the peeked element is next");
+                changes.push((Entry::of(old.key()).into_owned(), None));
+                continue;
+            }
+            let (index, new) = after.next().expect("the peeked element is next");
+            let depth = next.depth(index);
+            if order.is_eq() {
+                let (old_index, old) = before.next().expect("the peeked element is next");
+                if old.value() == new.value() && self.depth(old_index) == depth {
+                    continue;
+                }
+            }
+            let value = match new {
+                Element::Prefix { node, id: _ } | Element::ChildRoots { node } => {
+                    let key = new.key();
+                    let (standalone, _) =
+                        closest_descendant(key, depth, key.len() * 2, node.data())?;
+                    StorageBytes::inline(standalone)
+                }
+                Element::Short { hashed, value, key: _ } => {
+                    StorageBytes { hashed: *hashed, bytes: Vec::from(&value[..]) }
+                }
+            };
+            changes.push((Entry::of(new.key()).into_owned(), Some(value)));
+        }
     }
 
     /// The elements in key order.

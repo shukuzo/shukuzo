@@ -40,7 +40,7 @@ fn snapshot(store: &Store) -> Vec<Vec<u8>> {
         children.push((next.clone(), state.child_storage(&child, &next).unwrap().unwrap()));
         key = next;
     }
-    vec![main.encode(), children.encode(), state.merkle().unwrap().encode(0), store.head().encode()]
+    vec![main.encode(), children.encode(), state.merkle().unwrap().encode(), store.head().encode()]
 }
 
 fn attempt(

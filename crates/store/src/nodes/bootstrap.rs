@@ -262,7 +262,7 @@ mod tests {
             transaction.open_table(branches::BRANCHES).unwrap().retain(|_, _| false).unwrap();
             let actual = bootstrap::write(&transaction, &flat).unwrap();
             assert_eq!(actual.root(), expected.root(), "layout {layout}");
-            assert_eq!(actual.encode(1), expected.encode(1), "layout {layout}");
+            assert_eq!(actual.encode(), expected.encode(), "layout {layout}");
             for index in 0..actual.elements().len() {
                 assert_eq!(actual.depth(index), expected.depth(index));
             }

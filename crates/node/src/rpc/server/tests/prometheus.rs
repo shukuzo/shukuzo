@@ -131,6 +131,7 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
         chain.to_str().unwrap(),
         "--base-path",
         directory.path().to_str().unwrap(),
+        "--listen-addr=/ip4/127.0.0.1/tcp/0",
         "--rpc-port=0",
         "--no-prometheus",
     ])

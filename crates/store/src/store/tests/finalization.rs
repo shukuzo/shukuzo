@@ -116,7 +116,7 @@ pub(crate) fn snapshot(store: &Store) -> Vec<Vec<u8>> {
         rows!(RESUME),
         rows!(METADATA),
         rows!(CHAIN),
-        store.core.published.load().published.merkle.encode(0),
+        store.core.published.load().published.merkle.encode(),
         rows!(crate::store::blockchain::AUX),
         rows!(crate::store::KEY_LOOKUP),
         rows!(crate::block::BODIES),

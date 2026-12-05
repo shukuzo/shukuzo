@@ -33,9 +33,9 @@ fn merkle_values_refuse_other_commitment_routes() {
         Entry::Extrinsics,
         Entry::Index(Path { segments: vec!["types".into(), "Key".into()] }),
     ] {
-        let encoded = vec![(entry, 42u32, true, vec![0u8; 32])].encode();
+        let encoded = vec![(entry, true, vec![0u8; 32])].encode();
         assert!(
-            matches!(MerkleValues::decode(42, &encoded), Err(MerkleError::InvalidRows(ScaleError::Decode(source))) if source.to_string() == "invalid Key variant")
+            matches!(MerkleValues::decode(&encoded), Err(MerkleError::InvalidRows(ScaleError::Decode(source))) if source.to_string() == "invalid Key variant")
         );
     }
     assert!(
@@ -58,9 +58,9 @@ fn merkle_values_refuse_other_commitment_routes() {
             }]),
             Err(MerkleError::NonCanonicalKey)
         ));
-        let encoded = vec![(key.clone(), 42u32, false, vec![1u8])].encode();
+        let encoded = vec![(key.clone(), false, vec![1u8])].encode();
         assert!(
-            matches!(MerkleValues::decode(42, &encoded), Err(MerkleError::InvalidRows(ScaleError::Decode(source))) if source.to_string() == "noncanonical main-trie entry")
+            matches!(MerkleValues::decode(&encoded), Err(MerkleError::InvalidRows(ScaleError::Decode(source))) if source.to_string() == "noncanonical main-trie entry")
         );
         assert!(
             Entry::decode_all(&mut Entry::Main(key).encode().as_slice())

@@ -9,7 +9,7 @@ use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 use shukuzo_node::cli::proof::{ProofError, VERIFY_BYTES, Verify};
 use shukuzo_node::cli::{Cli, Subcommand};
 use shukuzo_store::proof::Proof;
-use shukuzo_store::proof::kind::Kind;
+use shukuzo_store::proof::kind::{Kind, Merkle};
 use shukuzo_store::{ErrorKind, Store, Unfinalized};
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::wait;
@@ -109,7 +109,7 @@ fn proof_commands_verify_raw_scope_without_a_store() {
             ChildInfo::new_default(key)
         });
         let mut proof = Proof {
-            version: 1,
+            version: 2,
             chain: chain.genesis().hash(),
             specification: chain.hash(),
             extension: chain.extension().hash(),
@@ -157,7 +157,7 @@ fn proof_commands_verify_raw_scope_without_a_store() {
     let merkle = MerkleValues::new(Vec::new()).unwrap();
     let (chain, header) = input(merkle.root());
     let proof = Proof {
-        version: 1,
+        version: 2,
         chain: chain.genesis().hash(),
         specification: chain.hash(),
         extension: chain.extension().hash(),
@@ -166,7 +166,7 @@ fn proof_commands_verify_raw_scope_without_a_store() {
         kind: Kind::Interval {
             blocks: 1..=1,
             entries: BTreeSet::from([Entry::Main(Entry::of(b"missing").into_owned())]),
-            merkle: vec![(1, merkle.encode(1))],
+            merkle: Merkle { first: 1, values: merkle.encode(), changes: Vec::new() },
             files: Vec::new(),
         },
     };

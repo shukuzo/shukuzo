@@ -157,7 +157,7 @@ fn empty_apply_preserves_backing_and_cached_root() {
     assert!(Arc::ptr_eq(&first.derived, &second.derived));
     assert!(Arc::ptr_eq(&first.root, &second.root));
     assert_eq!(second.root.get(), Some(&root));
-    assert_eq!(first.encode(8), second.encode(8));
+    assert_eq!(first.encode(), second.encode());
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn apply_shares_short_payloads_and_refreshes_descendant_branches() {
     ])
     .unwrap();
     assert_eq!(next, expected);
-    assert_eq!(next.encode(9), expected.encode(9));
+    assert_eq!(next.encode(), expected.encode());
 }
 
 #[test]
@@ -364,7 +364,7 @@ fn batched_neighbor_edits_match_full_constructor_and_sdk() {
             assert_eq!(calls.get(), (after & !before).count_ones());
             assert_eq!(next, expected);
             assert_eq!(next.root(), sdk);
-            assert_eq!(next.encode(17), expected.encode(17));
+            assert_eq!(next.encode(), expected.encode());
             assert_eq!(
                 next.derived.iter().map(|(depth, _)| *depth).collect::<Vec<_>>(),
                 merkle::descendant_depths(next.elements().iter().map(Element::key))
@@ -539,7 +539,7 @@ fn apply_matches_sdk_rebuild_and_shares_unchanged_elements() {
             assert_eq!(next.depth(index), expected.depth(index), "{case}: depth at {index}");
         }
         assert_eq!(next.root(), root, "{case}");
-        assert_eq!(next.encode(3), expected.encode(3), "{case}");
+        assert_eq!(next.encode(), expected.encode(), "{case}");
         if empty {
             assert!(Arc::ptr_eq(&parent.elements, &next.elements), "{case}");
         }

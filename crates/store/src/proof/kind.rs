@@ -34,9 +34,29 @@ pub enum Kind {
         blocks: RangeInclusive<u32>,
         /// The storage entries the files hold.
         entries: BTreeSet<Entry>,
-        /// The encoded merkle values at each block of the range.
-        merkle: Vec<(u32, Vec<u8>)>,
+        /// The merkle values over the range.
+        merkle: Merkle,
         /// The immutable history files over the range.
         files: Vec<File>,
     },
+}
+
+/// Merkle values over consecutive blocks: the first block's in full, and each later block's as
+/// its changes from the block before it.
+#[derive(Debug, Clone, Decode, Encode)]
+pub struct Merkle {
+    /// The first block.
+    pub first: u32,
+    /// The encoded merkle values at `first`.
+    pub values: Vec<u8>,
+    /// The encoded changes of each block after `first`, in block order.
+    pub changes: Vec<Vec<u8>>,
+}
+
+impl Merkle {
+    /// The blocks the values cover; `None` past the last block number.
+    pub fn blocks(&self) -> Option<RangeInclusive<u32>> {
+        let later = u32::try_from(self.changes.len()).ok()?;
+        Some(self.first..=self.first.checked_add(later)?)
+    }
 }

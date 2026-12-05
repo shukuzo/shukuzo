@@ -6,17 +6,26 @@ use shukuzo_core::{block::Header, merkle::Entry};
 use sp_core::H256;
 
 #[test]
-fn proof_refuses_a_future_version_before_decoding_its_body() {
-    for bytes in [&[2, 0, 0, 0][..], &[2, 0, 0, 0, 255, 255, 255][..]] {
-        let error = Proof::from_bytes(bytes).unwrap_err();
-        assert!(matches!(error, StoreError::UnsupportedProofVersion { version: 2 }));
-        assert_eq!(error.to_string(), "proof version 2 is unsupported, expected 1");
+fn proof_refuses_another_version_before_decoding_its_body() {
+    for version in [1, 3] {
+        for body in [&[][..], &[255, 255, 255][..]] {
+            let bytes = [&[version, 0, 0, 0][..], body].concat();
+            let error = Proof::from_bytes(&bytes).unwrap_err();
+            assert!(matches!(
+                error,
+                StoreError::UnsupportedProofVersion { version: found } if found == u32::from(version)
+            ));
+            assert_eq!(
+                error.to_string(),
+                format!("proof version {version} is unsupported, expected 2")
+            );
+        }
     }
 }
 
 fn example(kind: Kind) -> Proof {
     Proof {
-        version: 1,
+        version: 2,
         chain: H256::repeat_byte(0x11),
         specification: H256::repeat_byte(0x22),
         extension: H256::repeat_byte(0x33),
@@ -37,7 +46,7 @@ fn example(kind: Kind) -> Proof {
 
 fn envelope(body: &[u8]) -> Vec<u8> {
     [
-        &[1, 0, 0, 0][..],
+        &[2, 0, 0, 0][..],
         &[0x11; 32],
         &[0x22; 32],
         &[0x33; 32],
@@ -53,7 +62,7 @@ fn envelope(body: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn point_proof_preserves_the_complete_version_one_envelope() {
+fn point_proof_preserves_the_complete_version_two_envelope() {
     let bytes = envelope(&[0, 7, 0, 0, 0, 0, 4, 4, b'k', 1, 4, b'v', 4, 8, 0xAB, 0xCD]);
     let proof = example(Kind::Point {
         block: 7,
@@ -66,9 +75,9 @@ fn point_proof_preserves_the_complete_version_one_envelope() {
 }
 
 #[test]
-fn interval_proof_preserves_the_complete_version_one_envelope() {
+fn interval_proof_preserves_the_complete_version_two_envelope() {
     let body = [
-        &[1, 7, 0, 0, 0, 8, 0, 0, 0, 4, 4, 8, 7, 0, 0, 0, 4, 0x71, 8, 0, 0, 0, 0, 4][..],
+        &[1, 7, 0, 0, 0, 8, 0, 0, 0, 4, 4, 7, 0, 0, 0, 4, 0x71, 4, 0, 4][..],
         &[
             0x07, 0xAD, 0x24, 0xDD, 0x8E, 0x8E, 0x16, 0x05, 0xC7, 0xAD, 0x7D, 0xEA, 0xC0, 0x3B,
             0xE7, 0xB4, 0x12, 0x9C, 0xB7, 0x92, 0x28, 0x00, 0xE8, 0x4A, 0x6D, 0x81, 0xCA, 0xEE,
@@ -81,7 +90,11 @@ fn interval_proof_preserves_the_complete_version_one_envelope() {
     let proof = example(Kind::Interval {
         blocks: 7..=8,
         entries: std::collections::BTreeSet::from([Entry::Extrinsics]),
-        merkle: vec![(7, vec![0x71]), (8, Vec::new())],
+        merkle: crate::proof::kind::Merkle {
+            first: 7,
+            values: vec![0x71],
+            changes: vec![Vec::new()],
+        },
         files: vec![crate::File::import(&mut std::io::Cursor::new(b"kept")).unwrap()],
     });
     assert_eq!(proof.encode(), bytes);

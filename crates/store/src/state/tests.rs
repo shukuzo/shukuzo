@@ -341,7 +341,7 @@ fn bootstrap_merkle_matches_full_rebuild() {
         assert!(result.is_ok());
         let (actual, nodes) = result.unwrap();
         assert_eq!(actual.root(), root, "layout {layout}");
-        assert_eq!(actual.encode(1), expected.encode(1), "layout {layout}");
+        assert_eq!(actual.encode(), expected.encode(), "layout {layout}");
         assert_eq!(nodes.get(&root, EMPTY_PREFIX), reference.get(&root, EMPTY_PREFIX));
         for RawRow { key, value: StorageBytes { hashed: _, bytes: value } } in &rows {
             let read = sp_trie::read_trie_value::<LayoutV1<BlakeTwo256>, _>(

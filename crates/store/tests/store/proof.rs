@@ -9,7 +9,7 @@ use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{Entry, MerkleValues};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::proof::Proof;
-use shukuzo_store::proof::kind::Kind;
+use shukuzo_store::proof::kind::{Kind, Merkle};
 use shukuzo_store::{ErrorKind, File, StoreError, verify};
 use shukuzo_test_support::spec;
 use sp_core::H256;
@@ -74,7 +74,7 @@ fn proof_point_preserves_sdk_proof_vectors() {
         assert_eq!(read.finalized(), &header);
         assert_eq!(read.child(), child.as_ref());
         let point = Proof {
-            version: 1,
+            version: 2,
             chain: chain.genesis().hash(),
             specification: chain.hash(),
             extension: chain.extension().hash(),
@@ -150,13 +150,13 @@ fn proof_point_preserves_sdk_proof_vectors() {
             Err(error) if error.kind() == ErrorKind::Source
         ));
         let mut altered = point.clone();
-        altered.version = 2;
+        altered.version = 1;
         let error = Proof::from_bytes(&altered.encode()).unwrap_err();
-        assert_eq!(error.to_string(), "proof version 2 is unsupported, expected 1");
+        assert_eq!(error.to_string(), "proof version 1 is unsupported, expected 2");
         assert_eq!(error.kind(), ErrorKind::Source);
-        assert!(matches!(error, StoreError::UnsupportedProofVersion { version: 2 }));
+        assert!(matches!(error, StoreError::UnsupportedProofVersion { version: 1 }));
         assert!(
-            matches!(altered.verify(&chain, &budget), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedProofVersion { version: 2 }))
+            matches!(altered.verify(&chain, &budget), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedProofVersion { version: 1 }))
         );
         let mut altered = point.clone();
         let Kind::Point { rows, block: _, child: _, proof: _ } = &mut altered.kind else {
@@ -184,7 +184,7 @@ fn proof_interval_refuses_inconsistent_claims() {
     let (chain, header) = finalized(merkle.root());
     let file = File::import(&mut Cursor::new([1, 2, 3])).unwrap();
     let proof = Proof {
-        version: 1,
+        version: 2,
         chain: chain.genesis().hash(),
         specification: chain.hash(),
         extension: chain.extension().hash(),
@@ -193,7 +193,7 @@ fn proof_interval_refuses_inconsistent_claims() {
         kind: Kind::Interval {
             blocks: 1..=1,
             entries: BTreeSet::from([Entry::Main(Entry::of(b"absent").into_owned())]),
-            merkle: vec![(1, merkle.encode(1))],
+            merkle: Merkle { first: 1, values: merkle.encode(), changes: Vec::new() },
             files: vec![file],
         },
     };
@@ -218,12 +218,13 @@ fn proof_interval_refuses_inconsistent_claims() {
             matches!(altered.verify(&chain, &budget), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::ProofRangeMismatch))
         );
     }
-    for rows in [vec![], vec![(1, merkle.encode(1)), (3, merkle.encode(3))]] {
+    for (first, changes) in [(2, Vec::new()), (0, Vec::new()), (u32::MAX, vec![Vec::new()])] {
         let mut altered = proof.clone();
         let Kind::Interval { merkle, blocks: _, entries: _, files: _ } = &mut altered.kind else {
             unreachable!()
         };
-        *merkle = rows;
+        merkle.first = first;
+        merkle.changes = changes;
         assert!(
             matches!(altered.verify(&chain, &budget), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::ProofRangeMismatch))
         );

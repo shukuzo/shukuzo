@@ -508,14 +508,15 @@ fn justified(
         && (row.proof.is_some() || forks.iter().any(|fork| fork.block.1 == row.header.number))
 }
 
-/// The encoded merkle values of the finalized `blocks`, read through `publication`, which the
-/// caller's lease at or below their first block keeps serving them. Each inventory is released
-/// after encoding, before reading the next block.
+/// The merkle values of the finalized `blocks`, read through `publication`, which the caller's
+/// lease at or below their first block keeps serving them: the first block's in full, and each
+/// later block's changes from the block before. Each block's values are released once the next
+/// block's changes are taken from them.
 pub(crate) fn commitments(
     publication: &crate::state::kept::Publication,
     chain: &H256,
     blocks: RangeInclusive<u32>,
-) -> Result<Vec<(u32, Vec<u8>)>, StoreError> {
+) -> Result<kind::Merkle, StoreError> {
     if publication
         .at(*blocks.end())?
         .published
@@ -524,12 +525,16 @@ pub(crate) fn commitments(
     {
         return Err(StoreError::MissingHistory { block: *blocks.start() });
     }
-    let mut output = Vec::new();
-    for number in blocks {
-        let (values, _retained) = crate::state::kept::merkle(publication, number, None, chain)?;
-        output.push((number, values.encode(number)));
+    let first = *blocks.start();
+    let (mut previous, _first) = crate::state::kept::merkle(publication, first, None, chain)?;
+    let values = previous.encode();
+    let mut changes = Vec::new();
+    for number in first + 1..=*blocks.end() {
+        let (next, _retained) = crate::state::kept::merkle(publication, number, None, chain)?;
+        changes.push(previous.changes(&next)?.encode());
+        previous = next;
     }
-    Ok(output)
+    Ok(kind::Merkle { first, values, changes })
 }
 
 #[cfg(test)]

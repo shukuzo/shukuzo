@@ -6,7 +6,7 @@ use parity_scale_codec::{Decode, DecodeWithMemTracking};
 use crate::chain::Spec;
 use crate::finality::Finalized;
 use crate::proof::Proof;
-use crate::proof::kind::Kind;
+use crate::proof::kind::{Kind, Merkle};
 use crate::verify::{Proven, Read};
 use crate::{StoreError, verify};
 use shukuzo_core::merkle::{self, Key, MerkleValues, StorageBytes};
@@ -65,62 +65,76 @@ pub(crate) fn verify(
 }
 
 fn interval(
-    merkle: &[(u32, Vec<u8>)],
+    merkle: &Merkle,
     headers: &BTreeMap<u32, Finalized>,
     mut charge: shukuzo_core::memory::Charge,
 ) -> Result<Proven, StoreError> {
-    // reason: Proof::validate requires a nonempty consecutive merkle range, so the
+    // reason: Proof::validate requires the merkle range to cover the proven blocks, so the
     // finalized headers it names prove it.
-    charge.grow(3 * merkle.len() * size_of::<(MerkleValues, Finalized)>())?;
-    let mut rows = Vec::new();
-    for (block, bytes) in merkle {
-        let Some(finalized) = headers.get(block) else {
-            return Err(StoreError::ProofRangeMismatch);
-        };
-        let decoded: Vec<Row> = shukuzo_core::scale::decode_all_with(
-            bytes,
+    let count = merkle.changes.len() + 1;
+    charge.grow(3 * count * size_of::<(MerkleValues, Finalized)>())?;
+    let finalized = |block: u32| headers.get(&block).cloned().ok_or(StoreError::ProofRangeMismatch);
+    let decoded: Vec<Row> = shukuzo_core::scale::decode_all_with(
+        &merkle.values,
+        |bytes| charge.grow(bytes).map_err(StoreError::from),
+        crate::error::scale,
+    )?;
+    #[expect(
+        clippy::disallowed_types,
+        reason = "only its size is measured: trie_db's node cache slot is a OnceLock"
+    )]
+    let cost = decoded.len()
+        * (3 * size_of::<merkle::Row>()
+            + 3 * size_of::<merkle::Element>()
+            + 3 * size_of::<(
+                usize,
+                std::sync::OnceLock<(bool, trie_db::ChildReference<sp_core::H256>)>,
+            )>());
+    charge.grow(cost)?;
+    let mut values = MerkleValues::new(charged_values(&mut charge, decoded)?)?;
+    let mut block = merkle.first;
+    let mut rows = Vec::with_capacity(count);
+    rows.push((values.clone(), finalized(block)?));
+    for change in &merkle.changes {
+        let stored: Vec<Change> = shukuzo_core::scale::decode_all_with(
+            change,
             |bytes| charge.grow(bytes).map_err(StoreError::from),
             crate::error::scale,
         )?;
-        #[expect(
-            clippy::disallowed_types,
-            reason = "only its size is measured: trie_db's node cache slot is a OnceLock"
-        )]
-        let cost = decoded.len()
-            * (3 * size_of::<merkle::Row>()
-                + 3 * size_of::<merkle::Element>()
-                + 3 * size_of::<(
-                    usize,
-                    std::sync::OnceLock<(bool, trie_db::ChildReference<sp_core::H256>)>,
-                )>());
-        charge.grow(cost)?;
-        let values = charged_values(&mut charge, decoded, *block)?;
-        rows.push((MerkleValues::new(values)?, finalized.clone()));
+        let changes = stored
+            .into_iter()
+            .map(|Change { key, value }| {
+                (key, value.map(|(hashed, bytes)| StorageBytes { hashed, bytes }))
+            })
+            .collect();
+        values = verify::apply(&values, changes, &mut charge)?;
+        block += 1;
+        rows.push((values.clone(), finalized(block)?));
     }
     verify::charged_roots(rows, charge)
 }
 
-/// One encoded row of an interval's merkle values.
+/// One encoded row of the first block's merkle values.
 #[derive(Decode, DecodeWithMemTracking)]
 struct Row {
     key: Key<Box<[u8]>>,
-    block: u32,
     hashed: bool,
     value: Vec<u8>,
+}
+
+/// One encoded change of a later block: the key and its value, `None` where the block removed it.
+#[derive(Decode, DecodeWithMemTracking)]
+struct Change {
+    key: Key<Box<[u8]>>,
+    value: Option<(bool, Vec<u8>)>,
 }
 
 fn charged_values(
     charge: &mut shukuzo_core::memory::Charge,
     decoded: Vec<Row>,
-    block: u32,
 ) -> Result<Vec<merkle::Row>, StoreError> {
     let mut values = Vec::with_capacity(decoded.len());
     for row in decoded {
-        if row.block != block {
-            return Err(StoreError::InvalidMerkle(merkle::MerkleError::BlockMismatch {
-                found: row.block,
-            }));
-        }
         charge.grow(
             row.key.bytes().len()
                 + row.value.len()
@@ -140,14 +154,17 @@ mod tests {
     use crate::StoreError;
     use crate::chain::tests::chain;
     use crate::proof::Proof;
-    use crate::proof::kind::Kind;
+    use crate::proof::kind::{Kind, Merkle};
     use either::Either;
     use parity_scale_codec::Encode as _;
     use shukuzo_core::block::Header;
-    use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
+    use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
     use shukuzo_test_support::spec;
     use sp_core::H256;
     use std::collections::BTreeSet;
+
+    type Stored = Vec<(Key<Box<[u8]>>, Option<(bool, Vec<u8>)>)>;
+    type Rows = Vec<(Key<Box<[u8]>>, Option<StorageBytes<Vec<u8>>>)>;
 
     #[test]
     fn point_proof_counts_requested_key_copies() {
@@ -163,7 +180,7 @@ mod tests {
         let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
         for count in [8, 32] {
             let proof = Proof {
-                version: 1,
+                version: 2,
                 chain: chain.genesis().hash(),
                 specification: chain.hash(),
                 extension: chain.extension().hash(),
@@ -190,59 +207,203 @@ mod tests {
         }
     }
 
-    #[test]
-    fn interval_proofs_refuse_a_different_embedded_block() {
-        let merkle = MerkleValues::new(vec![shukuzo_core::merkle::Row {
-            entry: Entry::of(b"key").into_owned(),
-            value: StorageBytes::inline(vec![7]),
-        }])
-        .unwrap();
-        let header = Header {
-            number: 1,
-            parent_hash: H256::zero(),
-            state_root: merkle.root(),
-            extrinsics_root: H256::zero(),
-            digest: Default::default(),
+    /// Values whose root a header names: a prefix entry, a short key and, where `child` names a
+    /// value, the child roots, each leaf built at its key's own depth and positioned by `apply`.
+    fn values(short: &[u8], child: Option<&[u8]>) -> MerkleValues {
+        use trie_db::NodeCodec as _;
+        let leaf = |value: &[u8]| {
+            sp_trie::NodeCodec::<sp_core::Blake2Hasher>::leaf_node(
+                core::iter::empty(),
+                0,
+                trie_db::node::Value::Inline(value),
+            )
         };
-        let chain = chain(&[spec::fork(0, (header.hash(), header.number))]);
-        let mut proof = Proof {
-            version: 1,
+        let mut rows = Vec::new();
+        if let Some(child) = child {
+            rows.push((
+                Entry::of(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+                    .into_owned(),
+                Some(StorageBytes::inline(leaf(child))),
+            ));
+        }
+        rows.push((Entry::of(&[0x40; 32]).into_owned(), Some(StorageBytes::inline(leaf(&[1; 8])))));
+        rows.push((Entry::of(b"key").into_owned(), Some(StorageBytes::inline(short.to_vec()))));
+        MerkleValues::new(Vec::new()).unwrap().apply(rows, |key, _| key.len() * 2).unwrap()
+    }
+
+    /// A proof of blocks 1 to `states.len()` whose headers name each state's root, every block
+    /// adopted by a hard fork so it needs no justification.
+    fn proof_over(states: &[MerkleValues]) -> (crate::chain::Request, Proof) {
+        let mut headers: Vec<Header> = Vec::new();
+        for (number, state) in (1..).zip(states) {
+            headers.push(Header {
+                number,
+                parent_hash: headers.last().map_or_else(H256::zero, Header::hash),
+                state_root: state.root(),
+                extrinsics_root: H256::zero(),
+                digest: Default::default(),
+            });
+        }
+        let forks: Vec<_> = (0..)
+            .zip(&headers)
+            .map(|(set, header)| spec::fork(set, (header.hash(), header.number)))
+            .collect();
+        let chain = chain(&forks);
+        let proof = Proof {
+            version: 2,
             chain: chain.genesis().hash(),
             specification: chain.hash(),
             extension: chain.extension().hash(),
             query: None,
-            finality: vec![(header.clone(), None)],
+            finality: headers.iter().map(|header| (header.clone(), None)).collect(),
             kind: Kind::Interval {
-                blocks: 1..=1,
+                blocks: 1..=u32::try_from(states.len()).unwrap(),
                 entries: BTreeSet::from([Entry::Main(Entry::of(b"key").into_owned())]),
-                merkle: vec![(1, merkle.encode(1))],
+                merkle: Merkle {
+                    first: 1,
+                    values: states[0].encode(),
+                    changes: states
+                        .array_windows()
+                        .map(|[before, after]| before.changes(after).unwrap().encode())
+                        .collect(),
+                },
                 files: Vec::new(),
             },
         };
+        (chain, proof)
+    }
+
+    fn changes_of(proof: &mut Proof) -> &mut Vec<Vec<u8>> {
+        let Kind::Interval { merkle, .. } = &mut proof.kind else { panic!("interval") };
+        &mut merkle.changes
+    }
+
+    /// Each later block's values derive from its changes and fold to its header's root: value
+    /// changes, a short key's deletion and return, and the child roots appearing and changing.
+    #[test]
+    fn interval_proofs_derive_each_block_from_its_changes() {
+        let states = [
+            values(&[7], None),
+            values(&[8], Some(&[1; 4])),
+            values(&[8], Some(&[2; 5])),
+            values(&[9], None),
+        ];
+        let (chain, proof) = proof_over(&states);
         let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
-        let Either::Right(proven) = proof.verify(&chain, &budget).unwrap() else {
+        let decoded = Proof::from_bytes(&proof.encode()).unwrap();
+        let Either::Right(proven) = decoded.verify(&chain, &budget).unwrap() else {
             panic!("an interval yields proven merkle values")
         };
-        assert_eq!(proven.blocks()[0].1.header(), &header);
-        assert_eq!(proven.first().0.elements().len(), 1);
-        assert_eq!(proven.first().0.root(), header.state_root);
+        assert_eq!(proven.blocks().len(), states.len());
+        for ((values, finalized), state) in proven.blocks().iter().zip(&states) {
+            assert_eq!(values, state);
+            assert_eq!(values.root(), finalized.header().state_root);
+        }
         drop(proven);
         assert_eq!(budget.remaining_shared(), budget.limit());
-        let Kind::Interval { merkle: rows, .. } = &mut proof.kind else {
-            panic!("the proof is an interval")
+    }
+
+    /// A forged, dropped, reordered or noncanonical change, a missing or surplus block and
+    /// trailing bytes are each refused, and the refused proof leaves the budget whole.
+    #[test]
+    fn interval_proofs_refuse_forged_changes() {
+        let states = [values(&[7], None), values(&[8], Some(&[1; 4])), values(&[9], None)];
+        let (chain, proof) = proof_over(&states);
+        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
+        let refused = |altered: &Proof| {
+            let error = Proof::from_bytes(&altered.encode())
+                .and_then(|decoded| decoded.verify(&chain, &budget).map(drop))
+                .unwrap_err();
+            assert_eq!(budget.remaining_shared(), budget.limit());
+            error
         };
-        rows[0].1 = merkle.encode(99);
-        let decoded = Proof::from_bytes(&proof.encode()).unwrap();
-        let error = decoded.verify(&chain, &budget).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                StoreError::InvalidMerkle(shukuzo_core::merkle::MerkleError::BlockMismatch {
-                    found: 99
+        let rows = |proof: &Proof, at: usize| -> Rows {
+            let Kind::Interval { merkle, .. } = &proof.kind else { panic!("interval") };
+            let decoded: Stored =
+                parity_scale_codec::DecodeAll::decode_all(&mut merkle.changes[at].as_slice())
+                    .unwrap();
+            decoded
+                .into_iter()
+                .map(|(key, value)| {
+                    (key, value.map(|(hashed, bytes)| StorageBytes { hashed, bytes }))
                 })
-            ),
-            "{error:?}"
-        );
-        assert_eq!(budget.remaining_shared(), budget.limit());
+                .collect()
+        };
+        let second = rows(&proof, 0);
+        assert!(second.iter().any(|(key, _)| matches!(key, Key::ChildRoots)));
+        let third = rows(&proof, 1);
+        assert!(third.iter().any(|(key, value)| matches!(key, Key::ChildRoots) && value.is_none()));
+
+        let mut forged = proof.clone();
+        let mut altered = second.clone();
+        let (_, Some(value)) =
+            altered.iter_mut().find(|(key, _)| matches!(key, Key::Short(_))).unwrap()
+        else {
+            panic!("the short key changes")
+        };
+        value.bytes = vec![99];
+        changes_of(&mut forged)[0] = altered.encode();
+        assert!(matches!(refused(&forged), StoreError::StateRootMismatch { block: 2, .. }));
+
+        let mut kept = proof.clone();
+        let mut altered = third.clone();
+        altered.retain(|(_, value)| value.is_some());
+        changes_of(&mut kept)[1] = altered.encode();
+        assert!(matches!(refused(&kept), StoreError::StateRootMismatch { block: 3, .. }));
+
+        let mut dropped = proof.clone();
+        changes_of(&mut dropped)[0] = Rows::new().encode();
+        assert!(matches!(refused(&dropped), StoreError::StateRootMismatch { block: 2, .. }));
+
+        let mut unordered = proof.clone();
+        let mut altered = second.clone();
+        assert!(altered.len() > 1);
+        altered.reverse();
+        changes_of(&mut unordered)[0] = altered.encode();
+        assert!(matches!(
+            refused(&unordered),
+            StoreError::InvalidMerkle(shukuzo_core::merkle::MerkleError::InvalidOrder { .. })
+        ));
+
+        let mut hashed = proof.clone();
+        let mut altered = second.clone();
+        let (_, Some(value)) =
+            altered.iter_mut().find(|(key, _)| matches!(key, Key::ChildRoots)).unwrap()
+        else {
+            panic!("the child roots appear")
+        };
+        *value = StorageBytes::hashed(vec![0; 32]);
+        changes_of(&mut hashed)[0] = altered.encode();
+        assert!(matches!(
+            refused(&hashed),
+            StoreError::InvalidMerkle(shukuzo_core::merkle::MerkleError::MissingNode)
+        ));
+
+        let mut noncanonical = proof.clone();
+        let mut altered = second.clone();
+        let (_, Some(value)) =
+            altered.iter_mut().find(|(key, _)| matches!(key, Key::ChildRoots)).unwrap()
+        else {
+            panic!("the child roots appear")
+        };
+        value.bytes.push(0);
+        changes_of(&mut noncanonical)[0] = altered.encode();
+        assert!(matches!(refused(&noncanonical), StoreError::InvalidMerkle(_)));
+
+        let mut missing = proof.clone();
+        let _ = changes_of(&mut missing).pop();
+        assert!(matches!(refused(&missing), StoreError::ProofRangeMismatch));
+
+        let mut surplus = proof.clone();
+        changes_of(&mut surplus).push(Rows::new().encode());
+        assert!(matches!(refused(&surplus), StoreError::ProofRangeMismatch));
+
+        let mut trailing = proof.clone();
+        changes_of(&mut trailing)[1].push(0);
+        assert!(matches!(refused(&trailing), StoreError::Decode(_)));
+
+        let mut old = proof;
+        old.version = 1;
+        assert!(matches!(refused(&old), StoreError::UnsupportedProofVersion { version: 1 }));
     }
 }

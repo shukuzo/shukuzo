@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
 
 use crate::file;
 use crate::pruning::tests::retention::append;
 use crate::store::backend::tests::Signed;
 use crate::store::drain::tests::History;
+
+type Stored = Vec<(Key<Box<[u8]>>, Option<(bool, Vec<u8>)>)>;
 
 #[test]
 fn interval_proof_workspace_is_independent_of_block_count() {
@@ -40,7 +42,7 @@ fn interval_proof_workspace_is_independent_of_block_count() {
             let state = history.store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
             let values = state.merkle().unwrap();
             assert_eq!(values.root(), *sdk.root());
-            (header.number, values.encode(header.number))
+            values.clone()
         })
         .collect::<Vec<_>>();
     let mut measurements = Vec::new();
@@ -55,21 +57,44 @@ fn interval_proof_workspace_is_independent_of_block_count() {
         let (merkle, peak) = crate::tests::allocated(produce);
         let retained = usize::try_from(crate::tests::live()).unwrap();
         let workspace = peak - retained;
-        assert_eq!(merkle, expected[1..=count as usize]);
+        assert_eq!(merkle.first, 32);
+        derives(&merkle, &expected[1..=count as usize]);
         eprintln!(
             "interval blocks={count} peak_bytes={peak} retained_bytes={retained} workspace_bytes={workspace}"
         );
         measurements.push(workspace);
         let proof = interval(&history.store, blocks, &entries, None).unwrap();
         let Kind::Interval { merkle, .. } = &proof.kind else { panic!("interval proof") };
-        for (number, bytes) in merkle {
-            assert_eq!(bytes, &expected[(number - 31) as usize].1);
-        }
+        let first = (merkle.first - 31) as usize;
+        let last = first + merkle.changes.len();
+        assert!(
+            first == 0 && last >= count as usize,
+            "the proof carries blocks 31..={}",
+            31 + count
+        );
+        derives(merkle, &expected[first..=last]);
     }
     assert!(
         measurements[1] <= 2 * measurements[0],
         "eight and sixty-four blocks retain the same inventory workspace: {measurements:?}"
     );
+}
+
+/// `merkle` holds the first of `expected` and changes that derive each later one in turn.
+fn derives(merkle: &crate::proof::kind::Merkle, expected: &[MerkleValues]) {
+    assert_eq!(merkle.values, expected[0].encode());
+    assert_eq!(merkle.changes.len(), expected.len() - 1);
+    let mut values = expected[0].clone();
+    for (bytes, next) in merkle.changes.iter().zip(&expected[1..]) {
+        let rows: Stored =
+            parity_scale_codec::DecodeAll::decode_all(&mut bytes.as_slice()).unwrap();
+        let rows = rows
+            .into_iter()
+            .map(|(key, value)| (key, value.map(|(hashed, bytes)| StorageBytes { hashed, bytes })))
+            .collect();
+        values = values.apply(rows, |key, _| key.len() * 2).unwrap();
+        assert_eq!(&values, next);
+    }
 }
 
 #[test]

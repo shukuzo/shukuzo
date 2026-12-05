@@ -1415,7 +1415,7 @@ impl fmt::Display for StoreError {
                 write!(f, "flat row derivation version {version} is unsupported; keep it and sync or import into a new base path")
             }
             Self::UnsupportedProofVersion { version } => {
-                write!(f, "proof version {version} is unsupported, expected 1")
+                write!(f, "proof version {version} is unsupported, expected {}", crate::proof::VERSION)
             }
             Self::UnsupportedEventShape => f.write_str("the outer variant does not wrap one pallet event"),
             Self::UnsupportedRequest => f.write_str("the store serves no such request"),

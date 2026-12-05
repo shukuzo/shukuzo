@@ -1,4 +1,4 @@
-//! Received Merkle rows and their block-tagged encoding beside codec and trie-db operations.
+//! Received Merkle rows and their encoding beside codec and trie-db operations.
 //! Adjacent-key depths vary shared prefix length independently of inventory size.
 
 use core::hint;
@@ -15,10 +15,9 @@ use sp_trie::NodeCodec;
 use trie_db::node::{Node, OwnedNode, Value};
 use trie_db::{NibbleSlice, NodeCodec as _};
 
-type Tagged = (Key<Box<[u8]>>, u32, bool, Vec<u8>);
+type Stored = (Key<Box<[u8]>>, bool, Vec<u8>);
 
 const WORK: usize = 1024;
-const BLOCK: u32 = 42;
 
 pub(crate) fn run() {
     for (short, kind) in [(true, "short"), (false, "prefix")] {
@@ -73,28 +72,24 @@ pub(crate) fn run() {
 fn measure(kind: &str, bytes: usize, rows: &[Row]) {
     let count = rows.len();
     let inventory = MerkleValues::new(rows.to_vec()).unwrap();
-    let encoded = inventory.encode(BLOCK);
-    assert_eq!(MerkleValues::decode(BLOCK, &encoded).unwrap(), inventory);
-    let tagged: Vec<_> = inventory
+    let encoded = inventory.encode();
+    assert_eq!(MerkleValues::decode(&encoded).unwrap(), inventory);
+    let stored: Vec<_> = inventory
         .elements()
         .iter()
         .map(|element| {
             let StorageBytes { hashed, bytes: value } = element.value();
-            (Entry::of(element.key()), BLOCK, hashed, value)
+            (Entry::of(element.key()), hashed, value)
         })
         .collect();
-    let encode = || tagged.encode();
+    let encode = || stored.encode();
     assert_eq!(encode(), encoded);
-    let decode = || {
-        let rows = Vec::<Tagged>::decode_all(&mut encoded.as_slice()).unwrap();
-        assert!(rows.iter().all(|row| row.1 == BLOCK));
-        rows
-    };
+    let decode = || Vec::<Stored>::decode_all(&mut encoded.as_slice()).unwrap();
     let construct = || {
         MerkleValues::new(
             decode()
                 .into_iter()
-                .map(|(entry, _, hashed, value)| Row {
+                .map(|(entry, hashed, value)| Row {
                     entry,
                     value: StorageBytes { hashed, bytes: value },
                 })
@@ -105,9 +100,9 @@ fn measure(kind: &str, bytes: usize, rows: &[Row]) {
     assert_eq!(construct(), inventory);
     let name = format!("{count} {kind} merkle values of {bytes} value bytes");
     let iterations = (WORK / count) as u32;
-    bench(&format!("encode {name}"), iterations, || inventory.encode(BLOCK));
+    bench(&format!("encode {name}"), iterations, || inventory.encode());
     bench(&format!("encode {name} with parity-scale-codec"), iterations, encode);
-    bench(&format!("decode {name}"), iterations, || MerkleValues::decode(BLOCK, &encoded).unwrap());
+    bench(&format!("decode {name}"), iterations, || MerkleValues::decode(&encoded).unwrap());
     bench(
         &format!("decode {name} with parity-scale-codec and construction"),
         iterations,

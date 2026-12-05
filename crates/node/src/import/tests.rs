@@ -403,8 +403,8 @@ fn archive_cancellation_reopens_and_resumes_without_extra_flushes() {
         assert_eq!(resumed.head(), uninterrupted.head());
         assert_eq!(*resumed.state().unwrap().root(), *uninterrupted.state().unwrap().root());
         assert_eq!(
-            resumed.state().unwrap().merkle().unwrap().encode(0),
-            uninterrupted.state().unwrap().merkle().unwrap().encode(0)
+            resumed.state().unwrap().merkle().unwrap().encode(),
+            uninterrupted.state().unwrap().merkle().unwrap().encode()
         );
         assert_eq!(resumed.head(), Some((63, blocks.last().unwrap().hash())));
     });

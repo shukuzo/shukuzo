@@ -6,7 +6,7 @@ use parity_scale_codec::{Decode, Encode};
 use shukuzo_core::block::Header;
 use sp_core::H256;
 
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// The kinds of storage a proof can carry.
 pub mod kind;
@@ -64,13 +64,9 @@ impl Proof {
                 }
             }
             kind::Kind::Interval { blocks, entries, merkle, files } => {
-                // reason: `first` and `last` are both `Some` or both `None`, so `zip` loses nothing.
-                let range = merkle.first().zip(merkle.last()).map(|(first, last)| first.0..=last.0);
                 if blocks.is_empty()
-                    || range.as_ref().is_none_or(|range| {
-                        !range.contains(blocks.start())
-                            || !range.contains(blocks.end())
-                            || merkle.iter().map(|(block, _)| *block).ne(range.clone())
+                    || merkle.blocks().is_none_or(|range| {
+                        !range.contains(blocks.start()) || !range.contains(blocks.end())
                     })
                 {
                     return Err(StoreError::ProofRangeMismatch);
