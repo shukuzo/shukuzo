@@ -4391,6 +4391,48 @@ fn writable_open_retires_old_index_records_in_all_catalogues() {
     assert_eq!(store.revision(), revision + 1);
 }
 
+/// Admission reads no file an old index record names, since the writable open retires the record
+/// before anything reads it: a missing or a damaged file of one stops nothing, and leaves with it.
+#[test]
+fn admission_reads_no_file_of_an_old_index_record() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let forks = [spec::small_genesis()];
+    let store = open(directory.path(), &forks);
+    let revision = store.revision();
+    drop(store);
+    let fixtures: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("tests/index-v1.json")).unwrap();
+    let db = Database::open(directory.path().join("store.redb")).unwrap();
+    let write = db.begin_write().unwrap();
+    let mut keys = Vec::new();
+    let mut damaged = Vec::new();
+    for (ordinal, fixture) in fixtures.iter().enumerate() {
+        let key = hex::decode(fixture["key"].as_str().unwrap()).unwrap();
+        let record = hex::decode(fixture["record"].as_str().unwrap()).unwrap();
+        let path = directory.path().join(catalogue_record(&record).unwrap().file.name());
+        // reason: the first record's file is missing, the others' are damaged.
+        if ordinal != 0 {
+            fs::write(&path, b"damaged").unwrap();
+            damaged.push(path);
+        }
+        let stored = <(Stored<Kind>, u32) as redb::Value>::from_bytes(&key);
+        let _ = write.open_table(RAW_FILES).unwrap().insert(stored, record.as_slice()).unwrap();
+        keys.push(key);
+    }
+    write.commit().unwrap();
+    drop(db);
+
+    let _ = Store::admit_directory(directory.path(), 64 << 20).unwrap();
+    let store = open(directory.path(), &forks);
+    assert_eq!(store.revision(), revision + 1);
+    let read = store.core().db.begin_read().unwrap();
+    for key in &keys {
+        let stored = <(Stored<Kind>, u32) as redb::Value>::from_bytes(key);
+        assert!(read.open_table(RAW_FILES).unwrap().get(stored).unwrap().is_none());
+    }
+    assert!(damaged.iter().all(|path| !path.exists()));
+}
+
 fn refuse_before_recovery(path: &Path, chain: &Signed) {
     let pending = path.join("pending");
     fs::create_dir_all(&pending).unwrap();

@@ -613,10 +613,13 @@ impl PagedCachedFile {
         // Reclaiming is best effort: on a write error the page stays buffered, the eviction below
         // makes room instead, and the error is neither propagated nor latched, so a read is not
         // failed -- nor every operation after it -- by a writeback nothing depends on.
+        //
+        // The flag stays set after the reclaim has written the pages out, until the next flush.
+        // write_buffer_bytes counts every buffered page, so at zero there is nothing to reclaim.
         if self.committed_pages_buffered.load(Ordering::Acquire) {
             let read_bytes = self.read_cache_bytes.load(Ordering::Acquire);
             let write_bytes = self.write_buffer_bytes.load(Ordering::Acquire);
-            if read_bytes + len + write_bytes > self.max_cache_size {
+            if write_bytes > 0 && read_bytes + len + write_bytes > self.max_cache_size {
                 let _ = self.flush_buffered_pages(len);
             }
         }
@@ -1089,6 +1092,43 @@ mod test {
             "read cache starved at {} bytes by {} bytes of retained pages",
             cached_file.read_cache_bytes.load(Ordering::Acquire),
             cached_file.write_buffer_bytes.load(Ordering::Acquire)
+        );
+    }
+
+    // Once the retained pages are written out, a miss must not walk the write buffer stripes
+    // again, although the flag stays set until the next flush
+    #[test]
+    fn reclaimed_buffer_is_not_walked_again() {
+        const PAGE: usize = 128;
+        const MAX_CACHE: usize = 1024;
+
+        let (backend, writes) = CountingBackend::new(8 * 1024);
+        let cached_file = PagedCachedFile::new(Box::new(backend), PAGE as u64, MAX_CACHE).unwrap();
+
+        let mut page = cached_file.write(0, PAGE, true).unwrap();
+        page.mem_mut().fill(0x33);
+        drop(page);
+        cached_file.write_barrier();
+
+        // Fill the read cache until the reclaim has written the retained page out
+        let mut offset = PAGE as u64;
+        while cached_file.write_buffer_bytes.load(Ordering::Acquire) > 0 {
+            cached_file.read(offset, PAGE, PageHint::Clean).unwrap();
+            offset += PAGE as u64;
+        }
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert!(cached_file.committed_pages_buffered.load(Ordering::Acquire));
+
+        // Every further miss is over budget; none of them may start a walk
+        let walks = cached_file.next_eviction_stripe.load(Ordering::Relaxed);
+        for _ in 0..16 {
+            cached_file.read(offset, PAGE, PageHint::Clean).unwrap();
+            offset += PAGE as u64;
+        }
+        assert_eq!(cached_file.next_eviction_stripe.load(Ordering::Relaxed), walks);
+        assert_eq!(
+            &*cached_file.read(0, PAGE, PageHint::Clean).unwrap(),
+            [0x33; PAGE].as_slice()
         );
     }
 

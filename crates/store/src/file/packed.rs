@@ -98,22 +98,13 @@ impl Binding {
     }
 
     pub(crate) fn read(
-        bytes: &[u8],
-        chain: &H256,
-        blocks_per_file: u32,
-    ) -> Result<Self, StoreError> {
-        Self::read_revision(bytes, chain, blocks_per_file, file::INDEX_VERSION)
-    }
-
-    pub(crate) fn read_revision(
         mut bytes: &[u8],
         chain: &H256,
         blocks_per_file: u32,
-        index_revision: u8,
     ) -> Result<Self, StoreError> {
         let found = H256::decode(&mut bytes)?;
         let kind = Kind::decode(&mut bytes)?;
-        if kind == Kind::Index && u8::decode(&mut bytes)? != index_revision {
+        if kind == Kind::Index && u8::decode(&mut bytes)? != file::INDEX_VERSION {
             return Err(StoreError::BindingMismatch);
         }
         let range = Range::decode(&mut bytes)?;

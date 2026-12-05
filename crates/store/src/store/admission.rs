@@ -421,6 +421,11 @@ fn kept_files(
             let (key, record) = row?;
             let (encoded, first) = key.value();
             let (kind, revision) = catalogue_kind(encoded)?;
+            // reason: a writable open retires an earlier revision's records before anything
+            // reads them, so admission reads none of them.
+            if revision == Some(LEGACY_INDEX_VERSION) {
+                continue;
+            }
             let file::RecordOf { file, range, crc, mut writes } = catalogue_record(record.value())?;
             let _ = file::LogicalWrites::decode_all(&mut writes)?;
             if range.blocks().is_empty() {
@@ -428,12 +433,12 @@ fn kept_files(
             }
             let region = file::domain(&kind, &range);
             let binding = match revision {
-                Some(revision) => admit_binding(
+                Some(_) => admit_binding(
                     directory,
                     &file,
                     crc,
                     chain,
-                    Some(&(revision, file::packed::RegionKey::of(&kind, &range), region)),
+                    Some(&(file::packed::RegionKey::of(&kind, &range), region)),
                 )?,
                 None => packed_binding(directory, &mut packed, &file, crc, chain)?,
             };
@@ -497,7 +502,7 @@ fn admit_binding(
     file: &file::File,
     crc: u32,
     chain: &Persisted,
-    index: Option<&(u8, file::packed::RegionKey, file::Domain)>,
+    index: Option<&(file::packed::RegionKey, file::Domain)>,
 ) -> Result<file::packed::Binding, StoreError> {
     let input = match regular(&directory.join(file.name()), OFlags::RDONLY) {
         Ok(Some((input, _))) => input,
