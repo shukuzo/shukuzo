@@ -198,8 +198,9 @@ fn direct(
     let native = storage.fields();
     let columns = ["key_0", "key_1", "value"].map(|name| native.index_of(name).unwrap());
     let schema = fields(storage);
+    let versions: Vec<_> = rows.iter().map(|row| row.version().unwrap()).collect();
     let batches = storage
-        .decode_rows(rows, &entry, Some(&columns[..]), None, None, decoding.split(0))
+        .decode_versions(&versions, &entry, Some(&columns[..]), None, None, decoding.split(0))
         .unwrap()
         .map(Result::unwrap)
         .collect::<Vec<_>>();

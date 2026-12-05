@@ -5,10 +5,9 @@ use std::sync::Arc;
 
 use redb::ReadTransaction;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::{Entry, Key, StorageBytes};
+use shukuzo_core::merkle::{Entry, Key};
 
 use crate::StoreError;
-use crate::file::raw::paged::ROWS;
 use crate::file::raw::paged::rows::BATCH_BYTES;
 use crate::file::{Kind, Storage};
 use crate::import::Direction;
@@ -164,21 +163,10 @@ pub(crate) enum Source<'published> {
     Snapshot,
 }
 
-/// The most rows of one delivery.
-const MAX_ROWS: NonZeroUsize = NonZeroUsize::new(ROWS).expect("ROWS counts at least one row");
-
-/// The rows and bytes a delivery still takes, which a full one has none of.
-struct Room {
-    rows: NonZeroUsize,
-    bytes: NonZeroUsize,
-}
-
 /// What one source did.
 enum Turn {
     /// It has no more rows, or was replaced.
     Again,
-    /// It added rows to the delivery.
-    Presented,
     /// It answered the visit.
     Visited,
     /// No source is left.
@@ -226,17 +214,12 @@ struct Call<'call> {
     admit: &'call mut Charge,
     output: &'call (dyn Fn(usize) -> Result<(), StoreError> + Sync),
     active: Option<&'call dyn Fn() -> bool>,
-    /// The most rows of the delivery.
-    limit: NonZeroUsize,
-    /// The delivery's rows, and the bytes of their keys and payloads.
-    rows: Vec<crate::file::Row>,
-    bytes: usize,
     cursor_bytes: usize,
     rollback_bytes: usize,
     position_saved: bool,
     original_after: Option<(u32, Vec<u8>)>,
     chronological_read: bool,
-    visit: Option<Visit<'call>>,
+    visit: Visit<'call>,
 }
 
 /// The slots of `items` with `count` more, and the bytes of every slot held while they are made:
@@ -248,59 +231,14 @@ fn grown<T>(items: &Vec<T>, count: usize) -> Result<(usize, usize), StoreError> 
     Ok((new, bytes))
 }
 
-/// Reserves `held_bytes` beside the `delivered_bytes` the same reservation holds.
-fn reserve_beside(
-    delivered_bytes: usize,
-    held_bytes: usize,
-    output: &(dyn Fn(usize) -> Result<(), StoreError> + Sync),
-) -> Result<(), StoreError> {
-    output(held_bytes.checked_add(delivered_bytes).ok_or(StoreError::SizeOverflow)?)
-}
-
 impl Call<'_> {
     fn cancelled(&self) -> bool {
         self.active.is_some_and(|active| !active())
     }
 
-    /// The bytes the delivery's rows and their slots hold.
-    fn delivered_bytes(&self) -> usize {
-        self.bytes + self.rows.capacity() * size_of::<crate::file::Row>()
-    }
-
-    /// Reserves what a source holds beside the delivery.
+    /// Reserves what a source holds beside the cursor.
     fn reserve(&self, held_bytes: usize) -> Result<(), StoreError> {
-        reserve_beside(self.delivered_bytes(), held_bytes, self.output)
-    }
-
-    /// Takes `count` rows of `bytes` that a source presents beside `held_bytes`, before any is copied:
-    /// reserves them and makes their slots. `copy` then adds them to the delivery.
-    fn take(
-        &mut self,
-        held_bytes: usize,
-        count: usize,
-        bytes: usize,
-        copy: impl FnOnce(&mut Vec<crate::file::Row>, usize) -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
-        let (slots, held_slots) = grown(&self.rows, count)?;
-        let required = held_bytes
-            .checked_add(held_slots)
-            .and_then(|total| total.checked_add(self.bytes))
-            .and_then(|total| total.checked_add(bytes))
-            .ok_or(StoreError::SizeOverflow)?;
-        (self.output)(required)?;
-        let Ok(()) = self.rows.try_reserve_exact(slots - self.rows.len()) else {
-            return Err(StoreError::OutOfMemory);
-        };
-        copy(&mut self.rows, required)?;
-        self.bytes += bytes;
-        Ok(())
-    }
-
-    fn room(&self) -> Option<Room> {
-        let rows = self.limit.get().checked_sub(self.rows.len()).and_then(NonZeroUsize::new)?;
-        let held_bytes = self.bytes + size_of_val(self.rows.as_slice());
-        let bytes = BATCH_BYTES.checked_sub(held_bytes).and_then(NonZeroUsize::new)?;
-        Some(Room { rows, bytes })
+        (self.output)(held_bytes)
     }
 }
 
@@ -410,7 +348,7 @@ impl Rows {
         self.reads.iter().copied()
     }
 
-    /// The portion of `read_with`'s output reservation kept after its returned rows drop:
+    /// The portion of `visit`'s output reservation kept after its delivery ends:
     /// snapshot tails, read counters and the current position key. Core, lease and prefix
     /// ownership are independent of that reservation.
     pub fn retained_output_bytes(&self) -> Result<usize, StoreError> {
@@ -440,39 +378,13 @@ impl Rows {
         }
     }
 
-    /// Resolves the current source and admits workspace and output before copying any row.
-    /// `workspace` admits temporary bytes; `output` reserves the absolute batch and cursor size.
-    /// The output reservation remains held while this cursor owns decoded snapshot tails.
-    /// `active` is checked between native steps and within snapshot reconstruction.
-    pub fn read_with(
-        &mut self,
-        workspace: &mut Charge,
-        output: &(dyn Fn(usize) -> Result<(), StoreError> + Sync),
-        active: Option<&dyn Fn() -> bool>,
-    ) -> Result<Option<Vec<crate::file::Row>>, StoreError> {
-        self.read_rows_with(workspace, output, active, NonZeroUsize::MIN)
-    }
-
-    /// Reads one delivery of at most `rows` rows. Each source presents what it holds, whose
-    /// length is reserved before it is copied. The delivery ends at its rows or bytes, or past
-    /// the last row, and never where a source's block or file ends. On refusal no row is
+    /// Visits one bounded delivery. Its versions borrow the selected source; the second callback
+    /// argument counts newly retained rows, including any still pending. It holds at most `rows`
+    /// versions. `workspace` admits temporary bytes; `output` reserves the absolute size the
+    /// delivery and the cursor hold, which stays held while this cursor owns decoded snapshot
+    /// tails. `active` is checked between steps. False past the last row; on refusal nothing is
     /// delivered and the position stays.
-    pub fn read_rows_with(
-        &mut self,
-        workspace: &mut Charge,
-        output: &(dyn Fn(usize) -> Result<(), StoreError> + Sync),
-        active: Option<&dyn Fn() -> bool>,
-        rows: NonZeroUsize,
-    ) -> Result<Option<Vec<crate::file::Row>>, StoreError> {
-        let limit = rows.min(MAX_ROWS);
-        self.step(workspace, output, active, limit, None)
-    }
-
-    /// Visits one bounded delivery from captured storage. Its versions borrow the selected source;
-    /// the second callback argument counts newly retained rows, including any still pending.
-    /// It holds at most `rows` versions. As with `read_with`, the output callback reserves an
-    /// absolute size.
-    pub fn visit_storage<'call>(
+    pub fn visit<'call>(
         &mut self,
         workspace: &'call mut Charge,
         output: &'call (dyn Fn(usize) -> Result<(), StoreError> + Sync),
@@ -481,11 +393,66 @@ impl Rows {
         receive: &'call mut Receive<'call>,
     ) -> Result<bool, StoreError> {
         let visit = Visit { rows, consumer: Consumer::Versions(receive) };
-        self.storage_step(workspace, output, active, visit)
+        self.step(workspace, output, active, visit)
     }
 
-    /// Counts one checked selection without owning its rows. A closed region is checked
-    /// through its selected versions, including clipped regions and deletions.
+    /// Copies one delivery into owned rows, for a reader that keeps them past the delivery. As
+    /// [`Rows::visit`], with `output` reserving the copies beside what the cursor holds. None past
+    /// the last row.
+    pub fn read_with(
+        &mut self,
+        workspace: &mut Charge,
+        output: &(dyn Fn(usize) -> Result<(), StoreError> + Sync),
+        active: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<Vec<crate::file::Row>>, StoreError> {
+        self.copied(workspace, output, active, NonZeroUsize::MIN)
+    }
+
+    /// As [`Rows::read_with`], for a delivery of at most `rows` versions.
+    fn copied(
+        &mut self,
+        workspace: &mut Charge,
+        output: &(dyn Fn(usize) -> Result<(), StoreError> + Sync),
+        active: Option<&dyn Fn() -> bool>,
+        rows: NonZeroUsize,
+    ) -> Result<Option<Vec<crate::file::Row>>, StoreError> {
+        let entry = self.entry().cloned();
+        #[expect(
+            clippy::disallowed_types,
+            reason = "the visit's output callback is shared; it records the last reservation the copies grow from"
+        )]
+        let held = core::sync::atomic::AtomicUsize::new(0);
+        let reserve = |bytes: usize| {
+            held.store(bytes, core::sync::atomic::Ordering::Relaxed);
+            output(bytes)
+        };
+        let mut copied = Vec::new();
+        let visited = self.visit(workspace, &reserve, active, rows, &mut |versions, _| {
+            let mut bytes = 0_usize;
+            for version in versions {
+                let version = version?;
+                let (slots, held_slots) = grown(&copied, 1)?;
+                let row = crate::file::raw::owned_bytes(&version, entry.as_ref())?;
+                let total = held
+                    .load(core::sync::atomic::Ordering::Relaxed)
+                    .checked_add(held_slots)
+                    .and_then(|total| total.checked_add(bytes))
+                    .and_then(|total| total.checked_add(row))
+                    .ok_or(StoreError::SizeOverflow)?;
+                output(total)?;
+                let Ok(()) = copied.try_reserve_exact(slots - copied.len()) else {
+                    return Err(StoreError::OutOfMemory);
+                };
+                copied.push(crate::file::raw::owned(&version, entry.as_ref(), row)?);
+                bytes += row;
+            }
+            Ok(())
+        })?;
+        Ok(if visited { Some(copied) } else { None })
+    }
+
+    /// Counts one checked selection of captured storage without owning its rows. A closed region
+    /// is checked through its selected versions, including clipped regions and deletions.
     pub fn count_storage(
         &mut self,
         workspace: &mut Charge,
@@ -493,19 +460,6 @@ impl Rows {
         active: Option<&dyn Fn() -> bool>,
         rows: NonZeroUsize,
     ) -> Result<Option<usize>, StoreError> {
-        let mut count = 0;
-        let visit = Visit { rows, consumer: Consumer::Count(&mut count) };
-        let visited = self.storage_step(workspace, output, active, visit)?;
-        Ok(if visited { Some(count) } else { None })
-    }
-
-    fn storage_step<'call>(
-        &mut self,
-        workspace: &'call mut Charge,
-        output: &'call (dyn Fn(usize) -> Result<(), StoreError> + Sync),
-        active: Option<&'call dyn Fn() -> bool>,
-        visit: Visit<'call>,
-    ) -> Result<bool, StoreError> {
         if !self.fixed
             || !matches!(
                 self.kind.0,
@@ -517,8 +471,10 @@ impl Rows {
         {
             return Err(StoreError::InvalidCursor);
         }
-        self.step(workspace, output, active, NonZeroUsize::MIN, Some(visit))
-            .map(|next| next.is_some())
+        let mut count = 0;
+        let visit = Visit { rows, consumer: Consumer::Count(&mut count) };
+        let visited = self.step(workspace, output, active, visit)?;
+        Ok(if visited { Some(count) } else { None })
     }
 
     fn step<'call>(
@@ -526,18 +482,14 @@ impl Rows {
         admit: &'call mut Charge,
         output: &'call (dyn Fn(usize) -> Result<(), StoreError> + Sync),
         active: Option<&'call dyn Fn() -> bool>,
-        limit: NonZeroUsize,
-        visit: Option<Visit<'call>>,
-    ) -> Result<Option<Vec<crate::file::Row>>, StoreError> {
+        visit: Visit<'call>,
+    ) -> Result<bool, StoreError> {
         let original_first = self.first;
         let original_done = self.done;
         let mut call = Call {
             admit,
             output,
             active,
-            limit,
-            rows: Vec::new(),
-            bytes: 0,
             cursor_bytes: 0,
             rollback_bytes: 0,
             // reason: the first advance of a call keeps the position it started from, which a
@@ -561,26 +513,23 @@ impl Rows {
                 self.after = call.original_after;
             }
         }
-        Ok(if result? { Some(call.rows) } else { None })
+        result
     }
 
-    /// Whether the call presented rows or answered its visit.
+    /// Whether the call answered its visit.
     fn drive(&mut self, call: &mut Call<'_>) -> Result<bool, StoreError> {
-        let mut presented = false;
-        // Bound: a turn fills some of the room, passes a source of the range, or finds its
-        // generation drained into the files of a later publication.
-        while let Some(room) = call.room() {
-            match self.turn(call, &room)? {
+        // Bound: a turn answers the visit, passes a source of the range, or finds its generation
+        // drained into the files of a later publication.
+        loop {
+            match self.turn(call)? {
                 Turn::Again => {}
-                Turn::Presented => presented = true,
                 Turn::Visited => return Ok(true),
-                Turn::Ended => break,
+                Turn::Ended => return Ok(false),
             }
         }
-        Ok(presented)
     }
 
-    fn turn(&mut self, call: &mut Call<'_>, room: &Room) -> Result<Turn, StoreError> {
+    fn turn(&mut self, call: &mut Call<'_>) -> Result<Turn, StoreError> {
         if call.cancelled() {
             return Err(StoreError::QueryClosed);
         }
@@ -602,7 +551,7 @@ impl Rows {
         if (self.fixed || self.prepared.is_some())
             && let Some(FileProgress::Open(file)) = self.file.take()
         {
-            return self.read_open(call, room, file);
+            return self.read_open(call, file);
         }
         if let Some(prepared) = &self.prepared {
             let prepared = Arc::clone(prepared);
@@ -612,7 +561,7 @@ impl Rows {
             let blocks = (*covered.start()).max(*self.blocks.start())
                 ..=(*covered.end()).min(*self.blocks.end());
             let kind = self.kind.0.clone();
-            return self.read_file(call, room, &kind, file, blocks, 0);
+            return self.read_file(call, &kind, file, blocks, 0);
         }
         let core = Arc::clone(&self.core);
         let files = if self.fixed { None } else { Some(core.files.read()) };
@@ -640,7 +589,7 @@ impl Rows {
                 self.read_generation(call, &generation, blocks, &published)
             }
             Source::File { kind, record } => {
-                self.read_file(call, room, &kind, record, blocks, published.published.revision)
+                self.read_file(call, &kind, record, blocks, published.published.revision)
             }
             Source::Snapshot => {
                 // reason: a reconstructed snapshot reads the publication this cursor
@@ -668,15 +617,6 @@ impl Rows {
         Turn::Again
     }
 
-    fn deliver(&mut self, call: &mut Call<'_>) -> Turn {
-        if let Some(row) = call.rows.last() {
-            let after = (row.block, Vec::from(row.key()));
-            self.keep_position(call);
-            self.after = Some(after);
-        }
-        Turn::Presented
-    }
-
     fn read_generation(
         &mut self,
         call: &mut Call<'_>,
@@ -684,60 +624,56 @@ impl Rows {
         blocks: RangeInclusive<u32>,
         published: &crate::store::Committed,
     ) -> Result<Turn, StoreError> {
+        let source = if self.fixed {
+            Arc::clone(published.lineage(generation))
+        } else if let Some(source) = generation.source() {
+            source
+        } else {
+            // reason: a cleared generation's rows lie in the files the drain installed, which
+            // the lease keeps and a later publication names, so a held publication moves on,
+            // as a kept reader's does.
+            if let Some(through) = &mut self.through {
+                *through = self.core.published.load_full();
+            }
+            return Ok(Turn::Again);
+        };
+        if self.is_merkle() {
+            return self.visit_merkle(call, source.changes(), blocks);
+        }
+        self.visit_generation(call, source.changes(), blocks)
+    }
+
+    /// Visits a generation's next Merkle row.
+    fn visit_merkle(
+        &mut self,
+        call: &mut Call<'_>,
+        changes: &[Arc<crate::changes::Changes>],
+        blocks: RangeInclusive<u32>,
+    ) -> Result<Turn, StoreError> {
         let after = self
             .after
             .as_ref()
             .map(|(block, key)| crate::generation::Resume { block: *block, key });
-        let retained = self.retained() + call.rollback_bytes;
-        let direction = self.direction;
-        let (entry, prefix) = if self.is_merkle() {
-            (None, None)
-        } else {
-            (
-                Some(self.entry().expect("a storage generation source has an entry")),
-                Some(self.entry_prefix()),
-            )
-        };
-        if self.fixed {
-            let source = published.lineage(generation);
-            if call.visit.is_some() {
-                return self.visit_generation(call, source.changes(), blocks);
-            }
-            let next = crate::generation::lineage_next(
-                source.changes(),
-                entry,
-                prefix,
-                blocks.clone(),
-                after.as_ref(),
-                direction,
-                |key, block, value| generation_row(call, retained, key, block, value.as_ref()),
-            )?;
-            return Ok(match next {
-                Some(()) => self.deliver(call),
-                None => self.pass(call, &blocks),
-            });
-        }
-        let next = generation.ordered_next(
-            entry,
-            prefix,
+        let held = self.retained() + call.cursor_bytes + call.rollback_bytes;
+        let (output, consumer) = (call.output, &mut call.visit.consumer);
+        let next = crate::generation::lineage_next(
+            changes,
+            None,
+            None,
             blocks.clone(),
             after.as_ref(),
-            direction,
-            |key, block, value| generation_row(call, retained, key, block, value.as_ref()),
+            self.direction,
+            |key, block, value| {
+                output(held.checked_add(key.len()).ok_or(StoreError::SizeOverflow)?)?;
+                let version = crate::file::Version { key, block, value };
+                consumer.receive(&mut core::iter::once(Ok(version)), 1)?;
+                Ok((block, Vec::from(key)))
+            },
         )?;
-        match next {
-            crate::generation::Lookup::Cleared => {
-                // reason: a cleared generation's rows lie in the files the drain
-                // installed, which the lease keeps and a later publication names,
-                // so a held publication moves on, as a kept reader's does.
-                if let Some(through) = &mut self.through {
-                    *through = self.core.published.load_full();
-                }
-                Ok(Turn::Again)
-            }
-            crate::generation::Lookup::Absent => Ok(self.pass(call, &blocks)),
-            crate::generation::Lookup::Found(()) => Ok(self.deliver(call)),
-        }
+        let Some(resume) = next else { return Ok(self.pass(call, &blocks)) };
+        self.keep_position(call);
+        self.after = Some(resume);
+        Ok(Turn::Visited)
     }
 
     fn visit_generation(
@@ -755,7 +691,7 @@ impl Rows {
         let mut last = after;
         let mut versions: Vec<crate::file::Version<'_>> = Vec::new();
         let mut bytes = 0_usize;
-        let visit = call.visit.as_mut().ok_or(StoreError::InvalidCursor)?;
+        let visit = &mut call.visit;
         while versions.len() < visit.rows.get() && bytes < BATCH_BYTES {
             let Some(((block, key), presented)) = crate::generation::lineage_storage(
                 changes,
@@ -814,7 +750,6 @@ impl Rows {
     fn read_file(
         &mut self,
         call: &mut Call<'_>,
-        room: &Room,
         kind: &Kind,
         record: &crate::pin::Kept,
         blocks: RangeInclusive<u32>,
@@ -837,7 +772,7 @@ impl Rows {
         if fixed {
             let pages = pin.owned().into_region(&region, opening, region_bytes)?;
             let cursor = self.open_cursor(pages, cursor)?;
-            return self.read_open(call, room, Box::new(cursor));
+            return self.read_open(call, Box::new(cursor));
         }
         let pages = pin.opened(&region, opening, region_bytes)?;
         let mut cursor = self.open_cursor(pages, cursor)?;
@@ -846,7 +781,7 @@ impl Rows {
         }) {
             cursor.rows.restore_block_scan(resume.scan);
         }
-        let result = self.read_page(call, room, &mut cursor, owner);
+        let result = self.read_page(call, &mut cursor, owner);
         let resumable = result.is_ok() || !call.chronological_read;
         if !self.done && !matches!(result, Ok(Turn::Again)) && resumable {
             let (scan, bytes) = cursor.rows.take_block_scan()?;
@@ -884,18 +819,17 @@ impl Rows {
     fn read_open(
         &mut self,
         call: &mut Call<'_>,
-        room: &Room,
         mut cursor: Box<FileCursor<'static>>,
     ) -> Result<Turn, StoreError> {
         if !crate::import::same(call.admit.budget(), cursor.charge.budget()) {
             cursor.charge = file_workspace(call, cursor.workspace)?;
         }
-        let result = self.read_page(call, room, &mut cursor, size_of::<FileCursor<'_>>());
+        let result = self.read_page(call, &mut cursor, size_of::<FileCursor<'_>>());
         let in_source =
             cursor.position.first == self.first || cursor.position.blocks.contains(&self.first);
-        let counting = matches!(call.visit, Some(Visit { rows: _, consumer: Consumer::Count(_) }));
+        let counting = matches!(call.visit.consumer, Consumer::Count(_));
         let retained = !self.done && in_source && !counting;
-        if matches!(result, Ok(Turn::Presented | Turn::Visited)) && retained {
+        if matches!(result, Ok(Turn::Visited)) && retained {
             cursor.position.first = self.first;
             self.file = Some(FileProgress::Open(cursor));
         }
@@ -913,13 +847,12 @@ impl Rows {
     fn read_page(
         &mut self,
         call: &mut Call<'_>,
-        room: &Room,
         cursor: &mut FileCursor<'_>,
         owner: usize,
     ) -> Result<Turn, StoreError> {
         let held = self.retained() + call.rollback_bytes + call.cursor_bytes + owner;
         call.reserve(held + cursor.pass_bytes)?;
-        if let Some(Visit { rows: _, consumer: Consumer::Count(count) }) = &mut call.visit {
+        if let Consumer::Count(count) = &mut call.visit.consumer {
             let exact = self.exact_key();
             call.chronological_read = true;
             let checked = cursor.rows.count_storage(exact, call.active);
@@ -936,44 +869,19 @@ impl Rows {
         let blocks = &cursor.position.blocks;
         let Some(next) = next? else { return Ok(self.pass(call, blocks)) };
         let space = held + cursor.pass_bytes;
-        if let Some(visit) = &mut call.visit {
-            (call.output)(next.checked_add(space).ok_or(StoreError::CountOverflow)?)?;
-            let exact = self.exact_key();
-            call.chronological_read = true;
-            let Consumer::Versions(receive) = &mut visit.consumer else {
-                unreachable!("the count consumes its selected region before value delivery")
-            };
-            cursor.rows.visit_storage(visit.rows.get(), exact, *receive)?;
-            self.record_file_reads(cursor);
-            if let Some((block, key)) = cursor.rows.take_scanned() {
-                self.keep_position(call);
-                self.scanned(block, key);
-            }
-            return Ok(Turn::Visited);
-        }
-        call.chronological_read = true;
-        let presented = cursor.rows.present(room.rows, room.bytes.get())?;
-        let (count, size) = (presented.len(), presented.bytes());
-        let (direction, after) = (self.row_direction(), &self.after);
+        (call.output)(next.checked_add(space).ok_or(StoreError::CountOverflow)?)?;
         let exact = self.exact_key();
-        let taken = call.take(space, count, size, |rows, _| {
-            presented.copy(
-                |block, key| {
-                    exact.is_none_or(|wanted| wanted == key)
-                        && after.as_ref().is_none_or(|(last, place)| {
-                            follows(&(block, key), &(*last, place.as_slice()), direction)
-                        })
-                },
-                rows,
-            )
-        });
+        call.chronological_read = true;
+        let Visit { rows, consumer: Consumer::Versions(receive) } = &mut call.visit else {
+            unreachable!("the count consumes its selected region before value delivery")
+        };
+        cursor.rows.visit(rows.get(), exact, *receive)?;
         self.record_file_reads(cursor);
-        taken?;
         if let Some((block, key)) = cursor.rows.take_scanned() {
             self.keep_position(call);
             self.scanned(block, key);
         }
-        Ok(Turn::Presented)
+        Ok(Turn::Visited)
     }
 
     fn record_file_reads(&mut self, file: &mut FileCursor<'_>) {
@@ -995,7 +903,6 @@ impl Rows {
         publication: Arc<crate::state::kept::Publication>,
     ) -> Result<Option<(Vec<crate::file::Row>, Charge)>, StoreError> {
         let entry = snapshot_entry(&self.kind.0, *self.blocks.start())?;
-        let delivered_bytes = call.delivered_bytes();
         let mut page_memory = call.admit.split(0);
         let admitted = call.output;
         let point = *self.blocks.start();
@@ -1008,10 +915,7 @@ impl Rows {
         let counters = &mut self.reads;
         let page_rows = usize::try_from(crate::file::PAGE_ROWS).expect("a page's rows fit usize");
         let limit = crate::import::history::point::Limit {
-            rows: match &call.visit {
-                Some(visit) => visit.rows.get().min(page_rows),
-                None => page_rows,
-            },
+            rows: call.visit.rows.get().min(page_rows),
             bytes: crate::file::PAGE_BYTES,
         };
         let (page, reads) = crate::import::history::point::read(
@@ -1026,14 +930,7 @@ impl Rows {
             // reason: a snapshot delivery labels each row with its point.
             crate::import::history::point::Provenance::Applied,
             &mut page_memory,
-            &mut |file| {
-                reserve_counter(
-                    counters,
-                    &|bytes| reserve_beside(delivered_bytes, bytes, admitted),
-                    position_bytes,
-                    &file,
-                )
-            },
+            &mut |file| reserve_counter(counters, admitted, position_bytes, &file),
             call.active,
         );
         for FileReads { file, bytes, payloads, metadata, cached } in reads {
@@ -1065,30 +962,16 @@ impl Rows {
             + last_bytes;
         let bytes = page.iter().map(crate::file::raw::Row::capacity).sum::<usize>();
         let after = last.map(|(_, key)| (point, Vec::from(key)));
-        if let Some(visit) = &mut call.visit {
-            (call.output)(held + bytes)?;
-            page.retain(|row| row.payload().first() != Some(&0));
-            for row in &mut page {
-                row.block = point;
-            }
-            drop(page_memory);
-            visit.consumer.snapshot(&page)?;
-            self.keep_position(call);
-            self.after = after;
-            return Ok(Turn::Visited);
+        (call.output)(held + bytes)?;
+        page.retain(|row| row.payload().first() != Some(&0));
+        for row in &mut page {
+            row.block = point;
         }
-        call.take(held, page.len(), bytes, |rows, _| {
-            page.retain(|row| row.payload().first() != Some(&0));
-            for row in &mut page {
-                row.block = point;
-            }
-            rows.append(&mut page);
-            Ok(())
-        })?;
         drop(page_memory);
+        call.visit.consumer.snapshot(&page)?;
         self.keep_position(call);
         self.after = after;
-        Ok(Turn::Presented)
+        Ok(Turn::Visited)
     }
 
     fn read_bodies(
@@ -1102,29 +985,26 @@ impl Rows {
             reason = "without a finalized head the body source has no blocks beyond genesis"
         )]
         let finalized = published.published.finalized.map_or(0, |(number, _)| number);
-        let retained = self.retained();
-        let next = body_next(
-            &published.read,
-            blocks.clone(),
+        // reason: the cursor keeps a copy of a body's four-byte key.
+        let held = self.retained() + call.rollback_bytes + call.cursor_bytes + 4;
+        let (output, visit) = (call.output, &mut call.visit);
+        let walk = BodyWalk {
+            blocks: blocks.clone(),
             finalized,
-            self.direction,
-            self.after.as_ref().map(|(block, _)| *block),
-            |number, version, body| {
-                // reason: a body row is its four-byte key, its tag and the body, and the cursor
-                // keeps a copy of its key.
-                let (key, payload) = (4_usize, body.len().saturating_add(1));
-                let held = retained + call.rollback_bytes + call.cursor_bytes + key;
-                let bytes = payload.checked_add(key).ok_or(StoreError::SizeOverflow)?;
-                call.take(held, 1, bytes, |rows, allowance| {
-                    rows.push(crate::file::raw::body(number, version, &[body], allowance)?);
-                    Ok(())
-                })
-            },
-        )?;
-        match next {
-            None => Ok(self.pass(call, &blocks)),
-            Some(()) => Ok(self.deliver(call)),
-        }
+            direction: self.direction,
+            after: self.after.as_ref().map(|(block, _)| *block),
+            rows: visit.rows,
+        };
+        let last = bodies_next(&published.read, walk, |versions, count, bytes| {
+            let slots = count.checked_mul(size_of::<crate::file::Version<'_>>());
+            let total = slots.and_then(|slots| slots.checked_add(bytes + held));
+            output(total.ok_or(StoreError::SizeOverflow)?)?;
+            visit.consumer.receive(versions, count)
+        })?;
+        let Some(last) = last else { return Ok(self.pass(call, &blocks)) };
+        self.keep_position(call);
+        self.after = Some((last, Vec::from(last.to_be_bytes())));
+        Ok(Turn::Visited)
     }
 
     fn next_source<'published>(
@@ -1214,36 +1094,25 @@ fn reserve_counter(
     Ok(())
 }
 
-fn generation_row(
-    call: &mut Call<'_>,
-    retained: usize,
-    key: &[u8],
-    block: u32,
-    value: Option<&StorageBytes<&[u8]>>,
-) -> Result<(), StoreError> {
-    use crate::file::raw::StorageRow as _;
-    let payload = crate::file::Row::payload_bytes(value.copied());
-    let held = retained
-        .checked_add(call.cursor_bytes)
-        .and_then(|bytes| bytes.checked_add(key.len()))
-        .ok_or(StoreError::SizeOverflow)?;
-    let bytes = payload.checked_add(key.len()).ok_or(StoreError::SizeOverflow)?;
-    call.take(held, 1, bytes, |rows, allowance| {
-        rows.push(crate::file::raw::storage(key, block, value.copied(), allowance)?);
-        Ok(())
-    })
-}
-
-/// The next block's open body after `after` in the walk's order, passed to `receive` with its
-/// state version and its body row.
-fn body_next<T>(
-    read: &ReadTransaction,
+/// Where a body walk goes: its blocks and their finalized end, its direction, the block it
+/// resumes after and the most bodies it delivers.
+struct BodyWalk {
     blocks: RangeInclusive<u32>,
     finalized: u32,
     direction: Direction,
     after: Option<u32>,
-    receive: impl FnOnce(u32, sp_storage::StateVersion, &[u8]) -> Result<T, StoreError>,
-) -> Result<Option<T>, StoreError> {
+    rows: NonZeroUsize,
+}
+
+/// The next open bodies after `after` in the walk's order, at most `rows` of them and past the
+/// first within the delivery's bytes, passed to `receive` as versions with their count and bytes;
+/// the last block passed, or none past the walk.
+fn bodies_next(
+    read: &ReadTransaction,
+    walk: BodyWalk,
+    receive: impl FnOnce(&mut Versions<'_>, usize, usize) -> Result<(), StoreError>,
+) -> Result<Option<u32>, StoreError> {
+    let BodyWalk { blocks, finalized, direction, after, rows } = walk;
     let blocks = match (after, direction) {
         (None, _) => blocks,
         (Some(block), Direction::Forward) => match block.checked_add(1) {
@@ -1259,21 +1128,33 @@ fn body_next<T>(
         return Ok(None);
     }
     let bodies = read.open_table(crate::block::BODIES)?;
-    let Some(row) = ordered(crate::block::rows(read, blocks, finalized)?, direction).next() else {
-        return Ok(None);
-    };
-    let (key, row) = row?;
-    let key = key.value();
-    let Some(version) = crate::block::version(row.value().body) else {
-        return Err(StoreError::MissingBody { block: key.number });
-    };
-    let Some(body) = bodies.get(key)? else { return Err(StoreError::MissingRecord) };
-    // reason: the cursor hands the open row on as a body file's row, whose readers refuse a
-    // malformed body as a malformed source; the open row's damage is the store's.
-    for extrinsic in crate::block::extrinsics(body.value(), crate::block::damaged)? {
-        let _ = extrinsic?;
+    let mut held = Vec::new();
+    let mut bytes = 0_usize;
+    for row in ordered(crate::block::rows(read, blocks, finalized)?, direction) {
+        let full = held.len() >= rows.get();
+        if full || bytes >= BATCH_BYTES {
+            break;
+        }
+        let (key, row) = row?;
+        let key = key.value();
+        let Some(version) = crate::block::version(row.value().body) else {
+            return Err(StoreError::MissingBody { block: key.number });
+        };
+        let Some(body) = bodies.get(key)? else { return Err(StoreError::MissingRecord) };
+        // reason: the cursor hands the open row on as a body file's row, whose readers refuse a
+        // malformed body as a malformed source; the open row's damage is the store's.
+        for extrinsic in crate::block::extrinsics(body.value(), crate::block::damaged)? {
+            let _ = extrinsic?;
+        }
+        bytes = bytes.saturating_add(body.value().len());
+        held.push((key.number.to_be_bytes(), key.number, version, body));
     }
-    receive(key.number, version, body.value()).map(Some)
+    let Some(&(_, last, _, _)) = held.last() else { return Ok(None) };
+    let mut versions = held.iter().map(|(key, number, version, body)| {
+        Ok(crate::file::Version::body(key, *number, *version, body.value()))
+    });
+    receive(&mut versions, held.len(), bytes)?;
+    Ok(Some(last))
 }
 
 struct Candidate<'published> {
@@ -1864,14 +1745,11 @@ mod tests {
             let limit = 64 << 20;
             let budget = Arc::new(shukuzo_core::memory::Budget::new(limit).unwrap());
             let mut workspace = budget.charge(0).unwrap();
-            let first =
-                rows.read_rows_with(&mut workspace, &|_| Ok(()), None, target).unwrap().unwrap();
+            let first = rows.copied(&mut workspace, &|_| Ok(()), None, target).unwrap().unwrap();
             assert!(first.len() > 1 && first.len() < 64);
             assert!(budget.remaining_shared() < limit);
             let mut found: Vec<_> = first.into_iter().map(|row| row.block).collect();
-            while let Some(page) =
-                rows.read_rows_with(&mut workspace, &|_| Ok(()), None, target).unwrap()
-            {
+            while let Some(page) = rows.copied(&mut workspace, &|_| Ok(()), None, target).unwrap() {
                 found.extend(page.into_iter().map(|row| row.block));
             }
             assert_eq!(found, super::ordered(values.clone(), direction).collect::<Vec<_>>());
@@ -1893,7 +1771,8 @@ mod tests {
     }
 
     /// The file reader's charge holds its workspace. What the call reserves beside it is the pass,
-    /// the cursor and the row it copies. A resumed reader's pass holds no workspace either.
+    /// the cursor, the next row the visit admits and its copy. A resumed reader's pass holds no
+    /// workspace either.
     #[test]
     fn a_file_readers_workspace_is_charged_once() {
         const MAX_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -1926,7 +1805,9 @@ mod tests {
             + 2 * key.len();
         let beside = size_of_val(page.as_slice()) + copied + cursor;
         assert!(reader > beside, "a second {reader} would not show beside {beside}");
-        assert!(*largest.lock() <= pass + beside, "{} beside {reader}", *largest.lock());
+        // reason: the visit reserves its next row and slot before the copy reserves them again.
+        let next = page[0].capacity() + size_of::<crate::file::raw::Row>();
+        assert!(*largest.lock() <= pass + beside + next, "{} beside {reader}", *largest.lock());
     }
 
     /// The reader and what the call reserves draw on one account, as in a query's pool. One byte
@@ -2020,67 +1901,65 @@ mod tests {
         rows
     }
 
-    /// As many rows as the limit are one delivery, from all their files.
+    /// As many rows as the limit are one delivery.
     #[test]
     fn a_delivery_at_its_rows_takes_them_all() {
-        assert_eq!(deliveries(super::MAX_ROWS.get()), [super::MAX_ROWS.get()]);
+        assert_eq!(deliveries(100, 100), [100]);
     }
 
     /// The row past the limit waits for the next delivery.
     #[test]
     fn a_delivery_past_its_rows_leaves_the_rest() {
-        assert_eq!(deliveries(super::MAX_ROWS.get() + 1), [super::MAX_ROWS.get(), 1]);
+        assert_eq!(deliveries(101, 100), [100, 1]);
     }
 
-    /// The rows of each delivery from `count` changes in files of 128 blocks, asked for all of
-    /// them at once.
-    fn deliveries(count: usize) -> Vec<usize> {
+    /// The rows of each delivery of at most `wanted` rows from `count` changes in one file.
+    fn deliveries(count: usize, wanted: usize) -> Vec<usize> {
         let (_directory, store, kind) = closed_changes(&[37_u8; 32], &vec![vec![7_u8]; count]);
         let mut rows = captured(&store, &kind, u32::try_from(count).unwrap());
         let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
         let mut workspace = budget.charge(0).unwrap();
-        let wanted = core::num::NonZeroUsize::new(count).unwrap();
+        let wanted = core::num::NonZeroUsize::new(wanted).unwrap();
         let mut lengths = Vec::new();
-        while let Some(page) =
-            rows.read_rows_with(&mut workspace, &|_| Ok(()), None, wanted).unwrap()
-        {
+        while let Some(page) = rows.copied(&mut workspace, &|_| Ok(()), None, wanted).unwrap() {
             lengths.push(page.len());
         }
-        assert!(rows.reads().count() > 1, "the changes lie in more than one file");
+        assert_eq!(rows.reads().count(), 1, "the changes lie in one file");
         lengths
     }
 
-    /// Two rows that come to the limit with their slots fill a delivery.
+    /// Two rows whose keys and payloads come to the pass's limit fill a delivery.
     #[test]
     fn a_delivery_at_its_bytes_takes_no_more() {
         assert_eq!(first_delivery(super::BATCH_BYTES / 2), 2);
     }
 
-    /// Two rows that fall short of the limit leave room, which the next row can pass.
+    /// Two rows past the pass's limit leave the second for the next delivery.
     #[test]
-    fn a_delivery_short_of_its_bytes_takes_one_more_row() {
-        assert_eq!(first_delivery(super::BATCH_BYTES / 2 - 1), 3);
+    fn a_delivery_past_its_bytes_leaves_the_last_row() {
+        assert_eq!(first_delivery(super::BATCH_BYTES / 2 + 1), 1);
     }
 
-    /// The rows of the first delivery from four rows that each take `bytes` with their slot.
+    /// The rows of the first delivery from four rows whose keys and payloads each take `bytes`.
     fn first_delivery(bytes: usize) -> usize {
-        let (key, slot) = ([31_u8; 32], size_of::<crate::file::Row>());
+        let key = [31_u8; 32];
         let sample = vec![0_u8; bytes];
         let stored = StorageBytes::inline(sample.as_slice());
         let framed = crate::file::raw::storage_bytes(&key, Some(&stored)).unwrap();
-        let value = vec![0_u8; bytes - slot - (framed - bytes)];
+        let value = vec![0_u8; bytes - (framed - bytes)];
         let (_directory, store, kind) = closed_changes(&key, &vec![value; 4]);
         let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
+        let wanted = core::num::NonZeroUsize::new(4).unwrap();
         let page = captured(&store, &kind, 4)
-            .read_rows_with(&mut budget.charge(0).unwrap(), &|_| Ok(()), None, super::MAX_ROWS)
+            .copied(&mut budget.charge(0).unwrap(), &|_| Ok(()), None, wanted)
             .unwrap()
             .unwrap();
-        assert!(page.iter().all(|row| crate::file::raw::Row::bytes(row) + slot == bytes));
+        assert!(page.iter().all(|row| crate::file::raw::Row::bytes(row) == bytes));
         page.len()
     }
 
-    /// Each open body is one presentation and no delivery ends with one. It ends at its rows or
-    /// past the last. A refused body refuses the delivery, whose position stays.
+    /// A delivery joins open bodies across blocks. It ends at its rows or past the last. A
+    /// refused copy refuses the delivery, whose position stays.
     #[test]
     fn a_delivery_joins_open_bodies_across_blocks() {
         let first = 4 * crate::store::SEGMENT_BLOCKS;
@@ -2115,14 +1994,14 @@ mod tests {
                     Ok(())
                 };
                 let limit = core::num::NonZeroUsize::new(limit).unwrap();
-                let page = rows.read_rows_with(&mut workspace, &output, None, limit)?;
+                let page = rows.copied(&mut workspace, &output, None, limit)?;
                 Ok::<_, crate::StoreError>(
                     page.map(|page| page.iter().map(|row| row.block).collect::<Vec<u32>>()),
                 )
             };
             assert_eq!(read(1, usize::MAX).unwrap().unwrap(), expected[..1]);
             assert_eq!(read(3, usize::MAX).unwrap().unwrap(), expected[1..4]);
-            let refused = read(crate::file::raw::paged::ROWS, 2).unwrap_err();
+            let refused = read(crate::file::raw::paged::ROWS, 1).unwrap_err();
             assert_eq!(refused.kind(), crate::ErrorKind::Exhausted);
             let rest = read(crate::file::raw::paged::ROWS, usize::MAX).unwrap().unwrap();
             assert_eq!(rest, expected[4..]);

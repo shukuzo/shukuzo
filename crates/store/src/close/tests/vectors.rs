@@ -149,6 +149,7 @@ fn file(
                     .unwrap()
                 })
                 .collect();
+            let encoded = crate::tests::versions(&encoded);
             admit.grow(crate::import::batch_bytes(entry, &encoded).unwrap()).unwrap();
             let batch = crate::import::batch(
                 entry,

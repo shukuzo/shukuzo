@@ -7,6 +7,7 @@ use arrow::array::{ArrayRef, Int64Array, UInt32Array};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use frame_decode::storage::encode_storage_key_prefix;
@@ -139,29 +140,43 @@ fn direct(
     let mut admit = memory::admission("typed history columns", &pool);
     let mut batches = Vec::new();
     let mut total = 0;
+    let reserve = |bytes| {
+        reading
+            .try_resize(bytes)
+            .map_err(|err| shukuzo_store::StoreError::MemoryAdmission(Box::new(err)))
+    };
     loop {
-        let rows = {
-            let mut workspace = memory::admission("cursor workspace", &pool);
-            scan.read_with(
-                &mut workspace,
-                &|bytes| {
-                    reading
-                        .try_resize(bytes)
-                        .map_err(|err| shukuzo_store::StoreError::MemoryAdmission(Box::new(err)))
-                },
-                None,
-            )
-            .unwrap()
-        };
-        let Some(rows) = rows else { break };
-        match &columns {
-            Some(columns) => batches.extend(
-                typed
-                    .decode_rows(rows, &entry, Some(&columns[..]), None, None, admit.split(0))
-                    .unwrap()
-                    .map(Result::unwrap),
-            ),
-            None => total += Storage::count_native_rows(&rows).unwrap(),
+        let mut workspace = memory::admission("cursor workspace", &pool);
+        let visited = scan
+            .visit(&mut workspace, &reserve, None, NonZeroUsize::MIN, &mut |rows, _| {
+                let versions = rows.collect::<Result<Vec<_>, _>>()?;
+                match &columns {
+                    Some(columns) => batches.extend(
+                        typed
+                            .decode_versions(
+                                &versions,
+                                &entry,
+                                Some(&columns[..]),
+                                None,
+                                None,
+                                admit.split(0),
+                            )
+                            .unwrap()
+                            .map(Result::unwrap),
+                    ),
+                    None => {
+                        total += shukuzo_store::import::count(
+                            &entry,
+                            &versions,
+                            shukuzo_store::import::Empty::Include,
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        if !visited {
+            break;
         }
     }
     if columns.is_none() {

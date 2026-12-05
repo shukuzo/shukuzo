@@ -460,7 +460,7 @@ fn commits_in_one_transaction() {
                     },
                 )
                 .unwrap(),
-            crate::generation::Lookup::Found(header1.number)
+            crate::generation::tests::Lookup::Found(header1.number)
         );
         drop(frozen);
         assert!(store.drain(&closing, None).unwrap());

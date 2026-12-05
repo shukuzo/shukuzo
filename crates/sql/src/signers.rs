@@ -210,7 +210,7 @@ impl Relation {
             )?;
             let mut rows = outcome::Rows::new(Arc::new(projection), charge.split(0), None);
             relation.read(limit, active, |block, body| {
-                let bytes = table::batch_bytes(&body);
+                let bytes = body.get_array_memory_size();
                 charge.grow(bytes).map_err(lookup::memory)?;
                 let body = schema::output::owned(body, charge.split(bytes))
                     .map_err(external("indexed extrinsics"))?;

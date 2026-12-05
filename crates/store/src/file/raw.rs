@@ -1,7 +1,7 @@
 //! Kept history files' rows, frames and read accounting (SHUKUZO 3.11). Every row region of a
 //! kept file is paged.
 
-use shukuzo_core::merkle::StorageBytes;
+use shukuzo_core::merkle::{Entry, StorageBytes};
 pub mod paged;
 
 use crate::{ErrorKind, StoreError};
@@ -310,8 +310,8 @@ pub(crate) fn key_order(
     right: &[u8],
 ) -> Result<core::cmp::Ordering, StoreError> {
     if matches!(kind, PayloadKind::Merkle) {
-        let left_owned = shukuzo_core::merkle::Entry::of(left).into_owned();
-        let right_owned = shukuzo_core::merkle::Entry::of(right).into_owned();
+        let left_owned = Entry::of(left).into_owned();
+        let right_owned = Entry::of(right).into_owned();
         if left_owned.bytes() != left || right_owned.bytes() != right {
             return Err(StoreError::MalformedPage);
         }
@@ -370,6 +370,16 @@ impl Row {
     /// The row's native payload.
     pub fn payload(&self) -> &[u8] {
         self.bytes.get(self.key_end..).expect("a row's key ends within its bytes")
+    }
+
+    /// The storage version the row holds.
+    pub fn version(&self) -> Result<crate::file::Version<'_>, StoreError> {
+        crate::file::Version::checked(self.key(), self.block, self.payload())
+    }
+
+    /// The body version a body file's row holds.
+    pub fn body_version(&self) -> Result<crate::file::Version<'_>, StoreError> {
+        crate::file::Version::native(PayloadKind::Extrinsic, self.key(), self.block, self.payload())
     }
     #[expect(
         clippy::same_name_method,
@@ -674,6 +684,37 @@ pub(crate) fn storage(
         }
     }
     Ok(Row { bytes: payload, key_end, block, seed: false })
+}
+
+/// The bytes [`owned`] allocates for `version` of `entry`.
+pub(crate) fn owned_bytes(
+    version: &crate::file::Version<'_>,
+    entry: Option<&Entry>,
+) -> Result<usize, StoreError> {
+    if !matches!(entry, Some(Entry::Extrinsics)) {
+        return row_bytes(version.key.len(), Row::payload_bytes(version.value));
+    }
+    let Some(StorageBytes { hashed: _, bytes }) = version.value else {
+        return Err(StoreError::InvalidTag);
+    };
+    row_bytes(4, bytes.len().checked_add(1).ok_or(StoreError::InvalidExtent)?)
+}
+
+/// The owned row of `version` of `entry`, a body for extrinsics, refused when it exceeds
+/// `allowance` bytes.
+pub(crate) fn owned(
+    version: &crate::file::Version<'_>,
+    entry: Option<&Entry>,
+    allowance: usize,
+) -> Result<Row, StoreError> {
+    if !matches!(entry, Some(Entry::Extrinsics)) {
+        return storage(version.key, version.block, version.value, allowance);
+    }
+    let Some(StorageBytes { hashed, bytes }) = version.value else {
+        return Err(StoreError::InvalidTag);
+    };
+    let state = if hashed { sp_storage::StateVersion::V1 } else { sp_storage::StateVersion::V0 };
+    body(version.block, state, &[bytes], allowance)
 }
 
 /// Copies authenticated header and justification bytes without re-encoding them.

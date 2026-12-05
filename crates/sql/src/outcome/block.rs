@@ -255,7 +255,7 @@ fn render(
     let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
     let batch =
         RecordBatch::try_new_with_options(Arc::clone(&projection.outcome), arrays, &options)?;
-    let bytes = crate::table::batch_bytes(&batch);
+    let bytes = batch.get_array_memory_size();
     charge.resize(bytes).map_err(memory)?;
     shukuzo_store::schema::output::owned(batch, charge.split(bytes))
         .map_err(external("extrinsic outcomes"))

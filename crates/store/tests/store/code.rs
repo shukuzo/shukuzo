@@ -870,6 +870,7 @@ fn raw_batches(changes: &shukuzo_store::import::Changes) -> Result<Vec<RecordBat
     while let Some(required) = rows.required()? {
         let _page = budget.charge(required)?;
         let rows = rows.read(required)?.unwrap();
+        let rows = versions(entry, &rows)?;
         charge.grow(shukuzo_store::import::batch_bytes(entry, &rows)?)?;
         output.push(shukuzo_store::import::batch(
             entry,
@@ -879,6 +880,16 @@ fn raw_batches(changes: &shukuzo_store::import::Changes) -> Result<Vec<RecordBat
         )?);
     }
     Ok(output)
+}
+
+/// The versions of `entry` that `rows` hold.
+pub(crate) fn versions<'row>(
+    entry: &Entry,
+    rows: &'row [shukuzo_store::file::Row],
+) -> Result<Vec<shukuzo_store::file::Version<'row>>, StoreError> {
+    rows.iter()
+        .map(|row| if *entry == Entry::Extrinsics { row.body_version() } else { row.version() })
+        .collect()
 }
 
 fn declaration(
@@ -919,7 +930,7 @@ fn typed_rows(
     for (block, rows) in blocks {
         let batch = shukuzo_store::import::batch(
             entry,
-            &rows,
+            &versions(entry, &rows)?,
             shukuzo_store::import::Keys::Suffix,
             shukuzo_store::import::Empty::Include,
         )?;

@@ -19,27 +19,6 @@ pub enum Direction {
     Reverse,
 }
 
-/// What a lookup in a generation finds.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Lookup<T> {
-    /// A drain cleared the generation: the caller resolves its ordinal in the current catalogue.
-    Cleared,
-    /// The generation holds no such row.
-    Absent,
-    /// What the lookup's receiver made of the row it found.
-    Found(T),
-}
-
-impl<T> Lookup<T> {
-    /// The lookup of a generation that is not cleared and found `found`.
-    fn held(found: Option<T>) -> Self {
-        match found {
-            Some(found) => Self::Found(found),
-            None => Self::Absent,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum KeyRef<'key> {
     Storage { child: Option<&'key [u8]>, key: &'key [u8] },
@@ -152,30 +131,6 @@ impl Generation {
             block.release();
         }
         Arc::downgrade(&root.token)
-    }
-
-    /// Visits one row in block/key order with its generation kept through `receive`: a storage
-    /// row of `entry` under `prefix`, or a Merkle row where there is no entry.
-    /// Main keys are complete storage keys; child keys are complete within their child trie.
-    pub(crate) fn ordered_next<T>(
-        &self,
-        entry: Option<&merkle::Entry>,
-        prefix: Option<&[u8]>,
-        blocks: RangeInclusive<u32>,
-        after: Option<&Resume<'_>>,
-        direction: Direction,
-        receive: impl FnOnce(&[u8], u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
-    ) -> Result<Lookup<T>, StoreError> {
-        let Some(root) = self.map.load_full() else { return Ok(Lookup::Cleared) };
-        Ok(Lookup::held(lineage_next(
-            root.sources().changes(),
-            entry,
-            prefix,
-            blocks,
-            after,
-            direction,
-            receive,
-        )?))
     }
 }
 
@@ -627,6 +582,27 @@ pub(crate) mod tests {
             const { core::cell::Cell::new(0) };
     }
 
+    /// What a lookup in a generation finds.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum Lookup<T> {
+        /// A drain cleared the generation: the caller resolves its ordinal in the current catalogue.
+        Cleared,
+        /// The generation holds no such row.
+        Absent,
+        /// What the lookup's receiver made of the row it found.
+        Found(T),
+    }
+
+    impl<T> Lookup<T> {
+        /// The lookup of a generation that is not cleared and found `found`.
+        fn held(found: Option<T>) -> Self {
+            match found {
+                Some(found) => Self::Found(found),
+                None => Self::Absent,
+            }
+        }
+    }
+
     /// What a lookup in a generation no drain cleared found.
     pub(crate) fn held<T>(lookup: Lookup<T>) -> Option<T> {
         match lookup {
@@ -637,6 +613,30 @@ pub(crate) mod tests {
     }
 
     impl Generation {
+        /// Visits one row in block/key order with its generation kept through `receive`: a storage
+        /// row of `entry` under `prefix`, or a Merkle row where there is no entry.
+        /// Main keys are complete storage keys; child keys are complete within their child trie.
+        pub(crate) fn ordered_next<T>(
+            &self,
+            entry: Option<&Entry>,
+            prefix: Option<&[u8]>,
+            blocks: RangeInclusive<u32>,
+            after: Option<&Resume<'_>>,
+            direction: Direction,
+            receive: impl FnOnce(&[u8], u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
+        ) -> Result<Lookup<T>, StoreError> {
+            let Some(root) = self.map.load_full() else { return Ok(Lookup::Cleared) };
+            Ok(Lookup::held(lineage_next(
+                root.sources().changes(),
+                entry,
+                prefix,
+                blocks,
+                after,
+                direction,
+                receive,
+            )?))
+        }
+
         pub(crate) fn append(&self, blocks: &[Arc<Changes>]) -> Result<(), StoreError> {
             // reason: a generation's blocks use one journal owner.
             let rows = match self

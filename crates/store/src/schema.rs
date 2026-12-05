@@ -258,7 +258,7 @@ impl fmt::Debug for Selected {
 }
 
 impl Selected {
-    /// `paths` of `storage`'s value, as [`Storage::decode_rows`] decodes them.
+    /// `paths` of `storage`'s value, as [`Storage::decode_versions`] decodes them.
     pub fn storage(storage: &Storage, paths: &[Vec<usize>]) -> Result<Self, StoreError> {
         Ok(Self::Storage { program: storage.selected(paths)? })
     }
@@ -304,13 +304,13 @@ impl Selected {
 }
 
 /// Iterator over the typed batches of one body page, returned by [`decode_extrinsics_selected`].
-pub struct ExtrinsicBatches {
-    windows: changes::Windows,
+pub struct ExtrinsicBatches<'input> {
+    windows: changes::Windows<'input>,
     charge: Charge,
 }
 
-impl ExtrinsicBatches {
-    pub(crate) const fn new(windows: changes::Windows, charge: Charge) -> Self {
+impl<'input> ExtrinsicBatches<'input> {
+    pub(crate) const fn new(windows: changes::Windows<'input>, charge: Charge) -> Self {
         Self { windows, charge }
     }
 
@@ -329,13 +329,13 @@ impl ExtrinsicBatches {
     }
 }
 
-impl fmt::Debug for ExtrinsicBatches {
+impl fmt::Debug for ExtrinsicBatches<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExtrinsicBatches").finish_non_exhaustive()
     }
 }
 
-impl Iterator for ExtrinsicBatches {
+impl Iterator for ExtrinsicBatches<'_> {
     type Item = Result<RecordBatch, StoreError>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -365,7 +365,7 @@ pub fn decode_extrinsics_selected(
     columns: Option<Arc<[usize]>>,
     value: Option<Arc<Selected>>,
     charge: Charge,
-) -> Result<ExtrinsicBatches, StoreError> {
+) -> Result<ExtrinsicBatches<'static>, StoreError> {
     let fields = bodies(None);
     if batch.schema().fields() != fields.fields() {
         return Err(StoreError::InvalidColumns);
@@ -438,15 +438,14 @@ pub struct Storage {
 
 pub use crate::close::changes::{BodyProjection, StorageProjection};
 
-/// Iterator over the typed batches of storage rows, returned by [`Storage::decode_batches`] and
-/// [`Storage::decode_rows`].
-pub struct Batches {
-    typed: changes::Typed<'static>,
+/// Iterator over the typed batches of storage rows, returned by [`Storage::decode_batches`].
+pub struct Batches<'rows> {
+    typed: changes::Typed<'rows>,
     charge: Charge,
 }
 
-impl Batches {
-    pub(crate) const fn new(typed: changes::Typed<'static>, charge: Charge) -> Self {
+impl<'rows> Batches<'rows> {
+    pub(crate) const fn new(typed: changes::Typed<'rows>, charge: Charge) -> Self {
         Self { typed, charge }
     }
 
@@ -457,13 +456,13 @@ impl Batches {
     }
 }
 
-impl fmt::Debug for Batches {
+impl fmt::Debug for Batches<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Batches").finish_non_exhaustive()
     }
 }
 
-impl Iterator for Batches {
+impl Iterator for Batches<'_> {
     type Item = Result<RecordBatch, StoreError>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -554,35 +553,23 @@ impl Storage {
         self: &Arc<Self>,
         batch: RecordBatch,
         charge: Charge,
-    ) -> Result<Batches, StoreError> {
+    ) -> Result<Batches<'static>, StoreError> {
         Self::validate(&batch)?;
         changes::storage_batch(batch, self, None, None, charge)
     }
 
-    /// Owns admitted native rows and decodes bounded typed batches without staging raw Arrow.
-    /// Without a row bound, batches use the schema's output capacity.
-    pub fn decode_rows(
+    /// Decodes borrowed versions in bounded typed batches without staging raw Arrow. Without a
+    /// row bound, batches use the schema's output capacity.
+    pub fn decode_versions<'rows>(
         self: &Arc<Self>,
-        rows: Vec<crate::file::Row>,
+        rows: &'rows [crate::file::Version<'rows>],
         entry: &Entry,
         columns: Option<&[usize]>,
         value: Option<Arc<Selected>>,
         limit: Option<core::num::NonZeroUsize>,
         mut charge: Charge,
-    ) -> Result<Batches, StoreError> {
-        self.projection(columns, value, charge.split(0))?.rows(rows, entry, limit, charge)
-    }
-
-    /// Decodes one bounded delivery of borrowed versions into the caller's charge.
-    pub fn decode_versions(
-        self: &Arc<Self>,
-        rows: &[crate::file::Version<'_>],
-        entry: &Entry,
-        columns: Option<&[usize]>,
-        value: Option<Arc<Selected>>,
-        charge: &mut Charge,
-    ) -> Result<Option<RecordBatch>, StoreError> {
-        self.projection(columns, value, charge.split(0))?.versions(rows, entry, charge)
+    ) -> Result<Batches<'rows>, StoreError> {
+        self.projection(columns, value, charge.split(0))?.versions(rows, entry, limit, charge)
     }
 
     /// Compiles the native output shape of a declaration and its selected value.
@@ -624,11 +611,6 @@ impl Storage {
             Some(columns) => fields.project(columns)?,
             None => fields,
         }))
-    }
-
-    /// The rows decoding `rows` yields: one per storage item.
-    pub fn count_native_rows(rows: &[crate::file::Row]) -> Result<usize, StoreError> {
-        changes::count_native_rows(rows)
     }
 
     fn validate(batch: &RecordBatch) -> Result<(), StoreError> {

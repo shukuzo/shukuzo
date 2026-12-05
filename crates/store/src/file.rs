@@ -565,7 +565,10 @@ pub use raw::{Reads, Row};
 pub const READ_BYTES: usize = 384 << 10;
 
 /// One stored version borrowed while its reader holds the bytes.
-#[derive(Debug)]
+///
+/// A body is never deleted; its value holds the body, and `hashed` whether its block's state
+/// version is 1.
+#[derive(Debug, Clone, Copy)]
 pub struct Version<'row> {
     /// The complete stored key.
     pub key: &'row [u8],
@@ -582,6 +585,48 @@ impl<'row> Version<'row> {
         payload: &'row [u8],
     ) -> Result<Self, StoreError> {
         Ok(Self { key, block, value: storage(payload)? })
+    }
+
+    /// The version a native payload of `kind` holds.
+    pub(crate) fn native(
+        kind: raw::PayloadKind,
+        key: &'row [u8],
+        block: u32,
+        payload: &'row [u8],
+    ) -> Result<Self, StoreError> {
+        match kind {
+            raw::PayloadKind::Storage | raw::PayloadKind::Merkle | raw::PayloadKind::Index => {
+                Self::checked(key, block, payload)
+            }
+            raw::PayloadKind::Extrinsic => {
+                let (version, body) = body_payload(payload)?;
+                Ok(Self::body(key, block, version, body))
+            }
+            raw::PayloadKind::Block => {
+                Ok(Self { key, block, value: Some(StorageBytes { hashed: false, bytes: payload }) })
+            }
+        }
+    }
+
+    /// The version of a block's body.
+    pub(crate) fn body(
+        key: &'row [u8],
+        block: u32,
+        version: sp_storage::StateVersion,
+        body: &'row [u8],
+    ) -> Self {
+        let hashed = version == sp_storage::StateVersion::V1;
+        Self { key, block, value: Some(StorageBytes { hashed, bytes: body }) }
+    }
+
+    /// The extrinsics of a body's version, as [`extrinsics`] walks a body file's row.
+    pub fn extrinsics(&self) -> Result<Extrinsics<'row>, StoreError> {
+        let Some(StorageBytes { hashed, bytes }) = self.value else {
+            return Err(StoreError::InvalidTag);
+        };
+        let version =
+            if hashed { sp_storage::StateVersion::V1 } else { sp_storage::StateVersion::V0 };
+        body_extrinsics(self.key, version, bytes)
     }
 }
 
@@ -621,15 +666,29 @@ pub fn extrinsics<'payload>(
     key: &[u8],
     payload: &'payload [u8],
 ) -> Result<Extrinsics<'payload>, StoreError> {
-    if key.len() != BODY_KEY_BYTES {
-        return Err(StoreError::MalformedPage);
-    }
+    let (version, body) = body_payload(payload)?;
+    body_extrinsics(key, version, body)
+}
+
+/// A body file row's state version and body.
+fn body_payload(payload: &[u8]) -> Result<(sp_storage::StateVersion, &[u8]), StoreError> {
     let Some((tag, body)) = payload.split_first() else { return Err(StoreError::InvalidTag) };
     let version = match tag {
         1 => sp_storage::StateVersion::V0,
         2 => sp_storage::StateVersion::V1,
         _ => return Err(StoreError::InvalidTag),
     };
+    Ok((version, body))
+}
+
+fn body_extrinsics<'body>(
+    key: &[u8],
+    version: sp_storage::StateVersion,
+    body: &'body [u8],
+) -> Result<Extrinsics<'body>, StoreError> {
+    if key.len() != BODY_KEY_BYTES {
+        return Err(StoreError::MalformedPage);
+    }
     let walk = crate::block::extrinsics(body, || StoreError::MalformedBody)?;
     let empty = walk.left() == 0;
     Ok(Extrinsics { walk, version, empty, next: 0 })
@@ -661,8 +720,9 @@ impl fmt::Debug for Extrinsics<'_> {
 }
 
 impl Extrinsics<'_> {
+    /// Where the next extrinsic starts in its body.
     pub(crate) fn offset(&self) -> usize {
-        self.walk.offset() + 1
+        self.walk.offset()
     }
 
     /// The extrinsics the walk has left to yield, the empty body's one item counted.

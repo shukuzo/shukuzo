@@ -375,7 +375,7 @@ fn publish(
 ) -> Result<RecordBatch> {
     let mut allocation = charge.split(0);
     let batch = series.row(block, run, &mut allocation, limit)?;
-    let bytes = table::batch_bytes(&batch);
+    let bytes = batch.get_array_memory_size();
     allocation.resize(bytes).map_err(StoreError::from).map_err(external("runtime call decode"))?;
     schema::output::owned(batch, allocation).map_err(external("runtime call result"))
 }

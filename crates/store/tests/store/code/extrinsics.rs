@@ -71,7 +71,7 @@ fn decoded(
     shukuzo_store::schema::decode_extrinsics_selected(
         shukuzo_store::import::batch(
             &Entry::Extrinsics,
-            &rows,
+            &super::versions(&Entry::Extrinsics, &rows)?,
             shukuzo_store::import::Keys::Suffix,
             shukuzo_store::import::Empty::Include,
         )?,
@@ -337,7 +337,7 @@ fn check(
             reader.push(
                 shukuzo_store::import::batch(
                     &Entry::Extrinsics,
-                    rows,
+                    &super::versions(&Entry::Extrinsics, rows).unwrap(),
                     shukuzo_store::import::Keys::Suffix,
                     shukuzo_store::import::Empty::Include,
                 )

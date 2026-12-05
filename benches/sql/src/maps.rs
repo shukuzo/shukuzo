@@ -307,8 +307,9 @@ fn direct(
     {
         let mut rows = read.unwrap();
         rows.retain(|row| row.payload() != [0]);
+        let versions: Vec<_> = rows.iter().map(|row| row.version().unwrap()).collect();
         for batch in storage
-            .decode_rows(rows, &entry, Some(&columns[..]), None, None, decoding.split(0))
+            .decode_versions(&versions, &entry, Some(&columns[..]), None, None, decoding.split(0))
             .unwrap()
         {
             let batch = batch.unwrap();

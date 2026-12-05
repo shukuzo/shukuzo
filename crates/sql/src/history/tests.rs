@@ -2031,15 +2031,15 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
     let memory = Arc::new(MemoryConsumer::new("history slices").register(&pool));
     let fields = crate::table::views(&shukuzo_store::schema::raw("key", "value"));
     let payload = [&[1][..], &64_u32.to_le_bytes(), &[7; 64]].concat();
-    let rows = [2, 3].map(|block| file::Row::new(&[], block, &payload, usize::MAX).unwrap()).into();
-    let mut reader = history::decode::batches(
-        rows,
+    let rows = [2, 3].map(|block| file::Row::new(&[], block, &payload, usize::MAX).unwrap());
+    let stored = versions(&Entry::Child(Box::default()), &rows);
+    let mut reader = history::decode::versions(
+        &stored,
         &Entry::Child(Box::default()),
         None,
         history::decode::Decoding {
             fields: &fields,
             value_paths: None,
-            memory: memory.new_empty(),
             decoded: crate::table::charge(memory).unwrap(),
             batch_size: core::num::NonZeroUsize::MIN,
             empty: history::decode::Emptiness::Kept,
@@ -2057,7 +2057,8 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
     assert_eq!(second.column(1).as_primitive::<UInt32Type>().value(0), 3);
     let value = second.column(3).as_binary_view().data_buffers()[0].clone();
     drop((first, second));
-    assert_eq!(pool.reserved(), bytes);
+    // reason: each allocation keeps its own share; the kept buffer stays charged until it drops.
+    assert_eq!(pool.reserved(), value.capacity());
     assert!(value.as_slice().contains(&7));
     drop(value);
     assert_eq!(pool.reserved(), 0);
@@ -2112,14 +2113,14 @@ async fn typed_output_releases_finished_decoder_workspace() {
         Arc::clone(&fields),
         Arc::new(context),
         move |output, _active| {
-            let batches = history::decode::batches(
-                rows,
+            let stored = versions(&Entry::Child(Box::default()), &rows);
+            let batches = history::decode::versions(
+                &stored,
                 &Entry::Child(Box::default()),
                 typed.as_ref(),
                 history::decode::Decoding {
                     fields: &fields,
                     value_paths: None,
-                    memory: input.new_empty(),
                     decoded: crate::table::charge(Arc::clone(output))?,
                     batch_size: core::num::NonZeroUsize::new(1).unwrap(),
                     empty: history::decode::Emptiness::Kept,
@@ -2140,7 +2141,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
                         .value(0),
                     7
                 );
-                let bytes = crate::table::batch_bytes(&batch);
+                let bytes = crate::table::tests::batch_bytes(&batch);
                 let live = input.size() + exported + bytes + (64_usize << 10);
                 exported += bytes;
                 assert!(decoder_pool.reserved() <= live);
@@ -2165,6 +2166,12 @@ async fn typed_output_releases_finished_decoder_workspace() {
 
 /// A state and a closing pool of their own for one store, so no other test's work runs on
 /// their threads.
+/// The versions of `entry` that `rows` hold.
+pub(crate) fn versions<'row>(entry: &Entry, rows: &'row [file::Row]) -> Vec<file::Version<'row>> {
+    let body = matches!(entry, Entry::Extrinsics);
+    rows.iter().map(|row| if body { row.body_version() } else { row.version() }.unwrap()).collect()
+}
+
 pub(crate) fn pools() -> shukuzo_store::Pools {
     let pool = || Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
     shukuzo_store::Pools {

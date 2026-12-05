@@ -141,7 +141,8 @@ frame-decode = { version = "=0.18.1", default-features = false }
 scale-decode = { version = "=0.16.2", default-features = false }
 scale-bits = { version = "=0.7.0", default-features = false }
 scale-type-resolver = { version = "=0.2.0", default-features = false }
-arrow = { version = "=59.3.3", default-features = false }
+arrow = { version = "=59.3.3", default-features = false, features = ["pool"] }
+arrow-buffer = { version = "=59.3.3", default-features = false }
 arrow-flight = { version = "=59.3.3", default-features = false, features = ["flight-sql"] }
 flatbuffers = { version = "=25.12.19", default-features = false }
 tonic = { version = "=0.14.7", default-features = false, features = ["transport", "codegen", "router"] }

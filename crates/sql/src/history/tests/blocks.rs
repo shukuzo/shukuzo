@@ -2,7 +2,7 @@ use crate::block;
 use crate::history::tests;
 use crate::history::tests::bodies::{Call, Ledger, metadata};
 use crate::history::tests::point_read::counters;
-use crate::history::tests::runtimes::{append, collect, setup, setup_keeping};
+use crate::history::tests::runtimes::{append, collect, failing, setup, setup_keeping};
 use crate::history::tests::{closed, code, count};
 use crate::session::{Head, Session};
 use arrow::array::{
@@ -13,6 +13,7 @@ use arrow::datatypes::{DataType, Field, TimestampMillisecondType, UInt32Type};
 use datafusion::catalog::{MemTable, TableProvider as _};
 use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::physical_plan::ExecutionPlanProperties as _;
+use datafusion::prelude::SessionContext;
 use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::v15;
 use futures::TryStreamExt as _;
@@ -38,7 +39,7 @@ use sp_runtime::{Justifications, MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys::CODE;
 use sp_storage::{StateVersion, Storage};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 mod stream;
@@ -194,7 +195,7 @@ async fn preserve_captured_values() {
 #[tokio::test]
 async fn block_columns_are_lazy() {
     let old = code(Vec::new());
-    let invalid = shukuzo_test_support::runtime::trapping();
+    let invalid = failing();
     let states = [
         BTreeMap::from([(CODE.to_vec(), old.clone())]),
         BTreeMap::from([(CODE.to_vec(), invalid.clone())]),
@@ -242,14 +243,30 @@ async fn block_columns_are_lazy() {
         row.column(0).as_fixed_size_binary().value(0),
         BlakeTwo256::hash(&invalid).as_bytes()
     );
-    for sql in [
-        "SELECT state_code_hash FROM blocks WHERE CAST(number AS DECIMAL(20,0))<0.5",
-        "SELECT state_code_hash FROM blocks WHERE CAST(number AS DOUBLE)<0.5",
-        "SELECT state_code_hash FROM blocks",
-        "SELECT number FROM blocks WHERE state_code_source='stored'",
+    // reason: code that commits prepares, so block 1's state code is read rather than refused;
+    // the blocks a scan produces are those whose state code it reads.
+    let (old_hash, invalid_hash) = (BlakeTwo256::hash(&old), BlakeTwo256::hash(&invalid));
+    for (sql, hashes) in [
+        (
+            "SELECT state_code_hash FROM blocks WHERE CAST(number AS DECIMAL(20,0))<0.5",
+            BTreeSet::from([old_hash]),
+        ),
+        (
+            "SELECT state_code_hash FROM blocks WHERE CAST(number AS DOUBLE)<0.5",
+            BTreeSet::from([old_hash]),
+        ),
+        ("SELECT state_code_hash FROM blocks", BTreeSet::from([old_hash, invalid_hash])),
     ] {
-        assert!(context.sql(sql).await.unwrap().collect().await.is_err(), "{sql}");
+        let rows = collect(&context, sql).await;
+        let column = rows.column(0).as_fixed_size_binary();
+        let found = (0..rows.num_rows()).map(|row| H256::from_slice(column.value(row)));
+        assert_eq!(found.collect::<BTreeSet<_>>(), hashes, "{sql}");
+        assert_eq!(scanned(&context, sql).await, 2.0, "{sql}");
     }
+    let sql = "SELECT number FROM blocks WHERE state_code_source='stored' ORDER BY number";
+    let rows = collect(&context, sql).await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[0, 1]);
+    assert_eq!(scanned(&context, sql).await, 2.0, "{sql}");
     for sql in [
         "SELECT state_code_hash, state_code_source FROM blocks WHERE number=0",
         "SELECT state_code_hash FROM blocks WHERE number>=0 AND number<1",
@@ -270,7 +287,27 @@ async fn block_columns_are_lazy() {
             .await
             .map_err(|error| format!("{sql}: {error}"))
             .unwrap();
+        if sql.starts_with("SELECT state_code") {
+            assert!(scanned(&context, sql).await <= 1.0, "{sql}");
+        }
     }
+}
+
+/// The blocks the scan of `sql` produces: the most rows its answer holds, a node of its plan
+/// outputs or a filter receives, as the scan reports no rows of its own.
+async fn scanned(context: &SessionContext, sql: &str) -> f64 {
+    let explained = collect(context, &format!("EXPLAIN ANALYZE {sql}")).await;
+    let plans = explained.column(1).as_string::<i32>();
+    let received = (0..plans.len()).flat_map(|row| {
+        plans.value(row).match_indices("selectivity=").filter_map(move |(at, _)| {
+            let text = &plans.value(row)[at..];
+            let (_, ratio) = text.split_once('(')?;
+            let (_, total) = ratio.split_once('/')?;
+            total.split_once(')')?.0.parse::<f64>().ok()
+        })
+    });
+    let answered = f64::from(u32::try_from(collect(context, sql).await.num_rows()).unwrap());
+    counters(&explained, "output_rows").into_iter().chain(received).fold(answered, f64::max)
 }
 
 /// A closed store whose block 4094 holds one bare `Ledger::Store` extrinsic per value, under a
@@ -964,15 +1001,13 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
         .history(
             &session.tables().head,
             &[shukuzo_store::import::Requested {
-                entries: Some(std::collections::BTreeSet::from([Entry::Extrinsics])),
+                entries: Some(BTreeSet::from([Entry::Extrinsics])),
                 blocks: 4095..=4095,
             }],
             None,
         )
         .unwrap();
-    let available = captured
-        .rows(&std::collections::BTreeSet::from([Entry::Extrinsics]), 4095..=4095, None)
-        .unwrap();
+    let available = captured.rows(&BTreeSet::from([Entry::Extrinsics]), 4095..=4095, None).unwrap();
     assert!(available.as_slice().iter().all(|row| !row.available.contains(&Entry::Extrinsics)));
 
     let _ = shukuzo_store::close::testing::copy_test(
@@ -990,9 +1025,7 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
         .await
         .unwrap();
     assert_eq!(second, first);
-    let unchanged = captured
-        .rows(&std::collections::BTreeSet::from([Entry::Extrinsics]), 4095..=4095, None)
-        .unwrap();
+    let unchanged = captured.rows(&BTreeSet::from([Entry::Extrinsics]), 4095..=4095, None).unwrap();
     assert_eq!(unchanged, available);
     let (fresh, _) = session.prepare(body_sql, ParamValues::List(Vec::new()), false).await.unwrap();
     let batches = datafusion::dataframe::DataFrame::new(session.state().clone(), fresh)
@@ -1027,7 +1060,7 @@ async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
     assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     assert!(first[0].column(1).is_valid(0));
     assert!(first[0].column(2).is_null(0));
-    let entries = std::collections::BTreeSet::from([Entry::Extrinsics]);
+    let entries = BTreeSet::from([Entry::Extrinsics]);
     let captured = statement.captured();
     let available = captured.rows(&entries, 254..=254, None).unwrap();
     assert!(available.as_slice().iter().any(|row| row.available.contains(&Entry::Extrinsics)));
@@ -1182,7 +1215,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     assert!(first[0].column(1).is_valid(0));
     assert!(first[0].column(2).is_null(0));
-    let entries = std::collections::BTreeSet::from([Entry::Extrinsics]);
+    let entries = BTreeSet::from([Entry::Extrinsics]);
     let captured = statement.captured();
     let available = captured.rows(&entries, 4094..=4094, None).unwrap();
 
@@ -1215,7 +1248,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     );
     assert_ne!(before, store.pin(&Kind::Chain(file::Chain::Block), 4092).unwrap().file());
     let visible = store.availability(4092..=4095).unwrap();
-    let required = std::collections::BTreeSet::from([Entry::Main(Entry::of(CODE).into_owned())]);
+    let required = BTreeSet::from([Entry::Main(Entry::of(CODE).into_owned())]);
     assert_eq!(
         shukuzo_store::availability::require(&visible, &required).unwrap_err().kind(),
         ErrorKind::Unavailable
@@ -1451,12 +1484,7 @@ async fn block_gather_bounds_four_oversized_native_bodies() {
     }
 }
 
-fn register(
-    context: &datafusion::prelude::SessionContext,
-    session: &Session,
-    name: &str,
-    blocks: RangeInclusive<u32>,
-) {
+fn register(context: &SessionContext, session: &Session, name: &str, blocks: RangeInclusive<u32>) {
     let prepared = tests::prepared(&session.tables().store, &session.tables().head);
     let _ =
         context.register_table(name, Arc::new(block::table(&prepared, blocks).unwrap())).unwrap();

@@ -52,8 +52,8 @@ fn native_storage_batch_bound_keeps_whole_lists() {
         .collect::<Vec<_>>();
     let entry = Entry::Child(Box::default());
     let whole = storage
-        .decode_rows(
-            rows.clone(),
+        .decode_versions(
+            &crate::tests::versions(&rows),
             &entry,
             None,
             None,
@@ -64,8 +64,8 @@ fn native_storage_batch_bound_keeps_whole_lists() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let bounded = storage
-        .decode_rows(
-            rows.clone(),
+        .decode_versions(
+            &crate::tests::versions(&rows),
             &entry,
             None,
             None,
@@ -78,8 +78,8 @@ fn native_storage_batch_bound_keeps_whole_lists() {
     let limit = 8 << 20;
     let budget = Arc::new(Budget::new(limit).unwrap());
     let larger = storage
-        .decode_rows(
-            rows,
+        .decode_versions(
+            &crate::tests::versions(&rows),
             &entry,
             None,
             None,
@@ -336,8 +336,8 @@ fn typed_rows_are_independent_of_input_batching() {
                 .collect();
             let foreign = Entry::Main(Entry::of(&[8; 32]).into_owned());
             let _ = storage
-                .decode_rows(
-                    native.clone(),
+                .decode_versions(
+                    &crate::tests::versions(&native),
                     &foreign,
                     None,
                     None,
@@ -364,8 +364,8 @@ fn typed_rows_are_independent_of_input_batching() {
             )
             .unwrap();
             let actual = storage
-                .decode_rows(
-                    native.clone(),
+                .decode_versions(
+                    &crate::tests::versions(&native),
                     &entry,
                     None,
                     None,
@@ -375,7 +375,7 @@ fn typed_rows_are_independent_of_input_batching() {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert_eq!(Storage::count_native_rows(&native).unwrap(), expected.num_rows());
+            assert_eq!(crate::tests::versions(&native).len(), expected.num_rows());
             drop(native);
             assert_eq!(arrow::compute::concat_batches(&views, &actual).unwrap(), expected);
         }
@@ -472,8 +472,8 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
             [crate::file::raw::storage(&[], 1, Some(StorageBytes::inline(bytes)), usize::MAX)
                 .unwrap()];
         let native = storage
-            .decode_rows(
-                rows.into(),
+            .decode_versions(
+                &crate::tests::versions(&rows),
                 &Entry::Child(Box::default()),
                 Some(&columns[..]),
                 Some(Arc::new(crate::schema::Selected::storage(&storage, &paths).unwrap())),
@@ -494,8 +494,8 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
             .unwrap()];
     assert_eq!(
         storage
-            .decode_rows(
-                native.into(),
+            .decode_versions(
+                &crate::tests::versions(&native),
                 &Entry::Child(Box::default()),
                 Some(&columns[..]),
                 Some(Arc::new(crate::schema::Selected::storage(&storage, &paths).unwrap())),
@@ -524,8 +524,8 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
             let native_calls = crate::tests::calls();
             DECODES.set(0);
             let batches = storage
-                .decode_rows(
-                    rows,
+                .decode_versions(
+                    &crate::tests::versions(&rows),
                     &Entry::Child(Box::default()),
                     None,
                     None,
@@ -680,21 +680,31 @@ fn native_body_projection(
     let row = Row::new(&1_u32.to_be_bytes(), 1, &body, usize::MAX).unwrap();
     let marker = Row::new(&2_u32.to_be_bytes(), 2, &[1, 0], usize::MAX).unwrap();
     let actual = projection
-        .native(vec![row.clone(), marker], Empty::Include, shukuzo_core::memory::Charge::default())
+        .versions(
+            &crate::tests::bodies(&[row.clone(), marker]),
+            Empty::Include,
+            shukuzo_core::memory::Charge::default(),
+        )
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(actual.as_slice(), core::slice::from_ref(selected));
 
     let budget = Arc::new(Budget::new(1).unwrap());
-    let refused = projection.native(vec![row], Empty::Exclude, budget.charge(0).unwrap());
+    let rows = [row];
+    let versions = crate::tests::bodies(&rows);
+    let refused = projection.versions(&versions, Empty::Exclude, budget.charge(0).unwrap());
     assert_eq!(refused.unwrap_err().kind(), crate::ErrorKind::Exhausted);
     assert_eq!(budget.remaining_shared(), 1);
 
     body.push(0);
     let malformed = Row::new(&1_u32.to_be_bytes(), 1, &body, usize::MAX).unwrap();
     let error = projection
-        .native(vec![malformed], Empty::Exclude, shukuzo_core::memory::Charge::default())
+        .versions(
+            &crate::tests::bodies(&[malformed]),
+            Empty::Exclude,
+            shukuzo_core::memory::Charge::default(),
+        )
         .unwrap_err();
     assert!(matches!(error, crate::StoreError::MalformedBody), "{error:?}");
 }
@@ -779,7 +789,14 @@ fn typed_storage_rows_match_their_literal_envelopes() {
         .collect::<Vec<_>>();
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let batches = storage
-        .decode_rows(native, &entry, None, None, None, shukuzo_core::memory::Charge::default())
+        .decode_versions(
+            &crate::tests::versions(&native),
+            &entry,
+            None,
+            None,
+            None,
+            shukuzo_core::memory::Charge::default(),
+        )
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();

@@ -26,7 +26,7 @@ use tokio::sync::oneshot;
 use crate::cli::{Cli, configuration};
 use crate::pool::Limits;
 use crate::pool::tests::transaction;
-use crate::pool::validation::{At, Completed, JOBS, Queue, TAG_BYTES, WORKERS};
+use crate::pool::validation::{At, COMPLETION_BYTES, Completed, JOBS, Queue, WORKERS};
 use crate::pool::worker::Worker;
 use crate::service;
 use shukuzo_test_support::service::closed;
@@ -45,7 +45,7 @@ pub(crate) fn valid(
         })
         .sum::<usize>();
     let charge = budget
-        .charge(crate::pool::validation::COMPLETION_BYTES + bytes)
+        .charge(COMPLETION_BYTES + bytes)
         .map_err(|_| sc_transaction_pool_api::error::Error::ImmediatelyDropped)?;
     Ok(Arc::new(crate::pool::validation::Valid {
         transaction,
@@ -705,13 +705,69 @@ async fn dropping_the_waiter_keeps_running_validation_owned_until_completion() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn oversized_validity_is_an_operational_failure_and_releases_its_tag_charge() {
+async fn large_validity_tags_are_accepted_and_charged_while_valid() {
     let mut node = Node::new();
     let queue = node.queue();
     let transaction = transaction(development::extrinsic(37));
     let mut expected = validity().unwrap();
-    expected.provides = vec![vec![9; TAG_BYTES * 2]];
+    expected.provides = vec![vec![9; 128 << 10]];
+    let at = node.at(node.runtime(Some(Ok(expected.clone())), 3));
+    let result = tokio::time::timeout(
+        ANSWER,
+        crate::pool::validation::Validation::wait(
+            queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let Ok(Ok(valid)) = result.result() else {
+        panic!("the runtime's validity is kept whatever the size of its tags");
+    };
+    assert_eq!(valid.validity, expected);
+    let tags = [&expected.requires, &expected.provides]
+        .into_iter()
+        .flatten()
+        .map(|tag| size_of::<Vec<u8>>() + tag.len())
+        .sum::<usize>();
+    assert_eq!(
+        queue.metadata.limit() - queue.metadata.remaining_shared(),
+        COMPLETION_BYTES + tags + queue.cache.lock().charge.bytes()
+    );
+    drop(result);
+    eventually(
+        "validation metadata released",
+        ANSWER,
+        || {
+            format!(
+                "{} metadata bytes charged",
+                queue.metadata.limit() - queue.metadata.remaining_shared()
+            )
+        },
+        node.died(),
+        async || {
+            queue.metadata.remaining_shared()
+                == queue.metadata.limit() - queue.cache.lock().charge.bytes()
+        },
+    )
+    .await;
+    drop((transaction, at, queue));
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn validity_beyond_the_metadata_budget_is_an_operational_failure_and_releases_its_tag_charge()
+{
+    let mut node = Node::new();
+    let queue = node.queue();
+    let transaction = transaction(development::extrinsic(37));
+    let mut expected = validity().unwrap();
+    expected.provides = vec![vec![9; 128 << 10]];
     let at = node.at(node.runtime(Some(Ok(expected)), 3));
+    let held = queue
+        .metadata
+        .charge(queue.metadata.remaining_shared() - COMPLETION_BYTES - (64 << 10))
+        .unwrap();
     let result = tokio::time::timeout(
         ANSWER,
         crate::pool::validation::Validation::wait(
@@ -727,15 +783,15 @@ async fn oversized_validity_is_an_operational_failure_and_releases_its_tag_charg
     assert!(
         matches!(
             error.downcast_ref::<crate::pool::PoolError>(),
-            Some(crate::pool::PoolError::ValidityTooLarge)
+            Some(crate::pool::PoolError::Store(_))
         ),
         "{error}"
     );
     assert_eq!(
         queue.metadata.limit() - queue.metadata.remaining_shared(),
-        crate::pool::validation::COMPLETION_BYTES + queue.cache.lock().charge.bytes()
+        held.bytes() + COMPLETION_BYTES + queue.cache.lock().charge.bytes()
     );
-    drop(result);
+    drop((result, held));
     eventually(
         "validation workspace released",
         ANSWER,
@@ -820,8 +876,7 @@ async fn validation_capacity_and_queue_shutdown_preserve_running_owners() {
         node.died(),
         async || {
             jobs.available_permits() == JOBS - WORKERS
-                && metadata.limit() - metadata.remaining_shared()
-                    == WORKERS * (crate::pool::validation::COMPLETION_BYTES + TAG_BYTES)
+                && metadata.limit() - metadata.remaining_shared() == WORKERS * COMPLETION_BYTES
         },
     )
     .await;

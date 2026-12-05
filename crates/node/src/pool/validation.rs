@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
 use futures::FutureExt as _;
-use parity_scale_codec::{Decode as _, Encode as _, MemTrackingInput};
+use parity_scale_codec::{Decode as _, Encode as _, Input};
 use parking_lot::Mutex;
 use sc_client_api::HeaderBackend as _;
 use sc_client_api::backend::Backend as _;
 use sc_transaction_pool_api::{InPoolTransaction, error::Error};
 use shukuzo_core::block::{Block, Header};
-use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_store::{SeedableRandomState, Store};
 use sp_api::{ApiError, ApiExt as _, Core as _, ProvideRuntimeApi};
 use sp_blockchain::HashAndNumber;
@@ -28,8 +28,6 @@ use crate::service::Client;
 // reason: the SDK's validator has two execution workers; two more admitted jobs may wait.
 const WORKERS: usize = 2;
 const JOBS: usize = WORKERS * 2;
-// reason: provisional decoded-tag ceiling, independent of encoded extrinsic bytes.
-const TAG_BYTES: usize = 64 << 10;
 // reason: includes completion, watch state, shared validity and their Arc allocations.
 const COMPLETION_BYTES: usize = 1024;
 // reason: weak completions retain their allocation; table growth also overlaps its old slots.
@@ -372,7 +370,7 @@ impl Queue {
             let Ok(job) = Arc::clone(&self.jobs).try_acquire_owned() else {
                 return Err(Error::ImmediatelyDropped);
             };
-            let Ok(charge) = self.metadata.charge(COMPLETION_BYTES + TAG_BYTES) else {
+            let Ok(charge) = self.metadata.charge(COMPLETION_BYTES) else {
                 return Err(Error::ImmediatelyDropped);
             };
             let Ok(()) = cache.reserve() else { return Err(Error::ImmediatelyDropped) };
@@ -439,17 +437,13 @@ fn complete(
             before();
         }
     }
-    let (result, used, retained) = match output {
+    let (result, retained) = match output {
         Ok(output) => match validate(running, probes) {
-            Ok((result, used)) => {
-                let result = result.map(|validity| Arc::new(running.valid(validity)));
-                (Ok(result), used, None)
-            }
-            Err(error) => (Err(error), 0, Some(output)),
+            Ok(result) => (Ok(result.map(|validity| Arc::new(running.valid(validity)))), None),
+            Err(error) => (Err(error), Some(output)),
         },
-        Err(error) => (Err(PoolError::from(error)), 0, None),
+        Err(error) => (Err(PoolError::from(error)), None),
     };
-    running.charge.lock().shrink(TAG_BYTES - used);
     if let Some(retained) = retained {
         // reason: the blocking closure that calls this is the completion's sole producer.
         running.retained_workspace.set(retained).expect("one operational failure owner");
@@ -460,7 +454,7 @@ fn complete(
 fn validate(
     validation: &Validation,
     probes: &[CapturedProbe; probe_count()],
-) -> Result<(TransactionValidity, usize), PoolError> {
+) -> Result<TransactionValidity, PoolError> {
     let at = &validation.at;
     let api = at.client.runtime_api();
     let Some(version) = api
@@ -496,14 +490,46 @@ fn validate(
         &|_| METHOD,
     )
     .map_err(|error| PoolError::ValidateTransaction(Box::new(error)))?;
-    let mut input = encoded.as_slice();
-    let mut tracked = MemTrackingInput::new(&mut input, TAG_BYTES);
-    let result = TransactionValidity::decode(&mut tracked);
-    let used = tracked.used_mem();
-    match result {
-        Ok(result) => Ok((result, used)),
-        Err(_) if used >= TAG_BYTES => Err(PoolError::ValidityTooLarge),
-        Err(error) => Err(PoolError::MalformedValidity(error)),
+    let mut input =
+        Charged { input: &encoded, charge: validation.charge.lock().split(0), refused: None };
+    match TransactionValidity::decode(&mut input) {
+        Ok(result) => {
+            validation.charge.lock().absorb(input.charge);
+            Ok(result)
+        }
+        Err(error) => Err(match input.refused {
+            Some(refused) => PoolError::from(refused),
+            None => PoolError::MalformedValidity(error),
+        }),
+    }
+}
+
+/// Validity bytes whose decoded allocations are charged to the validation before they are made.
+struct Charged<'bytes> {
+    input: &'bytes [u8],
+    charge: Charge,
+    refused: Option<MemoryError>,
+}
+
+impl Input for Charged<'_> {
+    fn remaining_len(&mut self) -> Result<Option<usize>, parity_scale_codec::Error> {
+        self.input.remaining_len()
+    }
+
+    fn read(&mut self, into: &mut [u8]) -> Result<(), parity_scale_codec::Error> {
+        self.input.read(into)
+    }
+
+    fn on_before_alloc_mem(&mut self, size: usize) -> Result<(), parity_scale_codec::Error> {
+        match self.charge.grow(size) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.refused = Some(error);
+                Err(parity_scale_codec::Error::from(
+                    "the metadata budget refused a decoded allocation",
+                ))
+            }
+        }
     }
 }
 

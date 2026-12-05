@@ -186,7 +186,7 @@ fn library(
     signer: bool,
 ) -> ArrayRef {
     let mut values = if signer {
-        Values::Accounts(FixedSizeBinaryBuilder::with_capacity(inputs.len(), 32))
+        Values::Accounts(Box::new(FixedSizeBinaryBuilder::with_capacity(inputs.len(), 32)))
     } else {
         Values::Preamble(Vec::with_capacity(inputs.len()))
     };
@@ -228,7 +228,7 @@ fn library(
 
 enum Values {
     Preamble(Vec<Option<u8>>),
-    Accounts(FixedSizeBinaryBuilder),
+    Accounts(Box<FixedSizeBinaryBuilder>),
 }
 
 pub(crate) fn call(bytes: usize) -> Vec<u8> {

@@ -832,56 +832,6 @@ impl<'file> KeyRows<'file> {
 }
 
 /// Rows of one pass that its reader holds and has not copied.
-pub(crate) struct Presented<'rows, 'file> {
-    reader: &'rows mut BlockRows<'file>,
-    count: usize,
-    bytes: usize,
-}
-
-impl Presented<'_, '_> {
-    pub(crate) const fn len(&self) -> usize {
-        self.count
-    }
-
-    /// The bytes of the rows' keys and payloads.
-    pub(crate) const fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    /// Copies the rows `keep` selects into `rows` and moves the reader past all of them.
-    pub(crate) fn copy(
-        self,
-        keep: impl Fn(u32, &[u8]) -> bool,
-        rows: &mut Vec<Row>,
-    ) -> Result<(), StoreError> {
-        let Self { reader, count, bytes: _ } = self;
-        let chrono = &mut reader.chrono;
-        for selected in chrono.batch.iter().skip(chrono.minor).take(count) {
-            if keep(selected.block, selected.key()) {
-                let payload = selected.payload();
-                rows.push(Row::filled(
-                    selected.key(),
-                    selected.block,
-                    payload.len(),
-                    selected.row.len(),
-                    |out| {
-                        out.extend_from_slice(payload);
-                        Ok(())
-                    },
-                )?);
-            }
-        }
-        chrono.minor += count;
-        reader.scanned = chrono
-            .batch
-            .iter()
-            .take(chrono.minor)
-            .next_back()
-            .map(|last| (last.block, Vec::from(last.key())));
-        Ok(())
-    }
-}
-
 impl<'file> BlockRows<'file> {
     pub(crate) fn new(
         pages: Pages<'file>,
@@ -1250,12 +1200,14 @@ impl<'file> BlockRows<'file> {
         self.chrono.started = false;
     }
 
-    pub(crate) fn visit_storage(
+    /// Visits the pass's next rows, at most `limit`, as versions of the region's payload kind.
+    pub(crate) fn visit(
         &mut self,
         limit: usize,
         exact: Option<&[u8]>,
         receive: &mut crate::import::cursor::Receive<'_>,
     ) -> Result<(), StoreError> {
+        let kind = self.pages.descriptor().kind;
         let start = self.chrono.minor;
         let end = start.saturating_add(limit).min(self.chrono.batch.len());
         let selected = self.chrono.batch.get(start..end).ok_or(StoreError::MalformedPage)?;
@@ -1264,31 +1216,12 @@ impl<'file> BlockRows<'file> {
         let mut rows = selected
             .iter()
             .filter(|row| exact.is_none_or(|key| key == row.key()))
-            .map(|row| crate::file::Version::checked(row.key(), row.block, row.payload()));
+            .map(|row| crate::file::Version::native(kind, row.key(), row.block, row.payload()));
         let read = if start == 0 { self.chrono.batch.len() } else { 0 };
         receive(&mut rows, read)?;
         self.scanned = Some((last.block, Vec::from(last.key())));
         self.chrono.minor = start + count;
         Ok(())
-    }
-
-    /// The pass's next rows, at most `rows`, which with their slots stay within `bytes` past the
-    /// first. The pass holds them, so their lengths are known and none is copied yet.
-    pub(crate) fn present(
-        &mut self,
-        rows: core::num::NonZeroUsize,
-        bytes: usize,
-    ) -> Result<Presented<'_, 'file>, StoreError> {
-        let _ = self.next_entry()?;
-        let (mut count, mut used) = (0, 0);
-        for selected in self.chrono.batch.iter().skip(self.chrono.minor).take(rows.get()) {
-            let next = used + selected.row.len();
-            if count != 0 && next + (count + 1) * size_of::<Row>() > bytes {
-                break;
-            }
-            (count, used) = (count + 1, next);
-        }
-        Ok(Presented { reader: self, count, bytes: used })
     }
 
     /// Reads the next rows, which past the first stay within `output_bytes` with their slots.

@@ -21,7 +21,7 @@ pub(crate) type Rows = Box<dyn Iterator<Item = Result<(usize, Vec<Row>)>> + Send
 
 pub(crate) enum Source {
     Owned(Rows),
-    Borrowed(Box<FileRows>),
+    File(Box<FileRows>),
 }
 
 /// The counters a scan reports: what its reads cost, and the stored rows they returned.
@@ -61,15 +61,20 @@ pub(crate) struct FileRows {
     decoded: Option<Count>,
     removed: Option<Arc<str>>,
     counted: [u64; READ_COUNTERS],
-    /// The most rows of one delivery.
-    limit: NonZeroUsize,
     admitting: Vec<Arc<dyn PhysicalExpr>>,
+    /// Whether the cursor's own count answers a count of the input's rows. Such a scan reports
+    /// the rows its passes read; any other reports the rows delivered.
+    countable: bool,
     active: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl FileRows {
     pub(crate) fn index(&self) -> usize {
         self.index
+    }
+
+    pub(crate) fn countable(&self) -> bool {
+        self.countable
     }
 
     pub(crate) fn count_versions(&mut self, bound: NonZeroUsize) -> Result<Option<usize>> {
@@ -96,33 +101,38 @@ impl FileRows {
         Ok(count)
     }
 
+    /// Visits the next delivery that keeps a row, its versions checked and admitted, until
+    /// `receive` answers or the input ends.
     pub(crate) fn visit<T>(
         &mut self,
         bound: NonZeroUsize,
-        mut receive: impl for<'row> FnMut(
-            &mut dyn Iterator<Item = core::result::Result<Version<'row>, StoreError>>,
-        ) -> Result<Option<T>>,
+        mut receive: impl for<'row> FnMut(&[Version<'row>]) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         while (self.active)() {
             let retained = self.cursor.retained_output_bytes().map_err(external("history"))?;
             self.memory.try_resize(retained)?;
             let mut result = Ok(None);
-            let continued = self.cursor.visit_storage(
+            let (memory, counters, decoded) = (&self.memory, &self.counters, &self.decoded);
+            let (removed, admitting, countable) = (&self.removed, &self.admitting, self.countable);
+            let continued = self.cursor.visit(
                 &mut self.workspace,
-                &|bytes| reserve(&self.memory, bytes),
+                &|bytes| reserve(memory, bytes),
                 Some(self.active.as_ref()),
                 bound,
                 &mut |rows, read| {
-                    if let Some(counters) = &self.counters {
-                        counters.rows.add(read);
-                    }
-                    let mut last = None;
-                    let mut blocks = 0;
-                    let mut rows = rows.map(|row| observe_block(row, &mut last, &mut blocks));
-                    result = receive(&mut rows);
-                    if let Some(decoded) = &self.decoded {
-                        decoded.add(blocks);
-                    }
+                    result = held(rows, memory).and_then(|(mut versions, _slots)| {
+                        undeclared(&versions, removed.as_deref())?;
+                        if let Some(counters) = counters {
+                            counters.rows.add(if countable { read } else { versions.len() });
+                        }
+                        admit(&mut versions, admitting, &memory.new_empty())?;
+                        if let Some(decoded) = decoded {
+                            decoded.add(
+                                versions.chunk_by(|row, next| row.block == next.block).count(),
+                            );
+                        }
+                        if versions.is_empty() { Ok(None) } else { receive(&versions) }
+                    });
                     if result.is_err() { Err(StoreError::QueryClosed) } else { Ok(()) }
                 },
             );
@@ -153,69 +163,41 @@ impl FileRows {
         }
         add_reads(&counters.reads, &deltas)
     }
-
-    fn advance(&mut self) -> Result<Option<(usize, Vec<Row>)>> {
-        loop {
-            if !(self.active)() {
-                return Ok(None);
-            }
-            let retained = self.cursor.retained_output_bytes().map_err(external("history"))?;
-            self.memory.try_resize(retained)?;
-            let rows = self.cursor.read_rows_with(
-                &mut self.workspace,
-                &|bytes| reserve(&self.memory, bytes),
-                Some(self.active.as_ref()),
-                self.limit,
-            );
-            self.count_reads()?;
-            let Some(mut rows) = rows.map_err(external("history"))? else { return Ok(None) };
-            if let Some(name) = &self.removed
-                && let Some(row) = rows.iter().find(|row| row.payload() != [0])
-            {
-                return Err(DataFusionError::Execution(format!(
-                    "block {} writes a value under the undeclared prefix of {name}",
-                    row.block
-                )));
-            }
-            if let Some(counters) = &self.counters {
-                counters.rows.add(rows.len());
-            }
-            admit(&mut rows, &self.admitting, &self.memory.new_empty())?;
-            if let Some(decoded) = &self.decoded {
-                decoded.add(rows.chunk_by(|row, following| row.block == following.block).count());
-            }
-            if !rows.is_empty() {
-                // The decoder splits its output and drains this delivery before the next read.
-                return Ok(Some((self.index, rows)));
-            }
-        }
-    }
 }
 
-fn observe_block<'row>(
-    row: core::result::Result<Version<'row>, StoreError>,
-    last: &mut Option<u32>,
-    count: &mut usize,
-) -> core::result::Result<Version<'row>, StoreError> {
-    if let Ok(version) = &row
-        && *last != Some(version.block)
-    {
-        *last = Some(version.block);
-        *count += 1;
+/// One delivery's versions, checked, in a list whose slots the returned reservation holds.
+fn held<'row>(
+    rows: &mut dyn Iterator<Item = core::result::Result<Version<'row>, StoreError>>,
+    memory: &MemoryReservation,
+) -> Result<(Vec<Version<'row>>, MemoryReservation)> {
+    // Every source provides a finite upper bound for one synchronous delivery.
+    let (_, cap) = rows.size_hint();
+    let Some(cap) = cap else { return Err(exhausted("unbounded storage delivery")) };
+    let slots = memory.new_empty();
+    slots.try_grow(cap * size_of::<Version<'_>>())?;
+    let mut versions = Vec::with_capacity(cap);
+    for row in rows {
+        versions.push(row.map_err(external("history"))?);
     }
-    row
+    Ok((versions, slots))
+}
+
+/// Refuses a value written under a prefix that `removed`, the name last declaring it, left only
+/// for clean-up deletes.
+fn undeclared(versions: &[Version<'_>], removed: Option<&str>) -> Result<()> {
+    if let Some(name) = removed
+        && let Some(version) = versions.iter().find(|version| version.value.is_some())
+    {
+        return Err(DataFusionError::Execution(format!(
+            "block {} writes a value under the undeclared prefix of {name}",
+            version.block
+        )));
+    }
+    Ok(())
 }
 
 fn reserve(memory: &MemoryReservation, bytes: usize) -> core::result::Result<(), StoreError> {
     memory.try_resize(bytes).map_err(|error| StoreError::MemoryAdmission(Box::new(error)))
-}
-
-impl Iterator for FileRows {
-    type Item = Result<(usize, Vec<Row>)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.advance().transpose()
-    }
 }
 
 struct PointRows<I> {
@@ -355,7 +337,7 @@ fn file_rows(
     reading: Reading<'_>,
 ) -> Result<Source> {
     let FileInput { index, view, kind, typed } = *file;
-    let Reading { context, scan, counters, batch_size, active } = reading;
+    let Reading { context, scan, counters, batch_size: _, active } = reading;
     let blocks = match blocks {
         Some(requested) => {
             let Some(shared) = overlap(requested, input_blocks) else {
@@ -387,16 +369,11 @@ fn file_rows(
     let decoded = scan.zip(counters.as_ref()).map(|(scan, counters)| {
         MetricBuilder::new(&scan.metrics).counter("blocks_decoded", counters.partition)
     });
-    // A fetch can end within any row, so each delivery then holds one.
-    let limit = match scan.and_then(|scan| scan.fetch) {
-        Some(_) => NonZeroUsize::MIN,
-        None => batch_size,
-    };
     let storage_input = matches!(entry, Entry::Main(_) | Entry::Child(_))
         && typed.as_ref().is_some_and(|typed| {
             typed.storage.is_some() && typed.runs.is_empty() && typed.removed.is_none()
         });
-    let borrowed =
+    let countable =
         storage_input && scan.is_none_or(|scan| scan.fetch.is_none()) && admitting.is_empty();
     let reader = Box::new(FileRows {
         index,
@@ -407,11 +384,11 @@ fn file_rows(
         decoded,
         removed: typed.as_ref().and_then(|typed| typed.removed.clone()),
         counted: [0; READ_COUNTERS],
-        limit,
         admitting,
+        countable,
         active,
     });
-    Ok(if borrowed { Source::Borrowed(reader) } else { Source::Owned(reader) })
+    Ok(Source::File(reader))
 }
 
 fn point_rows(

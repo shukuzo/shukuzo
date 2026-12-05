@@ -991,15 +991,17 @@ fn open_row_count_decodes_nothing() {
             if rows.is_empty() {
                 continue;
             }
+            let versions = crate::tests::versions(&rows);
             let batch = crate::import::batch(
                 &written,
-                &rows,
+                &versions,
                 crate::import::Keys::Suffix,
                 crate::import::Empty::Include,
             )
             .unwrap();
             if columns.is_some_and(<[usize]>::is_empty) {
-                count += crate::schema::Storage::count_native_rows(&rows).unwrap();
+                count += crate::import::count(&written, &versions, crate::import::Empty::Include)
+                    .unwrap();
             } else {
                 let admit = shukuzo_core::memory::Charge::default();
                 count += storage

@@ -76,24 +76,24 @@ impl fmt::Debug for Changes {
     }
 }
 
-/// The additional allocation allowance for mapping these rows of `entry` while their payloads
+/// The additional allocation allowance for mapping these versions of `entry` while their bytes
 /// remain live.
 ///
-/// It includes Arrow buffers, offsets, validity, and complete-key reconstruction; a body row
-/// maps to one Arrow row per extrinsic.
-pub fn batch_bytes(entry: &Entry, rows: &[file::Row]) -> Result<usize, StoreError> {
+/// It includes Arrow buffers, offsets, validity, and complete-key reconstruction; a body maps to
+/// one Arrow row per extrinsic.
+pub fn batch_bytes(entry: &Entry, rows: &[file::Version<'_>]) -> Result<usize, StoreError> {
     let mut total: usize = 512;
     for row in rows {
         let outputs = match entry {
             Entry::Extrinsics => {
-                let left = file::extrinsics(row.key(), row.payload())?.left();
+                let left = row.extrinsics()?.left();
                 let Ok(left) = usize::try_from(left) else { return Err(StoreError::SizeOverflow) };
                 left
             }
             Entry::Main(_) | Entry::Child(_) | Entry::Index(_) => 1,
         };
         let doubled =
-            row.key().len().checked_add(row.payload().len()).and_then(|bytes| bytes.checked_mul(2));
+            row.key.len().checked_add(value_len(row)).and_then(|bytes| bytes.checked_mul(2));
         let Some(mapped) = outputs.checked_mul(128) else { return Err(StoreError::SizeOverflow) };
         let Some(bytes) = doubled
             .and_then(|bytes| bytes.checked_add(mapped))
@@ -124,40 +124,39 @@ pub enum Keys {
     Suffix,
 }
 
-/// The rows [`batch`] maps these rows of `entry` to, checked as [`batch`] checks them.
+/// The rows [`batch`] maps these versions of `entry` to, checked as [`batch`] checks them.
 ///
 /// No Arrow columns are built. A body gives one row per extrinsic, and the empty body's marker
-/// row only with [`Empty::Include`]; a storage entry gives one row per storage row.
-pub fn count(entry: &Entry, rows: &[file::Row], empty: Empty) -> Result<usize, StoreError> {
+/// row only with [`Empty::Include`]; a storage entry gives one row per version.
+pub fn count(entry: &Entry, rows: &[file::Version<'_>], empty: Empty) -> Result<usize, StoreError> {
     let prefix = match entry {
         Entry::Main(key) => key.bytes(),
         Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
     };
     let mut count: usize = 0;
     for row in rows {
-        if !row.key().starts_with(prefix) {
+        if !row.key.starts_with(prefix) {
             return Err(StoreError::UnexpectedKey);
         }
         if matches!(entry, Entry::Extrinsics) {
-            for extrinsic in file::extrinsics(row.key(), row.payload())? {
+            for extrinsic in row.extrinsics()? {
                 let file::Extrinsic { ordinal: index, hashed: _, encoded: _ } = extrinsic?;
                 count += usize::from(index.is_some() || empty == Empty::Include);
             }
         } else {
-            let _ = file::storage(row.payload())?;
             count += 1;
         }
     }
     Ok(count)
 }
 
-/// Maps one admitted native read into canonical Arrow input columns.
+/// Maps one admitted delivery of versions into canonical Arrow input columns.
 ///
 /// Complete keys include the main-storage entry prefix; typed storage decoding consumes suffixes
 /// instead. A body's empty marker row is mapped only with [`Empty::Include`].
 pub fn batch(
     entry: &Entry,
-    rows: &[file::Row],
+    rows: &[file::Version<'_>],
     keys: Keys,
     empty: Empty,
 ) -> Result<RecordBatch, StoreError> {
@@ -165,28 +164,28 @@ pub fn batch(
         Entry::Main(key) => key.bytes(),
         Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
     };
-    if rows.iter().any(|row| !row.key().starts_with(prefix)) {
+    if rows.iter().any(|row| !row.key.starts_with(prefix)) {
         return Err(StoreError::UnexpectedKey);
     }
     if matches!(entry, Entry::Extrinsics) {
         return bodies(rows, empty);
     }
     let complete = keys == Keys::Complete;
-    let key_bytes = binary_length(rows.iter().map(|row| row.key().len()))?;
-    let value_bytes = binary_length(rows.iter().map(|row| row.payload().len()))?;
+    let key_bytes = binary_length(rows.iter().map(|row| row.key.len()))?;
+    let value_bytes = binary_length(rows.iter().map(value_len))?;
     let mut key_column = BinaryBuilder::with_capacity(rows.len(), key_bytes);
     let mut blocks = UInt32Builder::with_capacity(rows.len());
     let mut hashed = BooleanBuilder::with_capacity(rows.len());
     let mut values = BinaryBuilder::with_capacity(rows.len(), value_bytes);
     for row in rows {
         blocks.append_value(row.block);
-        let key = row.key();
+        let key = row.key;
         key_column.append_value(if complete {
             key
         } else {
             key.strip_prefix(prefix).expect("every key starts with its entry prefix")
         });
-        match file::storage(row.payload())? {
+        match row.value {
             Some(StorageBytes { hashed: hash, bytes: value }) => {
                 hashed.append_value(hash);
                 values.append_value(value);
@@ -208,17 +207,17 @@ pub fn batch(
     )?)
 }
 
-/// Maps body rows to Arrow columns, one row per extrinsic.
-fn bodies(rows: &[file::Row], empty: Empty) -> Result<RecordBatch, StoreError> {
+/// Maps bodies to Arrow columns, one row per extrinsic.
+fn bodies(rows: &[file::Version<'_>], empty: Empty) -> Result<RecordBatch, StoreError> {
     let (mut outputs, mut value_bytes) = (0_usize, 0_usize);
     for row in rows {
-        let left = file::extrinsics(row.key(), row.payload())?.left();
+        let left = row.extrinsics()?.left();
         outputs = usize::try_from(left)
             .ok()
             .and_then(|left| outputs.checked_add(left))
             .ok_or(StoreError::CountOverflow)?;
         value_bytes = value_bytes
-            .checked_add(row.payload().len())
+            .checked_add(value_len(row))
             .filter(|total| *total <= MAX_OFFSET)
             .ok_or(StoreError::ColumnTooLarge)?;
     }
@@ -227,7 +226,7 @@ fn bodies(rows: &[file::Row], empty: Empty) -> Result<RecordBatch, StoreError> {
     let mut hashed = BooleanBuilder::with_capacity(outputs);
     let mut values = BinaryBuilder::with_capacity(outputs, value_bytes);
     for row in rows {
-        for extrinsic in file::extrinsics(row.key(), row.payload())? {
+        for extrinsic in row.extrinsics()? {
             let file::Extrinsic { ordinal: index, hashed: hash, encoded: value } = extrinsic?;
             if index.is_none() && empty == Empty::Exclude {
                 continue;
@@ -250,6 +249,14 @@ fn bodies(rows: &[file::Row], empty: Empty) -> Result<RecordBatch, StoreError> {
             Arc::new(values.finish()),
         ],
     )?)
+}
+
+/// The bytes of a version's value, none for a deletion.
+fn value_len(row: &file::Version<'_>) -> usize {
+    match row.value {
+        Some(value) => value.bytes.len(),
+        None => 0,
+    }
 }
 
 fn binary_length(lengths: impl Iterator<Item = usize>) -> Result<usize, StoreError> {

@@ -204,6 +204,12 @@ fn setup_keeping_blocks_per_file(
     (directory, store, headers, authority, document)
 }
 
+/// Code whose embedded version prepares it at commit and whose every runtime call fails.
+pub(crate) fn failing() -> Vec<u8> {
+    use shukuzo_test_support::runtime::{embedded, trapping, version};
+    embedded(trapping(), &version("failing", 2, 1, &[("Core", 4), ("Metadata", 1)]))
+}
+
 pub(crate) fn append(
     store: &Store,
     authority: &mut AuthoritySet,
@@ -255,7 +261,7 @@ fn inventory(
 #[tokio::test]
 async fn runtime_columns_are_lazy_and_captured() {
     let old = code(Vec::new());
-    let invalid = shukuzo_test_support::runtime::trapping();
+    let invalid = failing();
     let states = [
         BTreeMap::from([(CODE.to_vec(), old.clone())]),
         BTreeMap::from([(CODE.to_vec(), invalid.clone())]),
@@ -273,7 +279,7 @@ async fn runtime_columns_are_lazy_and_captured() {
     append(&store, &mut authority, &headers[2], &states[1], &states[2]);
     let newest = tests::session(&store, 64 << 20).await;
     let error = newest.tables().code().err().unwrap();
-    assert!(shukuzo_core::error::report(&error).contains("Unknown version"), "{error}");
+    assert!(shukuzo_core::error::report(&error).contains("runtime call failed"), "{error}");
     assert!(shukuzo_core::error::report(&error).contains("block 2"), "{error}");
     let control = tests::session(&store, 64 << 20).await;
     let typed_error = control
@@ -284,7 +290,10 @@ async fn runtime_columns_are_lazy_and_captured() {
         .await
         .err()
         .unwrap();
-    assert!(shukuzo_core::error::report(&typed_error).contains("Unknown version"), "{typed_error}");
+    assert!(
+        shukuzo_core::error::report(&typed_error).contains("runtime call failed"),
+        "{typed_error}"
+    );
     for statement in [
         "SELECT number FROM blocks",
         "SELECT count(*) FROM state",
@@ -340,12 +349,19 @@ async fn runtime_columns_are_lazy_and_captured() {
         rows.column(0).as_fixed_size_binary().value(0),
         store.runtime(&old).unwrap().metadata().unwrap().identity()
     );
+    // reason: each version comes from its code's embedded section, so only the metadata call
+    // reaches the failing code.
+    let rows = collect(&context, "SELECT spec_version FROM runtimes ORDER BY spec_version").await;
+    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[1, 2]);
+    let rows = collect(&context, "SELECT code_hash FROM runtimes WHERE spec_version=1").await;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(rows.column(0).as_fixed_size_binary().value(0), BlakeTwo256::hash(&old).as_bytes());
     for sql in [
-        "SELECT spec_version FROM runtimes",
-        "SELECT code_hash FROM runtimes WHERE spec_version=1",
         "SELECT metadata_identity FROM runtimes",
+        "SELECT code_hash FROM runtimes WHERE metadata_identity IS NULL",
     ] {
-        assert!(context.sql(sql).await.unwrap().collect().await.is_err(), "{sql}");
+        let error = context.sql(sql).await.unwrap().collect().await.unwrap_err();
+        assert!(error.to_string().contains("runtime call failed"), "{sql}: {error}");
     }
     for sql in [
         "SELECT * FROM runtimes LIMIT 0",

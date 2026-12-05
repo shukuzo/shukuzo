@@ -292,8 +292,9 @@ fn direct(
             .unwrap()
             .filter(|row| row.payload() != [0]);
         let Some(row) = row else { continue };
+        let version = [row.version().unwrap()];
         let mut decoded = storage
-            .decode_rows(vec![row], &entry, Some(&columns[..]), None, None, admit.split(0))
+            .decode_versions(&version, &entry, Some(&columns[..]), None, None, admit.split(0))
             .unwrap();
         let batch = decoded.next().unwrap().unwrap();
         assert_eq!(batch.num_rows(), 1);

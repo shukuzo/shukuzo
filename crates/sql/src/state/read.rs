@@ -116,7 +116,7 @@ impl Read {
             self.memory.try_resize(retained)?;
             let mut result = Ok(());
             let active = self.active.as_ref();
-            let visited = current.rows.visit_storage(
+            let visited = current.rows.visit(
                 &mut self.workspace,
                 &|amount| reserve(&self.memory, amount),
                 Some(active),

@@ -9980,11 +9980,11 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "arrow",
+ "arrow-buffer",
  "blake2b_simd",
- "bytes",
  "crc",
- "crossbeam-utils",
  "crc32c",
+ "crossbeam-utils",
  "cumulus-primitives-proof-size-hostfunction",
  "either",
  "event-listener",

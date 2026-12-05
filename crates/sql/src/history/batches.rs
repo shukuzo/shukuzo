@@ -1,3 +1,4 @@
+use crate::error::external;
 use crate::history::decode::Emptiness;
 use crate::history::native::Counters;
 use crate::history::{HistoryTable, Read, Scan, admitting, decode, latest, native, selected};
@@ -7,7 +8,6 @@ use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use shukuzo_core::memory::Charge;
 use shukuzo_store::file::{Row, Storage};
 use shukuzo_store::import::Direction;
@@ -29,7 +29,6 @@ struct Projection {
     latest: bool,
     rows: Option<native::Source>,
     decoder: Option<decode::Batches>,
-    memory: MemoryReservation,
 }
 
 impl Projection {
@@ -52,7 +51,7 @@ impl Projection {
     fn decoded(
         &mut self,
         index: usize,
-        native: Vec<Row>,
+        native: &[Row],
         bound: NonZeroUsize,
     ) -> Result<decode::Batches> {
         let Some(input) = self.source.inputs.get(index) else {
@@ -88,14 +87,15 @@ impl Projection {
                 _allocation: _,
             } => (entry, Emptiness::Kept),
         };
-        decode::batches(
-            native,
+        let versions: core::result::Result<Vec<_>, _> = native.iter().map(Row::version).collect();
+        let versions = versions.map_err(external("history"))?;
+        decode::versions(
+            &versions,
             entry,
             typed.as_ref(),
             decode::Decoding {
                 fields: &self.fields,
                 value_paths: self.source.selection.as_ref().map(|selection| &selection.programs),
-                memory: self.memory.new_empty(),
                 decoded: self.output.split(0),
                 batch_size: bound,
                 empty,
@@ -148,13 +148,14 @@ impl Projection {
         }
     }
 
-    fn borrowed(
+    fn file(
         rows: &mut native::FileRows,
         source: &HistoryTable,
+        scan: Option<&Scan>,
         fields: &SchemaRef,
         bound: NonZeroUsize,
         output: &mut Charge,
-    ) -> Result<Option<RecordBatch>> {
+    ) -> Result<Option<decode::Batches>> {
         let Some(input) = source.inputs.get(rows.index()) else {
             unreachable!("the cursor indexes a source input")
         };
@@ -165,20 +166,26 @@ impl Projection {
             _allocation: _,
         } = &input.read
         else {
-            unreachable!("borrowed rows read storage files")
+            unreachable!("file rows read files")
         };
-        let Some(typed) = &input.typed else { unreachable!("borrowed rows are typed") };
+        let excluded = scan.is_some_and(|scan| scan.exclude_empty);
+        let empty = if excluded { Emptiness::Excluded } else { Emptiness::Kept };
         let limit = shukuzo_store::schema::batch_rows(fields);
-        let limit = NonZeroUsize::new(limit).expect("storage decodes a nonempty window");
-        rows.visit(bound.min(limit), |rows| {
+        let limit = NonZeroUsize::new(limit).expect("a file decodes a nonempty window");
+        rows.visit(bound.min(limit), |versions| {
             decode::versions(
-                rows,
+                versions,
                 entry,
-                typed,
-                fields,
-                source.selection.as_ref().map(|selection| &selection.programs),
-                output.split(0),
+                input.typed.as_ref(),
+                decode::Decoding {
+                    fields,
+                    value_paths: source.selection.as_ref().map(|selection| &selection.programs),
+                    decoded: output.split(0),
+                    batch_size: bound,
+                    empty,
+                },
             )
+            .map(Some)
         })
     }
 
@@ -205,22 +212,27 @@ impl Projection {
                 Some(native::Source::Owned(rows)) => {
                     if let Some(next) = rows.next() {
                         let (index, native) = next?;
-                        self.decoder = Some(self.decoded(index, native, bound)?);
+                        self.decoder = Some(self.decoded(index, &native, bound)?);
                         continue;
                     }
                 }
-                Some(native::Source::Borrowed(rows)) if self.fields.fields().is_empty() => {
+                Some(native::Source::File(rows))
+                    if rows.countable() && self.fields.fields().is_empty() =>
+                {
                     if let Some(count) = rows.count_versions(bound)? {
                         self.decoder =
                             Some(decode::counted(count, Arc::clone(&self.fields), bound));
                         continue;
                     }
                 }
-                Some(native::Source::Borrowed(rows)) => {
-                    if let Some(batch) =
-                        Self::borrowed(rows, &self.source, &self.fields, bound, &mut self.output)?
+                Some(native::Source::File(rows)) => {
+                    let scan = self.scan.as_ref();
+                    let (source, fields) = (&self.source, &self.fields);
+                    if let Some(batches) =
+                        Self::file(rows, source, scan, fields, bound, &mut self.output)?
                     {
-                        return Ok(self.limited(batch));
+                        self.decoder = Some(batches);
+                        continue;
                     }
                 }
                 None => {}
@@ -287,7 +299,6 @@ pub(crate) fn batches(
             Read::Latest { history: _, entry: _, blocks: _, sources: _, absent: _, _allocation: _ }
         )
     });
-    let memory = MemoryConsumer::new("history mapping").register(context.memory_pool());
     Ok(Projection {
         source,
         context,
@@ -304,6 +315,5 @@ pub(crate) fn batches(
         latest,
         rows: None,
         decoder: None,
-        memory,
     })
 }

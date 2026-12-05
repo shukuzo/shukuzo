@@ -1,6 +1,7 @@
 use crate::StoreError;
 use crate::file::Row;
 use crate::import::{Empty, Keys, batch};
+use crate::tests::{bodies, versions};
 use arrow::array::{Array as _, AsArray as _};
 use shukuzo_core::merkle::Entry;
 
@@ -38,8 +39,9 @@ fn binary_columns_refuse_offset_overflow_before_allocation() {
 fn typed_rows_strip_exactly_the_native_entry_prefix() {
     let key = vec![1; 33];
     let entry = Entry::Main(Entry::of(&key).into_owned());
-    let complete = batch(&entry, &[stored(&key)], Keys::Complete, Empty::Include).unwrap();
-    let typed = batch(&entry, &[stored(&key)], Keys::Suffix, Empty::Include).unwrap();
+    let complete =
+        batch(&entry, &versions(&[stored(&key)]), Keys::Complete, Empty::Include).unwrap();
+    let typed = batch(&entry, &versions(&[stored(&key)]), Keys::Suffix, Empty::Include).unwrap();
     assert_eq!(complete.column(0).as_binary::<i32>().value(0), key);
     assert_eq!(typed.column(0).as_binary::<i32>().value(0), &[1]);
     assert_eq!(typed.column(3).as_binary::<i32>().value(0), &[7]);
@@ -47,7 +49,7 @@ fn typed_rows_strip_exactly_the_native_entry_prefix() {
     outside_key[0] = 2;
     let outside = Row::new(&outside_key, 4, stored(&key).payload(), 1024).unwrap();
     assert_eq!(
-        batch(&entry, &[outside], Keys::Suffix, Empty::Include).unwrap_err().kind(),
+        batch(&entry, &versions(&[outside]), Keys::Suffix, Empty::Include).unwrap_err().kind(),
         crate::ErrorKind::Source
     );
 }
@@ -60,7 +62,7 @@ fn stored(key: &[u8]) -> Row {
 fn empty_body_preserves_its_false_hash_flag() {
     let batch = batch(
         &Entry::Extrinsics,
-        &[Row::new(&4_u32.to_be_bytes(), 4, &[2, 0], 1024).unwrap()],
+        &bodies(&[Row::new(&4_u32.to_be_bytes(), 4, &[2, 0], 1024).unwrap()]),
         Keys::Suffix,
         Empty::Include,
     )
@@ -76,7 +78,7 @@ fn empty_body_preserves_its_false_hash_flag() {
 fn excluded_empty_body_maps_to_no_rows() {
     let batch = batch(
         &Entry::Extrinsics,
-        &[Row::new(&4_u32.to_be_bytes(), 4, &[2, 0], 1024).unwrap()],
+        &bodies(&[Row::new(&4_u32.to_be_bytes(), 4, &[2, 0], 1024).unwrap()]),
         Keys::Suffix,
         Empty::Exclude,
     )

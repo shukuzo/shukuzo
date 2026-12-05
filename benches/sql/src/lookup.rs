@@ -177,8 +177,9 @@ fn direct(
         let Some(row) = row.filter(|row| row.payload() != [0]) else {
             continue;
         };
+        let version = [row.version().unwrap()];
         for batch in storage
-            .decode_rows(vec![row], &entry, Some(&columns[..]), None, None, admit.split(0))
+            .decode_versions(&version, &entry, Some(&columns[..]), None, None, admit.split(0))
             .unwrap()
         {
             let batch = batch.unwrap();

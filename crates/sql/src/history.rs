@@ -1785,7 +1785,7 @@ fn selected(input: &Input, admitting: &[Arc<dyn PhysicalExpr>]) -> Result<bool> 
 /// Keeps the rows of `rows` whose block every admitting conjunct admits, holding the block
 /// column and its masks in `memory`.
 fn admit(
-    rows: &mut Vec<file::Row>,
+    rows: &mut Vec<file::Version<'_>>,
     admitting: &[Arc<dyn PhysicalExpr>],
     memory: &MemoryReservation,
 ) -> Result<()> {

@@ -83,6 +83,39 @@ pub(crate) fn charge(memory: Arc<MemoryReservation>) -> Result<Charge> {
         .map_err(crate::error::external("SQL memory"))
 }
 
+/// A query operator's reservation, which each allocation of a result it publishes takes a share
+/// of.
+#[derive(Debug)]
+pub(crate) struct Reserved(MemoryReservation);
+
+impl Reserved {
+    pub(crate) const fn new(reservation: MemoryReservation) -> Self {
+        Self(reservation)
+    }
+}
+
+impl shukuzo_store::schema::output::Grant for Reserved {
+    fn admit(&mut self, bytes: usize) -> core::result::Result<(), shukuzo_store::StoreError> {
+        self.0
+            .try_resize(bytes)
+            .map_err(|error| shukuzo_store::StoreError::MemoryAdmission(Box::new(error)))
+    }
+
+    fn take(&mut self, bytes: usize) -> Self {
+        Self(self.0.split(bytes))
+    }
+
+    fn held(&self) -> usize {
+        self.0.size()
+    }
+
+    fn settle(&mut self, bytes: usize) {
+        if self.0.try_resize(bytes).is_err() {
+            // A refused growth keeps the bytes this result was charged for.
+        }
+    }
+}
+
 enum Source<F, I> {
     New(F),
     Rows(I),
@@ -162,9 +195,9 @@ pub(crate) fn stream<I: Iterator<Item = Result<RecordBatch>> + Send + 'static>(
 
 fn publish(row: Result<RecordBatch>, pending: &MemoryReservation) -> Result<RecordBatch> {
     let batch = row?;
-    let bytes = batch_bytes(&batch);
+    let bytes = batch.get_array_memory_size();
     pending.try_resize(pending.size().max(bytes))?;
-    shukuzo_store::schema::output::owned(batch, pending.split(bytes))
+    shukuzo_store::schema::output::owned(batch, Reserved::new(pending.split(bytes)))
         .map_err(crate::error::external("SQL result"))
 }
 
@@ -262,16 +295,6 @@ fn observe_rows(observation: &Observation, rows: usize) {
     }
 }
 
-/// Arrow's live array owners and the backing buffers counted once each.
-pub(crate) fn batch_bytes(batch: &RecordBatch) -> usize {
-    let owners = batch
-        .columns()
-        .iter()
-        .map(|column| column.get_array_memory_size() - column.get_buffer_memory_size())
-        .sum::<usize>();
-    datafusion::common::utils::memory::get_record_batch_memory_size(batch) + owners
-}
-
 /// `schema` in the view types a typed read of its files produces.
 pub(crate) fn views(schema: &SchemaRef) -> SchemaRef {
     Arc::new(arrow::datatypes::Schema::new_with_metadata(
@@ -359,6 +382,15 @@ pub(crate) fn extrinsics(plan: LogicalPlan) -> Result<ViewTable> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    /// Arrow's live array owners and the backing buffers counted once each.
+    pub(crate) fn batch_bytes(batch: &RecordBatch) -> usize {
+        let owners = batch
+            .columns()
+            .iter()
+            .map(|column| column.get_array_memory_size() - column.get_buffer_memory_size())
+            .sum::<usize>();
+        datafusion::common::utils::memory::get_record_batch_memory_size(batch) + owners
+    }
 
     pub(crate) const IN_FLIGHT_BATCHES: usize = 1;
 

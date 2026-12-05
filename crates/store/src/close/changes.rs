@@ -39,7 +39,7 @@ pub(crate) fn storage_batch(
     columns: Option<&[usize]>,
     value: Option<Arc<Selected>>,
     mut charge: Charge,
-) -> Result<Batches, StoreError> {
+) -> Result<Batches<'static>, StoreError> {
     let projection =
         StorageProjection::new(storage, columns, value, ArrowShape::Columns, charge.split(0))?;
     let typed = projection.decoder(Input::Batch(batch), None);
@@ -146,36 +146,20 @@ impl StorageProjection {
         }))
     }
 
-    /// Decodes owned native rows in windows bounded by `limit` and the projection's shape.
-    pub fn rows(
+    /// Decodes borrowed versions in windows bounded by `limit` and the projection's shape.
+    pub fn versions<'rows>(
         self: &Arc<Self>,
-        rows: Vec<crate::file::Row>,
+        rows: &'rows [crate::file::Version<'rows>],
         entry: &Entry,
         limit: Option<core::num::NonZeroUsize>,
         charge: Charge,
-    ) -> Result<Batches, StoreError> {
-        let prefix = prefix(entry);
-        if rows.iter().any(|row| !row.key().starts_with(prefix)) {
-            return Err(StoreError::UnexpectedKey);
-        }
-        let typed = self.decoder(Input::Native { rows, prefix: prefix.len() }, limit);
-        Ok(Batches::new(typed, charge))
-    }
-
-    /// Decodes one bounded delivery of borrowed versions.
-    pub fn versions(
-        self: &Arc<Self>,
-        rows: &[crate::file::Version<'_>],
-        entry: &Entry,
-        charge: &mut Charge,
-    ) -> Result<Option<RecordBatch>, StoreError> {
+    ) -> Result<Batches<'rows>, StoreError> {
         let prefix = prefix(entry);
         if rows.iter().any(|row| !row.key.starts_with(prefix)) {
             return Err(StoreError::UnexpectedKey);
         }
-        let mut typed = self.decoder(Input::Borrowed { rows, prefix: prefix.len() }, None);
-        typed.limit = rows.len();
-        typed.batch(charge)
+        let typed = self.decoder(Input::Borrowed { rows, prefix: prefix.len() }, limit);
+        Ok(Batches::new(typed, charge))
     }
 
     fn decoder<'rows>(
@@ -258,7 +242,7 @@ pub(crate) fn extrinsics_batch(
     columns: Option<Arc<[usize]>>,
     value: Option<Arc<Selected>>,
     mut charge: Charge,
-) -> Result<ExtrinsicBatches, StoreError> {
+) -> Result<ExtrinsicBatches<'static>, StoreError> {
     let projection = BodyProjection::new(table, columns, value, charge.split(0))?;
     Ok(projection.batches(batch, charge))
 }
@@ -311,29 +295,33 @@ impl BodyProjection {
     }
 
     /// Decodes an internally validated raw body batch using the prepared declaration.
-    pub fn batches(self: &Arc<Self>, batch: RecordBatch, charge: Charge) -> ExtrinsicBatches {
+    pub fn batches(
+        self: &Arc<Self>,
+        batch: RecordBatch,
+        charge: Charge,
+    ) -> ExtrinsicBatches<'static> {
         let count = batch.num_rows();
         self.windows(BodyInput::Arrow(batch), count, charge)
     }
 
-    /// Decodes the native body bytes, with no intermediate binary column.
-    pub fn native(
+    /// Decodes borrowed body versions, with no intermediate binary column.
+    pub fn versions<'input>(
         self: &Arc<Self>,
-        rows: Vec<crate::file::Row>,
+        versions: &'input [crate::file::Version<'input>],
         empty: crate::import::Empty,
         mut charge: Charge,
-    ) -> Result<ExtrinsicBatches, StoreError> {
+    ) -> Result<ExtrinsicBatches<'input>, StoreError> {
         let mut slots = 0_usize;
-        for row in &rows {
-            let left = crate::file::extrinsics(row.key(), row.payload())?.left();
+        for version in versions {
+            let left = version.extrinsics()?.left();
             let Ok(left) = usize::try_from(left) else { return Err(StoreError::CountOverflow) };
             slots = slots.checked_add(left).ok_or(StoreError::CountOverflow)?;
         }
         let mut mapped = charge.split(0);
         mapped.grow(slots.checked_mul(Self::PART_BYTES).ok_or(StoreError::SizeOverflow)?)?;
         let mut parts = Vec::with_capacity(slots);
-        for (source, row) in rows.iter().enumerate() {
-            let mut extrinsics = crate::file::extrinsics(row.key(), row.payload())?;
+        for (source, version) in versions.iter().enumerate() {
+            let mut extrinsics = version.extrinsics()?;
             loop {
                 let start = extrinsics.offset();
                 let Some(next) = extrinsics.next() else { break };
@@ -350,16 +338,16 @@ impl BodyProjection {
             }
         }
         let count = parts.len();
-        let input = BodyInput::Native { rows, parts, _charge: mapped };
+        let input = BodyInput::Versions { versions, parts, _charge: mapped };
         Ok(self.windows(input, count, charge))
     }
 
-    fn windows(
+    fn windows<'input>(
         self: &Arc<Self>,
-        input: BodyInput,
+        input: BodyInput<'input>,
         count: usize,
         charge: Charge,
-    ) -> ExtrinsicBatches {
+    ) -> ExtrinsicBatches<'input> {
         ExtrinsicBatches::new(
             Windows { input, projection: Arc::clone(self), count, start: 0 },
             charge,
@@ -378,38 +366,44 @@ struct BodyPart {
 const _: () =
     assert!(size_of::<BodyPart>() <= 40, "each extrinsic has one entry in its body window");
 
-enum BodyInput {
+enum BodyInput<'input> {
     Arrow(RecordBatch),
-    Native { rows: Vec<crate::file::Row>, parts: Vec<BodyPart>, _charge: Charge },
+    Versions {
+        versions: &'input [crate::file::Version<'input>],
+        parts: Vec<BodyPart>,
+        _charge: Charge,
+    },
 }
 
-impl BodyInput {
+impl BodyInput<'_> {
     fn part(&self, index: usize) -> Body<'_> {
         match self {
             Self::Arrow(batch) => body_of(batch, index),
-            Self::Native { rows, parts, _charge: _ } => {
+            Self::Versions { versions, parts, _charge: _ } => {
                 let part = parts.get(index).expect("a body part lies inside its window");
-                let row = rows.get(part.source).expect("a body part's source owns its bytes");
+                let version =
+                    versions.get(part.source).expect("a body part's source holds its bytes");
                 let body = part.ordinal.map(|_| {
-                    row.payload()
-                        .get(part.start..part.end)
+                    version
+                        .value
+                        .and_then(|value| value.bytes.get(part.start..part.end))
                         .expect("the body walk checked its bytes")
                 });
-                Body { index: part.ordinal, block: row.block, hashed: Some(part.hashed), body }
+                Body { index: part.ordinal, block: version.block, hashed: Some(part.hashed), body }
             }
         }
     }
 }
 
 /// The extrinsics of one batch, cut into windows of at most the shape's batch limit.
-pub(crate) struct Windows {
-    input: BodyInput,
+pub(crate) struct Windows<'input> {
+    input: BodyInput<'input>,
     projection: Arc<BodyProjection>,
     count: usize,
     start: usize,
 }
 
-impl Windows {
+impl Windows<'_> {
     pub(crate) fn validate<E>(
         &self,
         mut check: impl FnMut(u32, u32, &[u8]) -> Result<(), E>,
@@ -553,7 +547,6 @@ fn count_decode() {
 /// Raw storage items in their source order.
 enum Input<'rows> {
     Batch(RecordBatch),
-    Native { rows: Vec<crate::file::Row>, prefix: usize },
     Borrowed { rows: &'rows [crate::file::Version<'rows>], prefix: usize },
 }
 
@@ -561,38 +554,29 @@ impl Input<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Batch(batch) => batch.num_rows(),
-            Self::Native { rows, prefix: _ } => rows.len(),
             Self::Borrowed { rows, prefix: _ } => rows.len(),
         }
     }
 
-    fn value(&self, row: usize) -> Result<Option<StorageBytes<&[u8]>>, StoreError> {
+    fn value(&self, row: usize) -> Option<StorageBytes<&[u8]>> {
         match self {
             Self::Batch(batch) => {
                 let values = batch.column(RAW_VALUE).as_binary::<i32>();
                 if values.is_null(row) {
-                    return Ok(None);
+                    return None;
                 }
-                Ok(Some(StorageBytes {
+                Some(StorageBytes {
                     hashed: batch.column(RAW_HASHED).as_boolean().value(row),
                     bytes: values.value(row),
-                }))
+                })
             }
-            Self::Native { rows, prefix: _ } => {
-                crate::file::storage(native_row(rows, row).payload())
-            }
-            Self::Borrowed { rows, prefix: _ } => Ok(version(rows, row).value),
+            Self::Borrowed { rows, prefix: _ } => version(rows, row).value,
         }
     }
 
     fn key(&self, row: usize) -> &[u8] {
         match self {
             Self::Batch(batch) => batch.column(RAW_KEY).as_binary::<i32>().value(row),
-            Self::Native { rows, prefix } => native_row(rows, row)
-                .key()
-                .get(*prefix..)
-                // reason: `storage_rows` checked that every key starts with the prefix.
-                .expect("a native key holds its entry's prefix"),
             Self::Borrowed { rows, prefix } => version(rows, row)
                 .key
                 .get(*prefix..)
@@ -605,7 +589,6 @@ impl Input<'_> {
             Self::Batch(batch) => {
                 batch.column(RAW_BLOCK).as_primitive::<arrow::datatypes::UInt32Type>().value(row)
             }
-            Self::Native { rows, prefix: _ } => native_row(rows, row).block,
             Self::Borrowed { rows, prefix: _ } => version(rows, row).block,
         }
     }
@@ -613,7 +596,6 @@ impl Input<'_> {
     fn bytes(&self, row: usize) -> usize {
         match self {
             Self::Batch(batch) => batch.column(RAW_VALUE).as_binary::<i32>().value(row).len(),
-            Self::Native { rows, prefix: _ } => native_row(rows, row).payload().len(),
             Self::Borrowed { rows, prefix: _ } => {
                 <crate::file::Row as crate::file::raw::StorageRow>::payload_bytes(
                     version(rows, row).value,
@@ -629,18 +611,6 @@ fn version<'rows>(
 ) -> &'rows crate::file::Version<'rows> {
     // reason: the decoder visits only positions below the input length.
     rows.get(row).expect("a version is below the input's length")
-}
-
-fn native_row(rows: &[crate::file::Row], row: usize) -> &crate::file::Row {
-    // reason: every row asked for is below the input's length.
-    rows.get(row).expect("a row is below the input's length")
-}
-
-pub(crate) fn count_native_rows(rows: &[crate::file::Row]) -> Result<usize, StoreError> {
-    for row in rows {
-        let _ = crate::file::storage(row.payload())?;
-    }
-    Ok(rows.len())
 }
 
 /// Typed storage items in input order, one bounded Arrow batch at a time.
@@ -673,7 +643,7 @@ impl Typed<'_> {
         let mut rows = Vec::with_capacity(capacity);
         for index in self.at..end {
             count_decode();
-            let stored = self.input.value(index)?;
+            let stored = self.input.value(index);
             let hashed = match stored {
                 Some(StorageBytes { hashed, mut bytes }) => {
                     if let Some(decoder) = value.take() {

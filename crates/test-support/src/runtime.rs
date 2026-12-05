@@ -157,7 +157,7 @@ pub(crate) fn writing(exports: &[(&str, Vec<u8>)], key: &[u8], value: &[u8]) -> 
 /// `code` with `version` in the `runtime_version` and `runtime_apis` custom sections that
 /// `sp_version::runtime_version` and `sp_api::impl_runtime_apis` emit, which the SDK reads instead
 /// of calling `Core_version` (`substrate/client/executor/src/wasm_runtime.rs:336-382`).
-pub(crate) fn embedded(mut code: Vec<u8>, version: &RuntimeVersion) -> Vec<u8> {
+pub fn embedded(mut code: Vec<u8>, version: &RuntimeVersion) -> Vec<u8> {
     let leb128 = |mut value: usize, bytes: &mut Vec<u8>| loop {
         let low = (value & 0x7F) as u8;
         value >>= 7;

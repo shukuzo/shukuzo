@@ -1,5 +1,6 @@
 use crate::error::external;
 use crate::session::control::StatementControl;
+use crate::table::Reserved;
 use crate::tables::Statement;
 use crate::{arguments, history};
 use arrow::array::{Array as _, ArrayRef, RecordBatch};
@@ -288,9 +289,9 @@ pub(crate) fn stream(
 ) -> SendableRecordBatchStream {
     let reservation = MemoryConsumer::new(name).register(context.memory_pool());
     stream_batches(schema, context, produce, move |batch| {
-        let bytes = crate::table::batch_bytes(&batch);
+        let bytes = batch.get_array_memory_size();
         reservation.try_grow(bytes)?;
-        shukuzo_store::schema::output::owned(batch, reservation.split(bytes))
+        shukuzo_store::schema::output::owned(batch, Reserved::new(reservation.split(bytes)))
             .map_err(external("lookup results"))
     })
 }

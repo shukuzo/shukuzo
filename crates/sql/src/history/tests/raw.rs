@@ -379,7 +379,7 @@ async fn bounded_open_history_survives_append_and_closing() {
         scanned.push(
             shukuzo_store::import::batch(
                 &entry,
-                &batch,
+                &tests::versions(&entry, &batch),
                 shukuzo_store::import::Keys::Complete,
                 shukuzo_store::import::Empty::Include,
             )
@@ -1085,7 +1085,7 @@ async fn storage_diff_reads_change_rows_only() {
                         batches.push(
                             shukuzo_store::import::batch(
                                 &entry,
-                                &rows,
+                                &tests::versions(&entry, &rows),
                                 shukuzo_store::import::Keys::Complete,
                                 shukuzo_store::import::Empty::Include,
                             )

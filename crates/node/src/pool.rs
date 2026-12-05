@@ -92,8 +92,6 @@ pub(crate) enum PoolError {
     ValidateTransaction(Box<sp_api::ApiError>),
     /// A validation's job ended without recording its answer.
     ValidationClosed,
-    /// The decoded validity's tags exceed their memory bound.
-    ValidityTooLarge,
 }
 
 impl fmt::Display for PoolError {
@@ -115,7 +113,6 @@ impl fmt::Display for PoolError {
             Self::UnknownBlock { hash } => write!(f, "validation block {hash:#x} is unknown"),
             Self::ValidateTransaction(_) => f.write_str("validate transaction"),
             Self::ValidationClosed => f.write_str("validation ended without its answer"),
-            Self::ValidityTooLarge => f.write_str("transaction validity tags exceed their bound"),
         }
     }
 }
@@ -135,8 +132,7 @@ impl error::Error for PoolError {
             | Self::MissingApi
             | Self::OutOfMemory
             | Self::UnknownBlock { hash: _ }
-            | Self::ValidationClosed
-            | Self::ValidityTooLarge => None,
+            | Self::ValidationClosed => None,
         }
     }
 }

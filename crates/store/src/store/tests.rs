@@ -590,7 +590,7 @@ fn reader_holding_a_root_still_bounds_the_overlay() {
         // The reader is released before any assertion, so a failure never leaves it parked.
         let admitted = overlay.admitted(1);
         let _ = release.wait();
-        assert_eq!(reader.join().unwrap(), crate::generation::Lookup::Found(()));
+        assert_eq!(reader.join().unwrap(), crate::generation::tests::Lookup::Found(()));
         assert!(
             !admitted.unwrap(),
             "a reader's replaced root keeps its drained generation borrowed"
@@ -758,10 +758,10 @@ fn overlay_preparation_preserves_live_roots_ranges_and_ordinals_until_install() 
     assert_eq!(overlay.active, Some(0));
     assert_eq!(overlay.next, 1);
     assert_eq!(original.payloads().map(|payloads| payloads.len()), original_payloads);
-    assert_eq!(read(&original, start + 2), crate::generation::Lookup::Found(start));
+    assert_eq!(read(&original, start + 2), crate::generation::tests::Lookup::Found(start));
     assert_eq!(
         read(&replacement.as_ref().unwrap().candidate, start + 2),
-        crate::generation::Lookup::Found(start + 2)
+        crate::generation::tests::Lookup::Found(start + 2)
     );
     // Dropping an unpublished candidate leaves the live overlay unchanged.
     drop(replacement);
@@ -772,10 +772,10 @@ fn overlay_preparation_preserves_live_roots_ranges_and_ordinals_until_install() 
     overlay.install(installed, installed_replacement);
     assert!(Arc::ptr_eq(&original, &overlay.generations[0].generation));
     assert_eq!(overlay.generations[0].blocks, start..=start + 2);
-    assert_eq!(read(&original, start + 2), crate::generation::Lookup::Found(start + 2));
+    assert_eq!(read(&original, start + 2), crate::generation::tests::Lookup::Found(start + 2));
     assert_eq!(
         read(&overlay.generations[1].generation, start + 4),
-        crate::generation::Lookup::Found(start + 4)
+        crate::generation::tests::Lookup::Found(start + 4)
     );
 }
 
