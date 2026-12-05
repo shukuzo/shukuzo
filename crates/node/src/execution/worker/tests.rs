@@ -11,7 +11,6 @@ use clap::CommandFactory as _;
 use futures::{SinkExt as _, StreamExt as _};
 use sc_cli::SubstrateCli as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use sc_consensus::{BlockCheckParams, BlockImport, BlockImportParams, ImportResult, Verifier};
 use sc_network::service::traits::RequestResponseConfig as _;
 use sc_network_sync::{SyncEvent, SyncingService};
 use shukuzo_core::block::Block;
@@ -26,136 +25,6 @@ use crate::execution::state::tests::{answer, config, connect};
 use crate::execution::worker::{Setup, Wire, ancestry, ancestry_from, serial, worker};
 use crate::execution::{Connection, ExecutionError, Import, Scheduler, Span, Step};
 use shukuzo_test_support::network::request_peer;
-
-enum Never {}
-
-#[jsonrpsee::core::async_trait]
-impl Verifier<Block> for Never {
-    async fn verify(
-        &self,
-        _: BlockImportParams<Block>,
-    ) -> Result<BlockImportParams<Block>, String> {
-        match *self {}
-    }
-}
-
-#[jsonrpsee::core::async_trait]
-impl BlockImport<Block> for Never {
-    type Error = sp_consensus::Error;
-
-    async fn check_block(&self, _: BlockCheckParams<Block>) -> Result<ImportResult, Self::Error> {
-        match *self {}
-    }
-
-    async fn import_block(&self, _: BlockImportParams<Block>) -> Result<ImportResult, Self::Error> {
-        match *self {}
-    }
-}
-
-#[derive(Clone)]
-struct Verified(Import, Option<u32>);
-
-#[jsonrpsee::core::async_trait]
-impl Verifier<Block> for Verified {
-    async fn verify(
-        &self,
-        mut block: BlockImportParams<Block>,
-    ) -> Result<BlockImportParams<Block>, String> {
-        block.state_action = sc_consensus::StateAction::Execute;
-        if self.1 == Some(block.header.number) {
-            return Err("bad authenticated seal".to_owned());
-        }
-        Ok(block)
-    }
-}
-
-#[jsonrpsee::core::async_trait]
-impl BlockImport<Block> for Verified {
-    type Error = sp_consensus::Error;
-    async fn check_block(
-        &self,
-        block: BlockCheckParams<Block>,
-    ) -> Result<ImportResult, Self::Error> {
-        self.0.check_block(block).await
-    }
-    async fn import_block(
-        &self,
-        block: BlockImportParams<Block>,
-    ) -> Result<ImportResult, Self::Error> {
-        self.0.import_block(block).await
-    }
-}
-
-#[derive(Clone)]
-struct Joining(Import);
-
-#[jsonrpsee::core::async_trait]
-impl Verifier<Block> for Joining {
-    async fn verify(
-        &self,
-        mut block: BlockImportParams<Block>,
-    ) -> Result<BlockImportParams<Block>, String> {
-        block.state_action = sc_consensus::StateAction::Execute;
-        Ok(block)
-    }
-}
-
-#[jsonrpsee::core::async_trait]
-impl BlockImport<Block> for Joining {
-    type Error = sp_consensus::Error;
-    async fn check_block(
-        &self,
-        block: BlockCheckParams<Block>,
-    ) -> Result<ImportResult, Self::Error> {
-        self.0.check_block(block).await
-    }
-    async fn import_block(
-        &self,
-        block: BlockImportParams<Block>,
-    ) -> Result<ImportResult, Self::Error> {
-        let last = block.header.number == 31;
-        let result = self.0.import_block(block).await?;
-        if last {
-            println!("JOIN_READY");
-            std::io::stdout().flush().unwrap();
-            let (_hold, killed) = mpsc::sync_channel::<()>(0);
-            wait::receive("the parent kills the joining child", &killed).unwrap();
-            panic!("the parent did not kill the joining child");
-        }
-        Ok(result)
-    }
-}
-
-#[derive(Clone)]
-struct Executing(Import);
-
-#[jsonrpsee::core::async_trait]
-impl Verifier<Block> for Executing {
-    async fn verify(
-        &self,
-        mut block: BlockImportParams<Block>,
-    ) -> Result<BlockImportParams<Block>, String> {
-        block.state_action = sc_consensus::StateAction::Execute;
-        Ok(block)
-    }
-}
-
-#[jsonrpsee::core::async_trait]
-impl BlockImport<Block> for Executing {
-    type Error = sp_consensus::Error;
-    async fn check_block(
-        &self,
-        block: BlockCheckParams<Block>,
-    ) -> Result<ImportResult, Self::Error> {
-        self.0.check_block(block).await
-    }
-    async fn import_block(
-        &self,
-        block: BlockImportParams<Block>,
-    ) -> Result<ImportResult, Self::Error> {
-        self.0.import_block(block).await
-    }
-}
 
 /// A held state response cannot stop status, head pause updates, peer changes or shutdown.
 #[tokio::test]
@@ -289,8 +158,6 @@ async fn reception_keeps_worker_events_live(saved: bool) {
     events.send(SyncEvent::PeerConnected(old.network().local_peer_id())).await.unwrap();
     let (_logging, written) =
         crate::cli::logging::tests::collecting(crate::cli::logging::Mode::Json);
-    #[expect(clippy::result_large_err, reason = "the execution factory uses the SDK service error")]
-    let make = |_| -> Result<(Never, Import), sc_service::Error> { panic!("the response is held") };
     let requests = Arc::new(
         shukuzo_store::execution::Requests::open(
             Arc::clone(&store),
@@ -307,6 +174,7 @@ async fn reception_keeps_worker_events_live(saved: bool) {
             genesis: Arc::new(storage),
             sync,
             clock: tokio::time::interval(Duration::from_secs(1)),
+            config: sc_service::ClientConfig::default(),
         },
         Wire {
             network: Arc::clone(receiver.network()),
@@ -315,7 +183,6 @@ async fn reception_keeps_worker_events_live(saved: bool) {
             requests,
         },
         peers,
-        make,
         published,
     );
     tokio::pin!(driver);
@@ -410,17 +277,9 @@ async fn execution_refusals_keep_closed_ranges() {
 async fn failed_execution(spill_failure: bool) {
     let directory = shukuzo_test_utils::directory::scratch();
     let end = if spill_failure { 1 } else { 32 };
-    let (store, backend, recording, headers, _tasks) = configured_execution(directory.path(), end);
-    let spill = std::fs::read_dir(backend.scratch_directory().unwrap().join("spill"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    if spill_failure {
-        std::fs::remove_dir(&spill).unwrap();
-        std::fs::write(&spill, b"not a directory").unwrap();
-    }
+    let refused = (!spill_failure).then_some(end);
+    let (store, backend, config, headers) = configured_execution(directory.path(), end, refused);
+    let executions = directory.path().join("executions");
     let schedule = Scheduler::new(
         NonZeroUsize::new(1).unwrap(),
         Span { parent: 0, end },
@@ -428,15 +287,28 @@ async fn failed_execution(spill_failure: bool) {
     );
     schedule.available(&[[headers[0].clone(), headers[1].clone()]]);
     let run = schedule.reserve(Connection::Connected).unwrap().start(Duration::ZERO);
-    #[expect(clippy::result_large_err, reason = "the execution factory uses the SDK service error")]
-    let make = move |_| -> Result<_, sc_service::Error> {
-        Ok((
-            Verified(recording.clone(), if !spill_failure { Some(end) } else { None }),
-            recording.clone(),
-        ))
-    };
-    let (_pause, paused) = tokio::sync::watch::channel(false);
-    let result = serial(Arc::clone(&store), run, backend, Arc::new(make), paused).await;
+    // reason: the worker opens its spill directory before its first block, which the pause holds
+    // until that directory is replaced by a file.
+    let (pause, paused) = tokio::sync::watch::channel(spill_failure);
+    let running = tokio::spawn(serial(Arc::clone(&store), run, backend, config, paused));
+    if spill_failure {
+        let spill = loop {
+            let opened = std::fs::read_dir(&executions)
+                .into_iter()
+                .flatten()
+                .filter_map(|scratch| std::fs::read_dir(scratch.ok()?.path().join("spill")).ok())
+                .flatten()
+                .find_map(Result::ok);
+            if let Some(entry) = opened {
+                break entry.path();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        std::fs::remove_dir(&spill).unwrap();
+        std::fs::write(&spill, b"not a directory").unwrap();
+        pause.send(false).unwrap();
+    }
+    let result = running.await.unwrap();
     if spill_failure {
         assert!(
             matches!(result, Err(ExecutionError::Store(_))),
@@ -462,10 +334,10 @@ async fn failed_execution(spill_failure: bool) {
     }
 }
 
-/// A saved state whose BABE metadata does not decode is discarded before scheduling, client
-/// construction and every state request, so its blocks execute again.
+/// A saved state whose database is damaged is discarded before scheduling, runtime setup and
+/// every state request, so its blocks execute again, and the request counts stay.
 #[tokio::test]
-async fn scratch_open_discards_malformed_babe_metadata() {
+async fn scratch_open_discards_a_damaged_checkpoint() {
     let (_directory, store, source) = crate::execution::state::tests::starting();
     let (proof, _) = sp_state_machine::prove_range_read_with_child_with_size_on_trie_backend(
         &source,
@@ -478,7 +350,6 @@ async fn scratch_open_discards_malformed_babe_metadata() {
         .unwrap()
         .position_nodes(&proof.into_memory_db::<sp_runtime::traits::BlakeTwo256>())
         .unwrap();
-    backend.record_metadata(vec![0xFF], None);
     let counts = shukuzo_store::execution::Requests::open(
         Arc::clone(&store),
         crate::service::STATE_REQUEST_CACHE_BYTES,
@@ -494,6 +365,7 @@ async fn scratch_open_discards_malformed_babe_metadata() {
     .unwrap();
     let directory = backend.scratch_directory().unwrap();
     drop((run, backend));
+    std::fs::write(directory.join("state.redb"), b"not a database").unwrap();
     let stored = crate::execution::worker::open_stored(&store).await.unwrap();
     assert!(stored.is_empty());
     assert!(!directory.exists(), "a checkpoint that fails its check is discarded");
@@ -514,7 +386,7 @@ async fn backfilled_block_on_code_this_binary_cannot_prepare_refuses_its_range()
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, backend, recording, headers, _tasks) =
+    let (store, backend, config, headers) =
         backfilled_execution(directory.path(), &generated::before_babe(&missing), &missing);
     let schedule = Scheduler::new(
         NonZeroUsize::new(1).unwrap(),
@@ -523,12 +395,8 @@ async fn backfilled_block_on_code_this_binary_cannot_prepare_refuses_its_range()
     );
     schedule.available(&[[headers[0].clone(), headers[1].clone()]]);
     let run = schedule.reserve(Connection::Connected).unwrap().start(Duration::ZERO);
-    #[expect(clippy::result_large_err, reason = "the execution factory uses the SDK service error")]
-    let make = move |_| -> Result<_, sc_service::Error> {
-        Ok((Verified(recording.clone(), None), recording.clone()))
-    };
     let (_pause, paused) = tokio::sync::watch::channel(false);
-    serial(Arc::clone(&store), run, backend, Arc::new(make), paused).await.unwrap();
+    serial(Arc::clone(&store), run, backend, config, paused).await.unwrap();
     let status = schedule.status();
     assert_eq!(status.refused.len(), 1, "{status:?}");
     assert_eq!(status.refused[0].block, 1, "{status:?}");
@@ -549,9 +417,8 @@ fn backfilled_execution(
 ) -> (
     Arc<shukuzo_store::Store>,
     Arc<shukuzo_store::execution::Backend>,
-    Import,
+    sc_service::ClientConfig<Block>,
     Vec<shukuzo_core::block::Header>,
-    sc_service::TaskManager,
 ) {
     let document =
         generated::document_holding(code, &[(generated::genesis_holding(code).hash(), 0)]);
@@ -594,15 +461,17 @@ fn backfilled_execution(
     execution_over(store, &storage, &config, headers)
 }
 
+/// A store holding empty blocks 1 to `end` over the generated genesis, with an execution from
+/// genesis; the block `refused` writes a value its runtime never writes.
 fn configured_execution(
     directory: &std::path::Path,
     end: u32,
+    refused: Option<u32>,
 ) -> (
     Arc<shukuzo_store::Store>,
     Arc<shukuzo_store::execution::Backend>,
-    Import,
+    sc_service::ClientConfig<Block>,
     Vec<shukuzo_core::block::Header>,
-    sc_service::TaskManager,
 ) {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let (store, storage, config) = configured_store(directory, &document);
@@ -618,11 +487,26 @@ fn configured_execution(
         .unwrap();
     let mut headers = vec![genesis.clone()];
     let mut header = genesis.clone();
-    for _ in 1..=end {
-        let child = history::child(&header, genesis.state_root);
+    for number in 1..=end {
+        let written = if refused == Some(number) {
+            vec![(b"refused".to_vec(), Some(b"block".to_vec()))]
+        } else {
+            Vec::new()
+        };
+        let root = if written.is_empty() {
+            genesis.state_root
+        } else {
+            let mut top = storage.top.clone();
+            top.extend(written.iter().map(|(key, value)| (key.clone(), value.clone().unwrap())));
+            <sp_runtime::traits::BlakeTwo256 as sp_runtime::traits::Hash>::trie_root(
+                top.into_iter().collect(),
+                StateVersion::V1,
+            )
+        };
+        let child = history::child(&header, root);
         let mut operation = store.begin_operation().unwrap();
         store.begin_state_operation(&mut operation, header.hash()).unwrap();
-        operation.update_storage(Vec::new(), Vec::new()).unwrap();
+        operation.update_storage(written, Vec::new()).unwrap();
         operation
             .set_block_data(child.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
             .unwrap();
@@ -679,7 +563,8 @@ fn configured_store(
     (store, storage, config)
 }
 
-/// An execution from the genesis `storage` over `store`, whose blocks `headers` are.
+/// An execution from the genesis `storage` over `store`, whose blocks `headers` are, with the
+/// runtime settings `config` selects.
 fn execution_over(
     store: Arc<shukuzo_store::Store>,
     storage: &sp_storage::Storage,
@@ -688,23 +573,12 @@ fn execution_over(
 ) -> (
     Arc<shukuzo_store::Store>,
     Arc<shukuzo_store::execution::Backend>,
-    Import,
+    sc_service::ClientConfig<Block>,
     Vec<shukuzo_core::block::Header>,
-    sc_service::TaskManager,
 ) {
     let backend = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), storage).unwrap();
-    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let client = crate::service::execution(
-        &crate::service::client_config(config, store.chain()),
-        config.prometheus_registry(),
-        &store,
-        Arc::clone(&backend),
-        Box::new(tasks.spawn_handle()),
-    )
-    .unwrap();
-    let recording = Import::new(client, Arc::clone(&backend), Arc::clone(store.chain()));
-    recording.initialize(crate::service::EXECUTION_CACHE_BYTES).unwrap();
-    (store, backend, recording, headers, tasks)
+    let config = crate::service::client_config(config, store.chain());
+    (store, backend, config, headers)
 }
 
 /// The parent kills this process after the joining block records, before worker retirement.
@@ -717,8 +591,8 @@ async fn joining_scratch_process() {
     let Some(directory) = std::env::var_os("SHUKUZO_JOIN_CRASH") else {
         return;
     };
-    let (store, backend, recording, headers, _tasks) =
-        configured_execution(std::path::Path::new(&directory), 32);
+    let (store, backend, config, headers) =
+        configured_execution(std::path::Path::new(&directory), 32, None);
     let source = store.state().unwrap();
     let (proof, _) = sp_state_machine::prove_range_read_with_child_with_size_on_trie_backend(
         source.as_trie_backend(),
@@ -740,14 +614,24 @@ async fn joining_scratch_process() {
         Arc::clone(store.chain()),
     );
     schedule.available(&[[headers[0].clone(), headers[1].clone()]]);
-    let run = schedule.reserve(Connection::Connected).unwrap().start(Duration::ZERO);
-    #[expect(clippy::result_large_err, reason = "the execution factory uses the SDK service error")]
-    let make = move |_| -> Result<_, sc_service::Error> {
-        Ok((Joining(recording.clone()), recording.clone()))
-    };
-    let (_pause, paused) = tokio::sync::watch::channel(false);
-    serial(store, run, backend, Arc::new(make), paused).await.unwrap();
-    panic!("the parent must kill the joining process");
+    let mut run = schedule.reserve(Connection::Connected).unwrap().start(Duration::ZERO);
+    let recording =
+        Import::new(config, &store, backend, crate::service::EXECUTION_CACHE_BYTES).unwrap();
+    recording.end(31).unwrap();
+    loop {
+        let Step::Block(pending) = run.next() else {
+            panic!("the span ended before its joining block");
+        };
+        assert!(crate::execution::worker::import(&store, &recording, pending.number()).unwrap());
+        if pending.number() == 31 {
+            println!("JOIN_READY");
+            std::io::stdout().flush().unwrap();
+            let (_hold, killed) = mpsc::sync_channel::<()>(0);
+            wait::receive("the parent kills the joining child", &killed).unwrap();
+            panic!("the parent did not kill the joining child");
+        }
+        run = pending.progress(Duration::ZERO);
+    }
 }
 
 /// Twenty kills between a joining record and cleanup need no operator or duplicate-end recovery.
@@ -830,23 +714,17 @@ fn joining_scratch_survives_twenty_kills() {
 #[tokio::test]
 async fn continued_execution_checkpoints_the_join_before_import() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, backend, recording, headers, tasks) = configured_execution(directory.path(), 32);
+    let (store, backend, config, headers) = configured_execution(directory.path(), 32, None);
+    let recording =
+        Import::new(config, &store, backend, crate::service::EXECUTION_CACHE_BYTES).unwrap();
     recording.end(31).unwrap();
     for header in &headers[1..=31] {
-        let mut block =
-            BlockImportParams::new(sp_consensus::BlockOrigin::NetworkInitialSync, header.clone());
-        block.body = Some(Vec::new());
-        block.state_action = sc_consensus::StateAction::Execute;
-        let _ = recording.import_block(block).await.unwrap();
+        recording.import(header, &header.hash(), Vec::new()).unwrap();
     }
     assert_eq!(recording.range().run.parent(), 31);
     recording.end(63).unwrap();
-    let mut block =
-        BlockImportParams::new(sp_consensus::BlockOrigin::NetworkInitialSync, headers[32].clone());
-    block.body = Some(Vec::new());
-    block.state_action = sc_consensus::StateAction::Execute;
-    let _ = recording.import_block(block).await.unwrap();
-    drop((recording, backend, tasks));
+    recording.import(&headers[32], &headers[32].hash(), Vec::new()).unwrap();
+    drop(recording);
     let saved =
         shukuzo_store::execution::Backend::stored(&store, crate::service::EXECUTION_CACHE_BYTES)
             .unwrap()
@@ -860,7 +738,7 @@ async fn continued_execution_checkpoints_the_join_before_import() {
 #[tokio::test]
 async fn failed_upper_execution_keeps_its_saved_end_separate() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, backend, recording, headers, tasks) = configured_execution(directory.path(), 63);
+    let (store, backend, config, headers) = configured_execution(directory.path(), 63, None);
     let source = store.state().unwrap();
     let (proof, _) = sp_state_machine::prove_range_read_with_child_with_size_on_trie_backend(
         source.as_trie_backend(),
@@ -893,33 +771,28 @@ async fn failed_upper_execution_keeps_its_saved_end_separate() {
     ]);
     let mut lower = schedule.reserve(Connection::Connected).unwrap().start(Duration::ZERO);
     assert_eq!(lower.span().end(), 31);
+    let stopped = sc_service::ClientConfig {
+        wasm_runtime_overrides: Some(directory.path().join("no overrides")),
+        ..config.clone()
+    };
+    let recording =
+        Import::new(config, &store, backend, crate::service::EXECUTION_CACHE_BYTES).unwrap();
     recording.end(31).unwrap();
     for header in &headers[1..=31] {
         let Step::Block(pending) = lower.next() else {
             panic!("the lower span ended before #31");
         };
         assert_eq!(pending.number(), header.number);
-        let mut block =
-            BlockImportParams::new(sp_consensus::BlockOrigin::NetworkInitialSync, header.clone());
-        block.body = Some(Vec::new());
-        block.state_action = sc_consensus::StateAction::Execute;
-        let _ = recording.import_block(block).await.unwrap();
+        recording.import(header, &header.hash(), Vec::new()).unwrap();
         lower = pending.progress(Duration::from_secs(1));
         if header.number == 1 {
             let run = schedule.reserve(Connection::Connected).unwrap().start(Duration::ZERO);
             assert_eq!(run.span().parent(), 31);
-            #[expect(
-                clippy::result_large_err,
-                reason = "the execution factory uses the SDK service error"
-            )]
-            let make = |_| -> Result<(Never, Import), sc_service::Error> {
-                Err(sc_service::Error::Other("execution client stopped".to_owned()))
-            };
             let (_pause, paused) = tokio::sync::watch::channel(false);
             let result =
-                serial(Arc::clone(&store), run, upper.take().unwrap(), Arc::new(make), paused)
+                serial(Arc::clone(&store), run, upper.take().unwrap(), stopped.clone(), paused)
                     .await;
-            assert!(matches!(result, Err(ExecutionError::Client(_))));
+            assert!(matches!(result, Err(ExecutionError::Blockchain(_))), "{result:?}");
         }
     }
     let Step::Complete(complete) = lower.next() else {
@@ -929,7 +802,7 @@ async fn failed_upper_execution_keeps_its_saved_end_separate() {
     if let Some(continued) = complete.recorded() {
         recording.end(continued.span().end()).unwrap();
     }
-    drop((recording, backend, tasks));
+    drop(recording);
 
     let saved =
         shukuzo_store::execution::Backend::stored(&store, crate::service::EXECUTION_CACHE_BYTES)
@@ -1094,25 +967,6 @@ async fn executes_window(window: u32, target_number: u32, rise: u32) -> Vec<u32>
     ));
     let (mut events, peers) = futures::channel::mpsc::channel(4);
     events.send(SyncEvent::PeerConnected(peer.network().local_peer_id())).await.unwrap();
-    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let spawn = tasks.spawn_handle();
-    let executing = Arc::clone(&store);
-    #[expect(clippy::result_large_err, reason = "the execution factory uses the SDK service error")]
-    let make =
-        move |backend: Arc<shukuzo_store::execution::Backend>| -> Result<_, sc_service::Error> {
-            let client = crate::service::execution(
-                &crate::service::client_config(&service, executing.chain()),
-                service.prometheus_registry(),
-                &executing,
-                Arc::clone(&backend),
-                Box::new(spawn.clone()),
-            )?;
-            let recording = Import::new(client, backend, Arc::clone(executing.chain()));
-            recording
-                .initialize(crate::service::EXECUTION_CACHE_BYTES)
-                .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
-            Ok((Executing(recording.clone()), recording))
-        };
     let requests = Arc::new(
         shukuzo_store::execution::Requests::open(
             Arc::clone(&store),
@@ -1127,6 +981,7 @@ async fn executes_window(window: u32, target_number: u32, rise: u32) -> Vec<u32>
             genesis: Arc::new(storage),
             sync,
             clock: tokio::time::interval(Duration::from_secs(1)),
+            config: crate::service::client_config(&service, store.chain()),
         },
         Wire {
             network: Arc::clone(receiver.network()),
@@ -1135,7 +990,6 @@ async fn executes_window(window: u32, target_number: u32, rise: u32) -> Vec<u32>
             requests: Arc::clone(&requests),
         },
         peers,
-        make,
         tokio::sync::watch::channel(None).0,
     );
     tokio::pin!(driver);
@@ -1221,7 +1075,6 @@ async fn executes_window(window: u32, target_number: u32, rise: u32) -> Vec<u32>
     assert!(!state(first - 1), "state before the recorded starting state is unavailable");
     drop(events);
     wait::completed("the execution worker ends", driver).await.unwrap();
-    drop(tasks);
     validated
 }
 

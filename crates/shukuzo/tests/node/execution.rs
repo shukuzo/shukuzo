@@ -1,14 +1,11 @@
-//! Historical execution uses the verified pre-seal header and its authenticated post-digests.
+//! Historical execution runs the authenticated pre-seal header over its own state.
 
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use parity_scale_codec::{Compact, DecodeAll as _, Encode as _};
+use parity_scale_codec::{Compact, Encode as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use sc_client_api::{AuxStore, Finalizer as _, HeaderBackend as _, ProofProvider as _};
-use sc_consensus::{
-    BlockImport as _, BlockImportParams, ImportedState, StateAction, StorageChanges, Verifier as _,
-};
+use sc_client_api::{Finalizer as _, HeaderBackend as _};
 use shukuzo_core::block::Block;
 use shukuzo_node::{execution, service};
 use shukuzo_test_support::{generated, history, runtime, spec};
@@ -30,37 +27,20 @@ fn historical_execution_names_request_above_finality() {
     node::run(async {
         let directory = shukuzo_test_utils::directory::scratch();
         let document = generated::document(&[(generated::genesis().hash(), 0)]);
-        let (store, mut service) = client::start(directory.path(), &document);
+        let (store, _service) = client::start(directory.path(), &document);
         let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
         let (_, storage) =
             service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
         let backend =
             shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-        let client = service::execution(
-            &service::client_config(&config, store.chain()),
-            config.prometheus_registry(),
+        let recording = execution::Import::new(
+            service::client_config(&config, store.chain()),
             &store,
-            Arc::clone(&backend),
-            Box::new(service.task_manager.spawn_handle()),
-        )
-        .unwrap();
-        let service::Historical { verifier, failure, progress: _ } = service::historical(
-            &store,
-            client,
-            &backend,
-            sc_transaction_pool_api::OffchainTransactionPoolFactory::new(Arc::clone(
-                &service.parts.transaction_pool,
-            )),
+            backend,
             service::EXECUTION_CACHE_BYTES,
         )
         .unwrap();
-        let error = node::alive(
-            "the historical block import returns",
-            &mut [("executing", &mut service.task_manager)],
-            execution::worker::import(&store, &verifier, &failure, 1, None),
-        )
-        .await
-        .unwrap_err();
+        let error = execution::worker::import(&store, &recording, 1).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -74,33 +54,11 @@ fn historical_execution_names_request_above_finality() {
     });
 }
 
-/// The runtime traps if `execute_block` receives the seal the verifier already removed.
+/// The runtime traps if `execute_block` receives the seal history execution removes.
 #[test]
-fn historical_execution_uses_the_verified_header() {
+fn historical_execution_removes_the_seal() {
     node::run(async {
-        verified_header(false, None, false, false).await;
-    });
-}
-
-/// A caller's cached hash cannot bind a different post-header to the authenticated block.
-#[test]
-fn historical_execution_refuses_mismatched_post_hash() {
-    node::run(async {
-        verified_header(true, None, false, false).await;
-    });
-}
-
-/// A historical importer cannot finalize the head or take an SDK non-execution action.
-#[test]
-fn historical_execution_refuses_finality_and_nonexecution() {
-    node::run(async {
-        for (finalized, action) in [
-            (true, StateAction::Execute),
-            (false, StateAction::Skip),
-            (false, StateAction::ExecuteIfPossible),
-        ] {
-            verified_header(false, Some((finalized, action)), false, false).await;
-        }
+        sealed_header(false).await;
     });
 }
 
@@ -108,40 +66,14 @@ fn historical_execution_refuses_finality_and_nonexecution() {
 #[test]
 fn historical_missing_runtime_method_is_not_a_refusal() {
     node::run(async {
-        verified_header(false, None, true, false).await;
+        sealed_header(true).await;
     });
 }
 
-/// A successful Wasm call can fail in the SDK's API decoder, outside `CodeExecutor`'s error seam.
-#[test]
-fn historical_verifier_api_decode_failure_is_not_a_refusal() {
-    node::run(async {
-        verified_header(false, None, false, true).await;
-    });
-}
-
-async fn verified_header(
-    mismatched: bool,
-    refused: Option<(bool, StateAction<Block>)>,
-    missing_method: bool,
-    bad_authorities: bool,
-) {
-    let version = runtime::version(
-        "pre-seal",
-        1,
-        1,
-        &[("Core", 5), ("Metadata", 1), ("AuraApi", 1), ("BlockBuilder", 6)],
-    )
-    .encode();
+async fn sealed_header(missing_method: bool) {
+    let version = runtime::version("pre-seal", 1, 1, &[("Core", 5), ("Metadata", 1)]).encode();
     let metadata = runtime::empty_metadata().encode().encode();
     let bytes = |bytes: &[u8]| bytes.iter().map(|byte| format!("\\{byte:02x}")).collect::<String>();
-    let authorities = if bad_authorities {
-        vec![0xFF]
-    } else {
-        vec![sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED).public()]
-            .encode()
-    };
-    let inherents = sp_inherents::CheckInherentsResult::new().encode();
     let digest = (H256::zero(), Compact(1_u32), H256::zero(), H256::zero()).encoded_size();
     let code = wat::parse_str(format!(
         r#"(module
@@ -151,22 +83,11 @@ async fn verified_header(
         (data (i32.const {metadata_at}) "{metadata_bytes}")
         (func (export "Core_version") (param i32 i32) (result i64) i64.const {version_result})
         (func (export "Metadata_metadata") (param i32 i32) (result i64) i64.const {metadata_result})
-        (data (i32.const 4000) "{authorities_bytes}")
-        (data (i32.const 5000) "{inherents_bytes}")
-        (data (i32.const 6000) "\70\17\00\00\00\00\00\00")
-        (func (export "AuraApi_slot_duration") (param i32 i32) (result i64) i64.const {duration_result})
-        (func (export "AuraApi_authorities") (param i32 i32) (result i64) i64.const {authorities_result})
-        (func (export "BlockBuilder_check_inherents") (param i32 i32) (result i64) i64.const {inherents_result})
         (func (export "{execute_method}") (param $input i32) (param i32) (result i64)
             (if (i32.ne (i32.load8_u offset={digest} (local.get $input)) (i32.const 4))
                 (then unreachable))
             i64.const 0))"#,
         execute_method = if missing_method { "unused" } else { "Core_execute_block" },
-        authorities_bytes = bytes(&authorities),
-        inherents_bytes = bytes(&inherents),
-        duration_result = sp_runtime_interface::pack_ptr_and_len(6000, 8),
-        authorities_result = sp_runtime_interface::pack_ptr_and_len(4000, authorities.len() as u32),
-        inherents_result = sp_runtime_interface::pack_ptr_and_len(5000, inherents.len() as u32),
         version_bytes = bytes(&version),
         metadata_at = version.len(),
         metadata_bytes = bytes(&metadata),
@@ -184,19 +105,11 @@ async fn verified_header(
     ))
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, mut service) = client::start(directory.path(), &document);
+    let (store, _service) = client::start(directory.path(), &document);
     let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
     let (_, storage) =
         service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
     let backend = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-    let client = service::execution(
-        &service::client_config(&config, store.chain()),
-        config.prometheus_registry(),
-        &store,
-        Arc::clone(&backend),
-        Box::new(service.task_manager.spawn_handle()),
-    )
-    .unwrap();
     let signer = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
     let mut header = history::child(&genesis, root);
     header.digest.push(DigestItem::PreRuntime(sp_consensus_aura::AURA_ENGINE_ID, 1_u64.encode()));
@@ -212,233 +125,23 @@ async fn verified_header(
         .unwrap();
     store.commit_operation(operation).unwrap();
     let head = store.head();
-    let service::Historical { verifier, failure, progress: _ } = service::historical(
+    let recording = execution::Import::new(
+        service::client_config(&config, store.chain()),
         &store,
-        Arc::clone(&client),
-        &backend,
-        sc_transaction_pool_api::OffchainTransactionPoolFactory::new(Arc::clone(
-            &service.parts.transaction_pool,
-        )),
+        Arc::clone(&backend),
         service::EXECUTION_CACHE_BYTES,
     )
     .unwrap();
-    if bad_authorities {
-        let error = node::alive(
-            "the historical block import returns",
-            &mut [("executing", &mut service.task_manager)],
-            execution::worker::import(&store, &verifier, &failure, 1, None),
-        )
-        .await
-        .unwrap_err();
-        assert!(!matches!(error, execution::ExecutionError::Refused(_)), "{error:?}");
-        assert!(shukuzo_core::error::report(&error).to_ascii_lowercase().contains("decode"));
-        assert_eq!(store.head(), head);
-        return;
-    }
-    let mut block =
-        BlockImportParams::<Block>::new(sp_consensus::BlockOrigin::File, header.clone());
-    block.body = Some(Vec::new());
-    block.import_existing = true;
-    block.fork_choice = Some(sc_consensus::ForkChoiceStrategy::Custom(false));
-    let mut block = node::alive(
-        "the historical block is verified",
-        &mut [("executing", &mut service.task_manager)],
-        verifier.verify(block),
-    )
-    .await
-    .unwrap();
-    assert_eq!(block.post_header().hash(), header.hash());
-    block.post_hash = Some(header.hash());
-    if let Some((finalized, action)) = refused {
-        block.finalized = finalized;
-        block.state_action = action;
-        let error = node::alive(
-            "the historical block import returns",
-            &mut [("executing", &mut service.task_manager)],
-            verifier.import_block(block),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("requires execution without head or finality changes"));
-        assert_eq!(sp_blockchain::HeaderBackend::info(backend.blockchain()).best_number, 0);
-        assert_eq!(store.head(), head);
-        return;
-    }
     if missing_method {
-        let _ = node::alive(
-            "the historical block import returns",
-            &mut [("executing", &mut service.task_manager)],
-            verifier.import_block(block),
-        )
-        .await
-        .unwrap_err();
-        let error = failure.lock().take().unwrap();
+        let error = execution::worker::import(&store, &recording, 1).unwrap_err();
         assert!(!matches!(error, execution::ExecutionError::Refused(_)), "{error:?}");
         assert!(shukuzo_core::error::report(&error).contains("Core_execute_block"));
         assert_eq!(store.head(), head);
         return;
     }
-    if mismatched {
-        block.post_hash = Some(header.hash());
-        block.post_digests = vec![DigestItem::Seal(
-            sp_consensus_aura::AURA_ENGINE_ID,
-            sp_consensus_aura::sr25519::AuthorityPair::from_seed(&[9; 32])
-                .sign(block.header.hash().as_bytes())
-                .encode(),
-        )];
-        let error = node::alive(
-            "the historical block import returns",
-            &mut [("executing", &mut service.task_manager)],
-            verifier.import_block(block),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(
-                failure.lock().take(),
-                Some(execution::ExecutionError::Refused(execution::Mismatch::Import(
-                    "historical post-header differs from post_hash"
-                )))
-            ),
-            "{error}"
-        );
-        assert_eq!(sp_blockchain::HeaderBackend::info(backend.blockchain()).best_number, 0);
-        return;
-    }
-    let _ = node::alive(
-        "the historical block import returns",
-        &mut [("executing", &mut service.task_manager)],
-        verifier.import_block(block),
-    )
-    .await
-    .unwrap();
+    assert!(execution::worker::import(&store, &recording, 1).unwrap());
     assert!(backend.have_state_at(header.hash(), 1));
     assert_eq!(store.head(), head);
-}
-
-/// GRANDPA-authenticated ancestry still needs its historical author's seal checked.
-#[test]
-fn badly_sealed_historical_block_is_refused() {
-    node::run(async {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let document = generated::document(&[(generated::genesis().hash(), 0)]);
-        let (config, _) = node::configuration(&document, directory.path(), &["--sync=warp"], 32);
-        let (chain, storage) =
-            service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
-        std::fs::create_dir_all(
-            std::path::Path::new(&service::store_directory(&config.data_path)).parent().unwrap(),
-        )
-        .unwrap();
-        let store = shukuzo_store::Store::open(
-            &service::store_directory(&config.data_path),
-            chain,
-            Vec::new(),
-            None,
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: crate::support::pools(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: service::CACHE_BYTES,
-                    open_files: service::OPEN_FILES,
-                },
-            },
-            None,
-            &crate::RANDOMNESS,
-        )
-        .unwrap();
-        let mut bad = history::child(store.chain().genesis(), store.chain().genesis().state_root);
-        bad.digest.push(DigestItem::PreRuntime(sp_consensus_aura::AURA_ENGINE_ID, 1_u64.encode()));
-        let author = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&[9; 32]);
-        let seal = DigestItem::Seal(
-            sp_consensus_aura::AURA_ENGINE_ID,
-            author.sign(bad.hash().as_bytes()).encode(),
-        );
-        bad.digest.push(seal.clone());
-        let target = history::child(&bad, bad.state_root);
-        let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-        store
-            .warp(&[shukuzo_store::finality::WarpSyncFragment {
-                header: target.clone(),
-                justification: shukuzo_test_support::justification::justification(
-                    &target,
-                    &[key],
-                    1,
-                    0,
-                ),
-            }])
-            .unwrap();
-        let mut operation = store.begin_operation().unwrap();
-        assert_eq!(
-            operation.reset_storage(storage.clone(), StateVersion::V1).unwrap(),
-            target.state_root
-        );
-        operation
-            .set_block_data(target, Some(Vec::new()), None, None, NewBlockState::Final)
-            .unwrap();
-        store.commit_operation(operation).unwrap();
-        let _ = shukuzo_store::testing::record_ancestry(
-            &store,
-            vec![(bad.clone(), Vec::new()), (store.chain().genesis().clone(), Vec::new())],
-        )
-        .unwrap();
-        let mut service =
-            service::new_partial(&config, Arc::clone(&store), storage.clone(), None).unwrap();
-        let backend =
-            shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-        let client = service::execution(
-            &service::client_config(&config, store.chain()),
-            config.prometheus_registry(),
-            &store,
-            Arc::clone(&backend),
-            Box::new(service.task_manager.spawn_handle()),
-        )
-        .unwrap();
-        let service::Historical { verifier, failure, progress: _ } = service::historical(
-            &store,
-            Arc::clone(&client),
-            &backend,
-            sc_transaction_pool_api::OffchainTransactionPoolFactory::new(Arc::clone(
-                &service.parts.transaction_pool,
-            )),
-            service::EXECUTION_CACHE_BYTES,
-        )
-        .unwrap();
-        let scheduler = execution::Scheduler::new(
-            core::num::NonZeroUsize::new(1).unwrap(),
-            execution::Span::new(store.chain(), 0, store.chain().blocks_per_file() - 1).unwrap(),
-            Arc::clone(store.chain()),
-        );
-        scheduler.available(&[[store.chain().genesis().clone(), bad.clone()]]);
-        let run = scheduler
-            .reserve(execution::Connection::Connected)
-            .unwrap()
-            .start(core::time::Duration::ZERO);
-        let execution::Step::Block(pending) = run.next() else { panic!("first block") };
-        let error = node::alive(
-            "the historical block import returns",
-            &mut [("executing", &mut service.task_manager)],
-            execution::worker::import(&store, &verifier, &failure, pending.number(), None),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            &error,
-            execution::ExecutionError::Refused(execution::Mismatch::Verifier(_))
-        ));
-        assert!(shukuzo_core::error::report(&error).to_ascii_lowercase().contains("signature"));
-        pending.refuse(shukuzo_core::error::report(&error));
-        assert_eq!(scheduler.status().refused[0].block, 1);
-        assert_eq!(sp_blockchain::HeaderBackend::info(backend.blockchain()).best_number, 0);
-        let spill = backend.scratch_directory().unwrap().join("spill");
-        for directory in std::fs::read_dir(spill).unwrap() {
-            assert!(std::fs::read_dir(directory.unwrap().path()).unwrap().next().is_none());
-        }
-        assert!(store.capture().unwrap().records().all(|shukuzo_store::testing::RecordEntry { kind, from: _, record }| {
-        !matches!(kind, shukuzo_store::file::Kind::Storage(shukuzo_store::file::Storage::Changes(
-            shukuzo_core::merkle::Entry::Main(_) | shukuzo_core::merkle::Entry::Child(_) | shukuzo_core::merkle::Entry::Index(_)))
-            | shukuzo_store::file::Kind::Chain(shukuzo_store::file::Chain::Merkle)) || !matches!(&record.range, shukuzo_store::file::Range::Changes(blocks) if blocks.contains(&1))
-    }));
-    });
 }
 
 /// One SDK `StateSync`, including its proof provider and positioned-node seam, supplies an upper seed.
@@ -523,8 +226,7 @@ pub(crate) async fn joined_ranges() {
             .collect(),
     )
     .unwrap();
-    let mut service =
-        service::new_partial(&config, Arc::clone(&store), storage.clone(), None).unwrap();
+    let service = service::new_partial(&config, Arc::clone(&store), storage.clone(), None).unwrap();
     let source = sp_state_machine::new_in_mem::<BlakeTwo256>();
     let (root, nodes) = source.full_storage_root(
         storage.top.iter().map(|(key, value)| (&key[..], Some(&value[..]))),
@@ -533,55 +235,22 @@ pub(crate) async fn joined_ranges() {
     );
     let source = sp_state_machine::TrieBackendBuilder::new(nodes, root).build();
     let lower = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-    let lower_client = service::execution(
-        &service::client_config(&config, store.chain()),
-        config.prometheus_registry(),
+    let lower = execution::Import::new(
+        service::client_config(&config, store.chain()),
         &store,
-        Arc::clone(&lower),
-        Box::new(service.task_manager.spawn_handle()),
+        lower,
+        service::EXECUTION_CACHE_BYTES,
     )
     .unwrap();
-    let service::Historical { verifier: lower_verifier, failure: lower_failure, progress: _ } =
-        service::historical(
-            &store,
-            lower_client,
-            &lower,
-            sc_transaction_pool_api::OffchainTransactionPoolFactory::new(Arc::clone(
-                &service.parts.transaction_pool,
-            )),
-            service::EXECUTION_CACHE_BYTES,
-        )
-        .unwrap();
-    let upper = seed(Arc::clone(&store), &source, blocks - 1);
-    let upper_client = service::execution(
-        &service::client_config(&config, store.chain()),
-        config.prometheus_registry(),
+    let upper = execution::Import::new(
+        service::client_config(&config, store.chain()),
         &store,
-        Arc::clone(&upper),
-        Box::new(service.task_manager.spawn_handle()),
+        seed(Arc::clone(&store), &source, blocks - 1),
+        service::EXECUTION_CACHE_BYTES,
     )
     .unwrap();
-    let service::Historical { verifier: upper_verifier, failure: upper_failure, progress: _ } =
-        service::historical(
-            &store,
-            upper_client,
-            &upper,
-            sc_transaction_pool_api::OffchainTransactionPoolFactory::new(Arc::clone(
-                &service.parts.transaction_pool,
-            )),
-            service::EXECUTION_CACHE_BYTES,
-        )
-        .unwrap();
     for number in blocks..3 * blocks {
-        assert!(
-            node::alive(
-                "the historical block import returns",
-                &mut [("executing", &mut service.task_manager)],
-                execution::worker::import(&store, &upper_verifier, &upper_failure, number, None),
-            )
-            .await
-            .unwrap()
-        );
+        assert!(execution::worker::import(&store, &upper, number).unwrap());
     }
     let probe = &headers[(2 * blocks - 1) as usize];
     let module = Archive::new(
@@ -594,21 +263,7 @@ pub(crate) async fn joined_ranges() {
     for joined in [false, true] {
         if joined {
             for number in 1..blocks {
-                assert!(
-                    node::alive(
-                        "the historical block import returns",
-                        &mut [("executing", &mut service.task_manager)],
-                        execution::worker::import(
-                            &store,
-                            &lower_verifier,
-                            &lower_failure,
-                            number,
-                            None
-                        ),
-                    )
-                    .await
-                    .unwrap()
-                );
+                assert!(execution::worker::import(&store, &lower, number).unwrap());
             }
         }
         let state = service.parts.client.state_at(probe.hash());
@@ -805,19 +460,11 @@ fn restart_never_sends_a_third_identical_state_request() {
     });
 }
 
-/// Native BABE aux is bounded, and an unfinished range restarts from its flushed epoch and weight.
+/// An unfinished range inside BABE restarts from its saved end, across later epochs.
 #[test]
 fn babe_execution_restarts_inside_a_later_epoch() {
     node::run(async {
-        babe_restart(0, 35, 31).await;
-    });
-}
-
-/// A verified state inside BABE uses the SDK warp epoch reset and saved initial metadata.
-#[test]
-fn babe_window_seed_restarts_before_first_epoch_change() {
-    node::run(async {
-        babe_restart(5, 7, 5).await;
+        babe_restart(35, 31).await;
     });
 }
 
@@ -825,11 +472,13 @@ fn babe_window_seed_restarts_before_first_epoch_change() {
 #[test]
 fn ordinary_stop_reports_reexecuted_range() {
     node::run(async {
-        babe_restart(0, 4, 0).await;
+        babe_restart(4, 0).await;
     });
 }
 
-async fn babe_restart(seed: u32, stopped: u32, recorded: u32) {
+/// Executes the first `stopped` blocks of an Aura then BABE chain from genesis, stops, restarts
+/// from the saved end `recorded` and executes through block 85.
+async fn babe_restart(stopped: u32, recorded: u32) {
     let directory = shukuzo_test_utils::directory::scratch();
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let (store, mut following) = client::start(directory.path(), &document);
@@ -844,7 +493,6 @@ async fn babe_restart(seed: u32, stopped: u32, recorded: u32) {
         .unwrap(),
         authority.public().into()
     );
-    let mut weights = vec![0_u32];
     for slot in 1..=85 {
         let parent = headers.last().unwrap();
         let header = if slot < 3 {
@@ -880,12 +528,8 @@ async fn babe_restart(seed: u32, stopped: u32, recorded: u32) {
                 sp_consensus_babe::BABE_ENGINE_ID,
                 authority.sign(header.hash().as_bytes()).encode(),
             ));
-            weights.push(weights.last().unwrap().checked_add(digest.added_weight()).unwrap());
             header
         };
-        if slot < 3 {
-            weights.push(0);
-        }
         headers.push(header);
     }
     let incoming = headers[1..]
@@ -913,7 +557,6 @@ async fn babe_restart(seed: u32, stopped: u32, recorded: u32) {
     {
         assert!(result.is_ok(), "{hash:?}: {result:?}");
     }
-    let last = headers.last().unwrap();
     for number in [31_usize, 63, 85] {
         let finalized = &headers[number];
         following
@@ -935,57 +578,21 @@ async fn babe_restart(seed: u32, stopped: u32, recorded: u32) {
     let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
     let (_, storage) =
         service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
-    let backend = if seed == 0 {
-        shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap()
-    } else {
-        state_sync::seed(Arc::clone(&store), seed, |start| {
-            following
-                .parts
-                .client
-                .read_proof_collection(headers[seed as usize].hash(), start, 2 << 20)
-                .unwrap()
-                .0
-        })
-    };
-    let historical = service::execution(
-        &service::client_config(&config, store.chain()),
-        config.prometheus_registry(),
+    let client_config = service::client_config(&config, store.chain());
+    let backend = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
+    let recording = execution::Import::new(
+        client_config.clone(),
         &store,
         Arc::clone(&backend),
-        Box::new(following.task_manager.spawn_handle()),
-    )
-    .unwrap();
-    let service::Historical { verifier, failure, progress: _ } = service::historical(
-        &store,
-        historical,
-        &backend,
-        sc_transaction_pool_api::OffchainTransactionPoolFactory::new(Arc::clone(
-            &following.parts.transaction_pool,
-        )),
         service::EXECUTION_CACHE_BYTES,
     )
     .unwrap();
-    if seed != 0 {
-        assert!(backend.metadata().1.is_some());
-        assert_eq!(
-            sc_consensus_babe::block_weight(&*backend, headers[seed as usize].hash()).unwrap(),
-            Some(0)
-        );
-    }
-    for number in seed.checked_add(1).unwrap()..=stopped {
-        assert!(
-            node::alive(
-                "the historical block import returns",
-                &mut [("executing", &mut following.task_manager)],
-                execution::worker::import(&store, &verifier, &failure, number, None),
-            )
-            .await
-            .unwrap()
-        );
+    for number in 1..=stopped {
+        assert!(execution::worker::import(&store, &recording, number).unwrap());
     }
     assert_eq!(backend.blockchain().info().best_number, stopped);
     let directory = backend.scratch_directory().unwrap();
-    drop((verifier, failure, backend));
+    drop((recording, backend));
     let saved = shukuzo_store::execution::Backend::stored(&store, 1 << 20)
         .unwrap()
         .stored
@@ -993,60 +600,18 @@ async fn babe_restart(seed: u32, stopped: u32, recorded: u32) {
         .find(|state| state.directory() == directory)
         .unwrap();
     assert_eq!(saved.number(), recorded);
-    assert_eq!(saved.metadata().1.is_some(), seed != 0);
     let backend = saved.restore().unwrap().backend().unwrap();
-    let historical = service::execution(
-        &service::client_config(&config, store.chain()),
-        config.prometheus_registry(),
+    let recording = execution::Import::new(
+        client_config,
         &store,
         Arc::clone(&backend),
-        Box::new(following.task_manager.spawn_handle()),
-    )
-    .unwrap();
-    let service::Historical { verifier, failure, progress: _ } = service::historical(
-        &store,
-        historical,
-        &backend,
-        sc_transaction_pool_api::OffchainTransactionPoolFactory::new(Arc::clone(
-            &following.parts.transaction_pool,
-        )),
         service::EXECUTION_CACHE_BYTES,
     )
     .unwrap();
     for number in recorded.checked_add(1).unwrap()..=85 {
-        assert!(
-            node::alive(
-                "the historical block import returns",
-                &mut [("executing", &mut following.task_manager)],
-                execution::worker::import(&store, &verifier, &failure, number, None),
-            )
-            .await
-            .unwrap()
-        );
+        assert!(execution::worker::import(&store, &recording, number).unwrap());
     }
-    for header in &headers[seed.max(3) as usize..85] {
-        assert_eq!(sc_consensus_babe::block_weight(&*backend, header.hash()).unwrap(), None);
-    }
-    assert_eq!(
-        sc_consensus_babe::block_weight(&*backend, last.hash()).unwrap(),
-        Some(weights[85].checked_sub(weights[seed as usize]).unwrap())
-    );
-    assert!(
-        weights[85] > weights[seed as usize],
-        "primary VRFs exercise nonzero weights across restart"
-    );
-    let (configuration, initial) = backend.metadata();
-    assert!(initial.is_none());
-    let configuration =
-        sc_consensus_babe::BabeConfiguration::decode_all(&mut configuration.unwrap().as_slice())
-            .unwrap();
-    let epochs =
-        sc_consensus_babe::aux_schema::load_epoch_changes::<Block, _>(&*backend, &configuration)
-            .unwrap();
-    assert!(
-        epochs.shared_data().tree().iter().count() <= 3,
-        "only current and pending epochs survive execution finality"
-    );
+    assert_eq!(backend.blockchain().info().best_hash, headers[85].hash());
     let after = following.parts.client.info();
     assert_eq!(before.best_hash, after.best_hash);
     assert_eq!(before.finalized_hash, after.finalized_hash);
@@ -1065,21 +630,12 @@ async fn historical_root_mismatch_refuses_the_block_without_recording_changes() 
     ))
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let (store, following) = client::start(directory.path(), &document);
+    let (store, _following) = client::start(directory.path(), &document);
     let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
     let (_, storage) =
         service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
     let expected = storage.top.clone();
     let backend = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-    backend.seed_aux(b"kept".to_vec(), b"previous".to_vec());
-    let historical = service::execution(
-        &service::client_config(&config, store.chain()),
-        config.prometheus_registry(),
-        &store,
-        Arc::clone(&backend),
-        Box::new(following.task_manager.spawn_handle()),
-    )
-    .unwrap();
     let header = crate::sync::aura(&genesis, 1, Vec::new());
     let mut operation = store.begin_operation().unwrap();
     store.begin_state_operation(&mut operation, genesis.hash()).unwrap();
@@ -1088,13 +644,10 @@ async fn historical_root_mismatch_refuses_the_block_without_recording_changes() 
         .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();
     store.commit_operation(operation).unwrap();
-    let service::Historical { verifier, failure, progress: recording } = service::historical(
+    let recording = execution::Import::new(
+        service::client_config(&config, store.chain()),
         &store,
-        historical,
-        &backend,
-        sc_transaction_pool_api::OffchainTransactionPoolFactory::new(Arc::clone(
-            &following.parts.transaction_pool,
-        )),
+        Arc::clone(&backend),
         service::EXECUTION_CACHE_BYTES,
     )
     .unwrap();
@@ -1103,18 +656,7 @@ async fn historical_root_mismatch_refuses_the_block_without_recording_changes() 
     let ranges = store.executed_ranges().unwrap();
     let captured = store.capture().unwrap();
     let before = sp_blockchain::HeaderBackend::info(backend.blockchain());
-    let metadata = backend.metadata();
-    let mut block = BlockImportParams::<Block>::new(sp_consensus::BlockOrigin::File, header);
-    block.body = Some(Vec::new());
-    block.import_existing = true;
-    block.fork_choice = Some(sc_consensus::ForkChoiceStrategy::Custom(false));
-    let mut block = verifier.verify(block).await.unwrap();
-    block.auxiliary = vec![
-        (b"kept".to_vec(), Some(b"changed".to_vec())),
-        (b"new".to_vec(), Some(b"uncommitted".to_vec())),
-    ];
-    let _ = verifier.import_block(block).await.unwrap_err();
-    let error = failure.lock().take().unwrap();
+    let error = execution::worker::import(&store, &recording, 1).unwrap_err();
     let execution::ExecutionError::Refused(execution::Mismatch::State(error)) = error else {
         panic!("state-root mismatch was not a block refusal: {error:?}");
     };
@@ -1132,145 +674,9 @@ async fn historical_root_mismatch_refuses_the_block_without_recording_changes() 
         expected
     );
     drop(state);
-    assert_eq!(AuxStore::get_aux(&*backend, b"kept").unwrap(), Some(b"previous".to_vec()));
-    assert_eq!(AuxStore::get_aux(&*backend, b"new").unwrap(), None);
-    assert_eq!(backend.metadata(), metadata);
-    recording.record().unwrap();
+    recording.progress().record().unwrap();
     assert_eq!(store.head(), head);
     assert_eq!(store.validated().unwrap(), validated);
     assert_eq!(store.executed_ranges().unwrap(), ranges);
     assert!(store.capture().unwrap().records().eq(captured.records()));
-}
-
-#[tokio::test]
-async fn historical_import_refuses_missing_bodies_and_precomputed_state_without_mutation() {
-    let top = vec![
-        (CODE.to_vec(), generated::copying(b"input", b"output")),
-        (b"input".to_vec(), vec![1, 2, 3, 4]),
-    ];
-    let genesis =
-        history::header(0, H256::zero(), BlakeTwo256::trie_root(top.clone(), StateVersion::V1));
-    let document = serde_json::to_vec(&spec::document(
-        "historical",
-        top,
-        &[spec::fork(0, (genesis.hash(), 0))],
-    ))
-    .unwrap();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, following) = client::start(directory.path(), &document);
-    let (config, _) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
-    let (_, storage) =
-        service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
-    let expected = storage.top.clone();
-    let backend = shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-    backend.seed_aux(b"kept".to_vec(), b"previous".to_vec());
-    let historical = service::execution(
-        &service::client_config(&config, store.chain()),
-        config.prometheus_registry(),
-        &store,
-        Arc::clone(&backend),
-        Box::new(following.task_manager.spawn_handle()),
-    )
-    .unwrap();
-    let header = crate::sync::aura(&genesis, 1, Vec::new());
-    let mut operation = store.begin_operation().unwrap();
-    store.begin_state_operation(&mut operation, genesis.hash()).unwrap();
-    operation.update_storage(Vec::new(), Vec::new()).unwrap();
-    operation
-        .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-        .unwrap();
-    store.commit_operation(operation).unwrap();
-    let service::Historical { verifier, failure, progress: _ } = service::historical(
-        &store,
-        historical,
-        &backend,
-        sc_transaction_pool_api::OffchainTransactionPoolFactory::new(Arc::clone(
-            &following.parts.transaction_pool,
-        )),
-        service::EXECUTION_CACHE_BYTES,
-    )
-    .unwrap();
-    let head = store.head();
-    let validated = store.validated().unwrap();
-    let ranges = store.executed_ranges().unwrap();
-    let captured = store.capture().unwrap();
-    let before = sp_blockchain::HeaderBackend::info(backend.blockchain());
-    let metadata = backend.metadata();
-    let (root, transaction) = backend
-        .state_at(genesis.hash(), sc_client_api::TrieCacheContext::Untrusted)
-        .unwrap()
-        .storage_root(core::iter::empty(), StateVersion::V1);
-    for (body, action, expected_error) in [
-        (None, StateAction::Execute, "historical execution requires a block body"),
-        (
-            Some(Vec::new()),
-            StateAction::ApplyChanges(StorageChanges::Changes(sp_state_machine::StorageChanges {
-                transaction,
-                transaction_storage_root: root,
-                ..Default::default()
-            })),
-            "historical import requires execution without head or finality changes",
-        ),
-        (
-            Some(Vec::new()),
-            StateAction::ApplyChanges(StorageChanges::Import(ImportedState {
-                block: header.hash(),
-                state: sp_state_machine::KeyValueStates(vec![
-                    sp_state_machine::KeyValueStorageLevel {
-                        state_root: Vec::new(),
-                        key_values: expected
-                            .iter()
-                            .map(|(key, value)| (key.clone(), value.clone()))
-                            .collect(),
-                        parent_storage_keys: Vec::new(),
-                    },
-                ]),
-            })),
-            "historical import requires execution without head or finality changes",
-        ),
-    ] {
-        let mut block =
-            BlockImportParams::<Block>::new(sp_consensus::BlockOrigin::File, header.clone());
-        block.body = Some(Vec::new());
-        block.import_existing = true;
-        block.fork_choice = Some(sc_consensus::ForkChoiceStrategy::Custom(false));
-        let mut block = verifier.verify(block).await.unwrap();
-        block.body = body;
-        block.state_action = action;
-        block.auxiliary = vec![
-            (b"kept".to_vec(), Some(b"changed".to_vec())),
-            (b"new".to_vec(), Some(b"uncommitted".to_vec())),
-        ];
-        let _ = verifier.import_block(block).await.unwrap_err();
-        assert!(matches!(
-            failure.lock().take(),
-            Some(execution::ExecutionError::Refused(execution::Mismatch::Import(message)))
-                if message == expected_error
-        ));
-        let after = sp_blockchain::HeaderBackend::info(backend.blockchain());
-        assert_eq!((after.best_number, after.best_hash), (before.best_number, before.best_hash));
-        assert_eq!(
-            (after.finalized_number, after.finalized_hash),
-            (before.finalized_number, before.finalized_hash)
-        );
-        let state =
-            backend.state_at(genesis.hash(), sc_client_api::TrieCacheContext::Untrusted).unwrap();
-        assert_eq!(
-            state
-                .pairs(Default::default())
-                .unwrap()
-                .collect::<Result<std::collections::BTreeMap<_, _>, _>>()
-                .unwrap(),
-            expected,
-        );
-        drop(state);
-        assert!(!backend.have_state_at(header.hash(), header.number));
-        assert_eq!(AuxStore::get_aux(&*backend, b"kept").unwrap(), Some(b"previous".to_vec()));
-        assert_eq!(AuxStore::get_aux(&*backend, b"new").unwrap(), None);
-        assert_eq!(backend.metadata(), metadata);
-        assert_eq!(store.head(), head);
-        assert_eq!(store.validated().unwrap(), validated);
-        assert_eq!(store.executed_ranges().unwrap(), ranges);
-        assert!(store.capture().unwrap().records().eq(captured.records()));
-    }
 }

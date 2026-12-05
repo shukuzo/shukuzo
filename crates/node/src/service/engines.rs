@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use parking_lot::Mutex;
-use sc_client_api::HeaderBackend;
+use sc_client_api::HeaderBackend as _;
 use sc_consensus::{
     BlockCheckParams, BlockImport, BlockImportParams, ImportResult, LongestChain, StateAction,
     StorageChanges, Verifier,
@@ -26,8 +26,7 @@ use sp_runtime::DigestItem;
 use sp_runtime::traits::Header as _;
 use sp_storage::well_known_keys::CODE;
 
-use crate::execution::{ExecutionError, scratch};
-use crate::service::{Client, ClientOf, ConsensusMode, Import, TransactionPool};
+use crate::service::{Client, ConsensusMode, Import, TransactionPool};
 
 /// Where the engines' published consensus selection comes from.
 #[derive(Clone, Copy)]
@@ -42,44 +41,42 @@ pub(crate) enum Selection {
 ///
 /// Each is selected by the header's pre-runtime digest; live BABE is restored from verified state,
 /// otherwise built at the first BABE header.
-pub struct Engines<B: sc_client_api::Backend<Block>, I, E> {
-    client: Arc<ClientOf<B, E>>,
+#[derive(Clone)]
+pub struct Engines {
+    client: Arc<Client>,
     executor: Executor<HostFunctions>,
-    select_chain: LongestChain<B, Block>,
-    grandpa: I,
+    select_chain: LongestChain<Store, Block>,
+    grandpa: Import,
     offchain_tx_pool_factory: OffchainTransactionPoolFactory<Block>,
-    aura: Option<Arc<dyn Verifier<Block>>>,
-    babe: Arc<Babes<B, I, E>>,
-    execution: Option<crate::execution::Import>,
+    aura: Arc<dyn Verifier<Block>>,
+    babe: Arc<Babes>,
     /// The completed reception one warp target import carries, bound to its header's hash.
     received: Option<Arc<shukuzo_store::execution::Completed>>,
 }
 
-pub(crate) type LiveEngines = Engines<Store, Import, Executor<HostFunctions>>;
-
-struct Babe<B: sc_client_api::Backend<Block>, I, E> {
+struct Babe {
     verifier: Box<dyn Verifier<Block>>,
-    block_import: BabeBlockImport<Block, ClientOf<B, E>, I>,
+    block_import: BabeBlockImport<Block, Client, Import>,
     state: Arc<ConsensusMode>,
 }
 
 /// BABE's verifiers and block imports. A peer's header chooses only which imported parent's state
 /// BABE's configuration is read from, so one is built per distinct configuration, keyed by its
 /// encoding, however many headers name it; the live chain's is restored from verified state or
-/// selected after import, and historical execution selects after header verification.
-struct Babes<B: sc_client_api::Backend<Block>, I, E> {
+/// selected after import.
+struct Babes {
     #[expect(
         clippy::disallowed_types,
         reason = "the live chain's engine is selected at its first BABE header, after the importer exists"
     )]
-    chain: OnceLock<Arc<Babe<B, I, E>>>,
-    built: Mutex<Built<B, I, E>>,
+    chain: OnceLock<Arc<Babe>>,
+    built: Mutex<Built>,
 }
 
 /// BABE's engines by the encoding of the configuration they were built under.
-type Built<B, I, E> = std::collections::HashMap<
+type Built = std::collections::HashMap<
     Vec<u8>,
-    Arc<Babe<B, I, E>>,
+    Arc<Babe>,
     core::hash::BuildHasherDefault<std::hash::DefaultHasher>,
 >;
 
@@ -115,16 +112,9 @@ pub(crate) enum EngineError {
     /// The received state refused to read its `:code`; its message is attached, the only form
     /// the state's backend gives it in.
     ReadCode(String),
-    /// The execution scratch cannot be resumed from; the inner error says what it lacks.
-    Scratch(Box<ExecutionError>),
     /// The client holds no header of the consensus head `hash`.
     UnknownHead {
         /// The head's hash.
-        hash: H256,
-    },
-    /// The client holds no header of the BABE parent `hash`.
-    UnknownParent {
-        /// The parent's hash.
         hash: H256,
     },
 }
@@ -135,12 +125,6 @@ impl From<Box<sp_blockchain::Error>> for EngineError {
     }
 }
 
-impl From<ExecutionError> for EngineError {
-    fn from(source: ExecutionError) -> Self {
-        Self::Scratch(Box::new(source))
-    }
-}
-
 impl From<Box<sp_api::ApiError>> for EngineError {
     fn from(source: Box<sp_api::ApiError>) -> Self {
         Self::CallRuntimeApi(source)
@@ -148,7 +132,7 @@ impl From<Box<sp_api::ApiError>> for EngineError {
 }
 
 /// The SDK client's error for `failure`, as the SDK's own engines and executor report it: the
-/// block import, the verifiers and the historical execution's classification read this form.
+/// block import and the verifiers read this form.
 pub(crate) fn client_error(failure: EngineError) -> sp_blockchain::Error {
     match failure {
         EngineError::CallClient(source) => *source,
@@ -175,12 +159,8 @@ pub(crate) fn client_error(failure: EngineError) -> sp_blockchain::Error {
             "the state import of {hash:#x} carries no received state"
         )),
         EngineError::ReadCode(message) => sp_blockchain::Error::Storage(message),
-        EngineError::Scratch(source) => sp_blockchain::Error::Application(source),
         EngineError::UnknownHead { hash } => {
             sp_blockchain::Error::UnknownBlock(format!("consensus head {hash:#x}"))
-        }
-        EngineError::UnknownParent { hash } => {
-            sp_blockchain::Error::UnknownBlock(format!("BABE parent {hash:#x}"))
         }
     }
 }
@@ -199,28 +179,7 @@ fn authoring(config: BabeConfiguration) -> Result<BabeConfiguration, EngineError
     Ok(config)
 }
 
-impl<
-    B: sc_client_api::Backend<Block> + 'static,
-    I: Clone,
-    E: sp_core::traits::CodeExecutor + sc_executor::RuntimeVersionOf,
-> Clone for Engines<B, I, E>
-{
-    fn clone(&self) -> Self {
-        Self {
-            client: Arc::clone(&self.client),
-            executor: self.executor.clone(),
-            select_chain: self.select_chain.clone(),
-            grandpa: self.grandpa.clone(),
-            offchain_tx_pool_factory: self.offchain_tx_pool_factory.clone(),
-            aura: self.aura.as_ref().map(Arc::clone),
-            babe: Arc::clone(&self.babe),
-            execution: self.execution.clone(),
-            received: self.received.clone(),
-        }
-    }
-}
-
-impl LiveEngines {
+impl Engines {
     /// Finalizes `hash` through the client without a justification of its own: the block is an
     /// ancestor of a block whose proof the store verified under the set in force.
     pub(crate) fn finalize(&self, hash: &H256) -> Result<(), sp_consensus::Error> {
@@ -345,26 +304,12 @@ impl LiveEngines {
             select_chain: self.select_chain.clone(),
             grandpa: self.grandpa.receiving(Arc::clone(&completed)),
             offchain_tx_pool_factory: self.offchain_tx_pool_factory.clone(),
-            aura: self.aura.as_ref().map(Arc::clone),
+            aura: Arc::clone(&self.aura),
             babe,
-            execution: self.execution.clone(),
             received: Some(completed),
         }
     }
-}
 
-/// The BABE configuration and epochs that a scratch backend saved.
-struct Saved {
-    configuration: Option<Vec<u8>>,
-    epochs: Option<Vec<u8>>,
-}
-
-impl<
-    B: sc_client_api::Backend<Block> + 'static,
-    I: Clone,
-    E: sp_core::traits::CodeExecutor + sc_executor::RuntimeVersionOf,
-> Engines<B, I, E>
-{
     /// BABE's verifier and block import under the `BabeApi` configuration at the first BABE
     /// block's parent, the first state whose code authors BABE blocks, so a runtime upgrade
     /// switches engines with no release and no restart; a configuration under which no BABE block
@@ -373,48 +318,21 @@ impl<
     /// state's, and BABE's own state import reads its epochs from it; they are kept once the
     /// client has checked that state against the header. The configuration supplies only BABE's first `Epoch`; later ones come
     /// from headers and BABE's own auxiliary data.
-    fn babe(&self, block: &BlockImportParams<Block>) -> Result<Arc<Babe<B, I, E>>, EngineError> {
+    fn babe(&self, block: &BlockImportParams<Block>) -> Result<Arc<Babe>, EngineError> {
         if let Some(babe) = self.babe.chain.get() {
             return Ok(Arc::clone(babe));
         }
-        let saved = if let Some(recording) = &self.execution {
-            let (configuration, epochs) = recording.backend().metadata();
-            Some(Saved { configuration, epochs })
-        } else {
-            None
-        };
-        let parent_header = if let Some(recording) = &self.execution {
-            let backend = recording.backend();
-            let parent = *block.header.parent_hash();
-            let kept = self.client.header(parent).map_err(Box::new)?;
-            let Some(header) = kept else {
-                return Err(EngineError::UnknownParent { hash: parent });
+        let config =
+            if let StateAction::ApplyChanges(StorageChanges::Import(_)) = &block.state_action {
+                let configuration = self.configuration(&block.post_hash())?;
+                BabeConfiguration::decode_all(&mut configuration.as_slice())
+                    .map_err(EngineError::MalformedConfiguration)?
+            } else {
+                self.client
+                    .runtime_api()
+                    .configuration(*block.header.parent_hash())
+                    .map_err(Box::new)?
             };
-            if is_babe_digest(&header)
-                && backend.scratch_directory().is_some()
-                && saved.as_ref().is_some_and(|saved| saved.configuration.is_none())
-            {
-                let lacking = ExecutionError::lacking(header.number, scratch::CONFIGURATION);
-                return Err(EngineError::from(lacking));
-            }
-            Some(header)
-        } else {
-            None
-        };
-        let config = if let Some(Saved { configuration: Some(configuration), epochs: _ }) = &saved {
-            let end = block.header.number.saturating_sub(1);
-            BabeConfiguration::decode_all(&mut configuration.as_slice())
-                .map_err(|source| ExecutionError::unread(end, scratch::UNDECODABLE, source))?
-        } else if let StateAction::ApplyChanges(StorageChanges::Import(_)) = &block.state_action {
-            let configuration = self.configuration(&block.post_hash())?;
-            BabeConfiguration::decode_all(&mut configuration.as_slice())
-                .map_err(EngineError::MalformedConfiguration)?
-        } else {
-            self.client
-                .runtime_api()
-                .configuration(*block.header.parent_hash())
-                .map_err(Box::new)?
-        };
         let config = authoring(config)?;
         let key = config.encode();
         if !block.with_state()
@@ -428,9 +346,6 @@ impl<
             Arc::clone(&self.client),
         )
         .map_err(Box::new)?;
-        if let Some(recording) = &self.execution {
-            self.seed(recording, block, saved, parent_header.as_ref(), &link, &config)?;
-        }
         let babe = Arc::new(Babe {
             verifier: self.babe_verifier(config, &link),
             block_import,
@@ -442,93 +357,26 @@ impl<
         Ok(Arc::clone(self.babe.built.lock().entry(key).or_insert(babe)))
     }
 
-    /// Records in the historical execution's backend the BABE configuration and epochs it starts
-    /// from, and refuses a scratch that lacks the epoch tree or weight of a BABE parent.
-    fn seed(
-        &self,
-        recording: &crate::execution::Import,
-        block: &BlockImportParams<Block>,
-        saved: Option<Saved>,
-        parent_header: Option<&shukuzo_core::block::Header>,
-        link: &sc_consensus_babe::BabeLink<Block>,
-        config: &BabeConfiguration,
-    ) -> Result<(), EngineError> {
-        let backend = recording.backend();
-        let parent = *block.header.parent_hash();
-        // reason: historical assembly captured this parent before reading configuration.
-        let parent_header = parent_header.expect("a historical execution captured the BABE parent");
-        let initial = match saved {
-            Some(Saved { configuration: _, epochs: Some(bytes) }) => {
-                *link.epoch_changes().shared_data() = parity_scale_codec::DecodeAll::decode_all(
-                    &mut bytes.as_slice(),
-                )
-                .map_err(|source| {
-                    ExecutionError::unread(parent_header.number, scratch::UNDECODABLE, source)
-                })?;
-                Some(bytes)
-            }
-            Some(Saved { configuration: None, epochs: None }) if is_babe_digest(parent_header) => {
-                // A window seed uses its target runtime, exactly as SDK warp target import.
-                let current = self.client.runtime_api().current_epoch(parent).map_err(Box::new)?;
-                let next = self.client.runtime_api().next_epoch(parent).map_err(Box::new)?;
-                link.epoch_changes().shared_data().reset(
-                    parent_header.parent_hash,
-                    parent,
-                    parent_header.number,
-                    sc_consensus_babe::Epoch::from(current),
-                    sc_consensus_babe::Epoch::from(next),
-                );
-                backend.seed_aux(
-                    sc_consensus_babe::aux_schema::block_weight_key(parent),
-                    sc_consensus_babe::BabeBlockWeight::default().encode(),
-                );
-                Some(link.epoch_changes().shared_data().encode())
-            }
-            _ => None,
-        };
-        if is_babe_digest(parent_header) {
-            let epochs = link.epoch_changes().clone();
-            if epochs.shared_data().tree().roots().next().is_none() {
-                return Err(EngineError::from(ExecutionError::lacking(
-                    parent_header.number,
-                    scratch::EPOCHS,
-                )));
-            }
-            if sc_consensus_babe::block_weight(&**backend, parent).map_err(Box::new)?.is_none() {
-                return Err(EngineError::from(ExecutionError::lacking(
-                    parent_header.number,
-                    scratch::WEIGHT,
-                )));
-            }
-        }
-        backend.record_metadata(config.encode(), initial);
-        Ok(())
-    }
-
     fn babe_verifier(
         &self,
         config: BabeConfiguration,
         link: &sc_consensus_babe::BabeLink<Block>,
     ) -> Box<dyn Verifier<Block>> {
-        if let Some(recording) = &self.execution {
-            crate::execution::api::babe(recording, link, self.offchain_tx_pool_factory.clone())
-        } else {
-            let duration = config.slot_duration();
-            #[expect(
-                closure_returning_async_block,
-                reason = "the verifier's provider bound is `Fn` returning a future, which an async closure that borrows its capture does not satisfy"
-            )]
-            let verifier = BabeVerifier::new(
-                Arc::clone(&self.client),
-                self.select_chain.clone(),
-                move |_, ()| async move { inherent_data(duration) },
-                config,
-                link.epoch_changes().clone(),
-                None,
-                self.offchain_tx_pool_factory.clone(),
-            );
-            Box::new(verifier)
-        }
+        let duration = config.slot_duration();
+        #[expect(
+            closure_returning_async_block,
+            reason = "the verifier's provider bound is `Fn` returning a future, which an async closure that borrows its capture does not satisfy"
+        )]
+        let verifier = BabeVerifier::new(
+            Arc::clone(&self.client),
+            self.select_chain.clone(),
+            move |_, ()| async move { inherent_data(duration) },
+            config,
+            link.epoch_changes().clone(),
+            None,
+            self.offchain_tx_pool_factory.clone(),
+        );
+        Box::new(verifier)
     }
 
     /// `BabeApi_configuration` executed by the received state's own `:code` over that state, bound
@@ -592,28 +440,18 @@ pub(crate) fn is_babe_digest(header: &shukuzo_core::block::Header) -> bool {
 }
 
 #[jsonrpsee::core::async_trait]
-impl<
-    B: sc_client_api::Backend<Block> + 'static,
-    I: Clone + Send + Sync,
-    E: sp_core::traits::CodeExecutor + sc_executor::RuntimeVersionOf,
-> Verifier<Block> for Engines<B, I, E>
-{
+impl Verifier<Block> for Engines {
     async fn verify(
         &self,
         block: BlockImportParams<Block>,
         // claim(erased-error): the SDK's `Verifier::verify` returns a `String` error.
     ) -> Result<BlockImportParams<Block>, String> {
-        let number = block.header.number;
-        if let Some(recording) = &self.execution {
-            *recording.backend().errors().lock() = shukuzo_store::execution::Errors::default();
-            *recording.failure().lock() = None;
-        }
         // reason: the store reports no block gap, so no SDK sync imports a block without
         // execution, which the SDK's verifiers would accept unchecked
         // (`aura/src/import_queue.rs:180-190`, `babe/src/lib.rs:1176-1190`); every block below
         // the finalized head enters only through backfill's `Store::import_ancestors`, which
         // authenticates its ancestry, body and justification.
-        let result = if block.state_action.skip_execution_checks() {
+        if block.state_action.skip_execution_checks() {
             Err(format!(
                 "block {} {:?} arrives without execution outside backfill",
                 block.header.number,
@@ -621,69 +459,17 @@ impl<
             ))
         } else if is_babe_digest(&block.header) {
             match self.babe(&block) {
-                Ok(babe) => {
-                    let with_state = block.with_state();
-                    let verified = babe.verifier.verify(block).await;
-                    // reason: state-import verification skips header checks
-                    // (`babe/src/lib.rs:1176-1190`); historical execution selects a verified
-                    // header, while live selection waits for import.
-                    if verified.is_ok() && !with_state && self.execution.is_some() {
-                        let _ = self.babe.chain.get_or_init(|| babe);
-                    }
-                    verified
-                }
-                Err(failure) => {
-                    let error = client_error(failure);
-                    let message = shukuzo_core::error::report(&error);
-                    if let Some(recording) = &self.execution {
-                        *recording.failure().lock() = Some(crate::execution::error(
-                            &recording.backend().errors(),
-                            number,
-                            error,
-                        ));
-                    }
-                    Err(message)
-                }
+                Ok(babe) => babe.verifier.verify(block).await,
+                Err(failure) => Err(shukuzo_core::error::report(&client_error(failure))),
             }
         } else {
-            // reason: head assembly supplies the live Aura verifier.
-            self.aura
-                .as_ref()
-                .expect("head assembly supplied the Aura verifier")
-                .verify(block)
-                .await
-        };
-        if let (Err(message), Some(recording)) = (&result, &self.execution) {
-            let failure = recording.failure();
-            let errors = recording.backend().errors();
-            let captured = {
-                let captured = errors.lock();
-                captured.storage.is_some() || captured.executor.is_some()
-            };
-            if captured {
-                *failure.lock() = Some(crate::execution::error(
-                    &errors,
-                    number,
-                    sp_blockchain::Error::Backend(message.clone()),
-                ));
-            }
+            self.aura.verify(block).await
         }
-        if result.is_ok()
-            && let Some(recording) = &self.execution
-        {
-            *recording.failure().lock() = None;
-        }
-        result
     }
 }
 
 #[jsonrpsee::core::async_trait]
-impl<
-    B: sc_client_api::Backend<Block> + 'static,
-    I: BlockImport<Block, Error = sp_consensus::Error> + Clone + Send + Sync,
-    E: sp_core::traits::CodeExecutor + sc_executor::RuntimeVersionOf,
-> BlockImport<Block> for Engines<B, I, E>
-{
+impl BlockImport<Block> for Engines {
     type Error = sp_consensus::Error;
 
     async fn check_block(
@@ -715,14 +501,14 @@ impl<
     }
 }
 
-/// The live engines over `client`, with Aura's verifier and no BABE, execution or received state yet.
+/// The live engines over `client`, with Aura's verifier and no BABE or received state yet.
 pub(crate) fn live(
     client: &Arc<Client>,
     store: &Store,
     select_chain: LongestChain<Store, Block>,
     grandpa: Import,
     pool: &Arc<TransactionPool>,
-) -> LiveEngines {
+) -> Engines {
     #[expect(clippy::disallowed_types, reason = "the empty cell of the `chain` field")]
     let babe = Arc::new(Babes { chain: OnceLock::new(), built: Mutex::new(Built::default()) });
     Engines {
@@ -731,9 +517,8 @@ pub(crate) fn live(
         select_chain,
         grandpa,
         offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(Arc::clone(pool)),
-        aura: Some(aura_verifier(client)),
+        aura: aura_verifier(client),
         babe,
-        execution: None,
         received: None,
     }
 }
@@ -763,76 +548,6 @@ fn aura_verifier(client: &Arc<Client>) -> Arc<dyn Verifier<Block>> {
             compatibility_mode: CompatibilityMode::None,
         },
     ))
-}
-
-/// Selects the live queue's SDK verifier over an independent execution.
-#[expect(clippy::result_large_err, reason = "The service uses the SDK error type.")]
-pub(crate) fn historical_parts(
-    store: &Arc<Store>,
-    client: Arc<ClientOf<shukuzo_store::execution::Backend, crate::execution::executor::Executor>>,
-    backend: &Arc<shukuzo_store::execution::Backend>,
-    offchain_tx_pool_factory: OffchainTransactionPoolFactory<Block>,
-    cache: usize,
-) -> Result<
-    (
-        Engines<
-            shukuzo_store::execution::Backend,
-            crate::execution::Import,
-            crate::execution::executor::Executor,
-        >,
-        crate::execution::Import,
-    ),
-    sc_service::Error,
-> {
-    let importer = crate::execution::Import::new(
-        Arc::clone(&client),
-        Arc::clone(backend),
-        Arc::clone(store.chain()),
-    );
-    #[expect(clippy::disallowed_types, reason = "the empty cell of the `chain` field")]
-    let babe = Arc::new(Babes { chain: OnceLock::new(), built: Mutex::new(Built::default()) });
-    let engines = Engines {
-        client,
-        executor: store.chain().executor().clone(),
-        select_chain: LongestChain::new(Arc::clone(backend)),
-        grandpa: importer.clone(),
-        offchain_tx_pool_factory,
-        aura: Some(crate::execution::api::aura(importer.clone())),
-        babe,
-        execution: Some(importer.clone()),
-        received: None,
-    };
-    let parent = engines.client.info().best_number;
-    if let Some(next) = parent.checked_add(1)
-        && next <= HeaderBackend::info(&**store).finalized_number
-        && let Some(point) = store
-            .finalized(Some(&sp_runtime::generic::BlockId::Number(next)))
-            .map_err(|error| sc_service::Error::Other(shukuzo_core::error::report(&error)))?
-        && is_babe_digest(point.header())
-    {
-        let block = BlockImportParams::new(
-            sp_consensus::BlockOrigin::NetworkInitialSync,
-            point.header().clone(),
-        );
-        if let Err(failure) = engines.babe(&block) {
-            // reason: a scratch's own refusal already names the remedy.
-            let lacking = matches!(failure, EngineError::Scratch(_));
-            let error = client_error(failure);
-            if let (Some(directory), false) = (backend.scratch_directory(), lacking) {
-                return Err(sc_service::Error::Other(format!(
-                    "open execution scratch {}. {}: {}",
-                    directory.display(),
-                    crate::execution::RESEED,
-                    shukuzo_core::error::report(&error),
-                )));
-            }
-            return Err(sc_service::Error::from(error));
-        }
-    }
-    importer
-        .initialize(cache)
-        .map_err(|error| sc_service::Error::Other(shukuzo_core::error::report(&error)))?;
-    Ok((engines, importer))
 }
 
 #[cfg(test)]

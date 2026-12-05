@@ -814,7 +814,6 @@ pub(crate) mod tests {
                 transaction_storage_root: root,
                 transaction_index_changes: Vec::new(),
             },
-            Vec::new(),
             StateVersion::V1,
         )
         .unwrap();
@@ -1040,7 +1039,6 @@ pub(crate) mod tests {
                             transaction_storage_root: root,
                             transaction_index_changes: Vec::new(),
                         },
-                        Vec::new(),
                         StateVersion::V1,
                     )
                     .unwrap();
@@ -1254,7 +1252,6 @@ pub(crate) mod tests {
                         transaction_storage_root: root,
                         transaction_index_changes: Vec::new(),
                     },
-                    Vec::new(),
                     StateVersion::V1,
                 )
                 .unwrap();
@@ -1388,7 +1385,6 @@ pub(crate) mod tests {
                     transaction_storage_root: root,
                     transaction_index_changes: Vec::new(),
                 },
-                Vec::new(),
                 StateVersion::V1,
             )
             .unwrap();
@@ -1884,7 +1880,6 @@ pub(crate) mod tests {
                     transaction_storage_root: root,
                     transaction_index_changes: Vec::new(),
                 },
-                Vec::new(),
                 StateVersion::V1,
             )
             .unwrap();

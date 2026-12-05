@@ -229,7 +229,6 @@ fn spills_only_state_transitions(check_reads: bool, alter_input: bool) {
                 transaction_index_changes: Vec::new(),
             },
             prepared,
-            Vec::new(),
             StateVersion::V1,
         );
         if alter_input {
@@ -376,7 +375,7 @@ fn execution_commits_shared_node_multiplicity() {
             .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
             .unwrap();
         store.commit_operation(operation).unwrap();
-        execution.commit(&header.hash(), &root, transaction, Vec::new()).unwrap();
+        execution.commit(&header.hash(), &root, transaction).unwrap();
         let state = execution.state_at(header.hash(), TrieCacheContext::Trusted).unwrap();
         assert_eq!(state.storage(b"spacekey").unwrap(), Some(vec![7; 64]));
         assert_eq!(state.child_storage(&child, b"key").unwrap(), Some(value));
@@ -458,7 +457,7 @@ fn execution_refuses_stored_fork_child() {
         StateVersion::V1,
     );
     drop(state);
-    assert!(execution.commit(&fork.hash(), &root, transaction, Vec::new()).is_err());
+    assert!(execution.commit(&fork.hash(), &root, transaction).is_err());
     assert_eq!(
         sp_blockchain::HeaderBackend::info(execution.blockchain()).best_hash,
         genesis.hash()
@@ -514,7 +513,7 @@ fn execution_merkle_delta_matches_head() {
             .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
             .unwrap();
         store.commit_operation(operation).unwrap();
-        execution.commit(&header.hash(), &root, transaction, Vec::new()).unwrap();
+        execution.commit(&header.hash(), &root, transaction).unwrap();
         let trie = execution.blockchain.execution.read();
         let crate::execution::trie::Inventory { merkle: inventory, live } =
             trie.nodes.inventory(&trie.root).unwrap();
@@ -593,7 +592,6 @@ fn historical_execution_never_moves_the_head() {
                     transaction_storage_root: sp_core::H256::repeat_byte(255),
                     transaction_index_changes: Vec::new(),
                 },
-                Vec::new(),
                 StateVersion::V1,
             )
             .is_err()
@@ -610,7 +608,6 @@ fn historical_execution_never_moves_the_head() {
                 transaction_storage_root: root,
                 transaction_index_changes: Vec::new(),
             },
-            Vec::new(),
             StateVersion::V1,
         )
         .unwrap();
@@ -1329,7 +1326,7 @@ fn pruning_window_reads_its_executed_prefix() {
     };
     let authenticated_blocks = block_files();
     assert_ne!(authenticated_blocks, Vec::new());
-    run.apply_raw(headers[3].hash(), changes(&headers[2]), Vec::new(), StateVersion::V1).unwrap();
+    run.apply_raw(headers[3].hash(), changes(&headers[2]), StateVersion::V1).unwrap();
     run.record().unwrap();
     assert_eq!(
         block_files(),
@@ -1358,7 +1355,7 @@ fn pruning_window_reads_its_executed_prefix() {
             .count()
     };
     assert!(snapshots(4) > 0, "W's snapshots live while validation is below W");
-    run.apply_raw(headers[4].hash(), changes(&headers[3]), Vec::new(), StateVersion::V1).unwrap();
+    run.apply_raw(headers[4].hash(), changes(&headers[3]), StateVersion::V1).unwrap();
     run.record().unwrap();
     assert_eq!(store.validated().unwrap(), Some(4));
     // reason: a later pruning window's floor for an entry no closing snapshots again, an
@@ -2043,7 +2040,6 @@ fn execute(
                 transaction_storage_root: root,
                 transaction_index_changes: Vec::new(),
             },
-            Vec::new(),
             StateVersion::V1,
         )
         .unwrap();
@@ -2169,7 +2165,7 @@ fn execution_commit_preserves_native_negative_refcounts() {
         sp_state_machine::BackendTransaction::<sp_runtime::traits::BlakeTwo256>::default();
     transaction.emplace(root, hash_db::EMPTY_PREFIX, bytes.clone());
     transaction.emplace(root, hash_db::EMPTY_PREFIX, bytes.clone());
-    backend.commit(&header.hash(), &root, transaction, Vec::new()).unwrap();
+    backend.commit(&header.hash(), &root, transaction).unwrap();
     let state = backend.blockchain.execution.read();
     assert_eq!(state.nodes.node(&root, &hash_db::EMPTY_PREFIX).unwrap(), Some(bytes));
     assert_eq!(state.nodes.raw(&root, &hash_db::EMPTY_PREFIX).unwrap().1, 1_i32);
@@ -2207,7 +2203,7 @@ fn execution_discards_unreferenced_node_bytes() {
         .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();
     store.commit_operation(operation).unwrap();
-    backend.commit(&header.hash(), &root, transaction, Vec::new()).unwrap();
+    backend.commit(&header.hash(), &root, transaction).unwrap();
     assert!(
         backend.blockchain.execution.read().nodes.raw(&old, &hash_db::EMPTY_PREFIX).is_none(),
         "zero-count node bytes must not accumulate across recorded ranges"
@@ -2246,7 +2242,7 @@ fn execution_discards_zero_delta_node_bytes() {
         .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();
     store.commit_operation(operation).unwrap();
-    backend.commit(&header.hash(), &root, transaction, Vec::new()).unwrap();
+    backend.commit(&header.hash(), &root, transaction).unwrap();
     assert!(
         backend.blockchain.execution.read().nodes.raw(&transient, &hash_db::EMPTY_PREFIX).is_none(),
         "a zero delta must not add unreachable bytes to the live trie"
@@ -2610,7 +2606,6 @@ fn executed_below_the_warp_target(records: &[usize]) {
                 transaction_storage_root: root,
                 transaction_index_changes: Vec::new(),
             },
-            Vec::new(),
             StateVersion::V1,
         )
         .unwrap();
@@ -2697,7 +2692,6 @@ fn executed_below_the_warp_target(records: &[usize]) {
             transaction_storage_root: root,
             transaction_index_changes: Vec::new(),
         },
-        Vec::new(),
         StateVersion::V1,
     )
     .unwrap();
@@ -2777,7 +2771,6 @@ fn pruning_keeps_a_leased_execution_below_the_risen_window() {
         run.apply_raw(
             headers[index].hash(),
             empty_changes(&execution, &headers[index - 1]),
-            Vec::new(),
             StateVersion::V1,
         )
         .unwrap();
@@ -4080,7 +4073,6 @@ fn execution_bodies_refuse_blocks_before_the_recorded_lease() {
         run.apply_raw(
             headers[number as usize].hash(),
             empty_changes(&execution, &headers[number as usize - 1]),
-            Vec::new(),
             StateVersion::V1,
         )
         .unwrap();
@@ -4109,7 +4101,7 @@ fn execution_backend_refuses_sdk_mutations_without_writes() {
     let head = store.head();
     let facts = || {
         let current = execution.blockchain.execution.read();
-        (current.number, current.hash, current.root, current.aux.clone())
+        (current.number, current.hash, current.root)
     };
     let previous = facts();
     let refused = |result: sp_blockchain::Result<()>| {

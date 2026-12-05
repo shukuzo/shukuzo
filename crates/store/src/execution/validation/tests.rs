@@ -360,7 +360,6 @@ fn a_range_the_fold_has_not_passed_waits_whole() {
         run.apply_raw(
             headers[index].hash(),
             crate::execution::tests::empty_changes(&execution, &headers[index - 1]),
-            Vec::new(),
             StateVersion::V1,
         )
         .unwrap();

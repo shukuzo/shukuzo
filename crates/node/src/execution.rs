@@ -1,10 +1,4 @@
-#[expect(
-    clippy::disallowed_macros,
-    reason = "Yokeable's generated debug assertion compares type sizes; the derive proves lifetime covariance, and no product validation relies on the assertion"
-)]
-pub(crate) mod api;
-pub mod executor;
-pub(crate) mod scratch;
+mod executor;
 pub mod state;
 pub mod worker;
 pub(crate) use worker::worker;
@@ -16,30 +10,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use shukuzo_core::block::Header;
+use sc_client_api::backend::Backend as _;
+use sc_client_api::{CallExecutor as _, execution_extensions::ExecutionExtensions};
+use sc_service::{ClientConfig, client::LocalCallExecutor};
+use shukuzo_core::block::{Block, Header};
 use shukuzo_store::chain::Chain;
+use sp_api::{ApiError, CallApiAt, CallApiAtParams};
+use sp_blockchain::HeaderBackend as _;
+use sp_core::H256;
+use sp_runtime::DigestItem;
+use sp_runtime::generic::BlockId;
 
-/// An authenticated historical input disagrees with its verifier or execution.
+/// An authenticated historical block disagrees with its execution.
 #[derive(Debug)]
 pub enum Mismatch {
     /// The runtime panicked or trapped executing the block.
     Execution(Box<sp_blockchain::Error>),
-    /// The import request breaks a rule of historical import; the rule is attached.
-    Import(&'static str),
     /// The block's state differs from its authenticated header, or its parent is not held.
     State(Box<sp_blockchain::Error>),
-    /// The BABE verifier refused the block; its report is attached, the only form the
-    /// verifier's string-erased error leaves.
-    Verifier(String),
 }
 
 impl fmt::Display for Mismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Execution(_) => f.write_str("historical execution failed"),
-            Self::Import(rule) => f.write_str(rule),
             Self::State(_) => f.write_str("historical state differs from its authenticated header"),
-            Self::Verifier(report) => f.write_str(report),
         }
     }
 }
@@ -48,7 +43,6 @@ impl error::Error for Mismatch {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Execution(source) | Self::State(source) => Some(&**source),
-            Self::Import(_) | Self::Verifier(_) => None,
         }
     }
 }
@@ -56,18 +50,10 @@ impl error::Error for Mismatch {
 /// Reasons historical execution stops.
 #[derive(Debug)]
 pub enum ExecutionError {
-    /// A runtime API call failed.
-    Api(Arc<sp_api::ApiError>),
-    /// BABE refused the import for a reason of its own.
-    Babe(Box<sc_consensus_babe::Error<shukuzo_core::block::Block>>),
     /// A blockchain call of the SDK failed.
     Blockchain(Box<sp_blockchain::Error>),
     /// `--history-executions` plus the head's 2 runtimes exceeds the SDK's `u8` cache capacity.
     Cache,
-    /// The SDK client was not built.
-    Client(Box<sc_service::Error>),
-    /// The SDK's consensus refused the import.
-    Consensus(Box<sp_consensus::Error>),
     /// The runtime executor failed.
     Executor(Arc<shukuzo_executor::Failure>),
     /// `--history-executions` plus the head's 64 instances exceeds the executor's `u32` count.
@@ -83,17 +69,8 @@ pub enum ExecutionError {
         /// The last block of the conflicting work.
         through: u32,
     },
-    /// An authenticated historical input disagrees with its verifier or execution.
+    /// An authenticated historical block disagrees with its execution.
     Refused(Mismatch),
-    /// The execution scratch saved at `block` cannot be resumed from.
-    Scratch {
-        /// The scratch's end block.
-        block: u32,
-        /// What its BABE metadata lacks.
-        problem: &'static str,
-        /// Why it was not read, where reading it failed.
-        source: Option<Box<dyn error::Error + Send + Sync>>,
-    },
     /// The span `(parent, end]` does not cover whole file ranges.
     Span {
         /// The span's starting state.
@@ -118,21 +95,13 @@ pub enum ExecutionError {
     Task(tokio::task::JoinError),
 }
 
-/// The advice every unusable execution scratch's message ends with.
-pub(crate) const RESEED: &str =
-    "Remove this scratch directory; the execution will reseed through its normal start";
-
 impl fmt::Display for ExecutionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Api(_) => f.write_str("historical runtime API failed"),
-            Self::Babe(_) => f.write_str("historical BABE import failed"),
             Self::Blockchain(source) => fmt::Display::fmt(source, f),
             Self::Cache => f.write_str(
                 "--history-executions plus the head's 2 runtimes exceeds the SDK u8 cache capacity",
             ),
-            Self::Client(source) => fmt::Display::fmt(source, f),
-            Self::Consensus(source) => fmt::Display::fmt(source, f),
             Self::Executor(_) => f.write_str("historical runtime executor failed"),
             Self::Instances => f.write_str(
                 "--history-executions plus the head's 64 instances exceeds the executor's u32 instances",
@@ -142,9 +111,6 @@ impl fmt::Display for ExecutionError {
                 "execution ({parent}, {end}] conflicts with work at #{at} through #{through}"
             ),
             Self::Refused(source) => fmt::Display::fmt(source, f),
-            Self::Scratch { block, problem, source: _ } => {
-                write!(f, "execution scratch saved at block {block} {problem}")
-            }
             Self::Span { parent, end } => write!(
                 f,
                 "invalid history execution span ({parent}, {end}]: expected whole file ranges"
@@ -163,20 +129,14 @@ impl fmt::Display for ExecutionError {
 impl error::Error for ExecutionError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::Api(source) => Some(&**source),
-            Self::Babe(source) => Some(&**source),
             Self::Blockchain(source) => error::Error::source(&**source),
-            Self::Client(source) => error::Error::source(&**source),
-            Self::Consensus(source) => error::Error::source(&**source),
             Self::Executor(source) => Some(&**source),
-            Self::Scratch { block: _, problem: _, source: Some(source) } => Some(&**source),
             Self::State { block: _, source } => Some(&**source),
             Self::Refused(source) => error::Error::source(source),
             Self::Store(source) => error::Error::source(source),
             Self::Task(source) => Some(source),
             Self::Cache
             | Self::Instances
-            | Self::Scratch { block: _, problem: _, source: None }
             | Self::Overlap { parent: _, end: _, at: _, through: _ }
             | Self::Span { parent: _, end: _ }
             | Self::Stopped
@@ -189,18 +149,6 @@ impl ExecutionError {
     /// Whether the failure refuses its range, which no later attempt in this process runs.
     pub(crate) const fn refuses(&self) -> bool {
         matches!(self, Self::Refused(_) | Self::Unsupported(_))
-    }
-
-    pub(crate) fn lacking(block: u32, problem: &'static str) -> Self {
-        Self::Scratch { block, problem, source: None }
-    }
-
-    pub(crate) fn unread(
-        block: u32,
-        problem: &'static str,
-        source: impl error::Error + Send + Sync + 'static,
-    ) -> Self {
-        Self::Scratch { block, problem, source: Some(Box::new(source)) }
     }
 }
 
@@ -216,76 +164,15 @@ impl From<Box<sp_blockchain::Error>> for ExecutionError {
     }
 }
 
-impl From<Box<sp_consensus::Error>> for ExecutionError {
-    fn from(source: Box<sp_consensus::Error>) -> Self {
-        Self::Consensus(source)
-    }
-}
-
 impl From<shukuzo_store::StoreError> for ExecutionError {
     fn from(source: shukuzo_store::StoreError) -> Self {
         Self::Store(source)
     }
 }
 
-impl From<Box<sc_service::Error>> for ExecutionError {
-    fn from(source: Box<sc_service::Error>) -> Self {
-        Self::Client(source)
-    }
-}
-
 impl From<tokio::task::JoinError> for ExecutionError {
     fn from(source: tokio::task::JoinError) -> Self {
         Self::Task(source)
-    }
-}
-
-/// BABE string-erased failures stay operational; only surfaced typed block checks refuse.
-fn consensus_error(error: sp_consensus::Error) -> ExecutionError {
-    let sp_consensus::Error::Other(cause) = error else {
-        return ExecutionError::Consensus(Box::new(error));
-    };
-    let cause = match cause.downcast::<sc_consensus_babe::Error<shukuzo_core::block::Block>>() {
-        Ok(cause) => cause,
-        Err(cause) => {
-            return ExecutionError::Consensus(Box::new(sp_consensus::Error::Other(cause)));
-        }
-    };
-    match *cause {
-        sc_consensus_babe::Error::Client(inner)
-        | sc_consensus_babe::Error::FetchParentHeader(inner) => {
-            ExecutionError::Blockchain(Box::new(inner))
-        }
-        sc_consensus_babe::Error::RuntimeApi(inner) => ExecutionError::Api(Arc::new(inner)),
-        sc_consensus_babe::Error::MultiplePreRuntimeDigests
-        | sc_consensus_babe::Error::NoPreRuntimeDigest
-        | sc_consensus_babe::Error::MultipleEpochChangeDigests
-        | sc_consensus_babe::Error::MultipleConfigChangeDigests
-        | sc_consensus_babe::Error::SlotMustIncrease(..)
-        | sc_consensus_babe::Error::HeaderBadSeal(..)
-        | sc_consensus_babe::Error::HeaderUnsealed(..)
-        | sc_consensus_babe::Error::SlotAuthorNotFound
-        | sc_consensus_babe::Error::SecondarySlotAssignmentsDisabled
-        | sc_consensus_babe::Error::BadSignature(..)
-        | sc_consensus_babe::Error::InvalidAuthor(..)
-        | sc_consensus_babe::Error::NoSecondaryAuthorExpected
-        | sc_consensus_babe::Error::VrfVerificationFailed
-        | sc_consensus_babe::Error::VrfThresholdExceeded(..)
-        | sc_consensus_babe::Error::ExpectedEpochChange(..)
-        | sc_consensus_babe::Error::UnexpectedConfigChange
-        | sc_consensus_babe::Error::UnexpectedEpochChange => {
-            ExecutionError::from(Mismatch::Verifier(shukuzo_core::error::report(&*cause)))
-        }
-        sc_consensus_babe::Error::Extraction(..)
-        | sc_consensus_babe::Error::FetchEpoch(..)
-        | sc_consensus_babe::Error::TooFarInFuture(..)
-        | sc_consensus_babe::Error::ParentUnavailable(..)
-        | sc_consensus_babe::Error::ParentBlockNoAssociatedWeight(..)
-        | sc_consensus_babe::Error::CheckInherents(..)
-        | sc_consensus_babe::Error::CheckInherentsUnhandled(..)
-        | sc_consensus_babe::Error::CreateInherents(..)
-        | sc_consensus_babe::Error::BackgroundWorkerTerminated
-        | sc_consensus_babe::Error::ForkTree(..) => ExecutionError::Babe(cause),
     }
 }
 
@@ -461,8 +348,7 @@ impl Scheduler {
     }
 
     /// Receives authenticated boundary pairs, each a block and the block after it. A boundary is
-    /// usable only once its pair links, and cannot start inside an existing BABE epoch tree; the
-    /// genesis boundary is the pair of genesis and block 1.
+    /// usable only once its pair links; the genesis boundary is the pair of genesis and block 1.
     pub fn available(&self, pairs: &[[Header; 2]]) {
         let mut schedule = self.0.lock();
         let mut refused = Vec::new();
@@ -482,24 +368,17 @@ impl Scheduler {
                 );
                 continue;
             }
-            let babe = crate::service::engines::is_babe_digest;
-            if babe(parent) && babe(child) && schedule.window != Some(parent.number) {
-                refused.extend(
-                    schedule.unusable(parent.number, "starting state lies inside a BABE era"),
-                );
-            } else {
-                let _ = schedule.boundaries.insert(parent.number);
-                let _ = schedule.unserved.remove(&parent.number);
-                if let Some(Work {
-                    phase: Phase::Receiving { retry },
-                    cursor: _,
-                    end: _,
-                    in_flight: _,
-                    last: _,
-                }) = schedule.work.get_mut(&parent.number)
-                {
-                    *retry = true;
-                }
+            let _ = schedule.boundaries.insert(parent.number);
+            let _ = schedule.unserved.remove(&parent.number);
+            if let Some(Work {
+                phase: Phase::Receiving { retry },
+                cursor: _,
+                end: _,
+                in_flight: _,
+                last: _,
+            }) = schedule.work.get_mut(&parent.number)
+            {
+                *retry = true;
             }
         }
         drop(schedule);
@@ -1006,9 +885,6 @@ impl Complete {
     }
 }
 
-/// Carries the typed importer failure across the SDK's string error boundary.
-pub type Failure = Arc<Mutex<Option<ExecutionError>>>;
-
 /// Block `block`'s failure: storage failures precede host traps; only the native runtime
 /// panic/trap refuses a block, and code this binary cannot prepare refuses it for that, whether
 /// a call of the store or of the executor met it.
@@ -1048,47 +924,56 @@ pub(crate) fn error(
     }
 }
 
-/// Executes using the SDK client's code substitutions and applies its root-checked trie transaction.
-fn prepare(
-    client: &crate::service::ClientOf<shukuzo_store::execution::Backend, executor::Executor>,
-    backend: &shukuzo_store::execution::Backend,
-    block: &mut sc_consensus::BlockImportParams<shukuzo_core::block::Block>,
-) -> Result<
-    (
-        sp_state_machine::StorageChanges<sp_runtime::traits::BlakeTwo256>,
-        sp_storage::StateVersion,
-        shukuzo_store::prepare::Prepared,
-    ),
-    ExecutionError,
-> {
-    *backend.errors().lock() = shukuzo_store::execution::Errors { storage: None, executor: None };
-    let body =
-        block.body.take().ok_or(Mismatch::Import("historical execution requires a block body"))?;
-    crate::prepared::execute(
-        client,
-        shukuzo_core::block::Block { header: block.header.clone(), extrinsics: body },
-        backend.scope(),
-    )
-    .map_err(|cause| {
-        error(
-            &backend.errors(),
-            block.header.number,
-            sp_blockchain::Error::from(crate::prepared::api_error(cause)),
-        )
-    })
+/// One execution's runtime calls: the SDK's call executor over the execution's state, as
+/// `prepared::RuntimeCalls` is over the head's.
+struct Calls {
+    backend: Arc<shukuzo_store::execution::Backend>,
+    executor: LocalCallExecutor<Block, shukuzo_store::execution::Backend, executor::Executor>,
 }
 
-/// The live queue's verifier feeds this importer; the client itself never imports historical blocks.
+impl CallApiAt<Block> for Calls {
+    type StateBackend = shukuzo_store::execution::ParentTrie;
+    fn call_api_at(&self, params: CallApiAtParams<'_, Block>) -> Result<Vec<u8>, ApiError> {
+        self.executor
+            .contextual_call(
+                params.at,
+                params.function,
+                &params.arguments,
+                params.overlayed_changes,
+                params.recorder,
+                params.call_context,
+                params.extensions,
+            )
+            .map_err(ApiError::from)
+    }
+    fn runtime_version_at(&self, at_hash: H256) -> Result<sp_version::RuntimeVersion, ApiError> {
+        self.executor.runtime_version(at_hash).map_err(ApiError::from)
+    }
+    fn state_at(&self, at: H256) -> Result<Self::StateBackend, ApiError> {
+        self.backend
+            .state_at(at, sc_client_api::TrieCacheContext::Untrusted)
+            .map_err(ApiError::from)
+    }
+    fn initialize_extensions(
+        &self,
+        at: H256,
+        extensions: &mut sp_externalities::Extensions,
+    ) -> Result<(), ApiError> {
+        let number = self.backend.blockchain().expect_block_number_from_id(&BlockId::Hash(at))?;
+        extensions.merge(self.executor.execution_extensions().extensions(at, number));
+        Ok(())
+    }
+}
+
+/// One execution: its runtime calls and the range it records.
 #[derive(Clone)]
 pub struct Import {
-    client: Arc<crate::service::ClientOf<shukuzo_store::execution::Backend, executor::Executor>>,
-    backend: Arc<shukuzo_store::execution::Backend>,
+    calls: Arc<Calls>,
     range: Arc<Progress>,
     chain: Arc<Chain>,
-    failure: Failure,
 }
 
-/// Only records blocks already checked by the SDK verifier and the private execution importer.
+/// Only records blocks the execution importer applied.
 #[clippy::has_significant_drop]
 pub struct Progress {
     range: Mutex<Option<Recording>>,
@@ -1130,17 +1015,37 @@ impl Drop for Progress {
 }
 
 impl Import {
-    pub(crate) fn backend(&self) -> &Arc<shukuzo_store::execution::Backend> {
-        &self.backend
+    /// The execution over `backend` with the node's runtime settings `config`, recording through
+    /// a run with `cache` bytes of cache.
+    pub fn new(
+        config: ClientConfig<Block>,
+        store: &shukuzo_store::Store,
+        backend: Arc<shukuzo_store::execution::Backend>,
+        cache: usize,
+    ) -> Result<Self, ExecutionError> {
+        let wasm = executor::Executor::new(store.chain().executor().clone(), backend.errors());
+        let executor = LocalCallExecutor::new(
+            Arc::clone(&backend),
+            wasm.clone(),
+            config,
+            ExecutionExtensions::new(None, Arc::new(wasm)),
+        )
+        .map_err(|error| ExecutionError::Blockchain(Box::new(error)))?;
+        let run = shukuzo_store::execution::Run::new(Arc::clone(&backend), cache)?;
+        Ok(Self {
+            calls: Arc::new(Calls { backend, executor }),
+            range: Arc::new(Progress { range: Mutex::new(Some(Recording { run, end: 0 })) }),
+            chain: Arc::clone(store.chain()),
+        })
     }
 
-    pub(crate) fn failure(&self) -> &Failure {
-        &self.failure
+    pub(crate) fn backend(&self) -> &Arc<shukuzo_store::execution::Backend> {
+        &self.calls.backend
     }
 
     fn range(&self) -> parking_lot::MappedMutexGuard<'_, Recording> {
         parking_lot::MutexGuard::map(self.range.range.lock(), |range| {
-            // reason: service assembly initializes the range before exposing the SDK importer.
+            // reason: only `retire` empties the range, and nothing imports after it.
             range.as_mut().expect("the range is initialized before importing")
         })
     }
@@ -1157,12 +1062,6 @@ impl Import {
         Ok(())
     }
 
-    pub(crate) fn initialize(&self, cache: usize) -> Result<(), shukuzo_store::StoreError> {
-        let run = shukuzo_store::execution::Run::new(Arc::clone(&self.backend), cache)?;
-        *self.range.range.lock() = Some(Recording { run, end: 0 });
-        Ok(())
-    }
-
     fn retire(&self) {
         let _ = self.range.range.lock().take();
     }
@@ -1171,95 +1070,47 @@ impl Import {
         self.range.record()
     }
 
-    pub(crate) fn progress(&self) -> Arc<Progress> {
+    pub fn progress(&self) -> Arc<Progress> {
         Arc::clone(&self.range)
     }
 
-    pub(crate) fn new(
-        client: Arc<
-            crate::service::ClientOf<shukuzo_store::execution::Backend, executor::Executor>,
-        >,
-        backend: Arc<shukuzo_store::execution::Backend>,
-        chain: Arc<Chain>,
-    ) -> Self {
-        let range = Arc::new(Progress { range: Mutex::new(None) });
-        Self { client, backend, range, chain, failure: Arc::new(Mutex::new(None)) }
-    }
-}
-
-#[jsonrpsee::core::async_trait]
-impl sc_consensus::BlockImport<shukuzo_core::block::Block> for Import {
-    type Error = sp_consensus::Error;
-
-    async fn check_block(
+    /// Executes the finalized block `header`, whose hash is `hash`, with its `body`, and applies
+    /// it. Finality authenticates the header with its seal, so the block runs as its author built
+    /// it, before sealing, and its state root is checked against the header once, as it applies.
+    pub fn import(
         &self,
-        block: sc_consensus::BlockCheckParams<shukuzo_core::block::Block>,
-    ) -> Result<sc_consensus::ImportResult, Self::Error> {
-        self.client.check_block(block).await
-    }
-
-    async fn import_block(
-        &self,
-        mut block: sc_consensus::BlockImportParams<shukuzo_core::block::Block>,
-    ) -> Result<sc_consensus::ImportResult, Self::Error> {
-        let result = (|| -> Result<(), ExecutionError> {
-            if block.finalized || !matches!(block.state_action, sc_consensus::StateAction::Execute)
-            {
-                return Err(ExecutionError::from(Mismatch::Import(
-                    "historical import requires execution without head or finality changes",
-                )));
-            }
-            // reason: BABE computes fork choice against this execution's own parent. Historical
-            // import never offers its block to the live client's head selection.
-            block.fork_choice = Some(sc_consensus::ForkChoiceStrategy::Custom(false));
-            let hash = block.post_header().hash();
-            if block.post_hash.is_some_and(|cached| cached != hash) {
-                return Err(ExecutionError::from(Mismatch::Import(
-                    "historical post-header differs from post_hash",
-                )));
-            }
-            let babe = crate::service::engines::is_babe_digest(&block.header);
-            let epoch = if babe {
-                sc_consensus_babe::find_next_epoch_digest::<shukuzo_core::block::Block>(
-                    &block.header,
-                )
-                .map_err(|error| sp_consensus::Error::Other(Box::new(error)))
-                .map_err(Box::new)?
-                .is_some()
-            } else {
-                false
-            };
-            if babe {
-                // BABE has consumed the parent weight before calling this inner importer.
-                block.auxiliary.push((
-                    sc_consensus_babe::aux_schema::block_weight_key(block.header.parent_hash),
-                    None,
-                ));
-            }
-            let (changes, version, prepared) = prepare(&self.client, &self.backend, &mut block)?;
-            let mut range = self.range();
-            let Recording { run, end } = &mut *range;
-            let number = block.header.number;
-            run.apply(&hash, changes, prepared, block.auxiliary, version)
-                .map_err(|error| apply_error(number, error))?;
-            if epoch {
-                self.backend.clear_initial_epochs();
-            }
-            // reason: the run recorded the range it ended; the span's upper neighbour owns its
-            // end's scratch, so only a range end inside the span saves it.
-            if self.chain.is_file_range_end(run.number()) && run.number() != *end {
-                run.checkpoint()?;
-            }
-            Ok(())
-        })();
-        match result {
-            Ok(()) => Ok(sc_consensus::ImportResult::imported(false)),
-            Err(error) => {
-                let reported = shukuzo_core::error::report(&error);
-                *self.failure.lock() = Some(error);
-                Err(sp_consensus::Error::ClientImport(reported))
-            }
+        header: &Header,
+        hash: &H256,
+        body: Vec<sp_runtime::OpaqueExtrinsic>,
+    ) -> Result<(), ExecutionError> {
+        let number = header.number;
+        let mut built = header.clone();
+        if matches!(built.digest.logs().last(), Some(DigestItem::Seal(..))) {
+            let _ = built.digest.pop();
         }
+        let backend = &self.calls.backend;
+        *backend.errors().lock() = shukuzo_store::execution::Errors::default();
+        let (changes, version, prepared) = crate::prepared::execute(
+            &*self.calls,
+            Block { header: built, extrinsics: body },
+            backend.scope(),
+        )
+        .map_err(|cause| {
+            error(
+                &backend.errors(),
+                number,
+                sp_blockchain::Error::from(crate::prepared::api_error(cause)),
+            )
+        })?;
+        let mut range = self.range();
+        let Recording { run, end } = &mut *range;
+        run.apply(hash, changes, prepared, version).map_err(|error| apply_error(number, error))?;
+        // reason: the run recorded the range it ended; the span's upper neighbour owns its
+        // end's scratch, so only a range end inside the span saves it.
+        if self.chain.is_file_range_end(run.number()) && run.number() != *end {
+            run.checkpoint()?;
+        }
+        Ok(())
     }
 }
 

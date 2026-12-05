@@ -26,7 +26,7 @@ pub(crate) use crate::execution::spill::{Spill, SpillKeys};
 pub use crate::nodes::stored::StoredRow;
 
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -237,9 +237,7 @@ pub(crate) struct Execution {
     root: H256,
     number: u32,
     hash: H256,
-    aux: BTreeMap<Vec<u8>, Vec<u8>>,
     errors: Arc<Mutex<Errors>>,
-    metadata: (Option<Vec<u8>>, Option<Vec<u8>>),
     _store: Arc<Store>,
 }
 
@@ -301,9 +299,7 @@ impl Boundary {
             root: header.state_root,
             number: header.number,
             hash: header.hash(),
-            aux: BTreeMap::new(),
             errors: Arc::default(),
-            metadata: Default::default(),
             _store: Arc::clone(&store),
         }));
         Ok(Arc::new(Backend {
@@ -409,30 +405,6 @@ impl Backend {
         Arc::clone(&self.blockchain.execution.read().errors)
     }
 
-    /// The encoded BABE configuration and initial `EpochChanges` the execution was seeded with.
-    pub fn metadata(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-        self.blockchain.execution.read().metadata.clone()
-    }
-
-    /// Records the encoded BABE configuration and, where seeded, its initial `EpochChanges`.
-    pub fn record_metadata(&self, configuration: Vec<u8>, epochs: Option<Vec<u8>>) {
-        self.blockchain.execution.write().metadata = (Some(configuration), epochs);
-    }
-
-    /// Drops the initial `EpochChanges` once a block's digest carries BABE `NextEpochData`.
-    pub fn clear_initial_epochs(&self) {
-        self.blockchain.execution.write().metadata.1 = None;
-    }
-
-    /// Only seed construction supplies auxiliary rows outside a checked block's transaction.
-    pub fn seed_aux(&self, key: Vec<u8>, value: Vec<u8>) {
-        assert!(
-            self.scratch.lock().is_none(),
-            "the node seeds auxiliary rows before it flushes the seed, on one thread"
-        );
-        let _ = self.blockchain.execution.write().aux.insert(key, value);
-    }
-
     /// Checks every accepted scratch before scheduling or pruning any of them, and discards each
     /// that fails a check for damage.
     ///
@@ -518,9 +490,7 @@ impl Backend {
             root,
             number: 0,
             hash: header.hash(),
-            aux: BTreeMap::new(),
             errors: Arc::default(),
-            metadata: Default::default(),
             _store: Arc::clone(&store),
         }));
         Ok(Arc::new(Self {
@@ -561,9 +531,8 @@ impl Backend {
         hash: &H256,
         root: &H256,
         transaction: BackendTransaction<BlakeTwo256>,
-        aux: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     ) -> Result<(), StoreError> {
-        self.commit_with(hash, root, transaction, aux, |scratch, previous, transaction| {
+        self.commit_with(hash, root, transaction, |scratch, previous, transaction| {
             let Some(scratch) = scratch else { return Err(StoreError::MalformedScratch) };
             scratch.apply(previous, transaction)
         })
@@ -576,9 +545,8 @@ impl Backend {
         hash: &H256,
         root: &H256,
         transaction: BackendTransaction<BlakeTwo256>,
-        aux: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     ) -> Result<(), StoreError> {
-        self.commit_with(hash, root, transaction, aux, |_, previous, transaction| {
+        self.commit_with(hash, root, transaction, |_, previous, transaction| {
             let start = self.start.lock();
             let Some(Start::Positioned { seeding, inventory: _ }) = start.as_ref() else {
                 return Err(StoreError::MalformedScratch);
@@ -592,7 +560,6 @@ impl Backend {
         hash: &H256,
         root: &H256,
         transaction: BackendTransaction<BlakeTwo256>,
-        aux: Vec<(Vec<u8>, Option<Vec<u8>>)>,
         apply: impl FnOnce(
             Option<&scratch::Scratch>,
             &scratch::View,
@@ -626,25 +593,10 @@ impl Backend {
             ))));
         }
         execution.nodes = apply(scratch.as_ref(), &execution.nodes, transaction)?;
-        settle(&mut execution, aux);
         execution.root = *root;
         execution.number = header.number;
         execution.hash = header.hash();
         Ok(())
-    }
-}
-
-/// Applies the block's auxiliary rows.
-fn settle(execution: &mut Execution, aux: Vec<(Vec<u8>, Option<Vec<u8>>)>) {
-    for (key, value) in aux {
-        match value {
-            Some(value) => {
-                let _ = execution.aux.insert(key, value);
-            }
-            None => {
-                let _ = execution.aux.remove(&key);
-            }
-        }
     }
 }
 
@@ -663,8 +615,8 @@ impl AuxStore for Backend {
         Err(unsupported())
     }
     // claim(accessor-prefix): the SDK's `AuxStore` declares `get_aux`
-    fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
-        Ok(self.blockchain.execution.read().aux.get(key).cloned())
+    fn get_aux(&self, _: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
+        Ok(None)
     }
 }
 

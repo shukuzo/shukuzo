@@ -667,13 +667,13 @@ fn execution(pools: &Pools) -> Vec<String> {
                 });
                 let hash = header.hash();
                 let closed = measured(&store, "execution", &inputs, || {
-                    run.apply_raw(hash, changes, Vec::new(), StateVersion::V1).unwrap();
+                    run.apply_raw(hash, changes, StateVersion::V1).unwrap();
                     Some(start..=run.parent())
                 })
                 .unwrap();
                 closings.push(closed);
             } else {
-                run.apply_raw(header.hash(), changes, Vec::new(), StateVersion::V1).unwrap();
+                run.apply_raw(header.hash(), changes, StateVersion::V1).unwrap();
             }
             parent = header;
         }

@@ -4,24 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures::{Stream, StreamExt as _};
-use parity_scale_codec::DecodeAll;
 use parking_lot::Mutex;
-use sc_consensus::{
-    BlockCheckParams, BlockImport, BlockImportParams, ForkChoiceStrategy, ImportResult, Verifier,
-};
 use sc_network::service::traits::NetworkService;
 use sc_network::{PeerId, ProtocolName};
 use sc_network_sync::{SyncEvent, SyncingService};
 use shukuzo_core::block::Block;
 use shukuzo_store::Store;
 use shukuzo_store::execution::Backend;
-use sp_blockchain::Backend as _;
 use sp_consensus::SyncOracle as _;
 use sp_runtime::generic::BlockId;
 
-use crate::execution::{
-    Connection, ExecutionError, Mismatch, Run, Scheduler, Span, Step, scratch, state,
-};
+use crate::execution::{Connection, ExecutionError, Import, Run, Scheduler, Span, Step, state};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -31,112 +24,18 @@ pub struct Status {
     pub slots: crate::execution::Status,
 }
 
-/// Every historical block reaches the live queue's SDK verifier before its execution importer.
+/// Executes the finalized block `number` over `recording`'s state, and returns whether it was
+/// available.
 ///
-/// Missing authenticated inputs wait for backfill; a deterministic refusal stops its span. The
-/// body is read from `execution`, the span's backend, where given, and else from the store.
-pub async fn import<V: Verifier<Block> + BlockImport<Block, Error = sp_consensus::Error>>(
-    store: &Arc<Store>,
-    verifier: &V,
-    failure: &Mutex<Option<ExecutionError>>,
-    number: u32,
-    execution: Option<&Backend>,
-) -> Result<bool, ExecutionError> {
+/// The body is read through the execution's lease. Missing authenticated inputs wait for
+/// backfill, and a deterministic refusal stops its span.
+pub fn import(store: &Arc<Store>, recording: &Import, number: u32) -> Result<bool, ExecutionError> {
     let Some(point) = store.finalized(Some(&BlockId::Number(number)))? else {
         return Ok(false);
     };
-    let header = point.header().clone();
-    let hash = header.hash();
-    let body = match execution {
-        Some(backend) => backend.body(number)?,
-        None => store.body(hash).map_err(Box::new)?,
-    };
-    let Some(body) = body else { return Ok(false) };
-    let checked = verifier
-        .check_block(BlockCheckParams {
-            hash,
-            number,
-            parent_hash: header.parent_hash,
-            allow_missing_state: false,
-            allow_missing_parent: false,
-            import_existing: true,
-        })
-        .await
-        .map_err(Box::new)?;
-    if !matches!(checked, ImportResult::Imported(_)) {
-        return Err(ExecutionError::from(Mismatch::Verifier(format!(
-            "block {number} {hash:?}: {checked:?}"
-        ))));
-    }
-    let mut block = BlockImportParams::new(sp_consensus::BlockOrigin::NetworkInitialSync, header);
-    block.body = Some(body);
-    block.import_existing = true;
-    block.finalized = false;
-    block.fork_choice = Some(ForkChoiceStrategy::Custom(false));
-    let block = match verifier.verify(block).await {
-        Ok(block) => block,
-        Err(cause) => {
-            let recorded = failure.lock().take();
-            return Err(match recorded {
-                Some(error) => error,
-                None => ExecutionError::from(Mismatch::Verifier(cause)),
-            });
-        }
-    };
-    let result = match verifier.import_block(block).await {
-        Ok(result) => result,
-        Err(cause) => {
-            let recorded = failure.lock().take();
-            return Err(match recorded {
-                Some(error) => error,
-                None => crate::execution::consensus_error(cause),
-            });
-        }
-    };
-    if !matches!(result, ImportResult::Imported(_)) {
-        return Err(ExecutionError::from(Mismatch::Verifier(format!(
-            "block {number} {hash:?}: {result:?}"
-        ))));
-    }
+    let Some(body) = recording.backend().body(number)? else { return Ok(false) };
+    recording.import(point.header(), &point.hash(), body)?;
     Ok(true)
-}
-
-/// Decodes only native BABE metadata; restarting never queries a later runtime for it.
-fn checked(stored: &shukuzo_store::execution::Stored) -> Result<(), ExecutionError> {
-    let block = stored.number();
-    let (configuration, initial) = stored.metadata();
-    let babe = stored.header().is_some_and(crate::service::engines::is_babe_digest);
-    let Some(configuration) = configuration else {
-        return if babe || initial.is_some() {
-            Err(ExecutionError::lacking(block, scratch::CONFIGURATION))
-        } else {
-            Ok(())
-        };
-    };
-    let configuration =
-        sc_consensus_babe::BabeConfiguration::decode_all(&mut configuration.as_slice())
-            .map_err(|source| ExecutionError::unread(block, scratch::UNDECODABLE, source))?;
-    let epochs =
-        sc_consensus_babe::aux_schema::load_epoch_changes::<Block, _>(stored, &configuration)
-            .map_err(|source| ExecutionError::unread(block, scratch::UNREADABLE, source))?;
-    if let Some(initial) = initial {
-        *epochs.shared_data() = DecodeAll::decode_all(&mut initial.as_slice())
-            .map_err(|source| ExecutionError::unread(block, scratch::UNDECODABLE, source))?;
-    }
-    if babe {
-        if epochs.shared_data().tree().roots().next().is_none() {
-            return Err(ExecutionError::lacking(block, scratch::EPOCHS));
-        }
-        // reason: the babe predicate above requires this kept canonical header.
-        let hash = stored.header().expect("the babe predicate requires a stored header").hash();
-        if sc_consensus_babe::block_weight(stored, hash)
-            .map_err(|source| ExecutionError::unread(block, scratch::UNREADABLE, source))?
-            .is_none()
-        {
-            return Err(ExecutionError::lacking(block, scratch::WEIGHT));
-        }
-    }
-    Ok(())
 }
 
 /// How the worker reaches its peers: the network, the state protocol with its request timeout,
@@ -159,6 +58,8 @@ pub struct Setup {
     pub sync: Arc<SyncingService<Block>>,
     /// How often sync is asked again.
     pub clock: tokio::time::Interval,
+    /// The node's runtime settings, which every execution's runtime calls use.
+    pub config: sc_service::ClientConfig<Block>,
 }
 
 type Latencies = BTreeMap<PeerId, Option<Duration>>;
@@ -173,8 +74,8 @@ struct Window {
     validated: Option<u32>,
 }
 
-/// Opens the saved states and checks each, keyed by block number; a state that fails a check is
-/// discarded with a warning, and its blocks execute again.
+/// Opens the saved states, keyed by block number; a state that fails a check is discarded with
+/// a warning, and its blocks execute again.
 async fn open_stored(
     store: &Arc<Store>,
 ) -> Result<BTreeMap<u32, shukuzo_store::execution::Stored>, ExecutionError> {
@@ -186,17 +87,7 @@ async fn open_stored(
     for discarded in &kept.discarded {
         warn_discarded(&discarded.path, &*discarded.cause);
     }
-    let mut stored = BTreeMap::new();
-    for scratch in kept.stored {
-        if let Err(cause) = checked(&scratch) {
-            let path = scratch.directory().to_path_buf();
-            crate::blocking::run(move || scratch.retire()).await??;
-            warn_discarded(&path, &cause);
-        } else {
-            let _ = stored.insert(scratch.number(), scratch);
-        }
-    }
-    Ok(stored)
+    Ok(kept.stored.into_iter().map(|scratch| (scratch.number(), scratch)).collect())
 }
 
 /// Warns that the saved state at `path` failed a check for `cause` and was discarded.
@@ -321,18 +212,12 @@ fn connection(connected: &Mutex<BTreeMap<PeerId, Option<Duration>>>) -> Connecti
 }
 
 /// Spawns the serial execution of a finished reception, or records the peers that served it.
-fn received<
-    F: Fn(Arc<Backend>) -> Result<(V, crate::execution::Import), sc_service::Error>
-        + Send
-        + Sync
-        + 'static,
-    V: Verifier<Block> + BlockImport<Block, Error = sp_consensus::Error> + Send + Sync + 'static,
->(
+fn received(
     joined: Received,
     served: &mut BTreeSet<PeerId>,
     running: &mut tokio::task::JoinSet<Result<(), ExecutionError>>,
     store: &Arc<Store>,
-    make: &Arc<F>,
+    config: &sc_service::ClientConfig<Block>,
     paused: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ExecutionError> {
     match joined {
@@ -342,7 +227,7 @@ fn received<
                 Arc::clone(store),
                 run,
                 backend,
-                Arc::clone(make),
+                config.clone(),
                 paused.clone(),
             ));
         }
@@ -414,23 +299,15 @@ async fn drain(
     Ok(())
 }
 
-pub(crate) async fn worker<
-    F: Fn(Arc<Backend>) -> Result<(V, crate::execution::Import), sc_service::Error>
-        + Send
-        + Sync
-        + 'static,
-    V: Verifier<Block> + BlockImport<Block, Error = sp_consensus::Error> + Send + Sync + 'static,
->(
+pub(crate) async fn worker(
     store: Arc<Store>,
     setup: Setup,
     wire: Wire,
     mut peers: impl Stream<Item = SyncEvent> + Unpin,
-    make: F,
     published: tokio::sync::watch::Sender<Option<Arc<Status>>>,
 ) -> Result<(), ExecutionError> {
-    let Setup { slots, genesis, sync, mut clock } = setup;
+    let Setup { slots, genesis, sync, mut clock, config } = setup;
     let mut stored = open_stored(&store).await?;
-    let make = Arc::new(make);
     let (pause, mut paused) = tokio::sync::watch::channel(sync.is_major_syncing());
     let connected = Arc::new(Mutex::new(BTreeMap::<PeerId, Option<Duration>>::new()));
     let mut served = BTreeSet::new();
@@ -485,7 +362,7 @@ pub(crate) async fn worker<
             Some(result) = running.join_next(), if !running.is_empty() => { crate::blocking::joined(result)??; },
             Some(result) = receiving.join_next(), if !receiving.is_empty() => {
                 let joined = crate::blocking::joined(result)?;
-                received(joined, &mut served, &mut running, &store, &make, &paused)?;
+                received(joined, &mut served, &mut running, &store, &config, &paused)?;
             },
             event = peers.next() => match event {
                 Some(peer) => peered(&peer, &connected, &mut inspected, &pause, &sync),
@@ -650,68 +527,39 @@ fn pair(
     Ok(header(store, number)?.zip(header(store, child)?).map(|(lower, upper)| [lower, upper]))
 }
 
-/// Executes block `number` of a span ending at `end`, as the serial worker runs each block: the
-/// recording ends at `end`, then the block imports from the store through the live verifier into
-/// the execution backend. Whether the block was available to import.
-fn execute<V: Verifier<Block> + BlockImport<Block, Error = sp_consensus::Error>>(
-    store: &Arc<Store>,
-    verifier: &V,
-    recording: &crate::execution::Import,
-    end: u32,
-    number: u32,
-) -> Result<bool, ExecutionError> {
-    recording.end(end)?;
-    futures::executor::block_on(import(
-        store,
-        verifier,
-        recording.failure(),
-        number,
-        Some(recording.backend()),
-    ))
-}
-
-/// Drops the verifier and the recording, then retires the backend.
-async fn retire_backend<V: Send + Sync + 'static>(
-    verifier: Arc<V>,
-    recording: crate::execution::Import,
-) -> Result<(), ExecutionError> {
+/// Drops the recording, then retires the backend.
+async fn retire_backend(recording: Import) -> Result<(), ExecutionError> {
     let retiring = Arc::clone(recording.backend());
-    drop((verifier, recording));
+    drop(recording);
     crate::blocking::run(move || retiring.retire()).await??;
     Ok(())
 }
 
-/// Executes the pending block. The result of the blocking task and how long it took.
-async fn attempt<
-    V: Verifier<Block> + BlockImport<Block, Error = sp_consensus::Error> + Send + Sync + 'static,
->(
+/// Executes the pending block, the recording ending where the pending block's span does. The
+/// result of the blocking task and how long it took.
+async fn attempt(
     store: &Arc<Store>,
-    verifier: &Arc<V>,
-    recording: &crate::execution::Import,
+    recording: &Import,
     pending: &crate::execution::Pending,
 ) -> (Result<Result<bool, ExecutionError>, tokio::task::JoinError>, Duration) {
     let store = Arc::clone(store);
-    let verifier = Arc::clone(verifier);
     let number = pending.number();
     let started = tokio::time::Instant::now();
-    let ending = recording.clone();
+    let executing = recording.clone();
     let end = pending.lease.span().end();
-    let executed =
-        crate::blocking::run(move || execute(&store, &*verifier, &ending, end, number)).await;
+    let executed = crate::blocking::run(move || {
+        executing.end(end)?;
+        import(&store, &executing, number)
+    })
+    .await;
     (executed, started.elapsed())
 }
 
-async fn serial<
-    F: Fn(Arc<Backend>) -> Result<(V, crate::execution::Import), sc_service::Error>
-        + Send
-        + Sync
-        + 'static,
-    V: Verifier<Block> + BlockImport<Block, Error = sp_consensus::Error> + Send + Sync + 'static,
->(
+async fn serial(
     store: Arc<Store>,
     mut run: Run,
     backend: Arc<Backend>,
-    make: Arc<F>,
+    config: sc_service::ClientConfig<Block>,
     mut paused: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ExecutionError> {
     if run.lease.obsolete() {
@@ -720,11 +568,11 @@ async fn serial<
         crate::blocking::run(move || backend.retire()).await??;
         return Ok(());
     }
-    let (verifier, recording) = crate::blocking::run(move || {
-        make(backend).map_err(|error| ExecutionError::Client(Box::new(error)))
+    let building = Arc::clone(&store);
+    let recording = crate::blocking::run(move || {
+        Import::new(config, &building, backend, crate::service::EXECUTION_CACHE_BYTES)
     })
     .await??;
-    let verifier = Arc::new(verifier);
     loop {
         if paused.has_changed().is_err() {
             return Ok(());
@@ -733,7 +581,7 @@ async fn serial<
             discarded(recording.range().run.parent());
             run.lease.retire();
             recording.retire();
-            return retire_backend(verifier, recording).await;
+            return retire_backend(recording).await;
         }
         let pending = match run.next() {
             Step::Block(pending) => pending,
@@ -745,7 +593,7 @@ async fn serial<
                         run = continued;
                         continue;
                     }
-                    None => return retire_backend(verifier, recording).await,
+                    None => return retire_backend(recording).await,
                 }
             }
         };
@@ -754,13 +602,13 @@ async fn serial<
                 discarded(recording.range().run.parent());
                 pending.lease.retire();
                 recording.retire();
-                return retire_backend(verifier, recording).await;
+                return retire_backend(recording).await;
             }
             let committed = store.changed()?;
             let attempted = if *paused.borrow() {
                 None
             } else {
-                Some(attempt(&store, &verifier, &recording, &pending).await)
+                Some(attempt(&store, &recording, &pending).await)
             };
             match attempted {
                 Some((Ok(Ok(true)), elapsed)) => {

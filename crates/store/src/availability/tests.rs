@@ -958,13 +958,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
                 } else {
                     crate::execution::tests::empty_changes(&execution, parent)
                 };
-                run.apply_raw(
-                    headers[number as usize].hash(),
-                    changes,
-                    Vec::new(),
-                    StateVersion::V1,
-                )
-                .unwrap();
+                run.apply_raw(headers[number as usize].hash(), changes, StateVersion::V1).unwrap();
             }
             run.record().unwrap();
             assert_eq!(store.validated().unwrap(), Some(validated));

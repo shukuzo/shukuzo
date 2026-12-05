@@ -1683,10 +1683,10 @@ mod tests {
                         "{artifact} records no readable version, expected 3; keep it and sync or import into a new base path"
                     ),
                     Some([found @ 0..=2, 0, 0, 0]) => format!(
-                        "{artifact} version {found} is older than version 3, the only one this binary opens; keep it and sync or import into a new base path"
+                        "{artifact} version {found} is older than version 3, the oldest this binary opens; keep it and sync or import into a new base path"
                     ),
                     Some([4, 0, 0, 0]) => format!(
-                        "{artifact} version 4 is newer than version 3, the only one this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
+                        "{artifact} version 4 is newer than version 3, the newest this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
                     ),
                     Some(other) => panic!("unexpected fixture {other:?}"),
                 };

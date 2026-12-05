@@ -47,7 +47,7 @@ use crate::support::subtensor;
 pub(crate) fn execute_client(
     client: &service::ClientOf<
         shukuzo_store::execution::Backend,
-        shukuzo_node::execution::executor::Executor,
+        shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions>,
     >,
     backend: &shukuzo_store::execution::Backend,
     mut block: sc_consensus::BlockImportParams<Block>,
@@ -72,13 +72,56 @@ pub(crate) fn execute_client(
         api.into_storage_changes(&state, parent).map_err(sp_blockchain::Error::Storage)?;
     drop(state);
     backend
-        .commit_seeded(
-            &hash,
-            &changes.transaction_storage_root,
-            changes.transaction,
-            block.auxiliary,
-        )
+        .commit_seeded(&hash, &changes.transaction_storage_root, changes.transaction)
         .map_err(|error| Box::new(sp_blockchain::Error::from(error)))
+}
+
+/// An SDK client whose backend owns only the execution `backend`'s unfinished state, under the
+/// node's `client_config`.
+pub(crate) fn execution_client(
+    client_config: &sc_service::ClientConfig<Block>,
+    store: &Store,
+    backend: Arc<shukuzo_store::execution::Backend>,
+    spawn: Box<dyn sp_core::traits::SpawnNamed>,
+) -> Arc<
+    service::ClientOf<
+        shukuzo_store::execution::Backend,
+        shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions>,
+    >,
+> {
+    let genesis = sc_service::GenesisBlockBuilder::new_with_storage(
+        sp_storage::Storage::default(),
+        false,
+        Arc::clone(&backend),
+        store.chain().executor().clone(),
+    )
+    .unwrap();
+    let executor = store.chain().executor().clone();
+    let extensions = sc_client_api::execution_extensions::ExecutionExtensions::new(
+        None,
+        Arc::new(executor.clone()),
+    );
+    let call = sc_service::client::LocalCallExecutor::new(
+        Arc::clone(&backend),
+        executor,
+        client_config.clone(),
+        extensions,
+    )
+    .unwrap();
+    Arc::new(
+        sc_service::client::Client::new(
+            backend,
+            call,
+            spawn,
+            genesis,
+            store.chain().fork_blocks().clone(),
+            store.chain().bad_blocks().clone(),
+            None,
+            None,
+            client_config.clone(),
+        )
+        .unwrap(),
+    )
 }
 
 /// An empty store at `path` over the chain spec `document` and the node's service over it.
@@ -711,14 +754,12 @@ fn hidden_execution_parent_is_executable() {
         ));
         let backend =
             shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-        let execution = service::execution(
+        let execution = execution_client(
             &service::client_config(&config, store.chain()),
-            config.prometheus_registry(),
             &store,
             Arc::clone(&backend),
             Box::new(service.task_manager.spawn_handle()),
-        )
-        .unwrap();
+        );
         assert_eq!(
             backend.blockchain().status(genesis.hash()).unwrap(),
             sp_blockchain::BlockStatus::InChain
@@ -752,21 +793,16 @@ fn hidden_execution_parent_is_executable() {
         );
         assert!(matches!(backend.pin_block(genesis.hash()), Err(sp_blockchain::Error::Backend(_))));
         backend.unpin_block(genesis.hash());
-        for (header, auxiliary) in headers[..2].iter().zip([Some(b"aux".to_vec()), None]) {
+        for header in &headers[..2] {
             execute_client(&execution, &backend, {
                 let mut block = sc_consensus::BlockImportParams::new(
                     sp_consensus::BlockOrigin::File,
                     header.clone(),
                 );
                 block.body = Some(Vec::new());
-                block.auxiliary.push((b"execution".to_vec(), auxiliary.clone()));
                 block
             })
             .unwrap();
-            assert_eq!(
-                sc_client_api::backend::AuxStore::get_aux(&*execution, b"execution").unwrap(),
-                auxiliary
-            );
             assert!(backend.have_state_at(header.hash(), header.number));
             assert!(!store.have_state_at(header.hash(), header.number));
             let _ = service.parts.client.state_at(header.hash()).unwrap_err();
@@ -827,14 +863,12 @@ fn hidden_execution_parent_is_executable() {
         assert!(!store.have_state_at(headers[0].hash(), headers[0].number));
         let boundary =
             shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage).unwrap();
-        let boundary_client = service::execution(
+        let boundary_client = execution_client(
             &service::client_config(&config, store.chain()),
-            config.prometheus_registry(),
             &store,
             Arc::clone(&boundary),
             Box::new(service.task_manager.spawn_handle()),
-        )
-        .unwrap();
+        );
         assert_eq!(store.status(headers[0].hash()).unwrap(), sp_blockchain::BlockStatus::InChain);
         assert_eq!(
             boundary.blockchain().status(headers[0].hash()).unwrap(),
@@ -2075,14 +2109,12 @@ fn execution_clients_share_runtimes() {
                 let backend =
                     shukuzo_store::execution::Backend::genesis(Arc::clone(&store), &storage)
                         .unwrap();
-                let client = service::execution(
+                let client = execution_client(
                     &service::client_config(&config, store.chain()),
-                    config.prometheus_registry(),
                     &store,
                     Arc::clone(&backend),
                     Box::new(service.task_manager.spawn_handle()),
-                )
-                .unwrap();
+                );
                 (backend, client)
             })
             .collect::<Vec<_>>();

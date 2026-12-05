@@ -1391,11 +1391,11 @@ impl fmt::Display for StoreError {
                 None => write!(f, "{artifact} records no readable version, expected {expected}; keep it and sync or import into a new base path"),
                 Some(version) if version < expected => write!(
                     f,
-                    "{artifact} version {version} is older than version {expected}, the only one this binary opens; keep it and sync or import into a new base path"
+                    "{artifact} version {version} is older than version {expected}, the oldest this binary opens; keep it and sync or import into a new base path"
                 ),
                 Some(version) => write!(
                     f,
-                    "{artifact} version {version} is newer than version {expected}, the only one this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
+                    "{artifact} version {version} is newer than version {expected}, the newest this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
                 ),
             },
             Self::UnsupportedDerivedTable { name } => write!(

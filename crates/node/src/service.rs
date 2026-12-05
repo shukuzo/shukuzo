@@ -34,7 +34,6 @@ pub use engines::Engines;
 
 use core::num::NonZeroU32;
 use core::time::Duration;
-use std::borrow::Cow;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,13 +43,11 @@ use futures::{FutureExt as _, StreamExt as _};
 use parking_lot::Mutex;
 use rayon::ThreadPool;
 use sc_client_api::HeaderBackend as _;
-use sc_client_api::backend::{Backend as _, TrieCacheContext};
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
 use sc_client_api::execution_extensions::ExecutionExtensions;
 use sc_consensus::{BasicQueue, ImportQueue as _, LongestChain};
 use sc_consensus_grandpa::{GrandpaParams, LinkHalf, SharedVoterState, VotingRulesBuilder};
-use sc_executor::RuntimeVersionOf as _;
 use sc_executor::error::WasmError;
-use sc_executor_common::runtime_blob::RuntimeBlob;
 use sc_network::config::{FullNetworkConfiguration, NodeKeyConfig, Secret, ed25519};
 use sc_network::service::traits::{NetworkService, RequestResponseConfig as _};
 use sc_network::{
@@ -78,15 +75,13 @@ use shukuzo_store::{End, Randomness, SeedableRandomState, Store};
 use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
 use sp_core::H256;
 use sp_core::crypto::AccountId32;
-use sp_core::traits::{
-    FetchRuntimeCode as _, RuntimeCode, SpawnEssentialNamed, SpawnNamed, WrappedRuntimeCode,
-};
+use sp_core::traits::{SpawnEssentialNamed, SpawnNamed};
 use sp_storage::Storage;
 use substrate_frame_rpc_system::{System, SystemApiServer};
 use substrate_prometheus_endpoint::PrometheusError;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 
-use crate::service::engines::{client_error, historical_parts};
+use crate::service::engines::client_error;
 use crate::service::proof::WarpProvider;
 
 pub(crate) mod consensus;
@@ -688,7 +683,6 @@ impl BuildGenesisBlock<Block> for Genesis {
     type BlockImportOperation = shukuzo_store::BlockImportOperation;
 
     fn build_genesis_block(self) -> sp_blockchain::Result<(Block, Self::BlockImportOperation)> {
-        use sc_client_api::backend::BlockImportOperation as _;
         let chain = self.store.chain();
         let mut operation = self.store.begin_operation()?;
         let root = operation.set_genesis_state(
@@ -716,15 +710,21 @@ fn client<
 ) -> Result<Arc<ClientOf<B, Executor<HostFunctions>>>, sc_service::Error> {
     let chain = store.chain();
     let wasm = chain.executor().for_state_machine();
-    client_with(
-        client_config(config, chain),
-        config.prometheus_registry().cloned(),
-        store,
+    let client_config = client_config(config, chain);
+    let extensions = ExecutionExtensions::new(None, Arc::new(wasm.clone()));
+    let call_executor =
+        LocalCallExecutor::new(Arc::clone(&backend), wasm, client_config.clone(), extensions)?;
+    Ok(Arc::new(sc_service::client::Client::new(
         backend,
-        genesis,
+        call_executor,
         spawn,
-        &wasm,
-    )
+        genesis,
+        chain.fork_blocks().clone(),
+        chain.bad_blocks().clone(),
+        config.prometheus_registry().cloned(),
+        None,
+        client_config,
+    )?))
 }
 
 /// The SDK client settings `config` selects for a client of `chain`.
@@ -741,94 +741,6 @@ pub fn client_config(config: &Configuration, chain: &Chain) -> ClientConfig<Bloc
             .collect(),
         enable_import_proof_recording: false,
     }
-}
-
-#[expect(clippy::result_large_err, reason = "The service uses the SDK error type.")]
-fn client_with<
-    B: sc_client_api::Backend<Block> + 'static,
-    G: BuildGenesisBlock<Block, BlockImportOperation = B::BlockImportOperation>,
-    E: sp_core::traits::CodeExecutor + sc_executor::RuntimeVersionOf,
->(
-    client_config: ClientConfig<Block>,
-    metrics: Option<substrate_prometheus_endpoint::Registry>,
-    store: &Store,
-    backend: Arc<B>,
-    genesis: G,
-    spawn: Box<dyn SpawnNamed>,
-    executor: &E,
-) -> Result<Arc<ClientOf<B, E>>, sc_service::Error> {
-    let chain = store.chain();
-    let extensions = ExecutionExtensions::new(None, Arc::new(executor.clone()));
-    let call_executor = LocalCallExecutor::new(
-        Arc::clone(&backend),
-        executor.clone(),
-        client_config.clone(),
-        extensions,
-    )?;
-    Ok(Arc::new(sc_service::client::Client::new(
-        backend,
-        call_executor,
-        spawn,
-        genesis,
-        chain.fork_blocks().clone(),
-        chain.bad_blocks().clone(),
-        metrics,
-        None,
-        client_config,
-    )?))
-}
-
-/// An SDK client whose backend owns only this execution's unfinished state, under the node's
-/// `client_config` and `metrics` registry.
-#[expect(clippy::result_large_err, reason = "The service uses the SDK error type.")]
-pub fn execution(
-    client_config: &ClientConfig<Block>,
-    metrics: Option<&substrate_prometheus_endpoint::Registry>,
-    store: &Store,
-    backend: Arc<shukuzo_store::execution::Backend>,
-    spawn: Box<dyn SpawnNamed>,
-) -> Result<
-    Arc<ClientOf<shukuzo_store::execution::Backend, crate::execution::executor::Executor>>,
-    sc_service::Error,
-> {
-    let genesis = sc_service::GenesisBlockBuilder::new_with_storage(
-        Storage::default(),
-        false,
-        Arc::clone(&backend),
-        store.chain().executor().clone(),
-    )?;
-    let executor = crate::execution::executor::Executor::new(
-        store.chain().executor().clone(),
-        backend.errors(),
-    );
-    client_with(client_config.clone(), metrics.cloned(), store, backend, genesis, spawn, &executor)
-}
-
-/// The live queue's verifier over an independent historical importer, with the importer's failure
-/// record and progress.
-pub struct Historical {
-    pub verifier: Engines<
-        shukuzo_store::execution::Backend,
-        crate::execution::Import,
-        crate::execution::executor::Executor,
-    >,
-    pub failure: crate::execution::Failure,
-    pub progress: Arc<crate::execution::Progress>,
-}
-
-/// Uses the live queue's verifier with an independent historical importer.
-#[expect(clippy::result_large_err, reason = "The service uses the SDK error type.")]
-pub fn historical(
-    store: &Arc<Store>,
-    client: Arc<ClientOf<shukuzo_store::execution::Backend, crate::execution::executor::Executor>>,
-    backend: &Arc<shukuzo_store::execution::Backend>,
-    offchain_tx_pool_factory: OffchainTransactionPoolFactory<Block>,
-    cache: usize,
-) -> Result<Historical, sc_service::Error> {
-    let (verifier, recording) =
-        historical_parts(store, client, backend, offchain_tx_pool_factory, cache)?;
-    let progress = recording.progress();
-    Ok(Historical { verifier, failure: Arc::clone(recording.failure()), progress })
 }
 
 /// Subtensor's `new_partial` over `store`, whose chain `chain(config, ..)` typed with its genesis
@@ -1039,7 +951,6 @@ fn new_full(
     // follows in full, which it also does over a store holding finalized state
     // (`warp.rs:240-244`).
     let warping = config.network.sync_mode.is_warp() && client.info().finalized_state.is_none();
-    let warm = config.wasm_runtime_overrides.is_none();
     net_config.network_config.sync_mode = SyncMode::Full;
     let metrics =
         <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::register_notification_metrics(
@@ -1269,14 +1180,14 @@ fn new_full(
             requests: Arc::clone(&requests),
             blocks: Arc::clone(&downloader),
         };
-        let warm_spawn = task_manager.spawn_handle();
-        let warm_store = Arc::clone(&store);
         spawn.spawn(
             "warp",
             Some("networking"),
-            supervised(Arc::downgrade(&store), "warp", async move {
+            supervised(
+                Arc::downgrade(&store),
+                "warp",
                 crate::warp::warp(
-                    Arc::clone(&warm_store),
+                    Arc::clone(&store),
                     proving,
                     move |target| {
                         WarpSync::new(
@@ -1290,24 +1201,14 @@ fn new_full(
                     engines,
                     warp_network,
                     warp_status,
-                )
-                .await?;
-                if warm {
-                    spawn_runtime_warmup(&warm_spawn, &warm_store);
-                }
-                Ok::<(), crate::warp::WarpError>(())
-            })
+                ),
+            )
             .boxed(),
         );
     }
     let (executing, execution) = tokio::sync::watch::channel(None);
     if let Some(slots) = history_executions {
         let protocol = state_protocol;
-        let client_config = client_config(&config, store.chain());
-        let client_metrics = registry.clone();
-        let constructing = Arc::clone(&store);
-        let spawning = task_manager.spawn_handle();
-        let offchain = OffchainTransactionPoolFactory::new(Arc::clone(&transaction_pool));
         spawn.spawn(
             "history-executions",
             Some("networking"),
@@ -1321,6 +1222,7 @@ fn new_full(
                         genesis,
                         sync: Arc::clone(&sync_service),
                         clock: tokio::time::interval(Duration::from_secs(1)),
+                        config: client_config(&config, store.chain()),
                     },
                     crate::execution::worker::Wire {
                         network: Arc::clone(&network),
@@ -1329,22 +1231,6 @@ fn new_full(
                         requests: Arc::clone(&requests),
                     },
                     sync_service.event_stream("history-executions"),
-                    move |backend: Arc<shukuzo_store::execution::Backend>| {
-                        let execution_client = self::execution(
-                            &client_config,
-                            client_metrics.as_ref(),
-                            &constructing,
-                            Arc::clone(&backend),
-                            Box::new(spawning.clone()),
-                        )?;
-                        historical_parts(
-                            &constructing,
-                            execution_client,
-                            &backend,
-                            offchain.clone(),
-                            EXECUTION_CACHE_BYTES,
-                        )
-                    },
                     executing,
                 ),
             )
@@ -1457,9 +1343,6 @@ fn new_full(
         offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(transaction_pool),
     })?;
     let shutdown = registration.start(essential, voter.boxed());
-    if !warping && warm {
-        spawn_runtime_warmup(&task_manager.spawn_handle(), &store);
-    }
     // reason: a commit ending a file range waits for closing; the listener is registered
     // before closing probes, so neither an import nor a completed drain can lose its wake.
     spawn_closing(task_manager, store);
@@ -1473,94 +1356,6 @@ const MIN_PEERS_TO_START_WARP_SYNC: usize = 3;
 /// The time GRANDPA expects a message to take to gossip across the network, as Subtensor's node
 /// sets it.
 const GOSSIP_DURATION: Duration = Duration::from_millis(333);
-
-/// The head block runtime inputs copied out of the store before compilation starts.
-struct WarmRuntime {
-    executor: Executor<HostFunctions>,
-    code: Vec<u8>,
-    hash: Vec<u8>,
-    heap_pages: Option<u64>,
-}
-
-/// Prepares the head block runtime in the background so it overlaps peer connection and block
-/// download without holding the store open during compilation.
-fn spawn_runtime_warmup(spawn: &SpawnTaskHandle, store: &Arc<Store>) {
-    let info = store.info();
-    if info.finalized_state.is_none() || info.best_number == 0 {
-        return;
-    }
-    let weak_store = Arc::downgrade(store);
-    spawn.spawn_blocking(
-        "runtime-warmup",
-        None,
-        async move {
-            runtime_warmup(&weak_store);
-        }
-        .boxed(),
-    );
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "the warmup worker must not keep the store open if the node stops before reading the head"
-)]
-fn runtime_warmup(weak_store: &std::sync::Weak<Store>) {
-    let target = weak_store.upgrade().and_then(|owned| {
-        let extracted = head_runtime(&owned);
-        drop(owned);
-        extracted
-    });
-    if let Some(target) = target {
-        warm_runtime(target);
-    }
-}
-
-fn head_runtime(store: &Store) -> Option<WarmRuntime> {
-    let info = store.info();
-    if info.finalized_state.is_none() || info.best_number == 0 {
-        return None;
-    }
-    let Ok(state) = store.state_at(info.best_hash, TrieCacheContext::Untrusted) else {
-        return None;
-    };
-    let state_code = sp_state_machine::backend::BackendRuntimeCode::new(&state);
-    let Ok(runtime_code) = state_code.runtime_code() else {
-        return None;
-    };
-    let code = runtime_code.fetch_runtime_code()?.into_owned();
-    if substituted(store, info.best_number, &code) {
-        return None;
-    }
-    Some(WarmRuntime {
-        executor: store.chain().executor().clone(),
-        code,
-        hash: runtime_code.hash,
-        heap_pages: runtime_code.heap_pages,
-    })
-}
-
-fn substituted(store: &Store, number: u32, code: &[u8]) -> bool {
-    if store.chain().substitutes().is_empty() {
-        return false;
-    }
-    let Ok(blob) = RuntimeBlob::uncompress_if_needed(code) else {
-        return false;
-    };
-    let Ok(Some(version)) = sc_executor::read_embedded_version(&blob) else {
-        return false;
-    };
-    store.chain().substitutes().get(&version.spec_version).is_some_and(|(from, _)| number >= *from)
-}
-
-fn warm_runtime(target: WarmRuntime) {
-    let WarmRuntime { executor, code, hash, heap_pages } = target;
-    let fetcher = WrappedRuntimeCode(Cow::Borrowed(code.as_slice()));
-    let runtime_code = RuntimeCode { code_fetcher: &fetcher, hash, heap_pages };
-    let mut externalities = sp_state_machine::BasicExternalities::new_empty();
-    if let Err(error) = executor.runtime_version(&mut externalities, &runtime_code) {
-        tracing::debug!(target: "wasm-runtime", error = %error, "Head runtime warmup skipped");
-    }
-}
 
 fn spawn_closing(task_manager: &mut TaskManager, store: Arc<Store>) {
     let closing = closing(Arc::downgrade(&store));

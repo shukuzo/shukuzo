@@ -2072,7 +2072,6 @@ fn join_writes_the_state_database_first() {
             run.apply_raw(
                 headers[3].hash(),
                 written_changes(&execution, &headers[2], key, &value),
-                Vec::new(),
                 StateVersion::V1,
             )
             .unwrap();

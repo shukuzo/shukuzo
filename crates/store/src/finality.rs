@@ -46,49 +46,6 @@ pub(crate) fn check_consensus_versions(read: &ReadTransaction) -> Result<(), Sto
     Ok(())
 }
 
-/// A pair of reserved keys whose persisted interpretation is versioned together.
-struct ConsensusFormat {
-    version_key: &'static [u8],
-    payload_key: &'static [u8],
-    artifact: VersionedArtifact,
-    expected: u32,
-}
-
-/// Check any SDK consensus records copied into an execution; it need not carry either engine.
-pub(crate) fn check_checkpoint_consensus_versions(
-    read: &ReadTransaction,
-) -> Result<(), StoreError> {
-    let aux = read.open_table(crate::store::blockchain::AUX)?;
-    for format in [
-        ConsensusFormat {
-            version_key: record::GRANDPA_VERSION,
-            payload_key: record::GRANDPA_AUTHORITY_SET,
-            artifact: VersionedArtifact::GrandpaAux,
-            expected: record::GRANDPA_CURRENT_VERSION,
-        },
-        ConsensusFormat {
-            version_key: record::BABE_EPOCH_CHANGES_VERSION,
-            payload_key: record::BABE_EPOCH_CHANGES,
-            artifact: VersionedArtifact::BabeAux,
-            expected: record::BABE_EPOCH_CHANGES_CURRENT_VERSION,
-        },
-    ] {
-        let version = aux.get(format.version_key)?;
-        let payload = aux.get(format.payload_key)?;
-        if version.is_some() || payload.is_some() {
-            aux_version(
-                version.as_ref().map(redb::AccessGuard::value),
-                format.artifact,
-                format.expected,
-            )?;
-            // reason: a checkpoint is derived state the execution discards; the store's own
-            // remedy does not apply to it.
-            let _ = payload.ok_or(StoreError::MalformedScratch)?;
-        }
-    }
-    Ok(())
-}
-
 fn aux_version(
     bytes: Option<&[u8]>,
     artifact: VersionedArtifact,

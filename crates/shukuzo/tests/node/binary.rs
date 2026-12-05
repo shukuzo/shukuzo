@@ -1564,27 +1564,28 @@ fn execution_format_refusal(artifact: ForeignExecution, check: bool) {
     let pending = path.join("pending");
     fs::create_dir_all(&pending).unwrap();
     fs::write(pending.join("leftover"), b"pending file").unwrap();
-    let (database, name) = match artifact {
-        ForeignExecution::Ledger => (executions.join("requests.redb"), "request ledger"),
+    let (database, name, opened) = match artifact {
+        ForeignExecution::Ledger => (executions.join("requests.redb"), "request ledger", 1),
         ForeignExecution::Checkpoint => {
             let accepted = executions.join("0-1");
             fs::create_dir(&accepted).unwrap();
-            (accepted.join("state.redb"), "execution checkpoint")
+            (accepted.join("state.redb"), "execution checkpoint", 2)
         }
     };
+    let newer = opened + 1;
     let db = redb::Database::create(&database).unwrap();
     let write = db.begin_write().unwrap();
     match artifact {
         ForeignExecution::Ledger => {
             let version = redb::TableDefinition::<(), u32>::new("version");
-            let _ = write.open_table(version).unwrap().insert((), 2).unwrap();
+            let _ = write.open_table(version).unwrap().insert((), newer).unwrap();
         }
         ForeignExecution::Checkpoint => {
             let metadata = redb::TableDefinition::<(), &[u8]>::new("metadata");
             let _ = write
                 .open_table(metadata)
                 .unwrap()
-                .insert((), [2, 0, 0, 0, 255].as_slice())
+                .insert((), [newer.to_le_bytes().as_slice(), &[255]].concat().as_slice())
                 .unwrap();
         }
     }
@@ -1601,7 +1602,7 @@ fn execution_format_refusal(artifact: ForeignExecution, check: bool) {
     let before = data_image(&base);
     let key = path.join("configured-key");
     let expected = format!(
-        "{name} version 2 is newer than version 1, the only one this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
+        "{name} version {newer} is newer than version {opened}, the newest this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
     );
     let admitted = shukuzo_store::Store::admit_directory(&path, shukuzo_node::service::CACHE_BYTES);
     let mut cli = if check { command(&["check-store"]) } else { command(&[]) };

@@ -377,7 +377,6 @@ impl Run {
         hash: &H256,
         changes: StorageChanges<BlakeTwo256>,
         prepared: crate::prepare::Prepared,
-        auxiliary: Vec<(Vec<u8>, Option<Vec<u8>>)>,
         version: StateVersion,
     ) -> Result<(), StoreError> {
         drop(changes.transaction);
@@ -405,7 +404,7 @@ impl Run {
         )?;
         // reason: the commit takes the execution trie's write lock, which this state reads under.
         drop(previous);
-        self.backend.commit(hash, &computed.root, computed.transaction, auxiliary)?;
+        self.backend.commit(hash, &computed.root, computed.transaction)?;
         let main = computed.main;
         let children = computed.children;
         self.adjust(tallies)?;
@@ -627,7 +626,6 @@ mod tests {
             &mut self,
             hash: H256,
             changes: StorageChanges<BlakeTwo256>,
-            auxiliary: Vec<(Vec<u8>, Option<Vec<u8>>)>,
             version: StateVersion,
         ) -> Result<(), StoreError> {
             let scope = self.backend.scope();
@@ -649,7 +647,7 @@ mod tests {
             );
             let prepared = scope.finish(previous.root(), &changes, version)?;
             drop(previous);
-            self.apply(&hash, changes, prepared, auxiliary, version)
+            self.apply(&hash, changes, prepared, version)
         }
     }
 }

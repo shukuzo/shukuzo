@@ -14,7 +14,7 @@ use shukuzo_store::{End, Store};
 use sp_core::H256;
 use sp_core::traits::{SpawnEssentialNamed, SpawnNamed};
 
-use crate::service::engines::{EngineError, LiveEngines, Selection};
+use crate::service::engines::{EngineError, Engines, Selection};
 use crate::service::{GrandpaBlockImport, supervised};
 
 /// Transfers task ownership to the voter, which drops itself before stopping the network.
@@ -300,7 +300,7 @@ struct Publishing {
 /// Runs consensus over `store`, publishing its state on `publishing`.
 async fn live(
     store: Arc<Store>,
-    mut engines: LiveEngines,
+    mut engines: Engines,
     mut grandpa: GrandpaBlockImport,
     receivers: Receivers,
     publishing: Publishing,
@@ -484,7 +484,7 @@ impl JustificationImport<Block> for Consensus {
 
 async fn request(
     store: &Store,
-    engines: &mut LiveEngines,
+    engines: &mut Engines,
     published: &tokio::sync::watch::Sender<Arc<ConsensusMode>>,
     best: &tokio::sync::watch::Sender<(H256, u32)>,
     request: ConsensusRequest,
@@ -527,7 +527,7 @@ async fn request(
 
 async fn finality_request(
     grandpa: &mut GrandpaBlockImport,
-    engines: &LiveEngines,
+    engines: &Engines,
     request: FinalityRequest,
 ) -> Option<ConsensusReply> {
     match request {
@@ -561,7 +561,7 @@ async fn finality_request(
 pub(crate) fn start(
     spawn: &dyn SpawnNamed,
     store: &Arc<Store>,
-    mut engines: LiveEngines,
+    mut engines: Engines,
     grandpa: GrandpaBlockImport,
 ) -> Result<(Consensus, Voter), EngineError> {
     let context = engines.importer().context();

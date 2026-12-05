@@ -1,11 +1,10 @@
 use core::fmt;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hash_db::Prefix;
-use parity_scale_codec::{Decode, DecodeAll as _, Encode as _};
+use parity_scale_codec::{Decode, Encode as _};
 use parking_lot::Mutex;
 use redb::{ReadableDatabase as _, ReadableTable, TableDefinition};
 use shukuzo_core::block::Header;
@@ -126,8 +125,11 @@ impl View {
     }
 }
 
+/// The table of SDK auxiliary rows a version 1 checkpoint kept, which opening deletes.
 const AUX: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("aux");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+/// The format whose row ends with BABE metadata no execution reads; opening rewrites it.
+const PREVIOUS_VERSION: u32 = 1;
 const METADATA: TableDefinition<'_, (), &[u8]> = TableDefinition::new("metadata");
 
 /// Owns the durable checkpoint and the execution's disposable working tables.
@@ -152,8 +154,6 @@ pub struct Stored {
     start: Header,
     at: (u32, H256, H256),
     header: Option<Header>,
-    auxiliary: BTreeMap<Vec<u8>, Vec<u8>>,
-    metadata: (Option<Vec<u8>>, Option<Vec<u8>>),
 }
 
 /// What restoring a checkpoint left.
@@ -198,10 +198,6 @@ impl Stored {
     /// The scratch's directory.
     pub fn directory(&self) -> &Path {
         &self.directory
-    }
-    /// The encoded BABE configuration and initial `EpochChanges` saved with the scratch.
-    pub fn metadata(&self) -> &(Option<Vec<u8>>, Option<Vec<u8>>) {
-        &self.metadata
     }
 
     /// Reopens the scratch as an execution backend at its saved end; retires it when the end is
@@ -267,18 +263,16 @@ impl Stored {
         if !db.check_integrity()? {
             return Err(StoreError::MalformedScratch);
         }
-        reset_working(&db, &self.writes)?;
+        let (number, hash, root) = self.at;
+        reset_working(&db, &self.writes, &recorded_bytes(&self.start, number, &hash, &root))?;
         let db = Arc::new(db);
         let nodes = View::new(&db, &db.begin_read()?, *self.store.hasher())?;
-        let (number, hash, root) = self.at;
         let execution = Execution {
             nodes,
             root,
             number,
             hash,
-            aux: self.auxiliary,
             errors: Arc::default(),
-            metadata: self.metadata,
             _store: Arc::clone(&self.store),
         };
         Ok((
@@ -296,26 +290,6 @@ impl Stored {
             execution,
             self.inventory,
         ))
-    }
-}
-
-impl sc_client_api::backend::AuxStore for Stored {
-    fn insert_aux<
-        'aux,
-        'deleted: 'aux,
-        'inserted: 'aux,
-        I: IntoIterator<Item = &'aux (&'inserted [u8], &'inserted [u8])>,
-        D: IntoIterator<Item = &'aux &'deleted [u8]>,
-    >(
-        &self,
-        _: I,
-        _: D,
-    ) -> sp_blockchain::Result<()> {
-        Err(crate::execution::unsupported())
-    }
-    // claim(accessor-prefix): `get_aux` is the name `AuxStore` declares for this method.
-    fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
-        Ok(self.auxiliary.get(key).cloned())
     }
 }
 
@@ -382,7 +356,7 @@ pub(crate) fn remove_directory(
 }
 
 /// A new scratch under a `seed-` name. Its streamed trie becomes reusable after the seed's
-/// auxiliary rows and metadata commit and the directory is renamed.
+/// metadata commits and the directory is renamed.
 pub(crate) struct Seeding {
     hasher: crate::SeedableRandomState,
     writes: crate::metrics::Writes,
@@ -439,22 +413,15 @@ impl Seeding {
         self.view()?.inventory(root)
     }
 
-    /// Flushes the walked nodes with `execution`'s auxiliary rows and metadata, then exposes the
-    /// accepted name.
+    /// Flushes the walked nodes with `execution`'s metadata, then exposes the accepted name.
     pub(crate) fn accept(self, execution: &Execution) -> Result<Scratch, StoreError> {
         let Self { hasher: _, writes, db, directory, temporary, start } = self;
         if execution.hash != start.hash() || directory.exists() {
             return Err(StoreError::MalformedScratch);
         }
         let write = db.begin_write()?;
-        {
-            let mut aux = write.open_table(AUX)?;
-            for (key, value) in &execution.aux {
-                let _ = aux.insert(key.as_slice(), value.as_slice())?;
-            }
-            let bytes = recorded_bytes(&start, execution);
-            let _ = write.open_table(METADATA)?.insert((), bytes.as_slice())?;
-        }
+        let bytes = recorded_bytes(&start, execution.number, &execution.hash, &execution.root);
+        let _ = write.open_table(METADATA)?.insert((), bytes.as_slice())?;
         crate::sync::commit(write, &writes)?;
         let root = directory
             .parent()
@@ -476,23 +443,22 @@ impl Seeding {
     }
 }
 
-/// The metadata row: the scratch's start, then its end and the execution's metadata.
+/// The metadata row: the scratch's start, then its end.
 #[derive(Decode)]
 struct Recorded {
     start: Header,
     number: u32,
     hash: H256,
     root: H256,
-    metadata: (Option<Vec<u8>>, Option<Vec<u8>>),
 }
 
-/// The encoding of a [`Recorded`] row for `start` and `execution`.
-fn recorded_bytes(start: &Header, execution: &Execution) -> Vec<u8> {
-    let mut bytes = (VERSION, start).encode();
-    execution.number.encode_to(&mut bytes);
-    execution.hash.encode_to(&mut bytes);
-    execution.root.encode_to(&mut bytes);
-    execution.metadata.encode_to(&mut bytes);
+/// The encoding of a [`Recorded`] row for `start` and the end `number`, `hash` and `root`.
+fn recorded_bytes(start: &Header, number: u32, hash: &H256, root: &H256) -> Vec<u8> {
+    let mut bytes = VERSION.encode();
+    start.encode_to(&mut bytes);
+    number.encode_to(&mut bytes);
+    hash.encode_to(&mut bytes);
+    root.encode_to(&mut bytes);
     bytes
 }
 
@@ -565,12 +531,20 @@ fn insert(
     Ok(())
 }
 
-fn reset_working(db: &redb::Database, writes: &crate::metrics::Writes) -> Result<(), StoreError> {
+/// Clears the working tables and writes the metadata row `recorded` in this format, which
+/// upgrades a version 1 checkpoint within the same transaction.
+fn reset_working(
+    db: &redb::Database,
+    writes: &crate::metrics::Writes,
+    recorded: &[u8],
+) -> Result<(), StoreError> {
     let write = db.begin_write()?;
     let _ = write.delete_table(WORKING)?;
     drop(write.open_table(WORKING)?);
     let _ = write.delete_table(REFERENCES)?;
     let _ = write.delete_table(spill::POSITIONS)?;
+    let _ = write.open_table(METADATA)?.insert((), recorded)?;
+    let _ = write.delete_table(AUX)?;
     crate::sync::commit_unflushed(write, writes)
 }
 
@@ -717,12 +691,8 @@ impl Scratch {
             let mut working = write.open_table(WORKING)?;
             // Negative counts still affect this execution. The checkpoint only holds live nodes.
             working.retain(|_, (_, count)| count < 0_i32)?;
-            let mut aux = write.open_table(AUX)?;
-            aux.retain(|_, _| false)?;
-            for (key, value) in &execution.aux {
-                let _ = aux.insert(key.as_slice(), value.as_slice())?;
-            }
-            let bytes = recorded_bytes(&self.start, execution);
+            let bytes =
+                recorded_bytes(&self.start, execution.number, &execution.hash, &execution.root);
             let _ = write.open_table(METADATA)?.insert((), bytes.as_slice())?;
         }
         let _ = write.delete_table(spill::POSITIONS)?;
@@ -749,15 +719,8 @@ impl Scratch {
     ) -> Result<Stored, StoreError> {
         let _ = super::real_directory(&directory.join("spill"))?;
         let read = read_checkpoint(&directory.join(CHECKPOINT_DATABASE), Roots::Opening)?;
-        let Recorded { start, number, hash, root, metadata } = recorded(&read)?;
+        let Recorded { start, number, hash, root } = recorded(&read)?;
         let header = finalized_end(&store, &start, number, &hash, &root)?;
-        let mut auxiliary = BTreeMap::new();
-        let aux_table = read.open_table(AUX)?;
-        let entries = aux_table.iter()?;
-        for entry in entries {
-            let (key, value) = entry?;
-            let _ = auxiliary.insert(Vec::from(key.value()), Vec::from(value.value()));
-        }
         let writes = store.core().writes.database("execution");
         let inventory = checked_inventory(&writes, &read, &root)?;
         Ok(Stored {
@@ -768,8 +731,6 @@ impl Scratch {
             start,
             at: (number, hash, root),
             header,
-            auxiliary,
-            metadata,
         })
     }
 }
@@ -792,21 +753,20 @@ fn recorded(read: &redb::ReadTransaction) -> Result<Recorded, StoreError> {
     let Some(row) = table.get(())? else { return Err(StoreError::MalformedScratch) };
     let mut bytes = row.value();
     let found = u32::decode(&mut bytes)?;
-    if found != VERSION {
+    if found != VERSION && found != PREVIOUS_VERSION {
         return Err(StoreError::UnsupportedArtifactVersion {
             artifact: VersionedArtifact::ExecutionCheckpoint,
             found: Some(found),
-            expected: VERSION,
+            expected: if found < PREVIOUS_VERSION { PREVIOUS_VERSION } else { VERSION },
         });
     }
-    let Ok(recorded) = Recorded::decode_all(&mut bytes) else {
+    let Ok(recorded) = Recorded::decode(&mut bytes) else {
         return Err(StoreError::MalformedScratch);
     };
-    if recorded.number < recorded.start.number {
+    if (found == VERSION && !bytes.is_empty()) || recorded.number < recorded.start.number {
         return Err(StoreError::MalformedScratch);
     }
     let _ = read.open_table(NODES)?;
-    crate::finality::check_checkpoint_consensus_versions(read)?;
     Ok(recorded)
 }
 

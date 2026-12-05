@@ -34,7 +34,6 @@ rust-version = "1.100.0"
 publish = false
 
 [workspace.dependencies]
-yoke = { version = "=0.8.0", features = ["derive"] }
 signal-hook = { version = "=0.3.18", default-features = false }
 nix = { version = "=0.31.3", default-features = false }
 rpds = { version = "=1.2.1" }

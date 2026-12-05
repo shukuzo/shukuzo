@@ -6,8 +6,8 @@ use std::sync::Arc;
 use shukuzo_store::chain::{Chain, Request};
 
 use crate::execution::{
-    Connection, ExecutionError, Pending, Phase, Run, Scheduler, Span, Step, Work, consensus_error,
-    instances, runtimes,
+    Connection, ExecutionError, Pending, Phase, Run, Scheduler, Span, Step, Work, instances,
+    runtimes,
 };
 
 fn chain_with_blocks_per_file(blocks_per_file: u32) -> Arc<Chain> {
@@ -57,21 +57,10 @@ fn scheduler(slots: usize, files: u32) -> Scheduler {
         chain(),
     )
 }
-fn known(scheduler: &Scheduler, lowest: u32, end: u32, babe: Option<u32>) {
+fn known(scheduler: &Scheduler, lowest: u32, end: u32) {
     let blocks_per_file = scheduler.0.lock().chain.blocks_per_file();
     let header = |number| {
-        let mut header = shukuzo_test_support::history::header(
-            number,
-            sp_core::H256::zero(),
-            sp_core::H256::zero(),
-        );
-        let id = if babe.is_some_and(|start| number >= start) {
-            sp_consensus_babe::BABE_ENGINE_ID
-        } else {
-            sp_consensus_aura::AURA_ENGINE_ID
-        };
-        header.digest.logs.push(sp_runtime::DigestItem::PreRuntime(id, Vec::new()));
-        header
+        shukuzo_test_support::history::header(number, sp_core::H256::zero(), sp_core::H256::zero())
     };
     let pair = |parent: shukuzo_core::block::Header| {
         let mut child = header(parent.number + 1);
@@ -144,7 +133,7 @@ fn execution_spans_use_the_store_file_boundary() {
     assert_matches!(Span::new(&chain(), 0, end(2) - 1), Err(ExecutionError::Span { .. }));
     let span = Span::new(&chain(), u32::MAX - chain().blocks_per_file(), u32::MAX).unwrap();
     let scheduler = Scheduler::new(NonZeroUsize::new(1).unwrap(), span, chain());
-    known(&scheduler, span.parent, span.end, None);
+    known(&scheduler, span.parent, span.end);
     let reservation = scheduler.reserve(Connection::Connected).unwrap();
     assert_eq!(reservation.span(), span);
     finish(reservation.start(Duration::ZERO), Duration::from_nanos(1));
@@ -156,16 +145,16 @@ fn execution_spans_use_the_store_file_boundary() {
 fn scheduler_follows_backfill_and_keeps_refusals() {
     let scheduler = scheduler(4, 10);
     assert!(scheduler.reserve(Connection::Connected).is_none());
-    known(&scheduler, end(9) + 13, end(10), None);
+    known(&scheduler, end(9) + 13, end(10));
     assert!(scheduler.reserve(Connection::Connected).is_none());
-    known(&scheduler, end(8), end(10), None);
+    known(&scheduler, end(8), end(10));
     let upper = scheduler.reserve(Connection::Connected).unwrap();
     assert_eq!(upper.span(), Span::new(&chain(), end(8), end(10)).unwrap());
     assert!(scheduler.reserve(Connection::Connected).is_none());
     let block = pending(upper.start(Duration::from_secs(1)));
     assert_eq!(block.number(), end(8) + 1);
     block.refuse("invalid state root".to_owned());
-    known(&scheduler, 1, end(10), None);
+    known(&scheduler, 1, end(10));
     assert_eq!(scheduler.reserve(Connection::Connected).unwrap().span().parent, 0);
     assert_eq!(scheduler.status().refused[0].block, end(8) + 1);
     assert_eq!(scheduler.status().refused[0].cause, "invalid state root");
@@ -175,7 +164,7 @@ fn scheduler_follows_backfill_and_keeps_refusals() {
 fn refusal_status_shares_its_message_and_preserves_earlier_spans() {
     let scheduler = scheduler(1, 2);
     let target = end(2);
-    known(&scheduler, 1, target, None);
+    known(&scheduler, 1, target);
     let run = pending(scheduler.reserve(Connection::Connected).unwrap().start(Duration::ZERO))
         .progress(Duration::ZERO);
     pending(run).refuse("authenticated mismatch".to_owned());
@@ -209,7 +198,7 @@ fn refusal_is_reported_before_pruning_its_span() {
         (Completion::Pending, 1, "authenticated mismatch"),
     ] {
         let scheduler = scheduler(1, 1);
-        known(&scheduler, 1, end(1), None);
+        known(&scheduler, 1, end(1));
         let written = crate::cli::logging::tests::capture(crate::cli::logging::Mode::Json, || {
             match completion {
                 Completion::Waiting => {
@@ -279,7 +268,7 @@ fn window_is_cut_once_into_one_span_per_slot() {
 fn the_first_span_reserved_starts_at_the_window() {
     for slots in [1, 2, 4] {
         let scheduler = scheduler(slots, 10);
-        known(&scheduler, 1, end(10), None);
+        known(&scheduler, 1, end(10));
         let bottom = scheduler.reserve(Connection::Connected).unwrap();
         assert_eq!(bottom.span().parent(), 0);
         if slots == 1 {
@@ -295,7 +284,7 @@ fn the_first_span_reserved_starts_at_the_window() {
         &std::collections::BTreeSet::new(),
         first,
     );
-    known(&scheduler, first, end(10), None);
+    known(&scheduler, first, end(10));
     let header =
         shukuzo_test_support::history::header(first, sp_core::H256::zero(), sp_core::H256::zero());
     let child = shukuzo_test_support::history::child(&header, sp_core::H256::zero());
@@ -308,7 +297,7 @@ fn the_first_span_reserved_starts_at_the_window() {
 #[test]
 fn scheduler_unserved_boundary_joins_the_lower_span() {
     let scheduler = scheduler(4, 10);
-    known(&scheduler, 1, end(10), None);
+    known(&scheduler, 1, end(10));
     let bottom = scheduler.reserve(Connection::Connected).unwrap();
     assert_eq!(bottom.span().parent, 0);
     let run = pending(bottom.start(Duration::from_millis(1))).progress(Duration::from_secs(1));
@@ -324,12 +313,12 @@ fn scheduler_unserved_boundary_joins_the_lower_span() {
 #[tokio::test(start_paused = true)]
 async fn an_unserved_starting_state_becomes_schedulable_again() {
     let scheduler = scheduler(1, 1);
-    known(&scheduler, 0, end(1), None);
+    known(&scheduler, 0, end(1));
     scheduler.reserve(Connection::Connected).unwrap().unserved();
     assert!(scheduler.reserve(Connection::Connected).is_none());
     tokio::time::advance(Duration::from_secs(80)).await;
     assert!(scheduler.reserve(Connection::Connected).is_none());
-    known(&scheduler, 0, end(1), None);
+    known(&scheduler, 0, end(1));
     assert!(scheduler.reserve(Connection::Connected).is_some());
 }
 
@@ -365,7 +354,7 @@ fn renewed_availability_survives_an_in_flight_unserved_reception() {
 #[test]
 fn scheduler_unserved_does_not_enlarge_a_refused_span() {
     let scheduler = scheduler(3, 10);
-    known(&scheduler, 1, end(10), None);
+    known(&scheduler, 1, end(10));
     let lower = scheduler.reserve(Connection::Connected).unwrap();
     assert_eq!(lower.span().parent, 0);
     let run = pending(lower.start(Duration::from_nanos(1))).progress(Duration::from_secs(1000));
@@ -377,52 +366,6 @@ fn scheduler_unserved_does_not_enlarge_a_refused_span() {
     upper.unserved();
     assert_eq!(scheduler.status().refused[0].span.end, refused_end);
     assert_eq!(scheduler.status().waiting, 2);
-}
-
-/// A BABE span starts at genesis and is never split inside its epoch tree.
-#[test]
-fn scheduler_babe_span_is_not_split() {
-    let scheduler = scheduler(4, 10);
-    known(&scheduler, end(9), end(10), Some(0));
-    assert!(scheduler.reserve(Connection::Connected).is_none());
-    known(&scheduler, 1, end(10), Some(0));
-    let reservation = scheduler.reserve(Connection::Connected).unwrap();
-    assert_eq!(reservation.span().parent, 0);
-    assert_eq!(reservation.span().end, end(10));
-    let run = pending(reservation.start(Duration::from_secs(1))).progress(Duration::from_millis(8));
-    assert!(scheduler.reserve(Connection::Connected).is_none());
-    finish(run, Duration::from_millis(8));
-    assert_eq!(scheduler.status().running, 0);
-}
-
-/// Authenticated Aura->BABE boundaries decide every span before any state is reserved: a cut
-/// inside a BABE era joins the span below it.
-#[test]
-fn scheduler_never_receives_a_start_inside_a_babe_era() {
-    let first_babe = 3 * chain().blocks_per_file() + chain().blocks_per_file() / 2;
-    for slots in [1, 4, 8] {
-        let scheduler = scheduler(slots, 10);
-        known(&scheduler, end(7), end(10), Some(first_babe));
-        known(&scheduler, 1, end(10), Some(first_babe));
-        let mut runs = Vec::new();
-        while let Some(reservation) = scheduler.reserve(Connection::Connected) {
-            assert!(reservation.span().parent < first_babe);
-            runs.push(reservation.start(Duration::from_nanos(1)));
-        }
-        assert!(!runs.is_empty());
-    }
-    let boundary = scheduler(4, 10);
-    let first_babe = 3 * chain().blocks_per_file();
-    known(&boundary, 1, end(10), Some(first_babe));
-    assert_eq!(boundary.0.lock().work.keys().copied().collect::<Vec<_>>(), [0, first_babe - 1]);
-    let span = Span::new(&chain(), end(5), end(10)).unwrap();
-    let scheduler = Scheduler::new(NonZeroUsize::new(4).unwrap(), span, chain());
-    known(&scheduler, end(5), end(10), Some(first_babe));
-    assert!(scheduler.reserve(Connection::Connected).is_none());
-    let refused = scheduler.status().refused;
-    assert_eq!(refused[0].span.parent, span.parent);
-    assert_eq!(refused.last().unwrap().span.end, span.end);
-    assert!(refused.iter().all(|refusal| refusal.cause.contains("BABE")));
 }
 
 /// A window of N blocks executed by k slots asks one starting state per span of its single cut,
@@ -447,7 +390,7 @@ fn starting_states_are_one_per_slot() {
             &std::collections::BTreeSet::new(),
             first,
         );
-        known(&scheduler, first, end, None);
+        known(&scheduler, first, end);
         let header = shukuzo_test_support::history::header(
             first,
             sp_core::H256::zero(),
@@ -506,7 +449,7 @@ fn starting_states_are_one_per_slot() {
 #[test]
 fn a_span_reached_before_its_state_arrives_is_joined() {
     let scheduler = scheduler(2, 2);
-    known(&scheduler, 1, end(2), None);
+    known(&scheduler, 1, end(2));
     let lower = scheduler.reserve(Connection::Connected).unwrap();
     let run = lower.start(Duration::from_secs(1000));
     assert!(
@@ -529,7 +472,7 @@ fn a_span_reached_before_its_state_arrives_is_joined() {
 #[test]
 fn a_finished_span_continues_into_waiting_work_above() {
     let scheduler = scheduler(2, 2);
-    known(&scheduler, 1, end(2), None);
+    known(&scheduler, 1, end(2));
     let mut run = scheduler.reserve(Connection::Connected).unwrap().start(Duration::ZERO);
     let continued = loop {
         match run.next() {
@@ -600,7 +543,7 @@ fn released(scheduler: &Scheduler, parent: u32) {
 #[tokio::test]
 async fn scheduler_cancelled_receive_releases_reservation() {
     let scheduler = scheduler(2, 2);
-    known(&scheduler, 1, end(2), None);
+    known(&scheduler, 1, end(2));
     let reservation = scheduler.reserve(Connection::Connected).unwrap();
     let parent = reservation.span().parent();
     let mut receiving = Box::pin(async move {
@@ -616,7 +559,7 @@ async fn scheduler_cancelled_receive_releases_reservation() {
 #[tokio::test]
 async fn scheduler_receive_error_releases_reservation() {
     let scheduler = scheduler(2, 2);
-    known(&scheduler, 1, end(2), None);
+    known(&scheduler, 1, end(2));
     let reservation = scheduler.reserve(Connection::Connected).unwrap();
     let parent = reservation.span().parent();
     let receiving = async move {
@@ -632,7 +575,7 @@ async fn scheduler_receive_error_releases_reservation() {
 #[test]
 fn scheduler_receive_panic_releases_reservation() {
     let scheduler = scheduler(2, 2);
-    known(&scheduler, 1, end(2), None);
+    known(&scheduler, 1, end(2));
     let reservation = scheduler.reserve(Connection::Connected).unwrap();
     let parent = reservation.span().parent();
     assert!(
@@ -649,7 +592,7 @@ fn scheduler_receive_panic_releases_reservation() {
 #[test]
 fn scheduler_dropped_run_waits_for_restart() {
     let scheduler = scheduler(1, 2);
-    known(&scheduler, 1, end(2), None);
+    known(&scheduler, 1, end(2));
     let reservation = scheduler.reserve(Connection::Connected).unwrap();
     drop(reservation.start(Duration::ZERO));
     let status = scheduler.status();
@@ -664,7 +607,7 @@ fn scheduler_dropped_run_waits_for_restart() {
 #[test]
 fn scheduler_dropped_pending_waits_for_restart() {
     let scheduler = scheduler(1, 2);
-    known(&scheduler, 1, end(2), None);
+    known(&scheduler, 1, end(2));
     let block = pending(scheduler.reserve(Connection::Connected).unwrap().start(Duration::ZERO));
     drop(block);
     let status = scheduler.status();
@@ -754,7 +697,7 @@ fn code_this_binary_cannot_prepare_refuses_its_block() {
 #[test]
 fn completing_execution_keeps_an_unserved_extension() {
     let schedule = scheduler(2, 2);
-    known(&schedule, 1, end(2), None);
+    known(&schedule, 1, end(2));
     let mut lower = schedule.reserve(Connection::Connected).unwrap().start(Duration::ZERO);
     assert_eq!(lower.span().parent(), 0);
     lower = pending(lower).progress(Duration::from_secs(1));
@@ -803,7 +746,7 @@ fn a_restored_lower_run_admits_the_second_slot_without_a_reception_time() {
             &std::collections::BTreeSet::from([end(1)]),
             0,
         );
-        known(&scheduler, end(2), end(4), None);
+        known(&scheduler, end(2), end(4));
         let mut lower = scheduler.restore().unwrap();
         assert_eq!(lower.span().parent(), end(1));
         assert_eq!(lower.span().end(), end(2));
@@ -982,7 +925,7 @@ fn scratch_restart_reseeds_above_a_pruned_saved_end() {
         !scheduler.0.lock().work.contains_key(&(floor - 1)),
         "the checked obsolete scratch must be retired"
     );
-    known(&scheduler, floor, floor + 1, None);
+    known(&scheduler, floor, floor + 1);
     assert_eq!(scheduler.reserve(Connection::Connected).unwrap().span().parent(), floor);
 }
 
@@ -1067,7 +1010,7 @@ fn sliding_floor_retires_each_execution_phase() {
             &std::collections::BTreeSet::new(),
             parent,
         );
-        known(&scheduler, parent, parent + 1, None);
+        known(&scheduler, parent, parent + 1);
         let reservation = scheduler.reserve(Connection::Connected).unwrap();
         let floor = if phase == "unserved" { parent + 1 } else { end(2) };
         match phase {
@@ -1125,7 +1068,7 @@ fn sliding_floor_retires_each_execution_phase() {
 #[test]
 fn refused_span_ending_at_the_floor_leaves_its_upper_neighbour() {
     let scheduler = scheduler(2, 3);
-    known(&scheduler, 1, end(3), None);
+    known(&scheduler, 1, end(3));
     let lower = scheduler.reserve(Connection::Connected).unwrap();
     let mut run = pending(lower.start(Duration::from_secs(1))).progress(Duration::from_secs(1));
     let upper = scheduler.reserve(Connection::Connected).unwrap();
@@ -1219,30 +1162,11 @@ fn rising_window_keeps_a_requested_starting_state() {
     assert!(scheduler.0.lock().work.is_empty());
 }
 
-/// The mandatory first window state is usable inside BABE; independent splits remain excluded.
-#[test]
-fn babe_window_seed_is_not_an_independent_split() {
-    let floor = end(1);
-    let scheduler = Scheduler::restart(
-        NonZeroUsize::new(2).unwrap(),
-        Span { parent: floor, end: end(4) },
-        chain(),
-        &[],
-        &std::collections::BTreeSet::new(),
-        floor,
-    );
-    known(&scheduler, floor, end(4), Some(1));
-    let reservation =
-        scheduler.reserve(Connection::Connected).expect("mandatory first window state");
-    assert_eq!(reservation.span().parent(), floor);
-    assert_eq!(scheduler.status().refused, []);
-}
-
 /// A floor change preserves stopped work and still-kept refusals.
 #[test]
 fn sliding_window_keeps_stopped_work_and_refusals() {
     let scheduler = scheduler(2, 4);
-    known(&scheduler, 1, end(4), None);
+    known(&scheduler, 1, end(4));
     let lower = scheduler.reserve(Connection::Connected).unwrap();
     let run = pending(lower.start(Duration::from_secs(1))).progress(Duration::from_secs(1));
     let upper = scheduler.reserve(Connection::Connected).unwrap();
@@ -1251,42 +1175,13 @@ fn sliding_window_keeps_stopped_work_and_refusals() {
     drop(run);
     let floor = end(1);
     scheduler.floor(floor, end(4), &[]);
-    known(&scheduler, floor, end(4), None);
+    known(&scheduler, floor, end(4));
     assert_eq!(scheduler.status().refused[0].span, refused);
     assert!(scheduler.reserve(Connection::Connected).is_none());
     assert!(scheduler.0.lock().work.contains_key(&0));
     scheduler.floor(end(4) + 1, end(4), &[]);
     assert_eq!(scheduler.status().refused, []);
     assert!(scheduler.reserve(Connection::Connected).is_none());
-}
-
-/// Native lookup/API causes and string-erased BABE errors never guess that a block is invalid.
-#[test]
-fn babe_import_errors_do_not_guess_a_refusal() {
-    for cause in [
-        sc_consensus_babe::Error::<shukuzo_core::block::Block>::ParentBlockNoAssociatedWeight(
-            sp_core::H256::zero(),
-        ),
-        sc_consensus_babe::Error::FetchEpoch(sp_core::H256::zero()),
-        sc_consensus_babe::Error::Client(sp_blockchain::Error::Backend("read failed".to_owned())),
-    ] {
-        assert!(!matches!(
-            consensus_error(sp_consensus::Error::Other(Box::new(cause))),
-            ExecutionError::Refused(_)
-        ));
-    }
-    assert!(!matches!(
-        consensus_error(sp_consensus::Error::ClientImport("Slot number must increase".to_owned())),
-        ExecutionError::Refused(_)
-    ));
-    assert!(matches!(
-        consensus_error(sp_consensus::Error::Other(Box::new(sc_consensus_babe::Error::<
-            shukuzo_core::block::Block,
-        >::HeaderBadSeal(
-            sp_core::H256::zero()
-        )))),
-        ExecutionError::Refused(_)
-    ));
 }
 
 /// A conflicting floor owner cannot silently consume the cancelled execution's work.

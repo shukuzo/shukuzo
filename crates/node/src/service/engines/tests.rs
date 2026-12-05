@@ -9,7 +9,7 @@ use shukuzo_test_support::{generated, history, justification};
 use shukuzo_test_utils::wait;
 use sp_core::Pair as _;
 
-use crate::service::engines::{LiveEngines, historical_parts};
+use crate::service::engines::Engines;
 
 /// Completing a span records its final partial range before releasing its execution slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -92,33 +92,6 @@ async fn historical_worker_records_its_terminal_partial_range() {
                 .unwrap();
         let before = partial.parts.client.info();
         let code = storage.top[sp_storage::well_known_keys::CODE].clone();
-        let spawn = partial.task_manager.spawn_handle();
-        let offchain = sc_transaction_pool_api::OffchainTransactionPoolFactory::new(Arc::clone(
-            &partial.parts.transaction_pool,
-        ));
-        let constructing = Arc::clone(&store);
-        let client_config = crate::service::client_config(&config, store.chain());
-        let metrics = config.prometheus_registry().cloned();
-        #[expect(
-            clippy::result_large_err,
-            reason = "the execution factory uses the SDK service error"
-        )]
-        let make = move |backend: Arc<shukuzo_store::execution::Backend>| {
-            let client = crate::service::execution(
-                &client_config,
-                metrics.as_ref(),
-                &constructing,
-                Arc::clone(&backend),
-                Box::new(spawn.clone()),
-            )?;
-            historical_parts(
-                &constructing,
-                client,
-                &backend,
-                offchain.clone(),
-                crate::service::EXECUTION_CACHE_BYTES,
-            )
-        };
         let network = shukuzo_test_support::network::peer(&store.chain().genesis_hash());
         let protocol = crate::execution::state::protocol(
             &sc_network::config::ProtocolId::from("execution-test"),
@@ -142,6 +115,7 @@ async fn historical_worker_records_its_terminal_partial_range() {
                 genesis: Arc::new(storage),
                 sync,
                 clock: tokio::time::interval(Duration::from_secs(1)),
+                config: crate::service::client_config(&config, store.chain()),
             },
             crate::execution::worker::Wire {
                 network: Arc::clone(network.network()),
@@ -156,7 +130,6 @@ async fn historical_worker_records_its_terminal_partial_range() {
                 ),
             },
             peers,
-            make,
             published,
         );
         tokio::pin!(driver);
@@ -206,7 +179,7 @@ async fn historical_worker_records_its_terminal_partial_range() {
     shukuzo_test_support::service::shutdown(tasks).await;
 }
 
-impl LiveEngines {
+impl Engines {
     pub(crate) fn babe_snapshot(&self) -> (usize, bool) {
         (self.babe.built.lock().len(), self.babe.chain.get().is_some())
     }

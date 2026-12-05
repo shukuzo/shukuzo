@@ -9826,7 +9826,6 @@ dependencies = [
  "trie-db",
  "url",
  "wat",
- "yoke",
 ]
 
 [[package]]

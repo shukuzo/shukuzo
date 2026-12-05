@@ -7,7 +7,10 @@ use std::sync::Arc;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use parking_lot::Mutex;
 use redb::backends::InMemoryBackend;
-use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _, StorageBackend};
+use redb::{
+    ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _, StorageBackend,
+    TableHandle as _,
+};
 use sc_client_api::backend::{
     Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
 };
@@ -20,7 +23,9 @@ use sp_storage::well_known_keys::CODE;
 use sp_storage::{ChildInfo, StateVersion};
 use trie_db::NodeCodec as _;
 
-use crate::execution::scratch::{METADATA, NODES, Scratch, Seeding, View};
+use crate::execution::scratch::{
+    AUX, METADATA, NODES, PREVIOUS_VERSION, Scratch, Seeding, VERSION, View,
+};
 
 type PhysicalRows = std::collections::BTreeMap<Vec<u8>, (Vec<u8>, i32)>;
 
@@ -231,7 +236,6 @@ fn scratch_open_refuses_damage_on_second_start() {
                     u32,
                     sp_core::H256,
                     sp_core::H256,
-                    (Option<Vec<u8>>, Option<Vec<u8>>),
                 )>::decode_all(&mut bytes.as_slice())
                 .unwrap();
                 if damage == "hash" {
@@ -382,7 +386,7 @@ fn retired_scratch_cleanup_restarts_without_an_operator() {
                     .collect::<Vec<_>>()
             };
         }
-        (rows!(NODES), rows!(METADATA), rows!(crate::execution::scratch::AUX)).encode()
+        (rows!(NODES), rows!(METADATA)).encode()
     };
     for partial in [false, true] {
         let (_directory, store, backend) = crate::execution::tests::starting();
@@ -471,30 +475,65 @@ fn continued_scratch_checkpoints_only_recorded_changes() {
     assert_eq!(backend.state_at_current().storage(b"crash").unwrap(), Some(vec![3; 64]));
 }
 
+/// A version 1 checkpoint, whose row ends with BABE metadata and which keeps an `aux` table, is
+/// admitted and rewritten as the current format by the transaction that opens it; a copy of the
+/// file taken before that transaction and one taken after it, before the next flush, each open as
+/// the same execution.
 #[test]
-fn checkpoint_preserves_execution_metadata() {
+fn version_one_checkpoint_upgrades_when_opened() {
     let (_directory, store, backend) = crate::execution::tests::starting();
-    let seed = (vec![1, 2, 3], vec![4, 5]);
-    backend.record_metadata(seed.0.clone(), Some(seed.1.clone()));
     let run = crate::execution::Run::new(Arc::clone(&backend), 1 << 20).unwrap();
+    let (root, number) = {
+        let execution = backend.blockchain.execution.read();
+        (execution.root, execution.number)
+    };
     drop((run, backend));
-    let mut stored = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored;
-    assert_eq!(stored.len(), 1);
-    let saved = stored.pop().unwrap();
-    assert_eq!(saved.metadata(), &(Some(seed.0), Some(seed.1)));
-    let backend = saved.restore().unwrap().backend().unwrap();
-    let resumed = crate::execution::Run::new(Arc::clone(&backend), 1 << 20).unwrap();
-    let metadata = (vec![6, 7], vec![8, 9, 10]);
-    backend.record_metadata(metadata.0.clone(), Some(metadata.1.clone()));
-    resumed.checkpoint().unwrap();
-    drop((resumed, backend));
-    let mut stored = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored;
-    assert_eq!(stored.len(), 1);
-    let saved = stored.pop().unwrap();
-    let metadata = (Some(metadata.0), Some(metadata.1));
-    assert_eq!(saved.metadata(), &metadata);
-    let restored = saved.restore().unwrap().backend().unwrap();
-    assert_eq!(restored.metadata(), metadata);
+    let saved = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored.pop().unwrap();
+    let path = saved.directory().join("state.redb");
+    drop(saved);
+    let current = {
+        let db = redb::Database::open(&path).unwrap();
+        let read = db.begin_read().unwrap();
+        let row = read.open_table(METADATA).unwrap().get(()).unwrap().unwrap().value().to_vec();
+        assert_eq!(u32::decode_all(&mut &row[..4]).unwrap(), VERSION);
+        assert!(read.list_tables().unwrap().all(|table| table.name() != "aux"));
+        row
+    };
+    {
+        let db = redb::Database::open(&path).unwrap();
+        let write = db.begin_write().unwrap();
+        let mut row = PREVIOUS_VERSION.encode();
+        row.extend_from_slice(&current[4..]);
+        (Some(vec![1_u8, 2, 3]), Some(vec![4_u8, 5])).encode_to(&mut row);
+        let _ = write.open_table(METADATA).unwrap().insert((), row.as_slice()).unwrap();
+        let _ =
+            write.open_table(AUX).unwrap().insert(b"key".as_slice(), b"value".as_slice()).unwrap();
+        write.commit().unwrap();
+    }
+    let previous = fs::read(&path).unwrap();
+
+    let opened = |bytes: Option<&[u8]>| {
+        if let Some(bytes) = bytes {
+            fs::write(&path, bytes).unwrap();
+        }
+        let mut stored = crate::execution::Backend::stored(&store, 1 << 20).unwrap().stored;
+        assert_eq!(stored.len(), 1);
+        let restored = stored.pop().unwrap().restore().unwrap().backend().unwrap();
+        assert_eq!(restored.blockchain.execution.read().root, root);
+        assert_eq!(restored.blockchain.execution.read().number, number);
+        restored
+    };
+    let restored = opened(None);
+    let unflushed = fs::read(&path).unwrap();
+    drop(restored);
+    for bytes in [None, Some(previous.as_slice()), Some(unflushed.as_slice())] {
+        drop(opened(bytes));
+        let db = redb::Database::open(&path).unwrap();
+        let read = db.begin_read().unwrap();
+        let row = read.open_table(METADATA).unwrap().get(()).unwrap().unwrap().value().to_vec();
+        assert_eq!(row, current, "the opened checkpoint holds the current row");
+        assert!(read.list_tables().unwrap().all(|table| table.name() != "aux"));
+    }
 }
 
 /// A seed's positive rc and bytes survive a cold open with no flat pairs or writes to select it.
@@ -565,7 +604,7 @@ fn scratch_restart_keeps_refcounts_and_mixed_representation() {
         .unwrap();
     drop(_import);
     let run = crate::execution::Run::new(Arc::clone(&backend), 1 << 20).unwrap();
-    backend.commit(&header.hash(), &root, transaction, Vec::new()).unwrap();
+    backend.commit(&header.hash(), &root, transaction).unwrap();
     let rows = backend.blockchain.execution.read().nodes.rows();
     assert!(
         rows.values().any(|(_, rc)| *rc >= 2_i32),
@@ -640,7 +679,6 @@ fn scratch_commits_once_per_recorded_range() {
                 transaction_storage_root: root,
                 transaction_index_changes: Vec::new(),
             },
-            Vec::new(),
             StateVersion::V1,
         )
         .unwrap();
@@ -892,7 +930,6 @@ fn apply_blocks(
                 transaction_storage_root: root,
                 transaction_index_changes: Vec::new(),
             },
-            Vec::new(),
             StateVersion::V1,
         )
         .unwrap();
@@ -948,13 +985,7 @@ fn execution_accounts_for_entries_without_copying_changed_keys() {
                 .unwrap();
             let (result, [copies, names]) =
                 crate::tests::allocations_of_each([KEY_BYTES, CHILD_BYTES], || {
-                    run.apply(
-                        &point.header().hash(),
-                        changes,
-                        prepared,
-                        Vec::new(),
-                        StateVersion::V1,
-                    )
+                    run.apply(&point.header().hash(), changes, prepared, StateVersion::V1)
                 });
             result.unwrap();
             let counts = match &child {
@@ -1037,7 +1068,6 @@ fn historical_inventory_effects_install_only_after_commit() {
                     transaction_storage_root: root,
                     transaction_index_changes: Vec::new(),
                 },
-                vec![(b"refused".to_vec(), Some(vec![1]))],
                 StateVersion::V1,
             )
             .unwrap_err();
@@ -1254,9 +1284,7 @@ fn execution_refuses_a_changed_scratch_input_before_recording() {
             root,
             number: parent.number,
             hash: parent.hash(),
-            aux: Default::default(),
             errors: Default::default(),
-            metadata: Default::default(),
             _store: Arc::clone(&store),
         };
         let scratch = seeding.accept(&execution).unwrap();
@@ -1332,7 +1360,7 @@ fn execution_refuses_a_changed_scratch_input_before_recording() {
         assert_eq!(changes.main_storage_changes, [(b"output".to_vec(), Some(expected))]);
         let prepared = scope.finish(state.root(), &changes, StateVersion::V1).unwrap();
         drop(state);
-        let result = run.apply(&header.hash(), changes, prepared, Vec::new(), StateVersion::V1);
+        let result = run.apply(&header.hash(), changes, prepared, StateVersion::V1);
         if damaged {
             let error = result.unwrap_err();
             assert_eq!(error.kind(), crate::ErrorKind::Source);
@@ -1564,7 +1592,7 @@ fn refuse_future_checkpoint(recovery_required: bool) {
     let foreign = foreign.join("state.redb");
     let db = redb::Database::create(&foreign).unwrap();
     let write = db.begin_write().unwrap();
-    let _ = write.open_table(METADATA).unwrap().insert((), [2, 0, 0, 0, 255].as_slice()).unwrap();
+    let _ = write.open_table(METADATA).unwrap().insert((), [3, 0, 0, 0, 255].as_slice()).unwrap();
     write.commit().unwrap();
     drop(db);
     if recovery_required {
@@ -1579,7 +1607,7 @@ fn refuse_future_checkpoint(recovery_required: bool) {
 
     let files = [&previous, &foreign, &spill, &disposable];
     let before = files.map(|path| fs::read(path).unwrap());
-    let expected = "execution checkpoint version 2 is newer than version 1, the only one this binary opens; \
+    let expected = "execution checkpoint version 3 is newer than version 2, the newest this binary opens; \
          keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it";
     let roots = if recovery_required {
         crate::store::Roots::Verified
@@ -1618,13 +1646,7 @@ fn recovery_required_future_checkpoint_leaves_all_accepted_and_disposable_state_
 }
 
 #[test]
-fn checkpoint_preserves_the_complete_version_one_metadata_encoding() {
-    let (_directory, _store, backend) = crate::execution::tests::starting();
-    let mut state = backend.blockchain.execution.write();
-    state.number = 43;
-    state.hash = sp_core::H256::repeat_byte(0x44);
-    state.root = sp_core::H256::repeat_byte(0x55);
-    state.metadata = (Some(vec![0x66, 0x77]), None);
+fn checkpoint_preserves_the_complete_metadata_encoding() {
     let start = shukuzo_core::block::Header {
         parent_hash: sp_core::H256::repeat_byte(0x11),
         number: 42,
@@ -1633,7 +1655,7 @@ fn checkpoint_preserves_the_complete_version_one_metadata_encoding() {
         digest: Default::default(),
     };
     let bytes = [
-        &[1, 0, 0, 0][..],
+        &[2, 0, 0, 0][..],
         &[0x11; 32],
         &[168],
         &[0x22; 32],
@@ -1641,34 +1663,13 @@ fn checkpoint_preserves_the_complete_version_one_metadata_encoding() {
         &[0, 43, 0, 0, 0],
         &[0x44; 32],
         &[0x55; 32],
-        &[1, 8, 0x66, 0x77, 0],
     ]
     .concat();
-    assert_eq!(crate::execution::scratch::recorded_bytes(&start, &state), bytes);
-}
-
-#[test]
-fn checkpoint_refuses_foreign_consensus_aux_before_restore() {
-    let (_directory, store, backend) = crate::execution::tests::starting();
-    let seed = backend.blockchain.execution.read();
-    let (scratch, _) = Scratch::seed(&store, &seed, 1 << 20).unwrap();
-    let database = scratch.directory().join("state.redb");
-    let write = scratch.db.begin_write().unwrap();
-    {
-        let mut aux = write.open_table(crate::execution::scratch::AUX).unwrap();
-        let _ =
-            aux.insert(b"babe_epoch_changes_version".as_slice(), [4, 0, 0, 0].as_slice()).unwrap();
-        let _ = aux.insert(b"babe_epoch_changes".as_slice(), b"future".as_slice()).unwrap();
-    }
-    crate::sync::commit(write, &scratch.writes).unwrap();
-    drop(seed);
-    drop((scratch, backend));
-    let before = fs::read(&database).unwrap();
-    let error = crate::execution::Backend::stored(&store, 1 << 20).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "BABE aux record version 4 is newer than version 3, the only one this binary opens; \
-         keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
+    let recorded = crate::execution::scratch::recorded_bytes(
+        &start,
+        43,
+        &sp_core::H256::repeat_byte(0x44),
+        &sp_core::H256::repeat_byte(0x55),
     );
-    assert_eq!(fs::read(&database).unwrap(), before);
+    assert_eq!(recorded, bytes);
 }
