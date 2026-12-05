@@ -863,7 +863,7 @@ pub(crate) fn open_with(
     access: crate::store::FileAccess,
 ) -> Result<Pin<'static>, StoreError> {
     let published = store.core().published.load_full();
-    let catalogue = published.file_catalogue(access)?;
+    let catalogue = published.file_catalogue(access);
     let row = catalogue.row(&(kind.clone(), from))?;
     Ok(row.held(&store.chain().genesis().hash(), kind).owned())
 }

@@ -270,7 +270,7 @@ fn measure_storage(rows: &StorageCollection, measured: &mut Measured) -> Result<
 
 /// Accumulates format-3 SCALE size and flat sizes for `merkle`.
 fn measure_merkle(
-    merkle: &crate::unfinalized::MerkleDelta,
+    merkle: &[crate::unfinalized::MerkleRow],
     measured: &mut Measured,
 ) -> Result<(), StoreError> {
     add_scale(&mut measured.scale, compact_size(merkle.len())?)?;
@@ -305,7 +305,7 @@ fn measure_merkle(
 fn measure(
     main: &StorageCollection,
     children: &ChildStorageCollection,
-    merkle: &crate::unfinalized::MerkleDelta,
+    merkle: &[crate::unfinalized::MerkleRow],
 ) -> Result<Measured, StoreError> {
     let mut measured = Measured { scale: 5, items: 0, keys: 0, values: 0 };
     measure_storage(main, &mut measured)?;
@@ -763,9 +763,10 @@ impl Changes {
         version: StateVersion,
         main: StorageCollection,
         children: ChildStorageCollection,
-        merkle: crate::unfinalized::MerkleDelta,
+        merkle: impl AsRef<[crate::unfinalized::MerkleRow]>,
     ) -> Result<Self, StoreError> {
-        let measured = measure(&main, &children, &merkle)?;
+        let merkle = merkle.as_ref();
+        let measured = measure(&main, &children, merkle)?;
         let mut builder = Builder::exact(&measured);
         for (key, value) in main {
             builder.push_storage(&key, value.as_deref());
@@ -779,8 +780,8 @@ impl Changes {
             pending_children.push((child, first));
         }
         let merkle_start = narrow(builder.ends.len());
-        for (index, (key, value)) in merkle.into_iter().enumerate() {
-            builder.push_merkle(index, &key, value.as_ref());
+        for (index, (key, value)) in merkle.iter().enumerate() {
+            builder.push_merkle(index, key, value.as_ref());
         }
         let mut child_index = Vec::with_capacity(pending_children.len());
         for (child, first) in pending_children {

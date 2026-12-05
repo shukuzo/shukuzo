@@ -370,7 +370,7 @@ pub(crate) fn snapshot_from<B: sp_state_machine::Backend<sp_runtime::traits::Bla
         let lease = store.core().lease(point);
         let published = store.core().published.load_full();
         if state.is_none() {
-            let catalogue = published.file_catalogue(crate::store::FileAccess::Physical)?;
+            let catalogue = published.file_catalogue(crate::store::FileAccess::Physical);
             for entry in &required {
                 availability::held(store, &published.published, &(point..=point), entry)?;
                 availability::prerequisite(store, &published, &catalogue, &(point..=point), entry)?;

@@ -15,7 +15,6 @@ use shukuzo_test_support::history;
 use shukuzo_test_utils::bench::bench;
 use sp_blockchain::HeaderBackend as _;
 use sp_runtime::traits::BlakeTwo256;
-use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{Backend as _, InMemoryBackend, StorageChanges, StorageCollection};
 use sp_storage::{ChildInfo, StateVersion};
 use std::sync::Arc;
@@ -358,8 +357,7 @@ fn prepare(
     let (root, transaction) = root(&state, changes);
     assert_eq!(root, header.state_root);
     let changes = storage(changes.clone(), root, transaction);
-    let prepared =
-        scope.finish(state.as_trie_backend().root(), &changes, StateVersion::V1).unwrap();
+    let prepared = scope.finish().unwrap();
     (changes, prepared)
 }
 

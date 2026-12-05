@@ -72,6 +72,9 @@ pub(crate) fn main(
     }
 }
 
+/// The refusal of a group selection that is not text.
+const NOT_TEXT: &str = "argument 1 is not valid UTF-8";
+
 fn run(
     program: &Path,
     arguments: &[OsString],
@@ -82,7 +85,8 @@ fn run(
     let selection = match arguments {
         [] => "",
         [selection] => {
-            selection.to_str().ok_or_else(|| io::Error::other("argument 1 is not valid UTF-8"))?
+            let Some(text) = selection.to_str() else { return Err(io::Error::other(NOT_TEXT)) };
+            text
         }
         _ => return Err(io::Error::other("expected at most one group substring")),
     };

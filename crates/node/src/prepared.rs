@@ -9,7 +9,6 @@ use shukuzo_store::{Store, prepare};
 use sp_api::{ApiExt as _, CallApiAt, CallApiAtParams, ConstructRuntimeApi, Core as _};
 use sp_consensus::BlockStatus;
 use sp_core::{H256, traits::CallContext};
-use sp_state_machine::backend::AsTrieBackend as _;
 use std::sync::Arc;
 
 type Executor =
@@ -155,9 +154,7 @@ pub(crate) fn execute<C: CallApiAt<Block> + Sync + 'static>(
     api.execute_block(parent, block).map_err(Box::new)?;
     let state = call.state_at(parent).map_err(Box::new)?;
     let changes = api.into_storage_changes(&state, parent).map_err(PrepareError::ReadChanges)?;
-    let result = scope
-        .finish(state.as_trie_backend().root(), &changes, version)
-        .map_err(PrepareError::Finish)?;
+    let result = scope.finish().map_err(PrepareError::Finish)?;
     Ok((changes, version, result))
 }
 /// Refuses a reception that completed another block than `hash`.
@@ -169,17 +166,6 @@ fn check_received(
         return Err(sp_consensus::Error::ClientImport(format!(
             "the received state of {:?} cannot import block {hash:?}",
             completed.header().hash()
-        )));
-    }
-    Ok(())
-}
-
-/// Refuses a block whose executed state root is not the one its header declares.
-fn check_state_root(executed: &H256, declared: &H256) -> Result<(), sp_consensus::Error> {
-    if executed != declared {
-        return Err(sp_consensus::Error::ClientImport(format!(
-            "{}",
-            sp_blockchain::Error::InvalidStateRoot
         )));
     }
     Ok(())
@@ -278,7 +264,6 @@ impl BlockImport<Block> for Import {
             self.context.backend.scope(),
         )
         .map_err(|failure| sp_consensus::Error::ClientImport(format!("{}", api_error(failure))))?;
-        check_state_root(&changes.transaction_storage_root, &block.header.state_root)?;
         let _published_guard = publish(&self.context.backend, &mut block, &hash, result)?;
         block.state_action =
             StateAction::ApplyChanges(sc_consensus::StorageChanges::Changes(changes));

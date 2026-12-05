@@ -97,7 +97,7 @@ pub fn interval(
     let published = capture(store, &blocks, &entries)?;
     let metadata = published.metadata()?;
     let first = crate::import::index::first_point(metadata)?;
-    let catalogue = published.file_catalogue(crate::store::FileAccess::Public)?;
+    let catalogue = published.file_catalogue(crate::store::FileAccess::Public);
     let mut gathered = Gathered {
         files: BTreeMap::new(),
         from: *blocks.start(),
@@ -114,7 +114,7 @@ pub fn interval(
             &entry
         };
         availability::prerequisite(store, &published, &catalogue, &span, file_entry)?;
-        let selected = chosen(&catalogue, &published.published, file_entry, &span)?;
+        let selected = chosen(&catalogue, &published.published, file_entry, &span);
         follow(store, &published, &entry, selected, first, &mut gathered)?;
     }
     let Gathered { files, from, to, pending: _ } = gathered;
@@ -174,7 +174,7 @@ fn chosen(
     published: &crate::store::Published,
     entry: &Entry,
     span: &RangeInclusive<u32>,
-) -> Result<Vec<(file::Storage, Record)>, StoreError> {
+) -> Vec<(file::Storage, Record)> {
     let body = matches!(entry, Entry::Extrinsics);
     let mut selected = Vec::new();
     let mut start = *span.start();
@@ -183,7 +183,7 @@ fn chosen(
         let kind = Kind::Storage(snapshot.clone());
         for (key, row) in catalogue.candidates().range((kind.clone(), start)..=(kind, *span.end()))
         {
-            if catalogue.permits(key, row)? {
+            if catalogue.permits(key, row) {
                 selected.push((snapshot.clone(), row.record().clone()));
             }
         }
@@ -202,7 +202,7 @@ fn chosen(
     for (key, row) in catalogue.candidates().range((kind.clone(), 0)..=(kind, *span.end())) {
         let end = *row.record().range.blocks().end();
         let covers = end > start || body && end == start;
-        if covers && catalogue.permits(key, row)? {
+        if covers && catalogue.permits(key, row) {
             selected.push((delta.clone(), row.record().clone()));
         }
     }
@@ -217,7 +217,7 @@ fn chosen(
                 || !ranges.iter().any(|covered| covered.contains(range.blocks().start()))
         });
     }
-    Ok(selected)
+    selected
 }
 
 /// What an interval proof gathers while it follows its entries' dependencies.

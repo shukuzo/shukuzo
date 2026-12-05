@@ -68,7 +68,7 @@ fn read(
     super::nonempty(&blocks)?;
     let mut charge = crate::import::charge(None, 0)?;
     let (firsts, _) = super::selection::files(
-        &published.file_catalogue(crate::store::FileAccess::Physical)?,
+        &published.file_catalogue(crate::store::FileAccess::Physical),
         None,
         *blocks.start(),
         *blocks.end(),

@@ -184,7 +184,10 @@ async fn altered_parent_state_is_refused_by_sdk_root_check() {
         drop(state);
         write.commit().unwrap();
     };
-    let root_error = sp_blockchain::Error::InvalidStateRoot.to_string();
+    // reason: as in a stock node, GRANDPA's import wraps the client's refusal of the root.
+    let root_error =
+        sp_consensus::Error::ClientImport(sp_blockchain::Error::InvalidStateRoot.to_string())
+            .to_string();
     replace(b"evil");
     let (_, mut partial) = open(directory.path(), &document, &["--sync=full"]);
     assert_eq!(

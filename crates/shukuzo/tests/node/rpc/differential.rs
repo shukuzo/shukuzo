@@ -233,6 +233,14 @@ fn remaining(deadline: Instant) -> Duration {
         .expect("raw RPC exchange exceeded its deadline")
 }
 
+/// Takes the result of bounding a socket's next wait. macOS refuses a socket option with
+/// `EINVAL` once both directions of the connection are shut, where a read or write no longer waits.
+fn bound(set: std::io::Result<()>) {
+    if let Err(error) = set {
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+    }
+}
+
 /// What the server at `address` writes when `pieces` are written in turn, `pause` apart, read
 /// until `done` holds of what arrived or the server closes.
 fn exchange(
@@ -248,7 +256,7 @@ fn exchange(
             let (_gate, wait) = std::sync::mpsc::channel::<()>();
             assert_eq!(wait.recv_timeout(pause), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
         }
-        stream.set_write_timeout(Some(remaining(deadline))).unwrap();
+        bound(stream.set_write_timeout(Some(remaining(deadline))));
         // reason: a server that refuses early may close before the client wrote everything.
         if stream.write_all(&hosted(piece, &address)).is_err() {
             break;
@@ -261,7 +269,7 @@ fn exchange(
         if done(&answer) {
             return answer;
         }
-        stream.set_read_timeout(Some(remaining(deadline))).unwrap();
+        bound(stream.set_read_timeout(Some(remaining(deadline))));
         match stream.read(&mut chunk) {
             Ok(0) => return parse(&received, Connection::Closed),
             Ok(read) => received.extend_from_slice(&chunk[..read]),
@@ -794,14 +802,14 @@ fn session(address: SocketAddr, steps: &[Step]) -> Answer {
 fn session_until(address: SocketAddr, steps: &[Step], deadline: Instant) -> Answer {
     let mut stream = connect(address);
     let write = |stream: &mut TcpStream, bytes: &[u8]| {
-        stream.set_write_timeout(Some(remaining(deadline))).unwrap();
+        bound(stream.set_write_timeout(Some(remaining(deadline))));
         stream.write_all(bytes).unwrap();
     };
     write(&mut stream, &hosted(UPGRADE.as_bytes(), &address));
     let mut received = Vec::new();
     let mut chunk = [0_u8; 1 << 14];
     let mut read = |stream: &mut TcpStream, received: &mut Vec<u8>| {
-        stream.set_read_timeout(Some(remaining(deadline))).unwrap();
+        bound(stream.set_read_timeout(Some(remaining(deadline))));
         match stream.read(&mut chunk) {
             Ok(0) => false,
             Ok(read) => {

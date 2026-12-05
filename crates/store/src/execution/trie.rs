@@ -186,42 +186,6 @@ impl<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError>>
     }
 }
 
-/// A standalone suffix root at full entry depth, ready for `MerkleValues::apply`.
-pub(crate) fn element(
-    nodes: &dyn HashDBRef<BlakeTwo256, Vec<u8>>,
-    root: &H256,
-    entry: &Key<Box<[u8]>>,
-) -> Result<Option<StorageBytes<Vec<u8>>>, StoreError> {
-    let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(nodes, root).build();
-    let mut iter = TrieDBNodeIterator::new(&trie).map_err(merkle::MerkleError::from)?;
-    iter.prefix(entry.bytes()).map_err(merkle::MerkleError::from)?;
-    let Some((mut path, _, node)) = iter.next().transpose().map_err(merkle::MerkleError::from)?
-    else {
-        return Ok(None);
-    };
-    if matches!(entry, Key::Short(_)) {
-        let value = match node.node() {
-            Node::Leaf(partial, value) | Node::NibbledBranch(partial, _, Some(value)) => {
-                path.append_partial(partial.right());
-                if path.as_prefix() != (entry.bytes(), None) {
-                    return Ok(None);
-                }
-                value
-            }
-            Node::Empty
-            | Node::Extension(..)
-            | Node::Branch(..)
-            | Node::NibbledBranch(_, _, None) => return Ok(None),
-        };
-        Ok(Some(reference(&value)))
-    } else {
-        let Some(trim) = (entry.bytes().len() * 2).checked_sub(path.len()) else {
-            return Err(StoreError::MalformedTrie);
-        };
-        Ok(Some(StorageBytes::inline(merkle::reposition(node.data(), trim)?)))
-    }
-}
-
 /// A trie's merkle values and number of rows under each entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Inventory {

@@ -1785,7 +1785,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         #[cfg(target_os = "macos")]
         {
             use std::os::unix::process::CommandExt as _;
-            command.process_group(0);
+            let _ = command.process_group(0);
         }
         if pass == "blocked" {
             fs::write(base.join("blocked"), b"a file cannot be a cache directory").unwrap();

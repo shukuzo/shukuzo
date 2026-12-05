@@ -149,28 +149,21 @@ fn execution_does_not_evict_head_metadata() {
 /// The spill records the same transition as head import, including absent and unchanged children.
 #[test]
 fn historical_execution_spills_only_state_transitions() {
-    spills_only_state_transitions(false, false);
+    spills_only_state_transitions(false);
 }
 
 /// Recording consumes the update's old Values, without another parent-key read.
 #[test]
 fn execution_spill_uses_captured_old_values() {
-    spills_only_state_transitions(true, false);
+    spills_only_state_transitions(true);
 }
 
-/// A transaction for the genuine block cannot authenticate an altered logical delta.
-#[test]
-fn execution_refuses_changed_input_with_valid_transaction() {
-    spills_only_state_transitions(false, true);
-}
-
-fn spills_only_state_transitions(check_reads: bool, alter_input: bool) {
+fn spills_only_state_transitions(check_reads: bool) {
     let (_directory, store, execution) = starting();
     let mut run = crate::execution::Run::new(Arc::clone(&execution), 1 << 20).unwrap();
     let mut parent = store.chain().genesis().clone();
     for (value, earlier) in [(7u8, 17u8), (7, 18), (8, 18)] {
-        let mut main =
-            vec![(b"missing".to_vec(), None), (b"value".to_vec(), Some(vec![value; 64]))];
+        let main = vec![(b"missing".to_vec(), None), (b"value".to_vec(), Some(vec![value; 64]))];
         let children = vec![
             (b"empty".to_vec(), vec![(b"missing".to_vec(), None)]),
             (
@@ -190,56 +183,19 @@ fn spills_only_state_transitions(check_reads: bool, alter_input: bool) {
             }),
             StateVersion::V1,
         );
-        let prepared = scope
-            .finish(
-                state.root(),
-                &sp_state_machine::StorageChanges {
-                    main_storage_changes: main.clone(),
-                    child_storage_changes: children.clone(),
-                    transaction: transaction.clone(),
-                    transaction_storage_root: root,
-                    offchain_storage_changes: Default::default(),
-                    transaction_index_changes: Vec::new(),
-                },
-                StateVersion::V1,
-            )
-            .unwrap();
+        let prepared = scope.finish().unwrap();
         drop(state);
         let header = history::child(&parent, root);
         let mut operation = store.begin_operation().unwrap();
         store.begin_state_operation(&mut operation, parent.hash()).unwrap();
-        operation.update_db_storage(transaction.clone()).unwrap();
-        operation.update_storage(main.clone(), children.clone()).unwrap();
+        operation.update_db_storage(transaction).unwrap();
+        operation.update_storage(main, children).unwrap();
         operation
             .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
             .unwrap();
         store.commit_operation(operation).unwrap();
-        if alter_input {
-            main[1].1 = Some(vec![99; 64]);
-        }
         crate::execution::trie::tests::OLD_VALUE_READS.with(|reads| reads.set(0));
-        let applied = run.apply(
-            &header.hash(),
-            sp_state_machine::StorageChanges {
-                main_storage_changes: main,
-                child_storage_changes: children,
-                offchain_storage_changes: Default::default(),
-                transaction,
-                transaction_storage_root: root,
-                transaction_index_changes: Vec::new(),
-            },
-            prepared,
-            StateVersion::V1,
-        );
-        if alter_input {
-            assert!(
-                applied.is_err(),
-                "a valid transaction does not authenticate changed logical input"
-            );
-            assert_eq!(run.number(), parent.number);
-            assert!(run.records.is_empty());
-            return;
-        }
+        let applied = run.apply(&header.hash(), prepared, StateVersion::V1);
         applied.unwrap();
         if check_reads {
             assert_eq!(crate::execution::trie::tests::OLD_VALUE_READS.with(|reads| reads.get()), 0);
@@ -581,21 +537,23 @@ fn historical_execution_never_moves_the_head() {
             .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
             .unwrap();
         store.commit_operation(operation).unwrap();
-        assert!(
+        let other = vec![(b"value".to_vec(), Some(vec![step.wrapping_add(100); 64]))];
+        assert!(matches!(
             run.apply_raw(
                 header.hash(),
                 sp_state_machine::StorageChanges {
-                    main_storage_changes: main.clone(),
+                    main_storage_changes: other,
                     child_storage_changes: Vec::new(),
                     offchain_storage_changes: Default::default(),
                     transaction: transaction.clone(),
-                    transaction_storage_root: sp_core::H256::repeat_byte(255),
+                    transaction_storage_root: root,
                     transaction_index_changes: Vec::new(),
                 },
                 StateVersion::V1,
-            )
-            .is_err()
-        );
+            ),
+            Err(crate::StoreError::CallClient(ref source))
+                if matches!(**source, sp_blockchain::Error::InvalidStateRoot)
+        ));
         assert_eq!(run.number(), parent.number, "a bad root cannot advance its execution");
         assert!(run.records.is_empty(), "a bad root cannot spill a block");
         run.apply_raw(
@@ -2362,20 +2320,20 @@ fn preparation_backend_refuses_store_mutations() {
 }
 
 #[test]
-fn preparation_scope_drops_results_on_refusal_and_unwind() {
+fn preparation_scope_drops_results_on_finish_and_unwind() {
     enum End {
         Drop,
-        Refused,
+        Finished,
         Unwind,
     }
     let (_directory, store, _execution) = starting();
     let backend = crate::prepare::Backend::new(Arc::clone(&store));
     let _lock = backend.lock();
-    for ending in [End::Drop, End::Refused, End::Unwind] {
+    for ending in [End::Drop, End::Finished, End::Unwind] {
         let scope = backend.scope();
         let state =
             backend.state_at(store.chain().genesis_hash(), TrieCacheContext::Untrusted).unwrap();
-        let (root, transaction) = state.full_storage_root(
+        let _ = state.full_storage_root(
             [(b"key".as_slice(), Some(b"value".as_slice()))].into_iter(),
             core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
             StateVersion::V1,
@@ -2384,20 +2342,7 @@ fn preparation_scope_drops_results_on_refusal_and_unwind() {
         assert_eq!(store.active_preparations(), 1);
         match ending {
             End::Drop => drop(scope),
-            End::Refused => {
-                let changes = sp_state_machine::StorageChanges {
-                    main_storage_changes: vec![(b"key".to_vec(), Some(b"different".to_vec()))],
-                    child_storage_changes: Vec::new(),
-                    offchain_storage_changes: Default::default(),
-                    transaction,
-                    transaction_storage_root: root,
-                    transaction_index_changes: Vec::new(),
-                };
-                assert!(matches!(
-                    scope.finish(state.root(), &changes, StateVersion::V1),
-                    Err(error) if error.kind() == crate::ErrorKind::Source
-                ));
-            }
+            End::Finished => drop(scope.finish().unwrap()),
             End::Unwind => {
                 assert!(
                     std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || {
@@ -2423,20 +2368,12 @@ fn unclaimed_prepared_result_drops_before_import_unlocks() {
     let scope = backend.scope();
     let state =
         backend.state_at(store.chain().genesis_hash(), TrieCacheContext::Untrusted).unwrap();
-    let (root, transaction) = state.full_storage_root(
+    let _ = state.full_storage_root(
         [(b"key".as_slice(), Some(b"value".as_slice()))].into_iter(),
         core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
         StateVersion::V1,
     );
-    let changes = sp_state_machine::StorageChanges {
-        main_storage_changes: vec![(b"key".to_vec(), Some(b"value".to_vec()))],
-        child_storage_changes: Vec::new(),
-        transaction,
-        transaction_storage_root: root,
-        offchain_storage_changes: Default::default(),
-        transaction_index_changes: Vec::new(),
-    };
-    let prepared = scope.finish(state.root(), &changes, StateVersion::V1).unwrap();
+    let prepared = scope.finish().unwrap();
     assert_eq!(store.active_preparations(), 0);
     let publication = backend.publish(&sp_core::H256::repeat_byte(9), prepared);
     assert_eq!(store.root_results_held(), 1);
@@ -2654,7 +2591,7 @@ fn executed_below_the_warp_target(records: &[usize]) {
     let code = shukuzo_core::merkle::Entry::Main(
         shukuzo_core::merkle::Entry::of(sp_storage::well_known_keys::CODE).into_owned(),
     );
-    let catalogue = published.file_catalogue(crate::store::FileAccess::Physical).unwrap();
+    let catalogue = published.file_catalogue(crate::store::FileAccess::Physical);
     for number in [1, 32, 39] {
         for entry in [&entry, &code] {
             crate::availability::prerequisite(

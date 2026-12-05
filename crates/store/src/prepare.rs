@@ -10,8 +10,7 @@ use sp_core::H256;
 use sp_core::offchain::storage::InMemOffchainStorage;
 use sp_runtime::Justification;
 use sp_runtime::traits::BlakeTwo256;
-use sp_state_machine::{BackendTransaction, StorageChanges};
-use sp_storage::StateVersion;
+use sp_state_machine::BackendTransaction;
 
 use crate::nodes::update::{Key, TrieUpdate};
 use crate::state::FlatStorage;
@@ -147,23 +146,13 @@ impl<'active> Scope<'active> {
         }
         Self { active, results, active_count: core.active_preparations.clone() }
     }
-    /// Takes only the result for the SDK's exact raw main and child changes.
-    pub fn finish(
-        self,
-        root: &H256,
-        changes: &StorageChanges<BlakeTwo256>,
-        version: StateVersion,
-    ) -> Result<Prepared, StoreError> {
-        let Some((saved, update)) = self.results.take() else {
+    /// Takes the result of the execution's last root request: the SDK drains its changes over
+    /// that root, recomputing it through this scope whenever a write followed the request.
+    pub fn finish(self) -> Result<Prepared, StoreError> {
+        let Some((_, update)) = self.results.take() else {
             return Err(StoreError::ChangesMismatch);
         };
-        let key = Key::new(root, version);
-        if saved != key
-            || !requested(&update, &changes.main_storage_changes, &changes.child_storage_changes)
-        {
-            return Err(StoreError::ChangesMismatch);
-        }
-        Ok(Prepared { key, update })
+        Ok(Prepared { update })
     }
 }
 impl Drop for Scope<'_> {
@@ -181,36 +170,6 @@ impl Drop for Results {
         let _ = self.take();
     }
 }
-/// Whether `update` was computed for `main` and `children`, compared in place where they are
-/// already normalized, as the SDK's overlay yields them sorted.
-fn requested(
-    update: &TrieUpdate,
-    main: &sp_state_machine::StorageCollection,
-    children: &sp_state_machine::ChildStorageCollection,
-) -> bool {
-    if sorted(main)
-        && children.is_sorted_by(|left, right| left.0 < right.0)
-        && children.iter().all(|(_, delta)| sorted(delta))
-    {
-        return update.requested(main, children);
-    }
-    let mut main = borrowed_rows(main);
-    let mut children =
-        children.iter().map(|(child, rows)| (child.as_slice(), borrowed_rows(rows))).collect();
-    crate::changes::normalize(&mut main, &mut children);
-    update.requested(&main, &children)
-}
-
-/// References to the SDK's bytes, sorted by the same normalization as the owned update.
-fn borrowed_rows(rows: &sp_state_machine::StorageCollection) -> Vec<(&[u8], Option<&[u8]>)> {
-    rows.iter().map(|(key, value)| (key.as_slice(), value.as_deref())).collect()
-}
-
-/// Whether `rows` are in the normalized form: sorted by key, each key once.
-fn sorted(rows: &sp_state_machine::StorageCollection) -> bool {
-    rows.is_sorted_by(|left, right| left.0 < right.0)
-}
-
 /// What one import's preparation hands its block's commit, bound to the block's hash.
 #[expect(
     clippy::large_enum_variant,
@@ -223,9 +182,9 @@ pub(crate) enum Handoff {
     Received(Arc<crate::execution::Completed>),
 }
 
-/// The checked SDK update and original-parent old Values, moved through execution and commit.
+/// The update an execution computed its root with, the one owner of the block's change rows,
+/// moved through execution and commit.
 pub struct Prepared {
-    key: Key,
     update: TrieUpdate,
 }
 impl fmt::Debug for Prepared {
@@ -234,17 +193,8 @@ impl fmt::Debug for Prepared {
     }
 }
 impl Prepared {
-    pub(crate) fn checked(
-        self,
-        root: &H256,
-        main: &sp_state_machine::StorageCollection,
-        children: &sp_state_machine::ChildStorageCollection,
-        version: StateVersion,
-    ) -> Result<TrieUpdate, StoreError> {
-        if self.key != Key::new(root, version) || !requested(&self.update, main, children) {
-            return Err(StoreError::ChangesMismatch);
-        }
-        Ok(self.update)
+    pub(crate) fn into_update(self) -> TrieUpdate {
+        self.update
     }
 }
 
@@ -436,8 +386,10 @@ mod tests {
         }
     }
 
+    /// A repeated request of the same normalized rows, child root rows joined into the main
+    /// rows as `extend` holds them, takes the held root; a request writing another value does not.
     #[test]
-    fn unordered_preparation_matches_the_same_rows_without_copying_values() {
+    fn a_repeated_request_takes_the_held_root() {
         let bytes = 32_769;
         let main = vec![
             (b"z".to_vec(), Some(vec![2; bytes])),
@@ -450,18 +402,23 @@ mod tests {
             (b"z".to_vec(), vec![(b"b".to_vec(), None), (b"a".to_vec(), Some(Vec::new()))]),
             (b"z".to_vec(), vec![(b"b".to_vec(), Some(vec![4; bytes]))]),
         ];
-        let (mut ordered, groups) =
-            crate::nodes::update::normalized(main.clone(), children.clone());
+        let (requested, groups) = crate::nodes::update::normalized(main, children);
+        let mut ordered = requested.clone();
         for (child, _) in &groups {
             let joined = sp_storage::ChildInfo::new_default(child).prefixed_storage_key();
             ordered.push((joined.into_inner(), Some(vec![9; 32])));
         }
         crate::unfinalized::normalize(&mut ordered, core::mem::swap);
-        let update = update_of(ordered, groups);
-        let (matched, copies) =
-            crate::tests::allocations_of(bytes, || super::requested(&update, &main, &children));
-        assert!(matched);
-        assert_eq!(copies, 0);
+        let key = Key::new(&H256::repeat_byte(1), StateVersion::V1);
+        let results =
+            Results { value: parking_lot::Mutex::new(None), held: [std::sync::Arc::default()] };
+        let _ = results.record(&key, update_of(ordered, groups.clone()));
+        let cached = results.cached(&key, &requested, &groups).map(|(root, _)| root);
+        assert_eq!(cached, Some(H256::repeat_byte(2)));
+        let mut other = groups;
+        let (_, rows) = other.iter_mut().find(|(child, _)| child.as_slice() == b"z").unwrap();
+        rows[0].1 = Some(vec![5; bytes]);
+        assert!(results.cached(&key, &requested, &other).is_none());
     }
 
     /// A held result is taken to be continued only by a request of its parent and version.

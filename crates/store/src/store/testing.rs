@@ -395,7 +395,7 @@ impl Store {
         };
         let mut charge = import::charge(None, 0)?;
         let (firsts, _) = availability::selection::files(
-            &published.file_catalogue(crate::store::FileAccess::Physical)?,
+            &published.file_catalogue(crate::store::FileAccess::Physical),
             None,
             *blocks.start(),
             *blocks.end(),

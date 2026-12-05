@@ -100,6 +100,13 @@ impl Catalogue {
         }
     }
 
+    /// Whether `row` is the identity the replay partition holds at `key`.
+    pub(crate) fn replays(&self, key: &(Kind, u32), row: &Kept) -> bool {
+        self.replay
+            .get(key)
+            .is_some_and(|replay| replay.kept().record().file.hash() == row.record().file.hash())
+    }
+
     pub(crate) fn slice_bytes(&self) -> Result<usize, crate::StoreError> {
         self.public
             .slice_bytes()?

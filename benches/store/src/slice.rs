@@ -21,7 +21,6 @@ use shukuzo_test_support::slice::Slice;
 use shukuzo_test_utils::directory::Scratch;
 use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_runtime::OpaqueExtrinsic;
-use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{Backend as _, ChildStorageCollection, StorageChanges, StorageCollection};
 use sp_storage::well_known_keys::CODE;
 use sp_storage::{ChildInfo, StateVersion};
@@ -251,7 +250,7 @@ impl Bootstrapped {
             transaction_storage_root: root,
             transaction_index_changes: Vec::new(),
         };
-        let prepared = scope.finish(state.as_trie_backend().root(), &changes, version).unwrap();
+        let prepared = scope.finish().unwrap();
         drop(state);
         let published = preparation.publish(&hash, prepared);
         {

@@ -10,7 +10,7 @@ use shukuzo_store::Store;
 use shukuzo_store::execution::{Backend, Response, Run};
 use shukuzo_test_utils::bench::bench;
 use shukuzo_test_utils::directory::Scratch;
-use sp_state_machine::{Backend as _, StorageChanges};
+use sp_state_machine::Backend as _;
 use sp_storage::StateVersion;
 use std::sync::Arc;
 
@@ -60,7 +60,7 @@ fn awaiting() -> (Scratch, Arc<Store>, Run) {
         let main = generated::written(pair[1].number)
             .map(|key| (key, Some(pair[1].number.encode())))
             .collect::<Vec<_>>();
-        let (root, transaction) =
+        let (root, _) =
             state.full_storage_root(
                 main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
                 core::iter::empty::<(
@@ -70,17 +70,9 @@ fn awaiting() -> (Scratch, Arc<Store>, Run) {
                 StateVersion::V1,
             );
         assert_eq!(root, pair[1].state_root);
-        let changes = StorageChanges {
-            main_storage_changes: main,
-            child_storage_changes: Vec::new(),
-            offchain_storage_changes: Default::default(),
-            transaction,
-            transaction_storage_root: root,
-            transaction_index_changes: Vec::new(),
-        };
-        let prepared = scope.finish(state.root(), &changes, StateVersion::V1).unwrap();
+        let prepared = scope.finish().unwrap();
         drop(state);
-        run.apply(&pair[1].hash(), changes, prepared, StateVersion::V1).unwrap();
+        run.apply(&pair[1].hash(), prepared, StateVersion::V1).unwrap();
     }
     assert_eq!((run.parent(), run.number()), (31, 62));
     (directory, store, run)

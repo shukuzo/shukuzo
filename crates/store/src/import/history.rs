@@ -250,7 +250,7 @@ fn pin(
     let mut selection = select(head, inputs, first, charge)?;
     let end = *selection.blocks.end();
     lookup_inputs(capture, &mut selection, charge, working)?;
-    let catalogue = published.file_catalogue(crate::store::FileAccess::Public)?;
+    let catalogue = published.file_catalogue(crate::store::FileAccess::Public);
     let mut file_charge = crate::import::charge(budget, 0)?;
     let (mut inventory, mut from) = selection.files(&catalogue, &mut file_charge)?;
     let indexes = if selection.all { Some(&inventory) } else { None };

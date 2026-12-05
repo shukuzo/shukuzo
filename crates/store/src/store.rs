@@ -307,7 +307,9 @@ pub(crate) enum FileAccess {
 /// The catalogue and the logical retirements in the same committed publication.
 pub(crate) struct FileCatalogue<'published> {
     rows: &'published Catalogue,
-    retired: Option<ReadOnlyTable<(Kind, u32), [u8; HASH_LEN]>>,
+    /// Whether the reader sees only the public partition; a store that never pruned retired
+    /// no row.
+    public: bool,
     floor: u32,
 }
 
@@ -318,9 +320,8 @@ impl<'published> FileCatalogue<'published> {
     }
 
     /// Whether a row's exact pin identity is visible to this reader.
-    pub(crate) fn permits(&self, key: &(Kind, u32), row: &pin::Kept) -> Result<bool, StoreError> {
-        let Some(retired) = &self.retired else { return Ok(true) };
-        Ok(retired.get(key)?.is_none_or(|marked| marked.value() != row.record().file.hash().0))
+    pub(crate) fn permits(&self, key: &(Kind, u32), row: &pin::Kept) -> bool {
+        !self.public || !self.rows.replays(key, row)
     }
 
     /// Looks up the row by its kind and first block, within this reader's publication.
@@ -334,7 +335,7 @@ impl<'published> FileCatalogue<'published> {
                 )
             );
             let reaches = body || *row.record().range.blocks().end() >= self.floor;
-            if reaches && self.permits(key, row)? {
+            if reaches && self.permits(key, row) {
                 return Ok(row);
             }
         }
@@ -346,7 +347,7 @@ impl<'published> FileCatalogue<'published> {
         &self,
         bounds: R,
     ) -> Option<(&(Kind, u32), &pin::Kept)> {
-        if self.retired.is_some() {
+        if self.public {
             self.rows.first_public(bounds)
         } else {
             self.rows.nearest(&bounds, import::Direction::Forward)
@@ -360,7 +361,7 @@ impl<'published> FileCatalogue<'published> {
     ) -> Option<import::history::point::Catalogued<'published>> {
         let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
         let keys = (kind.clone(), 0)..=(kind, point);
-        let latest = if self.retired.is_some() {
+        let latest = if self.public {
             self.rows.last_public(keys)
         } else {
             self.rows.nearest(&keys, import::Direction::Reverse)
@@ -638,12 +639,7 @@ impl Committed {
         publications: &Arc<AtomicU64>,
     ) -> Result<Self, StoreError> {
         let code = match published.finalized {
-            Some((number, _)) => match read.open_table(code::history::IDENTITIES) {
-                Ok(identities) => head_code(&identities, number)?,
-                // reason: opening can precede reconstruction of authenticated code history.
-                Err(redb::TableError::TableDoesNotExist(_)) => HeadCode::Unrecorded,
-                Err(error) => return Err(StoreError::from(error)),
-            },
+            Some((number, _)) => head_code(&read.open_table(code::history::IDENTITIES)?, number)?,
             None => HeadCode::Unrecorded,
         };
         let sources = undrained(&published);
@@ -688,22 +684,12 @@ impl Committed {
     }
 
     /// Opens the file catalogue for a reader of this publication.
-    pub(crate) fn file_catalogue(
-        &self,
-        access: FileAccess,
-    ) -> Result<FileCatalogue<'_>, StoreError> {
-        let retired = match access {
-            FileAccess::Public if self.published.first_kept != 0 => {
-                let table = self.read.open_table(REPLAY_FILES)?;
-                if table.is_empty()? { None } else { Some(table) }
-            }
-            FileAccess::Public | FileAccess::Physical => None,
-        };
+    pub(crate) fn file_catalogue(&self, access: FileAccess) -> FileCatalogue<'_> {
         let floor = match access {
             FileAccess::Public => self.published.first_kept,
             FileAccess::Physical => 0,
         };
-        Ok(FileCatalogue { rows: &self.published.catalogue, retired, floor })
+        FileCatalogue { rows: &self.published.catalogue, public: floor != 0, floor }
     }
 
     /// Scope a history statement to the rows and native file identities its inputs can name.
@@ -1137,12 +1123,6 @@ fn head_code(
 /// its commit.
 fn written_code(write: &WriteTransaction, published: &Published) -> Result<HeadCode, StoreError> {
     let Some((number, _)) = published.finalized else { return Ok(HeadCode::Unrecorded) };
-    // reason: opening can precede reconstruction of authenticated code history, and a write
-    // that opens an absent table creates it.
-    let name = code::history::IDENTITIES.name();
-    if !write.list_tables()?.any(|table| table.name() == name) {
-        return Ok(HeadCode::Unrecorded);
-    }
     head_code(&write.open_table(code::history::IDENTITIES)?, number)
 }
 

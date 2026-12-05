@@ -668,7 +668,7 @@ pub(crate) fn prerequisite(
                     .unvalidated
                     .as_ref()
                     .is_none_or(|hidden| !hidden.contains(from))
-                    && catalogue.permits(key, row)?
+                    && catalogue.permits(key, row)
                 {
                     let _ = snapshots.insert(*from);
                 }
@@ -678,7 +678,7 @@ pub(crate) fn prerequisite(
                 .filter_map(|range| range.into_iter().find(|block| !snapshots.contains(block)))
                 .min()
         }
-        Entry::Extrinsics | Entry::Index(_) => filed(catalogue, entry, blocks)?,
+        Entry::Extrinsics | Entry::Index(_) => filed(catalogue, entry, blocks),
     };
     refuse(refused)
 }
@@ -699,7 +699,7 @@ pub(crate) fn merkle(
             Some(MerkleSource::File(row)) => {
                 let kind = Kind::Chain(file::Chain::Merkle);
                 let from = *row.record().range.blocks().start();
-                catalogue.permits(&(kind, from), row)?
+                catalogue.permits(&(kind, from), row)
             }
             None => false,
         };
@@ -725,19 +725,19 @@ fn filed(
     catalogue: &crate::store::FileCatalogue<'_>,
     entry: &Entry,
     blocks: &RangeInclusive<u32>,
-) -> Result<Option<u32>, StoreError> {
+) -> Option<u32> {
     let end = *blocks.end();
     let snapshot = Kind::Storage(file::Storage::Snapshot(entry.clone()));
     let mut snapshots = BTreeSet::new();
     for (key, row) in catalogue.candidates().range((snapshot.clone(), 0)..=(snapshot, end)) {
-        if catalogue.permits(key, row)? {
+        if catalogue.permits(key, row) {
             let _ = snapshots.insert(*row.record().range.blocks().start());
         }
     }
     let delta = Kind::Storage(file::Storage::Changes(entry.clone()));
     let mut changes = Vec::new();
     for (key, row) in catalogue.candidates().range((delta.clone(), 0)..=(delta, end)) {
-        if catalogue.permits(key, row)? {
+        if catalogue.permits(key, row) {
             changes.push(row.record().range.blocks());
         }
     }
@@ -762,10 +762,10 @@ fn filed(
             && through.is_none_or(|through| through >= *blocks.start())
             && from <= *blocks.end()
         {
-            return Ok(Some(from.max(*blocks.start())));
+            return Some(from.max(*blocks.start()));
         }
     }
-    Ok(None)
+    None
 }
 
 fn filed_ranges_from(

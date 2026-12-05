@@ -519,10 +519,10 @@ fn a_deletion_after_an_older_snapshot_stays_private_for_replay() {
     assert_eq!(store.pin(&changes, 30).unwrap().file(), file);
     assert_eq!(crate::prune::tests::retirements(&store).get(&key), Some(&file.hash().0));
     let published = store.core().published.load_full();
-    let public = published.file_catalogue(crate::store::FileAccess::Public).unwrap();
+    let public = published.file_catalogue(crate::store::FileAccess::Public);
     let row = public.candidates().get(&key).unwrap();
     assert_eq!(row.record().file, file);
-    assert!(!public.permits(&key, row).unwrap());
+    assert!(!public.permits(&key, row));
     drop(published);
     assert!(matches!(
         store.changes(&changes, 30),

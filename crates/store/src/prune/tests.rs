@@ -1168,12 +1168,12 @@ fn code_pruning_uses_the_kept_blocks_and_their_parent() {
     assert!(has(&store, &code, 8193));
     assert!(!has(&store, &code, 4000));
     let published = store.core().published.load_full();
-    let raw = published.file_catalogue(crate::store::FileAccess::Physical).unwrap();
-    let public = published.file_catalogue(crate::store::FileAccess::Public).unwrap();
+    let raw = published.file_catalogue(crate::store::FileAccess::Physical);
+    let public = published.file_catalogue(crate::store::FileAccess::Public);
     // The preceding declaration needs the last code anchor before the execution parent.
     let key = (code, 8096);
     let anchor = raw.row(&key).unwrap();
-    assert!(!public.permits(&key, anchor).unwrap());
+    assert!(!public.permits(&key, anchor));
 }
 
 /// A catalogue change retries selection; repeated changes cannot own closing indefinitely, and
@@ -2249,14 +2249,7 @@ fn startup_leaves_a_content_named_fifo() {
     let directory = tempfile::tempdir().unwrap();
     drop(open(directory.path(), None));
     let fifo = directory.path().join("d".repeat(64));
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &fifo,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        0,
-    )
-    .unwrap();
+    shukuzo_test_utils::directory::fifo(&fifo);
     let store = open(directory.path(), None);
     assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
     drop(store);

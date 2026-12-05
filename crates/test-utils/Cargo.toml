@@ -17,7 +17,13 @@ test = false
 doctest = false
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-nix.workspace = true
+nix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# reason: a test process runs the SDK oracle's Wasmtime 8 beside the executor's Wasmtime 50, and on
+# macOS each claims the thread's Mach exception port, so a trap of the engine that lost the port
+# ends the process; on POSIX signals the oracle's trap passes the executor's port to its handler.
+wasmtime-runtime = { workspace = true, features = ["posix-signals-on-macos"] }
 
 [lints]
 workspace = true

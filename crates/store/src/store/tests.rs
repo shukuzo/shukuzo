@@ -4624,14 +4624,7 @@ fn admission_refuses_a_linked_nodes_directory() {
 fn admission_refuses_a_fifo_root_without_waiting_for_a_writer() {
     let directory = shukuzo_test_utils::directory::scratch();
     let root = directory.path().join("store");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &root,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        0,
-    )
-    .unwrap();
+    shukuzo_test_utils::directory::fifo(&root);
     // reason: the receiver outlives the scope's join, so an admission released after the
     // timeout still delivers its result.
     let (sent, received) = std::sync::mpsc::sync_channel(1);
@@ -5190,7 +5183,12 @@ fn admission_refuses_a_required_node_socket_by_its_type() {
     let node = crate::nodes::file::path(directory.path(), headers[0].number);
     drop(store);
     fs::remove_file(&node).unwrap();
-    let _socket = std::os::unix::net::UnixListener::bind(&node).unwrap();
+    // reason: a socket's address holds at most 104 bytes of path on macOS, which a node file's path
+    // under the temporary directory exceeds; the socket is bound at a short path and linked in.
+    let short = tempfile::Builder::new().prefix("s").tempdir().unwrap();
+    let bound = short.path().join("s");
+    let _socket = std::os::unix::net::UnixListener::bind(&bound).unwrap();
+    fs::hard_link(&bound, &node).unwrap();
     let refused = Store::admit_directory(directory.path(), 64 << 20).map(drop);
     assert!(
         matches!(&refused, Err(StoreError::MistypedEntry { name }) if Path::new(name) == node),

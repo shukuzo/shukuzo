@@ -10128,6 +10128,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "tempfile",
  "tokio",
+ "wasmtime-runtime",
  "zstd 0.13.4",
 ]
 

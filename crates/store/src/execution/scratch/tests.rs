@@ -968,16 +968,8 @@ fn execution_accounts_for_entries_without_copying_changed_keys() {
         for (index, block) in blocks.into_iter().enumerate() {
             let scope = backend.scope();
             let state = backend.state_at_current();
-            let (root, transaction) = block_root(&state, &block);
-            let changes = sp_state_machine::StorageChanges {
-                main_storage_changes: block.0,
-                child_storage_changes: block.1,
-                offchain_storage_changes: Default::default(),
-                transaction,
-                transaction_storage_root: root,
-                transaction_index_changes: Vec::new(),
-            };
-            let prepared = scope.finish(state.root(), &changes, StateVersion::V1).unwrap();
+            let _ = block_root(&state, &block);
+            let prepared = scope.finish().unwrap();
             drop(state);
             let point = store
                 .finalized(Some(&sp_runtime::generic::BlockId::Number(index as u32 + 1)))
@@ -985,7 +977,7 @@ fn execution_accounts_for_entries_without_copying_changed_keys() {
                 .unwrap();
             let (result, [copies, names]) =
                 crate::tests::allocations_of_each([KEY_BYTES, CHILD_BYTES], || {
-                    run.apply(&point.header().hash(), changes, prepared, StateVersion::V1)
+                    run.apply(&point.header().hash(), prepared, StateVersion::V1)
                 });
             result.unwrap();
             let counts = match &child {
@@ -1358,9 +1350,9 @@ fn execution_refuses_a_changed_scratch_input_before_recording() {
             assert_eq!(changes.transaction_storage_root, header.state_root);
         }
         assert_eq!(changes.main_storage_changes, [(b"output".to_vec(), Some(expected))]);
-        let prepared = scope.finish(state.root(), &changes, StateVersion::V1).unwrap();
+        let prepared = scope.finish().unwrap();
         drop(state);
-        let result = run.apply(&header.hash(), changes, prepared, StateVersion::V1);
+        let result = run.apply(&header.hash(), prepared, StateVersion::V1);
         if damaged {
             let error = result.unwrap_err();
             assert_eq!(error.kind(), crate::ErrorKind::Source);

@@ -343,12 +343,11 @@ fn a_floor_snapshot_keeps_its_predecessor_private() {
     assert_eq!(replay.storage(key).unwrap(), Some(vec![3; 40]));
 
     let published = store.core().published.load_full();
-    let public = published.file_catalogue(crate::store::FileAccess::Public).unwrap();
-    let physical = published.file_catalogue(crate::store::FileAccess::Physical).unwrap();
+    let public = published.file_catalogue(crate::store::FileAccess::Public);
+    let physical = published.file_catalogue(crate::store::FileAccess::Physical);
     let parent = head.number..=head.number;
     let names_predecessor_snapshot = |catalogue| {
         super::chosen(catalogue, &published.published, &entry, &parent)
-            .unwrap()
             .iter()
             .any(|(_, record)| record.file == file)
     };

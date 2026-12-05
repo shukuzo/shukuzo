@@ -1140,16 +1140,24 @@ impl Store {
                 });
                 let built = match prepared {
                     Some((_, crate::prepare::Handoff::Prepared { result, successor: proven })) => {
-                        drop(transaction);
+                        // reason: the prepared update owns the rows its root was computed over.
+                        drop((transaction, main, child));
                         successor = proven;
-                        Materialized::from_prepared(
-                            parent,
-                            header.clone(),
-                            &hash,
-                            (&main, &child),
-                            version,
-                            result,
-                        )
+                        // reason: the prepared execution stands in for the SDK client's, which
+                        // refuses a block whose root differs from its header's as this error.
+                        Materialized::from_prepared(parent, header.clone(), &hash, version, result)
+                            .map_err(|error| {
+                                if matches!(
+                                    error,
+                                    StoreError::StateRootMismatch { block: _, found: _ }
+                                ) {
+                                    StoreError::CallClient(Box::new(
+                                        sp_blockchain::Error::InvalidStateRoot,
+                                    ))
+                                } else {
+                                    error
+                                }
+                            })
                     }
                     // reason: the take above accepts only a prepared result.
                     Some((_, crate::prepare::Handoff::Received(_))) => {
@@ -2825,8 +2833,10 @@ pub(crate) mod tests {
         logical_changes_refuse_altered_root(false);
     }
 
+    /// A prepared result keeps the rows its root was computed over: the SDK's drained rows,
+    /// altered or not, are not read.
     #[test]
-    fn prepared_root_result_refuses_altered_logical_changes() {
+    fn prepared_root_result_keeps_its_own_rows_over_altered_logical_changes() {
         logical_changes_refuse_altered_root(true);
     }
 
@@ -2876,15 +2886,7 @@ pub(crate) mod tests {
                         .0,
                     expected
                 );
-                let checked = sp_state_machine::StorageChanges {
-                    main_storage_changes: main.clone(),
-                    child_storage_changes: children.clone(),
-                    transaction: transaction.clone(),
-                    transaction_storage_root: expected,
-                    offchain_storage_changes: Default::default(),
-                    transaction_index_changes: Vec::new(),
-                };
-                Some(scope.finish(parent.root(), &checked, version).unwrap())
+                Some(scope.finish().unwrap())
             } else {
                 None
             };
@@ -2940,13 +2942,10 @@ pub(crate) mod tests {
             let updates = store.root_updates();
             let result = store.commit_operation(operation);
             assert_eq!(store.root_updates() - updates, u64::from(!prepared_input));
-            if altered {
-                let expected_error = if prepared_input {
-                    StoreError::ChangesMismatch.to_string()
-                } else {
+            if altered && !prepared_input {
+                let expected_error =
                     StoreError::StateRootMismatch { block: header.number, found: supplied }
-                        .to_string()
-                };
+                        .to_string();
                 assert!(
                     matches!(result, Err(sp_blockchain::Error::Backend(ref message)) if message.ends_with(&expected_error)),
                     "{result:?}"
@@ -3066,15 +3065,7 @@ pub(crate) mod tests {
                 extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
                 digest: Default::default(),
             };
-            let changes = sp_state_machine::StorageChanges {
-                main_storage_changes: delta.clone(),
-                child_storage_changes: Vec::new(),
-                transaction: transaction.clone(),
-                transaction_storage_root: root,
-                offchain_storage_changes: Default::default(),
-                transaction_index_changes: Vec::new(),
-            };
-            let result = scope.finish(state.root(), &changes, StateVersion::V1).unwrap();
+            let result = scope.finish().unwrap();
             let _published = preparing.publish(&header.hash(), result);
             let mut operation = store.begin_operation().unwrap();
             store.begin_state_operation(&mut operation, parent).unwrap();

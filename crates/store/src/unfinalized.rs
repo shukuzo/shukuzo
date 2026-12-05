@@ -247,7 +247,10 @@ pub(crate) fn write_leaves(
 
 /// The merkle delta: the rows `MerkleValues::apply` takes over a parent's merkle values, each
 /// changed entry's key with its flagged value, `None` for an entry deleted.
-pub(crate) type MerkleDelta = Vec<(Key<Box<[u8]>>, Option<StorageBytes<Vec<u8>>>)>;
+pub(crate) type MerkleDelta = Vec<MerkleRow>;
+
+/// One changed entry of a merkle delta, with its flagged value or `None` where it is deleted.
+pub(crate) type MerkleRow = (Key<Box<[u8]>>, Option<StorageBytes<Vec<u8>>>);
 
 /// A block's checked transition and native trie records, shared by states at it or above it.
 #[derive(Clone)]
@@ -334,13 +337,11 @@ impl Materialized {
         state: &BlockTrie<FlatStorage>,
         header: Header,
         hash: &H256,
-        changes: (&StorageCollection, &ChildStorageCollection),
         version: StateVersion,
         result: crate::prepare::Prepared,
     ) -> Result<Self, StoreError> {
-        let (main, children) = changes;
         let update = result
-            .checked(state.root(), main, children, version)?
+            .into_update()
             .canonicalized(version, &|node, prefix| state.flat().node(None, node, &prefix))?;
         Self::build(state, header, hash, version, update)
     }
@@ -363,11 +364,16 @@ impl Materialized {
         let update = parent
             .compute_root(None, changes.main().to_vec(), changes.children_vec(), changes.version())?
             .recorded(changes.version(), &|hash, prefix| parent.flat().node(None, hash, &prefix))?;
-        if update.root != header.state_root {
-            return Err(StoreError::RecordMismatch);
-        }
         let hash = header.hash();
-        Self::build(parent, header, &hash, changes.version(), update)
+        // reason: the rows are the store's own record, so a root other than the header's is the
+        // record's fault, not the block's.
+        Self::build(parent, header, &hash, changes.version(), update).map_err(|error| {
+            if matches!(error, StoreError::StateRootMismatch { block: _, found: _ }) {
+                StoreError::RecordMismatch
+            } else {
+                error
+            }
+        })
     }
 
     /// `held` with this block, which extends the finalized head or a block with state that the

@@ -9,13 +9,11 @@ use shukuzo_core::merkle::{Entry, MerkleValues};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
 use sp_core::traits::CallContext;
-use sp_runtime::traits::BlakeTwo256;
-use sp_state_machine::{Backend as _, StorageChanges, StorageCollection};
+use sp_state_machine::Backend as _;
 use sp_storage::StateVersion;
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
 
 use crate::execution::{Backend, Start, trie};
-use crate::unfinalized::MerkleDelta;
 use crate::{Store, StoreError};
 
 /// Spill pins keep this directory alive without entering kept-file retirement.
@@ -375,23 +373,12 @@ impl Run {
     pub fn apply(
         &mut self,
         hash: &H256,
-        changes: StorageChanges<BlakeTwo256>,
         prepared: crate::prepare::Prepared,
         version: StateVersion,
     ) -> Result<(), StoreError> {
-        drop(changes.transaction);
         let previous = self.backend.state_at_current();
-        let computed = prepared.checked(
-            previous.root(),
-            &changes.main_storage_changes,
-            &changes.child_storage_changes,
-            version,
-        )?;
-        if computed.root != changes.transaction_storage_root {
-            return Err(StoreError::from(sp_blockchain::Error::InvalidStateRoot));
-        }
         let mut tallies = BTreeMap::<_, i64>::new();
-        let computed = computed.canonicalized_with(
+        let computed = prepared.into_update().canonicalized_with(
             version,
             &|node, position| previous.node(node, &position),
             |child, key, was, value| {
@@ -402,17 +389,18 @@ impl Run {
                 *tallies.entry(entry).or_insert(0) += i64::from(value.is_some()) - i64::from(was);
             },
         )?;
+        let delta = computed.merkle(version, &|node, position| previous.node(node, &position))?;
         // reason: the commit takes the execution trie's write lock, which this state reads under.
         drop(previous);
         self.backend.commit(hash, &computed.root, computed.transaction)?;
         let main = computed.main;
         let children = computed.children;
         self.adjust(tallies)?;
-        let (number, delta) = self.rewritten(&main)?;
-        self.merkle = crate::state::successor(&self.merkle, delta.clone())?;
+        let number = self.number();
         let changed_code = main.iter().any(|(key, _)| key.as_slice() == CODE);
         let changed_heap_pages = main.iter().any(|(key, _)| key.as_slice() == HEAP_PAGES);
-        let logical = crate::changes::Changes::new(number, version, main, children, delta)?;
+        let logical = crate::changes::Changes::new(number, version, main, children, &delta)?;
+        self.merkle = crate::state::successor(&self.merkle, delta)?;
         self.interval.0.push(Arc::new(logical));
         if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
             self.spill()?;
@@ -443,28 +431,6 @@ impl Run {
             *count = next;
         }
         Ok(())
-    }
-
-    /// The entries `main` rewrites with their values in the execution trie, in key order, and
-    /// the block the trie stands at.
-    fn rewritten(&self, main: &StorageCollection) -> Result<(u32, MerkleDelta), StoreError> {
-        let execution = self.backend.blockchain.execution.read();
-        let keys: std::collections::BTreeSet<_> =
-            main.iter().map(|(key, _)| Entry::of(key).into_owned()).collect();
-        let mut delta = trie::read(
-            |hash, prefix| execution.nodes.node(hash, &prefix),
-            |db| {
-                let mut delta = Vec::new();
-                for entry in keys {
-                    let value = trie::element(db, &execution.root, &entry)?;
-                    delta.push((entry, value));
-                }
-                Ok(delta)
-            },
-        )?;
-        let number = execution.number;
-        delta.sort_unstable_by(|first, second| first.0.bytes().cmp(second.0.bytes()));
-        Ok((number, delta))
     }
 
     /// Spills the blocks executed since the last segment as one unflushed segment pair, which a
@@ -614,6 +580,8 @@ impl Drop for Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sp_runtime::traits::BlakeTwo256;
+    use sp_state_machine::StorageChanges;
 
     impl Run {
         /// The physical node keys the next scratch checkpoint writes.
@@ -645,9 +613,8 @@ mod tests {
                 }),
                 version,
             );
-            let prepared = scope.finish(previous.root(), &changes, version)?;
             drop(previous);
-            self.apply(&hash, changes, prepared, version)
+            self.apply(&hash, scope.finish()?, version)
         }
     }
 }

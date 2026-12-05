@@ -6,6 +6,10 @@
     reason = "this crate wraps the allocator seam of the standard library and the kernel's perf_event_open"
 )]
 
+// The dependency only selects how the SDK oracle's Wasmtime takes traps; see Cargo.toml.
+#[cfg(target_os = "macos")]
+use wasmtime_runtime as _;
+
 pub mod allocations;
 pub mod bench;
 pub mod directory;

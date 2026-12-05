@@ -1090,7 +1090,7 @@ impl Import {
         }
         let backend = &self.calls.backend;
         *backend.errors().lock() = shukuzo_store::execution::Errors::default();
-        let (changes, version, prepared) = crate::prepared::execute(
+        let (_, version, prepared) = crate::prepared::execute(
             &*self.calls,
             Block { header: built, extrinsics: body },
             backend.scope(),
@@ -1104,7 +1104,7 @@ impl Import {
         })?;
         let mut range = self.range();
         let Recording { run, end } = &mut *range;
-        run.apply(hash, changes, prepared, version).map_err(|error| apply_error(number, error))?;
+        run.apply(hash, prepared, version).map_err(|error| apply_error(number, error))?;
         // reason: the run recorded the range it ended; the span's upper neighbour owns its
         // end's scratch, so only a range end inside the span saves it.
         if self.chain.is_file_range_end(run.number()) && run.number() != *end {

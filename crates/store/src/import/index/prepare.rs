@@ -464,7 +464,7 @@ pub(crate) fn prepare(
     }
     let _closing_guard = producer(store, active)?;
     let latest = store.core().published.load_full();
-    let public = latest.file_catalogue(crate::store::FileAccess::Public)?;
+    let public = latest.file_catalogue(crate::store::FileAccess::Public);
     let catalogue = latest.published.catalogue.clone();
     for one in &mut kinds {
         let file::Kind::Storage(Storage::Changes(path)) = &one.changes else {
@@ -584,7 +584,7 @@ impl Derivation<'_> {
         while let Some(from) = next.filter(|from| *from <= last) {
             let _closing_guard = producer(self.store, self.active)?;
             let committed = self.store.core().published.load_full();
-            let public = committed.file_catalogue(crate::store::FileAccess::Public)?;
+            let public = committed.file_catalogue(crate::store::FileAccess::Public);
             let kind = file_kind(physical, self.occurrence, from);
             let key = file::Kind::Storage(kind.clone());
             let catalogue = &committed.published.catalogue;

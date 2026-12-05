@@ -173,6 +173,7 @@ event-listener = { version = "=2.5.3", default-features = false }
 async-channel = { version = "=1.9.0", default-features = false }
 wat = { version = "=1.261.0", default-features = false }
 wasmtime = { version = "=50.0.3", default-features = false }
+wasmtime-runtime = { version = "=8.0.1", default-features = false }
 wasm-encoder = { version = "=0.261.0", default-features = false }
 wasmparser = { version = "=0.261.0", default-features = false }
 hash-db = { version = "=0.16.0", default-features = false }
@@ -194,27 +195,14 @@ sp-crypto-hashing = { git = "https://github.com/RaoFoundation/polkadot-sdk.git",
 debug = false
 opt-level = 3
 
-# Workspace crates build at opt-level 1 in development: unoptimized frames overflow the default
-# thread stacks in the deep-recursion decoder tests and in DataFusion planning on runtime workers.
+# Two workspace crates build at opt-level 1 in development, where unoptimized frames would not fit
+# the stacks their recursion is bounded for: the decoder and the schema walk recurse to the
+# runtime's call depth on the native stack, and SQL planning recurses through DataFusion's generic
+# tree walks, instantiated here, as deep as the statement token bound lets a tree go.
 [profile.dev.package.shukuzo-core]
 opt-level = 1
 
-[profile.dev.package.shukuzo-store]
-opt-level = 1
-
 [profile.dev.package.shukuzo-sql]
-opt-level = 1
-
-[profile.dev.package.shukuzo-node]
-opt-level = 1
-
-[profile.dev.package.shukuzo]
-opt-level = 1
-
-[profile.dev.package.shukuzo-test-support]
-opt-level = 1
-
-[profile.dev.package.shukuzo-test-utils]
 opt-level = 1
 
 # The executor runs every host call of every executed block and monomorphizes the SDK's allocator and
@@ -235,27 +223,27 @@ debug = false
 [profile.release-test.package."*"]
 debug = false
 
-# Use the workspace's dev opt levels for release-test while keeping release checks.
+# release-test keeps the release checks at the workspace's dev opt levels.
 [profile.release-test.package.shukuzo-core]
-opt-level = 1
-
-[profile.release-test.package.shukuzo-store]
 opt-level = 1
 
 [profile.release-test.package.shukuzo-sql]
 opt-level = 1
 
+[profile.release-test.package.shukuzo-store]
+opt-level = 0
+
 [profile.release-test.package.shukuzo-node]
-opt-level = 1
+opt-level = 0
 
 [profile.release-test.package.shukuzo]
-opt-level = 1
+opt-level = 0
 
 [profile.release-test.package.shukuzo-test-support]
-opt-level = 1
+opt-level = 0
 
 [profile.release-test.package.shukuzo-test-utils]
-opt-level = 1
+opt-level = 0
 
 # The SDK and Subtensor ship their node under this profile.
 [profile.production]
