@@ -490,21 +490,16 @@ impl Ranges {
         Self(bytes)
     }
 
-    /// `history`'s ranges with `range` added.
+    /// `history`'s ranges with `range` added: its own encoding when a run already holds `range`,
+    /// as it does for a key written again in the range that last wrote it.
     pub(crate) fn with(history: Option<&History<'_>>, range: u32) -> Self {
-        let held = history.into_iter().flat_map(History::runs);
-        let mut added = Some(range..=range);
-        let mut merged = Vec::new();
-        for run in held {
-            if let Some(single) = added.take_if(|single| single.start() <= run.end())
-                && !run.contains(single.start())
-            {
-                merged.push(single);
-            }
-            merged.push(run);
+        let Some(history) = history else { return Self::of(core::iter::once(range..=range)) };
+        if history.latest(range) == Some(range) {
+            return Self(Vec::from(history.ranges));
         }
-        merged.extend(added);
-        Self::of(merged.into_iter())
+        let below = history.runs().take_while(|run| *run.end() < range);
+        let above = history.runs().skip_while(|run| *run.start() < range);
+        Self::of(below.chain(core::iter::once(range..=range)).chain(above))
     }
 
     /// `history`'s ranges without `range`.
@@ -864,6 +859,24 @@ pub(crate) mod tests {
         assert_eq!(runs, [1..=3, 9..=9, 4_000..=4_000]);
         assert_eq!(Ranges::ascending([]).0, [0]);
         assert!(Ranges::ascending([]).is_empty());
+    }
+
+    #[test]
+    fn adding_a_range_matches_the_set_of_ranges() {
+        let histories: [&[u32]; 6] =
+            [&[], &[5], &[1, 2, 3], &[1, 2, 3, 9, 4_000], &[4, 6], &[0, 1, 7, 8, 9, 11]];
+        for held in histories {
+            let ranges = Ranges::ascending(held.iter().copied());
+            for range in 0..=12 {
+                let mut set = held.iter().copied().collect::<std::collections::BTreeSet<_>>();
+                let _ = set.insert(range);
+                let expected = Ranges::ascending(set);
+                assert_eq!(Ranges::with(Some(&history(&ranges)), range), expected);
+            }
+            if held.is_empty() {
+                assert_eq!(Ranges::with(None, 3), Ranges::ascending([3]));
+            }
+        }
     }
 
     #[test]

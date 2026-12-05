@@ -1055,10 +1055,14 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
             BlocksColumn::Number => Arc::new(UInt32Array::from_iter_values(
                 rows.iter().map(|input| &input.row).map(|row| row.header.number),
             )),
-            BlocksColumn::Hash => hashes(rows, &|header| Some(header.hash()))?,
-            BlocksColumn::ParentHash => hashes(rows, &|header| Some(header.parent_hash))?,
-            BlocksColumn::StateRoot => hashes(rows, &|header| Some(header.state_root))?,
-            BlocksColumn::ExtrinsicsRoot => hashes(rows, &|header| Some(header.extrinsics_root))?,
+            // reason: the header's hash is the hash of the bytes the store kept, so it is not
+            // encoded again.
+            BlocksColumn::Hash => {
+                hashes(rows, &|row| Some(H256(sp_core::hashing::blake2_256(&row.encoded))))?
+            }
+            BlocksColumn::ParentHash => hashes(rows, &|row| Some(row.header.parent_hash))?,
+            BlocksColumn::StateRoot => hashes(rows, &|row| Some(row.header.state_root))?,
+            BlocksColumn::ExtrinsicsRoot => hashes(rows, &|row| Some(row.header.extrinsics_root))?,
             BlocksColumn::Header => {
                 let mut values = BinaryBuilder::with_capacity(rows.len(), bytes[0]);
                 for input in rows {
@@ -1089,8 +1093,8 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
                 )
                 .with_timezone("UTC"),
             ),
-            BlocksColumn::StoredCodeHash => hashes(rows, &|header| {
-                hash(Some(self.context.table.state.as_ref()), header.number)
+            BlocksColumn::StoredCodeHash => hashes(rows, &|row| {
+                hash(Some(self.context.table.state.as_ref()), row.header.number)
             })?,
             BlocksColumn::StateCodeHash => code_hashes(rows, &self.state, Some)?,
             BlocksColumn::ExecutionCodeHash => code_hashes(rows, &self.execution, code::execution)?,
@@ -1147,11 +1151,11 @@ fn output_size(columns: &[BlocksColumn], rows: usize, bytes: &[usize; BUFFERS]) 
 
 fn hashes(
     rows: &[Input],
-    hash: &dyn Fn(&shukuzo_core::block::Header) -> Option<H256>,
+    hash: &dyn Fn(&shukuzo_store::finality::Row) -> Option<H256>,
 ) -> Result<ArrayRef, SqlError> {
     let mut values = FixedSizeBinaryBuilder::with_capacity(rows.len(), HASH_WIDTH);
-    for header in rows.iter().map(|input| &input.row.header) {
-        match hash(header) {
+    for row in rows.iter().map(|input| &input.row) {
+        match hash(row) {
             Some(hash) => values.append_value(hash.as_bytes())?,
             None => values.append_null(),
         }
@@ -1182,8 +1186,8 @@ fn code_hashes(
     runs: &[code::Run],
     block: fn(u32) -> Option<u32>,
 ) -> Result<ArrayRef, SqlError> {
-    hashes(rows, &|header| {
-        selected(runs, block(header.number)).map(|selected| H256::from(selected.code().hash()))
+    hashes(rows, &|row| {
+        selected(runs, block(row.header.number)).map(|selected| H256::from(selected.code().hash()))
     })
 }
 

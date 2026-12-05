@@ -450,7 +450,7 @@ impl<R: StorageRow> Rows<'_, R> {
     /// serving its block.
     fn tables(&self) -> Result<Arc<Committed>, StoreError> {
         Ok(match &self.layers {
-            Some((publication, _)) => arc_swap::Guard::into_inner(publication.at(self.block)?),
+            Some((publication, _)) => Arc::clone(publication.at(self.block)?),
             None => self.core.published.load_full(),
         })
     }
@@ -2629,16 +2629,7 @@ pub(crate) fn exact_in(
             return flat_answer(&published, &point, block, provenance, admit);
         }
         select_files(
-            core,
-            chain,
-            arc_swap::Guard::from_inner(published),
-            &point,
-            block,
-            absent,
-            proof,
-            provenance,
-            admit,
-            &mut stats,
+            core, chain, published, &point, block, absent, proof, provenance, admit, &mut stats,
             None,
         )
     })();
@@ -2760,7 +2751,7 @@ fn detach(selected: Option<&Selected<'_, '_>>) {
 pub(crate) fn select_files<'reads>(
     core: &Core,
     chain: &H256,
-    loaded: arc_swap::Guard<Arc<Committed>>,
+    loaded: Arc<Committed>,
     point: &EntryKey<'_>,
     block: u32,
     absent: Option<u32>,

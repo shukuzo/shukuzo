@@ -124,7 +124,7 @@ fn resolved(
             let row = crate::import::history::point::select_files(
                 store.core(),
                 &store.chain().genesis_hash(),
-                captured.at(block).unwrap(),
+                Arc::clone(captured.at(block).unwrap()),
                 &crate::import::history::point::EntryKey { entry, key },
                 block,
                 None,

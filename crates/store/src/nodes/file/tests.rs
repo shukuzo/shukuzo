@@ -1046,7 +1046,9 @@ fn signed(bytes: &mut Vec<u8>, value: i32) {
 }
 
 fn buffered<'journal>(
-    journals: impl IntoIterator<Item = Result<crate::changes::journal::JournalCursor<'journal>, StoreError>>,
+    journals: impl IntoIterator<
+        Item = Result<crate::changes::journal::JournalCursor<'journal>, StoreError>,
+    >,
 ) -> Result<Vec<u8>, StoreError> {
     let mut bytes = Vec::new();
     let mut records = 0u32;

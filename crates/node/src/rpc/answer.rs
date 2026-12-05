@@ -364,6 +364,8 @@ fn size(error: &ErrorObjectOwned, id: &Id<'_>) -> usize {
 // covers the SDK's measured serialization workspace as well as the channel's retained copy.
 const SDK: usize = 6;
 pub(crate) const PREFIX: &str = r#"{"jsonrpc":"2.0","id":"#;
+/// A success answer's bytes besides its id and result.
+const ENVELOPE: usize = r#"{"jsonrpc":"2.0","result":,"id":}"#.len();
 
 /// Includes construction bookkeeping and at least 512 bytes of native answer storage.
 pub(crate) const SMALL_BYTES: usize = 1024;
@@ -681,10 +683,7 @@ impl Request {
     }
 
     pub(crate) fn response(&self, id: &Id<'_>) -> Result<Response, RpcError> {
-        let envelope =
-            length(&jsonrpsee::types::Response::new(ResponsePayload::success(()), Id::Null))?
-                - 2 * b"null".len()
-                + length(id)?;
+        let envelope = ENVELOPE + length(id)?;
         Ok(Response {
             maximum: self.maximum,
             envelope,
@@ -940,11 +939,7 @@ impl<W: AsRef<[Extensions]>> Writer<W> {
         let Some(length) = sum else { return Err(RpcError::Exceeded { maximum: self.maximum }) };
         self.reserve(length).map_err(|error| workspace_error(error.kind(), self.maximum))?;
         self.bytes.extend_from_slice(b"\"0x");
-        let start = self.bytes.len();
-        self.bytes.resize(start + length - 4, 0);
-        let (_, digits) =
-            self.bytes.split_at_mut_checked(start).expect("start is the length before the resize");
-        hex::encode_to_slice(value, digits).expect("two hex digits per byte");
+        hex(&mut self.bytes, value);
         self.bytes.push(b'"');
         Ok(())
     }
@@ -1068,6 +1063,15 @@ impl<W: AsRef<[Extensions]>> io::Write for Writer<W> {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// Appends `value` to `out` as lowercase hex, two digits per byte.
+pub(crate) fn hex(out: &mut Vec<u8>, value: &[u8]) {
+    let start = out.len();
+    out.resize(start + 2 * value.len(), 0);
+    let (_, digits) =
+        out.split_at_mut_checked(start).expect("start is the length before the resize");
+    hex::encode_to_slice(value, digits).expect("two hex digits per byte");
 }
 
 pub(crate) fn length(value: &impl serde::Serialize) -> Result<usize, RpcError> {
@@ -1639,6 +1643,13 @@ pub(crate) mod tests {
             drop(answer);
             assert_eq!(request.budget.remaining(), request.budget.bytes());
         }
+    }
+
+    #[test]
+    fn envelope_is_the_serialized_success_without_its_values() {
+        let empty =
+            length(&jsonrpsee::types::Response::new(ResponsePayload::success(()), Id::Null));
+        assert_eq!(ENVELOPE, empty.unwrap() - 2 * b"null".len());
     }
 
     #[test]

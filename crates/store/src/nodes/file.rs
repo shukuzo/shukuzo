@@ -632,7 +632,9 @@ impl Ord for JournalMergeEntry<'_> {
 }
 
 fn merged<'journal>(
-    journals: impl IntoIterator<Item = Result<crate::changes::journal::JournalCursor<'journal>, StoreError>>,
+    journals: impl IntoIterator<
+        Item = Result<crate::changes::journal::JournalCursor<'journal>, StoreError>,
+    >,
     mut emit: impl FnMut(&[u8], i32, i32, Option<&[u8]>) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let mut heap = BinaryHeap::new();
@@ -777,7 +779,9 @@ impl<W: Write> NodeWriter<W> {
 
 /// Streams the net journal and its trailer to `output`, retaining one preceding key.
 fn encode<'journal, W: Write>(
-    journals: impl IntoIterator<Item = Result<crate::changes::journal::JournalCursor<'journal>, StoreError>>,
+    journals: impl IntoIterator<
+        Item = Result<crate::changes::journal::JournalCursor<'journal>, StoreError>,
+    >,
     output: W,
 ) -> Result<(W, u32), StoreError> {
     let mut writer = NodeWriter { output, at: 0, crc: 0, records: 0, previous: Vec::new() };
@@ -793,7 +797,9 @@ pub(crate) fn write<'journal>(
     readers: &Arc<Descriptors>,
     writes: &crate::metrics::Writes,
     first: u32,
-    journals: impl IntoIterator<Item = Result<crate::changes::journal::JournalCursor<'journal>, StoreError>>,
+    journals: impl IntoIterator<
+        Item = Result<crate::changes::journal::JournalCursor<'journal>, StoreError>,
+    >,
 ) -> Result<Arc<File>, StoreError> {
     let (output, temporary) = tempfile::Builder::new()
         .prefix(TEMPORARY)

@@ -913,7 +913,6 @@ impl RuntimeCalls {
             }
             Err(error) => return Err(RpcError::Call(error)),
         };
-        let mut state = Some(state);
         if let Some(response) = ext.get::<answer::Response>() {
             let empty = ArchiveCallSuccess {
                 success: true,
@@ -928,7 +927,7 @@ impl RuntimeCalls {
                 function,
                 input,
                 &hash,
-                || state.take().expect("an elected call moves its state once"),
+                move || state,
             )
             .await
         {
@@ -948,13 +947,12 @@ impl RuntimeCalls {
         hash: Option<&H256>,
     ) -> Result<memo::Answer, memo::Failure> {
         let (block, state) = self.capture(hash)?;
-        let mut state = Some(state);
         self.execute_bytes(
             ext.get::<answer::Response>().map(memo::Output::Scale),
             method,
             input,
             &block,
-            || state.take().expect("an elected call moves its state once"),
+            move || state,
         )
         .await
     }
@@ -1209,14 +1207,13 @@ fn state_metadata_module(context: RuntimeCalls) -> Result<RpcModule<()>, Registe
             })
         })?;
         let (block, state) = calls.capture(named.hash.as_ref()).map_err(RpcError::Call)?;
-        let mut state = Some(state);
         calls
             .execute_bytes(
                 ext.get::<answer::Response>().map(memo::Output::Json),
                 named.name,
                 named.bytes,
                 &block,
-                || state.take().expect("an elected call moves its state once"),
+                move || state,
             )
             .await
             .map_err(RpcError::Call)

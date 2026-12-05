@@ -994,13 +994,12 @@ fn normalization(state: &SessionState) -> planning::Normalization {
     }
 }
 
-/// Checks the logical shape at the optimization and physical planning boundaries.
+/// Checks the optimized logical shape before physical planning; `checked_read` has checked `plan`.
 async fn physical_plan(
     state: &SessionState,
     plan: &LogicalPlan,
     control: &planning::Planning,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
-    control.check(plan)?;
     let optimized = state.optimize(plan)?;
     control.check(&optimized)?;
     let physical = state.query_planner().create_physical_plan(&optimized, state).await?;

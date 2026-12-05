@@ -1396,9 +1396,7 @@ pub(crate) mod tests {
             Ok(Self { bytes, nodes, references })
         }
 
-        pub(crate) fn cursor(
-            &self,
-        ) -> Result<journal::JournalCursor<'_>, StoreError> {
+        pub(crate) fn cursor(&self) -> Result<journal::JournalCursor<'_>, StoreError> {
             journal::JournalCursor::new(
                 journal::Input::Memory(self.bytes()),
                 self.nodes,

@@ -150,8 +150,7 @@ struct Hex<'buffer>(&'buffer mut Vec<u8>);
 
 impl Output for Hex<'_> {
     fn write(&mut self, bytes: &[u8]) {
-        self.0
-            .extend(bytes.iter().flat_map(|byte| [hex_digit(byte >> 4_u8), hex_digit(byte & 0xF)]));
+        crate::rpc::answer::hex(self.0, bytes);
     }
 }
 

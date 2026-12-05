@@ -231,15 +231,15 @@ impl Publication {
         Layers { block, branch: self.installed.branch_at(block) }
     }
 
-    /// The same committed value for every read through this capture.
-    pub(crate) fn at(&self, block: u32) -> Result<arc_swap::Guard<Arc<Committed>>, StoreError> {
+    /// The same committed value for every read through this capture, where it keeps `block`.
+    pub(crate) fn at(&self, block: u32) -> Result<&Arc<Committed>, StoreError> {
         let published = &self.installed;
         if let Some(hold) = &self.hold {
             hold.check(&published.published, block)?;
         }
         acquired(published.commit);
         at_returned(published.commit);
-        Ok(arc_swap::Guard::from_inner(Arc::clone(published)))
+        Ok(published)
     }
 }
 
@@ -1011,7 +1011,7 @@ pub(crate) fn node(
     {
         return Ok(Some(node));
     }
-    child_node(&tables, hash, prefix, cache)
+    child_node(tables, hash, prefix, cache)
 }
 
 /// The node at `hash` and `prefix` below a child trie. The SDK concatenates a child keyspace and
@@ -1206,15 +1206,15 @@ pub(crate) fn value_of<T>(
         let flat = flat_available(&published.published, block);
         let indexed = flat
             && !published.published.indexes.is_empty()
-            && indexes_hold(publication, &published, block, target)?;
+            && indexes_hold(publication, published, block, target)?;
         if !flat || indexed {
             let mut selections = publication.selections.lock();
-            Selections::of(&mut selections, &published, block, target, publication.budget.as_ref())
+            Selections::of(&mut selections, published, block, target, publication.budget.as_ref())
                 .and_then(|(selected, selection)| {
                     crate::import::history::point::select_files(
                         publication.core(),
                         chain,
-                        published,
+                        Arc::clone(published),
                         &crate::import::history::point::EntryKey { entry: selected, key },
                         block,
                         selection.baseline(),
@@ -1226,7 +1226,7 @@ pub(crate) fn value_of<T>(
                     )
                 })
         } else {
-            return flat_value(publication, &published, block, target, admit, receive);
+            return flat_value(publication, published, block, target, admit, receive);
         }
     };
     match row? {
@@ -1682,8 +1682,7 @@ pub(crate) fn merkle(
     budget: Option<&Arc<Budget>>,
     chain: &H256,
 ) -> Result<(MerkleValues, Charge), StoreError> {
-    let guard = publication.at(at)?;
-    let published = &*guard;
+    let published = publication.at(at)?;
     let mut charge = crate::import::charge(budget, 0)?;
     let mut base = Vec::new();
     let mut values = Vec::new();
@@ -3359,7 +3358,7 @@ pub(crate) mod tests {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     let _ = barrier.wait();
-                    arc_swap::Guard::into_inner(reader.at(block).unwrap())
+                    Arc::clone(reader.at(block).unwrap())
                 })
             });
             readers.map(|reader| reader.join().unwrap())
@@ -4217,7 +4216,7 @@ pub(crate) mod tests {
             let published = publication.at(block).unwrap();
             let _ = Selections::of(
                 &mut publication.selections.lock(),
-                &published,
+                published,
                 block,
                 &Target { child: None, key: &keys[0] },
                 None,
