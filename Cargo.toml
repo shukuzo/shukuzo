@@ -260,28 +260,7 @@ opt-level = 1
 # The SDK and Subtensor ship their node under this profile.
 [profile.production]
 inherits = "release"
-lto = true
-codegen-units = 1
-panic = "unwind" # reason: the SDK executor recovers host panics
 debug = false
-
-[profile.release.package.shukuzo-core]
-overflow-checks = true
-
-[profile.release.package.shukuzo-executor]
-overflow-checks = true
-
-[profile.release.package.shukuzo-store]
-overflow-checks = true
-
-[profile.release.package.shukuzo-sql]
-overflow-checks = true
-
-[profile.release.package.shukuzo-node]
-overflow-checks = true
-
-[profile.release.package.shukuzo]
-overflow-checks = true
 
 # plainstyle:begin  The lint tables and profiles of PlainStyle, replaced by `plainstyle update`.
 
@@ -581,7 +560,7 @@ wildcard_enum_match_arm = "deny" # MATCH-1
 debug = "line-tables-only"
 incremental = false
 overflow-checks = true
-panic = "abort"
+panic = "unwind" # reason: the SDK executor recovers host panics
 
 [profile.release]
 codegen-units = 1
@@ -590,7 +569,7 @@ incremental = false
 lto = "fat"
 opt-level = 3
 overflow-checks = true
-panic = "abort"
+panic = "unwind" # reason: the SDK executor recovers host panics
 
 # The release profile for the gate's tests: the same checks and the same panic
 # behavior, without the whole-program optimization that only the shipped

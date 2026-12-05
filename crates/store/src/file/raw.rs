@@ -425,12 +425,6 @@ impl Row {
         self.bytes.truncate(length);
         Ok(Some(StorageBytes { hashed, bytes: self.bytes }))
     }
-
-    pub(crate) fn delete(&mut self) {
-        self.bytes.truncate(self.key_end + 1);
-        let tag = self.bytes.get_mut(self.key_end).expect("a row holds a payload after its key");
-        *tag = 0;
-    }
 }
 
 /// A storage projection keeping the logical key, version and deletion status.

@@ -39,8 +39,8 @@ pub(crate) fn check<E: CodeExecutor<Error = Error>>(executor: &E) -> String {
         let mut overlay = OverlayedChanges::default();
         let mut ext = Ext::new(&mut overlay, &missing, None);
         let result = {
-            // The SDK's corrupt-read assertion forces the hook to abort. The fixture isolates the
-            // compiler's panic strategy; the store tests exercise root refusal under the stock hook.
+            // The SDK's corrupt-read assertion forces the hook to abort. The check isolates the
+            // executor's unwinding; the store tests exercise root refusal under the stock hook.
             let _guard = sp_panic_handler::AbortGuard::never_abort();
             executor.call(&mut ext, &code, "stage_then_read", &[], CallContext::Onchain).0
         };

@@ -57,7 +57,7 @@ pub struct LatestRows<C> {
     domains: Vec<Domain>,
     sources: Option<CapturedSources>,
     recipe_bytes: usize,
-    output: Output,
+    output: Versions,
     cache: Cache,
     reserved: usize,
     ended: bool,
@@ -205,7 +205,6 @@ impl Cache {
 struct Candidate {
     row: Arc<file::Row>,
     block: u32,
-    absent: bool,
 }
 
 #[derive(Default)]
@@ -243,11 +242,6 @@ const _: () = assert!(
     size_of::<Slot>() == 3 * size_of::<usize>(),
     "a slot is a candidate that uses the row pointer as its niche, and a capacity",
 );
-
-enum Output {
-    Latest,
-    History(Versions),
-}
 
 struct Versions {
     absent: Vec<u32>,
@@ -294,6 +288,7 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
         cancelled: C,
         sources: &[LatestSource],
         mut predecessor_absent: impl FnMut(u32) -> Option<u32>,
+        points: impl Iterator<Item = u32>,
     ) -> Result<Self, StoreError> {
         let entry_bytes = crate::availability::entry_bytes(&entry)?;
         let bytes = sources
@@ -326,6 +321,8 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
                 },
             });
         }
+        let (versions, versions_bytes) = Versions::new(&mut admit, domains.len(), points)?;
+        let bytes = bytes.checked_add(versions_bytes).ok_or(StoreError::SizeOverflow)?;
         Ok(Self {
             core,
             chain: *chain,
@@ -339,7 +336,7 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
             domains,
             sources: None,
             recipe_bytes: bytes,
-            output: Output::Latest,
+            output: versions,
             cache: Cache::EMPTY,
             reserved: bytes,
             ended: false,
@@ -349,38 +346,11 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
         })
     }
 
-    pub(crate) fn versions(
-        mut self,
-        points: impl Iterator<Item = u32>,
-    ) -> Result<Self, StoreError> {
-        let mut bytes =
-            self.domains.len().checked_mul(size_of::<Slot>()).ok_or(StoreError::SizeOverflow)?;
-        crate::finality::admission(&mut self.admit, bytes)?;
-        let mut slots = Vec::with_capacity(self.domains.len());
-        slots.resize_with(self.domains.len(), Slot::default);
-        let mut absent = Vec::new();
-        for point in points {
-            file::raw::room(&mut absent, |growth| {
-                let wanted = bytes.checked_add(growth).ok_or(StoreError::SizeOverflow)?;
-                crate::finality::admission(&mut self.admit, growth)?;
-                bytes = wanted;
-                Ok(())
-            })?;
-            absent.push(point);
-        }
-        self.recipe_bytes = self.recipe_bytes.checked_add(bytes).ok_or(StoreError::SizeOverflow)?;
-        self.reserved = self.reserved.checked_add(bytes).ok_or(StoreError::SizeOverflow)?;
-        self.output = Output::History(Versions { absent, slots, position: Position::Before });
-        Ok(self)
-    }
-
     fn used(&self, output: &[file::Row], output_capacity: usize) -> Result<usize, StoreError> {
         let mut used =
             self.recipe_bytes.checked_add(self.cache.bytes()).ok_or(StoreError::SizeOverflow)?;
-        if let Output::History(versions) = &self.output {
-            for slot in &versions.slots {
-                used = used.checked_add(slot.capacity).ok_or(StoreError::SizeOverflow)?;
-            }
+        for slot in &self.output.slots {
+            used = used.checked_add(slot.capacity).ok_or(StoreError::SizeOverflow)?;
         }
         let from = match &self.from {
             Bound::Included(key) | Bound::Excluded(key) => key.capacity(),
@@ -529,7 +499,7 @@ struct Merge<'reader, 'published> {
     limit: Limit,
     cancelled: &'reader dyn Fn() -> bool,
     domains: &'reader [Domain],
-    mode: &'reader mut Output,
+    mode: &'reader mut Versions,
     cache: &'reader mut Cache,
     pending: &'reader mut Option<file::Row>,
     reads: &'reader mut Vec<cursor::FileReads>,
@@ -611,8 +581,8 @@ impl<'published> Merge<'_, 'published> {
         let (child, _) = storage(self.entry, &[]);
         let cursor = branch.cursor(Trie::of(child), &from);
         let mut held = Held { branch, cursor, places: Vec::new(), capacity: 0 };
-        if let (Output::History(versions), Bound::Included(resumed)) = (&*self.mode, from)
-            && let Some(after) = versions.position.after()
+        if let Bound::Included(resumed) = from
+            && let Some(after) = self.mode.position.after()
             && let Some((key, newest)) = held.cursor.write()
             && key == resumed
         {
@@ -720,20 +690,6 @@ impl<'published> Merge<'_, 'published> {
         inputs: &mut [Input<'published>],
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<bool, StoreError> {
-        let mut slots = match &*self.mode {
-            Output::Latest => {
-                reserve(
-                    self.domains
-                        .len()
-                        .checked_mul(3 * size_of::<Slot>())
-                        .ok_or(StoreError::SizeOverflow)?,
-                )?;
-                let mut slots = Vec::with_capacity(self.domains.len());
-                slots.resize_with(self.domains.len(), Slot::default);
-                slots
-            }
-            Output::History(_) => Vec::new(),
-        };
         let mut position_capacity = 0;
         reserve(size_of::<file::Row>() + 4 * size_of::<usize>())?;
         while let Some(key) = match &*self.from {
@@ -749,31 +705,8 @@ impl<'published> Merge<'_, 'published> {
             reserve(bytes.saturating_sub(position_capacity))?;
             position_capacity = position_capacity.max(bytes);
             let key = Vec::from(key);
-            if matches!(*self.mode, Output::History(_)) {
-                if let Some(done) = self.walk(key, inputs, reserve)? {
-                    return Ok(done);
-                }
-                continue;
-            }
-            forget(&mut slots);
-            if !self.gather(&key, inputs, &mut slots, reserve)? {
-                return Ok(false);
-            }
-            let winner = choose(&mut slots, self.domains)?;
-            if (self.cancelled)() {
-                return Ok(false);
-            }
-            *self.from = Bound::Excluded(key);
-            if let Some(winner) = winner {
-                let mut row = Arc::into_inner(winner.row)
-                    .expect("all other current-key candidate owners were released");
-                row.block = winner.block;
-                if winner.absent {
-                    row.delete();
-                }
-                if !append(row, self.batch, self.batch_bytes, self.pending, self.limit, reserve)? {
-                    break;
-                }
+            if let Some(done) = self.walk(key, inputs, reserve)? {
+                return Ok(done);
             }
         }
         Ok(true)
@@ -785,9 +718,7 @@ impl<'published> Merge<'_, 'published> {
         inputs: &mut [Input<'published>],
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<Option<bool>, StoreError> {
-        let Output::History(versions) = &mut *self.mode else {
-            unreachable!("only a history output walks versions");
-        };
+        let versions = &mut *self.mode;
         loop {
             let row = versions.next(
                 &key,
@@ -799,6 +730,10 @@ impl<'published> Merge<'_, 'published> {
                 self.cancelled,
             )?;
             let Some(row) = row else {
+                // reason: a cancelled walk stops inside its key, which it has not finished.
+                if (self.cancelled)() {
+                    return Ok(Some(false));
+                }
                 *self.from = Bound::Excluded(key);
                 versions.position = Position::Before;
                 forget(&mut versions.slots);
@@ -809,65 +744,6 @@ impl<'published> Merge<'_, 'published> {
                 return Ok(Some(true));
             }
         }
-    }
-
-    fn gather(
-        &self,
-        key: &[u8],
-        inputs: &mut [Input<'published>],
-        slots: &mut [Slot],
-        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-    ) -> Result<bool, StoreError> {
-        // The open rows supply their candidates before any file payload for this key is decoded.
-        for file in [false, true] {
-            for input in inputs.iter_mut() {
-                if matches!(input.native, Native::File(_)) != file
-                    || input.head.as_deref() != Some(key)
-                {
-                    continue;
-                }
-                if file {
-                    self.take_file(input, key, slots, reserve)?;
-                } else {
-                    self.take_rows(input, key, slots, reserve)?;
-                }
-                if (self.cancelled)() {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    fn take_file(
-        &self,
-        input: &mut Input<'_>,
-        key: &[u8],
-        slots: &mut [Slot],
-        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
-        while let Some(row) = input.take_key(key, self.entry, reserve, self.cancelled)? {
-            consider(row, input.descriptors.iter(), self.domains, slots, reserve)?;
-        }
-        input.locate(self.entry, self.prefix, &Bound::Excluded(key), reserve, self.cancelled)
-    }
-
-    fn take_rows(
-        &self,
-        input: &mut Input<'_>,
-        key: &[u8],
-        slots: &mut [Slot],
-        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
-        while input.row.as_ref().is_some_and(|row| row.key() == key) {
-            let row = input.row.take().expect("the mutable source holds the selected key");
-            consider(row, input.descriptors.iter(), self.domains, slots, reserve)?;
-            input.advance(self.entry, self.prefix, reserve, self.cancelled)?;
-            if (self.cancelled)() {
-                return Ok(());
-            }
-        }
-        input.locate(self.entry, self.prefix, &Bound::Excluded(key), reserve, self.cancelled)
     }
 }
 
@@ -909,26 +785,6 @@ fn forget(slots: &mut [Slot]) {
     for slot in slots {
         slot.candidate = None;
     }
-}
-
-fn choose(slots: &mut [Slot], domains: &[Domain]) -> Result<Option<Candidate>, StoreError> {
-    let mut winner: Option<Candidate> = None;
-    // reason: `slots` holds one slot for each of `domains`.
-    for (slot, domain) in slots.iter_mut().zip(domains) {
-        let Some(mut candidate) = slot.candidate.take() else { continue };
-        if let Some(point) = domain.point {
-            if file::storage(candidate.row.payload())?.is_none() {
-                continue;
-            }
-            let Some((block, absent)) = eligible(domain, point) else { continue };
-            candidate.block = block;
-            candidate.absent = absent;
-        }
-        if winner.as_ref().is_none_or(|winner| candidate.block >= winner.block) {
-            winner = Some(candidate);
-        }
-    }
-    Ok(winner)
 }
 
 fn tail_of(input: Input<'_>) -> Option<Tail> {
@@ -1014,6 +870,30 @@ fn append(
 }
 
 impl Versions {
+    /// The history output over `domains` logical windows, with the absent points it lists, and the
+    /// bytes it admitted.
+    fn new(
+        admit: &mut shukuzo_core::memory::Charge,
+        domains: usize,
+        points: impl Iterator<Item = u32>,
+    ) -> Result<(Self, usize), StoreError> {
+        let mut bytes = domains.checked_mul(size_of::<Slot>()).ok_or(StoreError::SizeOverflow)?;
+        crate::finality::admission(admit, bytes)?;
+        let mut slots = Vec::with_capacity(domains);
+        slots.resize_with(domains, Slot::default);
+        let mut absent = Vec::new();
+        for point in points {
+            file::raw::room(&mut absent, |growth| {
+                let wanted = bytes.checked_add(growth).ok_or(StoreError::SizeOverflow)?;
+                crate::finality::admission(admit, growth)?;
+                bytes = wanted;
+                Ok(())
+            })?;
+            absent.push(point);
+        }
+        Ok((Self { absent, slots, position: Position::Before }, bytes))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "version heads borrow the same admission, cancellation and logical domains as latest selection"
@@ -1241,14 +1121,14 @@ fn consider<'descriptors>(
                 Some(_) => Some((shared.block, false)),
                 None => eligible(domain, shared.block),
             };
-            let Some((block, absent)) = version else { continue };
+            let Some((block, _)) = version else { continue };
             let slot = slots.get_mut(descriptor.domain).expect("a descriptor names a slot");
             if slot.candidate.as_ref().is_some_and(|candidate| {
                 (candidate.block, candidate.row.block) > (block, shared.block)
             }) {
                 continue;
             }
-            slot.candidate = Some(Candidate { row: Arc::clone(&shared), block, absent });
+            slot.candidate = Some(Candidate { row: Arc::clone(&shared), block });
         }
     }
     Ok(())
@@ -1712,6 +1592,7 @@ mod tests {
                     absent: None,
                 }],
                 |_| None,
+                core::iter::empty(),
             )
             .unwrap()
         }
@@ -1863,6 +1744,7 @@ mod tests {
                     },
                 ],
                 |_| None,
+                absent.into_iter(),
             )
             .unwrap();
             let mut actual = Vec::new();
@@ -1871,25 +1753,27 @@ mod tests {
                 actual.extend(rows.unwrap());
                 payloads += reads.iter().map(|read| read.payloads).sum::<u64>();
             }
-            assert_eq!(actual.len(), 3);
-            assert_eq!(
-                actual[0],
-                row(1, 5),
-                "a snapshot omission or pre-window absence cannot erase a compatible-window winner"
-            );
-            if absent == Some(10) {
-                assert_eq!(actual[1].block, 10);
-                assert_eq!(actual[2].block, 10);
-                assert_eq!(file::storage(actual[1].payload()).unwrap(), None);
-                assert_eq!(file::storage(actual[2].payload()).unwrap(), None);
-            } else {
-                assert_eq!(
-                    actual[1],
+            let deleted =
+                |suffix, block| file::raw::storage(&key(suffix), block, None, 1024).unwrap();
+            // reason: the history hands every version inside the windows, each key's oldest
+            // first. A snapshot seed outside its window adds none, and a listed absence deletes
+            // each key present before it.
+            let expected = match absent {
+                None => vec![row(1, 1), row(1, 5), row(2, 1), row(3, 9)],
+                Some(8) => {
+                    vec![row(1, 1), row(1, 5), deleted(1, 8), row(2, 1), deleted(2, 8), row(3, 9)]
+                }
+                Some(_) => vec![
+                    row(1, 1),
+                    row(1, 5),
+                    deleted(1, 10),
                     row(2, 1),
-                    "a pre-window seed and absence marker are filtered before the global winner"
-                );
-                assert_eq!(actual[2], row(3, 9));
-            }
+                    deleted(2, 10),
+                    row(3, 9),
+                    deleted(3, 10),
+                ],
+            };
+            assert_eq!(actual, expected, "absent {absent:?}");
             assert_eq!(
                 payloads,
                 if seed == 1 { 3 } else { 4 },
@@ -1957,6 +1841,7 @@ mod tests {
             )
             .unwrap();
         store.core().install(store.core().opened(published).unwrap());
+        let mut complete = Vec::new();
         for cancel in [false, true] {
             let checks = AtomicUsize::new(0);
             let cancelled = || checks.fetch_add(1, Ordering::Relaxed) >= 256 && cancel;
@@ -1978,30 +1863,40 @@ mod tests {
                     absent: None,
                 }],
                 |_| None,
+                core::iter::empty(),
             )
             .unwrap();
-            let mut winners = Vec::new();
+            let mut versions = Vec::new();
+            let mut batches = Vec::new();
             let mut payloads = 0;
             for (rows, reads) in &mut cursor {
-                winners.extend(rows.unwrap());
+                let rows = rows.unwrap();
+                if !rows.is_empty() {
+                    batches.push(rows.len());
+                }
+                versions.extend(rows);
                 payloads += reads.iter().map(|read| read.payloads).sum::<u64>();
             }
             // The run's header page and its value pages: each version's value is its tag and
             // 200 bytes.
             let units = 1 + (1024 * 201_u64).div_ceil(file::raw::paged::PAGE as u64);
+            assert_eq!(versions, rows[..versions.len()], "the key's versions, oldest first");
             if cancel {
-                assert!(winners.is_empty(), "a partial key must not escape after cancellation");
+                assert!(
+                    versions.len() < rows.len() && complete.starts_with(&batches),
+                    "only the batches completed before cancellation escape: {batches:?} of {complete:?}"
+                );
                 assert!(
                     payloads > 0 && payloads < units,
                     "cancelled continuation payloads: {payloads}"
                 );
             } else {
-                assert_eq!(winners.len(), 1);
-                assert_eq!(winners[0].block, 1024);
+                assert_eq!(versions.len(), rows.len());
                 assert_eq!(
                     payloads, units,
                     "each of the key's pages is decoded once for the complete key"
                 );
+                complete = batches;
             }
             drop(cursor);
 
@@ -2059,6 +1954,7 @@ mod tests {
                 absent: None,
             }],
             |_| None,
+            core::iter::empty(),
         );
         let error = match refused {
             Err(error) => error,
@@ -2151,47 +2047,8 @@ mod tests {
                 absent: Some(10),
             });
             let query = crate::store::tests::budget();
-            let mut admit = query.charge(0).unwrap();
+            let admit = query.charge(0).unwrap();
             let cancelled = || false;
-            let mut cursor = LatestRows::new(
-                Arc::clone(store.core()),
-                &store.chain().genesis_hash(),
-                entry.clone(),
-                crate::store::Hold::Work(store.core().lease(10)),
-                prefix.clone(),
-                point::Limit { rows: 1, bytes: 32 << 10 },
-                admit.split(0),
-                &cancelled,
-                &sources,
-                |_| None,
-            )
-            .unwrap();
-            let mut actual = Vec::new();
-            let mut payloads = 0;
-            for (rows, reads) in &mut cursor {
-                actual.extend(rows.unwrap());
-                payloads += reads.iter().map(|read| read.payloads).sum::<u64>();
-            }
-            assert_eq!(actual.len(), 3);
-            assert_eq!(
-                actual[0],
-                row(1, 5, Some(StorageBytes::inline(b"a"))),
-                "a reconstructed snapshot deletion is absence before global latest selection"
-            );
-            if reconstructed {
-                assert_eq!(actual[1].block, 10);
-                assert_eq!(file::storage(actual[1].payload()).unwrap(), None);
-            } else {
-                assert_eq!(actual[1], row(2, 1, Some(StorageBytes::inline(b"b"))));
-            }
-            assert_eq!(actual[2].block, 10);
-            assert_eq!(file::storage(actual[2].payload()).unwrap(), None);
-            assert_eq!(
-                payloads, 2,
-                "each of the two files decodes its one page once, a reconstructed snapshot \
-                 reading the carried Changes page, and incompatible gap runs stay excluded"
-            );
-            drop(cursor);
             let mut versions = LatestRows::new(
                 Arc::clone(store.core()),
                 &store.chain().genesis_hash(),
@@ -2203,9 +2060,8 @@ mod tests {
                 &cancelled,
                 &sources,
                 |_| None,
+                [10].into_iter(),
             )
-            .unwrap()
-            .versions([10].into_iter())
             .unwrap();
             let mut actual = Vec::new();
             let mut payloads = 0;
@@ -2301,6 +2157,7 @@ mod tests {
                 absent: None,
             }],
             |_| None,
+            core::iter::empty(),
         )
         .unwrap();
         let selected: Vec<_> = cursor
@@ -2388,6 +2245,7 @@ mod tests {
                 &cancelled,
                 &sources,
                 |_| None,
+                core::iter::empty(),
             )
             .unwrap()
         };
@@ -2468,10 +2326,10 @@ mod tests {
                 &cancelled,
                 &sources,
                 |_| None,
+                core::iter::empty(),
             )
             .unwrap();
-            let history = cursor.versions(core::iter::empty()).unwrap();
-            let found = history.flat_map(|(batch, _)| batch.unwrap());
+            let found = cursor.flat_map(|(batch, _)| batch.unwrap());
             found.map(|row| (Vec::from(row.key()), row.block, Vec::from(row.payload()))).collect()
         };
         let whole = read(1024);

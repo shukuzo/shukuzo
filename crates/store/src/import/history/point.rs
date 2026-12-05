@@ -85,8 +85,8 @@ pub struct Rows<'borrow, R: StorageRow> {
     reads: Reads,
     seen: Option<&'borrow mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send + 'borrow)>,
     /// The publication this cursor reads for its whole life and the held part it reads over the
-    /// block's files; otherwise each batch reads the block through the current publication.
-    layers: Option<(Arc<crate::state::kept::Publication>, Arc<Branch>)>,
+    /// block's files.
+    layers: (Arc<crate::state::kept::Publication>, Arc<Branch>),
     /// A main-trie walk a caller continues across entries.
     held_cursor: Option<Cursor>,
     /// A test's signal that the first read captured its tables.
@@ -297,8 +297,10 @@ impl<R: StorageRow> Rows<'static, R> {
         chain: &H256,
         request: Request,
         hold: crate::store::Hold,
+        publication: Arc<crate::state::kept::Publication>,
     ) -> Self {
         let Request { entry, block, prefix, limit, absent, provenance, admit } = request;
+        let branch = Arc::clone(publication.layers(block).branch);
         Self {
             core,
             chain: *chain,
@@ -316,7 +318,7 @@ impl<R: StorageRow> Rows<'static, R> {
             ended: false,
             reads: Vec::new(),
             seen: None,
-            layers: None,
+            layers: (publication, branch),
             held_cursor: None,
             captured: [const { None }; capture_signals()],
             merge: None,
@@ -327,22 +329,9 @@ impl<R: StorageRow> Rows<'static, R> {
 }
 
 impl<R: StorageRow> Rows<'_, R> {
-    /// Reads the block's finalized state through `publication` alone.
-    pub(crate) fn with_publication(
-        self,
-        publication: Arc<crate::state::kept::Publication>,
-    ) -> Self {
-        let branch = Arc::clone(publication.layers(self.block).branch);
-        self.with_layers(publication, branch)
-    }
-
-    /// Reads `branch` over the block's files through `publication` alone.
-    pub(crate) fn with_layers(
-        mut self,
-        publication: Arc<crate::state::kept::Publication>,
-        branch: Arc<Branch>,
-    ) -> Self {
-        self.layers = Some((publication, branch));
+    /// Reads `branch` over the block's files in place of the publication's held part.
+    pub(crate) fn with_branch(mut self, branch: Arc<Branch>) -> Self {
+        self.layers.1 = branch;
         self
     }
 
@@ -445,14 +434,9 @@ impl<R: StorageRow> Rows<'_, R> {
         batch(&mut self.ended, result, mem::take(&mut self.reads))
     }
 
-    /// The tables a batch reads: a State's publication owns its tables and identities; a cursor
-    /// that escapes its call loads the current publication for each batch, which its lease keeps
-    /// serving its block.
+    /// The tables a batch reads, which the cursor's publication owns with their identities.
     fn tables(&self) -> Result<Arc<Committed>, StoreError> {
-        Ok(match &self.layers {
-            Some((publication, _)) => Arc::clone(publication.at(self.block)?),
-            None => self.core.published.load_full(),
-        })
+        Ok(Arc::clone(self.layers.0.at(self.block)?))
     }
 
     /// Moves the cursor past the last key a batch returned and doubles the next batch's rows.
@@ -501,7 +485,7 @@ impl<R: StorageRow> Rows<'_, R> {
                 (Vec::new(), boundary, Some(Opened { held: self.held_cursor.take(), ..opened }))
             }
         };
-        let branch = held_part(self.layers.as_ref(), published, self.block);
+        let branch = &self.layers.1;
         #[expect(clippy::disallowed_methods, reason = "an unbounded cursor has no kept lower key")]
         let frame = Frame {
             provenance: self.provenance,
@@ -531,11 +515,9 @@ impl<R: StorageRow> Rows<'_, R> {
         let last = result.as_ref().ok().and_then(Option::as_ref).and_then(|output| output.last());
         self.resume_after(last.map(|last| Vec::from(last.key(branch))));
         measured(&mut inputs, &mut self.reads);
-        // reason: only a State's cursor keeps its sources between batches: the State holds
-        // the publication anyway, while a cursor that escapes its call (SQL) holds no
-        // publication between batches, as a read transaction lives exactly as long as its
-        // publication. An ended source stays: a run it handed reads its value through it.
-        if matches!(result, Ok(Some(_))) && self.layers.is_some() {
+        // reason: the cursor holds its publication, so its sources stay open between batches. An
+        // ended source stays: a run it handed reads its value through it.
+        if matches!(result, Ok(Some(_))) {
             self.merge = Some(Box::new(Merge {
                 tables,
                 boundary,
@@ -543,23 +525,10 @@ impl<R: StorageRow> Rows<'_, R> {
                 bytes: used - counters - handed,
                 spare,
             }));
-        } else if matches!(result, Ok(None)) && self.layers.is_some() {
+        } else if matches!(result, Ok(None)) {
             self.held_cursor = inputs.into_iter().find_map(Input::into_held);
         }
         result
-    }
-}
-
-/// The held part a batch reads: its cursor's own, or the block's in `published`, the publication
-/// the batch loaded.
-fn held_part<'read>(
-    layers: Option<&'read (Arc<crate::state::kept::Publication>, Arc<Branch>)>,
-    published: &'read Committed,
-    block: u32,
-) -> &'read Arc<Branch> {
-    match layers {
-        Some((_, branch)) => branch,
-        None => published.branch_at(block),
     }
 }
 
@@ -3005,7 +2974,7 @@ pub(crate) fn read(
         ended: false,
         reads: Vec::new(),
         seen: Some(seen),
-        layers: Some((publication, branch)),
+        layers: (publication, branch),
         held_cursor: None,
         captured: [const { None }; capture_signals()],
         merge: None,
@@ -3292,6 +3261,7 @@ pub(crate) mod tests {
                     admit,
                 },
                 crate::store::Hold::Work(store.core().lease(1)),
+                Arc::new(crate::state::kept::Publication::current(store.core())),
             );
             rows.seek(
                 &Bound::Included(&keys[0]),
@@ -3333,6 +3303,7 @@ pub(crate) mod tests {
                     admit: shukuzo_core::memory::Charge::default(),
                 },
                 crate::store::Hold::Work(store.core().lease(1)),
+                Arc::new(crate::state::kept::Publication::current(store.core())),
             );
             rows.seek(&from, &to).unwrap();
             assert!(rows.next().is_none());
@@ -3350,6 +3321,7 @@ pub(crate) mod tests {
                 admit: shukuzo_core::memory::Charge::default(),
             },
             crate::store::Hold::Work(store.core().lease(1)),
+            Arc::new(crate::state::kept::Publication::current(store.core())),
         );
         rows.seek(&Bound::Unbounded, &Bound::Excluded(&keys[2])).unwrap();
         assert!(rows.seek(&Bound::Unbounded, &Bound::Excluded(&keys[2])).is_err());
@@ -4110,6 +4082,7 @@ pub(crate) mod tests {
                 Entry::Main(Entry::of(&prefix).into_owned())
             };
             let mut expected = std::collections::BTreeMap::new();
+            let mut versions = Vec::new();
             let mut published = store.core().facts();
             let last = if overlap { 2 } else { 1 };
             for block in 1..=last {
@@ -4139,6 +4112,7 @@ pub(crate) mod tests {
                         )
                         .unwrap();
                         let _ = expected.insert(key.clone(), row.clone());
+                        versions.push(row.clone());
                         row
                     })
                     .collect::<Vec<_>>();
@@ -4222,6 +4196,7 @@ pub(crate) mod tests {
                         admit,
                     },
                     crate::store::Hold::Work(store.core().lease(last)),
+                    Arc::new(crate::state::kept::Publication::current(store.core())),
                 );
                 let wanted = match &start {
                     Some(start) => {
@@ -4299,13 +4274,18 @@ pub(crate) mod tests {
                 &cancelled,
                 &sources,
                 |_| None,
+                core::iter::empty(),
             )
             .unwrap();
             let mut decoded = std::collections::BTreeMap::new();
 
             let mut selected_batches = 0_u64;
-            let mut wanted = expected.iter();
-            for _ in 0..=expected.len() {
+            // reason: the selection hands every version in its window, each key's oldest first.
+            versions.sort_by(|left: &file::Row, right| {
+                (left.key(), left.block).cmp(&(right.key(), right.block))
+            });
+            let mut wanted = versions.iter();
+            for _ in 0..=versions.len() {
                 let Some((batch, reads)) = selected.next() else {
                     break;
                 };
@@ -4316,7 +4296,7 @@ pub(crate) mod tests {
                     assert_eq!(
                         Some(row),
                         wanted.next(),
-                        "selected pages follow the finite expected key order"
+                        "selected pages follow the finite expected version order"
                     );
                 }
                 assert!(
@@ -4328,7 +4308,7 @@ pub(crate) mod tests {
                     *decoded.entry(file.hash()).or_insert(0) += payloads;
                 }
             }
-            assert!(wanted.next().is_none(), "selected cursor returned every expected key");
+            assert!(wanted.next().is_none(), "selected cursor returned every expected version");
             assert!(selected.next().is_none(), "selected cursor ended after its expected keys");
             assert_eq!(decoded.len(), last as usize);
 
@@ -4439,6 +4419,7 @@ pub(crate) mod tests {
                     admit,
                 },
                 crate::store::Hold::Work(store.core().lease(at)),
+                Arc::new(crate::state::kept::Publication::current(store.core())),
             )
             .growing(1);
             let wanted = if start {
@@ -4482,8 +4463,8 @@ pub(crate) mod tests {
                 admit,
             },
             crate::store::Hold::Work(store.core().lease(last)),
-        )
-        .with_publication(Arc::new(crate::state::kept::Publication::current(store.core())));
+            Arc::new(crate::state::kept::Publication::current(store.core())),
+        );
         let mut admitted = Vec::new();
         while let Some((rows, _)) = cursor.next() {
             assert!(rows.unwrap().len() <= 1);
@@ -4563,6 +4544,7 @@ pub(crate) mod tests {
                 admit,
             },
             crate::store::Hold::Work(store.core().lease(1)),
+            Arc::new(crate::state::kept::Publication::current(store.core())),
         );
         let from = [prefix.as_slice(), &vec![0; BOUND - prefix.len()]].concat();
         cursor.seek(&Bound::Excluded(&from), &Bound::Unbounded).unwrap();
@@ -4647,8 +4629,8 @@ pub(crate) mod tests {
                 admit,
             },
             crate::store::Hold::Work(store.core().lease(1)),
+            Arc::new(crate::state::kept::Publication::current(store.core())),
         )
-        .with_publication(Arc::new(crate::state::kept::Publication::current(store.core())))
         .growing(1);
         EXAMINED.set(0);
         let mut taken = 0;
@@ -4673,7 +4655,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn native_tail_reselects_when_the_snapshot_boundary_advances() {
+    fn a_cursor_keeps_its_publication_when_the_snapshot_boundary_advances() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
             directory.path(),
@@ -4742,6 +4724,7 @@ pub(crate) mod tests {
                 admit,
             },
             crate::store::Hold::Work(store.core().lease(4)),
+            Arc::new(crate::state::kept::Publication::current(store.core())),
         );
         assert_eq!(cursor.next().unwrap().0.unwrap(), rows[..73]);
         let mut published = store.core().facts();
@@ -4760,9 +4743,10 @@ pub(crate) mod tests {
             pages.0 += reads.iter().map(|read| read.payloads).sum::<u64>();
             pages.1 += reads.iter().map(|read| read.cached).sum::<u64>();
         }
-        assert_eq!(actual, rows[255..]);
-        // reason: the first batch decoded the changes file's one page into the store's cache.
-        assert_eq!(pages, (0, 1));
+        // reason: the cursor reads the publication it was given, which a later snapshot does not
+        // change, and resumes the sources the first batch opened on its decoded page.
+        assert_eq!(actual, rows[73..]);
+        assert_eq!(pages, (0, 0));
     }
 
     /// A flat row reports the block its row names, and an admission refused before its copy
@@ -5189,6 +5173,7 @@ pub(crate) mod tests {
                     admit: shukuzo_core::memory::Charge::default(),
                 },
                 crate::store::Hold::Work(store.core().lease(1)),
+                Arc::new(crate::state::kept::Publication::current(store.core())),
             );
             let actual = cursor.by_ref().flat_map(|(rows, _)| rows.unwrap()).collect::<Vec<_>>();
             assert_eq!(

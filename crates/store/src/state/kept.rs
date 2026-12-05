@@ -796,8 +796,9 @@ impl<R: StorageRow> HistoryRows<R> {
                 admit,
             },
             self.publication.hold(block),
+            Arc::clone(&self.publication),
         )
-        .with_layers(Arc::clone(&self.publication), Arc::clone(branch))
+        .with_branch(Arc::clone(branch))
         .growing(self.batch);
         rows.seek(&from, &self.to.as_ref().map(Vec::as_slice))?;
         Ok(rows)

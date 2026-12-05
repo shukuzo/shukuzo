@@ -1403,6 +1403,7 @@ fn a_client_point_read_below_the_window_refuses() {
                 admit: shukuzo_core::memory::Charge::default(),
             },
             hold,
+            Arc::new(crate::state::kept::Publication::current(store.core())),
         )
     };
     let worked = point(crate::store::Hold::Work(store.core().lease(4095)));

@@ -720,6 +720,7 @@ fn key_pages_resume_after_a_range_merge_replaces_segments() {
             admit,
         },
         crate::store::Hold::Work(store.core().lease(31)),
+        Arc::new(crate::state::kept::Publication::current(store.core())),
     );
     let mut found = cursor.next().unwrap().0.unwrap();
     assert_eq!(found, expected[..8]);

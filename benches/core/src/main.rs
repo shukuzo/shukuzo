@@ -1,7 +1,7 @@
 //! The core library's benchmarks, one module per subject: `cargo run --locked --profile production -p shukuzo-core_bench -- value`
 //! runs one.
 //!
-//! With no argument it checks its section of the workspace counts file.
+//! With no argument it prints the counts of every group.
 
 mod agreements;
 #[path = "../../allocator.rs"]

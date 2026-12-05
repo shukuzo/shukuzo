@@ -23,6 +23,7 @@ pub const GLOBAL: Allocator = tikv_jemallocator::Jemalloc;
 #[cfg(not(target_os = "linux"))]
 pub const GLOBAL: Allocator = std::alloc::System;
 
-#[cfg(target_os = "linux")]
+// Exported on every target so the crate holds unsafe code in every build; only jemalloc, the Linux
+// allocator, reads it.
 #[unsafe(export_name = "malloc_conf")]
 static MALLOC_CONF: Option<&u8> = b"background_thread:true,thp:never\0".first();

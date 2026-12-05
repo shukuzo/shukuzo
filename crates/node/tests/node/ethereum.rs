@@ -144,11 +144,11 @@ impl Reading {
 }
 
 fn manifest() -> Manifest {
-    serde_json::from_str(include_str!("../../../vectors/ethereum/manifest.json")).unwrap()
+    serde_json::from_str(include_str!("../../../../vectors/ethereum/manifest.json")).unwrap()
 }
 
 fn declarations() -> Declarations {
-    serde_json::from_str(include_str!("../../../vectors/ethereum/declarations.json")).unwrap()
+    serde_json::from_str(include_str!("../../../../vectors/ethereum/declarations.json")).unwrap()
 }
 
 fn nonempty(value: &str) {

@@ -5007,6 +5007,7 @@ pub(crate) mod tests {
                         admit: shukuzo_core::memory::Charge::default(),
                     },
                     crate::store::Hold::Work(store.core().lease(begun)),
+                    Arc::new(crate::state::kept::Publication::current(store.core())),
                 )
                 .with_capture(captured);
                 cursor

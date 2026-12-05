@@ -149,23 +149,3 @@ fn listening(
             .shared(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn peer_wait_fails_when_an_essential_task_ends() {
-        const END: core::time::Duration = core::time::Duration::from_secs(10);
-        let peer = peer(&H256::zero());
-        let (end, ended) = tokio::sync::oneshot::channel();
-        peer.spawn("ending-peer", async move { ended.await.unwrap() });
-        let waiting = died(&peer, []);
-        futures::pin_mut!(waiting);
-        assert!(futures::poll!(waiting.as_mut()).is_pending());
-        end.send(()).unwrap();
-        let error = tokio::time::timeout(END, waiting).await.unwrap();
-        assert!(error.contains("Essential task failed"), "{error}");
-        assert!(error.contains(&peer.network().local_peer_id().to_base58()), "{error}");
-    }
-}

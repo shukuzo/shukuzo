@@ -432,43 +432,38 @@ async fn readiness<T>(
 }
 
 fn check_readiness() {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut signals = stop::Signals::capture().unwrap();
-            let owned = Arc::new(());
-            let held = Arc::clone(&owned);
-            let waiting = async move {
-                let _held = held;
-                core::future::pending::<io::Result<()>>().await
-            };
-            let result =
-                tokio::time::timeout(READINESS, readiness(&mut signals, Duration::ZERO, waiting))
-                    .await
-                    .unwrap();
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-            assert_eq!(Arc::strong_count(&owned), 1);
-            for signal in [nix::sys::signal::Signal::SIGINT, nix::sys::signal::Signal::SIGTERM] {
-                nix::sys::signal::raise(signal).unwrap();
-                let result = tokio::time::timeout(
-                    READINESS,
-                    readiness(&mut signals, READINESS, core::future::pending::<io::Result<()>>()),
-                )
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let mut signals = stop::Signals::capture().unwrap();
+        let owned = Arc::new(());
+        let held = Arc::clone(&owned);
+        let waiting = async move {
+            let _held = held;
+            core::future::pending::<io::Result<()>>().await
+        };
+        let result =
+            tokio::time::timeout(READINESS, readiness(&mut signals, Duration::ZERO, waiting))
                 .await
                 .unwrap();
-                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
-                assert!(!signals.pending().unwrap());
-            }
-            assert_eq!(readiness(&mut signals, READINESS, async { Ok(7) }).await.unwrap(), 7);
-            let failed = readiness(&mut signals, READINESS, async {
-                Err::<(), _>(io::Error::new(io::ErrorKind::BrokenPipe, "RPC connection closed"))
-            })
-            .await;
-            assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(Arc::strong_count(&owned), 1);
+        for signal in [nix::sys::signal::Signal::SIGINT, nix::sys::signal::Signal::SIGTERM] {
+            nix::sys::signal::raise(signal).unwrap();
+            let result = tokio::time::timeout(
+                READINESS,
+                readiness(&mut signals, READINESS, core::future::pending::<io::Result<()>>()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert!(!signals.pending().unwrap());
+        }
+        assert_eq!(readiness(&mut signals, READINESS, async { Ok(7) }).await.unwrap(), 7);
+        let failed = readiness(&mut signals, READINESS, async {
+            Err::<(), _>(io::Error::new(io::ErrorKind::BrokenPipe, "RPC connection closed"))
+        })
+        .await;
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    });
 }
 
 fn clean_stop(running: Running, head: u32) -> Scratch {

@@ -42,7 +42,7 @@ sp-crypto-hashing.workspace = true
 sp-runtime = { workspace = true, features = ["serde"] }
 sp-storage.workspace = true
 sp-trie.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync"] }
 tonic.workspace = true
 
 [lints]

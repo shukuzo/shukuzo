@@ -692,11 +692,8 @@ impl History {
                 admit,
             },
             self.body_source.hold(block),
-        )
-        .with_publication(Arc::new(crate::state::kept::Publication::new(
-            &self.core,
-            Arc::clone(&self.sources),
-        ))))
+            Arc::new(crate::state::kept::Publication::new(&self.core, Arc::clone(&self.sources))),
+        ))
     }
 
     /// Raw storage versions from captured logical windows, selected before typed decoding, with
@@ -746,9 +743,10 @@ impl History {
             cancelled,
             sources,
             |point| self.empty_anchor(&empty.blocks, entry, point),
+            absent.iter().copied(),
         )?;
         rows.capture_from(&self.sources)?;
-        rows.versions(absent.iter().copied())
+        Ok(rows)
     }
 
     /// One exact raw value, resolved and released within this call.
