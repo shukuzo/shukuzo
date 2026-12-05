@@ -2911,10 +2911,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
                 closing: Arc::clone(&closing),
                 sync: shukuzo_store::sync::testing::observed,
             },
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: service::CACHE_BYTES,
-                open_files: service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
         },
         None,
         &crate::RANDOMNESS,

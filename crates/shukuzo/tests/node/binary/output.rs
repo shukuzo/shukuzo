@@ -325,14 +325,14 @@ fn status(rpc: &str, prometheus: &str) {
             .parse::<u64>()
             .unwrap()
     };
-    // reason: the limit is the share beside one descriptor for each thread of the binary's pools.
-    let pools = shukuzo_node::service::pools().unwrap();
-    let threads = pools.state.current_num_threads() + pools.closing.current_num_threads();
-    assert_eq!(
-        descriptors("shukuzo_open_files_limit"),
-        u64::from(shukuzo_node::service::OPEN_FILES.get()) + u64::try_from(threads).unwrap(),
-        "{phases}"
-    );
+    // reason: the node raises its open-file limit to the hard limit it inherits from this process.
+    let limits = fs::read_to_string("/proc/self/limits").unwrap();
+    let hard = limits
+        .lines()
+        .find(|line| line.starts_with("Max open files"))
+        .and_then(|line| line.split_whitespace().nth(4))
+        .unwrap();
+    assert_eq!(descriptors("shukuzo_open_files_limit"), hard.parse::<u64>().unwrap(), "{phases}");
     assert!(
         descriptors("shukuzo_open_files") <= descriptors("shukuzo_open_files_limit"),
         "{phases}"

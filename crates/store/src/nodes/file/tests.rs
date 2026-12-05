@@ -11,7 +11,6 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 
 use crate::StoreError;
 use crate::changes::{Journal, NodeRow};
-use crate::file::Descriptors;
 use crate::nodes::branches::BRANCHES;
 use crate::nodes::file::{FORMAT, NodeRanges, Records, TRAILER, apply, extend, load, path};
 
@@ -66,7 +65,6 @@ pub(crate) fn release_writer(bytes: usize) {
 fn oversized_file_is_refused_before_allocating_its_body() {
     let directory = shukuzo_test_utils::directory::scratch();
     std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 4);
     let file = std::fs::File::create(path(directory.path(), 0)).unwrap();
     file.set_len(u64::from(u32::MAX) + TRAILER as u64 + 1).unwrap();
     BEFORE_ALLOCATION.set(Some(Box::new(|length| {
@@ -75,7 +73,7 @@ fn oversized_file_is_refused_before_allocating_its_body() {
             "allocating {length} bytes for an oversized node file"
         );
     })));
-    let Err(error) = load(directory.path(), &readers, &BTreeSet::from([0]), 32) else {
+    let Err(error) = load(directory.path(), &BTreeSet::from([0]), 32) else {
         panic!("an oversized node file was opened");
     };
     drop(BEFORE_ALLOCATION.take());
@@ -87,7 +85,6 @@ fn cold_index_releases_dead_and_duplicate_key_bytes() {
     for surviving in [false, true] {
         let directory = shukuzo_test_utils::directory::scratch();
         std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-        let readers = crate::store::tests::descriptors(directory.path(), 4);
         let writes = crate::metrics::Writes::build(crate::sync::testing::observed).unwrap();
         let node = b"node";
         let key = keyed(&[0x70; 128], node);
@@ -104,16 +101,10 @@ fn cold_index_releases_dead_and_duplicate_key_bytes() {
         let removed =
             Journal::new(Vec::<NodeRow<Vec<u8>>>::new(), vec![(key.clone(), (-1, 0))]).unwrap();
         for (first, journal) in [inserted, removed].iter().enumerate() {
-            let _ = write(
-                directory.path(),
-                &readers,
-                &writes,
-                first as u32,
-                &encode([journal]).unwrap(),
-            )
-            .unwrap();
+            let _ = write(directory.path(), &writes, first as u32, &encode([journal]).unwrap())
+                .unwrap();
         }
-        let nodes = load(directory.path(), &readers, &BTreeSet::from([0, 1]), 32).unwrap();
+        let nodes = load(directory.path(), &BTreeSet::from([0, 1]), 32).unwrap();
         let keys = nodes.values().next().unwrap().keys().unwrap();
         assert_eq!(keys.indexed.keys.len(), usize::from(surviving));
         assert_eq!(keys.indexed.bytes.as_slice(), if surviving { key.as_slice() } else { &[] });
@@ -124,7 +115,6 @@ fn cold_index_releases_dead_and_duplicate_key_bytes() {
 fn indexing_materializes_no_node_payloads() {
     let directory = shukuzo_test_utils::directory::scratch();
     std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 4);
     let writes = crate::metrics::Writes::build(crate::sync::testing::observed).unwrap();
     let first = vec![7; 128 << 10];
     let second = vec![8; 128 << 10];
@@ -135,8 +125,8 @@ fn indexing_materializes_no_node_payloads() {
         vec![],
     )
     .unwrap();
-    let _ = write(directory.path(), &readers, &writes, 0, &encode([&journal]).unwrap()).unwrap();
-    let mut nodes = load(directory.path(), &readers, &BTreeSet::from([0]), 32).unwrap();
+    let _ = write(directory.path(), &writes, 0, &encode([&journal]).unwrap()).unwrap();
+    let mut nodes = load(directory.path(), &BTreeSet::from([0]), 32).unwrap();
     PAYLOAD_BYTES.set(0);
     assert_eq!(super::node(&nodes, &first_key).unwrap(), Some(first));
     let cold = PAYLOAD_BYTES.replace(0);
@@ -146,7 +136,7 @@ fn indexing_materializes_no_node_payloads() {
     )
     .unwrap();
     let bytes = encode([&journal]).unwrap();
-    let file = write(directory.path(), &readers, &writes, 1, &bytes).unwrap();
+    let file = write(directory.path(), &writes, 1, &bytes).unwrap();
     extend(&mut nodes, file, 32).unwrap();
     let extended = PAYLOAD_BYTES.replace(0);
     assert_eq!(super::node(&nodes, &second_key).unwrap(), Some(second));
@@ -157,7 +147,6 @@ fn indexing_materializes_no_node_payloads() {
 fn drained_only_removals_release_their_entries() {
     let directory = shukuzo_test_utils::directory::scratch();
     std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 4);
     let writes = crate::metrics::Writes::build(crate::sync::testing::observed).unwrap();
     let base = keyed(&[0x70], b"base");
     let inserted = keyed(&[0x71], b"inserted");
@@ -167,8 +156,8 @@ fn drained_only_removals_release_their_entries() {
         vec![],
     )
     .unwrap();
-    let _ = write(directory.path(), &readers, &writes, 0, &encode([&journal]).unwrap()).unwrap();
-    let mut nodes = load(directory.path(), &readers, &BTreeSet::from([0]), 32).unwrap();
+    let _ = write(directory.path(), &writes, 0, &encode([&journal]).unwrap()).unwrap();
+    let mut nodes = load(directory.path(), &BTreeSet::from([0]), 32).unwrap();
     assert_eq!(super::node(&nodes, &base).unwrap(), Some(b"base".to_vec()));
     let journal = Journal::new(
         vec![NodeRow { key: inserted.clone(), node: b"inserted".to_vec(), count: 1, branch: 0 }],
@@ -176,7 +165,7 @@ fn drained_only_removals_release_their_entries() {
     )
     .unwrap();
     let bytes = encode([&journal]).unwrap();
-    let file = write(directory.path(), &readers, &writes, 1, &bytes).unwrap();
+    let file = write(directory.path(), &writes, 1, &bytes).unwrap();
     extend(&mut nodes, file, 32).unwrap();
     assert_eq!(super::node(&nodes, &inserted).unwrap(), Some(b"inserted".to_vec()));
     let journal = Journal::new(
@@ -188,7 +177,7 @@ fn drained_only_removals_release_their_entries() {
     )
     .unwrap();
     let bytes = encode([&journal]).unwrap();
-    let file = write(directory.path(), &readers, &writes, 2, &bytes).unwrap();
+    let file = write(directory.path(), &writes, 2, &bytes).unwrap();
     extend(&mut nodes, file, 32).unwrap();
     let keys = nodes.values().next().unwrap().keys().unwrap();
     assert!(matches!(keys.drained.get(base.as_slice()), Some(None)));
@@ -262,7 +251,6 @@ pub(crate) fn applied(
     table: &mut redb::Table<'_, &'static [u8], (i32, &'static [u8])>,
 ) -> BTreeMap<Vec<u8>, i64> {
     std::fs::create_dir_all(directory.join(super::DIRECTORY)).unwrap();
-    let readers = crate::store::tests::descriptors(directory, 4);
     let writes = crate::metrics::Writes::build(crate::sync::testing::observed).unwrap();
     let mut nodes = NodeRanges::new_sync();
     let mut deltas = BTreeMap::<Vec<u8>, i64>::new();
@@ -277,7 +265,7 @@ pub(crate) fn applied(
             }
         }
         let bytes = encode(journals.iter().copied()).unwrap();
-        let file = write(directory, &readers, &writes, first, &bytes).unwrap();
+        let file = write(directory, &writes, first, &bytes).unwrap();
         // reason: one range holds every generation file.
         extend(&mut nodes, file, u32::MAX).unwrap();
     }
@@ -459,7 +447,6 @@ fn drained_node_bytes_round_trip_a_fixed_generation() {
     ];
     let directory = shukuzo_test_utils::directory::scratch();
     std::fs::create_dir(directory.path().join("nodes")).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 4);
     let writes = crate::metrics::Writes::build(crate::sync::testing::observed).unwrap();
     let node = b"node".as_slice();
     let key = keyed(&[0x01], node);
@@ -468,14 +455,13 @@ fn drained_node_bytes_round_trip_a_fixed_generation() {
         Vec::new(),
     )
     .unwrap();
-    let generation =
-        super::write(directory.path(), &readers, &writes, 32, [journal.cursor()]).unwrap();
+    let generation = super::write(directory.path(), &writes, 32, [journal.cursor()]).unwrap();
     let file = path(directory.path(), 32);
     assert_eq!(std::fs::read(&file).unwrap(), GOLDEN);
     drop(generation);
 
     std::fs::write(&file, GOLDEN).unwrap();
-    let nodes = load(directory.path(), &readers, &BTreeSet::from([32]), 64).unwrap();
+    let nodes = load(directory.path(), &BTreeSet::from([32]), 64).unwrap();
     assert_eq!(super::node(&nodes, &key).unwrap().as_deref(), Some(node));
 }
 
@@ -509,14 +495,13 @@ fn open_refuses_an_earlier_node_file() {
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 4);
     let file = path(directory.path(), 32);
     // reason: the earlier layouts carry no version marker, so none was read.
     for bytes in
         [earlier(&[&journal]), earlier(&[]), legacy(&[&journal], true), legacy(&[&journal], false)]
     {
         std::fs::write(&file, &bytes).unwrap();
-        let Err(error) = load(directory.path(), &readers, &BTreeSet::from([32]), 64) else {
+        let Err(error) = load(directory.path(), &BTreeSet::from([32]), 64) else {
             panic!("an earlier node file was opened");
         };
         assert!(
@@ -540,7 +525,7 @@ fn open_refuses_an_earlier_node_file() {
     let marker = signed.len() - 2;
     signed[marker..].copy_from_slice(b"+2");
     std::fs::write(&file, &signed).unwrap();
-    let Err(error) = load(directory.path(), &readers, &BTreeSet::from([32]), 64) else {
+    let Err(error) = load(directory.path(), &BTreeSet::from([32]), 64) else {
         panic!("a node file with a signed version was opened");
     };
     assert!(
@@ -555,7 +540,7 @@ fn open_refuses_an_earlier_node_file() {
         "{error:?}"
     );
     std::fs::write(&file, encode([&journal]).unwrap()).unwrap();
-    let nodes = load(directory.path(), &readers, &BTreeSet::from([32]), 64).unwrap();
+    let nodes = load(directory.path(), &BTreeSet::from([32]), 64).unwrap();
     assert!(nodes.values().all(|range| range.keys.get().is_none()), "the open indexes no range");
     for _ in 0..2 {
         assert_eq!(super::node(&nodes, &keyed(&[0x01], node)).unwrap().as_deref(), Some(node));
@@ -574,12 +559,11 @@ fn a_node_read_refuses_a_node_file_with_a_flipped_bit() {
     let bytes = encode([&journal]).unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 4);
     for bit in 0..bytes.len() * 8 {
         let mut flipped = bytes.clone();
         flipped[bit / 8] ^= 1 << (bit % 8);
         std::fs::write(path(directory.path(), 32), &flipped).unwrap();
-        let loaded = load(directory.path(), &readers, &BTreeSet::from([32]), 64);
+        let loaded = load(directory.path(), &BTreeSet::from([32]), 64);
         if bit / 8 >= bytes.len() - FORMAT.len() {
             // reason: a flipped marker reads as the version its two digits still name, if any.
             let marker = &flipped[flipped.len() - FORMAT.len()..];
@@ -656,10 +640,7 @@ fn slice_node_files_decode_to_their_journals() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -825,14 +806,13 @@ fn a_range_indexed_at_once_reads_as_one_extended_by_each_generation() {
     ];
     let directory = shukuzo_test_utils::directory::scratch();
     std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 4);
     let writes = crate::metrics::Writes::build(crate::sync::testing::observed).unwrap();
     let mut extended = NodeRanges::new_sync();
     for ((first, journal), expected) in (0u32..).zip(&generations).zip(expected) {
         let bytes = encode([journal]).unwrap();
-        let file = write(directory.path(), &readers, &writes, first, &bytes).unwrap();
+        let file = write(directory.path(), &writes, first, &bytes).unwrap();
         extend(&mut extended, file, u32::MAX).unwrap();
-        let at_once = load(directory.path(), &readers, &(0..=first).collect(), u32::MAX).unwrap();
+        let at_once = load(directory.path(), &(0..=first).collect(), u32::MAX).unwrap();
         for (key, expected) in [&inserted, &kept, &applied].into_iter().zip(expected) {
             let extended = super::node(&extended, key).unwrap();
             assert_eq!(extended.as_deref(), expected, "generation {first}");
@@ -855,9 +835,8 @@ fn indexing_hashes_no_node_and_a_read_checks_the_hash() {
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 4);
     std::fs::write(path(directory.path(), 32), encode([&journal]).unwrap()).unwrap();
-    let nodes = load(directory.path(), &readers, &BTreeSet::from([32]), 64).unwrap();
+    let nodes = load(directory.path(), &BTreeSet::from([32]), 64).unwrap();
     let range = nodes.values().next().unwrap();
     assert!(range.keys().unwrap().get(&key).is_some(), "the record is indexed");
     match super::node(&nodes, &key) {
@@ -1091,7 +1070,6 @@ fn buffered<'journal>(
 
 fn write(
     directory: &Path,
-    readers: &Arc<Descriptors>,
     writes: &crate::metrics::Writes,
     first: u32,
     bytes: &[u8],
@@ -1105,8 +1083,7 @@ fn write(
     writes.node_syncs.inc();
     let named = path(directory, first);
     temporary.persist(&named).map_err(|error| StoreError::Rename(error.error))?;
-    let metadata = output.metadata().map_err(StoreError::Inspect)?;
-    Ok(Arc::new(super::File::new(named, first, &metadata, readers)))
+    Ok(Arc::new(super::File { input: output, first }))
 }
 
 #[test]
@@ -1116,11 +1093,10 @@ fn surviving_node_output_workspace_is_bounded() {
     let store = chain.open(sources.path(), None);
     let directory = shukuzo_test_utils::directory::scratch();
     std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 4);
     let writes = crate::metrics::Writes::build(crate::sync::testing::observed).unwrap();
     let empty = encode(core::iter::empty::<&Journal>()).unwrap();
-    let _ = write(directory.path(), &readers, &writes, 0, &empty).unwrap();
-    let base = load(directory.path(), &readers, &BTreeSet::from([0]), 4096).unwrap();
+    let _ = write(directory.path(), &writes, 0, &empty).unwrap();
+    let base = load(directory.path(), &BTreeSet::from([0]), 4096).unwrap();
     let mut next = 1;
     for indexed in [false, true] {
         if indexed {
@@ -1146,7 +1122,7 @@ fn surviving_node_output_workspace_is_bounded() {
                 next += 2;
                 let ((before_file, before_nodes), before_peak) = crate::tests::allocated(|| {
                     let bytes = buffered(sources.iter().map(|source| source.cursor())).unwrap();
-                    let file = write(directory.path(), &readers, &writes, first, &bytes).unwrap();
+                    let file = write(directory.path(), &writes, first, &bytes).unwrap();
                     let mut nodes = base.clone();
                     buffered_extend(&mut nodes, Arc::clone(&file), &bytes, 4096).unwrap();
                     drop(bytes);
@@ -1155,7 +1131,7 @@ fn surviving_node_output_workspace_is_bounded() {
                 let reading = crate::tests::journals::Reading::new();
                 PAYLOAD_BYTES.set(0);
                 let ((file, nodes), peak) = crate::tests::allocated(|| {
-                    let file = super::write(directory.path(), &readers, &writes, first + 1, sources.iter().map(|source| source.cursor())).unwrap();
+                    let file = super::write(directory.path(), &writes, first + 1, sources.iter().map(|source| source.cursor())).unwrap();
                     let mut nodes = base.clone();
                     extend(&mut nodes, Arc::clone(&file), 4096).unwrap();
                     (file, nodes)
@@ -1208,7 +1184,6 @@ fn surviving_node_output_workspace_is_bounded() {
 fn failed_node_output_keeps_no_name_or_metrics() {
     let directory = shukuzo_test_utils::directory::scratch();
     std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 4);
     let writes = crate::metrics::Writes::build(crate::sync::testing::observed).unwrap();
     let first = Journal::new(
         Vec::<NodeRow<Vec<u8>>>::new(),
@@ -1216,8 +1191,7 @@ fn failed_node_output_keeps_no_name_or_metrics() {
     )
     .unwrap();
     let last = Journal::new(Vec::<NodeRow<Vec<u8>>>::new(), vec![(b"z".to_vec(), (1, 0))]).unwrap();
-    let Err(error) =
-        super::write(directory.path(), &readers, &writes, 32, [first.cursor(), last.cursor()])
+    let Err(error) = super::write(directory.path(), &writes, 32, [first.cursor(), last.cursor()])
     else {
         panic!("an overflowing node file was written");
     };
@@ -1233,11 +1207,10 @@ fn streamed_index_refuses_payload_corruption_before_installing() {
     use std::os::unix::fs::FileExt as _;
     let directory = shukuzo_test_utils::directory::scratch();
     std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 4);
     let writes = crate::metrics::Writes::build(crate::sync::testing::observed).unwrap();
     let empty = encode(core::iter::empty::<&Journal>()).unwrap();
-    let _ = write(directory.path(), &readers, &writes, 0, &empty).unwrap();
-    let mut nodes = load(directory.path(), &readers, &BTreeSet::from([0]), 4096).unwrap();
+    let _ = write(directory.path(), &writes, 0, &empty).unwrap();
+    let mut nodes = load(directory.path(), &BTreeSet::from([0]), 4096).unwrap();
     assert!(nodes.values().next().unwrap().keys().unwrap().indexed.keys.is_empty());
     let previous = Arc::clone(&nodes.values().next().unwrap().keys);
     let journal = Journal::new(
@@ -1250,14 +1223,14 @@ fn streamed_index_refuses_payload_corruption_before_installing() {
         Vec::new(),
     )
     .unwrap();
-    let file = super::write(directory.path(), &readers, &writes, 32, [journal.cursor()]).unwrap();
+    let file = super::write(directory.path(), &writes, 32, [journal.cursor()]).unwrap();
     let bytes = std::fs::read(path(directory.path(), 32)).unwrap();
     let (body, trailer) = bytes.split_last_chunk::<TRAILER>().unwrap();
     let mut records = Records::new(body, body.len() as u64, *trailer).unwrap();
     let at = records.record().unwrap().unwrap().0.node.unwrap();
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&file.path)
+        .open(path(directory.path(), 32))
         .unwrap()
         .write_all_at(&[8], u64::from(at))
         .unwrap();
@@ -1271,18 +1244,18 @@ fn streamed_index_refuses_payload_corruption_before_installing() {
     assert!(range.keys().unwrap().indexed.keys.is_empty());
 }
 
-/// Many generations share the store's slots in drain, recovery, lookup and close. A
-/// publication from before the close can reopen a journal after the descriptor is evicted.
+/// Each unapplied generation's journal holds the one descriptor it was written or loaded with
+/// through drain, recovery, lookup and close, and a publication from before the close still reads
+/// a retired journal until its last pin leaves, which closes the descriptor and frees the name.
 #[cfg(target_os = "linux")]
 #[test]
-fn unapplied_generations_share_descriptor_slots_and_pin_names() {
+fn unapplied_generations_hold_one_descriptor_each_and_pin_names() {
     use crate::store::{SEGMENT_BLOCKS, tests::open_descriptors};
 
     const GENERATIONS: u32 = 64;
     let directory = shukuzo_test_utils::directory::scratch();
     let root = directory.path().canonicalize().unwrap().join(super::DIRECTORY);
     std::fs::create_dir_all(&root).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 3);
     let writes = crate::metrics::Writes::build(crate::sync::testing::observed).unwrap();
     let blocks_per_file = GENERATIONS * SEGMENT_BLOCKS;
     let value = vec![7; super::BUFFER + 32];
@@ -1295,22 +1268,20 @@ fn unapplied_generations_share_descriptor_slots_and_pin_names() {
             Vec::new(),
         )
         .unwrap();
-        let file =
-            super::write(directory.path(), &readers, &writes, first, [journal.cursor()]).unwrap();
+        let file = super::write(directory.path(), &writes, first, [journal.cursor()]).unwrap();
         extend(&mut nodes, file, blocks_per_file).unwrap();
         assert_eq!(super::node(&nodes, &key).unwrap().as_deref(), Some(value.as_slice()));
-        assert!(open_descriptors(&root) <= readers.limit(), "generation {generation}");
+        assert_eq!(open_descriptors(&root), generation as usize + 1, "generation {generation}");
     }
     drop(nodes);
 
     let mut nodes = load(
         directory.path(),
-        &readers,
         &(0..GENERATIONS).map(|generation| generation * SEGMENT_BLOCKS).collect(),
         blocks_per_file,
     )
     .unwrap();
-    assert_eq!(open_descriptors(&root), readers.limit());
+    assert_eq!(open_descriptors(&root), GENERATIONS as usize);
     let database = redb::Database::create(directory.path().join("state.redb")).unwrap();
     let transaction = database.begin_write().unwrap();
     let mut table = transaction.open_table(BRANCHES).unwrap();
@@ -1318,22 +1289,21 @@ fn unapplied_generations_share_descriptor_slots_and_pin_names() {
     let range = nodes.get(&0).unwrap();
     apply(range, &mut table).unwrap();
     assert_eq!(table.len().unwrap(), u64::from(GENERATIONS));
-    assert_eq!(open_descriptors(&root), readers.limit());
+    assert_eq!(open_descriptors(&root), GENERATIONS as usize);
 
     let key = keyed(&0_u32.to_be_bytes(), &value);
     let file = range.files.get(0).unwrap();
-    let first = file.path.clone();
+    let first = path(directory.path(), file.first);
     let retired = parking_lot::Mutex::new(super::Retired::default());
     retired.lock().queue(range);
-    readers.remove(&file.identity);
     let _ = nodes.remove_mut(&0);
     assert!(nodes.is_empty());
-    super::reap(directory.path(), &readers, &retired).unwrap();
+    super::reap(directory.path(), &retired).unwrap();
     assert!(first.try_exists().unwrap());
     assert_eq!(super::node(&captured, &key).unwrap().as_deref(), Some(value.as_slice()));
-    assert!(open_descriptors(&root) <= readers.limit());
+    assert_eq!(open_descriptors(&root), GENERATIONS as usize);
     drop(captured);
-    super::reap(directory.path(), &readers, &retired).unwrap();
+    super::reap(directory.path(), &retired).unwrap();
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     assert_eq!(open_descriptors(&root), 0);
 }
@@ -1342,7 +1312,6 @@ fn unapplied_generations_share_descriptor_slots_and_pin_names() {
 fn node_index_readers_keep_independent_positions() {
     let directory = shukuzo_test_utils::directory::scratch();
     std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-    let readers = crate::store::tests::descriptors(directory.path(), 4);
     let writes = crate::metrics::Writes::build(crate::sync::testing::observed).unwrap();
     let journal = Journal::new(
         [0x70_u8, 0x71]
@@ -1354,7 +1323,7 @@ fn node_index_readers_keep_independent_positions() {
         Vec::new(),
     )
     .unwrap();
-    let file = super::write(directory.path(), &readers, &writes, 32, [journal.cursor()]).unwrap();
+    let file = super::write(directory.path(), &writes, 32, [journal.cursor()]).unwrap();
     let open = || super::records(&file).unwrap();
     let (mut left, mut right) = (open(), open());
     for _ in 0..2 {
@@ -1458,7 +1427,6 @@ fn applying_cancelled_branch_deltas_keeps_existing_rows() {
     let allocations = [16_u32, 64, 256].map(|records| {
         let directory = shukuzo_test_utils::directory::scratch();
         std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
-        let readers = crate::store::tests::descriptors(directory.path(), 4);
         let database = redb::Database::create(directory.path().join("state.redb")).unwrap();
         let transaction = database.begin_write().unwrap();
         let mut table = transaction.open_table(BRANCHES).unwrap();
@@ -1485,9 +1453,9 @@ fn applying_cancelled_branch_deltas_keeps_existing_rows() {
                 )
             }
             .unwrap();
-            let _ = super::write(directory.path(), &readers, &writes, first, [journal.cursor()]).unwrap();
+            let _ = super::write(directory.path(), &writes, first, [journal.cursor()]).unwrap();
         }
-        let nodes = load(directory.path(), &readers, &(0..=3).collect(), 32).unwrap();
+        let nodes = load(directory.path(), &(0..=3).collect(), 32).unwrap();
         let (result, bytes) = crate::tests::allocated_bytes(|| {
             apply(nodes.get(&0).unwrap(), &mut table)
         });

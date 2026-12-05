@@ -347,7 +347,8 @@ impl Store {
 
     /// The identity clones this store's holders have made; a read borrows and makes none.
     pub fn identity_clones(&self) -> usize {
-        self.core.readers.identity_clones()
+        // reason: the count is a statistic; no other memory is published through it.
+        self.core.identity_clones.iter().map(|count| count.load(Ordering::Relaxed)).sum()
     }
 
     /// The files lock, which a reader holds from its snapshot through counting its pins; tests
@@ -486,7 +487,7 @@ impl Store {
                 .lock()
                 .rows()
                 .get(&file.hash())
-                .is_some_and(|seen| seen.damage().is_some());
+                .is_some_and(|seen| seen.damaged());
             if !damaged {
                 files.push(KeptFile { kind: listed, from: start, file });
             }

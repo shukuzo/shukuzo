@@ -451,8 +451,8 @@ impl Rows {
         Ok(if visited { Some(copied) } else { None })
     }
 
-    /// Counts one checked selection of captured storage without owning its rows. A closed region
-    /// is checked through its selected versions, including clipped regions and deletions.
+    /// Counts one selection of captured storage from its runs' headers, without reading or owning
+    /// its rows; clipped regions and deletions count by their selected versions.
     pub fn count_storage(
         &mut self,
         workspace: &mut Charge,
@@ -1783,7 +1783,7 @@ mod tests {
         let catalogue = &publication.published.catalogue;
         let (_, kept) = catalogue.iter().find(|((held, _), _)| *held == kind).unwrap();
         let pin = kept.held(&store.chain().genesis_hash(), &kind);
-        let reader = pin.raw(pin.read_bytes().unwrap()).unwrap().row_required().unwrap();
+        let reader = pin.sized().unwrap().row_required().unwrap();
         let budget = Arc::new(shukuzo_core::memory::Budget::new(MAX_BUDGET_BYTES).unwrap());
         let mut workspace = budget.charge(0).unwrap();
         let largest = parking_lot::Mutex::new(0_usize);

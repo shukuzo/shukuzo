@@ -326,10 +326,7 @@ fn open(recovery: &Recovery, directory: &Path, threads: usize) -> Result<Arc<Sto
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(threads),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -434,10 +431,7 @@ fn a_creation_stopped_after_publishing_its_state_completes_forward() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(1),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::OTHER_RANDOMNESS,
@@ -476,10 +470,7 @@ fn creating(
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(1),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         randomness,
@@ -568,10 +559,7 @@ fn forward_completion_names_nothing_for_a_refused_request() {
         Vec::new(),
         crate::Resources {
             pools: pools(1),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
             hasher: crate::SeedableRandomState::fixed(),
         },
     )
@@ -1013,10 +1001,7 @@ fn recover_creation(recovery: &Recovery, image: &Image, loss: u64, seed: u64, ca
         Vec::new(),
         crate::Resources {
             pools: pool(),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
             hasher: crate::SeedableRandomState::fixed(),
         },
     ) {
@@ -1200,10 +1185,7 @@ fn concurrent_creation_is_refused() {
                     crate::Resources {
                         hasher: crate::SeedableRandomState::fixed(),
                         pools: pool(),
-                        budgets: crate::Budgets {
-                            cache_bytes: 64 << 20,
-                            open_files: crate::store::tests::OPEN_FILES,
-                        },
+                        budgets: crate::Budgets { cache_bytes: 64 << 20 },
                     },
                     None,
                     &crate::testing::RANDOMNESS,
@@ -1221,10 +1203,7 @@ fn concurrent_creation_is_refused() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pool(),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1241,10 +1220,7 @@ fn concurrent_creation_is_refused() {
             Vec::new(),
             crate::Resources {
                 pools: pool(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed()
             }
         )
@@ -1258,10 +1234,7 @@ fn concurrent_creation_is_refused() {
             Vec::new(),
             crate::Resources {
                 pools: pool(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
             },
         )

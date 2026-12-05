@@ -11,7 +11,7 @@ use core::num::NonZeroI64;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -21,7 +21,6 @@ use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 
 use crate::StoreError;
-use crate::file::{Descriptors, Opened};
 use crate::nodes::branches;
 
 /// The store's subdirectory holding the node files, each named by its generation's first block.
@@ -47,38 +46,12 @@ const LENGTH_FIELDS: usize = 3;
 /// Three compact u32 lengths of up to five bytes each, then two i32 counts.
 const HEADER: usize = 23;
 
-/// One generation's immutable node file. Publications pin its name, and each read
-/// borrows a descriptor from the store's cache.
+/// One generation's immutable node file. Publications pin it, and every read goes through the
+/// descriptor it was written or loaded with, which closes with its last pin.
 pub(crate) struct File {
-    path: PathBuf,
-    identity: H256,
-    length: u64,
-    readers: Arc<Descriptors>,
+    input: fs::File,
     /// The generation's first block, which names the file.
     first: u32,
-}
-
-impl File {
-    fn new(path: PathBuf, first: u32, metadata: &fs::Metadata, readers: &Arc<Descriptors>) -> Self {
-        // A failed, unpublished drain may retry the same generation with a different inode.
-        let inode = (metadata.dev(), metadata.ino());
-        let identity = BlakeTwo256::hash_of(&(b"node journal", first, inode));
-        Self { path, identity, length: metadata.len(), readers: Arc::clone(readers), first }
-    }
-
-    /// `read` performs only I/O on this inode, keeping one slot until it returns.
-    fn with<T>(
-        &self,
-        read: impl FnOnce(&fs::File) -> Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
-        let _permit_guard = self.readers.permit();
-        let opened = self.readers.open(&self.identity, || self.path.clone(), self.length)?;
-        match opened {
-            Opened::Descriptor(input) => read(input.input()),
-            Opened::Missing => Err(StoreError::Open(io::Error::from(io::ErrorKind::NotFound))),
-            Opened::Length => Err(StoreError::MalformedRecord),
-        }
-    }
 }
 
 /// A file's records read in order, each key rebuilt from the key before it; the length and CRC32C
@@ -194,8 +167,7 @@ struct Input<'file> {
 
 impl Read for Input<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read =
-            self.file.with(|file| Ok(file.read_at(buf, self.at))).map_err(io::Error::other)??;
+        let read = self.file.input.read_at(buf, self.at)?;
         self.at += u64::try_from(read).expect("a read count fits a u64");
         Ok(read)
     }
@@ -248,7 +220,7 @@ fn version(marker: [u8; FORMAT.len()]) -> Option<u32> {
 }
 
 fn records(file: &File) -> Result<Records<BufReader<Input<'_>>>, StoreError> {
-    let (body, trailer) = file.with(trailer)?;
+    let (body, trailer) = trailer(&file.input)?;
     before_allocation(u64::try_from(BUFFER).expect("the buffer size fits a u64"));
     let input = BufReader::with_capacity(BUFFER, Input { file, at: 0 });
     let mut records = Records::new(input, u64::from(body), trailer)?;
@@ -794,7 +766,6 @@ fn encode<'journal, W: Write>(
 /// recording it. A temporary name a crash keeps is deleted by the next open.
 pub(crate) fn write<'journal>(
     directory: &Path,
-    readers: &Arc<Descriptors>,
     writes: &crate::metrics::Writes,
     first: u32,
     journals: impl IntoIterator<
@@ -814,13 +785,12 @@ pub(crate) fn write<'journal>(
     writer_released(capacity);
     let (buffered, length) = written?;
     let file = buffered.into_inner().map_err(|error| StoreError::Write(error.into_error()))?;
-    let metadata = file.metadata().map_err(StoreError::Inspect)?;
     crate::sync::file(writes.sync, &file, &temporary);
     writes.node_bytes.inc_by(u64::from(length));
     writes.node_syncs.inc();
     let named = path(directory, first);
     temporary.persist(&named).map_err(|error| StoreError::Rename(error.error))?;
-    Ok(Arc::new(File::new(named, first, &metadata, readers)))
+    Ok(Arc::new(File { input: file, first }))
 }
 
 /// Synchronizes the node directory's names, counted as a directory synchronization.
@@ -890,7 +860,6 @@ fn index<R: BufRead>(
 /// crash keeps is deleted again by the next open.
 pub(crate) fn load(
     directory: &Path,
-    readers: &Arc<Descriptors>,
     generations: &BTreeSet<u32>,
     blocks_per_file: u32,
 ) -> Result<NodeRanges, StoreError> {
@@ -906,9 +875,11 @@ pub(crate) fn load(
     let mut nodes = NodeRanges::new_sync();
     for &first in generations {
         let named = path(directory, first);
-        let metadata = fs::metadata(&named).map_err(StoreError::Open)?;
-        let file = File::new(named, first, &metadata, readers);
-        let _ = file.with(trailer)?;
+        let Some((input, _)) = crate::store::regular(&named, rustix::fs::OFlags::RDONLY)? else {
+            return Err(StoreError::MistypedEntry { name: crate::store::named(&named) });
+        };
+        let _ = trailer(&input)?;
+        let file = File { input, first };
         let start = first / blocks_per_file * blocks_per_file;
         let mut range = match nodes.get(&start) {
             Some(range) => range.clone(),
@@ -930,9 +901,7 @@ pub(crate) fn node(nodes: &NodeRanges, key: &[u8]) -> Result<Option<Vec<u8>>, St
         };
         let mut node = vec![0; length];
         let file = range.files.get(place.file).expect("a place names one of its range's files");
-        file.with(|input| {
-            input.read_exact_at(&mut node, u64::from(place.at)).map_err(StoreError::Read)
-        })?;
+        file.input.read_exact_at(&mut node, u64::from(place.at)).map_err(StoreError::Read)?;
         let hashed = key.len().checked_sub(H256::len_bytes()).and_then(|start| key.get(start..));
         if hashed != Some(BlakeTwo256::hash(&node).as_bytes()) {
             return Err(StoreError::MalformedRecord);
@@ -1028,7 +997,6 @@ pub(crate) fn apply(
 
 /// A journal of a recorded range and the pins that can still read it.
 struct RetiredFile {
-    identity: H256,
     first: u32,
     #[expect(
         clippy::disallowed_types,
@@ -1039,16 +1007,15 @@ struct RetiredFile {
 
 impl RetiredFile {
     fn from_pin(file: &Arc<File>) -> Self {
-        Self { identity: file.identity, first: file.first, pin: Arc::downgrade(file) }
+        Self { first: file.first, pin: Arc::downgrade(file) }
     }
 
-    fn unlink(&self, directory: &Path, readers: &Descriptors) -> Result<(), StoreError> {
+    fn unlink(&self, directory: &Path) -> Result<(), StoreError> {
         if let Err(error) = fs::remove_file(path(directory, self.first))
             && error.kind() != io::ErrorKind::NotFound
         {
             return Err(StoreError::Remove(error));
         }
-        readers.remove(&self.identity);
         Ok(())
     }
 }
@@ -1068,7 +1035,6 @@ impl Retired {
 /// next pass. Recovery independently removes lingering names of applied ranges.
 pub(crate) fn reap(
     directory: &Path,
-    readers: &Descriptors,
     queue: &parking_lot::Mutex<Retired>,
 ) -> Result<(), StoreError> {
     let mut retired = mem::take(&mut queue.lock().0).into_iter();
@@ -1079,7 +1045,7 @@ pub(crate) fn reap(
             pinned.push(file);
             continue;
         }
-        if let Err(error) = file.unlink(directory, readers) {
+        if let Err(error) = file.unlink(directory) {
             pinned.push(file);
             pinned.extend(retired);
             queue.lock().0.extend(pinned);

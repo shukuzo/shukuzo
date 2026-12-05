@@ -184,6 +184,24 @@ pub enum StoreError {
     Decode(parity_scale_codec::Error),
     /// The runtime's code does not decompress.
     Decompress(sp_maybe_compressed_blob::Error),
+    /// The process's hard open-file `limit` cannot hold a descriptor for each of the store's kept
+    /// `files` beside the others the node holds.
+    DescriptorLimit {
+        /// The store's kept files.
+        files: u64,
+        /// The hard open-file limit the process runs under.
+        limit: u64,
+    },
+    /// The store's closing and state `threads`, merging at once, cannot each hold the `each`
+    /// descriptors of a merge of two runs within the `share` the scratch merges have.
+    MergeDescriptorLimit {
+        /// The closing and state pools' threads.
+        threads: u64,
+        /// The descriptors one merge of two runs holds.
+        each: u64,
+        /// The descriptors the scratch merges share.
+        share: u64,
+    },
     /// The chain spec states its checkpoint again among its hard forks.
     DuplicateCheckpoint,
     /// More than one code substitute starts at `block`.
@@ -691,7 +709,9 @@ impl StoreError {
             | Self::TooManyExtrinsics
             | Self::TooManyIndexNodes
             | Self::TooManyRows
-            | Self::TooManyUnfinalizedBlocks => ErrorKind::Exhausted,
+            | Self::TooManyUnfinalizedBlocks
+            | Self::DescriptorLimit { files: _, limit: _ }
+            | Self::MergeDescriptorLimit { threads: _, each: _, share: _ } => ErrorKind::Exhausted,
             Self::AncestryMismatch
             | Self::BlocksPerFileMismatch { stored: _ }
             | Self::ChainMismatch { genesis: _ }
@@ -928,6 +948,8 @@ impl StoreError {
             | Self::DatabaseEmpty
             | Self::Decode(_)
             | Self::Decompress(_)
+            | Self::DescriptorLimit { files: _, limit: _ }
+            | Self::MergeDescriptorLimit { threads: _, each: _, share: _ }
             | Self::DuplicateCheckpoint
             | Self::DuplicateCodeSubstitute { block: _ }
             | Self::DuplicatePool
@@ -1131,6 +1153,24 @@ impl fmt::Display for StoreError {
             Self::DatabaseEmpty => f.write_str("database file is empty"),
             Self::Decode(_) => f.write_str("SCALE bytes do not decode"),
             Self::Decompress(_) => f.write_str("runtime code does not decompress"),
+            Self::DescriptorLimit { files, limit } => {
+                let beside = crate::store::DESCRIPTORS_BESIDE_FILES;
+                let needed = files.saturating_add(beside);
+                write!(
+                    f,
+                    "the store's {files} history files and {beside} other descriptors need \
+                     {needed} open files, above the hard open-file limit of {limit}; the hard \
+                     limit must be raised to at least {needed}"
+                )
+            }
+            Self::MergeDescriptorLimit { threads, each, share } => write!(
+                f,
+                "the store's {threads} closing and state threads need {} descriptors to merge two \
+                 runs each at once, above the {share} the node keeps for merges; the node must run \
+                 on at most {} threads",
+                threads.saturating_mul(*each),
+                share / each
+            ),
             Self::DuplicateCheckpoint => {
                 f.write_str("hard forks restate the warp sync checkpoint's block")
             }
@@ -1500,6 +1540,8 @@ impl error::Error for StoreError {
             | Self::Compress(_)
             | Self::CountOverflow
             | Self::DatabaseEmpty
+            | Self::DescriptorLimit { files: _, limit: _ }
+            | Self::MergeDescriptorLimit { threads: _, each: _, share: _ }
             | Self::DuplicateCheckpoint
             | Self::DuplicateCodeSubstitute { block: _ }
             | Self::DuplicatePool

@@ -49,10 +49,7 @@ fn store(path: &Path) -> (Arc<Store>, [Header; 2]) {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::RANDOMNESS,

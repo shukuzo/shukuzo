@@ -114,7 +114,6 @@ impl Store {
             generation.handles().iter().map(crate::state::BlockOverlay::journal_source).collect();
         let file = crate::nodes::file::write(
             &self.core.directory,
-            &self.core.readers,
             &self.core.writes,
             first,
             journals.iter().map(|journal| journal.cursor()),

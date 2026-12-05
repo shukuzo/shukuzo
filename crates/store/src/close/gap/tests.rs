@@ -83,7 +83,7 @@ fn row_proofs(store: &Store, header: &Header) -> Vec<u8> {
 fn file_proofs(store: &Arc<Store>, number: u32) -> Vec<u8> {
     let (range, _) = block_file(store, number);
     let pin = store.pin(&Kind::Chain(file::Chain::Block), *range.start()).unwrap();
-    let mut input = pin.raw(pin.read_bytes().unwrap()).unwrap();
+    let mut input = pin.sized().unwrap();
     let (_, payload) = input.point_at(&number.to_be_bytes(), number, |_| Ok(())).unwrap().unwrap();
     let (_, proofs) = file::block_payload(&payload).unwrap();
     proofs.unwrap().to_vec()
@@ -334,7 +334,7 @@ fn bodies_refresh_later_proofs_before_removing_rows() {
     let (_directory, store, headers, captured, proof) = proof_source();
     let (blocks, before) = block_file(&store, headers[0].number);
     let pin = store.pin(&Kind::Chain(file::Chain::Block), *blocks.start()).unwrap();
-    let mut input = pin.raw(pin.read_bytes().unwrap()).unwrap();
+    let mut input = pin.sized().unwrap();
     let (_, payload) = input
         .point_at(&headers[0].number.to_be_bytes(), headers[0].number, |_| Ok(()))
         .unwrap()
@@ -407,7 +407,7 @@ fn body_refresh_preserves_a_broader_header_file() {
     let captured = store.blocks(&head, headers[0].number..=headers[1].number, None).unwrap();
     let read = || {
         let pin = store.pin(&Kind::Chain(file::Chain::Block), *blocks.start()).unwrap();
-        let mut input = pin.raw(pin.read_bytes().unwrap()).unwrap();
+        let mut input = pin.sized().unwrap();
         [&chain.headers[0], &headers[0], &headers[1]]
             .into_iter()
             .map(|header| {
@@ -603,10 +603,7 @@ pub(crate) fn warped_later_proof()
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 sync: crate::sync::testing::observed,
             },
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -779,10 +776,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 1 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 1 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -925,7 +919,7 @@ fn late_justification_is_a_new_file_revision() {
     let (_directory, store, headers, captured, proof) = later_proof();
     let (range, _) = block_file(&store, headers[0].number);
     let pin = store.pin(&Kind::Chain(file::Chain::Block), *range.start()).unwrap();
-    let mut input = pin.raw(pin.read_bytes().unwrap()).unwrap();
+    let mut input = pin.sized().unwrap();
     let (_, payload) = input
         .point_at(&headers[0].number.to_be_bytes(), headers[0].number, |_| Ok(()))
         .unwrap()
@@ -1063,10 +1057,7 @@ fn warp_range_snapshots_wait_for_validation() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1259,10 +1250,7 @@ fn live_and_reopened_stores_serve_the_proof_appended_to_the_finalized_head() {
                     ),
                     sync: crate::sync::testing::observed,
                 },
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
         )
         .unwrap();

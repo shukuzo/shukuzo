@@ -502,7 +502,7 @@ impl Merged<'_, '_, '_> {
         let mut previous: Option<(RangeInclusive<u32>, bool)> = None;
         for pin in self.segments.pins.values() {
             let blocks = pin.declared_range().blocks();
-            let mut pages = pin.raw(self.allowance)?;
+            let pages = pin.raw(self.allowance)?;
             let arrays = pages.descriptor().counts.arrays != 0;
             if let Some((before, held)) = &previous
                 && before.end() / segment == blocks.start() / segment
@@ -510,7 +510,7 @@ impl Merged<'_, '_, '_> {
             {
                 return Err(StoreError::RecordMismatch);
             }
-            copying.segment(&mut pages)?;
+            copying.segment(&pages)?;
             previous = Some((blocks, arrays));
         }
         Ok(())
@@ -552,8 +552,8 @@ fn keep_segment<'pin>(
 
 /// What one pin's reader and its rows may hold: the larger of its row bound, page and read size.
 fn pin_allowance(pin: &Pin<'_>, budget: Option<&Arc<Budget>>) -> Result<usize, StoreError> {
-    let bounds = pin.row_bounds(budget)?;
-    Ok(bounds.maximum.max(bounds.page).max(pin.read_bytes()?))
+    let (bounds, bytes) = pin.row_bounds(budget)?;
+    Ok(bounds.maximum.max(bounds.page).max(bytes))
 }
 
 impl<'pin> Merge<'pin> {
@@ -572,8 +572,7 @@ impl<'pin> Merge<'pin> {
         let mut row = 0;
         let mut input = 0;
         for pin in pins {
-            let bytes = pin.read_bytes()?;
-            let bounds = pin.row_bounds(budget)?;
+            let (bounds, bytes) = pin.row_bounds(budget)?;
             row = row.max(bounds.maximum);
             input = input.max(bounds.page).max(bytes);
         }

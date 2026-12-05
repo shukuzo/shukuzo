@@ -3607,10 +3607,7 @@ pub(crate) mod tests {
                     ),
                     sync: crate::sync::testing::observed,
                 },
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -4416,7 +4413,7 @@ pub(crate) mod tests {
                 Entry::of(&prefix).into_owned(),
             )));
             let pin = store.pin(&kind, first).unwrap();
-            let pages = pin.raw(pin.read_bytes().unwrap()).unwrap();
+            let pages = pin.sized().unwrap();
             let index = pages.index();
             let starts = (0..index.len())
                 .filter_map(|page| index.fence(page).map(|_| index.ordinal(page)))
@@ -4802,10 +4799,7 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,

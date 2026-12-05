@@ -258,10 +258,6 @@ pub const STATE_REQUEST_CACHE_BYTES: usize = 1 << 20;
 /// The bytes the RPC runtime-call memo may own, as its owner `rpc::memo` sets them.
 pub const CALL_MEMO_BYTES: usize = crate::rpc::memo::CALL_MEMO_BYTES;
 
-/// Provisional managed kept descriptors beside the store's pool threads; native workload selection
-/// remains unmeasured.
-pub const OPEN_FILES: NonZeroU32 = NonZeroU32::new(1024).unwrap();
-
 /// Closing tasks one store runs at once, the closing pool's width on larger machines; it bounds
 /// simultaneous workspaces, not throughput.
 pub const CLOSING_WORKERS: usize = 8;
@@ -477,7 +473,7 @@ pub fn resources(
     shukuzo_store::Resources {
         hasher,
         pools,
-        budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES, open_files: OPEN_FILES },
+        budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES },
     }
 }
 

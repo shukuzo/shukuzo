@@ -63,20 +63,20 @@ impl Stored {
 
 impl<'file> Pages<'file> {
     /// The reader of `key`'s region of the kept file `claim` names, found through its checked
-    /// directory footer and binding and recorded in `checked`.
+    /// directory footer and recorded in `checked`.
     pub(crate) fn from_region_cached(
-        mut file: crate::file::Input<'file>,
+        file: crate::file::Input<'file>,
         claim: &crate::file::raw::Claim,
         location: Location<'_>,
         budget: usize,
         cache: Arc<Cache>,
         checked: Arc<parking_lot::Mutex<crate::pin::Checked>>,
     ) -> Result<Option<Self>, crate::StoreError> {
-        let Location { binding, footer, domain, key } = location;
+        let Location { footer, domain, key } = location;
         let (region, reads) = find_region(
-            &mut file,
-            claim,
-            Location { binding, footer: footer.clone(), domain, key },
+            &file,
+            &claim.file,
+            Location { footer: footer.clone(), domain, key },
             budget,
             &checked,
         )?;
@@ -85,9 +85,9 @@ impl<'file> Pages<'file> {
         let dictionary = match dictionary_length {
             0 => None,
             _ => find_region(
-                &mut file,
-                claim,
-                Location { binding, footer, domain, key: &RegionKey::dictionary(domain) },
+                &file,
+                &claim.file,
+                Location { footer, domain, key: &RegionKey::dictionary(domain) },
                 budget,
                 &checked,
             )?

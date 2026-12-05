@@ -1,14 +1,10 @@
-use core::any::TypeId;
-
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use redb::ReadableDatabase as _;
 use scale_info::Path;
 use shukuzo_core::merkle::{Entry, Key, StorageBytes};
 use sp_core::H256;
 
-use crate::file::{
-    Chain, Descriptors, Extrinsic, Kind, LogicalWrites, Range, Record, RecordOf, Storage,
-};
+use crate::file::{Chain, Extrinsic, Kind, LogicalWrites, Range, Record, RecordOf, Storage};
 use crate::store::{FILES, Stored};
 use crate::{File, StoreError};
 
@@ -17,52 +13,12 @@ mod golden;
 const BLOCKS_PER_FILE: u32 = 32;
 
 thread_local! {
-    /// The descriptor length checks this thread made, each one `fstat`.
+    /// The length checks of kept-file opens this thread made, each one `fstat`.
     #[expect(
         clippy::disallowed_types,
         reason = "a test's Copy counter that only its own thread reads and sets"
     )]
     pub(crate) static LENGTH_CHECKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-}
-
-thread_local! {
-    /// Runs once on an opening thread after it publishes its descriptor and before it releases
-    /// anything, so a test can interleave another thread's open there.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a test installs and takes its one-shot callback on its own thread, outside any borrow of the open"
-    )]
-    pub(crate) static PUBLISHED: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { core::cell::RefCell::new(None) };
-}
-
-/// A test's callback on one thread.
-#[expect(
-    clippy::disallowed_types,
-    reason = "a test sets and runs its callback on its own thread, and the callback may replace itself"
-)]
-type Hook<A> = core::cell::RefCell<Option<Box<dyn FnMut(A)>>>;
-
-thread_local! {
-    /// Runs on an opener after it examines a descriptor that is in use while it looks for an idle
-    /// one, so a test can move other descriptors between two observations.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a test sets and runs its callback on its own thread, and the callback may replace itself"
-    )]
-    pub(crate) static EXAMINED: Hook<H256> = const { core::cell::RefCell::new(None) };
-    /// Runs on a thread that finds a descriptor lock held, before it waits for that lock, with
-    /// the type the lock guards, so a test tells a shard from the state.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a test sets and runs its callback on its own thread, and the callback may replace itself"
-    )]
-    pub(crate) static CONTENDED: Hook<TypeId> = const { core::cell::RefCell::new(None) };
-}
-
-/// The type a shard lock guards, as `CONTENDED` reports it.
-pub(crate) fn shard_lock() -> TypeId {
-    TypeId::of::<super::Shard>()
 }
 
 pub(crate) fn binding(chain: H256, kind: &Kind, range: &Range) -> Result<Vec<u8>, StoreError> {
@@ -72,19 +28,6 @@ pub(crate) fn binding(chain: H256, kind: &Kind, range: &Range) -> Result<Vec<u8>
     encoded.try_reserve_exact(bytes).map_err(|_| StoreError::InsufficientMemory)?;
     fields.encode_to(&mut encoded);
     Ok(encoded)
-}
-
-impl Descriptors {
-    /// The reads waiting for a permit.
-    pub(crate) fn permit_waiters(&self) -> usize {
-        super::lock(&self.shared.state).permit_waiters
-    }
-
-    /// The opens waiting for a slot.
-    pub(crate) fn slot_waiters(&self) -> u64 {
-        let state = super::lock(&self.shared.state);
-        state.slot_arrived - state.slot_served
-    }
 }
 
 #[test]
@@ -426,74 +369,4 @@ fn body_rows_refuse_malformed_bodies_as_sources() {
             Extrinsic { ordinal: Some(1), hashed: false, encoded: &[4, 9] },
         ]
     );
-}
-
-#[test]
-fn descriptor_cache_bounds_idle_files_without_restricting_active_reads() {
-    use std::os::unix::fs::FileExt as _;
-
-    let directory = shukuzo_test_utils::directory::scratch();
-    let limit = u32::try_from(super::IDLE_DESCRIPTORS + 8).unwrap();
-    let store = crate::Store::open(
-        directory.path(),
-        crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
-        Vec::new(),
-        Some(crate::pruning::Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            pools: crate::store::tests::pools(),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::share(limit, &crate::store::tests::pools()),
-            },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
-    let cache = &store.core().readers;
-    let files: Vec<_> = (0..limit)
-        .map(|index| {
-            let bytes = index.to_le_bytes();
-            let file = File::import(&mut bytes.as_slice()).unwrap();
-            let path = directory.path().join(file.name());
-            std::fs::write(path, bytes).unwrap();
-            file
-        })
-        .collect();
-    let read = |file: &File| {
-        let opened =
-            cache.open(&file.hash(), || directory.path().join(file.name()), file.bytes()).unwrap();
-        let super::Opened::Descriptor(input) = opened else { panic!("a whole native file") };
-        input
-    };
-
-    let held: Vec<_> = files.iter().map(read).collect();
-    assert_eq!(cache.used(), cache.limit(), "the idle cap leaves every active slot available");
-    for (file, active) in files.iter().zip(&held) {
-        let shared = read(file);
-        assert!(core::ptr::eq(shared.input(), active.input()));
-    }
-    for (number, active) in (0..limit).zip(&held) {
-        let mut bytes = [0; size_of::<u32>()];
-        active.input().read_exact_at(&mut bytes, 0).unwrap();
-        assert_eq!(u32::from_le_bytes(bytes), number);
-    }
-    drop(held);
-    assert_eq!(cache.used(), super::IDLE_DESCRIPTORS);
-
-    let warm: Vec<_> = files.iter().filter(|file| cache.cached(&file.hash()).is_some()).collect();
-    assert_eq!(warm.len(), super::IDLE_DESCRIPTORS);
-    let before = LENGTH_CHECKS.get();
-    for _ in 0..2 {
-        for file in &warm {
-            drop(read(file));
-        }
-    }
-    assert_eq!(LENGTH_CHECKS.get(), before, "a full warm cache reopens no descriptor");
-
-    let cold = files.iter().find(|file| cache.cached(&file.hash()).is_none()).unwrap();
-    drop(read(cold));
-    assert_eq!(LENGTH_CHECKS.get(), before + 1, "one cold open");
-    assert_eq!(cache.used(), super::IDLE_DESCRIPTORS, "a cold open replaces an idle descriptor");
 }

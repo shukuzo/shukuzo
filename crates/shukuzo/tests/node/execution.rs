@@ -178,10 +178,7 @@ pub(crate) async fn joined_ranges() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: service::CACHE_BYTES,
-                open_files: service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
         },
         None,
         &crate::RANDOMNESS,

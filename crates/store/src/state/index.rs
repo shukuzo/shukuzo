@@ -283,8 +283,7 @@ pub(crate) fn rebuild(
         };
         index.last = index.last.max(Some(*blocks.end()));
         let pin = kept.held(chain, kind);
-        let bytes = pin.read_bytes()?;
-        let mut keys = pin.into_raw(bytes)?;
+        let mut keys = pin.into_sized()?;
         let places = gathered.entry((index.blocks.0, entry)).or_insert(Vec::new());
         each_place(&blocks, &mut keys, |key, place| places.push((Box::<[u8]>::from(key), place)))?;
     }

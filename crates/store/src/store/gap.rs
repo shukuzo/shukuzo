@@ -1164,16 +1164,16 @@ impl Store {
                 key.value().1,
                 &record.value(),
             )?;
-            let bounds = pin.row_bounds(None)?;
+            let (bounds, bytes) = pin.row_bounds(None)?;
             let wide = usize::try_from(bounds.chronological);
             let Ok(wide) = wide else { return Err(StoreError::SizeOverflow) };
             let Some(chronological) = wide
                 .checked_add(bounds.maximum)
-                .and_then(|bytes| bytes.checked_add(size_of::<crate::file::Row>()))
+                .and_then(|width| width.checked_add(size_of::<crate::file::Row>()))
             else {
                 return Err(StoreError::SizeOverflow);
             };
-            maximum = maximum.max(pin.read_bytes()?).max(bounds.page).max(chronological);
+            maximum = maximum.max(bytes).max(bounds.page).max(chronological);
             end = end.max(*pin.range().end());
             pins.push((key.value().1, pin));
         }
@@ -1450,10 +1450,7 @@ mod tests {
                             ),
                             sync: crate::sync::testing::observed,
                         },
-                        budgets: crate::Budgets {
-                            cache_bytes: 1 << 20,
-                            open_files: crate::store::tests::OPEN_FILES,
-                        },
+                        budgets: crate::Budgets { cache_bytes: 1 << 20 },
                     },
                     None,
                     &crate::testing::RANDOMNESS,

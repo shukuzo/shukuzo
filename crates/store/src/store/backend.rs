@@ -3250,10 +3250,7 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher,
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes },
             }
         }
 
@@ -3798,10 +3795,7 @@ pub(crate) mod tests {
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     sync: crate::sync::testing::observed,
                 },
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -3928,10 +3922,7 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -4174,10 +4165,7 @@ pub(crate) mod tests {
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     sync: crate::sync::testing::observed,
                 },
-                budgets: crate::Budgets {
-                    cache_bytes,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes },
                 hasher: crate::SeedableRandomState::fixed(),
             },
         )
@@ -4600,10 +4588,7 @@ pub(crate) mod tests {
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     sync: crate::sync::testing::observed,
                 },
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
             },
         ) else {
@@ -4689,10 +4674,7 @@ pub(crate) mod tests {
                             ),
                             sync: crate::sync::testing::observed,
                         },
-                        budgets: crate::Budgets {
-                            cache_bytes: 64 << 20,
-                            open_files: crate::store::tests::OPEN_FILES,
-                        },
+                        budgets: crate::Budgets { cache_bytes: 64 << 20 },
                         hasher: crate::SeedableRandomState::fixed(),
                     },
                 ) else {
@@ -4809,10 +4791,7 @@ pub(crate) mod tests {
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     sync: crate::sync::testing::observed,
                 },
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
             },
         ) else {
@@ -4985,10 +4964,7 @@ pub(crate) mod tests {
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     sync: crate::sync::testing::observed,
                 },
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
             },
         )
@@ -6639,10 +6615,7 @@ pub(crate) mod tests {
                         closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                         sync: crate::sync::testing::observed,
                     },
-                    budgets: crate::Budgets {
-                        cache_bytes: 64 << 20,
-                        open_files: crate::store::tests::OPEN_FILES,
-                    },
+                    budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 },
                 None,
                 &crate::testing::RANDOMNESS,

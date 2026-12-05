@@ -532,13 +532,8 @@ fn repair(hold_descriptor: bool) {
     let mut damaged = bytes.clone();
     *damaged.last_mut().unwrap() ^= 1;
     std::fs::write(&path, &damaged).unwrap();
-    let opened =
-        || match store.core().readers.open(&file.hash(), || path.clone(), file.bytes()).unwrap() {
-            crate::file::Opened::Descriptor(input) => input,
-            crate::file::Opened::Missing | crate::file::Opened::Length => {
-                panic!("a kept file of its catalogued length opens")
-            }
-        };
+    // A capture opens its identity's descriptor, which the identity keeps.
+    let opened = || Arc::clone(store.pin(&kind, 0).unwrap().identity());
     let previous = hold_descriptor.then(opened);
     let read = || store.pin(&kind, 0).and_then(|pin| pin.into_raw(WORK));
     let error = read().err().expect("reader must refuse damaged footer");

@@ -547,7 +547,7 @@ fn damage_to_every_section_is_refused() {
     }
     let identity = crate::File::import(&mut b"paged damage".as_slice()).unwrap();
     let checked = Arc::new(parking_lot::Mutex::new(crate::pin::Checked::default()));
-    checked.lock().insert(&identity.hash(), None);
+    checked.lock().insert(&identity.hash());
     let copy = damaged(&file, starts[PAGES] + descriptor.sections[PAGES].0 / 2);
     let mut pages = Pages::open(
         crate::file::Input::Shared(Arc::new(copy)),
@@ -581,7 +581,7 @@ fn wrong_places_refuse_without_marking_damage() {
     let (file, descriptor, _) = written(&rows_of(&model), Domain { first: 0, last: 4_095 });
     let identity = crate::File::import(&mut b"paged places".as_slice()).unwrap();
     let checked = Arc::new(parking_lot::Mutex::new(crate::pin::Checked::default()));
-    checked.lock().insert(&identity.hash(), None);
+    checked.lock().insert(&identity.hash());
     let mut pages = Pages::open(
         crate::file::Input::Shared(Arc::new(file.try_clone().unwrap())),
         0,
@@ -2319,7 +2319,7 @@ fn array_indexes_drop_with_readers_after_cache_eviction() {
         .find(|((held, from), _)| *held == kind && *from == blocks)
         .unwrap();
     let pin = kept.held(&store.chain().genesis_hash(), &kind);
-    let mut reader = pin.raw(pin.read_bytes().unwrap()).unwrap();
+    let mut reader = pin.sized().unwrap();
     let expected = history.states[1].1.storage(&key).unwrap().unwrap();
     let (block, value) = reader.version(&key, blocks).unwrap().unwrap();
     assert_eq!(block, blocks);

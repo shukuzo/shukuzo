@@ -99,10 +99,7 @@ fn open(directory: &std::path::Path) -> Arc<Store> {
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 sync: crate::sync::testing::observed,
             },
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20_i32,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20_i32 },
         },
         None,
         &crate::testing::RANDOMNESS,

@@ -55,10 +55,7 @@ pub(crate) fn starting_pruned_at(
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -782,10 +779,7 @@ fn closing_completes_at_width_one_beside_backfill_and_execution() {
                     closing: pool(),
                     sync: crate::sync::testing::observed,
                 },
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -903,10 +897,7 @@ fn closing_waits_for_the_slot_outside_its_pool() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1096,10 +1087,7 @@ fn absent_heap_pages_seed_survives_reopen_under(warp: Option<u64>) {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1202,10 +1190,7 @@ fn heap_pages_of_an_unclosed_warp_survive_reopen() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -2814,10 +2799,7 @@ fn generated_store(
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -3457,7 +3439,8 @@ fn published_rows(store: &Store, kind: &crate::file::Kind) -> Vec<crate::file::r
         .expect("a published record")
         .held(&store.chain().genesis_hash(), kind);
     let domain = crate::file::domain(kind, pin.declared_range());
-    let mut scan = pin.scan_keys(pin.read_bytes().unwrap(), domain.blocks(), None).unwrap();
+    let mut scan =
+        crate::file::raw::paged::rows::KeyRows::new(pin.sized().unwrap(), domain.blocks(), None);
     let mut read = Vec::new();
     while let Some(required) = scan.required().unwrap() {
         read.extend(scan.read(required).unwrap().into_iter().flatten());

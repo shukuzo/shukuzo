@@ -351,9 +351,8 @@ impl DiffCursor {
                 opened_file();
                 self.park_file();
                 let pin = kept.held(&chain, kind).owned();
-                let workspace = pin.read_bytes()?;
                 let mut rows = crate::file::raw::paged::rows::KeyRows::new(
-                    pin.into_raw(workspace)?,
+                    pin.into_sized()?,
                     blocks.clone(),
                     if self.prefix.is_empty() { None } else { Some(self.prefix.clone()) },
                 );

@@ -1503,10 +1503,7 @@ mod tests {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: service::pools().unwrap(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: service::CACHE_BYTES,
-                    open_files: service::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
             &RANDOMNESS,
@@ -1653,10 +1650,7 @@ mod tests {
                 let data = config.data_path.clone();
                 let path = service::store_directory(&data);
                 let pools = service::pools().unwrap();
-                let budgets = shukuzo_store::Budgets {
-                    cache_bytes: service::CACHE_BYTES,
-                    open_files: service::OPEN_FILES,
-                };
+                let budgets = shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES };
                 let new = cli::pruning::parse(&run.store_params, cli::pruning::Existence::New);
                 fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
                 let store = shukuzo_store::Store::open_requesting(

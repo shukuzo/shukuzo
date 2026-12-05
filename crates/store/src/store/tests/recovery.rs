@@ -140,10 +140,7 @@ impl Recovery {
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     sync: crate::sync::testing::observed,
                 },
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -904,10 +901,7 @@ mod tests {
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     sync: crate::sync::testing::observed,
                 },
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,

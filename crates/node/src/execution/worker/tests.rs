@@ -58,10 +58,7 @@ async fn reception_keeps_worker_events_live(saved: bool) {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: crate::service::CACHE_BYTES,
-                open_files: crate::service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
         },
         None,
         &crate::tests::RANDOMNESS,
@@ -551,10 +548,7 @@ fn configured_store(
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: crate::service::CACHE_BYTES,
-                open_files: crate::service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
         },
         None,
         &crate::tests::RANDOMNESS,
@@ -675,10 +669,7 @@ fn joining_scratch_survives_twenty_kills() {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::tests::pools(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: crate::service::CACHE_BYTES,
-                    open_files: crate::service::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
             },
             None,
             &crate::tests::RANDOMNESS,
@@ -890,10 +881,7 @@ async fn executes_window(window: u32, target_number: u32, rise: u32) -> Vec<u32>
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: crate::service::CACHE_BYTES,
-                open_files: crate::service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
         },
         None,
         &crate::tests::RANDOMNESS,
@@ -1098,10 +1086,7 @@ fn a_scan_after_backfill_reads_the_ancestry_recorded_since() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: crate::service::CACHE_BYTES,
-                open_files: crate::service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
         },
         None,
         &crate::tests::RANDOMNESS,

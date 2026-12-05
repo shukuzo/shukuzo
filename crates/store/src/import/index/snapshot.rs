@@ -68,8 +68,8 @@ impl Cursor {
         pin: &crate::pin::Pin<'_>,
         budget: Option<&Arc<Budget>>,
     ) -> Result<(usize, usize), StoreError> {
-        let bounds = pin.row_bounds(budget)?;
-        Ok((bounds.page.max(bounds.maximum).max(pin.read_bytes()?), bounds.maximum))
+        let (bounds, bytes) = pin.row_bounds(budget)?;
+        Ok((bounds.page.max(bounds.maximum).max(bytes), bounds.maximum))
     }
 }
 
@@ -523,8 +523,7 @@ impl RunBuilder {
         budget: Option<&Arc<Budget>>,
         lease: Arc<crate::store::Lease>,
     ) -> Result<Self, StoreError> {
-        let scratch =
-            Scratch { directory: store.pending()?, fan_in: store.core().readers.scratch_fan_in() };
+        let scratch = Scratch { directory: store.pending()?, fan_in: store.core().scratch_fan_in };
         Self::new_in(scratch, point, budget, lease)
     }
 
@@ -988,7 +987,8 @@ pub(crate) mod tests {
         pub(crate) static WRITTEN_BYTES: Cell<usize> = const { Cell::new(0) };
     }
 
-    fn merged_files(store: &Store, budget: &Arc<Budget>, files: u8) -> Snapshot {
+    /// A snapshot merging `files` kept files, its runs merged `fan_in` at a time.
+    fn merged_files(store: &Store, budget: &Arc<Budget>, files: u8, fan_in: usize) -> Snapshot {
         let entry = Entry::Index(scale_info::Path { segments: vec!["generated".into()] });
         let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
         let mut inputs = Vec::new();
@@ -1044,7 +1044,7 @@ pub(crate) mod tests {
                 crate::file::Range::Changes(1..=3),
                 rows,
             );
-            store.core().checked.lock().insert(&record.file.hash(), None);
+            store.core().checked.lock().insert(&record.file.hash());
             let pin = crate::pin::open_row(
                 store.core(),
                 &store.chain().genesis_hash(),
@@ -1063,10 +1063,7 @@ pub(crate) mod tests {
             store.core().lease(1)
         });
         Snapshot::merged(
-            Scratch {
-                directory: store.pending().unwrap(),
-                fan_in: store.core().readers.scratch_fan_in(),
-            },
+            Scratch { directory: store.pending().unwrap(), fan_in },
             9,
             Some(budget),
             lease,
@@ -1129,7 +1126,7 @@ pub(crate) mod tests {
             crate::file::Range::Snapshot(1),
             vec![expected],
         );
-        store.core().checked.lock().insert(&record.file.hash(), None);
+        store.core().checked.lock().insert(&record.file.hash());
         let pin =
             crate::pin::open_row(store.core(), &store.chain().genesis_hash(), &kind, 1, &record)
                 .unwrap();
@@ -1282,18 +1279,14 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::share(4, &crate::store::tests::pools()),
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
         )
         .unwrap();
-        assert_eq!(store.core().readers.scratch_fan_in(), 2);
         let budget = Arc::new(Budget::new(64 << 20).unwrap());
-        let snapshot = merged_files(&store, &budget, 9);
+        let snapshot = merged_files(&store, &budget, 9, 2);
         let actual = snapshot
             .indexed_rows(BATCH_BYTES, None, Removals::Included)
             .unwrap()
@@ -1315,18 +1308,14 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::share(4, &crate::store::tests::pools()),
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
         )
         .unwrap();
-        assert_eq!(store.core().readers.scratch_fan_in(), 2);
         let budget = Arc::new(Budget::new(64 << 20).unwrap());
-        let snapshot = merged_files(&store, &budget, 26);
+        let snapshot = merged_files(&store, &budget, 26, 2);
         assert!(matches!(
             &snapshot.source,
             Source::MergedRuns(runs) if runs.len() <= 2
@@ -1607,7 +1596,7 @@ pub(crate) mod tests {
         assert!(merged_runs(&ordered.runs, Some(&buffer)).is_err());
 
         ceiling.store(usize::MAX, atomic::Ordering::Relaxed);
-        let merged = merged_files(&store, &budget, 9);
+        let merged = merged_files(&store, &budget, 9, 1024);
         assert_eq!(crate::close::snapshot::live_members(&merged).unwrap(), 11);
         let base = usage.load(atomic::Ordering::Relaxed);
         let Source::Files { inputs, .. } = &merged.source else { panic!("file inputs") };
@@ -1687,7 +1676,7 @@ pub(crate) mod tests {
             crate::file::LogicalWrites::new(vec![(Entry::Child(counts_payload.into()), 1)])
                 .unwrap();
         for record in [&previous, &record] {
-            store.core().checked.lock().insert(&record.file.hash(), None);
+            store.core().checked.lock().insert(&record.file.hash());
         }
         let current = std::collections::BTreeMap::from([(
             (changes, 1),

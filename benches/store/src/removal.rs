@@ -111,10 +111,7 @@ fn orphans(inputs: &Inputs) {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: generated::pools(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: generated::CACHE_BYTES,
-                    open_files: crate::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
             },
             None,
             &crate::RANDOMNESS,
@@ -162,10 +159,7 @@ fn orphans(inputs: &Inputs) {
                     shukuzo_store::Resources {
                         hasher: shukuzo_store::SeedableRandomState::fixed(),
                         pools: generated::pools(),
-                        budgets: shukuzo_store::Budgets {
-                            cache_bytes: generated::CACHE_BYTES,
-                            open_files: crate::OPEN_FILES,
-                        },
+                        budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
                     },
                 )
                 .unwrap(),
@@ -252,10 +246,7 @@ fn stores(inputs: &Inputs, ranges: usize, window: u32) -> Vec<Held> {
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
                     pools: generated::pools(),
-                    budgets: shukuzo_store::Budgets {
-                        cache_bytes: generated::CACHE_BYTES,
-                        open_files: crate::OPEN_FILES,
-                    },
+                    budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
                 },
             )
             .unwrap();

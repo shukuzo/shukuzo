@@ -173,10 +173,7 @@ impl GeneratedHistory {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::support::pools(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: 8 << 20,
-                    open_files: service::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
             },
             None,
             &crate::RANDOMNESS,
@@ -428,7 +425,7 @@ async fn check_cell(
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes, open_files: service::OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes },
         },
     )
     .unwrap();
@@ -1092,10 +1089,7 @@ fn upgrade_image() -> &'static Upgrade {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::support::pools(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: service::CACHE_BYTES,
-                    open_files: service::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
             &crate::RANDOMNESS,

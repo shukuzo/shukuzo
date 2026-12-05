@@ -63,7 +63,7 @@ fn limited(
         shell,
         chain,
         Some(base),
-        &["--no-prometheus", "--sync", "warp", "--rpc-max-connections", "120"],
+        &["--no-prometheus", "--sync", "warp", "--rpc-max-connections", &limit.to_string()],
     )
 }
 
@@ -491,10 +491,17 @@ fn binary_import_stops_between_blocks() {
     assert_eq!(setup::files(&source), before);
 }
 
+/// A hard open-file limit below the store's kept files and the node's other descriptors refuses
+/// the start and names the limit it needs; at that limit, connections that use up every
+/// descriptor fail their accepts without ending the service.
 #[test]
 fn accept_errors_do_not_end_service() {
     const ACCEPT: Duration = Duration::from_secs(5);
-    const DESCRIPTORS: u32 = 96;
+    /// A limit below what any store needs beside the node's other descriptors.
+    const REFUSED: u32 = 96;
+    /// Descriptors above the refusal's figure, so the node starts and the held connections fill
+    /// the rest.
+    const SPARE: u32 = 32;
     const _: () = assert!(ACCEPT.as_secs() < wait::ANSWER.as_secs());
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().join("store");
@@ -505,9 +512,24 @@ fn accept_errors_do_not_end_service() {
     let chain = directory.path().join("chain.json");
     fs::write(&chain, document).unwrap();
     drop(store);
+    let needed = {
+        let (_refused, lines) = limited(&chain, &base, REFUSED);
+        let deadline = wait::Deadline::new(wait::START);
+        let mut seen = Vec::new();
+        while !seen.last().is_some_and(|line: &String| line.contains(" ERROR Failed")) {
+            seen.push(line(&lines, &deadline, "the descriptor refusal", &seen));
+        }
+        let refusal = seen.last().unwrap();
+        assert!(refusal.contains(&format!("the hard open-file limit of {REFUSED};")), "{refusal}");
+        let figure = refusal.split("raised to at least ").nth(1).unwrap();
+        figure.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().unwrap()
+    };
+    let descriptors_limit = needed + SPARE;
+    // reason: the test holds a connection for each of the node's descriptors.
+    let _ = fdlimit::raise_fd_limit().unwrap();
     // reason: the RPC listener can hold more sockets than the process's descriptor limit; Flight's
     // per-peer share cannot prevent genuine descriptor exhaustion.
-    let (mut process, lines) = limited(&chain, &base, DESCRIPTORS);
+    let (mut process, lines) = limited(&chain, &base, descriptors_limit);
     // reason: the execution worker reports its first status once it has opened its request
     // counts, whose directory synchronization aborts the process when no descriptor is left.
     let [rpc, flight_address, _] = announcements(
@@ -517,14 +539,14 @@ fn accept_errors_do_not_end_service() {
     let flight = format!("http://{flight_address}");
     let idle = descriptors(process.id());
     let mut held = Vec::new();
-    for _ in 0..120 {
+    for _ in 0..descriptors_limit {
         held.push(TcpStream::connect(&rpc).unwrap());
     }
     wait::until(
         "RPC descriptor pressure",
         wait::ANSWER,
         || "the held connections have not filled the descriptor limit".to_owned(),
-        || descriptors(process.id()) == DESCRIPTORS,
+        || descriptors(process.id()) == descriptors_limit,
     );
     held.push(TcpStream::connect(&flight_address).unwrap());
     // reason: sc-cli's logger also warns of the low descriptor limit the test sets.
@@ -1507,10 +1529,7 @@ fn windowed(base: &Path, document: &[u8]) -> Arc<shukuzo_store::Store> {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: shukuzo_node::service::CACHE_BYTES,
-                open_files: shukuzo_node::service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: shukuzo_node::service::CACHE_BYTES },
         },
         None,
         &crate::RANDOMNESS,

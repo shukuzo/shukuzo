@@ -153,10 +153,7 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::tests::pools(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: crate::service::CACHE_BYTES,
-                    open_files: crate::service::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
             },
             None,
             &crate::tests::RANDOMNESS,

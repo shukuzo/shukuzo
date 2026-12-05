@@ -507,10 +507,7 @@ impl History {
                     closing: pool(),
                     sync: crate::sync::testing::observed,
                 },
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
             },
         )
@@ -1225,10 +1222,7 @@ fn index_rebuilt_at_open_equals_the_drained_one() {
                 ),
                 sync: crate::sync::testing::observed,
             },
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
             hasher: crate::SeedableRandomState::fixed(),
         },
     )
@@ -1248,7 +1242,7 @@ fn array_sections(store: &crate::Store, key: &[u8], from: u32) -> Vec<(Range, Ve
         .take_while(|((held, _), _)| *held == kind)
         .map(|(_, kept)| {
             let pin = kept.held(&store.chain().genesis_hash(), &kind);
-            let reader = pin.raw(pin.read_bytes().unwrap()).unwrap();
+            let reader = pin.sized().unwrap();
             let sections = reader.sections();
             let bytes = std::fs::read(store.core.directory.join(pin.file().name())).unwrap();
             let section =
@@ -1463,7 +1457,7 @@ fn range_file_copies_segment_array_pages() {
             .range((kind.clone(), blocks_per_file)..=(kind.clone(), 2 * blocks_per_file - 1))
             .map(|(_, kept)| {
                 let pin = kept.held(&store.chain().genesis_hash(), &kind);
-                let reader = pin.raw(pin.read_bytes().unwrap()).unwrap();
+                let reader = pin.sized().unwrap();
                 let sections = reader.sections();
                 let bytes = std::fs::read(store.core.directory.join(pin.file().name())).unwrap();
                 let section = |at: usize| {

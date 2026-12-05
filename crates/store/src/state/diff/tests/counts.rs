@@ -166,7 +166,7 @@ fn interleaved_files_decode_each_page_once_without_cache() {
             continue;
         }
         let pin = kept.held(&store.chain().genesis_hash(), held);
-        let pages = pin.raw(pin.read_bytes().unwrap()).unwrap();
+        let pages = pin.sized().unwrap();
         assert_eq!(pages.descriptor().counts.arrays, 0);
         assert_eq!(pages.index().len(), 1);
         assert_eq!(pages.index().part(0), Part::Runs);
@@ -642,7 +642,7 @@ fn count_region(
         .filter(|((kind, _), _)| matches!(kind, Kind::Storage(Storage::Changes(_))));
     for ((kind, _), kept) in files {
         let pin = kept.held(&store.chain().genesis_hash(), kind);
-        let pages = pin.raw(pin.read_bytes().unwrap()).unwrap();
+        let pages = pin.sized().unwrap();
         let runs = pages.descriptor().counts.runs;
         counted.region_runs += runs;
         counted.region_versions += pages.descriptor().counts.rows;

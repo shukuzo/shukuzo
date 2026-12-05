@@ -555,10 +555,7 @@ fn blocked_preparation_survives_owner_pressure_and_idle_contraction() {
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 sync: crate::sync::testing::observed,
             },
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,

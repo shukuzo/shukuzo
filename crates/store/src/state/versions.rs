@@ -550,10 +550,8 @@ impl VersionCursor {
                 let Pending { held, first: _ } =
                     self.pending.pop_front().expect("a selected segment is still pending");
                 let Ok(()) = self.rows.try_reserve(1) else { return Err(StoreError::OutOfMemory) };
-                let pin = held;
-                let workspace = pin.read_bytes()?;
                 let mut rows = file::raw::paged::rows::KeyRows::new(
-                    pin.into_raw(workspace)?,
+                    held.into_sized()?,
                     self.blocks.clone(),
                     None,
                 );

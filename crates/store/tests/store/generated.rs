@@ -97,10 +97,7 @@ pub(crate) fn store(last: u32) -> (Scratch, Arc<Store>, Vec<Header>) {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: CACHE_BYTES,
-                open_files: crate::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: CACHE_BYTES },
         },
         None,
         &crate::RANDOMNESS,

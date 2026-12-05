@@ -403,7 +403,7 @@ fn body_reads_allocate_only_the_returned_extrinsics() {
                 shukuzo_core::merkle::Entry::Extrinsics,
             ));
             let pin = store.pin(&kind, header.number).unwrap();
-            let mut pages = pin.raw(pin.read_bytes().unwrap()).unwrap();
+            let mut pages = pin.sized().unwrap();
             assert_eq!(pages.index().len(), 1);
             assert_eq!(
                 pages.written(&header.number.to_be_bytes(), header.number, |stored| {

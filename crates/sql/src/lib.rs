@@ -37,7 +37,7 @@
 //! let pools =
 //!     shukuzo_store::Pools { state: pool(), closing: pool(), sync: shukuzo_store::sync::issue };
 //! const RANDOMNESS: shukuzo_store::Randomness = shukuzo_store::Randomness { identity: [0x76; 32] };
-//! let budgets = shukuzo_store::Budgets { cache_bytes: 8 << 20, open_files: core::num::NonZeroU32::new(64).unwrap() };
+//! let budgets = shukuzo_store::Budgets { cache_bytes: 8 << 20 };
 //! let store = Store::open(
 //!     directory.path(),
 //!     chain,

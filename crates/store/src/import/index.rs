@@ -74,11 +74,9 @@ impl StagedPath<'_> {
 impl Drop for StagedPath<'_> {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            // Match pin::remove: unlink before evicting the descriptor for the name.
             if let Err(error) = path.close() {
                 log::warn!("could not remove staged index file {}: {error}", self.hash);
             }
-            self.core.readers.remove(&self.hash);
             self.core.checked.lock().remove(&self.hash);
         }
     }
@@ -134,7 +132,7 @@ fn record<'store>(
             Some(StagedPath { path: Some(path), hash: claim.file.hash(), core: store.core() });
     }
     // The flushed file was hashed by the writer. Capture can read its directory now.
-    store.core().checked.lock().insert(&claim.file.hash(), None);
+    store.core().checked.lock().insert(&claim.file.hash());
     let identity = {
         let _files_guard = store.core().files.read();
         crate::pin::identity(store.core(), &(kind.clone(), from), &claim.file)?

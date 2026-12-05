@@ -62,10 +62,7 @@ fn captures_without_files_keep_core() {
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 sync: crate::sync::testing::observed,
             },
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -181,10 +178,7 @@ fn code_read_failure_is_not_absence() {
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     sync: crate::sync::testing::observed,
                 },
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -472,10 +466,7 @@ fn coded(
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 sync: crate::sync::testing::observed,
             },
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -642,10 +633,7 @@ fn code_bytes_read_the_value_path_only() {
                 crate::Resources {
                     hasher: crate::SeedableRandomState::fixed(),
                     pools: crate::store::tests::pools(),
-                    budgets: crate::Budgets {
-                        cache_bytes: 64 << 20,
-                        open_files: crate::store::tests::OPEN_FILES,
-                    },
+                    budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 },
                 None,
                 &crate::testing::RANDOMNESS,
@@ -1086,10 +1074,7 @@ fn genesis_code_reads_the_value_path_after_pruning() {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -1175,10 +1160,7 @@ fn reopened_code_history_preserves_identities() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1260,10 +1242,7 @@ fn code_sources_leave_with_pruned_blocks() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1367,10 +1346,7 @@ fn code_identities_survive_reopen_and_pruning() {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools,
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -1562,10 +1538,7 @@ fn heap_history(window: u32, writes: &[(u32, Option<Vec<u8>>)]) -> (usize, usize
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,

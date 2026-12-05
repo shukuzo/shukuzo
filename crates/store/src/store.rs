@@ -43,7 +43,7 @@ use sp_core::traits::CallContext;
 use sp_state_machine::{StorageKey, StorageValue};
 use sp_storage::{ChildInfo, StateVersion};
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
-use substrate_prometheus_endpoint::{Histogram, Registry};
+use substrate_prometheus_endpoint::{Gauge, Histogram, Registry, U64};
 
 use crate::chain::Chain;
 use crate::code::history::{Family as _, HeapPages};
@@ -1178,8 +1178,16 @@ pub(crate) struct Core {
     /// paged read, takes them instead of rebuilding them. A leaf guard held only to compare and
     /// share the slot.
     pub reconstructed: Mutex<Option<Reconstructed>>,
-    /// Leaf descriptor shards; guards span neither I/O, admission nor descriptor destruction.
-    pub readers: Arc<file::Descriptors>,
+    /// The kept and spilled files whose identity holds an open descriptor.
+    pub open_files: Gauge<U64>,
+    /// The run files one scratch merge reads at once, from the merges' share of the descriptors.
+    pub scratch_fan_in: usize,
+    /// The identity clones this store's holders made, which the tests read; none outside them.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "holders on any thread add to the count that the test reads"
+    )]
+    pub identity_clones: [Arc<AtomicUsize>; test_counters()],
     pub directory: PathBuf,
     /// After Store.closing and before Core.writing. Shared while capturing readers' facts and
     /// leases and while a drain mints its file's identity; exclusive while
@@ -2978,18 +2986,75 @@ pub struct Resources {
     pub budgets: Budgets,
 }
 
-/// The memory and descriptors a store may hold.
+/// The memory a store may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budgets {
     /// Bytes shared by redb, decoded nodes and native files.
     pub cache_bytes: u64,
-    /// Managed kept descriptors, including active evicted handles, beside one for each thread of
-    /// the two pools, each of which reads through one at a time.
-    pub open_files: core::num::NonZeroU32,
+}
+
+/// The descriptors the node holds beside one for each kept file: the databases, node journals,
+/// What the catalogue rows naming one file agree on: the tag of their kind, and the file's hash,
+/// range and footer checksum.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FileRole {
+    tag: Option<u8>,
+    hash: H256,
+    range: Vec<u8>,
+    crc: u32,
+}
+
+/// The catalogue rows naming one file: their keys, and the logical writes each of them records.
+#[derive(Debug)]
+struct FileRows {
+    file: file::File,
+    range: file::Range,
+    keys: Vec<(Kind, u32)>,
+    writes: Vec<(Entry, u64)>,
+}
+
+/// spilled segments, scratch merges, sockets and the SDK's own.
+pub(crate) const DESCRIPTORS_BESIDE_FILES: u64 = 4096;
+
+/// The part of [`DESCRIPTORS_BESIDE_FILES`] the scratch merges share; the other half holds the
+/// databases, node journals, spilled segments, sockets and the SDK's own.
+pub(crate) const MERGE_DESCRIPTORS: u64 = DESCRIPTORS_BESIDE_FILES / 2;
+
+/// The fewest runs a scratch merge reads at once; a merge of one run only copies it.
+const LEAST_FAN_IN: u64 = 2;
+
+/// The descriptors a scratch merge holds beside its fan-in: the one run more that a level reads,
+/// and the run it writes.
+const MERGE_HELD_BESIDE_FAN_IN: u64 = 2;
+
+/// The run files one scratch merge reads at once, so that every closing and state thread merging
+/// at once stays within the `share` of descriptors the merges have.
+pub(crate) fn scratch_fan_in(share: u64, pools: &Pools) -> Result<usize, StoreError> {
+    let threads = pools.closing.current_num_threads() + pools.state.current_num_threads();
+    let threads = u64::try_from(threads).expect("a thread count fits 64 bits");
+    let fan_in = (share / threads).saturating_sub(MERGE_HELD_BESIDE_FAN_IN);
+    if fan_in < LEAST_FAN_IN {
+        let each = LEAST_FAN_IN + MERGE_HELD_BESIDE_FAN_IN;
+        return Err(StoreError::MergeDescriptorLimit { threads, each, share });
+    }
+    Ok(usize::try_from(fan_in).expect("a share of a 64-bit count fits a fan-in"))
+}
+
+/// Refuses a store with more kept `files` than the process's hard open-file limit holds beside the
+/// node's other descriptors, rather than failing reads once the files are open. The node raises its
+/// soft limit to the hard one at start, as the SDK's command line does.
+pub(crate) fn descriptor_limit(files: usize) -> Result<(), StoreError> {
+    let files = u64::try_from(files).expect("a file count fits 64 bits");
+    match rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum {
+        Some(limit) if limit < files.saturating_add(DESCRIPTORS_BESIDE_FILES) => {
+            Err(StoreError::DescriptorLimit { files, limit })
+        }
+        Some(_) | None => Ok(()),
+    }
 }
 
 /// Whether opening may create a store and record an explicit pruning policy.
-enum OpenMode<'caller> {
+pub(crate) enum OpenMode<'caller> {
     Create {
         pruning: pruning::Request,
         registry: Option<&'caller Registry>,
@@ -3021,8 +3086,8 @@ pub struct Accepted<'open> {
     randomness: Option<&'open Randomness>,
     hasher: crate::SeedableRandomState,
     pools: Pools,
+    scratch_fan_in: usize,
     cache_bytes: u64,
-    open_files: file::Capacity,
     writes: crate::metrics::Writes,
 }
 
@@ -3130,8 +3195,8 @@ impl<'open> Accepted<'open> {
             randomness,
             hasher,
             pools,
+            scratch_fan_in,
             cache_bytes,
-            open_files,
             writes,
         } = self;
         let (directory, source) = admission.into_parts();
@@ -3175,7 +3240,7 @@ impl<'open> Accepted<'open> {
                 writes,
                 pruning,
                 cache,
-                open_files,
+                scratch_fan_in,
             },
             chain,
             overrides,
@@ -3211,8 +3276,8 @@ struct CoreParts {
     pruning: Pruning,
     /// The cache budget shared by redb, nodes, files and values.
     cache: crate::cache::Shares,
-    /// The descriptors readers may keep open.
-    open_files: file::Capacity,
+    /// The run files one scratch merge reads at once.
+    scratch_fan_in: usize,
 }
 
 /// What `Store::open_core` builds: the core, its node cache and its commit progress.
@@ -3290,6 +3355,7 @@ impl Store {
             overrides,
             resources,
             &OpenMode::Create { pruning, registry, randomness },
+            MERGE_DESCRIPTORS,
         )
     }
 
@@ -3309,6 +3375,7 @@ impl Store {
             overrides,
             resources,
             &OpenMode::Create { pruning, registry, randomness },
+            MERGE_DESCRIPTORS,
         )
     }
 
@@ -3320,7 +3387,7 @@ impl Store {
         overrides: Vec<Vec<u8>>,
         resources: Resources,
     ) -> Result<Arc<Self>, StoreError> {
-        Self::open_at(path, chain, overrides, resources, &OpenMode::Existing)
+        Self::open_at(path, chain, overrides, resources, &OpenMode::Existing, MERGE_DESCRIPTORS)
     }
 
     /// [`Self::admit_directory`] for an open that may create the store at `path`, which refuses a
@@ -3342,12 +3409,14 @@ impl Store {
         Admission::inspect(path, crate::cache::split(cache_bytes).redb / 2, Roots::Opening)
     }
 
-    fn open_at<Source: Into<crate::chain::Request>>(
+    /// Opens the store at `path`, its scratch merges sharing `merge_descriptors` descriptors.
+    pub(crate) fn open_at<Source: Into<crate::chain::Request>>(
         path: &Path,
         chain: Source,
         overrides: Vec<Vec<u8>>,
         resources: Resources,
         mode: &OpenMode<'_>,
+        merge_descriptors: u64,
     ) -> Result<Arc<Self>, StoreError> {
         #[expect(
             clippy::disallowed_methods,
@@ -3360,7 +3429,7 @@ impl Store {
             } else {
                 Self::admit_directory(path, resources.budgets.cache_bytes)?
             };
-        Self::accepted(admission, chain, overrides, resources, mode)?.open()
+        Self::accepted(admission, chain, overrides, resources, mode, merge_descriptors)?.open()
     }
 
     fn accepted<'open>(
@@ -3369,6 +3438,7 @@ impl Store {
         overrides: Vec<Vec<u8>>,
         resources: Resources,
         mode: &OpenMode<'open>,
+        merge_descriptors: u64,
     ) -> Result<Accepted<'open>, StoreError> {
         let overrides = runtime::overrides(overrides, request.executor())?;
         let (requested, registry, randomness) = match *mode {
@@ -3377,11 +3447,11 @@ impl Store {
             }
             OpenMode::Existing => (pruning::Request::default(), None, None),
         };
-        let Resources { hasher, pools, budgets: Budgets { cache_bytes, open_files } } = resources;
+        let Resources { hasher, pools, budgets: Budgets { cache_bytes } } = resources;
         if Arc::ptr_eq(&pools.state, &pools.closing) {
             return Err(StoreError::DuplicatePool);
         }
-        let open_files = file::Capacity::new(open_files, [&pools.state, &pools.closing]);
+        let scratch_fan_in = scratch_fan_in(merge_descriptors, &pools)?;
         let writes = crate::metrics::Writes::build(pools.sync)?;
         Ok(Accepted {
             admission,
@@ -3392,8 +3462,8 @@ impl Store {
             randomness,
             hasher,
             pools,
+            scratch_fan_in,
             cache_bytes,
-            open_files,
             writes,
         })
     }
@@ -3420,6 +3490,7 @@ impl Store {
         let OpenedCore { core, nodes, progress } = Self::open_core(&read, &chain, parts)?;
         let store = Self::assemble(core, nodes, progress, chain, overrides, histograms, pools);
         let published = store.catalogued(&read)?;
+        descriptor_limit(store.core.pins.lock().len())?;
         store.recover(published, read, generations)?;
         store.prepare_head()?;
         drop(recovery);
@@ -3444,8 +3515,8 @@ impl Store {
             writes,
             pruning,
             cache,
-            open_files,
             interpretation,
+            scratch_fan_in,
         } = parts;
         let progress = progress::Progress::start();
         let nodes = Arc::new(SharedCache::new(cache.nodes, hasher));
@@ -3454,7 +3525,6 @@ impl Store {
             Arc::clone(&nodes),
         ));
         let lock = Arc::new(lock);
-        let readers = file::Descriptors::new(open_files, Arc::clone(&lock));
         let db = Arc::new(db);
         let state = Arc::new(state);
         let view = Arc::new(view::View::new(&state)?);
@@ -3478,7 +3548,9 @@ impl Store {
             cache: Arc::new(crate::cache::Cache::new(cache.native)),
             values: crate::cache::Values::new(cache.values, hasher),
             reconstructed: Mutex::new(None),
-            readers,
+            open_files: crate::metrics::open_files()?,
+            scratch_fan_in,
+            identity_clones: core::array::from_fn(|_| Arc::new(AtomicUsize::new(0))),
             directory,
             files: RwLock::new(()),
             published: ArcSwap::from_pointee(opened),
@@ -3559,21 +3631,42 @@ impl Store {
         // is uncontended.
         {
             let _files_guard = self.core.files.write();
+            // reason: the rows of one kind naming one file share one record, which holds every
+            // row's logical writes, as the file keeps them.
+            let mut shared = BTreeMap::new();
             let recorded_rows = files.iter()?;
             for row in recorded_rows {
                 let (key, record) = row?;
-                let (mut kind, from) = key.value();
+                let (mut encoded, from) = key.value();
                 let file::RecordOf { file, range, crc, writes: mut counts } = record.value();
-                published.insert(
-                    &self.core,
-                    &(Kind::decode_all(&mut kind)?, from),
-                    &Record {
-                        file,
-                        range,
-                        crc,
-                        writes: file::LogicalWrites::decode_all(&mut counts)?,
-                    },
-                )?;
+                let role = FileRole {
+                    tag: encoded.first().copied(),
+                    hash: file.hash(),
+                    range: range.encode(),
+                    crc,
+                };
+                let kind = Kind::decode_all(&mut encoded)?;
+                let rows = shared.entry(role).or_insert(FileRows {
+                    file,
+                    range,
+                    keys: Vec::new(),
+                    writes: Vec::new(),
+                });
+                rows.keys.push((kind, from));
+                rows.writes.extend(file::LogicalWrites::decode_all(&mut counts)?.into_rows());
+            }
+            for (
+                FileRole { tag: _, hash: _, range: _, crc },
+                FileRows { file, range, keys, mut writes },
+            ) in shared
+            {
+                writes.sort_unstable();
+                let writes = file::LogicalWrites::new(writes)?;
+                let record = Arc::new(Record { file, range, crc, writes });
+                for key in keys {
+                    let kept = pin::Kept::new(&self.core, &key, Arc::clone(&record))?;
+                    published.catalogue.insert_mut(key, kept);
+                }
             }
         }
         drop(files);
@@ -3661,7 +3754,6 @@ impl Store {
         }
         published.nodes = crate::nodes::file::load(
             &self.core.directory,
-            &self.core.readers,
             generations,
             self.chain().blocks_per_file(),
         )?;
@@ -3796,7 +3888,7 @@ impl Store {
                 metrics.register(registry)?;
             }
             self.core.writes.register(registry)?;
-            crate::metrics::descriptors(registry, &self.core.readers)?;
+            crate::metrics::descriptors(registry, &self.core.open_files)?;
             crate::metrics::occupancy(registry, self)?;
         }
         Ok(Opening::Ready(Arc::clone(self)))

@@ -2133,10 +2133,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
                 closing: pool(),
                 sync: crate::sync::testing::observed,
             },
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -2233,7 +2230,6 @@ fn closing_and_kept_file_index_rows_are_equal() {
     assert_ne!(derived.len(), 0);
     for (_, file) in derived {
         std::fs::remove_file(store.core().directory.join(file.name())).unwrap();
-        store.core().readers.remove(&file.hash());
     }
 
     let index = Entry::Index(path(AccountId32::type_info()));

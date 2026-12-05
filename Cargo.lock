@@ -9497,6 +9497,7 @@ dependencies = [
  "bytes",
  "clap",
  "either",
+ "fdlimit",
  "foldhash 0.1.5",
  "frame-decode",
  "frame-metadata",

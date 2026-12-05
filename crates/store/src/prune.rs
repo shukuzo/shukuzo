@@ -1212,7 +1212,7 @@ pub(crate) fn retired(
     _files: &parking_lot::RwLockWriteGuard<'_, ()>,
 ) -> Result<(), StoreError> {
     let core = store.core();
-    crate::nodes::file::reap(&core.directory, &core.readers, &core.retired_nodes)?;
+    crate::nodes::file::reap(&core.directory, &core.retired_nodes)?;
     let queued = core.retired.lock().take();
     if queued.is_empty() {
         return Ok(());

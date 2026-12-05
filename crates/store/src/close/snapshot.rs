@@ -175,7 +175,7 @@ fn kept_rows(
 ) -> Result<u128, StoreError> {
     let mut rows = 0;
     let pin = kept.held(chain, kind);
-    let mut reader = pin.raw(pin.read_bytes()?)?;
+    let mut reader = pin.sized()?;
     reader.logical_counts(|block, count| {
         if since < block && block <= end {
             rows += u128::from(count);
@@ -670,14 +670,14 @@ mod tests {
             vec![(entry.clone(), rows.len() as u64)]
         })
         .unwrap();
-        store.core().checked.lock().insert(&record.file.hash(), None);
+        store.core().checked.lock().insert(&record.file.hash());
         (kind, record)
     }
 
     fn install(store: &crate::Store, entry: &Entry, range: Range, rows: &[u32]) {
         let from = *range.blocks().start();
         let (kind, record) = written(store, entry, range, rows);
-        store.core().checked.lock().insert(&record.file.hash(), None);
+        store.core().checked.lock().insert(&record.file.hash());
         let write = store.core().db.begin_write().unwrap();
         let mut publication = store.core().facts();
         {
@@ -760,7 +760,7 @@ mod tests {
         assert_eq!(counts, Counts::from([(4095, 5)]));
         let _ =
             std::fs::copy(output.path(), store.core().directory.join(claim.file.name())).unwrap();
-        store.core().checked.lock().insert(&claim.file.hash(), None);
+        store.core().checked.lock().insert(&claim.file.hash());
         let write = store.core().db.begin_write().unwrap();
         let mut publication = store.core().facts();
         {

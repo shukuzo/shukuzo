@@ -828,10 +828,7 @@ fn reopen_sync_store(
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: crate::service::CACHE_BYTES,
-                open_files: crate::service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
         },
         None,
         &crate::tests::RANDOMNESS,
@@ -1276,10 +1273,7 @@ async fn completed_import_batches_recover_their_best_state_bodies_and_consensus(
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::tests::pools(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: crate::service::CACHE_BYTES,
-                    open_files: crate::service::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
             },
             None,
             &crate::tests::RANDOMNESS,

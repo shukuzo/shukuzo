@@ -114,10 +114,7 @@ fn recovery_heap_stays_within_its_limit() {
                                 closing: Arc::clone(&closing),
                                 sync: crate::sync::testing::observed,
                             },
-                            budgets: crate::Budgets {
-                                cache_bytes: 64 << 20,
-                                open_files: crate::store::tests::OPEN_FILES,
-                            },
+                            budgets: crate::Budgets { cache_bytes: 64 << 20 },
                             hasher: crate::SeedableRandomState::fixed(),
                         },
                     )

@@ -40,9 +40,7 @@ mod value;
 mod walk;
 mod warp;
 
-/// The caller-drawn values of every store a benchmark creates.
-pub(crate) const OPEN_FILES: core::num::NonZeroU32 = core::num::NonZeroU32::new(1024).unwrap();
-
+/// The caller-drawn randomness of every store a benchmark creates.
 pub(crate) const RANDOMNESS: shukuzo_store::Randomness =
     shukuzo_store::Randomness { identity: [1; 32] };
 

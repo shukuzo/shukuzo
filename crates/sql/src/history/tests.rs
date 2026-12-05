@@ -141,8 +141,6 @@ impl datafusion::logical_expr::planner::ExprPlanner for Planning {
     }
 }
 
-pub(crate) const OPEN_FILES: core::num::NonZeroU32 = core::num::NonZeroU32::new(1024).unwrap();
-
 fn decoded(metadata: RuntimeMetadataPrefixed) -> shukuzo_store::runtime::Metadata {
     shukuzo_store::runtime::Metadata::new(&metadata.encode()).unwrap()
 }
@@ -436,7 +434,7 @@ fn reopen_overriding(
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools,
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &RANDOMNESS,
@@ -652,7 +650,7 @@ fn bootstrapped<const N: usize>(
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &RANDOMNESS,
@@ -775,7 +773,7 @@ pub(crate) fn peer(
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &RANDOMNESS,

@@ -460,10 +460,7 @@ fn trusted_execution_samples_one_read_while_untrusted_times_every_read() {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets {
-                cache_bytes: 16 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 16 << 20 },
         },
         Some(&registry),
         &crate::Randomness { identity: [3; 32] },

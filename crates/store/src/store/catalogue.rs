@@ -12,10 +12,6 @@ use crate::pin::{Kept, RangeFile};
 use crate::store::blockchain::HASH_LEN;
 use crate::store::tree::{self, Map};
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "keeping the file record inline avoids a heap allocation on each published header or snapshot row"
-)]
 enum FileRow {
     File(Kept),
     Changes(Arc<RangeFile>),

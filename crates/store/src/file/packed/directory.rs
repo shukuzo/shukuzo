@@ -4,8 +4,7 @@
 use crate::StoreError;
 use crate::file::raw::paged::Descriptor;
 use crate::file::raw::{
-    Claim, PayloadKind, Reads, Workspace, add, checksum, field, local_error, mul, read, size,
-    u32le, u64le,
+    PayloadKind, Reads, Workspace, add, checksum, field, local_error, mul, read, size, u32le, u64le,
 };
 use crate::file::{Chain, Domain, Kind, Range, Storage};
 use parity_scale_codec::{
@@ -624,50 +623,6 @@ impl Directory {
         Ok((directory, binding))
     }
 
-    // claim(recursion-budget): `read` in the body is the free function of that name, not this method
-    fn read(
-        file: &File,
-        identity: &crate::File,
-        footer_crc: u32,
-        binding: &[u8],
-        budget: usize,
-        footer: Footer,
-    ) -> Result<Self, StoreError> {
-        Workspace::bounded(budget).hold(PACKED_FOOTER)?;
-        let Some(at) = identity.bytes().checked_sub(wide(PACKED_FOOTER)) else {
-            return Err(StoreError::InvalidExtent);
-        };
-        if Footer::checksum(&read(file, at, PACKED_FOOTER)?)?.1 != footer_crc {
-            return Err(StoreError::MalformedPage);
-        }
-        let mut directory = Self {
-            footer,
-            budget,
-            reads: Reads {
-                span_requests: 1,
-                requested_bytes: wide(PACKED_FOOTER),
-                ..Reads::default()
-            },
-        };
-        directory.binding(file, binding)?;
-        Ok(directory)
-    }
-
-    fn binding(&mut self, file: &File, binding: &[u8]) -> Result<(), StoreError> {
-        if self.footer.binding != (wide(binding.len()), checksum(binding)) {
-            return Err(StoreError::MalformedPage);
-        }
-        Workspace::bounded(self.budget)
-            .hold(size(add(wide(PACKED_FOOTER), wide(binding.len()))?)?)?;
-        let stored = read(file, 0, binding.len())?;
-        self.reads.span_requests += 1;
-        self.reads.requested_bytes += wide(binding.len());
-        if stored != binding {
-            return Err(StoreError::MalformedPage);
-        }
-        Ok(())
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.footer.count == 0
     }
@@ -930,11 +885,9 @@ impl Directory {
     }
 }
 
-/// Where one region of a kept file is found: the file's checked binding and footer, its domain
-/// and the region's key.
+/// Where one region of a kept file is found: the file's checked footer, its domain and the
+/// region's key.
 pub(crate) struct Location<'location> {
-    /// The file's binding bytes.
-    pub binding: &'location [u8],
     /// The file's checked footer.
     pub footer: Footer,
     /// The domain the file's binding declares.
@@ -943,31 +896,37 @@ pub(crate) struct Location<'location> {
     pub key: &'location RegionKey,
 }
 
-/// Finds the region `location` names in the directory of the kept file `claim` names, and
-/// records a found region in `checked`.
+/// Finds the region `location` names in the directory of the kept file `identity`, reading only
+/// directory pages, and records a found region in `checked`.
 pub(crate) fn find_region(
-    file: &mut crate::file::Input<'_>,
-    claim: &Claim,
+    file: &crate::file::Input<'_>,
+    identity: &crate::File,
     location: Location<'_>,
     budget: usize,
     checked: &parking_lot::Mutex<crate::pin::Checked>,
 ) -> Result<(Option<Arc<crate::pin::CheckedRegion>>, Reads), StoreError> {
-    let Location { binding, footer, domain, key } = location;
-    let (region, reads) = file
-        .with(|input| {
-            let mut directory =
-                Directory::read(input, &claim.file, claim.footer_crc, binding, budget, footer)?;
-            if directory.footer.domain != domain {
-                return Err(StoreError::MalformedPage);
-            }
-            let region = directory.get(input, key)?;
-            Ok((region, directory.reads))
-        })
-        .map_err(|error| local_error(&claim.file, Some(checked), error))?;
+    let (region, reads) = directory_region(file, location, budget)
+        .map_err(|error| local_error(identity, Some(checked), error))?;
     let region = region.map(|region| {
         checked
             .lock()
-            .record_region(&claim.file.hash(), Arc::new(crate::pin::CheckedRegion::new(region)))
+            .record_region(&identity.hash(), Arc::new(crate::pin::CheckedRegion::new(region)))
     });
     Ok((region, reads))
+}
+
+/// The region `location` names, read from the directory pages of `file`, and the reads it took.
+fn directory_region(
+    file: &crate::file::Input<'_>,
+    location: Location<'_>,
+    budget: usize,
+) -> Result<(Option<Region>, Reads), StoreError> {
+    let input = file.file()?;
+    let Location { footer, domain, key } = location;
+    if footer.domain != domain {
+        return Err(StoreError::MalformedPage);
+    }
+    let mut directory = Directory { footer, budget, reads: Reads::default() };
+    let region = directory.get(input, key)?;
+    Ok((region, directory.reads))
 }

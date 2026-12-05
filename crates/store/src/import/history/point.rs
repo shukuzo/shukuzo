@@ -9,6 +9,7 @@ use parity_scale_codec::Encode as _;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
 
+use super::merge::{self, Head, Heap};
 use crate::StoreError;
 pub(crate) use crate::availability::Provenance;
 use crate::file::raw::StorageRow;
@@ -675,14 +676,14 @@ fn fill<'frame, R: StorageRow, T: handout::Handout<R>>(
 /// Steps the source at the top of the heap to its next head and restores the heap.
 fn step<R: StorageRow>(
     frame: &Frame<'_>,
-    heap: &mut Vec<usize>,
+    heap: &mut Heap,
     sources: &mut [Input<'static>],
     index: usize,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let input = sources.get_mut(index).expect("a settled heap entry indexes an input");
     input.advance::<R>(frame, reserve)?;
-    replace(heap, sources);
+    heap.replace(sources);
     Ok(())
 }
 
@@ -702,14 +703,13 @@ fn drain<R: StorageRow, T: handout::Handout<R>>(
     let mut bytes = 0_usize;
     reserve(inputs.len() * size_of::<usize>())?;
     *handed += inputs.len() * size_of::<usize>();
-    let mut heap = Vec::new();
-    let Ok(()) = heap.try_reserve_exact(inputs.len()) else { return Err(StoreError::OutOfMemory) };
+    let mut heap = Heap::with_capacity(inputs.len())?;
     for (index, input) in inputs.iter().enumerate() {
         if input.head().is_some() {
-            push(&mut heap, inputs, index);
+            heap.push(inputs, index);
         }
     }
-    while let Some(&first) = heap.first() {
+    while let Some(first) = heap.first() {
         let input = inputs.get_mut(first).expect("a heap entry indexes an input");
         // reason: a fenced source opens once its first key is the least head; its fence orders
         // it before every version of that key.
@@ -738,20 +738,20 @@ fn drain<R: StorageRow, T: handout::Handout<R>>(
         // reason: a stepped source replaces the top in place and sinks to its next head's place;
         // one that ends, or a batch that stops, leaves the heap.
         if stop {
-            pop(&mut heap, inputs);
+            heap.pop(inputs);
         } else {
             step::<R>(frame, &mut heap, inputs, first, reserve)?;
         }
         // reason: the top orders the newest version of the least key first, so every other
         // source at this key holds an older version; a source whose next head is back on top
         // holds a later key, so no other source holds this one.
-        while let Some(&older) = heap.first()
+        while let Some(older) = heap.first()
             && older != first
-            && heap_head(inputs, older).0 == row.key(frame.branch)
+            && merge::head(inputs, older).0 == row.key(frame.branch)
         {
             inputs.get_mut(older).expect("a heap entry indexes an input").release();
             if stop {
-                pop(&mut heap, inputs);
+                heap.pop(inputs);
             } else {
                 step::<R>(frame, &mut heap, inputs, older, reserve)?;
             }
@@ -975,107 +975,6 @@ fn open_indexed(
         });
     }
     Ok(())
-}
-
-/// Whether source `first`'s row merges before source `second`'s: the lesser key, then the newer
-/// version, then the later source, which is the one the catalogue lists over the earlier.
-fn before(inputs: &[Input<'_>], first: usize, second: usize) -> bool {
-    let (key, block) = heap_head(inputs, second);
-    precedes(inputs, first, key, block, second)
-}
-
-/// The head of source `index`, which the heap holds only while it has one.
-fn heap_head<'inputs>(inputs: &'inputs [Input<'_>], index: usize) -> (&'inputs [u8], u32) {
-    inputs.get(index).and_then(Input::head).expect("a heap entry is a source with a head")
-}
-
-/// Whether source `first`'s row merges before the head `key` at `block` of source `second`, as
-/// [`before`].
-fn precedes(inputs: &[Input<'_>], first: usize, key: &[u8], block: u32, second: usize) -> bool {
-    let left = heap_head(inputs, first);
-    // reason: a fenced source opens before any version of its first key is handed, so its own
-    // versions of that key merge with theirs; a version's block alone cannot order it first,
-    // since a version may be written at the last block a number holds.
-    match left.0.cmp(key) {
-        core::cmp::Ordering::Less => true,
-        core::cmp::Ordering::Greater => false,
-        core::cmp::Ordering::Equal => {
-            (fenced(inputs, first), left.1, first) > (fenced(inputs, second), block, second)
-        }
-    }
-}
-
-/// Whether source `index` is a fenced source, not yet opened.
-fn fenced(inputs: &[Input<'_>], index: usize) -> bool {
-    inputs.get(index).is_some_and(|input| matches!(input.source, Source::Fenced(_)))
-}
-
-/// Adds source `index` to the binary heap of sources ordered by `before`.
-fn push(heap: &mut Vec<usize>, inputs: &[Input<'_>], index: usize) {
-    heap.push(index);
-    let mut at = heap.len() - 1;
-    while at > 0 {
-        let parent = (at - 1) / 2;
-        let [below, above] = heap
-            .get_disjoint_mut([at, parent])
-            .expect("a heap position and its parent are two positions in the heap");
-        if !before(inputs, *below, *above) {
-            break;
-        }
-        mem::swap(below, above);
-        at = parent;
-    }
-}
-
-/// Removes the heap's first source; no other source's head is compared with its own.
-fn pop(heap: &mut Vec<usize>, inputs: &[Input<'_>]) {
-    let last = heap.pop().expect("a heap pops only while it holds a source");
-    if let Some(first) = heap.first_mut() {
-        *first = last;
-    }
-    sink(heap, inputs);
-}
-
-/// Restores the heap after its first source stepped: it sinks to its next head's place, or
-/// leaves the heap if it has none.
-fn replace(heap: &mut Vec<usize>, inputs: &[Input<'_>]) {
-    let first = heap.first().expect("a heap is restored only while it holds a source");
-    match inputs.get(*first).and_then(Input::head) {
-        Some((key, block)) => sunk(heap, inputs, key, block),
-        None => pop(heap, inputs),
-    }
-}
-
-/// Sinks the heap's first source below every source that merges before it.
-fn sink(heap: &mut [usize], inputs: &[Input<'_>]) {
-    if let Some(&first) = heap.first() {
-        let (key, block) = heap_head(inputs, first);
-        sunk(heap, inputs, key, block);
-    }
-}
-
-/// [`sink`] with the first source's head, `key` at `block`, read once.
-fn sunk(heap: &mut [usize], inputs: &[Input<'_>], key: &[u8], block: u32) {
-    let &sinking = heap.first().expect("a heap sinks only while it holds a source");
-    let mut at = 0;
-    loop {
-        let (left, right) = (2 * at + 1, 2 * at + 2);
-        let Some(&left_source) = heap.get(left) else { return };
-        let (least, least_source) = match heap.get(right) {
-            Some(&right_source) if before(inputs, right_source, left_source) => {
-                (right, right_source)
-            }
-            Some(_) | None => (left, left_source),
-        };
-        if !precedes(inputs, least_source, key, block, sinking) {
-            return;
-        }
-        let [here, below] = heap
-            .get_disjoint_mut([at, least])
-            .expect("a heap position and its child are two positions in the heap");
-        mem::swap(here, below);
-        at = least;
-    }
 }
 
 fn source_boundary(
@@ -1637,6 +1536,24 @@ impl Indexed {
     }
 }
 
+impl Head for Input<'_> {
+    /// The least key this source holds and its version's block, whose value is read only if the
+    /// key wins.
+    fn head(&self) -> Option<(&[u8], u32)> {
+        match &self.source {
+            Source::Flat(flat) => flat.head(),
+            Source::Held(held) => held.head(),
+            Source::Keys(keys) => keys.head(),
+            Source::Fenced(fenced) => fenced.head(),
+            Source::Indexed(indexed) => indexed.head(),
+        }
+    }
+
+    fn fenced(&self) -> bool {
+        matches!(self.source, Source::Fenced(_))
+    }
+}
+
 impl Input<'_> {
     /// Gives the next entry the held walk.
     fn into_held(self) -> Option<Cursor> {
@@ -1681,18 +1598,6 @@ impl Input<'_> {
             Source::Keys(keys) => keys.length(),
             Source::Indexed(indexed) => indexed.length(),
             Source::Fenced(_) => None,
-        }
-    }
-
-    /// The least key this source holds and its version's block, whose value is read only if the
-    /// key wins.
-    fn head(&self) -> Option<(&[u8], u32)> {
-        match &self.source {
-            Source::Flat(flat) => flat.head(),
-            Source::Held(held) => held.head(),
-            Source::Keys(keys) => keys.head(),
-            Source::Fenced(fenced) => fenced.head(),
-            Source::Indexed(indexed) => indexed.head(),
         }
     }
 
@@ -4066,10 +3971,7 @@ pub(crate) mod tests {
                 crate::Resources {
                     hasher: crate::SeedableRandomState::fixed(),
                     pools: crate::store::tests::pools(),
-                    budgets: crate::Budgets {
-                        cache_bytes: 0,
-                        open_files: crate::store::tests::OPEN_FILES,
-                    },
+                    budgets: crate::Budgets { cache_bytes: 0 },
                 },
                 None,
                 &crate::testing::RANDOMNESS,
@@ -4336,10 +4238,7 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 0,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 0 },
             },
             None,
             &crate::testing::RANDOMNESS,

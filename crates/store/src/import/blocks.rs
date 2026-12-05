@@ -1090,10 +1090,11 @@ fn read_timestamps(
     output: &mut BTreeMap<u32, Option<StorageBytes<Vec<u8>>>>,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<(), StoreError> {
-    let workspace = pin.read_bytes()?;
+    let (region, opening) = pin.region()?;
+    let workspace = pin.region_bytes(&region)?;
     let mut working = crate::import::charge(admit.budget(), workspace)?;
     let start = *blocks.start();
-    let mut pages = pin.raw(workspace)?;
+    let mut pages = pin.opened(&region, opening, workspace)?;
     let seed = if let Some(selected) = pages.select(key, start)? {
         let bytes = key.len().checked_add(selected.payload()).ok_or(StoreError::SizeOverflow)?;
         finality::admission(&mut working, bytes)?;

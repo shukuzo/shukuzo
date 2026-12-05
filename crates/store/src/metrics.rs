@@ -259,45 +259,28 @@ impl Metrics {
     }
 }
 
-/// Managed kept descriptors sampled without keeping the descriptor account or its store lock.
-struct Descriptors {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the registry holds the collector for the process's life and must not keep the descriptor account alive"
-    )]
-    readers: Weak<crate::file::Descriptors>,
-    used: Gauge<U64>,
-    limit: Gauge<U64>,
+/// The gauge of kept and spilled files whose identity holds an open descriptor, which each
+/// identity raises when its first read opens the file and lowers when it drops.
+pub(crate) fn open_files() -> Result<Gauge<U64>, PrometheusError> {
+    Gauge::new(
+        "shukuzo_open_files",
+        "History files the store holds a descriptor for, one per file whatever its readers",
+    )
 }
 
-pub(crate) fn descriptors(
-    registry: &Registry,
-    readers: &Arc<crate::file::Descriptors>,
-) -> Result<(), PrometheusError> {
-    registry.register(Box::new(Descriptors {
-        readers: Arc::downgrade(readers),
-        used: Gauge::new(
-            "shukuzo_open_files",
-            "Admitted managed kept descriptors, including cached, active evicted and concurrent opening handles; not process descriptors",
-        )?,
-        limit: Gauge::new(
-            "shukuzo_open_files_limit",
-            "Configured managed kept descriptor count ceiling; writers, external imports, redb and SDK descriptors are separate",
-        )?,
-    }))
-}
-
-impl Collector for Descriptors {
-    fn desc(&self) -> Vec<&Desc> {
-        self.used.desc().into_iter().chain(self.limit.desc()).collect()
+/// Registers `open`, the store's open history files, beside the open-file limit the process runs
+/// under, which bounds them with every other descriptor of the node.
+pub(crate) fn descriptors(registry: &Registry, open: &Gauge<U64>) -> Result<(), PrometheusError> {
+    let limit = Gauge::<U64>::new(
+        "shukuzo_open_files_limit",
+        "The process's open-file limit, which history files share with every other descriptor",
+    )?;
+    if let Some(current) = rustix::process::getrlimit(rustix::process::Resource::Nofile).current {
+        limit.set(current);
     }
-
-    fn collect(&self) -> Vec<MetricFamily> {
-        let Some(readers) = self.readers.upgrade() else { return Vec::new() };
-        self.used.set(u64::try_from(readers.used()).expect("a descriptor count fits in 64 bits"));
-        self.limit.set(u64::try_from(readers.limit()).expect("a descriptor limit fits in 64 bits"));
-        self.used.collect().into_iter().chain(self.limit.collect()).collect()
-    }
+    let _ = register(open.clone(), registry)?;
+    let _ = register(limit, registry)?;
+    Ok(())
 }
 
 /// The store's writes to stable storage: how the writer of each file synchronizes it, and the
@@ -569,19 +552,12 @@ mod tests {
     fn status_fields_read_no_kept_payloads() {
         let chain = Signed::new();
         let directory = tempfile::tempdir().unwrap();
-        let store = chain.open(directory.path(), None);
-        let files: std::collections::BTreeSet<_> = store
-            .core()
-            .published
-            .load()
-            .published
-            .catalogue
-            .iter()
-            .map(|(_, record)| record.record().file.hash())
-            .collect();
-        for file in files {
-            store.core().readers.remove(&file);
-        }
+        drop(chain.open(directory.path(), None));
+        // Opened again, the store holds no kept file open, so a read of one counts its open.
+        let store = chain.reopen_pruned(
+            directory.path(),
+            crate::pruning::Pruning { states: None, blocks: None },
+        );
         crate::finality::tests::READS.set(0);
         crate::file::tests::LENGTH_CHECKS.set(0);
 
@@ -682,10 +658,7 @@ mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             Some(&registry),
             &crate::testing::RANDOMNESS,
@@ -802,10 +775,7 @@ mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             Some(&registry),
             &crate::testing::RANDOMNESS,

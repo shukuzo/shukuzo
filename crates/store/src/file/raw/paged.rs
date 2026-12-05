@@ -21,6 +21,7 @@ pub(crate) use write::{Copying, Merging, Sample, Sink, Source, write};
 
 use core::num::NonZero;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
+use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 
 use parity_scale_codec::{Decode, Encode};
@@ -30,7 +31,7 @@ use crate::cache::{Cache, Frame, Role};
 use crate::file::Domain;
 use crate::file::raw::{
     PayloadKind, Reads, Workspace, add, bound, checksum, field, frame_bytes, frame_header,
-    local_error, read, read_compact, read_shared, shared_bytes, size,
+    local_error, read_compact, read_shared, shared_bytes, size,
 };
 
 /// A `u32` position or count as an index.
@@ -1633,6 +1634,8 @@ pub(crate) struct Pages<'file> {
     last: Option<(usize, Frame)>,
     /// The array page decoded last.
     last_array: Option<(usize, Arc<[u8]>)>,
+    /// The stored frame of the page being decoded, its buffer kept across misses.
+    frame: Vec<u8>,
     reads: Reads,
     /// Whether the writer returned this reader over the region it just wrote.
     written: bool,
@@ -1688,7 +1691,7 @@ struct Reading<'reading> {
 }
 
 fn read_dictionary(
-    file: &mut crate::file::Input<'_>,
+    file: &crate::file::Input<'_>,
     cached: Option<&Cached>,
     dictionary: &Section,
     reading: Reading<'_>,
@@ -1724,14 +1727,14 @@ fn read_dictionary(
 
 /// The prepared Keys dictionary frame of the `dictionary` bytes, read from the file and charged.
 fn initialize_dictionary(
-    file: &mut crate::file::Input<'_>,
+    file: &crate::file::Input<'_>,
     reading: Reading<'_>,
     dictionary: &Section,
 ) -> Result<Frame, StoreError> {
     let Section { at, length, crc } = *dictionary;
     let Reading { charge, reads } = reading;
     charge.hold(size(shared_bytes(length)?)?)?;
-    let bytes = file.with(|input| read_shared(input, at, size(length)?))?;
+    let bytes = read_shared(file.file()?, at, size(length)?)?;
     reads.span_requests += 1;
     reads.requested_bytes += length;
     if checksum(&bytes) != crc {
@@ -1743,7 +1746,7 @@ fn initialize_dictionary(
 /// The `ArrayIndex` held in the `section` the descriptor declares, from the store cache or the
 /// file.
 fn read_array_index(
-    file: &mut crate::file::Input<'_>,
+    file: &crate::file::Input<'_>,
     cached: Option<&Cached>,
     section: &Section,
     descriptor: &Descriptor,
@@ -1771,13 +1774,13 @@ fn read_array_index(
 /// The `ArrayIndex` frame of the `section` bytes, read from the file and checked against their
 /// CRC32C and the descriptor.
 fn initialize_array_index(
-    file: &mut crate::file::Input<'_>,
+    file: &crate::file::Input<'_>,
     reads: &mut Reads,
     section: &Section,
     descriptor: &Descriptor,
 ) -> Result<Frame, StoreError> {
     let Section { at, length, crc } = *section;
-    let bytes = file.with(|input| read_shared(input, at, size(length)?))?;
+    let bytes = read_shared(file.file()?, at, size(length)?)?;
     reads.span_requests += 1;
     reads.requested_bytes += length;
     if checksum(&bytes) != crc {
@@ -1796,7 +1799,7 @@ fn section_of(descriptor: &Descriptor, base: u64, section: usize) -> Result<Sect
 /// when they were read; ones read from the file are checked against their CRC32C and
 /// `descriptor` before the cache keeps them when `keeping` names it.
 fn read_page_index(
-    file: &mut crate::file::Input<'_>,
+    file: &crate::file::Input<'_>,
     cached: Option<&Cached>,
     section: &Section,
     keeping: Keeping,
@@ -1814,7 +1817,7 @@ fn read_page_index(
     {
         return Ok(frame.payload().0);
     }
-    let bytes = file.with(|input| read_shared(input, at, size(length)?))?;
+    let bytes = read_shared(file.file()?, at, size(length)?)?;
     reads.span_requests += 1;
     reads.requested_bytes += length;
     if checksum(&bytes) != crc {
@@ -1859,7 +1862,7 @@ impl<'file> Pages<'file> {
     /// `PageIndex` from `kept`, the checked region its file's identity keeps, once a reader has
     /// read it there, and keeping the one this reader reads.
     fn read_region(
-        file: &mut crate::file::Input<'_>,
+        file: &crate::file::Input<'_>,
         base: u64,
         descriptor: &Descriptor,
         dictionary: Option<u64>,
@@ -1944,7 +1947,7 @@ impl<'file> Pages<'file> {
     /// file's identity keeps, once a reader has read it there, and keeping the one this reader
     /// reads.
     fn opened(
-        mut file: crate::file::Input<'file>,
+        file: crate::file::Input<'file>,
         base: u64,
         descriptor: Descriptor,
         dictionary: Option<u64>,
@@ -1952,15 +1955,8 @@ impl<'file> Pages<'file> {
         cached: Option<Cached>,
         kept: Option<&crate::pin::CheckedRegion>,
     ) -> Result<Self, StoreError> {
-        let result = Self::read_region(
-            &mut file,
-            base,
-            &descriptor,
-            dictionary,
-            budget,
-            cached.as_ref(),
-            kept,
-        );
+        let result =
+            Self::read_region(&file, base, &descriptor, dictionary, budget, cached.as_ref(), kept);
         match result {
             Ok(opened) => {
                 let hash = cached.as_ref().map(|identity| identity.file.hash());
@@ -1976,6 +1972,7 @@ impl<'file> Pages<'file> {
                     budget,
                     last: None,
                     last_array: None,
+                    frame: Vec::new(),
                     reads: opened.reads,
                     written: false,
                     hash,
@@ -2083,6 +2080,7 @@ impl<'file> Pages<'file> {
         self.decoder = None;
         self.last = None;
         self.last_array = None;
+        self.frame = Vec::new();
         self
     }
 
@@ -2186,14 +2184,43 @@ impl<'file> Pages<'file> {
         }
     }
 
-    /// The stored frame of page `page`.
-    fn compressed(&mut self, page: usize) -> Result<Vec<u8>, StoreError> {
+    /// Runs `decode` over page `page`'s stored frame.
+    fn compressed<T>(
+        &mut self,
+        page: usize,
+        decode: impl FnOnce(&mut Self, &[u8]) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         let at = self.frame_at(page)?;
-        let length = widen(self.index.len_of(page));
+        self.read_frame(at, widen(self.index.len_of(page)), decode)
+    }
+
+    /// Runs `decode` over the `length` stored bytes at `at`, read into the reader's frame buffer.
+    fn read_frame<T>(
+        &mut self,
+        at: u64,
+        length: usize,
+        decode: impl FnOnce(&mut Self, &[u8]) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         Workspace::bounded(self.budget).hold(length)?;
-        let compressed = self.file.with(|input| read(input, at, length))?;
+        let mut frame = core::mem::take(&mut self.frame);
+        if frame.len() < length {
+            frame.clear();
+            let Ok(()) = frame.try_reserve_exact(length) else {
+                return Err(StoreError::OutOfMemory);
+            };
+            frame.resize(length, 0);
+        }
+        let window = frame.get_mut(..length).expect("the buffer holds the frame");
+        let decoded = self.read_window(window, at).and_then(|()| decode(self, window));
+        self.frame = frame;
+        decoded
+    }
+
+    /// Reads the stored bytes at `at` into `window`, one span request.
+    fn read_window(&mut self, window: &mut [u8], at: u64) -> Result<(), StoreError> {
+        self.file.file()?.read_exact_at(window, at).map_err(StoreError::Read)?;
         self.reads.span_requests += 1;
-        Ok(compressed)
+        Ok(())
     }
 
     /// Reads and decodes page `page`, with the checked headers of its runs, into a frame it
@@ -2209,9 +2236,10 @@ impl<'file> Pages<'file> {
                 (bytes, Some(Arc::from([header])))
             }
             part @ (Part::Runs | Part::More | Part::Values) => {
-                let compressed = self.compressed(page)?;
                 let coding = self.index.coding(page);
-                let bytes = self.decode_frame(decoded, crc, coding, &compressed)?;
+                let bytes = self.compressed(page, |pages, compressed| {
+                    pages.decode_frame(decoded, crc, coding, compressed)
+                })?;
                 let runs =
                     if part == Part::Runs { Some(self.check_runs(page, &bytes)?) } else { None };
                 self.count_decoded(Some(page));
@@ -2244,8 +2272,10 @@ impl<'file> Pages<'file> {
                 .split_at_mut_checked(widen(decoded))
                 .expect("the header's length is its pages' sum");
             rest = after;
-            let compressed = self.compressed(part)?;
-            self.decompress(decoded, self.index.coding(part), &compressed, buffer)?;
+            let coding = self.index.coding(part);
+            self.compressed(part, |pages, compressed| {
+                pages.decompress(decoded, coding, compressed, &mut *buffer)
+            })?;
             if checksum(buffer) != crc {
                 return Err(StoreError::ChecksumMismatch);
             }
@@ -2308,11 +2338,10 @@ impl<'file> Pages<'file> {
                 hit.payload().0
             }
             None => {
-                Workspace::bounded(self.budget).hold(widen(length))?;
-                let compressed = self.file.with(|input| read(input, at, widen(length)))?;
-                self.reads.span_requests += 1;
+                let bytes = self.read_frame(at, widen(length), |pages, compressed| {
+                    pages.decode_frame(decoded, crc, Coding::Plain, compressed)
+                })?;
                 self.reads.requested_bytes += u64::from(length);
-                let bytes = self.decode_frame(decoded, crc, Coding::Plain, &compressed)?;
                 let frame = Frame::Payload { bytes, runs: None };
                 self.share(at, decoded, crc, &frame);
                 self.count_decoded(None);

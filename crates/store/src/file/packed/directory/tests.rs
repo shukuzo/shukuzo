@@ -55,14 +55,17 @@ impl Directory {
             .lock()
             .rows()
             .get(&identity.hash())
-            .filter(|row| row.damage().is_none())
+            .filter(|row| !row.damaged())
             .and_then(|row| row.directory().map(|(footer, _)| footer.clone()));
-        let directory = match footer {
-            Some(footer) => Self::read(file, &identity, footer_crc, binding, budget, footer),
-            None => Self::open(file, identity, footer_crc, binding, budget),
-        }
-        .map_err(|error| local_error(&identity, Some(checked), error))?;
-        checked.lock().record_directory(&identity.hash(), directory.footer, Arc::from(binding));
+        let footer = match footer {
+            Some(footer) => footer,
+            None => {
+                Self::open(file, identity, footer_crc, binding, budget)
+                    .map_err(|error| local_error(&identity, Some(checked), error))?
+                    .footer
+            }
+        };
+        checked.lock().record_directory(&identity.hash(), footer, Arc::from(binding));
         Ok(())
     }
 

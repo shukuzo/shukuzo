@@ -1049,7 +1049,7 @@ impl Copying<'_, '_> {
     /// and after the segments copied before it: its stored frames byte for byte, checked against
     /// its Array pages CRC32C as they stream, and its `ArrayIndex` rows with only their segment
     /// moved to this region's. Slots are unchanged, so the entries naming them stay valid.
-    pub(crate) fn segment(&mut self, segment: &mut Pages<'_>) -> Result<(), StoreError> {
+    pub(crate) fn segment(&mut self, segment: &Pages<'_>) -> Result<(), StoreError> {
         let Some(arrays) = &segment.arrays else { return Ok(()) };
         let shift = segment.descriptor.domain.first / SEGMENT - self.domain.first / SEGMENT;
         self.value = self.value.max(segment.descriptor.maxima.value);
@@ -1060,20 +1060,18 @@ impl Copying<'_, '_> {
             self.buffer.resize(PAGE, 0);
         }
         let (buffer, output) = (&mut self.buffer, &mut *self.output);
-        let copied = segment.file.with(|file| {
-            let (mut copied, mut from, mut left) = (0, at, length);
-            while left != 0 {
-                // reason: the chunk is at most a page, which the buffer holds.
-                let take = usize::try_from(left.min(wide(PAGE))).expect("a chunk fits usize");
-                let chunk = buffer.get_mut(..take).expect("the buffer holds a page");
-                file.read_exact_at(chunk, from).map_err(StoreError::Read)?;
-                copied = crc32c::crc32c_append(copied, chunk);
-                output.write(chunk)?;
-                from += wide(chunk.len());
-                left -= wide(chunk.len());
-            }
-            Ok(copied)
-        })?;
+        let file = segment.file.file()?;
+        let (mut copied, mut from, mut left) = (0, at, length);
+        while left != 0 {
+            // reason: the chunk is at most a page, which the buffer holds.
+            let take = usize::try_from(left.min(wide(PAGE))).expect("a chunk fits usize");
+            let chunk = buffer.get_mut(..take).expect("the buffer holds a page");
+            file.read_exact_at(chunk, from).map_err(StoreError::Read)?;
+            copied = crc32c::crc32c_append(copied, chunk);
+            output.write(chunk)?;
+            from += wide(chunk.len());
+            left -= wide(chunk.len());
+        }
         if copied != crc {
             return Err(segment.error(StoreError::ChecksumMismatch));
         }

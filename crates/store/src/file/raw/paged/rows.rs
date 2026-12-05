@@ -173,31 +173,23 @@ struct Pass<'active> {
     counted: Option<Counting<'active>>,
 }
 
+/// A count of versions from run headers and block positions; no value is read.
 struct Counting<'active> {
     count: usize,
-    payload: Vec<u8>,
     exact: Option<&'active [u8]>,
     active: Option<&'active dyn Fn() -> bool>,
 }
 
 impl Counting<'_> {
-    fn version(
-        &mut self,
-        pages: &mut Pages<'_>,
-        run: &Loaded,
-        version: Version,
-        length: usize,
-    ) -> Result<(), StoreError> {
+    /// Whether a run of `key` lies outside the counted selection's one key.
+    fn excludes(&self, key: &[u8]) -> bool {
+        self.exact.is_some_and(|exact| exact != key)
+    }
+
+    /// Counts one selected version, refusing once the count's caller is no longer active.
+    fn version(&mut self) -> Result<(), StoreError> {
         crate::import::require_active(self.active)?;
-        self.payload.clear();
-        if length > self.payload.capacity() {
-            return Err(StoreError::MalformedPage);
-        }
-        pages.native_into(run, version, &mut self.payload)?;
-        if self.exact.is_none_or(|exact| exact == run.key()) {
-            let _ = crate::file::storage(&self.payload)?;
-            self.count = self.count.checked_add(1).ok_or(StoreError::CountOverflow)?;
-        }
+        self.count = self.count.checked_add(1).ok_or(StoreError::CountOverflow)?;
         Ok(())
     }
 }
@@ -963,9 +955,6 @@ impl<'file> BlockRows<'file> {
         if self.chrono.started || self.chrono.after.is_some() {
             return Err(StoreError::InvalidCursor);
         }
-        let (_, _, largest) = batch(&self.pages)?;
-        let mut payload = Vec::new();
-        payload.try_reserve_exact(largest).map_err(exhausted)?;
         let domain = self.pages.descriptor().domain;
         let mut pass = Pass {
             reverse: self.reverse,
@@ -977,7 +966,7 @@ impl<'file> BlockRows<'file> {
             kept: std::collections::BinaryHeap::new(),
             bytes: 0,
             cut: None,
-            counted: Some(Counting { count: 0, payload, exact, active }),
+            counted: Some(Counting { count: 0, exact, active }),
         };
         self.walk::<true>(&mut pass)?;
         Ok(pass.counted.expect("a checked pass keeps its count").count)
@@ -1092,8 +1081,10 @@ impl<'file> BlockRows<'file> {
         low: u32,
         high: u32,
     ) -> Result<(), StoreError> {
+        if COUNT && pass.counted.as_ref().is_some_and(|counted| counted.excludes(loaded.key())) {
+            return Ok(());
+        }
         let first = self.pages.descriptor().domain.first;
-        let kind = self.pages.descriptor().kind;
         // An entry with an array in the segment holds no inline version there.
         let array = loaded.arrays.iter().position(|array| array.place.segment == relative);
         if let Some(array) = array {
@@ -1133,13 +1124,12 @@ impl<'file> BlockRows<'file> {
             if pass.cut.is_some_and(|cut| place >= cut) {
                 break;
             }
-            let version = version_of(array, version);
-            let length = size(native_len(kind, loaded.len(version)))?;
             if COUNT {
-                let counted = pass.counted.as_mut().expect("a count has payload workspace");
-                counted.version(&mut self.pages, &loaded, version, length)?;
+                pass.counted.as_mut().expect("a count pass keeps its count").version()?;
                 continue;
             }
+            let version = version_of(array, version);
+            let length = size(native_len(self.pages.descriptor().kind, loaded.len(version)))?;
             let cost = key.len() + length;
             // The rows after this one leave the pass before its row is built, until it
             // fits beside those left or is kept alone; a full pass whose last row

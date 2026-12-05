@@ -48,7 +48,7 @@
 //!             closing: pool(),
 //!             sync: shukuzo_store::sync::issue,
 //!         },
-//!         budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20, open_files: core::num::NonZeroU32::new(64).unwrap() },
+//!         budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
 //!         hasher: shukuzo_store::SeedableRandomState::fixed(),
 //!     },
 //!     None,

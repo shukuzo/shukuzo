@@ -120,10 +120,7 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: shukuzo_node::service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::RANDOMNESS,
@@ -202,10 +199,7 @@ fn restored(path: &Path) -> (Arc<Store>, Vec<Finalized>) {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: shukuzo_node::service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::RANDOMNESS,

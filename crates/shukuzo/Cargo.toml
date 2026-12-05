@@ -42,6 +42,7 @@ jsonrpsee = { workspace = true, features = ["async-client", "client-ws-transport
 shukuzo-test-support = { workspace = true, features = ["archive", "node"] }
 shukuzo-test-utils.workspace = true
 shukuzo-store = { path = "../store", features = ["testing"] }
+fdlimit.workspace = true
 sc-client-db = { workspace = true, features = ["test-helpers"] }
 sp-crypto-hashing.workspace = true
 frame-metadata = { workspace = true, features = ["current"] }

@@ -27,8 +27,9 @@ use crate::store::tests::Signed;
 
 /// Closing pool width.
 const WORKERS: usize = 2;
-/// Managed descriptors, so the scratch fan-in F = `OPEN_FILES` - 2 is small.
-const OPEN_FILES: u32 = 4;
+/// The scratch merges' share of the descriptors: four for the state thread and each closing
+/// worker, so every merge reads at fan-in F = 2.
+const MERGE_DESCRIPTORS: u64 = 12;
 /// Accounts one block adds to the index and the next removes, so one Index changes file holds
 /// twice as many rows, about twenty pages that run building reduces repeatedly at fan-in F, and
 /// the due snapshot keeps few members.
@@ -139,20 +140,11 @@ fn pools() -> Pools {
 
 /// A store over `chain`, keeping all history.
 fn open(chain: &Signed, path: &std::path::Path, pools: &Pools) -> Arc<Store> {
-    open_with(chain, path, pools, OPEN_FILES)
-}
-
-/// A store over `chain`, keeping all history, under `open_files` managed descriptors.
-fn open_with(chain: &Signed, path: &std::path::Path, pools: &Pools, open_files: u32) -> Arc<Store> {
     let Pools { state, closing } = pools;
-    let threads =
-        u32::try_from(state.current_num_threads() + closing.current_num_threads()).unwrap();
-    let open_files = core::num::NonZeroU32::new(open_files - threads).unwrap();
-    let store = Store::open(
+    let store = Store::open_at(
         path,
         chain.chain(),
         Vec::new(),
-        Some(crate::pruning::Pruning::default()),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::Pools {
@@ -160,12 +152,17 @@ fn open_with(chain: &Signed, path: &std::path::Path, pools: &Pools, open_files: 
                 closing: Arc::clone(closing),
                 sync: crate::sync::testing::observed,
             },
-            budgets: crate::Budgets { cache_bytes: 64 << 20, open_files },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
-        None,
-        &crate::testing::RANDOMNESS,
+        &crate::store::OpenMode::Create {
+            pruning: crate::pruning::Request::from(&crate::pruning::Pruning::default()),
+            registry: None,
+            randomness: &crate::testing::RANDOMNESS,
+        },
+        MERGE_DESCRIPTORS,
     )
     .unwrap();
+    assert_eq!(store.core().scratch_fan_in, 2);
     chain.bootstrap(&store);
     store
 }
@@ -574,7 +571,7 @@ fn head(pools: &Pools) -> Vec<String> {
     every_kind(second);
     let long = merged_index_snapshot(second);
     removes_paged_long_members(&store, &long);
-    let fan_in = store.core().readers.scratch_fan_in();
+    let fan_in = store.core().scratch_fan_in;
     assert!(
         merge_files(second, &long) > fan_in * (fan_in + 1),
         "the due snapshot merge reduces its first-level runs"
@@ -726,7 +723,7 @@ fn execution(pools: &Pools) -> Vec<String> {
     assert!(rows(&store, &changes, *from).len() < file::PAGE_ROWS as usize);
     assert!(longest_key(&store, direct) > sizes::IO_BUFFER);
     assert_eq!(
-        (merge_files(direct, &long), store.core().readers.scratch_fan_in()),
+        (merge_files(direct, &long), store.core().scratch_fan_in),
         (2, 2),
         "a direct snapshot merge"
     );

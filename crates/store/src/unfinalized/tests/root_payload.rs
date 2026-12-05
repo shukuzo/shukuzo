@@ -105,7 +105,7 @@ fn open_bootstrapped(path: &Path, signed: &Signed) -> Arc<Store> {
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: crate::store::tests::pools(),
-            budgets: crate::Budgets { cache_bytes: 0, open_files: crate::store::tests::OPEN_FILES },
+            budgets: crate::Budgets { cache_bytes: 0 },
         },
         None,
         &crate::testing::RANDOMNESS,

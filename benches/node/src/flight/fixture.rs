@@ -67,10 +67,7 @@ pub(crate) fn complete(blocks_per_file: u32) -> (Scratch, Arc<Store>) {
                 closing: pool(),
                 sync: shukuzo_store::sync::issue,
             },
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: service::CACHE_BYTES,
-                open_files: service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
         },
         None,
         &crate::RANDOMNESS,

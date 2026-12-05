@@ -458,10 +458,7 @@ async fn version_key_reads_within_its_file_in_a_small_pool() {
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
                     pools: tests::pools(),
-                    budgets: shukuzo_store::Budgets {
-                        cache_bytes: 64 << 20,
-                        open_files: tests::OPEN_FILES,
-                    },
+                    budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
                 },
             )
             .unwrap();

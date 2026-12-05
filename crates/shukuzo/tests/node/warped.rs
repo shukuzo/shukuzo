@@ -109,10 +109,7 @@ fn fill_buffers_justifications_until_checkpoint_ancestry() {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::support::pools(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: shukuzo_node::service::CACHE_BYTES,
-                    open_files: shukuzo_node::service::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: shukuzo_node::service::CACHE_BYTES },
             },
             None,
             &crate::RANDOMNESS,

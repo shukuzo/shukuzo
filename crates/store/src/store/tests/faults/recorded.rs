@@ -385,10 +385,7 @@ fn open_gap(chain: impl Into<crate::chain::Request>, path: &Path) -> Arc<Store> 
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(1),
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -649,12 +646,31 @@ fn history_prefix(chain: &Signed, headers: &[Header], store: &Store, maximum: u3
         "recovered catalogue revision",
     );
     let files = read.open_table(crate::store::FILES).unwrap();
+    // A published record names its row's file and holds the row's writes; one an open shares
+    // across the rows of its kind naming its file holds theirs too, and nothing else.
+    let role = |kind: &Kind, record: &file::Record| {
+        (kind.encode().first().copied(), record.file.hash(), record.range.encode(), record.crc)
+    };
+    let mut shared = BTreeMap::<_, BTreeSet<(Entry, u64)>>::new();
     for row in files.iter().unwrap() {
         let (key, record) = row.unwrap();
+        let record = record.value();
+        shared
+            .entry(role(&key.value().0, &record))
+            .or_default()
+            .extend(record.writes.iter().cloned());
+    }
+    for row in files.iter().unwrap() {
+        let (key, record) = row.unwrap();
+        let record = record.value();
+        let published = published.published.catalogue.get(&key.value()).unwrap().record();
         assert_eq!(
-            published.published.catalogue.get(&key.value()).map(crate::pin::Kept::record),
-            Some(&record.value())
+            (published.file, &published.range, published.crc),
+            (record.file, &record.range, record.crc)
         );
+        let held = published.writes.iter().cloned().collect::<BTreeSet<_>>();
+        assert!(record.writes.iter().all(|write| held.contains(write)));
+        assert!(held.is_subset(shared.get(&role(&key.value().0, &record)).unwrap()));
     }
     assert_eq!(files.len().unwrap() as usize, published.published.catalogue.size());
     assert!(

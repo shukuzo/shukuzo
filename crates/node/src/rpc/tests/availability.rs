@@ -122,10 +122,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::tests::RANDOMNESS,

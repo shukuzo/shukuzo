@@ -93,10 +93,7 @@ pub(crate) fn run() {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: pools.clone(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: service::CACHE_BYTES,
-                    open_files: service::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
             &crate::RANDOMNESS,
@@ -170,10 +167,7 @@ pub(crate) fn run() {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: pools.clone(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: service::CACHE_BYTES,
-                    open_files: service::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
             &crate::RANDOMNESS,
@@ -228,10 +222,7 @@ pub(crate) fn run() {
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
                     pools: pools.clone(),
-                    budgets: shukuzo_store::Budgets {
-                        cache_bytes: service::CACHE_BYTES,
-                        open_files: service::OPEN_FILES,
-                    },
+                    budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
                 },
                 None,
                 &crate::RANDOMNESS,

@@ -1580,10 +1580,7 @@ fn state_import_keeps_child_roots() {
                     ),
                     sync: shukuzo_store::sync::testing::observed,
                 },
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::RANDOMNESS,
@@ -1629,10 +1626,7 @@ fn concurrent_runtime_reads_exceed_the_read_cache() {
             shukuzo_store::Resources {
                 pools: crate::pools(),
                 // reason: eight descriptors in all beside the four threads of `crate::pools`.
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: 2 << 20,
-                    open_files: NonZeroU32::new(4).unwrap(),
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: 2 << 20 },
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
             },
         )

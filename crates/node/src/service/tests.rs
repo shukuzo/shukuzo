@@ -442,48 +442,13 @@ pub(crate) fn open(
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: crate::service::CACHE_BYTES,
-                open_files: crate::service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
         },
         None,
         &crate::tests::RANDOMNESS,
     )
     .unwrap();
     (store, storage)
-}
-
-/// A machine whose pools hold more threads than the descriptor budget's own share still opens a
-/// store: the budget gives each pool thread its descriptor beside that share.
-#[test]
-fn pool_threads_beyond_the_descriptor_share_open_a_store() {
-    let pool =
-        |threads| Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap());
-    let threads = usize::try_from(crate::service::OPEN_FILES.get()).unwrap();
-    let pools = shukuzo_store::Pools {
-        state: pool(threads),
-        closing: pool(crate::service::CLOSING_WORKERS),
-        sync: shukuzo_store::sync::testing::observed,
-    };
-    let resources = crate::service::resources(pools, shukuzo_store::SeedableRandomState::fixed());
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (chain, _) = shukuzo_store::chain::Request::new(
-        &generated::document(&[(generated::genesis().hash(), 0)]),
-        &crate::tests::executor(),
-        core::num::NonZeroU32::new(32),
-    )
-    .unwrap();
-    let _store = shukuzo_store::Store::open(
-        directory.path(),
-        chain,
-        Vec::new(),
-        None,
-        resources,
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
 }
 
 #[test]

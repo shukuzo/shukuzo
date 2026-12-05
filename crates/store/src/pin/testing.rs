@@ -40,10 +40,7 @@ impl io::Read for Reader {
         let position = self.position;
         // reason: `length` is at most the buffer's length.
         let window = buf.get_mut(..length).expect("a length within the buffer");
-        let read = self
-            .identity
-            .with(|input| input.read_at(window, position).map_err(StoreError::Read))
-            .map_err(io::Error::other)?;
+        let read = self.identity.input().map_err(io::Error::other)?.read_at(window, position)?;
         // reason: a read never returns more bytes than the window it was given.
         self.position += u64::try_from(read).expect("a read count within the file length");
         Ok(read)
@@ -72,8 +69,8 @@ impl Pin<'_> {
 
     /// A cursor outliving this pin, which keeps a clone of its identity.
     pub fn reader(&self) -> Result<Reader, StoreError> {
+        self.validate_file()?;
         let identity = self.identity.as_ref().share();
-        identity.with(|_| Ok(()))?;
         let length = identity.file.bytes();
         Ok(Reader { identity, position: 0, length })
     }
@@ -82,12 +79,12 @@ impl Pin<'_> {
     /// region's own bytes.
     #[cfg(feature = "testing")]
     pub fn payloads_test(&self) -> Result<core::ops::Range<u64>, StoreError> {
-        Ok(self.raw(self.read_bytes()?)?.payloads())
+        Ok(self.sized()?.payloads())
     }
 
     /// The file offset of the Keys page holding the row of `key`.
     #[cfg(feature = "testing")]
     pub fn page_test(&self, key: &[u8]) -> Result<Option<u64>, StoreError> {
-        self.raw(self.read_bytes()?)?.page_of(key)
+        self.sized()?.page_of(key)
     }
 }

@@ -60,7 +60,7 @@ pub(crate) fn unwritten(
         }
         let through = end.min(domain.last);
         let pin = record.held(chain, kind);
-        let mut rows = pin.scan_keys(pin.read_bytes()?, next..=through, None)?;
+        let mut rows = file::raw::paged::rows::KeyRows::new(pin.sized()?, next..=through, None);
         rows.seek_versions(Vec::from(key.bytes()));
         if rows.version()?.is_some() {
             return Ok(false);
@@ -709,7 +709,7 @@ pub(crate) mod tests {
         published.insert(store.core(), &(kind.clone(), 2), &record).unwrap();
         let held = published.catalogue.get(&(kind.clone(), 2)).unwrap();
         let pin = held.held(&store.chain().genesis_hash(), &kind);
-        let mut keys = pin.scan_keys(pin.read_bytes().unwrap(), 1..=1, None).unwrap();
+        let mut keys = file::raw::paged::rows::KeyRows::new(pin.sized().unwrap(), 1..=1, None);
         assert_eq!(
             preceding(&mut keys, &(1..=1), &[0x40, 0x19], &mut unreserved, &|| false)
                 .unwrap()

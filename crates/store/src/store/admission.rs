@@ -135,8 +135,8 @@ impl Admission {
     ///
     /// # Errors
     ///
-    /// An override that does not compile or repeats a spec version, one pool given as both, and a
-    /// descriptor budget the pools cannot share.
+    /// An override that does not compile or repeats a spec version, one pool given as both, and
+    /// more pool threads than the merges' share of the descriptors lets merge at once.
     pub fn accept<'open>(
         self,
         chain: crate::chain::Request,
@@ -147,7 +147,8 @@ impl Admission {
         randomness: &'open crate::Randomness,
     ) -> Result<crate::Accepted<'open>, StoreError> {
         let mode = crate::store::OpenMode::Create { pruning, registry, randomness };
-        crate::Store::accepted(self, chain, overrides, resources, &mode)
+        let share = crate::store::MERGE_DESCRIPTORS;
+        crate::Store::accepted(self, chain, overrides, resources, &mode, share)
     }
 
     pub(crate) fn create_directory(

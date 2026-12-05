@@ -786,7 +786,6 @@ pub(crate) fn seed(store: &Store) {
     let journal = crate::changes::Journal::default();
     let _ = crate::nodes::file::write(
         &store.core().directory,
-        &store.core().readers,
         &store.core().writes,
         29,
         [journal.cursor()],
@@ -934,13 +933,7 @@ fn closing_records_files_after_flush() {
     let files = records(&writer);
     assert_eq!(files.len(), 13);
     assert!(files.values().all(|file| {
-        writer
-            .core()
-            .checked
-            .lock()
-            .rows()
-            .get(&file.hash())
-            .is_some_and(|row| row.damage().is_none())
+        writer.core().checked.lock().rows().get(&file.hash()).is_some_and(|row| !row.damaged())
     }));
 
     let directory = shukuzo_test_utils::directory::scratch();
@@ -1240,10 +1233,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::OPEN_FILES,
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
         );
         if accepted {
@@ -1926,10 +1916,7 @@ fn gap_body_closing_preserves_pending_bootstrap_snapshot() {
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 sync: crate::sync::testing::observed,
             },
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -2116,13 +2103,30 @@ fn head_closing_packs_entries_by_kind() {
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 sync: crate::sync::testing::observed,
             },
-            budgets: crate::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::store::tests::OPEN_FILES,
-            },
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
     )
     .unwrap();
+    // The reopened rows naming the one Changes file share one record holding each row's writes.
+    let published = store.core().published.load_full();
+    let catalogue = &published.published.catalogue;
+    let rows = keys
+        .iter()
+        .map(|key| {
+            let entry = Entry::Main(Entry::of(key).into_owned());
+            (Kind::Storage(file::Storage::Changes(entry.clone())), entry)
+        })
+        .collect::<Vec<_>>();
+    let shared = catalogue.get(&(rows[0].0.clone(), BLOCKS_PER_FILE)).unwrap().record();
+    assert_eq!(shared.writes.iter().count(), keys.len());
+    for (kind, entry) in rows {
+        let record = catalogue.get(&(kind, BLOCKS_PER_FILE)).unwrap().record();
+        assert!(core::ptr::eq(record, shared));
+        assert!(
+            shared.writes.iter().any(|row| *row == (entry.clone(), u64::from(BLOCKS_PER_FILE)))
+        );
+    }
+    drop(published);
     points(&store);
 }
 
@@ -3284,7 +3288,7 @@ fn closing_merge(sources: u32) -> (usize, u64) {
                 closing: pool(),
                 sync: crate::sync::testing::observed,
             },
-            budgets: crate::Budgets { cache_bytes: 0, open_files: crate::store::tests::OPEN_FILES },
+            budgets: crate::Budgets { cache_bytes: 0 },
         },
     )
     .unwrap();
@@ -3333,7 +3337,7 @@ pub(crate) fn drained_rows(
     };
     let pin = entry.held(&store.chain().genesis_hash(), &kind);
     let domain = file::domain(&kind, pin.declared_range());
-    let mut scan = pin.scan_keys(pin.read_bytes()?, domain.blocks(), None)?;
+    let mut scan = file::raw::paged::rows::KeyRows::new(pin.sized()?, domain.blocks(), None);
     let mut newest = Newest::new();
     while let Some(required) = scan.required()? {
         for row in scan.read(required)?.into_iter().flatten() {

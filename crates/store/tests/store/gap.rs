@@ -66,7 +66,7 @@ fn open(
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 sync: shukuzo_store::sync::testing::observed,
             },
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20, open_files: crate::OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
         },
         None,
         &crate::RANDOMNESS,
@@ -392,7 +392,7 @@ fn forced_reset_below_the_trust_floor_has_no_derived_set() {
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 sync: shukuzo_store::sync::testing::observed,
             },
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20, open_files: crate::OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
         },
         None,
         &crate::RANDOMNESS,
@@ -504,10 +504,7 @@ fn first_hard_fork_is_the_finality_trust_floor() {
                     ),
                     sync: shukuzo_store::sync::testing::observed,
                 },
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: 1 << 20,
-                    open_files: crate::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
             },
             None,
             &crate::RANDOMNESS,
@@ -620,7 +617,7 @@ fn genesis_first_settles_from_the_later_hard_fork_then_forward_across_a_delayed_
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20, open_files: crate::OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
         },
         None,
         &crate::RANDOMNESS,
@@ -760,7 +757,7 @@ fn warp_change_at_a_later_hard_fork_keeps_the_forks_set() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20, open_files: crate::OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
         },
         None,
         &crate::RANDOMNESS,
@@ -860,10 +857,7 @@ fn genesis_first_warp_waits_for_checkpoint_ancestry() {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::pools(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: 1 << 20,
-                    open_files: crate::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
             },
             None,
             &crate::RANDOMNESS,
@@ -1030,7 +1024,7 @@ fn checkpoint_warp(
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20, open_files: crate::OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
         },
         None,
         &crate::RANDOMNESS,
@@ -1194,7 +1188,7 @@ fn withheld_enactment_justification_holds_validated() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20, open_files: crate::OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
         },
         None,
         &crate::RANDOMNESS,
@@ -1254,7 +1248,7 @@ fn reopening_accepts_a_consistent_checkpoint_origin() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20, open_files: crate::OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
         },
         None,
         &crate::RANDOMNESS,
@@ -1293,10 +1287,7 @@ fn reopening_refuses_a_changed_set_at_checkpoint_origin() {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::pools(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: 1 << 20,
-                    open_files: crate::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
             },
             None,
             &crate::RANDOMNESS,
@@ -1371,7 +1362,7 @@ fn reopening_refuses_a_contradictory_checkpoint_origin() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20, open_files: crate::OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
         },
         None,
         &crate::RANDOMNESS,
@@ -1420,7 +1411,7 @@ fn reopening_accepts_future_checkpoint_and_checks_its_arrival() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20, open_files: crate::OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
         },
         None,
         &crate::RANDOMNESS,

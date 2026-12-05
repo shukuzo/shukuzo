@@ -1,3 +1,4 @@
+mod merge;
 pub(crate) mod point;
 
 use core::fmt;

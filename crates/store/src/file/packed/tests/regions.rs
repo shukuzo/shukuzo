@@ -37,14 +37,12 @@ fn selected<'a>(
     store: &Store,
     identity: &'a Arc<Identity>,
     claim: &Claim,
-    binding: &[u8],
     key: &RegionKey,
 ) -> Result<Option<Pages<'a>>> {
     Pages::from_region_cached(
         Input::Identity(Cow::Borrowed(identity)),
         claim,
         Location {
-            binding,
             footer: checked_footer(store, claim),
             domain: Domain { first: 1, last: 7 },
             key,
@@ -110,7 +108,7 @@ fn kept(store: &Store, bytes: &[u8], binding: &[u8]) -> (Claim, Arc<Identity>) {
     let claim = claim(bytes);
     std::fs::write(store.core().directory.join(claim.file.name()), bytes).unwrap();
     let input = std::fs::File::open(store.core().directory.join(claim.file.name())).unwrap();
-    store.core().checked.lock().insert(&claim.file.hash(), None);
+    store.core().checked.lock().insert(&claim.file.hash());
     Directory::check(&input, claim.file, claim.footer_crc, binding, BUDGET, &store.core().checked)
         .unwrap();
     let _files = store.core().files.write();
@@ -125,10 +123,10 @@ fn read_paths(store: &Store, bytes: &[u8], binding: &[u8], sources: &[Vec<Row>])
     let footer = checked_footer(store, &claim);
     assert_eq!(footer.height, 1);
     for (entry, expected) in (1_u8..).zip(sources) {
-        let open = || selected(store, &identity, &claim, binding, &key(entry)).unwrap().unwrap();
+        let open = || selected(store, &identity, &claim, &key(entry)).unwrap().unwrap();
         let mut reader = open();
-        // Opening reads the footer, binding and directory, then the region's PageIndex, any
-        // ArrayIndex and the file's Keys dictionary the region binds.
+        // Opening reads only the directory, as the checked footer is kept, then the region's
+        // PageIndex, any ArrayIndex and the file's Keys dictionary the region binds.
         let sections = reader.sections();
         let opened = [
             sections[1].end - sections[1].start,
@@ -139,19 +137,14 @@ fn read_paths(store: &Store, bytes: &[u8], binding: &[u8], sources: &[Vec<Row>])
         .filter(|bytes| *bytes != 0);
         assert_eq!(
             reader.reads().span_requests,
-            2 + u64::from(footer.height) + opened.clone().count() as u64
+            u64::from(footer.height) + opened.clone().count() as u64
         );
-        assert_eq!(
-            reader.reads().requested_bytes,
-            PACKED_FOOTER as u64 + binding.len() as u64 + footer.directory + opened.sum::<u64>()
-        );
+        assert_eq!(reader.reads().requested_bytes, footer.directory + opened.sum::<u64>());
         assert_eq!(
             Arc::strong_count(&identity),
             owners,
             "region reads borrow the physical identity"
         );
-        store.core().readers.remove(&claim.file.hash());
-        assert_eq!(store.core().readers.used(), 0, "a reader between reads owns no descriptor");
         for key in [b"fragment".as_slice(), b"z", b"missing"] {
             for point in 0..=8 {
                 let wanted = expected
@@ -160,8 +153,6 @@ fn read_paths(store: &Store, bytes: &[u8], binding: &[u8], sources: &[Vec<Row>])
                     .find(|row| row.key() == key && row.block <= point)
                     .map(|row| (row.block, row.payload().to_vec()));
                 assert_eq!(reader.point_at(key, point, |_| Ok(())).unwrap(), wanted);
-                store.core().readers.remove(&claim.file.hash());
-                assert_eq!(store.core().readers.used(), 0);
             }
         }
         for blocks in [0..=u32::MAX, 2..=5, 3..=3] {
@@ -191,10 +182,8 @@ fn read_paths(store: &Store, bytes: &[u8], binding: &[u8], sources: &[Vec<Row>])
             }
         }
         assert_eq!(Arc::strong_count(&identity), owners);
-        store.core().readers.remove(&claim.file.hash());
-        assert_eq!(store.core().readers.used(), 0);
     }
-    assert!(selected(store, &identity, &claim, binding, &key(4)).unwrap().is_none());
+    assert!(selected(store, &identity, &claim, &key(4)).unwrap().is_none());
 }
 
 /// A packed file over (1, 7) of 256 empty regions under `binding`, whose directory has more than
@@ -274,7 +263,6 @@ fn a_file_dictionary_is_prepared_once_per_process() {
             Input::Identity(Cow::Borrowed(&identity)),
             &claim,
             Location {
-                binding: BINDING,
                 footer: checked_footer(&store, &claim),
                 domain: Domain { first: 1, last: 7 },
                 key: &key(entry),
@@ -375,11 +363,21 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
     let store = crate::store::tests::open(directory.path(), &[small_genesis()]);
     let (bytes, _) = write(&store);
     let (claim, identity) = kept(&store, &bytes, BINDING);
-    for (binding, (first, last), crc, budget, kind) in [
-        (BINDING, (2, 7), claim.footer_crc, BUDGET, crate::ErrorKind::Backend),
-        (b"wrong binding".as_slice(), (1, 7), claim.footer_crc, BUDGET, crate::ErrorKind::Backend),
-        (BINDING, (1, 7), claim.footer_crc ^ 1, BUDGET, crate::ErrorKind::Backend),
-        (BINDING, (1, 7), claim.footer_crc, PACKED_FOOTER - 1, crate::ErrorKind::Exhausted),
+    for (binding, crc) in
+        [(b"wrong binding".as_slice(), claim.footer_crc), (BINDING, claim.footer_crc ^ 1)]
+    {
+        store.core().checked.lock().remove(&claim.file.hash());
+        let input = std::fs::File::open(store.core().directory.join(claim.file.name())).unwrap();
+        let error =
+            Directory::check(&input, claim.file, crc, binding, BUDGET, &store.core().checked)
+                .unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Backend);
+        assert_eq!(error.file(), Some(claim.file));
+        assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
+    }
+    for ((first, last), budget, kind) in [
+        ((2, 7), BUDGET, crate::ErrorKind::Backend),
+        ((1, 7), PACKED_FOOTER - 1, crate::ErrorKind::Exhausted),
     ] {
         store.core().checked.lock().remove(&claim.file.hash());
         let input = std::fs::File::open(store.core().directory.join(claim.file.name())).unwrap();
@@ -395,8 +393,8 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
         let footer = checked_footer(&store, &claim);
         let error = Pages::from_region_cached(
             Input::Identity(Cow::Borrowed(&identity)),
-            &Claim { file: claim.file, footer_crc: crc },
-            Location { binding, footer, domain: Domain { first, last }, key: &key(1) },
+            &claim,
+            Location { footer, domain: Domain { first, last }, key: &key(1) },
             budget,
             Arc::clone(&store.core().cache),
             Arc::clone(&store.core().checked),
@@ -406,10 +404,7 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
         assert_eq!(error.kind(), kind);
         assert_eq!(error.file(), (kind == crate::ErrorKind::Backend).then_some(claim.file));
         if kind == crate::ErrorKind::Backend {
-            assert_eq!(
-                store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damage(),
-                Some(crate::pin::Damage::Contents)
-            );
+            assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
         } else {
             assert!(
                 store
@@ -418,13 +413,11 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
                     .lock()
                     .rows()
                     .get(&claim.file.hash())
-                    .is_none_or(|file| file.damage().is_none())
+                    .is_none_or(|file| !file.damaged())
             );
         }
-        store.core().readers.remove(&claim.file.hash());
-        assert_eq!(store.core().readers.used(), 0);
     }
-    let mut reader = selected(&store, &identity, &claim, BINDING, &key(1)).unwrap().unwrap();
+    let mut reader = selected(&store, &identity, &claim, &key(1)).unwrap().unwrap();
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .open(store.core().directory.join(claim.file.name()))
@@ -434,12 +427,7 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
     let error = reader.point_at(b"", 1, |_| Ok(())).unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Backend);
     assert_eq!(error.file(), Some(claim.file));
-    assert_eq!(
-        store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damage(),
-        Some(crate::pin::Damage::Contents)
-    );
-    store.core().readers.remove(&claim.file.hash());
-    assert_eq!(store.core().readers.used(), 0);
+    assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
 }
 
 #[test]
@@ -449,21 +437,17 @@ fn checked_packed_region_reads_only_its_directory_path() {
     let (bytes, footer) = wide_directory(&store, BINDING);
     let (claim, identity) = kept(&store, &bytes, BINDING);
     for ordinal in [0_u32, 127, 255, 0] {
-        let reader =
-            selected(&store, &identity, &claim, BINDING, &child(ordinal)).unwrap().unwrap();
+        let reader = selected(&store, &identity, &claim, &child(ordinal)).unwrap().unwrap();
         assert!(
-            reader.reads().span_requests <= 2 + u64::from(footer.height),
+            reader.reads().span_requests <= u64::from(footer.height),
             "{} spans for a height-{} directory",
             reader.reads().span_requests,
             footer.height
         );
         assert!(
-            reader.reads().requested_bytes
-                < PACKED_FOOTER as u64 + BINDING.len() as u64 + footer.directory,
+            reader.reads().requested_bytes < footer.directory,
             "a selected read traversed the full directory"
         );
-        store.core().readers.remove(&claim.file.hash());
-        assert_eq!(store.core().readers.used(), 0);
     }
 }
 
@@ -481,21 +465,12 @@ fn checked_packed_directory_checks_only_selected_damage() {
     let input = std::fs::File::open(&path).unwrap();
     Directory::check(&input, claim.file, claim.footer_crc, BINDING, BUDGET, &store.core().checked)
         .unwrap();
-    assert!(selected(&store, &identity, &claim, BINDING, &child(255)).unwrap().is_some());
-    let error = selected(&store, &identity, &claim, BINDING, &child(0)).err().unwrap();
+    assert!(selected(&store, &identity, &claim, &child(255)).unwrap().is_some());
+    let error = selected(&store, &identity, &claim, &child(0)).err().unwrap();
     assert!(matches!(error, StoreError::MalformedFile { file } if file == claim.file));
     assert!(
         store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().directory().is_none()
     );
-
-    std::fs::write(&path, &bytes).unwrap();
-    store.core().checked.lock().insert(&claim.file.hash(), None);
-    Directory::check(&input, claim.file, claim.footer_crc, BINDING, BUDGET, &store.core().checked)
-        .unwrap();
-    let _ = output.seek(SeekFrom::End(-1)).unwrap();
-    output.write_all(&[bytes[bytes.len() - 1] ^ 128]).unwrap();
-    let error = selected(&store, &identity, &claim, BINDING, &child(255)).err().unwrap();
-    assert!(matches!(error, StoreError::MalformedFile { file } if file == claim.file));
 }
 
 #[test]
@@ -522,7 +497,7 @@ fn packed_directory_facts_require_full_validation() {
     assert_eq!(error.file(), Some(claim.file));
     let checked = store.core().checked.lock();
     let facts = checked.rows().get(&claim.file.hash()).unwrap();
-    assert_eq!(facts.damage(), Some(crate::pin::Damage::Contents));
+    assert!(facts.damaged());
     assert!(facts.directory().is_none());
 }
 
@@ -533,25 +508,19 @@ fn packed_binding_is_one_charged_span() {
     let binding = vec![37; 8193];
     let (bytes, footer) = wide_directory(&store, &binding);
     let (claim, identity) = kept(&store, &bytes, &binding);
-    let reader = selected(&store, &identity, &claim, &binding, &child(127)).unwrap().unwrap();
-    assert_eq!(reader.reads().span_requests, 2 + u64::from(footer.height));
-    let error = Pages::from_region_cached(
-        Input::Identity(Cow::Borrowed(&identity)),
-        &claim,
-        Location {
-            binding: &binding,
-            footer: checked_footer(&store, &claim),
-            domain: Domain { first: 1, last: 7 },
-            key: &child(127),
-        },
+    let reader = selected(&store, &identity, &claim, &child(127)).unwrap().unwrap();
+    assert_eq!(reader.reads().span_requests, u64::from(footer.height));
+    store.core().checked.lock().remove(&claim.file.hash());
+    let input = std::fs::File::open(store.core().directory.join(claim.file.name())).unwrap();
+    let error = Directory::declared(
+        &input,
+        &claim.file,
+        claim.footer_crc,
         PACKED_FOOTER + binding.len() - 1,
-        Arc::clone(&store.core().cache),
-        Arc::clone(&store.core().checked),
     )
     .err()
     .unwrap();
     assert!(matches!(error, StoreError::InsufficientMemory), "{error:?}");
-    assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damage().is_none());
 }
 
 #[test]
@@ -575,7 +544,7 @@ fn selected_regions_distinguish_the_same_entrys_source_starts() {
     for (from, last) in [(1, 3), (5, 7)] {
         let mut region = key(1);
         region.from = from;
-        let mut reader = selected(&store, &identity, &claim, BINDING, &region).unwrap().unwrap();
+        let mut reader = selected(&store, &identity, &claim, &region).unwrap().unwrap();
         assert_eq!(reader.domain(), Domain { first: from, last });
         assert_eq!(
             reader.point_at(b"k", last, |_| Ok(())).unwrap(),
@@ -590,7 +559,7 @@ fn selected_regions_distinguish_the_same_entrys_source_starts() {
     }
     let mut absent = key(1);
     absent.from = 4;
-    assert!(selected(&store, &identity, &claim, BINDING, &absent).unwrap().is_none());
+    assert!(selected(&store, &identity, &claim, &absent).unwrap().is_none());
 }
 
 /// An empty snapshot closes to a kept file whose one region holds no rows.

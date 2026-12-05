@@ -53,10 +53,7 @@ pub(crate) fn run() {
                     shukuzo_store::Resources {
                         hasher: shukuzo_store::SeedableRandomState::fixed(),
                         pools: pools.clone(),
-                        budgets: shukuzo_store::Budgets {
-                            cache_bytes: generated::CACHE_BYTES,
-                            open_files: crate::OPEN_FILES,
-                        },
+                        budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
                     },
                 )
                 .unwrap(),
@@ -123,10 +120,7 @@ fn cases() -> Vec<Case> {
                         shukuzo_store::Resources {
                             hasher: shukuzo_store::SeedableRandomState::fixed(),
                             pools: generated::pools(),
-                            budgets: shukuzo_store::Budgets {
-                                cache_bytes: generated::CACHE_BYTES,
-                                open_files: crate::OPEN_FILES,
-                            },
+                            budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
                         },
                         None,
                         &crate::RANDOMNESS,

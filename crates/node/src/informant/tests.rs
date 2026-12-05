@@ -678,10 +678,7 @@ fn block_backfill_progress_ignores_head_growth() {
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: crate::tests::pools(),
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: service::CACHE_BYTES,
-                    open_files: service::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
             },
             None,
             &crate::tests::RANDOMNESS,
@@ -838,10 +835,7 @@ fn import_client() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, servi
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: service::CACHE_BYTES,
-                open_files: service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
         },
         None,
         &crate::tests::RANDOMNESS,

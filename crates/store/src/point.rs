@@ -70,8 +70,7 @@ pub(crate) fn forget(
     for file in crate::import::history::point::sources(catalogue, entry, range) {
         let ((kind, _), held) = file.row();
         let pin = held.held(&core.chain.genesis_hash(), kind);
-        let bytes = pin.read_bytes()?;
-        kept.push(pin.into_raw(bytes)?);
+        kept.push(pin.into_sized()?);
     }
     let child = match entry {
         Entry::Child(child) => Some(

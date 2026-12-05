@@ -122,7 +122,7 @@ pub(crate) fn index(
 ) -> Result<(), StoreError> {
     let region = entry.encode();
     let segment = *pin.declared_range().blocks().start();
-    let mut pages = pin.raw(pin.read_bytes()?)?;
+    let mut pages = pin.sized()?;
     let mut runs = pages.runs(&Bound::Unbounded);
     let mut encoded = Vec::new();
     while let Some(run) = runs.next()? {
@@ -542,7 +542,6 @@ impl Run {
         for file in files.into_values() {
             std::fs::remove_file(self.spill.path().join(file.name()))
                 .map_err(StoreError::Remove)?;
-            self.store.core().readers.remove(&file.hash());
             self.store.core().checked.lock().remove(&file.hash());
         }
         *self.backend.lease.lock() = self.store.core().lease(number);
@@ -571,7 +570,6 @@ fn in_force_from<T>(changes: &mut BTreeMap<u32, T>, state: u32) {
 impl Drop for Run {
     fn drop(&mut self) {
         for record in self.records.values() {
-            self.store.core().readers.remove(&record.file.hash());
             self.store.core().checked.lock().remove(&record.file.hash());
         }
     }

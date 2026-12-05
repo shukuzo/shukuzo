@@ -400,7 +400,7 @@ fn newest_of(pin: &crate::pin::Pin<'_>) -> Result<Newest, StoreError> {
         )
     ) {
         let domain = file::domain(pin.kind(), pin.declared_range());
-        let mut rows = pin.scan_keys(pin.read_bytes()?, domain.blocks(), None)?;
+        let mut rows = file::raw::paged::rows::KeyRows::new(pin.sized()?, domain.blocks(), None);
         while let Some(required) = rows.required()? {
             for row in rows.read(required)?.into_iter().flatten() {
                 newer(&mut newest, &row)?;
@@ -479,7 +479,7 @@ fn publish_identity<F: crate::code::history::Family>(
         Kind::Storage(_) | Kind::Chain(_) => return Ok(()),
     }
     let domain = file::domain(kind, pin.declared_range());
-    let rows = pin.scan_keys(pin.read_bytes()?, domain.blocks(), None)?;
+    let rows = file::raw::paged::rows::KeyRows::new(pin.sized()?, domain.blocks(), None);
     let snapshot = match pin.declared_range() {
         file::Range::Snapshot(from) => Some(*from),
         file::Range::Changes(_) | file::Range::Segment(_) => None,

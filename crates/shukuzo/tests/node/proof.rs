@@ -222,10 +222,7 @@ async fn proof_export_selects_kept_files() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: 8 << 20,
-                open_files: shukuzo_node::service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },
         None,
         &crate::RANDOMNESS,
@@ -414,10 +411,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: 8 << 20,
-                open_files: shukuzo_node::service::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },
         None,
         &crate::RANDOMNESS,

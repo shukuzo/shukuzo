@@ -33,8 +33,6 @@ use sp_storage::StateVersion;
 use crate::support::chain::chain;
 use crate::support::executor;
 
-pub(crate) const OPEN_FILES: NonZeroU32 = NonZeroU32::new(1024).unwrap();
-
 /// The caller-drawn values of every store these tests create.
 pub(crate) const RANDOMNESS: shukuzo_store::Randomness =
     shukuzo_store::Randomness { identity: [1; 32] };
@@ -61,7 +59,7 @@ fn open(path: &Path) -> Result<Arc<Store>, StoreError> {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &RANDOMNESS,
@@ -124,7 +122,7 @@ fn store_refuses_unknown_version() {
         Vec::new(),
         shukuzo_store::Resources {
             pools: pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             hasher: shukuzo_store::SeedableRandomState::fixed()
         }
     )));
@@ -217,10 +215,7 @@ fn a_store_from_an_older_build_names_its_directory_and_how_to_start_again() {
                 shukuzo_store::Resources {
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
                     pools: pools(),
-                    budgets: shukuzo_store::Budgets {
-                        cache_bytes: 64 << 20,
-                        open_files: OPEN_FILES,
-                    },
+                    budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
                 },
                 None,
                 &RANDOMNESS,
@@ -252,10 +247,7 @@ fn a_store_from_an_older_build_names_its_directory_and_how_to_start_again() {
                 Vec::new(),
                 shukuzo_store::Resources {
                     pools: pools(),
-                    budgets: shukuzo_store::Budgets {
-                        cache_bytes: 64 << 20,
-                        open_files: OPEN_FILES,
-                    },
+                    budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
                     hasher: shukuzo_store::SeedableRandomState::fixed(),
                 },
             ),
@@ -360,7 +352,7 @@ fn open_chain(path: &Path, chain: Request) -> Result<Arc<Store>, StoreError> {
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 sync: shukuzo_store::sync::testing::observed,
             },
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &RANDOMNESS,

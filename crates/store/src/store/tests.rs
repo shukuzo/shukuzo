@@ -163,8 +163,6 @@ pub(crate) fn with_backend(
     (store, io, entering, resume)
 }
 
-pub(crate) const OPEN_FILES: core::num::NonZeroU32 = core::num::NonZeroU32::new(1024).unwrap();
-
 /// Opens the store at `path` over the test chain, leaving the pruning undecided.
 fn open_unpruned(path: &Path) -> Result<Arc<Store>, StoreError> {
     Store::open(
@@ -175,7 +173,7 @@ fn open_unpruned(path: &Path) -> Result<Arc<Store>, StoreError> {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -263,7 +261,7 @@ fn open_arc(path: &Path, chain: Arc<crate::chain::Request>) -> Arc<Store> {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -281,7 +279,7 @@ fn open_requested(path: &Path, requested: u32) -> Result<Arc<Store>, StoreError>
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1504,7 +1502,7 @@ fn incompatible_chain_preserves_pending_and_unreferenced_files() {
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 sync: crate::sync::testing::observed,
             },
-            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1556,7 +1554,7 @@ fn opening_the_fold_layout_preserves_the_recorded_policy() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1627,7 +1625,7 @@ fn opening_layout_refusals_preserve_the_recorded_policy() {
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: pools(),
-                budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+                budgets: Budgets { cache_bytes: 64 << 20_u32 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -1743,7 +1741,7 @@ fn reopen_refused(
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1806,7 +1804,7 @@ fn contradictory_checkpoint_refuses_before_recovery() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 1 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 1 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1865,7 +1863,7 @@ fn contradictory_checkpoint_refuses_before_recovery() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 1 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 1 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -1884,7 +1882,7 @@ fn contradictory_checkpoint_refuses_before_recovery() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 1 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 1 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -2051,20 +2049,45 @@ pub(crate) fn pools() -> Pools {
     Pools { state: pool_of(1), closing: pool_of(1), sync: crate::sync::testing::observed }
 }
 
-/// The reader budget and directory lock of a fixture that creates only store files.
-pub(crate) fn descriptors(path: &Path, limit: u32) -> Arc<file::Descriptors> {
-    let (_, lock) = lock(path).unwrap();
+/// The scratch merges' share of the descriptors gives each closing and state thread a merge of
+/// two runs at the least; below that, open refuses and states the figures.
+#[test]
+fn scratch_fan_in_splits_the_merges_share_among_the_pool_threads() {
     let pools = pools();
-    let capacity = file::Capacity::new(share(limit, &pools), [&pools.state, &pools.closing]);
-    file::Descriptors::new(capacity, Arc::new(lock))
+    assert_eq!(scratch_fan_in(MERGE_DESCRIPTORS, &pools).unwrap(), 1022);
+    assert_eq!(scratch_fan_in(8, &pools).unwrap(), 2);
+    let error = scratch_fan_in(7, &pools).unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
+    assert_eq!(
+        error.to_string(),
+        "the store's 2 closing and state threads need 8 descriptors to merge two runs each at \
+         once, above the 7 the node keeps for merges; the node must run on at most 1 threads"
+    );
+    let directory = shukuzo_test_utils::directory::scratch();
+    let refused = Store::open_at(
+        directory.path(),
+        chain(&[spec::small_genesis()]),
+        Vec::new(),
+        Resources {
+            hasher: crate::SeedableRandomState::fixed(),
+            pools,
+            budgets: Budgets { cache_bytes: 64 << 20 },
+        },
+        &OpenMode::Create {
+            pruning: pruning::Request::default(),
+            registry: None,
+            randomness: &crate::testing::RANDOMNESS,
+        },
+        7,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(refused, StoreError::MergeDescriptorLimit { threads: 2, each: 4, share: 7 }),
+        "{refused:?}"
+    );
 }
 
-/// The share beside the threads of `pools` that makes `limit` managed descriptors in all.
-pub(crate) fn share(limit: u32, pools: &Pools) -> core::num::NonZeroU32 {
-    let threads = pools.state.current_num_threads() + pools.closing.current_num_threads();
-    core::num::NonZeroU32::new(limit - u32::try_from(threads).unwrap()).unwrap()
-}
-
+/// The reader budget and directory lock of a fixture that creates only store files.
 /// The descriptors of this process that name a file under `root`.
 #[cfg(target_os = "linux")]
 pub(crate) fn open_descriptors(root: &Path) -> usize {
@@ -2115,51 +2138,12 @@ pub(crate) fn open_pruned(
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
     )
     .unwrap()
-}
-
-/// Opens the store at `path` with `state` and `closing` pool threads and `open_files`
-/// descriptors beside them.
-fn open_sized(
-    path: &Path,
-    state: usize,
-    closing: usize,
-    open_files: core::num::NonZeroU32,
-) -> Result<Arc<Store>, StoreError> {
-    Store::open(
-        path,
-        chain(&[spec::small_genesis()]),
-        Vec::new(),
-        Some(Pruning::default()),
-        Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            pools: Pools {
-                state: pool_of(state),
-                closing: pool_of(closing),
-                sync: crate::sync::testing::observed,
-            },
-            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-}
-
-/// Each thread of the state and closing pools holds at most one managed descriptor at once,
-/// so a store holds one for each of them beside its share.
-#[test]
-fn open_holds_a_descriptor_for_each_pool_thread_beside_the_share() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    for (state, closing) in [(1_usize, 1_usize), (1, 3), (2, 4)] {
-        let path = directory.path().join(format!("opened-{state}-{closing}"));
-        let store = open_sized(&path, state, closing, core::num::NonZeroU32::MIN).unwrap();
-        assert_eq!(store.core().readers.limit(), state + closing + 1);
-    }
 }
 
 /// A dropped store releases its directory although another descriptor still refers to the
@@ -2181,7 +2165,7 @@ fn dropped_store_releases_its_directory() {
                 closing: pool,
                 sync: crate::sync::testing::observed,
             },
-            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -2269,7 +2253,7 @@ fn cache_misses_promote_bounded_hash_shared_nodes() {
                 closing: pool_of(2),
                 sync: crate::sync::testing::observed,
             },
-            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -2367,7 +2351,7 @@ fn flat_state_serves_backend() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -2467,7 +2451,7 @@ fn flat_state_serves_backend() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 4 << 30_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 4 << 30_u32 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -2980,7 +2964,7 @@ fn measure_bootstrap(child: Option<&ChildInfo>, count: u32) -> (u32, usize) {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: CACHE_BYTES, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: CACHE_BYTES },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -3175,7 +3159,7 @@ fn materialize_resolves_by_hash() {
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: pools(),
-                budgets: Budgets { cache_bytes: bytes, open_files: OPEN_FILES },
+                budgets: Budgets { cache_bytes: bytes },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -3417,7 +3401,7 @@ fn root_error_names_entry() {
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: pools(),
-                budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+                budgets: Budgets { cache_bytes: 64 << 20_u32 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -3549,7 +3533,7 @@ fn storage_root_matches_delta_trie_root() {
                         closing: pool_of(threads),
                         sync: crate::sync::testing::observed,
                     },
-                    budgets: Budgets { cache_bytes: bytes, open_files: OPEN_FILES },
+                    budgets: Budgets { cache_bytes: bytes },
                 },
                 None,
                 &crate::testing::RANDOMNESS,
@@ -3918,7 +3902,7 @@ fn admission_refuses_a_state_database_from_a_divergent_history() {
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: pools(),
-                budgets: Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+                budgets: Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &randomness,
@@ -4450,7 +4434,7 @@ fn refuse_before_recovery(path: &Path, chain: &Signed) {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -4678,7 +4662,7 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
         Vec::new(),
         Resources {
             pools: pools(),
-            budgets: Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20 },
             hasher: crate::SeedableRandomState::fixed(),
         },
     )
@@ -4692,7 +4676,7 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
         Resources {
             hasher: crate::SeedableRandomState::fixed(),
             pools: pools(),
-            budgets: Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
@@ -5398,7 +5382,7 @@ fn an_absent_admission_refuses_the_store_another_creator_made() {
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: pools(),
-                budgets: Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+                budgets: Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -5431,7 +5415,7 @@ pub(crate) fn opened_stating(
             Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: pools(),
-                budgets: Budgets { cache_bytes: 64 << 20, open_files: OPEN_FILES },
+                budgets: Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::testing::RANDOMNESS,
@@ -5524,7 +5508,7 @@ fn open_existing_of(directory: &Path, signed: &Signed) -> Result<Arc<Store>, Sto
         Vec::new(),
         Resources {
             pools: pools(),
-            budgets: Budgets { cache_bytes: 64 << 20_u32, open_files: OPEN_FILES },
+            budgets: Budgets { cache_bytes: 64 << 20_u32 },
             hasher: crate::SeedableRandomState::fixed(),
         },
     )

@@ -201,10 +201,7 @@ fn bootstrap_is_first_snapshot() {
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     sync: shukuzo_store::sync::testing::observed,
                 },
-                budgets: shukuzo_store::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::OPEN_FILES,
-                },
+                budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             },
             None,
             &crate::RANDOMNESS,

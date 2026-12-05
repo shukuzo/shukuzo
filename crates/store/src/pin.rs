@@ -9,34 +9,36 @@ use std::{fs, io};
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sp_core::H256;
+use substrate_prometheus_endpoint::{Gauge, U64};
 
 use crate::file::raw::local_error;
 use crate::file::{File, Kind};
-use crate::store::{Core, Lock, Pins};
+use crate::store::{Core, Lock, Pins, named, regular};
 use crate::{Store, StoreError};
 use shukuzo_core::memory::Budget;
 
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Damage {
-    Identity(File),
-    Contents,
-}
-
 pub(crate) struct CheckedFile {
-    damage: Option<Damage>,
+    /// Whether this process found the file's bytes or checksums damaged.
+    damaged: bool,
     directory: Option<(crate::file::packed::Footer, Arc<[u8]>)>,
     /// The regions this process found in the file's directory, by region key.
     regions: BTreeMap<crate::file::packed::RegionKey, Arc<CheckedRegion>>,
 }
 
 impl CheckedFile {
-    /// The damage this process found in the file, for the tests that check a fault was recorded.
+    /// Drops what was found in the file before its damage changed.
+    fn forget(&mut self) {
+        self.directory = None;
+        dropped(core::mem::take(&mut self.regions).into_values());
+    }
+
+    /// Whether this process found the file damaged, for the tests that check a fault was recorded.
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) const fn damage(&self) -> Option<Damage> {
-        self.damage
+    pub(crate) const fn damaged(&self) -> bool {
+        self.damaged
     }
 }
 
@@ -115,26 +117,28 @@ pub(crate) struct Checked {
 }
 
 impl Checked {
-    pub(crate) fn insert(&mut self, hash: &H256, found: Option<&File>) {
-        self.record(hash, found.copied().map(Damage::Identity).as_ref());
+    pub(crate) fn insert(&mut self, hash: &H256) {
+        let row = self.row(hash);
+        if row.damaged {
+            row.forget();
+            row.damaged = false;
+        }
     }
 
     pub(crate) fn damaged(&mut self, hash: &H256) {
-        self.record(hash, Some(&Damage::Contents));
+        let row = self.row(hash);
+        if !row.damaged {
+            row.forget();
+            row.damaged = true;
+        }
     }
 
-    fn record(&mut self, hash: &H256, found: Option<&Damage>) {
-        let found = found.copied();
-        let row = self.rows.entry(*hash).or_insert(CheckedFile {
-            damage: found,
+    fn row(&mut self, hash: &H256) -> &mut CheckedFile {
+        self.rows.entry(*hash).or_insert(CheckedFile {
+            damaged: false,
             directory: None,
             regions: BTreeMap::new(),
-        });
-        if row.damage != found {
-            row.directory = None;
-            dropped(core::mem::take(&mut row.regions).into_values());
-        }
-        row.damage = found;
+        })
     }
 
     pub(crate) fn record_directory(
@@ -144,11 +148,11 @@ impl Checked {
         binding: Arc<[u8]>,
     ) {
         let row = self.rows.entry(*hash).or_insert(CheckedFile {
-            damage: None,
+            damaged: false,
             directory: None,
             regions: BTreeMap::new(),
         });
-        if row.damage.is_none() && row.directory.is_none() {
+        if !row.damaged && row.directory.is_none() {
             row.directory = Some((footer, binding));
         }
     }
@@ -162,7 +166,7 @@ impl Checked {
         hash: &H256,
         region: Arc<CheckedRegion>,
     ) -> Arc<CheckedRegion> {
-        let Some(row) = self.rows.get_mut(hash).filter(|row| row.damage.is_none()) else {
+        let Some(row) = self.rows.get_mut(hash).filter(|row| !row.damaged) else {
             return region;
         };
         let kept = row.regions.entry(region.region.key().clone()).or_insert(region);
@@ -200,6 +204,7 @@ fn dropped(regions: impl IntoIterator<Item = Arc<CheckedRegion>>) {
     }
 }
 
+#[expect(clippy::disallowed_types, reason = "the descriptor cell the identity declares")]
 pub(crate) fn spilled(
     core: &Arc<Core>,
     spill: &Arc<crate::execution::Spill>,
@@ -212,8 +217,10 @@ pub(crate) fn spilled(
             file: record.file,
             blocks_per_file: core.chain.blocks_per_file(),
             cache: Arc::clone(&core.cache),
-            readers: Arc::clone(&core.readers),
             checked: Arc::clone(&core.checked),
+            input: std::sync::OnceLock::new(),
+            open_files: core.open_files.clone(),
+            clones: core.identity_clones.clone(),
             location: Location::Spilled(Arc::clone(spill)),
         })),
         binding: Cow::Owned(Binding {
@@ -255,14 +262,27 @@ impl Retired {
     }
 }
 
-/// One physical file identity shared by every logical reference and active cursor.
+/// One physical file identity shared by every logical reference and active cursor, and the one
+/// descriptor all of them read through: opened by the first read, closed with the identity.
 #[clippy::has_significant_drop]
 pub struct Identity {
     file: File,
     blocks_per_file: u32,
     cache: Arc<crate::cache::Cache>,
-    readers: Arc<crate::file::Descriptors>,
     checked: Arc<Mutex<Checked>>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the first read opens the descriptor; concurrent reads share that one"
+    )]
+    input: std::sync::OnceLock<fs::File>,
+    /// The store's count of open history files, which this identity's descriptor is one of.
+    open_files: Gauge<U64>,
+    /// The store's count of identity clones, which the tests read; none outside them.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "holders on any thread add to the count that the test reads"
+    )]
+    clones: [Arc<core::sync::atomic::AtomicUsize>; crate::store::test_counters()],
     location: Location,
 }
 
@@ -299,53 +319,46 @@ impl Identity {
         }
     }
 
-    /// Runs `read` over this identity's descriptor, which the read holds only until it returns.
-    /// A thread outside the store's pools first takes one of their permits.
-    // reason: `read` only reads the file; it never calls back into the store or schedules Rayon
-    // work, so a read holds one descriptor and one permit and waits for neither again.
-    pub(crate) fn with<R>(
-        &self,
-        read: impl FnOnce(&fs::File) -> Result<R, StoreError>,
-    ) -> Result<R, StoreError> {
+    /// This identity's descriptor. The first read opens the file and checks its length once; an
+    /// open that fails keeps nothing, so the next read opens again.
+    pub(crate) fn input(&self) -> Result<&fs::File, StoreError> {
+        if let Some(input) = self.input.get() {
+            return Ok(input);
+        }
         let directory = match &self.location {
             Location::Kept { directory, owner: _, _lock: _, pins: _, retired: _, retiring: _ } => {
                 directory.as_path()
             }
             Location::Spilled(spill) => spill.path(),
         };
-        let permit = self.readers.permit();
-        // A hit returns only the descriptor; the open's outcome and error are for misses.
-        let cached = self.readers.cached(&self.file.hash());
-        let input = match cached {
-            Some(input) => input,
-            None => {
-                let opened = self.readers.open(
-                    &self.file.hash(),
-                    || directory.join(self.file.name()),
-                    self.file.bytes(),
-                )?;
-                match opened {
-                    crate::file::Opened::Descriptor(input) => input,
-                    crate::file::Opened::Missing => {
-                        return Err(StoreError::MissingFile { file: self.file });
-                    }
-                    crate::file::Opened::Length => {
-                        self.checked.lock().damaged(&self.file.hash());
-                        return Err(StoreError::FileLengthMismatch { file: self.file });
-                    }
-                }
+        let path = directory.join(self.file.name());
+        let (input, metadata) = match regular(&path, rustix::fs::OFlags::RDONLY) {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return Err(StoreError::MistypedEntry { name: named(&path) }),
+            Err(StoreError::Open(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::MissingFile { file: self.file });
             }
+            Err(error) => return Err(error),
         };
-        let result = read(input.input());
-        drop(input);
-        drop(permit);
-        result
+        length_checked();
+        if metadata.len() != self.file.bytes() {
+            self.checked.lock().damaged(&self.file.hash());
+            return Err(StoreError::FileLengthMismatch { file: self.file });
+        }
+        // A concurrent first read that opened too closes its own descriptor once it lost.
+        Ok(self.input.get_or_init(|| {
+            self.open_files.inc();
+            input
+        }))
     }
 
     /// Another owner of this identity, for a holder that outlives the publication owning it;
     /// reads borrow instead.
     fn share(self: &Arc<Self>) -> Arc<Self> {
-        self.readers.count_identity_clone();
+        for clones in &self.clones {
+            // reason: the count is a statistic; no other memory is published through it.
+            let _ = clones.fetch_add(1, Ordering::Relaxed);
+        }
         Arc::clone(self)
     }
 }
@@ -354,6 +367,9 @@ impl Drop for Identity {
     /// Leaves the registry, unless a newer identity of the same file has replaced this one's
     /// entry, then queues its retirement once the catalogue released it.
     fn drop(&mut self) {
+        if self.input.get().is_some() {
+            self.open_files.dec();
+        }
         let identity = core::ptr::from_ref::<Self>(self);
         let Location::Kept { owner, pins, retired, retiring, directory: _, _lock: _ } =
             &mut self.location
@@ -433,7 +449,7 @@ impl<'publication> Pin<'publication> {
 
     /// Verifies the file exists at capture time for callers that return without reading it.
     pub(crate) fn validate_file(&self) -> Result<(), StoreError> {
-        self.identity.with(|_| Ok(()))
+        self.identity.input().map(|_| ())
     }
 
     /// A key cursor within this pin's borrow.
@@ -474,26 +490,27 @@ impl<'publication> Pin<'publication> {
     pub(crate) fn row_bounds(
         &self,
         budget: Option<&Arc<Budget>>,
-    ) -> Result<crate::file::raw::RowBounds, StoreError> {
-        let bytes = self.read_bytes()?;
+    ) -> Result<(crate::file::raw::RowBounds, usize), StoreError> {
+        let (region, opening) = self.region()?;
+        let bytes = self.region_bytes(&region)?;
         let _working_guard = crate::import::charge(budget, bytes)?;
-        self.raw(bytes)?.row_bounds()
+        Ok((self.opened(&region, opening, bytes)?.row_bounds()?, bytes))
     }
 
     /// What a block-order scan of this pin's rows may hold: its reader, its widest page, and its
     /// widest row with the chronological index the scan keeps.
     pub(crate) fn block_allowance(&self) -> Result<usize, StoreError> {
-        let bounds = self.row_bounds(None)?;
+        let (bounds, bytes) = self.row_bounds(None)?;
         let Ok(chronological) = usize::try_from(bounds.chronological) else {
             return Err(StoreError::SizeOverflow);
         };
         let Some(row) = chronological
             .checked_add(bounds.maximum)
-            .and_then(|bytes| bytes.checked_add(size_of::<crate::file::Row>()))
+            .and_then(|width| width.checked_add(size_of::<crate::file::Row>()))
         else {
             return Err(StoreError::SizeOverflow);
         };
-        Ok(self.read_bytes()?.max(row).max(bounds.page))
+        Ok(bytes.max(row).max(bounds.page))
     }
 
     /// The reader workspace of this pin's region, found through its file's checked directory.
@@ -524,6 +541,20 @@ impl<'publication> Pin<'publication> {
         budget: usize,
     ) -> Result<crate::file::raw::Pages<'_>, StoreError> {
         self.borrowed().into_region(region, opening, budget)
+    }
+
+    /// A native reader within this pin's borrow and its region's own workspace, the region found
+    /// once.
+    pub(crate) fn sized(&self) -> Result<crate::file::raw::Pages<'_>, StoreError> {
+        self.borrowed().into_sized()
+    }
+
+    /// A native reader taking this pin's hold, within its region's own workspace, the region
+    /// found once.
+    pub(crate) fn into_sized(self) -> Result<crate::file::raw::Pages<'publication>, StoreError> {
+        let (region, opening) = self.region()?;
+        let bytes = self.region_bytes(&region)?;
+        self.into_region(&region, opening, bytes)
     }
 
     /// A native reader within this pin's borrow; a borrowed or shared identity alike is borrowed.
@@ -691,21 +722,21 @@ fn keyed(
     if let Some(region) = cached {
         return Ok((region, crate::file::raw::Reads::default()));
     }
-    let mut input = crate::file::Input::Identity(Cow::Borrowed(identity));
-    let file_claim = crate::file::raw::Claim { file, footer_crc: *footer_crc };
+    let input = crate::file::Input::Identity(Cow::Borrowed(identity));
     // A damaged file's directory facts are not kept, so each open validates its directory again.
     let directory = checked
         .lock()
         .rows()
         .get(&file.hash())
-        .filter(|row| row.damage.is_none())
+        .filter(|row| !row.damaged)
         .and_then(|row| row.directory.clone());
     let mut opening = crate::file::raw::Reads::default();
     let (footer, declaration) = match directory {
         Some(directory) => directory,
         None => {
             let (read_directory, bytes) = input
-                .with(|input| {
+                .file()
+                .and_then(|input| {
                     crate::file::packed::Directory::declared(input, &file, *footer_crc, budget)
                 })
                 .map_err(|error| local_error(&file, Some(&checked), error))?;
@@ -725,14 +756,9 @@ fn keyed(
         return Err(local_error(&file, Some(&checked), StoreError::BindingMismatch));
     }
     let (region, reads) = crate::file::packed::find_region(
-        &mut input,
-        &file_claim,
-        crate::file::packed::Location {
-            binding: &declaration,
-            footer,
-            domain: declared.domain(),
-            key,
-        },
+        &input,
+        &file,
+        crate::file::packed::Location { footer, domain: declared.domain(), key },
         budget,
         &checked,
     )?;
@@ -747,24 +773,24 @@ fn keyed(
 /// A catalogue record and the identity of its file, which every publication holding the record
 /// owns: minted once under the files lock, then borrowed by reads.
 pub(crate) struct Kept {
-    record: crate::file::Record,
+    record: Arc<crate::file::Record>,
     identity: Arc<Identity>,
 }
 
 impl Clone for Kept {
     fn clone(&self) -> Self {
-        Self { record: self.record.clone(), identity: self.identity.share() }
+        Self { record: Arc::clone(&self.record), identity: self.identity.share() }
     }
 }
 
 impl Kept {
     /// Mints, or shares across row aliases, the identity of `record` at `key`; the caller holds
     /// the files lock.
-    pub(crate) fn new(
-        core: &Arc<Core>,
-        key: &(Kind, u32),
-        record: crate::file::Record,
-    ) -> Result<Self, StoreError> {
+    pub(crate) fn new<R>(core: &Arc<Core>, key: &(Kind, u32), record: R) -> Result<Self, StoreError>
+    where
+        Arc<crate::file::Record>: From<R>,
+    {
+        let record = Arc::from(record);
         let identity = identity(core, key, &record.file)?;
         Ok(Self { record, identity })
     }
@@ -872,7 +898,7 @@ pub(crate) fn open_with(
 #[expect(
     clippy::disallowed_types,
     reason = "the registry holds weak references so an identity leaves when its last owner drops; \
-              the retiring flag is the one the identity declares"
+              the retiring flag and the descriptor cell are the ones the identity declares"
 )]
 pub(crate) fn identity(
     core: &Arc<Core>,
@@ -892,8 +918,10 @@ pub(crate) fn identity(
         file: *file,
         blocks_per_file: core.chain.blocks_per_file(),
         cache: Arc::clone(&core.cache),
-        readers: Arc::clone(&core.readers),
         checked: Arc::clone(&core.checked),
+        input: std::sync::OnceLock::new(),
+        open_files: core.open_files.clone(),
+        clones: core.identity_clones.clone(),
         location: Location::Kept {
             directory: core.directory.clone(),
             owner: Box::new(Some(owner.clone())),
@@ -934,11 +962,15 @@ pub(crate) fn remove(store: &Store, hash: &H256) -> Result<(), StoreError> {
     {
         return Err(StoreError::Remove(error));
     }
-    // Evicting after the unlink leaves no open to cache the removed inode: one that read the
-    // removal count before this eviction finds it changed and reopens no file, and one that read
-    // it after opens after the unlink.
-    store.core().readers.remove(hash);
     Ok(())
+}
+
+/// Counts one length check of an open, for the tests that prove how many an open makes.
+fn length_checked() {
+    cfg_select! {
+        test => crate::file::tests::LENGTH_CHECKS.set(crate::file::tests::LENGTH_CHECKS.get() + 1),
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -969,7 +1001,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn is_damaged(&self, hash: &H256) -> bool {
-            self.rows.get(hash).is_some_and(|row| row.damage == Some(Damage::Contents))
+            self.rows.get(hash).is_some_and(|row| row.damaged)
         }
     }
 
@@ -977,33 +1009,6 @@ pub(crate) mod tests {
         /// The physical identity this row shares with every row naming its file.
         pub(crate) fn identity(&self) -> &Arc<Identity> {
             &self.identity
-        }
-    }
-
-    impl Identity {
-        /// This identity's descriptor, held as a read holds it, without a permit.
-        pub(crate) fn descriptor(&self) -> Arc<crate::file::Descriptor> {
-            let directory = match &self.location {
-                Location::Kept {
-                    directory,
-                    owner: _,
-                    _lock: _,
-                    pins: _,
-                    retired: _,
-                    retiring: _,
-                } => directory.as_path(),
-                Location::Spilled(spill) => spill.path(),
-            };
-            match self
-                .readers
-                .open(&self.file.hash(), || directory.join(self.file.name()), self.file.bytes())
-                .unwrap()
-            {
-                crate::file::Opened::Descriptor(input) => input,
-                crate::file::Opened::Missing | crate::file::Opened::Length => {
-                    panic!("a whole kept file")
-                }
-            }
         }
     }
 
@@ -1031,69 +1036,66 @@ pub(crate) mod tests {
     }
 
     /// Frame reads through one identity check the file's length once, when its descriptor is
-    /// opened, not on each read of the cached descriptor.
+    /// opened, not on each read of the identity's descriptor.
     #[test]
     fn repeated_frame_reads_check_the_length_once() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-        let file = record(&store, b"repeatedly read file");
-        store.core().readers.remove(&file.hash());
+        let _ = record(&store, b"repeatedly read file");
         let checks = || crate::file::tests::LENGTH_CHECKS.get();
         let before = checks();
         let pin = store.pin(&Kind::Chain(crate::file::Chain::Block), 1).unwrap();
-        let mut input = crate::file::Input::Identity(Cow::Borrowed(pin.identity()));
+        let input = crate::file::Input::Identity(Cow::Borrowed(pin.identity()));
         for _ in 0..4 {
-            input.with(|_| Ok(())).unwrap();
+            let _ = input.file().unwrap();
         }
         assert_eq!(checks() - before, 1);
     }
 
     /// A kept file whose length differs from its catalogue identity's is marked damaged, and
-    /// its descriptor is never published for later reads to reuse.
+    /// its identity keeps no descriptor for later reads to reuse.
     #[test]
     fn length_mismatch_marks_damage_and_publishes_no_descriptor() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
         let file = record(&store, b"catalogued length");
-        let pin = store.pin(&Kind::Chain(crate::file::Chain::Block), 1).unwrap();
-        store.core().readers.remove(&file.hash());
+        let pin = super::open(&store, &Kind::Chain(crate::file::Chain::Block), 1).unwrap();
         fs::write(store.core().directory.join(file.name()), b"other length").unwrap();
-        let error = pin.reader().err().unwrap();
-        assert_eq!(error.kind(), crate::ErrorKind::Backend);
-        assert!(
-            matches!(error, StoreError::FileLengthMismatch { file: found } if found == file),
-            "{error:?}"
-        );
-        assert!(store.core().readers.cached(&file.hash()).is_none());
-        assert_eq!(
-            store.core().checked.lock().rows().get(&file.hash()).unwrap().damage,
-            Some(Damage::Contents)
-        );
+        for _ in 0..2 {
+            let error = pin.reader().err().unwrap();
+            assert_eq!(error.kind(), crate::ErrorKind::Backend);
+            assert!(
+                matches!(error, StoreError::FileLengthMismatch { file: found } if found == file),
+                "{error:?}"
+            );
+            assert!(pin.identity().input.get().is_none());
+        }
+        assert!(store.core().checked.lock().rows().get(&file.hash()).unwrap().damaged);
     }
 
+    /// An identity keeps reading the file it opened after the file is unlinked, while an identity
+    /// minted after the removal finds no file rather than the unlinked inode.
     #[test]
-    fn removal_leaves_no_cached_descriptor_of_the_unlinked_inode() {
+    fn removal_leaves_later_identities_no_descriptor_of_the_unlinked_inode() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-        let file = record(&store, b"removed file");
-        let path = || store.core().directory.join(file.name());
-        let hash = file.hash();
-        let crate::file::Opened::Descriptor(previous) =
-            store.core().readers.open(&hash, path, file.bytes()).unwrap()
-        else {
-            panic!("a recorded file opens")
-        };
-        remove(&store, &hash).unwrap();
+        let bytes = b"removed file";
+        let file = record(&store, bytes);
+        let owner = (Kind::Chain(crate::file::Chain::Block), 1);
+        let previous = identity(store.core(), &owner, &file).unwrap();
+        let _ = previous.input().unwrap();
+        remove(&store, &file.hash()).unwrap();
+        assert!(!store.core().directory.join(file.name()).exists());
+        store.core().pins.lock().clear();
+        let later = identity(store.core(), &owner, &file).unwrap();
+        assert!(!Arc::ptr_eq(&previous, &later));
         assert!(matches!(
-            store.core().readers.open(&hash, path, file.bytes()).unwrap(),
-            crate::file::Opened::Missing
+            later.input(),
+            Err(StoreError::MissingFile { file: missing }) if missing == file
         ));
-        drop(previous);
-        assert!(!path().exists());
-        assert!(
-            store.core().readers.cached(&hash).is_none(),
-            "a removal must leave no cached descriptor of the unlinked inode"
-        );
+        let mut read = vec![0; bytes.len()];
+        std::os::unix::fs::FileExt::read_exact_at(previous.input().unwrap(), &mut read, 0).unwrap();
+        assert_eq!(read, bytes);
     }
 
     #[test]
@@ -1155,9 +1157,8 @@ pub(crate) mod tests {
             } else {
                 let error = result.err().unwrap();
                 assert_eq!(error.kind(), crate::ErrorKind::Backend, "case {case}");
-                assert_eq!(
-                    store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damage,
-                    Some(Damage::Contents)
+                assert!(
+                    store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged
                 );
             }
         }
@@ -1580,10 +1581,7 @@ pub(crate) mod tests {
                         ),
                         sync: crate::sync::testing::observed,
                     },
-                    budgets: crate::Budgets {
-                        cache_bytes: 64 << 20,
-                        open_files: crate::store::tests::OPEN_FILES,
-                    },
+                    budgets: crate::Budgets { cache_bytes: 64 << 20 },
                     hasher: crate::SeedableRandomState::fixed(),
                 },
             )
@@ -1658,8 +1656,8 @@ pub(crate) mod tests {
         assert!(!store.core().pins.lock().contains_key(&file.hash()));
     }
 
-    /// Identities that drop without retiring leave their reserved slots, which the next
-    /// retirement pass gives back even when nothing is queued.
+    /// More readers of one file than the open-file limit allows descriptors share its identity's
+    /// one descriptor.
     #[test]
     fn repeated_readers_reuse_one_descriptor_under_native_limit() {
         const CHILD: &str = "SHUKUZO_TEST_KEPT_DESCRIPTOR_CHILD";
@@ -1670,8 +1668,9 @@ pub(crate) mod tests {
         )]
         let parent = std::env::var_os(CHILD).is_none();
         if parent {
+            let limit = crate::store::DESCRIPTORS_BESIDE_FILES + 128;
             let output = std::process::Command::new("/bin/sh")
-                .args(["-c", "ulimit -n 128; exec \"$0\" \"$@\""])
+                .args(["-c", &format!("ulimit -n {limit}; exec \"$0\" \"$@\"")])
                 .arg(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
                 .env(CHILD, "bounded")
@@ -1685,7 +1684,8 @@ pub(crate) mod tests {
         let expected = b"independent kept positions";
         let _ = record(&store, expected);
         let pin = store.pin(&Kind::Chain(crate::file::Chain::Block), 1).unwrap();
-        let mut readers: Vec<_> = (0..256).map(|_| pin.reader().unwrap()).collect();
+        let count = crate::store::DESCRIPTORS_BESIDE_FILES + 256;
+        let mut readers: Vec<_> = (0..count).map(|_| pin.reader().unwrap()).collect();
         for reader in &mut readers {
             let mut bytes = Vec::new();
             let _ = reader.read_to_end(&mut bytes).unwrap();
@@ -1693,9 +1693,10 @@ pub(crate) mod tests {
         }
     }
 
+    /// A failed open keeps no descriptor, and every reader of a file shares the one its identity
+    /// holds until it drops, which the open-files gauge counts beside the process's limit.
     #[test]
-    fn failed_open_preserves_the_count() {
-        let limit: u32 = 3;
+    fn open_files_count_one_descriptor_per_identity() {
         let directory = shukuzo_test_utils::directory::scratch();
         let registry = substrate_prometheus_endpoint::Registry::new();
         let store = Store::open(
@@ -1706,10 +1707,7 @@ pub(crate) mod tests {
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::share(limit, &crate::store::tests::pools()),
-                },
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
             Some(&registry),
             &crate::testing::RANDOMNESS,
@@ -1724,22 +1722,19 @@ pub(crate) mod tests {
             };
             (value("shukuzo_open_files"), value("shukuzo_open_files_limit"))
         };
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current.unwrap();
         assert_eq!(measured(), (0.0, limit as f64));
         let expected = b"retry descriptor opening";
         let file = record(&store, expected);
-        assert_eq!(store.core().readers.used(), 0, "recording opens no kept descriptor");
-        assert_eq!(store.core().readers.limit(), limit as usize);
+        assert_eq!(measured().0, 0.0, "recording opens no kept descriptor");
+        let key = (Kind::Chain(crate::file::Chain::Block), 1);
         let path = directory.path().join(file.name());
         fs::remove_file(&path).unwrap();
-        assert_eq!(
-            store.pin(&Kind::Chain(crate::file::Chain::Block), 1).err().unwrap().kind(),
-            crate::ErrorKind::Backend
-        );
-        assert_eq!(store.core().readers.used(), 0, "failed open refunds its pending slot");
+        assert_eq!(store.pin(&key.0, key.1).err().unwrap().kind(), crate::ErrorKind::Backend);
+        assert_eq!(measured().0, 0.0, "a failed open keeps no descriptor");
         fs::write(&path, expected).unwrap();
-        let pin = store.pin(&Kind::Chain(crate::file::Chain::Block), 1).unwrap();
-        assert_eq!(store.core().readers.used(), 1);
-        assert_eq!(measured(), (1.0, 3.0));
+        let pin = store.pin(&key.0, key.1).unwrap();
+        assert_eq!(measured().0, 1.0);
         let mut first = pin.reader().unwrap();
         let mut second = pin.reader().unwrap();
         let _ = first.seek(SeekFrom::Start(6)).unwrap();
@@ -1749,508 +1744,75 @@ pub(crate) mod tests {
         bytes.clear();
         let _ = first.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, expected[6..]);
-        assert_eq!(store.core().readers.used(), 1, "cursor count is not descriptor count");
-        let active = pin.identity().descriptor();
-        store.core().readers.remove(&file.hash());
-        assert_eq!(store.core().readers.used(), 1, "eviction cannot refund an active descriptor");
+        assert_eq!(measured().0, 1.0, "cursor count is not descriptor count");
         drop((first, second));
-        assert_eq!(store.core().readers.used(), 1, "cursors between reads hold no descriptor");
-        drop(active);
-        assert_eq!(store.core().readers.used(), 0);
-        assert_eq!(measured(), (0.0, 3.0));
-    }
-
-    /// A store over `pools` under `limit` managed descriptors, with `count` distinct uncached kept
-    /// identities.
-    fn contended(
-        directory: &std::path::Path,
-        pools: Pools,
-        limit: u32,
-        count: u8,
-    ) -> (Arc<Store>, Pools, Vec<Arc<Identity>>) {
-        let store = Store::open(
-            directory,
-            crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
-            Vec::new(),
-            Some(crate::pruning::Pruning::default()),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                pools: pools.clone(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::share(limit, &pools),
-                },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap();
-        let kind = Kind::Chain(crate::file::Chain::Block);
-        let identities = (0..count)
-            .map(|byte| {
-                let file = record(&store, &[byte; 8]);
-                let pin = store.pin(&kind, 1).unwrap();
-                store.core().readers.remove(&file.hash());
-                Arc::clone(pin.identity())
-            })
-            .collect();
-        assert_eq!(store.core().readers.used(), 0);
-        (store, pools, identities)
-    }
-
-    /// As many external readers as there are managed descriptors, each parked inside a read of
-    /// its own file, leave the pools their descriptors: a closing-pool read of an uncached file
-    /// still opens, and every external read completes once the parked ones return.
-    #[test]
-    fn external_readers_leave_pool_reads_their_descriptors() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, Pools { state, closing, sync: _ }, mut identities) =
-            contended(directory.path(), crate::store::tests::pools(), 4, 5);
-        let threads = state.current_num_threads() + closing.current_num_threads();
-        let limit = store.core().readers.limit();
-        let extra = identities.pop().unwrap();
-        let external = rayon::ThreadPoolBuilder::new().num_threads(limit).build().unwrap();
-        let (entered, entries) = std::sync::mpsc::sync_channel(limit);
-        let (done, results) = std::sync::mpsc::sync_channel(limit);
-        let releases = identities
-            .into_iter()
-            .map(|identity| {
-                let (release, parked) = std::sync::mpsc::sync_channel::<()>(0);
-                let (entered, done) = (entered.clone(), done.clone());
-                external.spawn(move || {
-                    let read = crate::file::Input::Identity(Cow::Owned(identity)).with(|_| {
-                        entered.send(()).unwrap();
-                        let _ = parked.recv().unwrap_err();
-                        Ok(())
-                    });
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "a test that has failed no longer receives results"
-                    )]
-                    let _: Result<(), _> = done.send(read.map_err(|error| error.kind()));
-                });
-                release
-            })
-            .collect::<Vec<_>>();
-        let mut count = 0;
-        while !(count == limit
-            || (count == limit - threads && store.core().readers.permit_waiters() == threads))
-        {
-            match entries.try_recv() {
-                Ok(()) => count += 1,
-                Err(_) => std::thread::yield_now(),
-            }
-        }
-        let read =
-            closing.install(|| crate::file::Input::Identity(Cow::Owned(extra)).with(|_| Ok(())));
-        assert!(
-            read.is_ok(),
-            "a closing read beside {count} external readers: {:?}",
-            read.err().map(|error| error.kind())
-        );
-        drop(releases);
-        for _ in 0..limit {
-            assert_eq!(results.recv().unwrap(), Ok(()));
-        }
-    }
-
-    /// An opener at the limit looks for an idle descriptor while a pool worker releases one it
-    /// has examined and asks for one it has not: the worker waits on the second's shard, which
-    /// one owner holds through the whole choice, so the opener finds it still idle and opens;
-    /// separate observations of the shards would let the worker take it first and find neither.
-    #[test]
-    fn one_owner_chooses_an_idle_descriptor_while_others_move() {
-        #[derive(Debug, PartialEq)]
-        enum Report {
-            Contended,
-            Took,
-        }
-        let directory = shukuzo_test_utils::directory::scratch();
-        // Two state workers, the helper and D2's reader, and one closing worker, D3's, leave
-        // this thread the one permit of a limit of four.
-        let pool = |threads| {
-            Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap())
-        };
-        let (store, Pools { state, closing, sync: _ }, identities) = contended(
-            directory.path(),
-            Pools { state: pool(2), closing: pool(1), sync: crate::sync::testing::observed },
-            4,
-            12,
-        );
-        // The shard a sharded cache of four would put each file in; D1 precedes E in both its
-        // order and the least recently used order this test builds.
-        let shard = |identity: &Arc<Identity>| {
-            u64::from_le_bytes(identity.file.hash().0[..8].try_into().unwrap()) % 4
-        };
-        let (d1, taken) = (0..identities.len())
-            .flat_map(|left| (0..identities.len()).map(move |right| (left, right)))
-            .find(|&(left, right)| shard(&identities[left]) < shard(&identities[right]))
+        let files = store.core().files.write();
+        let write = store.core().db.begin_write().unwrap();
+        let mut next = store.core().facts();
+        next.remove(&key);
+        let _ = crate::store::tests::advance(&write, crate::store::FILES)
+            .unwrap()
+            .remove(key.clone())
             .unwrap();
-        let mut others = (0..identities.len()).filter(|index| ![d1, taken].contains(index));
-        let [d1, taken, d2, d3, opener] =
-            [d1, taken, others.next().unwrap(), others.next().unwrap(), others.next().unwrap()]
-                .map(|index| Arc::clone(&identities[index]));
-        let d1_hash = d1.file.hash();
-        let (holding, held) = std::sync::mpsc::sync_channel(3);
-        let (go, released) = std::sync::mpsc::sync_channel::<()>(0);
-        let (report, reports) = std::sync::mpsc::sync_channel(4);
-        let (finish, finished) = std::sync::mpsc::sync_channel::<()>(0);
-        let (complete, completed) = std::sync::mpsc::sync_channel(1);
-        {
-            let (holding, report, taken) = (holding.clone(), report.clone(), Arc::clone(&taken));
-            state.spawn(move || {
-                let contended = report.clone();
-                crate::file::tests::CONTENDED.with_borrow_mut(|hook| {
-                    let mut contended = Some(contended);
-                    *hook = Some(Box::new(move |lock| {
-                        if lock == crate::file::tests::shard_lock()
-                            && let Some(contended) = contended.take()
-                        {
-                            contended.send(Report::Contended).unwrap();
-                        }
-                    }));
-                });
-                crate::file::Input::Identity(Cow::Owned(d1))
-                    .with(|_| {
-                        holding.send(()).unwrap();
-                        let _ = released.recv().unwrap_err();
-                        Ok(())
-                    })
-                    .unwrap();
-                crate::file::Input::Identity(Cow::Owned(taken))
-                    .with(|_| {
-                        report.send(Report::Took).unwrap();
-                        let _ = finished.recv().unwrap_err();
-                        Ok(())
-                    })
-                    .unwrap();
-                complete.send(()).unwrap();
-            });
-        }
-        held.recv().unwrap();
-        let (park, parked) = (Arc::new(Mutex::new(())), holding);
-        let guard = park.lock();
-        for (pool, identity) in [(&state, d2), (&closing, d3)] {
-            let (park, parked) = (Arc::clone(&park), parked.clone());
-            pool.spawn(move || {
-                crate::file::Input::Identity(Cow::Owned(identity))
-                    .with(|_| {
-                        parked.send(()).unwrap();
-                        drop(park.lock());
-                        Ok(())
-                    })
-                    .unwrap();
-            });
-            held.recv().unwrap();
-        }
-        crate::file::Input::Identity(Cow::Owned(Arc::clone(&taken))).with(|_| Ok(())).unwrap();
-        assert_eq!(store.core().readers.used(), store.core().readers.limit());
-        let observed = std::rc::Rc::new(core::cell::RefCell::new(None));
-        // The helper reports `Took` after the opener has its observation, so the receiver lives
-        // until the helper completes.
-        let reports = std::rc::Rc::new(reports);
-        {
-            let (observed, reports) = (std::rc::Rc::clone(&observed), std::rc::Rc::clone(&reports));
-            let mut go = Some(go);
-            crate::file::tests::EXAMINED.with_borrow_mut(|hook| {
-                *hook = Some(Box::new(move |hash| {
-                    if hash == d1_hash
-                        && let Some(go) = go.take()
-                    {
-                        drop(go);
-                        let report = reports.recv().unwrap();
-                        // reason: an opener that misses here waits for a slot no one frees.
-                        assert_eq!(
-                            report,
-                            Report::Contended,
-                            "the helper took E while the opener was choosing"
-                        );
-                        *observed.borrow_mut() = Some(report);
-                    }
-                }))
-            });
-        }
-        let opened = crate::file::Input::Identity(Cow::Owned(opener)).with(|_| Ok(()));
-        crate::file::tests::EXAMINED.with_borrow_mut(|hook| *hook = None);
-        assert!(
-            opened.is_ok(),
-            "the opener beside {:?}: {:?}",
-            observed.borrow(),
-            opened.err().map(|error| error.kind())
-        );
-        assert_eq!(*observed.borrow(), Some(Report::Contended));
-        drop((guard, finish));
-        completed.recv().unwrap();
-        assert_eq!(reports.recv(), Ok(Report::Took));
+        store.commit_flushed(write, next).unwrap();
+        drop(files);
+        assert_eq!(measured().0, 1.0, "a reader's identity keeps its descriptor");
+        drop(pin);
+        assert_eq!(measured().0, 0.0, "the descriptor closes with its identity");
     }
 
-    /// Another store's pool workers read this store's files as external readers: three of them,
-    /// beside this store's two pool threads and one permit, take that permit in turn, so a
-    /// closing-pool read still finds a descriptor and completes once they return.
+    /// A store whose kept files the hard open-file limit cannot hold beside the node's other
+    /// descriptors refuses to open, naming the figures; a lower soft limit, which the node raises
+    /// to the hard one at start, refuses nothing.
     #[test]
-    fn another_stores_pool_workers_take_permits() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, Pools { closing, .. }, mut identities) =
-            contended(directory.path(), crate::store::tests::pools(), 3, 4);
-        let extra = identities.pop().unwrap();
-        let pool = |threads| {
-            Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap())
-        };
-        let other = shukuzo_test_utils::directory::scratch();
-        let (_other, Pools { state: foreign, .. }, _) = contended(
-            other.path(),
-            Pools { state: pool(3), closing: pool(1), sync: crate::sync::testing::observed },
-            8,
-            0,
-        );
-        let entered = Arc::new(core::sync::atomic::AtomicUsize::new(0));
-        let (done, results) = std::sync::mpsc::sync_channel(identities.len());
-        let releases = identities
-            .into_iter()
-            .map(|identity| {
-                let (release, parked) = std::sync::mpsc::sync_channel::<()>(0);
-                let (entered, done) = (Arc::clone(&entered), done.clone());
-                foreign.spawn(move || {
-                    crate::file::Input::Identity(Cow::Owned(identity))
-                        .with(|_| {
-                            let _ = entered.fetch_add(1, Ordering::Relaxed);
-                            let _ = parked.recv().unwrap_err();
-                            Ok(())
-                        })
-                        .unwrap();
-                    done.send(()).unwrap();
-                });
-                release
-            })
-            .collect::<Vec<_>>();
-        until(|| {
-            entered.load(Ordering::Relaxed) + store.core().readers.permit_waiters()
-                == releases.len()
-        });
-        let (finished, closed) = std::sync::mpsc::sync_channel(1);
-        closing.spawn(move || {
-            crate::file::Input::Identity(Cow::Owned(extra)).with(|_| Ok(())).unwrap();
-            finished.send(()).unwrap();
-        });
-        let completed = core::cell::Cell::new(false);
-        until(|| {
-            completed.set(completed.get() || closed.try_recv().is_ok());
-            completed.get() || store.core().readers.slot_waiters() == 1
-        });
-        drop(releases);
-        assert!(
-            completed.get() || closed.recv_timeout(core::time::Duration::from_secs(10)).is_ok(),
-            "a closing-pool read beside three foreign pool workers never completed"
-        );
-        for _ in 0..3 {
-            results.recv().unwrap();
-        }
-    }
-
-    /// Waits, yielding, until `ready` holds.
-    fn until(ready: impl Fn() -> bool) {
-        while !ready() {
-            std::thread::yield_now();
-        }
-    }
-
-    /// An opener at the limit, with no idle descriptor and one descriptor about to close, waits for
-    /// that descriptor's slot and then opens.
-    #[test]
-    fn an_opener_waits_for_a_slot_being_freed() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, Pools { closing, .. }, identities) =
-            contended(directory.path(), crate::store::tests::pools(), 3, 4);
-        let held = identities[..3].iter().map(|identity| identity.descriptor()).collect::<Vec<_>>();
-        store.core().readers.remove(&identities[2].file.hash());
-        let (done, opened) = std::sync::mpsc::sync_channel(1);
-        let last = Arc::clone(&identities[3]);
-        closing.spawn(move || {
-            done.send(last.with(|_| Ok(())).map_err(|error| error.kind())).unwrap();
-        });
-        until(|| store.core().readers.slot_waiters() == 1);
-        assert_eq!(store.core().readers.used(), 3);
-        drop(held);
-        assert_eq!(opened.recv().unwrap(), Ok(()));
-    }
-
-    /// A read outside the pools that ends on a cached descriptor, which stays open, releases its
-    /// permit to the reader waiting for it.
-    #[test]
-    fn a_cached_reads_end_wakes_a_permit_waiter() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, _, identities) =
-            contended(directory.path(), crate::store::tests::pools(), 3, 2);
-        let external = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-        let (entered, entries) = std::sync::mpsc::sync_channel(2);
-        let (release, parked) = std::sync::mpsc::sync_channel::<()>(0);
-        {
-            let (entered, cached) = (entered.clone(), Arc::clone(&identities[0]));
-            external.spawn(move || {
-                cached
-                    .with(|_| {
-                        entered.send("first").unwrap();
-                        let _ = parked.recv().unwrap_err();
-                        Ok(())
-                    })
-                    .unwrap();
-            });
-        }
-        assert_eq!(entries.recv().unwrap(), "first");
-        let open = store.core().readers.used();
-        let other = Arc::clone(&identities[0]);
-        external.spawn(move || {
-            other
-                .with(|_| {
-                    entered.send("second").unwrap();
-                    Ok(())
-                })
+    fn open_refuses_more_kept_files_than_the_hard_descriptor_limit_holds() {
+        const CHILD: &str = "SHUKUZO_TEST_HARD_DESCRIPTOR_CHILD";
+        const TEST: &str =
+            "pin::tests::open_refuses_more_kept_files_than_the_hard_descriptor_limit_holds";
+        const FILES: u64 = 128;
+        let hard = crate::store::DESCRIPTORS_BESIDE_FILES + FILES;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test re-runs itself under lower descriptor limits and the variable tells the child"
+        )]
+        let parent = std::env::var_os(CHILD).is_none();
+        if parent {
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("ulimit -Sn 1024; ulimit -Hn {hard}; exec \"$0\" \"$@\"")])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "bounded")
+                .output()
                 .unwrap();
-        });
-        until(|| store.core().readers.permit_waiters() == 1);
-        drop(release);
-        assert_eq!(entries.recv().unwrap(), "second");
-        assert_eq!(store.core().readers.used(), open, "the descriptor stays cached");
-    }
-
-    /// Readers arriving while an earlier reader waits for a permit take theirs after it, in the
-    /// order they arrived.
-    #[test]
-    fn permits_follow_arrival_order() {
-        const NEWCOMERS: usize = 8;
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, _, identities) =
-            contended(directory.path(), crate::store::tests::pools(), 3, 2);
-        let external = rayon::ThreadPoolBuilder::new().num_threads(NEWCOMERS + 2).build().unwrap();
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let (done, finished) = std::sync::mpsc::sync_channel(NEWCOMERS + 1);
-        let (holding, held) = std::sync::mpsc::sync_channel(1);
-        let (release, parked) = std::sync::mpsc::sync_channel::<()>(0);
-        {
-            let first = Arc::clone(&identities[0]);
-            external.spawn(move || {
-                first
-                    .with(|_| {
-                        holding.send(()).unwrap();
-                        let _ = parked.recv().unwrap_err();
-                        Ok(())
-                    })
-                    .unwrap();
-            });
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            return;
         }
-        held.recv().unwrap();
-        for arrival in 0..=NEWCOMERS {
-            let (order, done, identity) =
-                (Arc::clone(&order), done.clone(), Arc::clone(&identities[arrival % 2]));
-            external.spawn(move || {
-                identity
-                    .with(|_| {
-                        order.lock().push(arrival);
-                        Ok(())
-                    })
-                    .unwrap();
-                done.send(()).unwrap();
-            });
-            until(|| store.core().readers.permit_waiters() == arrival + 1);
-        }
-        drop(release);
-        for _ in 0..=NEWCOMERS {
-            finished.recv().unwrap();
-        }
-        assert_eq!(*order.lock(), (0..=NEWCOMERS).collect::<Vec<_>>());
-    }
-
-    /// Three readers each holding one descriptor fit a limit of three while one reader's open
-    /// replaces an idle cached descriptor: the third reader finds that idle descriptor, rather
-    /// than a slot still held by an eviction no reader owns.
-    #[test]
-    fn opening_beside_a_replaced_idle_descriptor_finds_a_slot() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, Pools { closing, .. }, identities) =
-            contended(directory.path(), crate::store::tests::pools(), 3, 4);
-        let [idle, opener, held, third] = [0, 1, 2, 3].map(|index| Arc::clone(&identities[index]));
-        let held = held.descriptor();
-        drop(idle.descriptor());
-        assert_eq!(store.core().readers.used(), 2);
-        let opened = std::rc::Rc::new(core::cell::Cell::new(None));
-        let observed = std::rc::Rc::clone(&opened);
-        crate::file::tests::PUBLISHED.with_borrow_mut(|hook| {
-            *hook = Some(Box::new(move || {
-                let kind = closing.install(|| third.with(|_| Ok(())).map_err(|error| error.kind()));
-                observed.set(Some(kind));
-            }))
-        });
-        let opener = opener.descriptor();
-        assert_eq!(opened.take(), Some(Ok(())));
-        drop((held, opener));
-    }
-
-    #[test]
-    fn descriptor_lru_counts_active_removals_and_idle_evictions() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
-            directory.path(),
-            crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
-            Vec::new(),
-            Some(crate::pruning::Pruning::default()),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
-                budgets: crate::Budgets {
-                    cache_bytes: 64 << 20,
-                    open_files: crate::store::tests::share(3, &crate::store::tests::pools()),
-                },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap();
-        let kind = Kind::Chain(crate::file::Chain::Block);
-        let [zeros, ones, twos, threes] = [[0_u8; 8], [1; 8], [2; 8], [3; 8]];
-        let file = record(&store, &zeros);
-        let first = store.pin(&kind, 1).unwrap();
-        let old = first.identity().descriptor();
-        let _ = record(&store, &ones);
-        let second = store.pin(&kind, 1).unwrap();
-        assert_eq!(store.core().readers.used(), 2);
-        let duplicate = first.identity().descriptor();
-        assert_eq!(store.core().readers.used(), 2, "another reader shares the cached descriptor");
-        drop((second, duplicate));
-        assert_eq!(store.core().readers.used(), 2, "idle descriptors stay cached");
-        store.core().readers.remove(&file.hash());
-        assert_eq!(store.core().readers.used(), 2, "removal cannot refund an active descriptor");
-        let mut bytes = Vec::new();
-        let _ = old.input().read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, zeros);
-        drop(old);
-        assert_eq!(store.core().readers.used(), 1);
-
-        let old = first.identity().descriptor();
-        let _ = record(&store, &twos);
-        let third = store.pin(&kind, 1).unwrap();
-        let live_third = third.identity().descriptor();
-        assert_eq!(store.core().readers.used(), 3);
-        let replaced = record(&store, &threes);
-        let fourth = store.pin(&kind, 1).unwrap();
-        assert_eq!(
-            store.core().readers.used(),
-            3,
-            "an open closes an idle descriptor before taking its slot"
+        let limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        assert_eq!((limits.current, limits.maximum), (Some(1024), Some(hard)));
+        crate::store::descriptor_limit(usize::try_from(FILES).unwrap()).unwrap();
+        let error =
+            crate::store::descriptor_limit(usize::try_from(FILES + 1).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
+        assert!(
+            matches!(
+                error,
+                StoreError::DescriptorLimit { files, limit } if files == FILES + 1 && limit == hard
+            ),
+            "{error:?}"
         );
-        drop((old, live_third));
-        assert_eq!(store.core().readers.used(), 3);
-        fourth.identity().retire();
-        let _ = record(&store, &twos);
-        drop((first, third, fourth));
         assert_eq!(
-            store.core().readers.used(),
-            3,
-            "retirement keeps the named cache entry until physical removal"
+            error.to_string(),
+            format!(
+                "the store's {} history files and {} other descriptors need {} open files, above \
+                 the hard open-file limit of {hard}; the hard limit must be raised to at least {}",
+                FILES + 1,
+                crate::store::DESCRIPTORS_BESIDE_FILES,
+                hard + 1,
+                hard + 1
+            )
         );
-        crate::prune::retired(&store, &store.core().files.write()).unwrap();
-        assert_eq!(store.core().readers.used(), 2, "physical retirement closes idle cache owners");
-        assert!(!directory.path().join(replaced.name()).exists());
     }
+
     /// Spill identities share checked bytes without taking any kept-file retirement slot.
     #[test]
     fn spill_pin_drop_leaves_retirement_untouched() {
@@ -2347,7 +1909,7 @@ pub(crate) mod tests {
         );
         let pin = kept.held(&store.chain().genesis_hash(), &kind);
         let read = |block: u32| {
-            let mut reader = pin.raw(pin.read_bytes().unwrap()).unwrap();
+            let mut reader = pin.sized().unwrap();
             assert!(reader.descriptor().counts.array_pages > 0);
             let (_, value) = reader.version(&hot, block).unwrap().unwrap();
             assert_eq!(

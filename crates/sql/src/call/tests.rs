@@ -116,10 +116,7 @@ fn store(path: &std::path::Path, document: &[u8], pruning: Option<Pruning>) -> A
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 sync: shukuzo_store::sync::testing::observed,
             },
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::history::tests::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::history::tests::RANDOMNESS,

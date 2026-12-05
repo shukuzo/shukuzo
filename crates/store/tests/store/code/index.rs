@@ -2002,10 +2002,7 @@ fn index_publication_counts_its_directory_synchronization() {
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             pools: crate::pools(),
-            budgets: shukuzo_store::Budgets {
-                cache_bytes: 64 << 20,
-                open_files: crate::OPEN_FILES,
-            },
+            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         Some(&registry),
         &crate::RANDOMNESS,

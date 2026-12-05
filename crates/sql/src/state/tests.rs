@@ -190,7 +190,7 @@ fn closed_difference_repeats_its_read_count() {
             Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: tests::pools(),
-                budgets: Budgets { cache_bytes: 8 << 20, open_files: tests::OPEN_FILES },
+                budgets: Budgets { cache_bytes: 8 << 20 },
             },
             None,
             &tests::RANDOMNESS,
