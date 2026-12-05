@@ -751,7 +751,7 @@ fn built_journals_equal_derived_journals() {
     let spilled = super::reopen_within(&chain, &directory, 0);
     assert_eq!(spilled.core.held.in_memory(), 0);
     assert_eq!(spilled.spilled_journals(), 4);
-    assert_eq!(std::fs::read_dir(directory.path().join("pending")).unwrap().count(), 4);
+    assert_eq!(std::fs::read_dir(directory.path().join("pending")).unwrap().count(), 0);
     assert_eq!(journals(&spilled, &headers), built);
     assert_eq!(read(&opened(&spilled, &third), &child), expected);
 }
@@ -898,114 +898,7 @@ fn old_reader_keeps_its_journals_and_frees_the_others_at(capacity: u64) {
     assert_eq!(indexed(&store), 0, "release returns to the no-reader control");
 }
 
-/// The first error a node read of the SDK gave.
-#[derive(Debug)]
-enum Refused {
-    /// The read of a trie's pairs failed.
-    Read,
-}
-
-/// Every pair of `state`'s main and child tries, or the first error a node read gave.
-fn attempt(state: &BlockTrie<FlatStorage>, child: &ChildInfo) -> Result<(), Refused> {
-    let trie = state.as_trie_backend();
-    for child_info in [None, Some(child.clone())] {
-        let mut arguments = IterArgs::default();
-        arguments.child_info = child_info;
-        let Ok(pairs) = trie.pairs(arguments) else { return Err(Refused::Read) };
-        for pair in pairs {
-            let Ok(_) = pair else { return Err(Refused::Read) };
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn a_held_node_read_refuses_a_linked_spilled_journal() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), None);
-    store.core.held.limit(0);
-    let child = ChildInfo::new_default(b"scratch");
-    let (header, _) = import_child(
-        &store,
-        &chain.headers[0],
-        rows(50, 32),
-        &child,
-        rows(51, 32),
-        NewBlockState::Best,
-    );
-    let scratch = directory.path().join("pending");
-    let mut files = std::fs::read_dir(scratch).unwrap();
-    let named = files.next().unwrap().unwrap().path();
-    assert!(files.next().is_none());
-    let outside = shukuzo_test_utils::directory::scratch();
-    let expected = read(&opened(&store, &header), &child);
-
-    let (target, bytes) = crate::store::tests::link_outside(&named, outside.path());
-    let state = opened(&store, &header);
-    let trie = state.as_trie_backend();
-    let refused = sp_state_machine::TrieBackendStorage::get(
-        trie.backend_storage(),
-        &header.state_root,
-        hash_db::EMPTY_PREFIX,
-    );
-    assert!(
-        matches!(&refused, Err(error) if error.contains(named.to_str().unwrap())),
-        "{refused:?}"
-    );
-    crate::store::tests::restore_link(&named, &target, &bytes);
-    assert_eq!(read(&opened(&store, &header), &child), expected);
-}
-
-/// A spilled journal's node reads check every byte they use: one changed byte in a record's
-/// header, key or node gives the SDK's read error, and the restored byte reads again. A full read
-/// refuses a byte appended to the file.
-#[test]
-fn changed_scratch_bytes_are_refused() {
-    use std::os::unix::fs::FileExt as _;
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), None);
-    store.core.held.limit(0);
-    let child = ChildInfo::new_default(b"scratch");
-    let genesis = chain.headers[0].clone();
-    let (header, _) =
-        import_child(&store, &genesis, rows(50, 32), &child, rows(51, 32), NewBlockState::Best);
-    let handle = crate::store::tests::handle(&store, &crate::block::tests::key(&header)).unwrap();
-    assert!(handle.spilled());
-    let scratch = handle.scratch().unwrap();
-    let state = opened(&store, &header);
-    let expected = read(&state, &child);
-    let journal = handle.journal().unwrap();
-    let record = journal.nodes().find(|node| journal.counts(node).0 > 0_i32).unwrap();
-    let start = u64::from(record.offset());
-    let key = start + u64::try_from(crate::changes::NODE_HEADER).unwrap();
-    let node = key + u64::try_from(record.key().len()).unwrap();
-    let last = node + u64::try_from(record.node().len()).unwrap() - 1;
-    let record_key = Vec::from(record.key());
-    drop(journal);
-    for at in [start, start + 2, key, node - 1, node, last] {
-        let mut byte = [0];
-        scratch.read_exact_at(&mut byte, at).unwrap();
-        scratch.write_all_at(&[byte[0] ^ 0x5A], at).unwrap();
-        let Err(_) = attempt(&opened(&store, &header), &child) else {
-            panic!("byte {at}: a changed scratch byte was read");
-        };
-        let refused = store.core.held.node(&record_key).unwrap_err();
-        assert!(matches!(refused, crate::StoreError::MalformedJournal), "byte {at}: {refused:?}");
-        assert!(handle.journal().is_err(), "byte {at}");
-        scratch.write_all_at(&byte, at).unwrap();
-        assert_eq!(read(&opened(&store, &header), &child), expected, "byte {at}");
-    }
-    let length = scratch.metadata().unwrap().len();
-    scratch.write_all_at(&[0], length).unwrap();
-    assert!(handle.journal().is_err(), "an appended scratch byte");
-    scratch.set_len(length).unwrap();
-    assert_eq!(read(&opened(&store, &header), &child), expected);
-}
-
-/// Open removes the scratch a crashed process left in `pending`; a spill names one file there,
-/// which goes with the journal's last owner.
+/// Open removes the scratch a crashed process left in `pending`; a spill leaves no name there.
 #[test]
 fn open_removes_scratch_files() {
     let chain = Signed::new();
@@ -1029,8 +922,6 @@ fn open_removes_scratch_files() {
     assert!(
         crate::store::tests::handle(&store, &crate::block::tests::key(&header)).unwrap().spilled()
     );
-    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
-    drop(store);
     assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
 }
 
@@ -1513,15 +1404,14 @@ fn a_journal_larger_than_the_share_spills_at_once() {
     assert_eq!(store.nodes.journals(), 0);
 }
 
-/// However many held blocks have their journals in scratch, the process holds the descriptors on
-/// the store's files it held with one: a spilled journal keeps its file's name, not its file
-/// open, and a read opens the file for that read alone. The journals keep no bytes in memory, so
-/// each held block keeps its payload alone, and the drain takes every name. Linux lists a
-/// process's descriptors by path under `/proc/self/fd`; macOS has no such listing, so only Linux
-/// builds the test.
+/// Each held block whose journal lies in scratch holds one descriptor on its unnamed file, which
+/// its node reads use without opening another, and the drain closes them all. The journals keep
+/// no bytes in memory, so each held block keeps its payload alone. Linux lists a process's
+/// descriptors by path under `/proc/self/fd`; macOS has no such listing, so only Linux builds the
+/// test.
 #[cfg(target_os = "linux")]
 #[test]
-fn spilled_journals_hold_no_descriptor() {
+fn spilled_journals_hold_one_descriptor_each() {
     use crate::store::tests::open_descriptors;
 
     const HELD: usize = 64;
@@ -1545,12 +1435,18 @@ fn spilled_journals_hold_no_descriptor() {
             NewBlockState::Best,
         );
         headers.push(header);
-        let _ = with_one.get_or_insert_with(|| open_descriptors(&root));
+        let _ = with_one.get_or_insert_with(|| {
+            (open_descriptors(&root), open_descriptors(&scratch.canonicalize().unwrap()))
+        });
     }
     let held = &headers[1..];
-    assert_eq!(Some(open_descriptors(&root)), with_one);
+    let spilled = scratch.canonicalize().unwrap();
+    let (with_one, in_scratch) = with_one.unwrap();
+    let with_all = with_one + HELD - 1;
+    assert_eq!(open_descriptors(&root), with_all);
+    assert_eq!(open_descriptors(&spilled), in_scratch + HELD - 1);
     assert_eq!(store.spilled_journals(), u64::try_from(HELD).unwrap());
-    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), HELD);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
     assert_eq!(store.core.held.in_memory(), 0);
     assert_eq!(store.nodes.journals(), 0);
     // The oldest and the newest held states read every node their blocks inserted from scratch.
@@ -1558,12 +1454,12 @@ fn spilled_journals_hold_no_descriptor() {
         let (main, rows) = read(&opened(&store, header), &child);
         assert_eq!((numbered_in(&main), numbered_in(&rows)), (2 * index, index));
     }
-    assert_eq!(Some(open_descriptors(&root)), with_one);
+    assert_eq!(open_descriptors(&root), with_all);
     let last = held.last().unwrap();
     super::finalize(&store, &held.iter().collect::<Vec<_>>(), chain.justify(last), Vec::new())
         .unwrap();
     drain_through(&store, last.number);
-    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    assert_eq!(open_descriptors(&spilled), in_scratch - 1);
 }
 
 /// `count` rows of the block numbered `number`, under keys of their own beginning `held`, so

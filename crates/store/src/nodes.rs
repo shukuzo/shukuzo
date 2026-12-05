@@ -8,7 +8,7 @@ pub(crate) mod update;
 
 use core::num::NonZero;
 
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use schnellru::LruMap;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
@@ -39,7 +39,7 @@ pub(crate) fn materialize(
 }
 
 type Map = LruMap<H256, Vec<u8>, crate::cache::Bytes, crate::SeedableRandomState>;
-type Shard = RwLock<Map>;
+type Shard = Mutex<Map>;
 
 /// The store's trie nodes in memory, within one share of its cache budget: held blocks' journals
 /// take the share first. The hash-addressed node cache uses the remainder through independent
@@ -64,7 +64,7 @@ impl SharedCache {
         let nodes = match capacity.checked_sub(structs) {
             Some(capacity) => (0..shards)
                 .map(|index| {
-                    RwLock::new(LruMap::with_hasher(
+                    Mutex::new(LruMap::with_hasher(
                         crate::cache::Bytes::new(
                             capacity / shards + u64::from(index < capacity % shards),
                         ),
@@ -94,7 +94,7 @@ impl SharedCache {
     /// The bytes journals in memory may take: the share less the shards' own
     /// structs.
     pub(crate) fn capacity(&self) -> u64 {
-        self.nodes.iter().map(|shard| shard.read().limiter().capacity()).sum()
+        self.nodes.iter().map(|shard| shard.lock().limiter().capacity()).sum()
     }
 
     /// The bytes of the held blocks' journals in memory.
@@ -112,7 +112,7 @@ impl SharedCache {
     /// Every shard yields its part of the journals' bytes at once.
     pub(crate) fn yield_to_journals(&self) {
         for shard in &self.nodes {
-            self.fit(&mut shard.write());
+            self.fit(&mut shard.lock());
         }
     }
 
@@ -145,15 +145,12 @@ impl SharedCache {
     }
 
     pub(crate) fn get(&self, hash: &H256) -> Option<Vec<u8>> {
-        let shard = self.shard(hash)?;
-        // reason: a miss needs only the shared guard; a hit refreshes its recency.
-        let _ = shard.read().peek(hash)?;
-        shard.write().get(hash).cloned()
+        self.shard(hash)?.lock().get(hash).cloned()
     }
 
     /// The node bytes the shards' eviction counts, as `cache::Bytes` estimates them.
     pub(crate) fn payload(&self) -> u64 {
-        self.nodes.iter().map(|shard| shard.read().limiter().payload()).sum()
+        self.nodes.iter().map(|shard| shard.lock().limiter().payload()).sum()
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -169,7 +166,7 @@ impl SharedCache {
 
     pub(crate) fn insert(&self, hash: &H256, value: Vec<u8>) {
         if let Some(shard) = self.shard(hash) {
-            let mut shard = shard.write();
+            let mut shard = shard.lock();
             self.fit(&mut shard);
             if !shard.insert(*hash, value) {
                 // schnellru can refuse its first table allocation without calling on_removed.

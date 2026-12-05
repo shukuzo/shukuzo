@@ -468,35 +468,7 @@ fn close_drains_every_eligible_segment_before_marking_the_head() {
 }
 
 #[test]
-fn closing_refuses_a_linked_spilled_journal() {
-    let key = key(0);
-    let mut history = super::History::new(32, Vec::new());
-    history.store.core.held.limit(0);
-    for number in 32..64_u32 {
-        let _ = history
-            .commit(vec![(key.clone(), Some(vec![u8::try_from(number).unwrap(); 64]))], Vec::new());
-    }
-    let scratch = history.store.core.directory.join("pending");
-    let named = std::fs::read_dir(scratch).unwrap().next().unwrap().unwrap().path();
-    let outside = shukuzo_test_utils::directory::scratch();
-    let (target, bytes) = crate::store::tests::link_outside(&named, outside.path());
-    let refused = crate::store::backend::tests::settle(&history.store);
-    let Err(crate::StoreError::ProgressClosed(failure)) = refused else {
-        panic!("{refused:?}");
-    };
-    assert!(
-        matches!(failure.as_ref(), crate::StoreError::MistypedEntry { name } if std::path::Path::new(name) == named),
-        "{failure:?}"
-    );
-    crate::store::tests::restore_link(&named, &target, &bytes);
-    let history = history.reopened();
-    crate::store::backend::tests::settle(&history.store).unwrap();
-    history.verify(core::slice::from_ref(&key), &[]);
-}
-
-#[test]
-fn changed_spilled_journal_records_no_drain_and_reopens_held() {
-    use std::os::unix::fs::FileExt as _;
+fn spilled_journals_reopen_held_and_drain() {
     let key = key(0);
     let mut history = super::History::new(32, Vec::new());
     history.store.core.held.limit(0);
@@ -507,38 +479,9 @@ fn changed_spilled_journal_records_no_drain_and_reopens_held() {
     let crate::store::LiveGeneration { ordinal: _, blocks: _, generation } =
         history.store.overlay.read().frozen().unwrap();
     let handles = generation.handles();
-    let scratch = handles[0].scratch().unwrap();
-    let length = scratch.metadata().unwrap().len();
-    assert!(length > u64::try_from(crate::changes::NODE_HEADER).unwrap());
+    assert!(handles.iter().all(crate::state::BlockOverlay::spilled));
     let before = history.store.core.published.load_full();
-    for at in [0, length / 2, length - 1] {
-        let mut byte = [0];
-        scratch.read_exact_at(&mut byte, at).unwrap();
-        scratch.write_all_at(&[byte[0] ^ 0x5A], at).unwrap();
-        {
-            let closing = history.store.closing.lock();
-            let error = history.store.drain(&closing, None).unwrap_err();
-            assert_eq!(error.kind(), crate::ErrorKind::Backend);
-            assert!(matches!(error, crate::StoreError::MalformedJournal), "{error:?}");
-        }
-        assert!(Arc::ptr_eq(&before, &history.store.core.published.load_full()));
-        scratch.write_all_at(&byte, at).unwrap();
-    }
-    let mut last = [0];
-    scratch.read_exact_at(&mut last, length - 1).unwrap();
-    for changed in [length - 1, length + 1] {
-        scratch.set_len(changed).unwrap();
-        let closing = history.store.closing.lock();
-        let error = history.store.drain(&closing, None).unwrap_err();
-        assert_eq!(error.kind(), crate::ErrorKind::Backend);
-        assert!(matches!(error, crate::StoreError::MalformedJournal), "{error:?}");
-        assert!(Arc::ptr_eq(&before, &history.store.core.published.load_full()));
-        scratch.set_len(length).unwrap();
-        scratch.write_all_at(&last, length - 1).unwrap();
-    }
-    scratch.write_all_at(&[last[0] ^ 0x5A], length - 1).unwrap();
     assert_eq!(before.published.drained(), 31);
-    drop(scratch);
     drop(handles);
     drop(generation);
     drop(before);

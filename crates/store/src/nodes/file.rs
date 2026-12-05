@@ -10,7 +10,7 @@ use core::mem;
 use core::num::NonZeroI64;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -603,36 +603,36 @@ pub(crate) fn generation(name: &str) -> Option<u32> {
     }
 }
 
-struct JournalMergeEntry<R> {
-    cursor: crate::changes::journal::JournalCursor<R>,
+struct JournalMergeEntry<'journal> {
+    cursor: crate::changes::journal::JournalCursor<'journal>,
     ordinal: usize,
 }
 
-impl<R: Read + Seek> JournalMergeEntry<R> {
+impl JournalMergeEntry<'_> {
     fn key(&self) -> &[u8] {
         self.cursor.current().expect("a queued journal has a current record").key()
     }
 }
 
-impl<R: Read + Seek> PartialEq for JournalMergeEntry<R> {
+impl PartialEq for JournalMergeEntry<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.key() == other.key() && self.ordinal == other.ordinal
     }
 }
-impl<R: Read + Seek> Eq for JournalMergeEntry<R> {}
-impl<R: Read + Seek> PartialOrd for JournalMergeEntry<R> {
+impl Eq for JournalMergeEntry<'_> {}
+impl PartialOrd for JournalMergeEntry<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-impl<R: Read + Seek> Ord for JournalMergeEntry<R> {
+impl Ord for JournalMergeEntry<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         other.key().cmp(self.key()).then_with(|| other.ordinal.cmp(&self.ordinal))
     }
 }
 
-fn merged<R: Read + Seek>(
-    journals: impl IntoIterator<Item = Result<crate::changes::journal::JournalCursor<R>, StoreError>>,
+fn merged<'journal>(
+    journals: impl IntoIterator<Item = Result<crate::changes::journal::JournalCursor<'journal>, StoreError>>,
     mut emit: impl FnMut(&[u8], i32, i32, Option<&[u8]>) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let mut heap = BinaryHeap::new();
@@ -776,8 +776,8 @@ impl<W: Write> NodeWriter<W> {
 }
 
 /// Streams the net journal and its trailer to `output`, retaining one preceding key.
-fn encode<R: Read + Seek, W: Write>(
-    journals: impl IntoIterator<Item = Result<crate::changes::journal::JournalCursor<R>, StoreError>>,
+fn encode<'journal, W: Write>(
+    journals: impl IntoIterator<Item = Result<crate::changes::journal::JournalCursor<'journal>, StoreError>>,
     output: W,
 ) -> Result<(W, u32), StoreError> {
     let mut writer = NodeWriter { output, at: 0, crc: 0, records: 0, previous: Vec::new() };
@@ -788,12 +788,12 @@ fn encode<R: Read + Seek, W: Write>(
 /// Writes the generation's ordered journal records through one fixed buffer under a temporary
 /// name, synchronizes the file and names it. The caller synchronizes the node directory before
 /// recording it. A temporary name a crash keeps is deleted by the next open.
-pub(crate) fn write<R: Read + Seek>(
+pub(crate) fn write<'journal>(
     directory: &Path,
     readers: &Arc<Descriptors>,
     writes: &crate::metrics::Writes,
     first: u32,
-    journals: impl IntoIterator<Item = Result<crate::changes::journal::JournalCursor<R>, StoreError>>,
+    journals: impl IntoIterator<Item = Result<crate::changes::journal::JournalCursor<'journal>, StoreError>>,
 ) -> Result<Arc<File>, StoreError> {
     let (output, temporary) = tempfile::Builder::new()
         .prefix(TEMPORARY)

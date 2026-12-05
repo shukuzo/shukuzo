@@ -319,8 +319,6 @@ pub enum StoreError {
     },
     /// A zstd frame header is refused.
     MalformedFrame,
-    /// A held-node journal spilled to a scratch file holds bytes other than the store wrote.
-    MalformedJournal,
     /// A page or a row of a kept file does not decode.
     MalformedPage,
     /// A database record does not decode or contradicts itself.
@@ -659,7 +657,6 @@ impl StoreError {
             | Self::Inspect(_)
             | Self::Lock(_)
             | Self::MalformedFile { file: _ }
-            | Self::MalformedJournal
             | Self::MalformedRecord
             | Self::MalformedScratch
             | Self::MissingFile { file: _ }
@@ -976,7 +973,6 @@ impl StoreError {
             | Self::Lock(_)
             | Self::MalformedBody
             | Self::MalformedFrame
-            | Self::MalformedJournal
             | Self::MalformedPage
             | Self::MalformedRecord
             | Self::MalformedScratch
@@ -1227,7 +1223,6 @@ impl fmt::Display for StoreError {
                 )
             }
             Self::MalformedFrame => f.write_str("zstd frame header is refused"),
-            Self::MalformedJournal => f.write_str("spilled journal of held trie nodes is damaged"),
             Self::MalformedPage => f.write_str("kept page or row does not decode"),
             Self::MalformedRecord => f.write_str("database record does not decode"),
             Self::MalformedScratch => f.write_str(
@@ -1541,7 +1536,6 @@ impl error::Error for StoreError {
             | Self::MalformedBody
             | Self::MalformedFile { file: _ }
             | Self::MalformedFrame
-            | Self::MalformedJournal
             | Self::MalformedPage
             | Self::MalformedRecord
             | Self::MalformedScratch

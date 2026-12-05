@@ -3,7 +3,6 @@ pub(crate) mod diff;
 pub(crate) mod flat;
 pub(crate) mod held;
 pub(crate) mod index;
-pub(crate) mod journal;
 pub(crate) mod kept;
 pub(crate) mod versions;
 
@@ -32,18 +31,16 @@ use trie_db::DBValue;
 
 use crate::chain::Chain;
 use crate::changes::Changes;
+use crate::changes::journal::{Input, JournalCursor};
 use crate::code::Selection;
 use crate::nodes::SharedCache;
 use crate::nodes::delta::Delta;
 use crate::nodes::stored::StoredRow;
 use crate::state::diff::TransitionKeys;
 use crate::state::held::{Branch, HeldBlocks};
-use crate::store::{Core, Reconstructed, inverted, named, open_leaf};
+use crate::store::{Core, Reconstructed, inverted};
 use crate::unfinalized::{Materialized, MerkleDelta};
 use crate::{StoreError, block, code, runtime};
-
-/// The length of the digest of a spilled journal's reference section.
-const DIGEST_LENGTH: usize = 32;
 
 /// The redb tuple codec and type stamp of stored Merkle bytes.
 #[derive(Debug)]
@@ -129,92 +126,50 @@ pub(crate) enum BlockJournal {
     File(Box<JournalFile>),
 }
 
-/// A journal written to a scratch file under `pending` and closed after the write. The journal
-/// owns the file's name, which goes with the journal's last owner, so no read outlives it, and a
-/// read opens the file for that read alone: held blocks keep no descriptor, however many spill,
-/// and the page cache keeps the bytes a reopen reads. It is no trust input: its length, a hash of
-/// each node record and a digest of the reference section are kept here, a full read checks each
-/// record as it reads it, a node read checks the node's hash against its key, and open derives
-/// every journal again.
+/// A journal written to an unnamed scratch file under `pending`, which the journal keeps open
+/// and the system frees with its last owner. Only the process that wrote the file reads it, so a
+/// read trusts its bytes as it trusts the journal it wrote them from; open derives every journal
+/// again. Held blocks bound the spilled journals, so they bound the descriptors.
 pub(crate) struct JournalFile {
-    path: tempfile::TempPath,
+    file: std::fs::File,
     length: u64,
-    /// Where the reference records start, and their digest, which a full read checks before its
-    /// first record.
+    /// Where the reference records start.
     reference: u64,
-    digest: [u8; DIGEST_LENGTH],
-    recorded: crate::changes::journal::Recorded,
     nodes: u32,
     references: u32,
-    /// Each node record's offset and key hash, which un-indexing and merged maps read instead of
-    /// the file.
+    /// Each node record's offset and key hash, which un-indexing reads instead of the file.
     offsets: Box<[u32]>,
     hashes: Box<[u64]>,
 }
 
-#[expect(
-    clippy::multiple_inherent_impl,
-    reason = "the journal file's reads and writes are in `state/journal.rs`, apart from the type"
-)]
 impl JournalFile {
-    /// The bytes of the node record at `offset` when its key is `key`, checked against the
-    /// node hash the key ends with.
-    fn node(
-        &self,
-        offset: u32,
-        hash: u64,
-        key: &[u8],
-        held: &NonCanonicalOverlay,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    /// The node of the record at `offset` when its key is `key`, read with one read: records
+    /// lie in offset order, so the next record's offset ends this one.
+    fn node(&self, offset: u32, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         use std::os::unix::fs::FileExt as _;
-        // reason: entries name record offsets this journal's metadata lists.
-        let Ok(at) = self.offsets.binary_search(&offset) else {
-            return Err(StoreError::MalformedJournal);
-        };
-        if *self.hashes.get(at).expect("a journal lists a hash for each offset") != hash {
-            return Ok(None);
-        }
-        let mut header = [0; crate::changes::NODE_HEADER];
+        // reason: index entries name records of this journal, whose offsets it lists.
+        let at = self.offsets.binary_search(&offset).expect("an indexed offset starts a record");
+        let end = self.offsets.get(at + 1).map(|next| u64::from(*next)).unwrap_or(self.reference);
         let start = u64::from(offset);
-        if start + wide(header.len()) > self.length {
-            return Err(StoreError::MalformedJournal);
-        }
-        let Some(file) = open_leaf(&self.path, rustix::fs::OFlags::RDONLY)? else {
-            return Err(StoreError::MistypedEntry { name: named(&self.path) });
-        };
-        file.read_exact_at(&mut header, start).map_err(StoreError::Read)?;
-        let (key_length, node_length) = crate::changes::node_lengths(header);
-        let body = start + wide(header.len());
-        if body + wide(key_length) + wide(node_length) > self.length {
-            return Err(StoreError::MalformedJournal);
-        }
-        let mut record = vec![0; key_length + node_length];
-        file.read_exact_at(&mut record, body).map_err(StoreError::Read)?;
-        let Some((stored, node)) = record.split_at_checked(key_length) else {
-            return Err(StoreError::MalformedJournal);
-        };
-        if held.hash(stored) != hash {
-            return Err(StoreError::MalformedJournal);
-        }
-        if stored != key {
+        let mut record =
+            vec![0; usize::try_from(end - start).expect("a journal's records fit in memory")];
+        self.file.read_exact_at(&mut record, start).map_err(StoreError::Read)?;
+        let (key_length, _) = crate::changes::node_lengths(
+            *record.first_chunk().expect("a node record holds its header"),
+        );
+        let keyed = crate::changes::NODE_HEADER + key_length;
+        if record.get(crate::changes::NODE_HEADER..keyed) != Some(key) {
             return Ok(None);
         }
-        let Some(suffix) =
-            stored.len().checked_sub(H256::len_bytes()).and_then(|from| stored.get(from..))
-        else {
-            return Err(StoreError::MalformedJournal);
-        };
-        if <BlakeTwo256 as sp_runtime::traits::Hash>::hash(node).as_bytes() != suffix {
-            return Err(StoreError::MalformedJournal);
-        }
-        Ok(Some(Vec::from(node)))
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the key comparison above found keyed bytes in the record"
+        )]
+        let _ = record.drain(..keyed);
+        Ok(Some(record))
     }
 }
 
-#[expect(
-    clippy::multiple_inherent_impl,
-    reason = "the journal's reads and writes are in `state/journal.rs` and `pin.rs`, apart from the type"
-)]
 impl BlockJournal {
     /// Each node record's offset and key hash.
     fn entries(&self, held: &NonCanonicalOverlay) -> Vec<(u32, u64)> {
@@ -230,19 +185,33 @@ impl BlockJournal {
     }
 
     /// The bytes of the node record at `offset` when its key is `key`.
-    fn node(
-        &self,
-        offset: u32,
-        hash: u64,
-        key: &[u8],
-        held: &NonCanonicalOverlay,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    fn node(&self, offset: u32, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         match self {
             Self::Memory(journal) => {
                 let node = journal.node_at(offset);
                 Ok(if node.key() == key { Some(Vec::from(node.node())) } else { None })
             }
-            Self::File(spilled) => spilled.node(offset, hash, key, held),
+            Self::File(spilled) => spilled.node(offset, key),
+        }
+    }
+
+    /// One captured journal's ordered streams.
+    pub(crate) fn cursor(&self) -> Result<JournalCursor<'_>, StoreError> {
+        match self {
+            Self::Memory(journal) => JournalCursor::new(
+                Input::Memory(journal.bytes()),
+                journal.node_count(),
+                journal.reference_count(),
+                wide(journal.reference_offset()),
+                wide(journal.bytes().len()),
+            ),
+            Self::File(spilled) => JournalCursor::new(
+                Input::File(&spilled.file),
+                spilled.nodes,
+                spilled.references,
+                spilled.reference,
+                spilled.length,
+            ),
         }
     }
 }
@@ -417,7 +386,7 @@ impl NonCanonicalOverlay {
                 (journal.load_full(), entry.offset)
             };
             reach(self, OverlayEvent::Read);
-            if let Some(node) = kept.node(offset, hash, key, self)? {
+            if let Some(node) = kept.node(offset, key)? {
                 return Ok(Some(node));
             }
             skipped += 1;
@@ -487,35 +456,22 @@ impl NonCanonicalOverlay {
         }
     }
 
-    /// `journal` in a scratch file, closed once written, with what reads of it check. A failed
-    /// write removes the file with its name.
+    /// `journal` in an unnamed scratch file.
     fn written(&self, journal: &crate::changes::Journal) -> Result<Box<JournalFile>, StoreError> {
         use std::io::Write as _;
         // reason: open removes `pending` before it derives any journal, so a spill creates it as
         // file writers do.
         std::fs::create_dir_all(&self.scratch).map_err(StoreError::Create)?;
-        let (mut file, path) = tempfile::NamedTempFile::new_in(&self.scratch)
-            .map_err(StoreError::Create)?
-            .into_parts();
+        let mut file = tempfile::tempfile_in(&self.scratch).map_err(StoreError::Create)?;
         file.write_all(journal.bytes()).map_err(StoreError::Write)?;
-        drop(file);
-        let reference = journal.reference_offset();
         let (offsets, hashes) = journal
             .nodes()
             .map(|node| (node.offset(), self.hash(node.key())))
             .unzip::<_, _, Vec<_>, Vec<_>>();
         Ok(Box::new(JournalFile {
-            path,
-            length: u64::try_from(journal.bytes().len())
-                .expect("a journal's length fits in 64 bits"),
-            reference: u64::try_from(reference).expect("a journal's offsets fit in 64 bits"),
-            digest: sp_core::hashing::blake2_256(
-                journal
-                    .bytes()
-                    .get(reference..)
-                    .expect("the reference section lies in the journal"),
-            ),
-            recorded: crate::changes::journal::Recorded::new(*self.cache.hasher(), journal),
+            file,
+            length: wide(journal.bytes().len()),
+            reference: wide(journal.reference_offset()),
             nodes: journal.node_count(),
             references: journal.reference_count(),
             offsets: offsets.into_boxed_slice(),

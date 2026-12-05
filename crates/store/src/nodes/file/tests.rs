@@ -1,7 +1,7 @@
 use core::cell::{Cell, RefCell};
 use shukuzo_core::merkle::StorageBytes;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek, Write as _};
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -943,7 +943,7 @@ fn journal_merge_workspace_is_bounded() {
             let journals = (0..32).map(|_| journal.clone()).collect::<Vec<_>>();
             let (before, before_peak) = crate::tests::allocated(|| collected(journals.iter()).unwrap());
             let sources = journals.into_iter().enumerate().map(|(index, journal)| {
-                crate::state::journal::tests::source(&store.core().held, journal, mode == 1 || (mode == 2 && index % 2 == 0)).unwrap()
+                crate::state::tests::source(&store.core().held, journal, mode == 1 || (mode == 2 && index % 2 == 0)).unwrap()
             }).collect::<Vec<_>>();
             let reading = crate::tests::journals::Reading::new();
             let (after, peak) = crate::tests::allocated(|| {
@@ -996,7 +996,7 @@ fn journal_merge_preserves_counts_selection_and_overflow() {
             .into_iter()
             .enumerate()
             .map(|(index, journal)| {
-                crate::state::journal::tests::source(
+                crate::state::tests::source(
                     &store.core().held,
                     journal,
                     mode == 1 || (mode == 2 && index == 0),
@@ -1045,8 +1045,8 @@ fn signed(bytes: &mut Vec<u8>, value: i32) {
     number(bytes, ((value << 1) ^ (value >> 31)) as u32);
 }
 
-fn buffered<R: Read + Seek>(
-    journals: impl IntoIterator<Item = Result<crate::changes::journal::JournalCursor<R>, StoreError>>,
+fn buffered<'journal>(
+    journals: impl IntoIterator<Item = Result<crate::changes::journal::JournalCursor<'journal>, StoreError>>,
 ) -> Result<Vec<u8>, StoreError> {
     let mut bytes = Vec::new();
     let mut records = 0u32;
@@ -1138,7 +1138,7 @@ fn surviving_node_output_workspace_is_bounded() {
                 }).collect::<Vec<_>>();
                 let expected = collected(journals.iter()).unwrap();
                 let sources = journals.into_iter().enumerate().map(|(block, journal)| {
-                    crate::state::journal::tests::source(&store.core().held, journal, mode == 1 || (mode == 2 && block % 2 == 0)).unwrap()
+                    crate::state::tests::source(&store.core().held, journal, mode == 1 || (mode == 2 && block % 2 == 0)).unwrap()
                 }).collect::<Vec<_>>();
                 let first = next;
                 next += 2;

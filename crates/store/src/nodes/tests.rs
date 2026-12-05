@@ -2,7 +2,7 @@ pub(crate) fn snapshot(cache: &SharedCache) -> (MemoryDB<BlakeTwo256>, u64) {
     let mut nodes = MemoryDB::default();
     let mut charge = 0;
     for shard in &cache.nodes {
-        let shard = shard.read();
+        let shard = shard.lock();
         for (hash, value) in shard.iter() {
             nodes.emplace(*hash, EMPTY_PREFIX, value.clone());
         }
@@ -13,7 +13,7 @@ pub(crate) fn snapshot(cache: &SharedCache) -> (MemoryDB<BlakeTwo256>, u64) {
 
 pub(crate) fn clear(cache: &SharedCache) {
     for shard in &cache.nodes {
-        shard.write().clear();
+        shard.lock().clear();
     }
 }
 
@@ -23,7 +23,7 @@ pub(crate) fn allocated(cache: &SharedCache) -> u64 {
             .nodes
             .iter()
             .map(|shard| {
-                let shard = shard.read();
+                let shard = shard.lock();
                 shard.memory_usage() as u64 + shard.limiter().payload()
             })
             .sum::<u64>()
@@ -100,7 +100,7 @@ fn refused_first_node_growth_releases_charge_for_later_insert() {
     let capacity = 3 * probe.memory_usage() as u64 + 8;
     let cache = SharedCache {
         hasher: crate::SeedableRandomState::fixed(),
-        nodes: vec![parking_lot::RwLock::new(schnellru::LruMap::with_hasher(
+        nodes: vec![parking_lot::Mutex::new(schnellru::LruMap::with_hasher(
             crate::cache::Bytes::new(capacity),
             crate::SeedableRandomState::fixed(),
         ))],
@@ -111,7 +111,7 @@ fn refused_first_node_growth_releases_charge_for_later_insert() {
         let _ = nodes.insert(EMPTY_PREFIX, &vec![7; capacity as usize]);
         cache.consolidate(nodes);
         assert_eq!(snapshot(&cache).1, 0);
-        assert_eq!(cache.nodes[0].read().memory_usage(), 0);
+        assert_eq!(cache.nodes[0].lock().memory_usage(), 0);
     }
     let mut nodes = MemoryDB::with_hasher(crate::SeedableRandomState::fixed());
     let hash = nodes.insert(EMPTY_PREFIX, b"tiny");
@@ -124,7 +124,7 @@ fn refused_first_node_growth_releases_charge_for_later_insert() {
 fn cache_read_refreshes_eviction_recency() {
     use crate::SeedableRandomState;
     use crate::cache::Bytes;
-    use parking_lot::RwLock;
+    use parking_lot::Mutex;
     use schnellru::LruMap;
 
     let mut probe = LruMap::<sp_core::H256, Vec<u8>, Bytes, SeedableRandomState>::with_hasher(
@@ -135,7 +135,7 @@ fn cache_read_refreshes_eviction_recency() {
     let table = probe.memory_usage();
     let cache = SharedCache {
         hasher: SeedableRandomState::fixed(),
-        nodes: vec![RwLock::new(LruMap::with_hasher(
+        nodes: vec![Mutex::new(LruMap::with_hasher(
             Bytes::new(3 * table as u64 + 8),
             SeedableRandomState::fixed(),
         ))],
@@ -166,7 +166,7 @@ fn cache_evicts_least_recent_bytes() {
     let table = probe.memory_usage();
     let cache = SharedCache {
         hasher: crate::SeedableRandomState::fixed(),
-        nodes: vec![parking_lot::RwLock::new(schnellru::LruMap::with_hasher(
+        nodes: vec![parking_lot::Mutex::new(schnellru::LruMap::with_hasher(
             crate::cache::Bytes::new(3 * table as u64 + 8),
             crate::SeedableRandomState::fixed(),
         ))],

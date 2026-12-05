@@ -1,7 +1,7 @@
-use super::{NODE_HEADER, REFERENCE_HEADER, widen, word};
+use super::{NODE_HEADER, REFERENCE_HEADER, word};
 use crate::StoreError;
-use std::io::{Read, Seek, SeekFrom};
-use std::sync::Arc;
+use std::fs::File;
+use std::os::unix::fs::FileExt as _;
 
 cfg_select! {
     test => {
@@ -63,100 +63,94 @@ impl JournalRecord {
     }
 }
 
-/// What each node record of a spilled journal hashed to when it spilled, under the hasher it
-/// hashed with. A cursor over the journal's file refuses a record that hashes otherwise as it
-/// reads it, so no record reaches a writer unchecked and the file is read once.
-#[derive(Clone)]
-pub(crate) struct Recorded {
-    hasher: crate::SeedableRandomState,
-    records: Arc<[u64]>,
+/// The bytes a journal cursor reads: a journal in memory, or the scratch file a journal spilled to.
+#[derive(Clone, Copy)]
+pub(crate) enum Input<'journal> {
+    Memory(&'journal [u8]),
+    File(&'journal File),
 }
 
-impl Recorded {
-    /// The hashes of `journal`'s node records under `hasher`.
-    pub(crate) fn new(hasher: crate::SeedableRandomState, journal: &super::Journal) -> Self {
-        let mut records = Vec::with_capacity(widen(journal.node_count()));
-        for node in journal.nodes() {
-            let at = widen(node.offset());
-            // reason: a node yielded by the journal starts a record the buffer holds whole.
-            let header =
-                journal.bytes().get(at..at + NODE_HEADER).expect("a node record holds its header");
-            records.push(hashed(hasher, header, node.key(), node.node()));
-        }
-        Self { hasher, records: Arc::<[u64]>::from(records) }
-    }
-
-    /// Refuses node record `index` unless its `header`, `key` and `node` hash as they did when the
-    /// journal spilled.
-    pub(crate) fn check(
-        &self,
-        index: u32,
-        header: &[u8],
-        key: &[u8],
-        node: &[u8],
-    ) -> Result<(), StoreError> {
-        match self.records.get(widen(index)) {
-            Some(recorded) if *recorded == hashed(self.hasher, header, key, node) => Ok(()),
-            Some(_) | None => Err(StoreError::MalformedJournal),
-        }
-    }
-}
-
-/// The hash of a node record's `header`, `key` and `node` under `hasher`.
-fn hashed(hasher: crate::SeedableRandomState, header: &[u8], key: &[u8], node: &[u8]) -> u64 {
-    use core::hash::{BuildHasher as _, Hasher as _};
-    let mut state = hasher.build_hasher();
-    state.write(header);
-    state.write(key);
-    state.write(node);
-    state.finish()
-}
-
-/// The error of a record outside its section: a spilled journal's damage when it is checked
-/// against `recorded` hashes, else a malformed record.
-fn malformed(recorded: Option<&Recorded>) -> StoreError {
-    if recorded.is_some() { StoreError::MalformedJournal } else { StoreError::MalformedRecord }
-}
+/// The bytes one read of a spilled journal's file brings into a run's window, so a run reads its
+/// records with a read per window rather than two per record, in a fixed workspace.
+const WINDOW: usize = 1 << 12;
 
 struct Run {
     at: u64,
     end: u64,
     left: u32,
-    /// The records read so far.
-    index: u32,
     nodes: bool,
     current: Option<JournalRecord>,
+    /// The section's bytes a spilled journal's run read last, from `window_at`.
+    window: Vec<u8>,
+    window_at: u64,
 }
 
 impl Run {
-    /// Reads the run's next record. A spilled journal's `recorded` hashes check each node record,
-    /// and a record outside its section is the journal's damage.
-    fn advance(
-        &mut self,
-        input: &mut (impl Read + Seek),
-        recorded: Option<&Recorded>,
-    ) -> Result<(), StoreError> {
+    /// Fills `into` with the bytes at `at`, which lie in the run's section.
+    fn read(&mut self, input: Input<'_>, into: &mut [u8], at: u64) -> Result<(), StoreError> {
+        let wide = |length: usize| u64::try_from(length).expect("a length fits in 64 bits");
+        let narrow = |length: u64| usize::try_from(length).expect("a journal length fits in usize");
+        match input {
+            Input::Memory(bytes) => {
+                let Some(read) = bytes.get(narrow(at)..narrow(at + wide(into.len()))) else {
+                    return Err(StoreError::MalformedRecord);
+                };
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "read was cut to into.len() bytes by the get above"
+                )]
+                into.copy_from_slice(read);
+            }
+            Input::File(file) => {
+                let held = at >= self.window_at
+                    && at + wide(into.len()) <= self.window_at + wide(self.window.len());
+                if !held {
+                    if into.len() >= WINDOW {
+                        return file.read_exact_at(into, at).map_err(StoreError::Read);
+                    }
+                    self.window.clear();
+                    self.window.reserve_exact(WINDOW);
+                    self.window.resize(WINDOW.min(narrow(self.end - at)), 0);
+                    file.read_exact_at(&mut self.window, at).map_err(StoreError::Read)?;
+                    self.window_at = at;
+                }
+                let from = narrow(at - self.window_at);
+                let read =
+                    self.window.get(from..from + into.len()).expect("the window holds the read");
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "read was cut to into.len() bytes by the get above"
+                )]
+                into.copy_from_slice(read);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the run's next record; a record outside its section is malformed.
+    fn advance(&mut self, input: Input<'_>) -> Result<(), StoreError> {
         let mut bytes = match self.current.take() {
             Some(record) => record.bytes,
             None => Vec::new(),
         };
         if self.left == 0 {
             if self.at != self.end {
-                return Err(malformed(recorded));
+                return Err(StoreError::MalformedRecord);
             }
             return Ok(());
         }
         let length = if self.nodes { NODE_HEADER } else { REFERENCE_HEADER };
         let wide = u64::try_from(length).expect("header length fits u64");
-        let Some(body) = self.at.checked_add(wide) else { return Err(malformed(recorded)) };
+        let Some(body) = self.at.checked_add(wide) else { return Err(StoreError::MalformedRecord) };
         if body > self.end {
-            return Err(malformed(recorded));
+            return Err(StoreError::MalformedRecord);
         }
-        let _ = input.seek(SeekFrom::Start(self.at)).map_err(StoreError::Read)?;
         let mut header = [0; NODE_HEADER];
-        input
-            .read_exact(header.get_mut(..length).expect("header length is within the buffer"))
-            .map_err(StoreError::Read)?;
+        self.read(
+            input,
+            header.get_mut(..length).expect("header length is within the buffer"),
+            self.at,
+        )?;
         let key = u32::from_le_bytes(word(&header, 0));
         let (node, count_at) =
             if self.nodes { (u32::from_le_bytes(word(&header, 4)), 8) } else { (0, 4) };
@@ -165,29 +159,15 @@ impl Run {
             .and_then(|end| end.checked_add(u64::from(node)))
             .filter(|end| *end <= self.end)
         else {
-            return Err(malformed(recorded));
+            return Err(StoreError::MalformedRecord);
         };
         let (Ok(key), Ok(node)) = (usize::try_from(key), usize::try_from(node)) else {
-            return Err(malformed(recorded));
+            return Err(StoreError::MalformedRecord);
         };
         bytes.resize(key + node, 0);
-        input.read_exact(&mut bytes).map_err(StoreError::Read)?;
-        if self.nodes
-            && let Some(recorded) = recorded
-        {
-            let Some((stored, value)) = bytes.split_at_checked(key) else {
-                return Err(malformed(Some(recorded)));
-            };
-            recorded.check(
-                self.index,
-                header.get(..length).expect("header length is within the buffer"),
-                stored,
-                value,
-            )?;
-        }
+        self.read(input, &mut bytes, body)?;
         self.at = end;
         self.left -= 1;
-        self.index += 1;
         self.current = Some(JournalRecord {
             _record: record_watched(bytes.len()),
             bytes,
@@ -200,55 +180,49 @@ impl Run {
     }
 }
 
-/// One checked journal's separately ordered node and reference records, with one record from
-/// each stream retained. `input` owns or borrows the captured journal for the cursor's lifetime.
-pub(crate) struct JournalCursor<R> {
-    input: R,
+/// One journal's separately ordered node and reference records, with one record from each stream
+/// retained. `input` borrows the captured journal for the cursor's lifetime.
+pub(crate) struct JournalCursor<'journal> {
+    input: Input<'journal>,
     nodes: Run,
     references: Run,
-    recorded: Option<Recorded>,
     _cursor: Watched,
 }
 
-impl<R: Read + Seek> JournalCursor<R> {
+impl<'journal> JournalCursor<'journal> {
     /// Reads the canonical journal sections supplied by their owner. Checks each record's
     /// declared extent before allocating it and refuses section lengths or counts that differ.
     pub(crate) fn new(
-        input: R,
+        input: Input<'journal>,
         nodes: u32,
         references: u32,
         reference: u64,
         length: u64,
-    ) -> Result<Self, StoreError> {
-        Self::checked(input, nodes, references, reference, length, None)
-    }
-
-    /// Reads a journal's sections as `new` does, checking each node record against `recorded`
-    /// when the journal spilled.
-    pub(crate) fn checked(
-        mut input: R,
-        nodes: u32,
-        references: u32,
-        reference: u64,
-        length: u64,
-        recorded: Option<Recorded>,
     ) -> Result<Self, StoreError> {
         if reference > length || length > u64::from(u32::MAX) {
-            return Err(malformed(recorded.as_ref()));
+            return Err(StoreError::MalformedRecord);
         }
-        let mut nodes =
-            Run { at: 0, end: reference, left: nodes, index: 0, nodes: true, current: None };
+        let mut nodes = Run {
+            at: 0,
+            end: reference,
+            left: nodes,
+            nodes: true,
+            current: None,
+            window: Vec::new(),
+            window_at: 0,
+        };
         let mut references = Run {
             at: reference,
             end: length,
             left: references,
-            index: 0,
             nodes: false,
             current: None,
+            window: Vec::new(),
+            window_at: 0,
         };
-        nodes.advance(&mut input, recorded.as_ref())?;
-        references.advance(&mut input, recorded.as_ref())?;
-        Ok(Self { input, nodes, references, recorded, _cursor: cursor_watched() })
+        nodes.advance(input)?;
+        references.advance(input)?;
+        Ok(Self { input, nodes, references, _cursor: cursor_watched() })
     }
 
     fn node_first(&self) -> bool {
@@ -269,9 +243,9 @@ impl<R: Read + Seek> JournalCursor<R> {
 
     pub(crate) fn advance(&mut self) -> Result<(), StoreError> {
         if self.node_first() {
-            self.nodes.advance(&mut self.input, self.recorded.as_ref())
+            self.nodes.advance(self.input)
         } else {
-            self.references.advance(&mut self.input, self.recorded.as_ref())
+            self.references.advance(self.input)
         }
     }
 }
@@ -296,7 +270,7 @@ mod tests {
         ] {
             let (result, peak) = crate::tests::allocated(|| {
                 JournalCursor::new(
-                    std::io::Cursor::new(bytes.as_slice()),
+                    super::Input::Memory(bytes.as_slice()),
                     nodes,
                     references,
                     boundary,

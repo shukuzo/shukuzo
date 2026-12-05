@@ -1398,9 +1398,9 @@ pub(crate) mod tests {
 
         pub(crate) fn cursor(
             &self,
-        ) -> Result<journal::JournalCursor<std::io::Cursor<&[u8]>>, StoreError> {
+        ) -> Result<journal::JournalCursor<'_>, StoreError> {
             journal::JournalCursor::new(
-                std::io::Cursor::new(self.bytes()),
+                journal::Input::Memory(self.bytes()),
                 self.nodes,
                 self.references,
                 u64::try_from(self.reference_offset())

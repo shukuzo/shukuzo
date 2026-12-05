@@ -87,31 +87,25 @@ impl core::ops::Deref for Loaded {
 }
 
 impl JournalFile {
-    /// The whole journal, read once and checked as a full read checks it: the file's length,
-    /// each node record against its recorded hash and the reference section against its digest.
+    /// The whole journal, read once.
     fn journal(&self) -> Result<crate::changes::Journal, StoreError> {
-        let file = std::fs::File::open(&self.path).map_err(StoreError::Open)?;
-        if file.metadata().map_err(StoreError::Inspect)?.len() != self.length {
-            return Err(StoreError::MalformedJournal);
-        }
-        let Ok(length) = usize::try_from(self.length) else {
-            return Err(StoreError::MalformedJournal);
-        };
-        let mut bytes = vec![0; length];
-        file.read_exact_at(&mut bytes, 0).map_err(StoreError::Read)?;
-        let journal =
-            crate::changes::Journal::walked(bytes.into_boxed_slice(), self.nodes, self.references)?;
-        for (index, node) in (0_u32..).zip(journal.nodes()) {
-            let at = usize::try_from(node.offset()).unwrap();
-            let header = &journal.bytes()[at..at + crate::changes::NODE_HEADER];
-            self.recorded.check(index, header, node.key(), node.node())?;
-        }
-        let references = &journal.bytes()[journal.reference_offset()..];
-        if sp_core::hashing::blake2_256(references) != self.digest {
-            return Err(StoreError::MalformedJournal);
-        }
-        Ok(journal)
+        let mut bytes = vec![0; usize::try_from(self.length).unwrap()];
+        self.file.read_exact_at(&mut bytes, 0).map_err(StoreError::Read)?;
+        crate::changes::Journal::walked(bytes.into_boxed_slice(), self.nodes, self.references)
     }
+}
+
+/// Builds a source for the tests of `nodes::file`, in memory or spilled.
+pub(crate) fn source(
+    held: &NonCanonicalOverlay,
+    journal: crate::changes::Journal,
+    spilled: bool,
+) -> Result<Arc<BlockJournal>, StoreError> {
+    Ok(Arc::new(if spilled {
+        BlockJournal::File(held.written(&journal)?)
+    } else {
+        BlockJournal::Memory(journal)
+    }))
 }
 
 impl NonCanonicalOverlay {
@@ -135,7 +129,7 @@ impl NonCanonicalOverlay {
 }
 
 impl BlockOverlay {
-    /// The block's journal for one full read, its scratch file read and checked once.
+    /// The block's journal for one full read, its scratch file read once.
     pub(crate) fn journal(&self) -> Result<Loaded, StoreError> {
         let kept = self.0.journal.load_full();
         Ok(match &*kept {
@@ -169,16 +163,6 @@ impl BlockOverlay {
     )]
     pub(crate) fn stored(&self) -> std::sync::Weak<arc_swap::ArcSwap<BlockJournal>> {
         Arc::downgrade(&self.0.journal)
-    }
-
-    /// The scratch file of a spilled journal, which a test corrupts.
-    pub(crate) fn scratch(&self) -> Option<std::fs::File> {
-        match &**self.0.journal.load() {
-            BlockJournal::Memory(_) => None,
-            BlockJournal::File(spilled) => Some(
-                std::fs::OpenOptions::new().read(true).write(true).open(&spilled.path).unwrap(),
-            ),
-        }
     }
 
     /// Whether both are one block's one handle.
