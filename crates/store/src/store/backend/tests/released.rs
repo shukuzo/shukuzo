@@ -829,6 +829,7 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
         check_typed_lookup(&history, &store, &index, &declared, &posting, &blocks, &budget);
     };
     verify();
+    check_pruned_tail_lookups(&store, &head, &index);
     let retained = budget.limit() - budget.remaining_shared();
     assert!(retained > 0);
     Backend::remove_leaf_block(&*store, fork.hash()).unwrap();
@@ -842,6 +843,37 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
     assert_eq!(writer, (0, 0, 0));
     assert_eq!(after_drop, [false; 4]);
     assert_eq!(after_drain, [true, false, false, false]);
+}
+
+/// Lookups of the store pruned to block 31, whose tail runs through block 34, refuse below the
+/// floor, and wherever they refuse, as unavailable at a block the store names.
+fn check_pruned_tail_lookups(
+    store: &Arc<Store>,
+    head: &crate::finality::Finalized,
+    index: &shukuzo_core::merkle::Entry,
+) {
+    use crate::import::Occurrence::{Events, Keys, Signers};
+
+    assert_eq!(store.core().published.load().published.first_kept, 31);
+    let lookups = [
+        (Keys, 31..=34),
+        (Events, 31..=34),
+        (Signers, 31..=34),
+        (Keys, 32..=34),
+        (Keys, 30..=34),
+        (Events, 30..=34),
+    ];
+    assert_eq!(
+        crate::import::index::tests::lookup_outcomes(store, head, index, &lookups),
+        [
+            "Keys 31..=34: 2 rows",
+            "Events 31..=34: Unavailable MissingHistory { block: 31 }",
+            "Signers 31..=34: 0 rows",
+            "Keys 32..=34: 1 rows",
+            "Keys 30..=34: Unavailable MissingParentState { block: 30 }",
+            "Events 30..=34: Unavailable MissingCode { block: 29 }",
+        ]
+    );
 }
 
 /// A signed scratch chain with a runtime declaring the typed key index.

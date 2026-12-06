@@ -603,7 +603,7 @@ fn tail(
             Occurrence::Events | Occurrence::Signers => *blocks.end(),
         };
         let range = from..=through;
-        history.lookup_sources(store, entry, occurrence, &range, Some(budget))?;
+        let _ = history.lookup_typed(store, entry, occurrence, &range, Some(budget))?;
         let rows = changes(history, entry, occurrence, range.clone(), prefixes, budget, active)?;
         charge.reserve(&mut pieces, 1)?;
         pieces.push((range, rows));

@@ -504,3 +504,42 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
     drop((admit, held));
     assert_eq!(budget.remaining_shared(), remaining);
 }
+
+/// Over a store bootstrapped at block 4091 above the unvalidated blocks 0..=4090, lookups
+/// reaching below the bootstrap refuse as unavailable at a block the store names.
+#[test]
+fn lookups_over_unvalidated_blocks_refuse_as_unavailable() {
+    use crate::import::Occurrence::{Events, Keys, Signers};
+    use scale_info::TypeInfo as _;
+    use sp_core::crypto::AccountId32;
+
+    let code = crate::import::tests::kept::runtime(false);
+    let (_directory, store, _) =
+        crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
+    assert_eq!(store.core().published.load().published.unvalidated, Some(0..=4090));
+    let head = store.finalized(None).unwrap().unwrap();
+    let index = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
+    let lookups = [
+        (Keys, 4093..=4095),
+        (Events, 4093..=4095),
+        (Signers, 4093..=4095),
+        (Keys, 4092..=4095),
+        (Keys, 4091..=4095),
+        (Events, 4091..=4095),
+        (Keys, 4090..=4095),
+        (Events, 4090..=4095),
+    ];
+    assert_eq!(
+        crate::import::index::tests::lookup_outcomes(&store, &head, &index, &lookups),
+        [
+            "Keys 4093..=4095: 6 rows",
+            "Events 4093..=4095: Source InvalidIndexInput { block: 4093, input: Event(None), cause: MissingEventDeclaration }",
+            "Signers 4093..=4095: 2 rows",
+            "Keys 4092..=4095: Unavailable MissingParentState { block: 4092 }",
+            "Keys 4091..=4095: Unavailable MissingParentState { block: 4091 }",
+            "Events 4091..=4095: Unavailable MissingCode { block: 4090 }",
+            "Keys 4090..=4095: Unavailable MissingParentState { block: 4090 }",
+            "Events 4090..=4095: Unavailable MissingCode { block: 4089 }",
+        ]
+    );
+}

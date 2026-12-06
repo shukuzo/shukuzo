@@ -1100,15 +1100,17 @@ impl History {
         Ok(())
     }
 
-    /// Checks the raw sources from which a missing region can be derived.
-    pub(crate) fn lookup_sources(
+    /// Refuses a lookup of `blocks` the capture cannot type: one whose code it does not keep,
+    /// whose index it does not declare, or, for Keys, whose parent state it lacks. Returns the
+    /// index's declarations.
+    pub(crate) fn lookup_typed(
         &self,
         store: &Store,
         entry: &Entry,
         occurrence: Occurrence,
         blocks: &RangeInclusive<u32>,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<&close::changes::Ranges, StoreError> {
         let start = *blocks.start();
         if occurrence == Occurrence::Keys
             && start != 0
@@ -1116,15 +1118,14 @@ impl History {
         {
             return Err(StoreError::MissingParentState { block: start });
         }
-        let mut working = crate::import::charge(budget, CODE.len())?;
-        let code = Entry::Main(Entry::of(CODE).into_owned());
-        let selected = availability::entries([&code], &mut working)?;
-        let parent = start.saturating_sub(1);
-        availability::require(
-            &self.select(&selected, parent..=blocks.end().saturating_sub(1), &selected, budget)?,
-            &selected,
+        let _typed = crate::code::history::metadata(
+            store,
+            self.lookup_publication(start),
+            blocks.clone(),
+            budget,
         )?;
         let sources = self.indices.get(entry).ok_or(StoreError::UnknownIndex { block: start })?;
+        let parent = start.saturating_sub(1);
         if occurrence == Occurrence::Keys && start > 0 {
             let declared =
                 sources.iter().any(|(range, run)| range.contains(&parent) && run.is_some());
@@ -1133,10 +1134,29 @@ impl History {
             }
         }
         for (range, declarations) in sources {
+            if let Some(span) = within(range.clone(), blocks)
+                && declarations.is_none()
+            {
+                return Err(StoreError::UnknownIndex { block: *span.start() });
+            }
+        }
+        Ok(sources)
+    }
+
+    /// Checks the raw sources from which a closed region missing its file can be derived.
+    pub(crate) fn lookup_sources(
+        &self,
+        store: &Store,
+        entry: &Entry,
+        occurrence: Occurrence,
+        blocks: &RangeInclusive<u32>,
+        budget: Option<&Arc<shukuzo_core::memory::Budget>>,
+    ) -> Result<(), StoreError> {
+        let sources = self.lookup_typed(store, entry, occurrence, blocks, budget)?;
+        let mut working = crate::import::charge(budget, 0)?;
+        for (range, declarations) in sources {
             let Some(span) = within(range.clone(), blocks) else { continue };
-            let block = *span.start();
-            let declarations = declarations.as_ref().ok_or(StoreError::UnknownIndex { block })?;
-            for (source, (_, positions)) in declarations {
+            for (source, (_, positions)) in declarations.iter().flatten() {
                 let needs = match occurrence {
                     Occurrence::Keys => !positions.is_empty(),
                     Occurrence::Events => positions.is_empty(),
@@ -1160,7 +1180,7 @@ impl History {
             }
         }
         if occurrence == Occurrence::Signers {
-            let bodies = start.max(1)..=*blocks.end();
+            let bodies = (*blocks.start()).max(1)..=*blocks.end();
             if !bodies.is_empty() {
                 let requested = availability::entries([&Entry::Extrinsics], &mut working)?;
                 availability::require(

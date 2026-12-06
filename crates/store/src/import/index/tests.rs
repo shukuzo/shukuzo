@@ -239,6 +239,51 @@ impl Encode for KeysCall {
     }
 }
 
+/// Each lookup of `index` at `head`, prepared and read in full: its row count, or the kind and
+/// error of its refusal.
+pub(crate) fn lookup_outcomes(
+    store: &Arc<crate::Store>,
+    head: &crate::finality::Finalized,
+    index: &Entry,
+    lookups: &[(crate::import::Occurrence, RangeInclusive<u32>)],
+) -> Vec<String> {
+    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let active = || true;
+    let refusal = |error: StoreError| format!("{:?} {error:?}", error.kind());
+    let mut outcomes = Vec::new();
+    for (occurrence, blocks) in lookups {
+        let requested = crate::import::Requested {
+            entries: Some(BTreeSet::from([index.clone()])),
+            blocks: blocks.clone(),
+        };
+        let prepared = store.history(head, &[requested], Some(&budget)).and_then(|history| {
+            let history = Arc::new(history);
+            store.prepare_lookup(
+                history,
+                index.clone(),
+                *occurrence,
+                blocks.clone(),
+                &[&[]],
+                &budget,
+                &active,
+            )
+        });
+        let mut admission = Charge::default();
+        let outcome = match prepared {
+            Ok(prepared) => match prepared
+                .rows(&[], usize::MAX, &mut admission, &active)
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            {
+                Ok(rows) => format!("{} rows", rows.len()),
+                Err(error) => refusal(error),
+            },
+            Err(error) => refusal(error),
+        };
+        outcomes.push(format!("{occurrence:?} {blocks:?}: {outcome}"));
+    }
+    outcomes
+}
+
 pub(crate) fn path(ty: scale_info::Type) -> Path<PortableForm> {
     Path { segments: ty.path.segments.into_iter().map(str::to_owned).collect() }
 }

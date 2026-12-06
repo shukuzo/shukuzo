@@ -816,6 +816,33 @@ fn lookups_publish_nothing_and_closing_fills_each_missing_region_once() {
     assert_eq!(store.revision(), filled);
 }
 
+/// Records `value` under the metadata `key`, as an execution's history head or validated prefix.
+fn record_metadata(store: &crate::Store, key: u8, value: u32) {
+    let write = store.core().db.begin_write().unwrap();
+    let _ = write.open_table(crate::store::METADATA).unwrap().insert(key, value).unwrap();
+    store.commit_flushed(write, store.core().facts()).unwrap();
+}
+
+#[test]
+fn closing_fills_an_unvalidated_region_once_validation_reaches_it() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, index) = open_chunk_source(directory.path(), false, true);
+    record_metadata(&store, crate::store::HISTORY_HEAD, 33);
+    assert_eq!(store.core().published.load().published.unvalidated, Some(0..=32));
+    store.close_all().unwrap();
+    assert_eq!(ready_chunks(&store, &index), []);
+    let waiting = store.revision();
+    store.close_all().unwrap();
+    assert_eq!(store.revision(), waiting);
+    record_metadata(&store, crate::store::VALIDATED, 32);
+    assert_eq!(store.core().published.load().published.unvalidated, None);
+    store.close_all().unwrap();
+    assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
+    let filled = store.revision();
+    store.close_all().unwrap();
+    assert_eq!(store.revision(), filled);
+}
+
 #[test]
 fn process_stop_between_index_file_sync_and_catalogue_commit() {
     const TEST: &str = "import::index::tests::readiness::process_stop_between_index_file_sync_and_catalogue_commit";

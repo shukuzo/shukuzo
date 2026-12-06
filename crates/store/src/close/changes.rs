@@ -26,7 +26,7 @@ const RAW_VALUE: usize = 3;
 const EXTRINSIC_COLUMNS: usize = 4;
 
 pub(crate) type Schemas = BTreeMap<Entry, Vec<(RangeInclusive<u32>, Option<FileSchema>)>>;
-pub(crate) type Indices = BTreeMap<Entry, Vec<(RangeInclusive<u32>, Option<index::Sources>)>>;
+pub(crate) type Indices = BTreeMap<Entry, Ranges>;
 /// The coordinates of a decoded storage item.
 struct Row {
     block: u32,
@@ -819,8 +819,8 @@ fn file_schema(
     }
 }
 
-/// The ranges of a new index entry, each with its sources when it has any.
-type NewRanges = Vec<(RangeInclusive<u32>, Option<index::Sources>)>;
+/// An index's ranges in block order, each with its sources where the runtime declares any.
+pub(crate) type Ranges = Vec<(RangeInclusive<u32>, Option<index::Sources>)>;
 
 /// The ranges of an index entry first seen in `range`: unsourced before it within `blocks`, then
 /// sourced by `sources`.
@@ -829,7 +829,7 @@ fn new_ranges(
     range: &RangeInclusive<u32>,
     sources: index::Sources,
     charge: &mut Charge,
-) -> Result<NewRanges, StoreError> {
+) -> Result<Ranges, StoreError> {
     let mut ranges = Vec::new();
     if blocks.start() < range.start() {
         push(&mut ranges, (*blocks.start()..=*range.start() - 1, None), charge)?;
@@ -955,10 +955,7 @@ fn declared(
             }
             for (entry, found) in current {
                 let ranges = new_ranges(&blocks, range, found, &mut charge)?;
-                charge.grow(crate::availability::tree_bytes::<(
-                    Entry,
-                    Vec<(RangeInclusive<u32>, Option<index::Sources>)>,
-                )>(1)?)?;
+                charge.grow(crate::availability::tree_bytes::<(Entry, Ranges)>(1)?)?;
                 let _ = indices.insert(entry, ranges);
             }
             charge.absorb(current_charge);
