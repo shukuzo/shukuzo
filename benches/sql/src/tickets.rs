@@ -170,7 +170,7 @@ impl Pair {
 pub(crate) fn run() {
     let (_directory, store) = small::store();
     let head = store.finalized(None).unwrap().unwrap();
-    let owner = Arc::new(Head::new(store));
+    let owner = Arc::new(query::head(store));
     let runtime = query::runtime();
     let _entered = runtime.enter();
     // The public reader and redeemed Flight stream must answer the same independently known rows.

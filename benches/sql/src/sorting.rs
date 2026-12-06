@@ -7,8 +7,7 @@ use crate::memory::QUERY_BYTES;
 use crate::{query, small};
 use arrow::array::AsArray as _;
 use arrow::datatypes::Int64Type;
-use shukuzo_sql::session::Head;
-use shukuzo_sql::session::control::{PlanningWorker, StatementControl};
+use shukuzo_sql::session::control::StatementControl;
 use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -17,16 +16,7 @@ const ITERATIONS: u32 = 16;
 
 pub(crate) fn run() {
     let (_directory, store) = small::store();
-    let planning = Arc::new(
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .stack_size(8 << 20)
-            .thread_name(|index| format!("sort-plan-{index}"))
-            .build()
-            .unwrap(),
-    );
-    let owner =
-        Head::new(store).with_planning_worker(PlanningWorker::new(move |job| planning.spawn(job)));
+    let owner = query::head(store);
     let runtime = query::runtime();
     let process = Arc::new(Semaphore::new(1));
     let connection = Arc::new(Semaphore::new(1));

@@ -1,4 +1,5 @@
 use crate::error::SqlError;
+use crate::session::control::owned_permit;
 use crate::session::{Declaration, Depth, Head, Session};
 use crate::{status, table};
 use arrow::array::{
@@ -53,7 +54,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{Histogram, PrometheusError, Registry};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::metadata::KeyRef;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -1439,15 +1440,9 @@ async fn execution(
     let Some(target) = target else { return free_execution(pool, connection) };
     // reason: Tokio's semaphore spends the caller's cooperative budget, and a spent budget
     // would let the sojourn bound elapse while a permit is free.
-    let Ok(work) = tokio::time::timeout(
-        target,
-        tokio::task::coop::unconstrained(wait_execution(pool, connection)),
-    )
-    .await
-    else {
-        return Err(Status::unavailable("Flight server is busy"));
-    };
-    work
+    tokio::time::timeout(target, tokio::task::coop::unconstrained(wait_execution(pool, connection)))
+        .await
+        .map_err(|_elapsed| busy())
 }
 
 /// The connection's permit, then the pool's, each only if free now; a refused pool permit
@@ -1458,42 +1453,26 @@ fn free_execution(
 ) -> Result<Vec<Arc<OwnedSemaphorePermit>>, Status> {
     let mut work = Vec::new();
     if let Some(connection) = connection {
-        work.push(Arc::new(
-            connection
-                .try_acquire_owned()
-                .map_err(|error| refused_execution(&error, "Flight connection closed"))?,
-        ));
+        work.push(Arc::new(connection.try_acquire_owned().map_err(|_no_permits| busy())?));
     }
-    work.push(Arc::new(
-        pool.try_acquire_owned()
-            .map_err(|error| refused_execution(&error, "Flight execution pool closed"))?,
-    ));
+    work.push(Arc::new(pool.try_acquire_owned().map_err(|_no_permits| busy())?));
     Ok(work)
 }
 
-fn refused_execution(error: &TryAcquireError, closed: &'static str) -> Status {
-    match error {
-        TryAcquireError::NoPermits => Status::unavailable("Flight server is busy"),
-        TryAcquireError::Closed => Status::unavailable(closed),
-    }
+fn busy() -> Status {
+    Status::unavailable("Flight server is busy")
 }
 
 async fn wait_execution(
     pool: Arc<Semaphore>,
     connection: Option<Arc<Semaphore>>,
-) -> Result<Vec<Arc<OwnedSemaphorePermit>>, Status> {
+) -> Vec<Arc<OwnedSemaphorePermit>> {
     let mut work = Vec::new();
     if let Some(connection) = connection {
-        let Ok(permit) = connection.acquire_owned().await else {
-            return Err(Status::unavailable("Flight connection closed"));
-        };
-        work.push(Arc::new(permit));
+        work.push(Arc::new(owned_permit(&connection).await));
     }
-    let Ok(permit) = pool.acquire_many_owned(1).await else {
-        return Err(Status::unavailable("Flight execution pool closed"));
-    };
-    work.push(Arc::new(permit));
-    Ok(work)
+    work.push(Arc::new(owned_permit(&pool).await));
+    work
 }
 
 fn encode(

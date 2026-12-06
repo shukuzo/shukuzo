@@ -910,12 +910,7 @@ impl Calls {
             MethodCallback::Sync(_) | MethodCallback::Unsubscription(_) => None,
         };
         let admission = admission(registered);
-        let permits = match self.connection.admit(callback, admission).await {
-            Ok(permits) => permits,
-            Err(busy) => {
-                return Reply::from(request.error(borrowed_id(&id.value), busy).await);
-            }
-        };
+        let permits = self.connection.admit(callback, admission).await;
         if let Some(native) = registered.and_then(|entry| entry.callback.as_ref()) {
             let extensions =
                 match self.extensions(request, permits, &id.value, Some(callback), input).await {
@@ -997,10 +992,7 @@ impl Calls {
                     .await,
             );
         };
-        let permits = match self.connection.resume().await {
-            Ok(permits) => Some(permits),
-            Err(error) => return Reply::from(request.error(borrowed_id(&id.value), error).await),
-        };
+        let permits = Some(self.connection.acquire().await);
         let extensions = match self.extensions(request, permits, &id.value, None, input).await {
             Ok(extensions) => extensions,
             Err(error) => {
@@ -1275,18 +1267,12 @@ pub(crate) mod tests {
         let mut calls = calls(module, 0);
         calls.answers = Arc::clone(&root);
         let id = Id::Str("quote\"\n\u{d55c}".into());
-        for (method, code, occupied) in [
-            (Some("absent"), ErrorCode::MethodNotFound, false),
-            (None, ErrorCode::InvalidRequest, false),
-            (Some("sub"), ErrorCode::InternalError, false),
-            (Some("unsub"), ErrorCode::InternalError, false),
-            (Some("work"), ErrorCode::ServerIsBusy, true),
+        for (method, code) in [
+            (Some("absent"), ErrorCode::MethodNotFound),
+            (None, ErrorCode::InvalidRequest),
+            (Some("sub"), ErrorCode::InternalError),
+            (Some("unsub"), ErrorCode::InternalError),
         ] {
-            let permit = if occupied {
-                Some(Arc::clone(calls.connection.calls()).acquire_owned().await.unwrap())
-            } else {
-                None
-            };
             let mut body = serde_json::json!({"jsonrpc":"2.0", "id":id});
             if let Some(method) = method {
                 body["method"] = method.into();
@@ -1306,7 +1292,6 @@ pub(crate) mod tests {
             assert!(charged <= crate::rpc::answer::SMALL_BYTES);
             drop(answer);
             drop(answering);
-            drop(permit);
             assert_eq!(root.remaining_shared(), crate::rpc::answer::SMALL_BYTES);
         }
         drop(held);

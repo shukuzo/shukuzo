@@ -301,7 +301,7 @@ impl Subscriptions {
         let subscription =
             ext.get::<Arc<Subscription>>().expect("acceptance installs the subscription admission");
         let progress = {
-            let _guard = subscription.admit().await?;
+            let _guard = subscription.admit().await;
             let Ok(status) = self.sync.status().await else {
                 return Err(RpcError::from(EthError::Internal("fetch best_seen_block failed")));
             };

@@ -308,8 +308,10 @@ impl Connection {
         id: ConnectionId,
         subscriptions: Option<call::Subscriptions>,
     ) -> Calls {
-        let connection =
-            concurrency::Connection::new(Arc::clone(&self.shared.pool), self.shared.call_slots);
+        let connection = concurrency::Connection::new(
+            Arc::clone(&self.shared.pool),
+            self.endpoint.message_buffer,
+        );
         let mut extensions = Extensions::new();
         let _ = extensions.insert(self.endpoint.deny_unsafe);
         let _ = extensions.insert(id);

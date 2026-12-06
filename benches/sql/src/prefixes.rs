@@ -16,7 +16,6 @@ use datafusion::prelude::SessionConfig;
 use frame_decode::storage::encode_storage_key_prefix;
 use parity_scale_codec::{Decode as _, DecodeAll as _};
 use shukuzo_core::merkle::Entry;
-use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::file::Row;
@@ -273,7 +272,7 @@ pub(crate) fn run() {
                 );
                 cases.push((name, selected, sql, expected(&storage, &input, concat, selected)));
             }
-            let owner = Head::new(Arc::clone(&store));
+            let owner = query::head(Arc::clone(&store));
             let answer = |sql: &str| query::batch(&runtime, &owner, &head, sql);
             let run = |place: &str| {
                 assert_eq!(store.head(), Some((last, head.hash())));

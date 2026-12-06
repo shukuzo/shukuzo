@@ -4,7 +4,12 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
 use std::sync::Arc;
-use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+
+/// An owned permit of `semaphore`, waited for; no path closes a SQL serving semaphore.
+pub(crate) async fn owned_permit(semaphore: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+    Arc::clone(semaphore).acquire_owned().await.expect("no path closes a SQL serving semaphore")
+}
 
 /// One statement's cancellation and serving limits.
 pub struct StatementControl {
@@ -55,11 +60,6 @@ impl StatementControl {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(failure(tonic::Status::cancelled("SQL statement cancelled")));
         }
-        if let Some((process, connection)) = &self.serving
-            && (process.is_closed() || connection.is_closed())
-        {
-            return Err(closed(None));
-        }
         Ok(())
     }
 
@@ -91,14 +91,8 @@ impl StatementControl {
     pub(crate) async fn acquire(&self) -> Result<Option<StatementPermit>> {
         self.check()?;
         let Some((process, connection)) = &self.serving else { return Ok(None) };
-        let connection = self
-            .wait(Arc::clone(connection).acquire_owned())
-            .await?
-            .map_err(|error| closed(Some(error)))?;
-        let process = self
-            .wait(Arc::clone(process).acquire_owned())
-            .await?
-            .map_err(|error| closed(Some(error)))?;
+        let connection = self.wait(owned_permit(connection)).await?;
+        let process = self.wait(owned_permit(process)).await?;
         Ok(Some(StatementPermit { _connection: connection, _process: process }))
     }
 }
@@ -107,13 +101,8 @@ fn failure(status: tonic::Status) -> DataFusionError {
     DataFusionError::External(Box::new(status))
 }
 
-fn closed(source: Option<AcquireError>) -> DataFusionError {
-    let mut status = tonic::Status::unavailable("SQL serving capacity closed");
-    if let Some(source) = source {
-        let _ = status.set_source(Arc::new(source));
-    }
-    failure(status)
-}
+/// Each planning worker's stack. At P workers a process reserves 8 P MiB of stack address space.
+pub const PLANNING_STACK_BYTES: usize = 8 << 20;
 
 /// A process-owned planning dispatcher. Its threads and queue belong to the supplied executor.
 #[derive(Clone)]

@@ -96,6 +96,30 @@ async fn input_completion_larger_than_the_root_is_refused_at_startup() {
     assert!(error.contains("WebSocket"), "{error}");
 }
 
+/// Answer memory does not depend on the connection limit or the host's parallelism: a server
+/// whose sockets times serving threads exceed the allowance starts, its calls waiting for
+/// answer slots instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn any_connection_limit_starts() {
+    let config = RpcConfiguration { max_connections: u32::MAX, ..configuration() };
+    let runtime = tokio::runtime::Handle::current();
+    let (server, _methods) = start(
+        &Weak::new(),
+        bind(&config, &runtime).unwrap(),
+        None,
+        &runtime,
+        RpcModule::new(()),
+        Vec::new(),
+        None,
+        Arc::new(Semaphore::new(1)),
+        1,
+        crate::sockets::FIRST_REQUEST,
+        SeedableRandomState::fixed(),
+    )
+    .unwrap();
+    drop(server);
+}
+
 #[test]
 fn proxy_headers_validate_every_stanza_without_retaining_the_collection() {
     let mut bytes = b"GET / HTTP/1.1\r\nforwarded: for=_x".to_vec();
@@ -1011,10 +1035,12 @@ fn shutdown_drops_methods_before_listeners_start() {
         "shutdown must drop RPC method owners before its listeners run"
     );
 }
-/// A call beyond the connection's limit is refused before work while the
-/// connection's other calls run; a `Sync` call runs beside them.
+/// A call beyond the connection's `--rpc-message-buffer-capacity-per-connection` waits for a slot
+/// while the connection's other calls run, as the SDK's server queues it, and runs once one
+/// ends; a `Sync` call runs beside them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ws_pipeline_busy_precedes_work() {
+async fn ws_calls_beyond_the_buffer_wait_for_a_slot() {
+    const SLOTS: usize = 3;
     let config = RpcConfiguration {
         addr: None,
         max_connections: 4,
@@ -1025,13 +1051,13 @@ async fn ws_pipeline_busy_precedes_work() {
         id_provider: None,
         max_subs_per_conn: 1,
         port: 0,
-        message_buffer_capacity: 4,
+        message_buffer_capacity: SLOTS as u32,
         batch_config: RpcBatchRequestConfig::Unlimited,
         rate_limit: None,
         rate_limit_whitelisted_ips: Vec::new(),
         rate_limit_trust_proxy_headers: false,
     };
-    let (started, mut ready) = mpsc::channel(MIN_CONNECTION_CALLS);
+    let (started, mut ready) = mpsc::channel(SLOTS);
     let release = Arc::new(Semaphore::new(0));
     let held = Arc::clone(&release);
     let mut module = RpcModule::new(());
@@ -1079,35 +1105,39 @@ async fn ws_pipeline_busy_precedes_work() {
             .request_timeout(Duration::from_secs(3))
             .build_with_tokio(sender, receiver),
     );
-    let mut first = Vec::with_capacity(MIN_CONNECTION_CALLS);
-    for _ in 0..MIN_CONNECTION_CALLS {
+    let mut first = Vec::with_capacity(SLOTS);
+    for _ in 0..SLOTS {
         let other = Arc::clone(&client);
         first.push(tokio::spawn(async move {
             other.request::<Value, _>("held", jsonrpsee::rpc_params![]).await
         }));
     }
-    for _ in 0..MIN_CONNECTION_CALLS {
+    for _ in 0..SLOTS {
         wait::completed("a held RPC method has entered", ready.recv()).await.unwrap();
     }
-    let second = client.request::<Value, _>("waiting", jsonrpsee::rpc_params![]).await;
+    // reason: polled once, the waiting call is sent before the `Sync` call behind it.
+    let mut waiting = Box::pin(client.request::<Value, _>("waiting", jsonrpsee::rpc_params![]));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
     let fast: Value = client.request("fast", jsonrpsee::rpc_params![]).await.unwrap();
-    assert_eq!(fast, "ran", "a Sync call runs beside the connection's held call");
-    release.add_permits(MIN_CONNECTION_CALLS);
+    assert_eq!(fast, "ran", "a Sync call runs beside the connection's held calls");
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "a call beyond the slots waits for one");
+    assert!(
+        futures::poll!(waiting.as_mut()).is_pending(),
+        "a call beyond the slots is not refused"
+    );
+    release.add_permits(SLOTS);
     for task in first {
         assert_eq!(
             wait::completed("the held RPC request returns", task).await.unwrap().unwrap(),
             "done"
         );
     }
+    assert_eq!(wait::completed("the waiting RPC request returns", waiting).await.unwrap(), "ran");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
     let stopped = server.handle().clone();
     drop(client);
     drop(server);
     wait::completed("the RPC server stops", stopped.stopped()).await;
-    assert_eq!(calls.load(Ordering::Relaxed), 0, "busy must precede work");
-    let jsonrpsee::core::client::Error::Call(error) = second.unwrap_err() else {
-        panic!("expected busy")
-    };
-    assert_eq!(error.code(), -32009);
 }
 /// A disconnected HTTP caller cannot refund a started SDK blocking method's pool permit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1332,10 +1362,12 @@ async fn executions_holding_every_permit_delay_no_point_read() {
     wait::completed("the RPC server stops", stopped.stopped()).await;
 }
 
-/// Calls waiting on a WebSocket hold at most the request bound in bytes; a message beyond it
-/// closes the connection 1013, the waiting calls dropped unanswered.
+/// Calls waiting on a WebSocket hold the request bound in bytes; at it the session reads no
+/// further message until one of them ends, as the SDK's server stops reading, and every call is
+/// answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ws_waiting_beyond_the_request_bound_closes_1013() {
+async fn ws_waiting_at_the_request_bound_pauses_reading() {
+    const CALLS: usize = 4;
     let config = RpcConfiguration {
         addr: None,
         max_connections: 4,
@@ -1352,16 +1384,28 @@ async fn ws_waiting_beyond_the_request_bound_closes_1013() {
         rate_limit_whitelisted_ips: Vec::new(),
         rate_limit_trust_proxy_headers: false,
     };
+    let entered = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
     let mut module = RpcModule::new(());
-    let _ = module
-        .register_async_method("state_call", |_, _, _| futures::future::pending::<&str>())
-        .unwrap();
+    {
+        let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+        let _ = module
+            .register_async_method("state_call", move |_, _, _| {
+                let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+                async move {
+                    let _ = entered.fetch_add(1, Ordering::SeqCst);
+                    release.acquire().await.unwrap().forget();
+                    "done"
+                }
+            })
+            .unwrap();
+    }
     let (server, _methods) = start(
         &Weak::new(),
         bind(&config, &tokio::runtime::Handle::current()).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
-        crate::rpc::answer::memo(module, &["state_call"]),
+        module,
         Vec::new(),
         None,
         Arc::new(Semaphore::new(4)),
@@ -1378,17 +1422,30 @@ async fn ws_waiting_beyond_the_request_bound_closes_1013() {
     let head = upgraded(&mut socket, &mut received).await;
     assert!(received.starts_with(b"HTTP/1.1 101 "));
     let _ = received.drain(..head);
-    let message =
-        format!(r#"{{"jsonrpc":"2.0","id":1,"method":"state_call"}}{}"#, " ".repeat(400_000));
-    for _ in 0..3 {
+    for id in 1..=CALLS {
+        let message = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"state_call"}}{}"#,
+            " ".repeat(400_000)
+        );
         let mut frame = vec![0x81, 0x80 | 127];
         frame.extend_from_slice(&(message.len() as u64).to_be_bytes());
         frame.extend_from_slice(&[0; 4]);
         frame.extend_from_slice(message.as_bytes());
         written(&mut socket, &frame).await;
     }
-    let code = wait::completed("the server sends the WebSocket close frame", async {
-        'read: loop {
+    // reason: three 400 KB messages hold the 1 MiB bound, so the fourth stays unread.
+    wait::completed("the held calls have entered", async {
+        while entered.load(Ordering::SeqCst) < CALLS - 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(entered.load(Ordering::SeqCst), CALLS - 1);
+    release.add_permits(CALLS);
+    let mut answers = 0;
+    wait::completed("every call is answered", async {
+        while answers < CALLS {
             while received.len() >= 2 {
                 let length = usize::from(received[1] & 0x7F);
                 if received.len() < 2 + length {
@@ -1396,27 +1453,26 @@ async fn ws_waiting_beyond_the_request_bound_closes_1013() {
                 }
                 let frame = received.drain(..2 + length).collect::<Vec<_>>();
                 match frame[0] & 0x0F {
-                    0x8 => break 'read u16::from_be_bytes([frame[2], frame[3]]),
+                    0x1 => {
+                        let answer: Value = serde_json::from_slice(&frame[2..]).unwrap();
+                        assert_eq!(answer["result"], "done", "{answer}");
+                        answers += 1;
+                    }
                     0x9 => {}
-                    other => panic!("an answer or frame {other:x} before the close"),
+                    other => panic!("frame {other:x} instead of an answer"),
                 }
             }
             let mut chunk = [0_u8; 1024];
-            let read = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut chunk))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_ne!(read, 0, "closed without a close frame");
+            let read = socket.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0, "closed with calls unanswered");
             received.extend_from_slice(&chunk[..read]);
         }
     })
     .await;
-
-    assert_eq!(code, 1013);
+    assert_eq!(entered.load(Ordering::SeqCst), CALLS);
     drop(server);
 }
 
-/// A configuration of the default endpoints on a free port.
 pub(crate) fn configuration() -> RpcConfiguration {
     RpcConfiguration {
         addr: None,
@@ -1600,16 +1656,17 @@ async fn sync_calls_touch_no_other_thread() {
     drop(server);
 }
 
-/// Slow calls occupy the connection's slots together; excess calls are refused before work.
+/// Slow calls occupy the connection's slots together; excess calls wait for a slot and are all
+/// answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ws_slow_calls_of_one_write_run_in_parallel() {
     const CALLS: usize = 16;
     const PARALLELISM: usize = 4;
-    const TOGETHER: usize = MIN_CONNECTION_CALLS;
+    const TOGETHER: usize = 4;
     let running = Arc::new(AtomicUsize::new(0));
     let most = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Semaphore::new(0));
-    let (started, mut ready) = mpsc::channel(TOGETHER);
+    let (started, mut ready) = mpsc::channel(CALLS);
     let mut module = RpcModule::new(());
     {
         let (running, most, release) =
@@ -1629,7 +1686,7 @@ async fn ws_slow_calls_of_one_write_run_in_parallel() {
                         "the parallel RPC call acquires its permit",
                         connection.acquire(),
                     )
-                    .await?;
+                    .await;
                     let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                     let _ = most.fetch_max(now, Ordering::SeqCst);
                     started.send(()).await.unwrap();
@@ -1675,8 +1732,9 @@ async fn ws_slow_calls_of_one_write_run_in_parallel() {
         wait::completed("a parallel RPC call has entered", ready.recv()).await.unwrap();
     }
     assert_eq!(running.load(Ordering::SeqCst), TOGETHER);
+    release.add_permits(TOGETHER);
     let mut ids = Vec::new();
-    let (mut completed, mut refused) = (0, 0);
+    let mut completed = 0;
     let answered = AtomicUsize::new(0);
     wait::value(
         "every parallel RPC request has its answer",
@@ -1690,16 +1748,8 @@ async fn ws_slow_calls_of_one_write_run_in_parallel() {
                     let frame = received.drain(..2 + length).collect::<Vec<_>>();
                     if frame[0] & 0x0F == 0x1 {
                         let answer: Value = serde_json::from_slice(&frame[2..]).unwrap();
-                        if answer.get("error").is_some() {
-                            assert_eq!(answer["error"]["code"], -32009, "{answer}");
-                            refused += 1;
-                            if refused == CALLS - TOGETHER {
-                                release.add_permits(TOGETHER);
-                            }
-                        } else {
-                            assert_eq!(answer["result"], "done", "{answer}");
-                            completed += 1;
-                        }
+                        assert_eq!(answer["result"], "done", "{answer}");
+                        completed += 1;
                         ids.push(answer["id"].as_u64().unwrap());
                         answered.store(ids.len(), Ordering::Relaxed);
                     }
@@ -1718,8 +1768,7 @@ async fn ws_slow_calls_of_one_write_run_in_parallel() {
 
     ids.sort_unstable();
     assert_eq!(ids, (0..CALLS as u64).collect::<Vec<_>>(), "every answer pairs by id");
-    assert_eq!(completed, TOGETHER);
-    assert_eq!(refused, CALLS - TOGETHER);
+    assert_eq!(completed, CALLS);
     assert_eq!(most.load(Ordering::SeqCst), TOGETHER);
     assert_eq!(running.load(Ordering::SeqCst), 0);
     drop(server);
@@ -1792,7 +1841,6 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
         input: input().unwrap(),
         answers: answers().unwrap(),
         answer_slots: Arc::new(Semaphore::new(8)),
-        call_slots: 1,
         registrations: Arc::new(crate::rpc::answer::RegisteredMethods::default()),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
@@ -1910,7 +1958,6 @@ async fn websocket_session_future_stays_small() {
         input: input().unwrap(),
         answers: answers().unwrap(),
         answer_slots: Arc::new(Semaphore::new(8)),
-        call_slots: 1,
         registrations: Arc::new(crate::rpc::answer::RegisteredMethods::default()),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(ID_LENGTH)),
         node: tokio::runtime::Handle::current(),

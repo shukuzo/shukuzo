@@ -10,7 +10,6 @@ use arrow::array::{ArrayRef, FixedSizeBinaryBuilder, RecordBatch, StringArray};
 use arrow::compute::concat_batches;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
-use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
 use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
 use std::sync::Arc;
@@ -41,7 +40,7 @@ pub(crate) fn run() {
     let (_directory, store) = small::store();
     let head = store.finalized(None).unwrap().unwrap();
     let format = store.chain().ss58_format().unwrap();
-    let owner = Head::new(store);
+    let owner = query::head(store);
     let runtime = query::runtime();
     let answer = |sql: &str| query::batch(&runtime, &owner, &head, sql);
     let enabled = functions::names(&[answer(functions::SQL)]);

@@ -84,7 +84,7 @@ pub(crate) async fn raw_receipts(
     }
     let at = {
         let _permits_guard = match extensions.get::<Connection>() {
-            Some(connection) => Some(connection.acquire().await?),
+            Some(connection) => Some(connection.acquire().await),
             None => None,
         };
         hash(calls, selector)?
@@ -111,7 +111,7 @@ pub(crate) async fn selected(
     selector: &BlockNumberOrHash,
 ) -> Result<(H256, Option<digest::Block>), RpcError> {
     let _permits_guard = match extensions.get::<Connection>() {
-        Some(connection) => Some(connection.acquire().await?),
+        Some(connection) => Some(connection.acquire().await),
         None => None,
     };
     let at = hash(calls, selector)?;
@@ -179,7 +179,7 @@ pub(crate) async fn ethereum_hash(
 ) -> Result<H256, RpcError> {
     use shukuzo_core::block::ethereum::{Log, log};
     let _guard = match extensions.get::<Connection>() {
-        Some(connection) => Some(connection.acquire().await?),
+        Some(connection) => Some(connection.acquire().await),
         None => None,
     };
     subscription_read(extensions, || {

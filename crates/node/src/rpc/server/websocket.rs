@@ -44,8 +44,6 @@ const LENGTH_64: u8 = 127;
 const CONTROL_INPUT_BYTES: usize = HEADER_BYTES + CONTROL_BYTES as usize;
 /// The close code of a server that ends a connection normally.
 const NORMAL: u16 = 1000;
-/// The close code of a connection whose waiting calls exceed their bound.
-const TRY_AGAIN_LATER: u16 = 1013;
 /// RFC 6455's close code of a message too big to process.
 const MESSAGE_TOO_BIG: u16 = 1009;
 /// The SDK's keepalive (sc-rpc-server `lib.rs:175-178`, jsonrpsee-server `transport/ws.rs:277-330`):
@@ -131,6 +129,7 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
             Err(end) => break end,
         };
         let full = pending >= super::connection::WRITE_BYTES;
+        let holding = session.holding(endpoint.max_body);
         // reason: a pong held behind full output is queued once the socket takes more, even
         // where the write above took all of it.
         let writing = pending != 0 || session.pong.is_some();
@@ -144,7 +143,7 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
                 if let Some(started) = pacing.data.get() { connection.socket.waiting_since(started); }
                 connection.socket.poll_expired(context)
             }) => break End::Close(NORMAL),
-            _ = pacing.ping.tick(), if !pacing.paused.get() => {
+            _ = pacing.ping.tick(), if !pacing.paused.get() && !holding => {
                 if let Err(end) = pacing.ping(&mut connection.out) { break end; }
             }
             Some((answer, length)) = next_answer(&mut running), if running.as_ref().is_some_and(|running| !running.is_empty()) && !full => {
@@ -159,7 +158,7 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
                 if let Err(end) = pacing.write(&mut connection.out, &connection.stream) { break end; }
             }
             received = session.receive(&mut connection.read, &connection.stream, &connection.shared.input,
-                endpoint.input_limit(), &pacing.paused, &pacing.data) => {
+                endpoint.input_limit(), &pacing.paused, &pacing.data), if !holding => {
                 pacing.heard = tokio::time::Instant::now();
                 if let Some(end) = answered(received, &mut connection.out, &mut session) { break end; }
             }
@@ -371,7 +370,8 @@ fn prepare<'calls>(
         observed(&pacing.data);
     }
     frames(&mut connection.read, &mut connection.out, calls, running, session, max_body, limiter)?;
-    if pacing.paused.get() {
+    let holding = session.holding(max_body);
+    if pacing.paused.get() || holding {
         pacing.was_paused = true;
     } else if pacing.was_paused {
         // reason: the peer could not be heard while the server paused reading.
@@ -380,7 +380,8 @@ fn prepare<'calls>(
     }
     let between_frames =
         session.fragmented.is_none() && session.discard == 0 && session.probed == 0;
-    if between_frames && connection.read.bytes().is_empty() {
+    // reason: unread messages held at the bound are not input the client withholds.
+    if holding || between_frames && connection.read.bytes().is_empty() {
         pacing.data.set(None);
     }
     if let Some(started) = pacing.data.get() {
@@ -451,6 +452,11 @@ enum Received {
 }
 
 impl Session {
+    /// Whether the waiting calls hold the message bound, so no further message is read.
+    const fn holding(&self, max_message: usize) -> bool {
+        self.waiting >= max_message
+    }
+
     fn new(credit: Charge) -> Self {
         Self {
             fragmented: None,
@@ -603,6 +609,13 @@ pub(crate) fn frames<'calls>(
     limiter: Option<&'calls Limiter>,
 ) -> Result<(), End> {
     loop {
+        // reason: at the bound the next message stays unread until a waiting call ends, as the
+        // SDK's server stops reading while its calls fill the connection's buffer.
+        let between_messages =
+            session.message == 0 && session.fragmented.is_none() && session.discard == 0;
+        if between_messages && session.holding(max_message) {
+            return Ok(());
+        }
         if session.discard > 0 {
             let dropped = session.discard.min(read.bytes().len());
             remove(read.bytes_mut(), 0..dropped);
@@ -630,8 +643,7 @@ pub(crate) fn frames<'calls>(
                 session,
                 MethodResponse::error(Id::Null, reject_too_big_request(max)),
                 0,
-                max_message,
-            )?;
+            );
             continue;
         }
         let start = session.message + header.size;
@@ -657,7 +669,7 @@ pub(crate) fn frames<'calls>(
                 session.message += length;
                 remove(read.bytes_mut(), session.message..end);
                 if fin {
-                    dispatch(read, out, calls, running, session, max_message, limiter)?;
+                    dispatch(read, out, calls, running, session, limiter);
                 } else if header.opcode != CONTINUE {
                     session.fragmented = Some(header.opcode);
                 }
@@ -690,23 +702,22 @@ fn dispatch<'calls>(
     calls: &'calls Calls,
     running: &mut Waiting<'calls>,
     session: &mut Session,
-    max_message: usize,
     limiter: Option<&'calls Limiter>,
-) -> Result<(), End> {
+) {
     session.fragmented = None;
     let length = session.message;
     session.message = 0;
     let message = read.bytes().get(..length).expect("a complete message lies in the read buffer");
     let Some((shape, body)) = call::shape(message) else {
-        refuse(out, running, session, parse_error(), length, max_message)?;
+        refuse(out, running, session, parse_error(), length);
         remove(read.bytes_mut(), 0..length);
-        return Ok(());
+        return;
     };
     if !out.full() {
         let inline = calls.inline(shape, body, limiter, out.bytes());
         if answered_inline(out, inline) {
             remove(read.bytes_mut(), 0..length);
-            return Ok(());
+            return;
         }
     }
     let start = length - body.len();
@@ -714,7 +725,7 @@ fn dispatch<'calls>(
     let mut owned = read.message(length);
     owned.seal(0);
     remove(owned.bytes_mut(), 0..start);
-    wait(calls, running, session, shape, Message { body: owned, work }, max_message, limiter)
+    wait(calls, running, session, shape, Message { body: owned, work }, limiter);
 }
 
 /// XORs `payload` with `mask` from its first byte, eight bytes at a time.
@@ -757,9 +768,8 @@ fn wait<'calls>(
     session: &mut Session,
     shape: Shape,
     mut message: Message,
-    max_message: usize,
     limiter: Option<&'calls Limiter>,
-) -> Result<(), End> {
+) {
     let length = message.body.bytes().len();
     hold(
         running,
@@ -768,8 +778,7 @@ fn wait<'calls>(
             calls.answer(shape, message.body.bytes(), limiter, Some(&mut message.work)).await
         },
         length,
-        max_message,
-    )
+    );
 }
 
 /// Queues a refusal's answer, or holds it as a waiting call while output is full.
@@ -779,40 +788,28 @@ fn refuse(
     session: &mut Session,
     answer: MethodResponse,
     bytes: usize,
-    max_message: usize,
-) -> Result<(), End> {
+) {
     if out.full() {
-        return hold(
-            running,
-            session,
-            move || core::future::ready(Some(Reply::Call(answer))),
-            bytes,
-            max_message,
-        );
+        hold(running, session, move || core::future::ready(Some(Reply::Call(answer))), bytes);
+        return;
     }
     queue(out, Some(Reply::Call(answer)));
-    Ok(())
 }
 
-/// Holds `call`, of a message of `bytes`, among the waiting calls, unless they already hold the
-/// message bound in bytes and futures: then the connection closes 1013.
+/// Holds `call`, of a message of `bytes`, among the waiting calls; once they hold the message
+/// bound in bytes and futures the session reads no further message until one ends (`frames`).
 fn hold<'calls, Call: Future<Output = Option<Reply>> + 'calls, Make: FnOnce() -> Call + 'calls>(
     running: &mut Waiting<'calls>,
     session: &mut Session,
     call: Make,
     bytes: usize,
-    max_message: usize,
-) -> Result<(), End> {
+) {
     let cost = bytes + size_of::<Call>();
-    if session.waiting + cost > max_message {
-        return Err(End::Close(TRY_AGAIN_LATER));
-    }
     session.waiting += cost;
     // The future is built in its allocation: one built first stays whole on the stack through the
     // allocation failure path and is copied in full, though only its captures are written.
     let future = Box::write(Box::new_uninit(), async move { (call().await, cost) });
     running.get_or_insert_with(FuturesUnordered::new).push(Box::into_pin(future));
-    Ok(())
 }
 
 /// Queues an answer made in place as a text frame: whether the call was answered.

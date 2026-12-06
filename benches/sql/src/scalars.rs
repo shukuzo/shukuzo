@@ -9,7 +9,6 @@ use crate::{functions, query, small};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
 use futures::TryStreamExt as _;
-use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
 
 const ITERATIONS: u32 = 50;
@@ -17,7 +16,7 @@ const ITERATIONS: u32 = 50;
 pub(crate) fn run() {
     let (_directory, store) = small::store();
     let head = store.finalized(None).unwrap().unwrap();
-    let owner = Head::new(store);
+    let owner = query::head(store);
     let runtime = query::runtime();
     let plan = |sql: &str| query::plan(&runtime, &owner, &head, sql);
     let answer = |sql: &str| query::collect(&runtime, plan(sql));

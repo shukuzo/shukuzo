@@ -115,12 +115,13 @@ async fn gathering_waits_for_serving_capacity() {
     let bytes = scrape.bytes(Route::Metrics);
     tokio::pin!(bytes);
     assert!(futures::poll!(bytes.as_mut()).is_pending());
-    serving.close();
-    let bytes = tokio::time::timeout(Duration::from_secs(3), bytes).await.unwrap();
-    assert!(bytes.is_err(), "collection bypassed the closed serving pool");
     assert_eq!(calls.load(Ordering::Relaxed), 0);
-    assert_eq!(scrape.collecting.available_permits(), 1);
     drop(occupied);
+    let (_, collecting) =
+        tokio::time::timeout(Duration::from_secs(3), bytes).await.unwrap().unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    drop(collecting);
+    assert_eq!(scrape.collecting.available_permits(), 1);
 }
 
 #[tokio::test]

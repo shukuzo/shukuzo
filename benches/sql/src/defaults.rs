@@ -13,7 +13,6 @@ use frame_metadata::v14;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::meta_type;
 use shukuzo_core::merkle::{Entry, StorageBytes};
-use shukuzo_sql::session::Head;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::runtime::HostFunctions;
 use shukuzo_store::schema::Storage;
@@ -319,7 +318,7 @@ pub(crate) fn run() {
     assert_eq!(range, WIDTH..=LAST);
     let metadata = small::metadata(&store, &head, CallContext::Offchain);
     let runtime = query::runtime();
-    let owner = Head::new(Arc::clone(&store));
+    let owner = query::head(Arc::clone(&store));
     let answer = |sql: &str| query::batch(&runtime, &owner, &head, sql);
     let mut cases = Vec::new();
     for name in ["Optional", "Default"] {

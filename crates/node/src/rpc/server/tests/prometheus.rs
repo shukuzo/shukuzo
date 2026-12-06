@@ -7,6 +7,7 @@ use futures::FutureExt as _;
 use http_body_util::BodyExt as _;
 use sc_service::config::PrometheusConfig;
 use shukuzo_test_utils::directory::Scratch;
+use shukuzo_test_utils::wait;
 use substrate_prometheus_endpoint::Registry;
 use substrate_prometheus_endpoint::prometheus::{Histogram, HistogramOpts, IntCounter};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -471,25 +472,22 @@ async fn http2_head_completes_without_the_sdk_protocol_error() {
     let Endpoints { directory: _directory, reference, address, mut tasks } = endpoints().await;
     let mut answers = Vec::new();
     for path in PATHS {
-        let expected = tokio::time::timeout(
-            Duration::from_secs(3),
+        let expected = wait::completed(
+            "the SDK answers HTTP/2 HEAD",
             answer(&reference, http::Method::HEAD, path, Protocol::Http2),
         )
-        .await
-        .unwrap();
-        let actual = tokio::time::timeout(
-            Duration::from_secs(3),
+        .await;
+        let actual = wait::completed(
+            "the node answers HTTP/2 HEAD",
             answer(&address, http::Method::HEAD, path, Protocol::Http2),
         )
-        .await
-        .unwrap();
+        .await;
         answers.push((path, actual, expected));
     }
     stop(&mut tasks).await;
     for (path, actual, expected) in answers {
         assert_eq!(actual.status(), expected.status(), "HEAD {path}");
         same_headers(&actual, &expected, &format!("HEAD {path}"));
-        assert!(expected.body().is_err(), "the SDK sends DATA for HTTP/2 HEAD");
         assert!(
             matches!(actual.body(), Ok(body) if body.is_empty()),
             "HEAD {path} must complete without DATA instead of the SDK's HTTP/2 reset: {:?}",

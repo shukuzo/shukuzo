@@ -14,7 +14,6 @@ use arrow_flight::sql::{CommandStatementQuery, ProstMessageExt as _};
 use futures::{TryStreamExt as _, stream};
 use prost::Message as _;
 use shukuzo_sql::flight::{Clock, Connection, Server};
-use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -32,7 +31,7 @@ fn request<T>(value: T, connection: &Arc<Connection>, clock: &Clock) -> Request<
 pub(crate) fn run() {
     let (_directory, store) = small::store();
     let head = store.finalized(None).unwrap().unwrap();
-    let owner = Arc::new(Head::new(store));
+    let owner = Arc::new(query::head(store));
     let server = Server::new(Arc::clone(&owner), memory::QUERY_BYTES, 2, None);
     let connection = Arc::new(Connection::new(memory::QUERY_BYTES));
     let clock = Clock::new(|| SystemTime::UNIX_EPOCH);

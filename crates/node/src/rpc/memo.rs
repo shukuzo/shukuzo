@@ -1,6 +1,6 @@
 use crate::rpc::RpcError;
 use crate::rpc::answer::Response;
-use crate::rpc::concurrency::{Permits, Subscription, TARGET};
+use crate::rpc::concurrency::{Permits, Subscription, TARGET, owned_permit};
 use core::future::ready;
 use core::hash::BuildHasher as _;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -499,12 +499,7 @@ impl Memo {
                 Ok(Some(answer)) => return Ok(answer),
                 Ok(None) => false,
                 // reason: another connection's producer can refuse before starting.
-                Err(Failure::Busy)
-                    if matches!(response, Some(Output::Subscription(_)))
-                        && !self.pool.is_closed() =>
-                {
-                    true
-                }
+                Err(Failure::Busy) if matches!(response, Some(Output::Subscription(_))) => true,
                 Err(error) => return Err(error),
             };
             if retry_refused {
@@ -550,26 +545,15 @@ impl Memo {
     ) -> Option<Queued> {
         let mut running = producer?;
         let permits = match response {
-            Some(Output::Json(response) | Output::Scale(response)) => {
-                match response.acquire().await {
-                    Ok(permits) => Ok(permits),
-                    Err(_) => Err(Failure::Busy),
-                }
-            }
+            Some(Output::Json(response) | Output::Scale(response)) => response.acquire().await,
             Some(Output::Subscription(subscription)) => self.admit_subscription(subscription).await,
-            None => {
-                match tokio::time::timeout(TARGET, Arc::clone(&self.pool).acquire_owned()).await {
-                    Ok(Ok(permit)) => Ok(Arc::new((None, permit))),
-                    _ => Err(Failure::Busy),
+            None => match tokio::time::timeout(TARGET, owned_permit(&self.pool)).await {
+                Ok(permit) => Arc::new((None, permit)),
+                Err(_) => {
+                    running.finish(Outcome::Answer(Err(Failure::Busy)));
+                    return None;
                 }
-            }
-        };
-        let permits = match permits {
-            Ok(permits) => permits,
-            Err(error) => {
-                running.finish(Outcome::Answer(Err(error)));
-                return None;
-            }
+            },
         };
         running.admitted();
         // reason: a kept answer never moves captured state into a blocking task.
@@ -617,12 +601,11 @@ impl Memo {
         }));
         Some(queued)
     }
-    async fn admit_subscription(&self, subscription: &Subscription) -> Result<Permits, Failure> {
+    async fn admit_subscription(&self, subscription: &Subscription) -> Permits {
         let since = Instant::now();
-        let permit = Arc::clone(&self.pool).acquire_owned().await;
+        let permit = owned_permit(&self.pool).await;
         subscription.exclude_wait(since.elapsed());
-        let Ok(permit) = permit else { return Err(Failure::Busy) };
-        Ok(Arc::new((None, permit)))
+        Arc::new((None, permit))
     }
 }
 
@@ -775,7 +758,9 @@ mod tests {
         assert_eq!(bytes.as_ref(), b"ok");
     }
 
-    #[tokio::test]
+    /// A producer without output refuses once the pool stays full for `TARGET`; its follower
+    /// shares the refusal, and a subscription produces the answer itself once weight is free.
+    #[tokio::test(start_paused = true)]
     async fn a_subscription_produces_its_answer_when_the_shared_call_is_refused() {
         let memo = Arc::new(Memo::new(
             CALL_MEMO_BYTES,
@@ -783,11 +768,14 @@ mod tests {
             shukuzo_store::SeedableRandomState::fixed(),
         ));
         let key = || Key { block: H256::zero(), method: "read".to_owned(), arguments: Vec::new() };
+        let held = Arc::clone(memo.serving()).try_acquire_owned().unwrap();
         let call = response(1 << 20, &Id::Number(1));
-        let _held = call.acquire().await.unwrap();
-        let produce = memo.answer(key(), Some(Output::Scale(&call)), || {
-            |_| panic!("a refused call must never execute")
-        });
+        let refused = memo.answer(key(), None, || |_| panic!("a refused call must never execute"));
+        let produce = async move {
+            let refused = refused.await;
+            drop(held);
+            refused
+        };
         let follow = memo.answer(key(), Some(Output::Scale(&call)), || {
             |_| panic!("a call following a refused producer must receive the refusal")
         });

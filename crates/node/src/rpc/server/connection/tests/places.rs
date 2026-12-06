@@ -70,13 +70,9 @@ impl Listener {
     }
 
     async fn connect(&self) -> TcpStream {
-        self.connect_from(Ipv4Addr::LOCALHOST).await
-    }
-
-    async fn connect_from(&self, source: Ipv4Addr) -> TcpStream {
         let socket = TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(1024).unwrap();
-        socket.bind(SocketAddr::from((source, 0))).unwrap();
+        socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
         wait::completed("the client connects", socket.connect(self.address)).await.unwrap()
     }
 
@@ -219,36 +215,6 @@ async fn observed_http_input_keeps_its_place_while_waiting_for_credit() {
     echo(&mut newcomer, serving_new.as_mut(), 4).await;
     drop((active, newcomer));
     tokio::join!(serving_active, serving_new);
-    listener.stop().await;
-}
-
-/// An arrival replaces the longest idle connection of its own address when there is one, and
-/// the longest idle of any address otherwise.
-#[tokio::test]
-async fn an_arrival_replaces_an_idle_connection_of_its_own_address_first() {
-    let mut listener = Listener::new(2);
-    let mut other = listener.connect_from(Ipv4Addr::new(127, 0, 0, 2)).await;
-    let mut serving_other = core::pin::pin!(listener.next().await.serve());
-    echo(&mut other, serving_other.as_mut(), 1).await;
-    let mut same = listener.connect().await;
-    let mut serving_same = core::pin::pin!(listener.next().await.serve());
-    echo(&mut same, serving_same.as_mut(), 2).await;
-
-    let mut newcomer = listener.connect().await;
-    let admitted = listener.replace(&newcomer, serving_same.as_mut()).await;
-    eof(&mut same).await;
-    let mut serving_new = core::pin::pin!(admitted.serve());
-    echo(&mut newcomer, serving_new.as_mut(), 3).await;
-    echo(&mut other, serving_other.as_mut(), 4).await;
-
-    let mut third = listener.connect_from(Ipv4Addr::new(127, 0, 0, 3)).await;
-    let admitted = listener.replace(&third, serving_new.as_mut()).await;
-    eof(&mut newcomer).await;
-    let mut serving_third = core::pin::pin!(admitted.serve());
-    echo(&mut third, serving_third.as_mut(), 5).await;
-    echo(&mut other, serving_other.as_mut(), 6).await;
-    drop((other, third));
-    tokio::join!(serving_other, serving_third);
     listener.stop().await;
 }
 

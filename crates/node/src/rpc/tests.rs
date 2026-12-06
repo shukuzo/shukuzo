@@ -31,13 +31,6 @@ use crate::rpc::{
     storage_diff_forward,
 };
 
-impl crate::rpc::RpcError {
-    /// The code of the error object the call answers with.
-    pub(crate) fn code(self) -> i32 {
-        ErrorObjectOwned::from(self).code()
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_outer_receiver_releases_the_same_blocked_send() {
     const ANSWER: Duration = Duration::from_secs(3);
@@ -1225,7 +1218,7 @@ async fn storage_diff_with_backpressure(read: bool) {
             let connection = connection.clone();
             async move {
                 let mut ext = ext;
-                let _ = ext.insert(connection.acquire().await.unwrap());
+                let _ = ext.insert(connection.acquire().await);
                 let _ = ext.insert(connection);
                 diff.subscribe(
                     pending,
@@ -1270,8 +1263,7 @@ async fn storage_diff_with_backpressure(read: bool) {
     if read {
         // reason: observing a free slot races the producer's next continuation; queue the
         // competing admitted work so it owns the slot before the first event is consumed.
-        let call =
-            tokio::time::timeout(Duration::from_secs(3), control.resume()).await.unwrap().unwrap();
+        let call = tokio::time::timeout(Duration::from_secs(3), control.acquire()).await.unwrap();
         assert_eq!(control.calls().available_permits(), 0);
         assert_eq!(pool.available_permits(), 0);
         let first =
@@ -1319,7 +1311,7 @@ async fn storage_diff_closed_receiver_cancels_its_slot_wait() {
     let hash = store.chain().genesis_hash();
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
     let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
-    let permits = connection.acquire().await.unwrap();
+    let permits = connection.acquire().await;
     let (tx, mut rx) = mpsc::channel(1);
     tx.try_send(ArchiveStorageDiffEvent::StorageDiffDone).unwrap();
     let serving = connection.clone();
@@ -1333,7 +1325,7 @@ async fn storage_diff_closed_receiver_cancels_its_slot_wait() {
     })
     .await
     .unwrap();
-    let call = connection.acquire().await.unwrap();
+    let call = connection.acquire().await;
     let _ = rx.recv().await.unwrap();
     let event = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
     assert!(matches!(event, ArchiveStorageDiffEvent::StorageDiffDone));
@@ -2198,10 +2190,10 @@ async fn queued_paged_read(cancelled: bool) {
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
     let first = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
     let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
-    let held = first.acquire().await.unwrap();
+    let held = first.acquire().await;
     let read = async || {
         let permits =
-            connection.admit(callback, crate::rpc::concurrency::Admission::Pool).await?.unwrap();
+            connection.admit(callback, crate::rpc::concurrency::Admission::Pool).await.unwrap();
         let mut extensions = jsonrpsee::Extensions::new();
         let _ = extensions.insert(permits);
         let MethodCallback::Async(callback) = callback else {

@@ -384,6 +384,7 @@ fn subscription_server(
     let runtime = tokio::runtime::Handle::current();
     let mut config = crate::rpc::server::tests::configuration();
     config.max_subs_per_conn = 7;
+    config.message_buffer_capacity = 3;
     let store = Arc::downgrade(&node.store);
     node.pool.add_permits(permits - 1);
     crate::rpc::server::start(

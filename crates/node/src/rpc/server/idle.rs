@@ -202,6 +202,29 @@ mod tests {
         assert!(!idle.close_oldest(&LOCAL));
     }
 
+    /// An arrival chooses the longest-waiting connection of its own address even when another
+    /// address has waited longer, and the longest-waiting of any address when none of its own
+    /// waits.
+    #[test]
+    fn an_arrival_chooses_its_own_address_first() {
+        const OTHER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        const THIRD: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let idle = Idle::default();
+        let other = idle.register(&OTHER);
+        let older = idle.register(&LOCAL);
+        let newer = idle.register(&LOCAL);
+        let _ = other.park(&idle);
+        let _ = older.park(&idle);
+        let _ = newer.park(&idle);
+        assert!(idle.close_oldest(&LOCAL));
+        assert!(older.chosen());
+        assert!(!other.chosen());
+        assert!(!newer.chosen());
+        assert!(idle.close_oldest(&THIRD));
+        assert!(other.chosen());
+        assert!(!newer.chosen());
+    }
+
     /// The connection and the acceptor race for the same mark. Exactly one wins, and a mark
     /// taken back by the connection is never chosen.
     #[test]

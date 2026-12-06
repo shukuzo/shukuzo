@@ -112,8 +112,8 @@ async fn call_admits_a_slot_override_at_the_http_request_limit() {
     .unwrap();
     let address = server.listen_addrs()[0];
     let (request, _, _) = override_request_at_limit();
-    let reply = tokio::time::timeout(
-        crate::rpc::eth::tests::ANSWER,
+    let reply = shukuzo_test_utils::wait::completed(
+        "the call at the request limit answers",
         crate::rpc::server::tests::http(
             address,
             http::Method::POST,
@@ -122,8 +122,7 @@ async fn call_admits_a_slot_override_at_the_http_request_limit() {
             bytes::Bytes::from(request),
         ),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(reply.status(), http::StatusCode::OK);
     let answer: Value = serde_json::from_slice(reply.body()).unwrap();
     assert_eq!(answer.get("result"), Some(&json!("0x2a")), "{answer}");

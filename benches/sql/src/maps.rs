@@ -17,7 +17,6 @@ use frame_metadata::v14;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::meta_type;
 use shukuzo_core::merkle::{Entry, StorageBytes};
-use shukuzo_sql::session::Head;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
@@ -354,7 +353,7 @@ pub(crate) fn run() {
         let entry = Entry::Main(Entry::of(&prefix).into_owned());
         let typed = store.storage(&metadata, &entry).unwrap().unwrap();
         let complete = verify(&store, &head, &input, batch_rows);
-        let owner = Head::new(Arc::clone(&store));
+        let owner = query::head(Arc::clone(&store));
         let answer = |sql: &str| query::batch(&runtime, &owner, &head, sql);
         let run = |place: &str| {
             assert_eq!(store.head(), Some((last, head.hash())));

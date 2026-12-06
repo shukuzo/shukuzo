@@ -545,9 +545,8 @@ async fn queued_upgrade_preserves_large_websocket_messages_after_the_pending_ans
     let counted = Arc::clone(&entered);
     let released = Arc::clone(&release);
     connection.methods = Arc::new(Methods::from(held_module(counted, released)));
-    let shared = Arc::get_mut(&mut connection.shared).unwrap();
-    shared.input = Arc::clone(&root);
-    shared.call_slots = 2;
+    Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
+    Arc::get_mut(&mut connection.endpoint).unwrap().message_buffer = 2;
     let (first, first_value) = sized_request(1, Transport::Http, 128);
     let (mut pipeline, second_value) = sized_request(2, Transport::WebSocket, 64 << 10);
     let (third, third_value) = sized_request(3, Transport::WebSocket, 64 << 10);

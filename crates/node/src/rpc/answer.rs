@@ -1,5 +1,5 @@
 use crate::rpc::RpcError;
-use crate::rpc::concurrency::{Admission, Connection, Permits, TARGET};
+use crate::rpc::concurrency::{Admission, Connection, Permits, TARGET, owned_permit};
 use core::hash::BuildHasherDefault;
 use core::task::{Context, Poll, Waker};
 use futures::future::BoxFuture;
@@ -677,7 +677,7 @@ impl Request {
         slots: &Arc<tokio::sync::Semaphore>,
         rendering: Rendering,
     ) -> Result<Self, RpcError> {
-        let slot = Arc::clone(slots).acquire_owned().await.expect("answer admission stays open");
+        let slot = owned_permit(slots).await;
         let small = root.charge_wait(SMALL_BYTES).await?;
         Ok(Self::with_credit(maximum, body, connection, small, Some(slot), rendering))
     }
@@ -833,7 +833,7 @@ impl Response {
         self.maximum
     }
 
-    pub(crate) async fn acquire(&self) -> Result<Permits, RpcError> {
+    pub(crate) async fn acquire(&self) -> Permits {
         self.connection.acquire().await
     }
 
@@ -1308,7 +1308,7 @@ pub(crate) mod tests {
                     .unwrap();
             let view = request.response(&id).unwrap();
             let held = root.charge(allowance).unwrap();
-            let work = connection.acquire().await.unwrap();
+            let work = connection.acquire().await;
             let mut waiting = Box::pin(view.sdk(&id, Some(&work)));
             assert!(futures::poll!(waiting.as_mut()).is_pending());
             tokio::time::advance(TARGET / 2).await;
@@ -1339,7 +1339,7 @@ pub(crate) mod tests {
             Request::admitted(MAXIMUM, 0, connection.clone(), &root, &slots, Rendering::Native)
                 .await
                 .unwrap();
-        let work = connection.acquire().await.unwrap();
+        let work = connection.acquire().await;
         let held = root.charge(2 * MAXIMUM).unwrap();
         let (started, pending) = tokio::sync::oneshot::channel();
         let worker = tokio::task::spawn_blocking(move || {
@@ -1378,7 +1378,7 @@ pub(crate) mod tests {
         let view = request.response(&id).unwrap();
         let held = root.charge(allowance).unwrap();
         let error = {
-            let work = connection.acquire().await.unwrap();
+            let work = connection.acquire().await;
             let mut pending = Box::pin(view.sdk(&id, Some(&work)));
             assert!(futures::poll!(pending.as_mut()).is_pending());
             tokio::time::advance(TARGET).await;
@@ -1389,7 +1389,7 @@ pub(crate) mod tests {
         assert!(futures::poll!(reply.as_mut()).is_pending());
         tokio::time::advance(TARGET * 2).await;
         assert!(futures::poll!(reply.as_mut()).is_pending());
-        let next = connection.acquire().await.unwrap();
+        let next = connection.acquire().await;
         drop(held);
         let reply = reply.await.unwrap();
         let expected = MethodResponse::error(id, ErrorObjectOwned::from(RpcError::Busy));

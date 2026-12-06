@@ -1220,7 +1220,7 @@ async fn flight_new_do_get_is_refused_before_work() {
     drop(held);
 }
 
-async fn refused_operators(sql: &str) {
+async fn operators_wait_for_admission(sql: &str) {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
     let calls = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&calls);
@@ -1257,34 +1257,37 @@ async fn refused_operators(sql: &str) {
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
-    permits.close();
-    let error = tokio::time::timeout(Duration::from_secs(3), next)
-        .await
-        .expect("a closed serving pool must wake the waiting result")
-        .expect("a refused result must report its error")
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
     assert_eq!(
         calls.load(core::sync::atomic::Ordering::SeqCst),
         0,
         "an operator evaluated while the sole serving permit was occupied: {sql}"
     );
     drop(held);
+    let _ = tokio::time::timeout(Duration::from_secs(3), next)
+        .await
+        .expect("a freed serving permit must wake the waiting result")
+        .expect("the result continues")
+        .unwrap();
+    while let Some(batch) = delivery.next().await {
+        let _ = batch.unwrap();
+    }
+    assert!(calls.load(core::sync::atomic::Ordering::SeqCst) > 0, "{sql}");
 }
 
 #[tokio::test]
-async fn flight_refused_projection_evaluates_no_operators() {
-    refused_operators("SELECT observe_operator(1) AS value").await;
+async fn flight_projection_evaluates_operators_only_once_admitted() {
+    operators_wait_for_admission("SELECT observe_operator(1) AS value").await;
 }
 
 #[tokio::test]
-async fn flight_refused_partitions_evaluate_no_operators() {
-    refused_operators("SELECT observe_operator(1) UNION ALL SELECT observe_operator(2)").await;
+async fn flight_partitions_evaluate_operators_only_once_admitted() {
+    operators_wait_for_admission("SELECT observe_operator(1) UNION ALL SELECT observe_operator(2)")
+        .await;
 }
 
 #[tokio::test]
-async fn flight_refused_aggregate_evaluates_no_operators() {
-    refused_operators(
+async fn flight_aggregate_evaluates_operators_only_once_admitted() {
+    operators_wait_for_admission(
         "SELECT sum(value) FROM (SELECT observe_operator(1) AS value UNION ALL SELECT observe_operator(2) AS value)",
     )
     .await;

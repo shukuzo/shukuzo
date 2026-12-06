@@ -3,15 +3,14 @@
 //! inputs and services are prepared outside each window; those component lines are not additive
 //! replacements for the complete SQL preparation line.
 
-use crate::{memory, small};
+use crate::{memory, query, small};
 use arrow::array::RecordBatch;
 use datafusion::common::ParamValues;
 use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::session_state::SessionStateBuilder;
-use shukuzo_sql::session::Head;
-use shukuzo_sql::session::control::{PlanningWorker, StatementControl};
+use shukuzo_sql::session::control::StatementControl;
 use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -20,12 +19,8 @@ const ITERATIONS: u32 = 32;
 
 pub(crate) fn run() {
     let (_directory, store) = small::store();
-    let planning = Arc::new(
-        rayon::ThreadPoolBuilder::new().num_threads(1).stack_size(8 << 20).build().unwrap(),
-    );
-    let owner =
-        Head::new(store).with_planning_worker(PlanningWorker::new(move |job| planning.spawn(job)));
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+    let owner = query::head(store);
+    let runtime = query::runtime();
     let process = Arc::new(Semaphore::new(1));
     let connection = Arc::new(Semaphore::new(1));
     let session = || {

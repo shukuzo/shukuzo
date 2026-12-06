@@ -110,7 +110,7 @@ impl Simulation {
     pub(crate) async fn permits(&self, ext: &Extensions) -> Result<Permits, RpcError> {
         Ok(match (ext.get::<Permits>(), ext.get::<Connection>()) {
             (Some(permits), _) => Arc::clone(permits),
-            (None, Some(connection)) => connection.acquire().await?,
+            (None, Some(connection)) => connection.acquire().await,
             (None, None) => {
                 let Ok(permit) = Arc::clone(&self.serving).try_acquire_owned() else {
                     return Err(RpcError::Call(crate::rpc::memo::Failure::Busy));

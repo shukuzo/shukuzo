@@ -13,7 +13,6 @@ use datafusion::execution::memory_pool::MemoryConsumer;
 use frame_decode::storage::encode_storage_key_prefix;
 use parity_scale_codec::DecodeAll as _;
 use shukuzo_core::merkle::Entry;
-use shukuzo_sql::session::Head;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::runtime::Metadata;
 use shukuzo_store::schema::Storage;
@@ -196,7 +195,7 @@ pub(crate) fn run() {
     let range = store.unclosed().unwrap().unwrap();
     assert_eq!(*range.start() + BLOCKS_PER_FILE - 1, end);
     let metadata = small::metadata(&store, &head, CallContext::Offchain);
-    let owner = Head::new(Arc::clone(&store));
+    let owner = query::head(Arc::clone(&store));
     let runtime = query::runtime();
     let answer = |sql: &str| query::answer(&runtime, &owner, &head, sql);
     let mut declarations = Vec::new();

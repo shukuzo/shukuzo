@@ -68,7 +68,7 @@ use sc_service::{
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use shukuzo_core::block::Block;
 use shukuzo_executor::{Executor, create_cache_directory};
-use shukuzo_sql::session::control::PlanningWorker;
+use shukuzo_sql::session::control::{PLANNING_STACK_BYTES, PlanningWorker};
 use shukuzo_store::chain::{Chain, Request};
 use shukuzo_store::runtime::HostFunctions;
 use shukuzo_store::{End, Randomness, SeedableRandomState, Store};
@@ -261,9 +261,6 @@ pub const CALL_MEMO_BYTES: usize = crate::rpc::memo::CALL_MEMO_BYTES;
 /// Closing tasks one store runs at once, the closing pool's width on larger machines; it bounds
 /// simultaneous workspaces, not throughput.
 pub const CLOSING_WORKERS: usize = 8;
-
-/// Each planning worker's stack. At P workers the process reserves 8 P MiB of stack address space.
-pub const PLANNING_STACK_BYTES: usize = 8 << 20;
 
 /// The process's SQL planning pool, at available parallelism, separate from async serving and
 /// native source workers. Jobs retain their resources until they end, including after cancellation.

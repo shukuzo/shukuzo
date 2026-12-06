@@ -232,12 +232,7 @@ pub(crate) fn published_stream<I: Iterator<Item = Result<RecordBatch>> + Send + 
             .get_extension::<crate::session::control::StatementControl>();
         let permit = match state.context.session_config().get_extension::<tokio::sync::Semaphore>()
         {
-            Some(reads) => Some(
-                reads
-                    .acquire_owned()
-                    .await
-                    .map_err(crate::error::external("SQL native read pool closed"))?,
-            ),
+            Some(reads) => Some(crate::session::control::owned_permit(&reads).await),
             None => None,
         };
         SpawnedTask::spawn_blocking(move || {

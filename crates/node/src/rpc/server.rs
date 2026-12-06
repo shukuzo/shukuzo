@@ -38,9 +38,6 @@ const INPUT_BYTES: usize = 512 << 20;
 /// One node's JSON-RPC answer allowance, independent of request input and socket counts.
 const ANSWER_BYTES: usize = 1 << 30;
 
-/// An ordinary SDK metagraph request overlaps one runtime call and two commitment pages.
-const MIN_CONNECTION_CALLS: usize = 3;
-
 pub(crate) fn input() -> Result<Arc<Budget>, StoreError> {
     Budget::new(INPUT_BYTES).map(Arc::new).map_err(StoreError::from)
 }
@@ -101,7 +98,6 @@ pub(crate) struct Shared {
     input: Arc<Budget>,
     answers: Arc<Budget>,
     answer_slots: Arc<Semaphore>,
-    call_slots: usize,
     registrations: Arc<crate::rpc::answer::RegisteredMethods>,
     ids: Arc<dyn IdProvider>,
     node: tokio::runtime::Handle,
@@ -443,15 +439,13 @@ pub(crate) fn start(
         Some(provider) => Arc::new(Provided(provider)),
         None => Arc::new(EthereumIds),
     };
-    let (call_slots, requests) = request_slots(&endpoints, parallelism);
     #[expect(clippy::disallowed_types, reason = "the counter that `Shared::connections` declares")]
     let connections = AtomicUsize::new(0);
     let shared = Arc::new(Shared {
         pool: serving,
         input,
         answers: answers()?,
-        answer_slots: Arc::new(Semaphore::new(requests)),
-        call_slots,
+        answer_slots: Arc::new(Semaphore::new(answer_slots(&endpoints))),
         registrations: Arc::new(registrations),
         ids,
         node: runtime.clone(),
@@ -473,12 +467,9 @@ pub(crate) fn start(
     Ok((Server { addresses, stop: Stopped(Arc::new(stop)) }, methods))
 }
 
-/// The calls each connection can admit, and the requests the shared answer allowance covers.
-fn request_slots(bound: &[EndpointListener], parallelism: usize) -> (usize, usize) {
-    let call_slots = (parallelism / 2).max(MIN_CONNECTION_CALLS);
-    let sockets = bound.iter().map(|bound| widen(bound.endpoint.max_connections)).sum::<usize>();
-    let requests =
-        sockets.checked_mul(call_slots).expect("JSON-RPC request count fits usize").max(1);
+/// The requests the shared answer allowance covers at once, each with its small answer credit,
+/// beside the largest answer's completion; a request beyond them waits for a slot.
+fn answer_slots(bound: &[EndpointListener]) -> usize {
     let completion = bound
         .iter()
         .map(|bound| {
@@ -490,14 +481,12 @@ fn request_slots(bound: &[EndpointListener], parallelism: usize) -> (usize, usiz
         })
         .max()
         .expect("at least one bound JSON-RPC endpoint");
+    let slots = ANSWER_BYTES.saturating_sub(completion) / crate::rpc::answer::SMALL_BYTES;
     assert!(
-        requests
-            .checked_mul(crate::rpc::answer::SMALL_BYTES)
-            .and_then(|small| small.checked_add(completion))
-            .is_some_and(|required| required <= ANSWER_BYTES),
-        "JSON-RPC answer memory: --rpc-max-connections, serving parallelism, --rpc-max-request-size and --rpc-max-response-size exceed the shared answer allowance"
+        slots > 0,
+        "JSON-RPC answer memory: --rpc-max-request-size and --rpc-max-response-size exceed the shared answer allowance"
     );
-    (call_slots, requests)
+    slots
 }
 
 /// Starts the serving threads, each with the connections it is handed over a channel.

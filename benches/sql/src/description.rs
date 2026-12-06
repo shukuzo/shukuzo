@@ -13,7 +13,6 @@ use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
 use prost::Message as _;
 use shukuzo_sql::flight::{Clock, Connection, Server};
-use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -24,7 +23,7 @@ const ITERATIONS: u32 = 32;
 pub(crate) fn run() {
     let (_directory, store) = small::store();
     let head = store.finalized(None).unwrap().unwrap();
-    let owner = Arc::new(Head::new(store));
+    let owner = Arc::new(query::head(store));
     let runtime = query::runtime();
     let declared = query::plan(&runtime, &owner, &head, functions::SQL);
     let enabled = functions::names(&query::collect(&runtime, declared));

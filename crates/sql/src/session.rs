@@ -797,7 +797,7 @@ impl Session {
         // reason: providers hold what they read; status was the statement's last reader.
         drop(statement);
         let context = self.task_context();
-        let physical = physical_plan(&self.state, &plan, &planning).await?;
+        let physical = physical_plan(&mut self.state, &plan, &planning).await?;
         self.work.clear();
         // reason: native information-schema sources do not reserve their output batches.
         let output = MemoryConsumer::new("SQL output").register(context.memory_pool());
@@ -836,7 +836,8 @@ impl Session {
         self.planning(sql, parameters, |mut session, sql, parameters| async move {
             let (plan, statement) =
                 session.prepare_inner(&sql, parameters, Relations::Declared).await?;
-            let schema = physical_plan(&session.state, &plan, &statement.control).await?.schema();
+            let schema =
+                physical_plan(&mut session.state, &plan, &statement.control).await?.schema();
             Ok(exported::SchemaResult::new(
                 schema,
                 statement.field_owners(),
@@ -996,10 +997,14 @@ fn normalization(state: &SessionState) -> planning::Normalization {
 
 /// Checks the optimized logical shape before physical planning; `checked_read` has checked `plan`.
 async fn physical_plan(
-    state: &SessionState,
+    state: &mut SessionState,
     plan: &LogicalPlan,
     control: &planning::Planning,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+    // reason: without the statement's options DataFusion gives each function expression default
+    // options of its own, and every comparison of two such expressions renders both in full.
+    let options = Arc::clone(state.config_options());
+    state.execution_props_mut().config_options = Some(options);
     let optimized = state.optimize(plan)?;
     control.check(&optimized)?;
     let physical = state.query_planner().create_physical_plan(&optimized, state).await?;

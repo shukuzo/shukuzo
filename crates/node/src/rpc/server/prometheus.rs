@@ -19,6 +19,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
+use crate::rpc::concurrency::owned_permit;
+
 /// Scrapers hold their places between requests; excess sockets close before HTTP parsing.
 const MAX_CONNECTIONS: usize = 64;
 /// HTTP/2 requests per admitted socket, including requests waiting to scrape.
@@ -58,13 +60,11 @@ impl Scrape {
 
     async fn bytes(&self, route: Route) -> Result<(Bytes, Option<OwnedSemaphorePermit>), Error> {
         let Route::Metrics = route else {
-            let _serving_guard =
-                Arc::clone(&self.serving).acquire_owned().await.map_err(io::Error::other)?;
+            let _serving_guard = owned_permit(&self.serving).await;
             return Ok((Bytes::from_static(b"Not found."), None));
         };
-        let collecting =
-            Arc::clone(&self.collecting).acquire_owned().await.map_err(io::Error::other)?;
-        let serving = Arc::clone(&self.serving).acquire_owned().await.map_err(io::Error::other)?;
+        let collecting = owned_permit(&self.collecting).await;
+        let serving = owned_permit(&self.serving).await;
         let registry = self.registry.clone();
         crate::blocking::run(move || {
             // reason: a collector panic must unwind into the join and the listener's supervisor.

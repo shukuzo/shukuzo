@@ -12,6 +12,7 @@ use jsonrpsee::core::server::Methods;
 use sc_service::config::RpcBatchRequestConfig;
 use serde_json::{Value, json};
 use shukuzo_core::memory::Budget;
+use shukuzo_test_utils::wait;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -46,7 +47,6 @@ fn shared() -> Arc<Shared> {
         input: crate::rpc::server::input().unwrap(),
         answers: crate::rpc::server::answers().unwrap(),
         answer_slots: Arc::new(Semaphore::new(8)),
-        call_slots: 1,
         registrations: Arc::new(crate::rpc::answer::RegisteredMethods::default()),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
@@ -109,7 +109,7 @@ async fn http(timeout: Duration) -> (Connection, TcpStream, watch::Sender<bool>)
 }
 
 async fn answer(client: &mut TcpStream, received: &mut Vec<u8>) -> Value {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    wait::completed("the HTTP response completes", async {
         loop {
             let mut headers = [httparse::EMPTY_HEADER; 16];
             let mut response = httparse::Response::new(&mut headers);
@@ -132,7 +132,14 @@ async fn answer(client: &mut TcpStream, received: &mut Vec<u8>) -> Value {
         }
     })
     .await
-    .expect("the HTTP response did not complete")
+}
+
+/// Lets `period` pass on the paused clock while nothing waits on a socket, so no readiness
+/// races the clock's jump to the next timer.
+async fn idle(period: Duration) {
+    tokio::time::pause();
+    tokio::time::sleep(period).await;
+    tokio::time::resume();
 }
 
 #[tokio::test]
@@ -194,7 +201,7 @@ async fn incomplete_http_requests_keep_the_input_deadline() {
         .await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn idle_http_connections_release_their_places_when_the_client_closes() {
     let (connection, mut client, _stop) = http(FIRST_REQUEST).await;
     let endpoint = Arc::clone(&connection.endpoint);
@@ -208,18 +215,18 @@ async fn idle_http_connections_release_their_places_when_the_client_closes() {
                 answer(&mut client, &mut Vec::new()).await,
                 json!({"jsonrpc":"2.0", "id":1, "result":"ok"})
             );
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            idle(Duration::from_secs(60)).await;
             assert!(!served.is_finished());
             assert!(endpoint.sockets.admit(&peer.ip()).is_none());
             drop(client);
-            tokio::time::timeout(Duration::from_secs(3), served).await.unwrap().unwrap();
+            wait::completed("the connection ends after its client closes", served).await.unwrap();
             assert_eq!(open.load(Ordering::Relaxed), 0);
             assert!(endpoint.sockets.admit(&peer.ip()).is_some());
         })
         .await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn http_keep_alive_answers_a_second_request_after_sixty_seconds() {
     let (connection, mut client, _stop) = http(FIRST_REQUEST).await;
     let local = tokio::task::LocalSet::new();
@@ -231,14 +238,14 @@ async fn http_keep_alive_answers_a_second_request_after_sixty_seconds() {
                 answer(&mut client, &mut received).await,
                 json!({"jsonrpc":"2.0", "id":1, "result":"ok"})
             );
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            idle(Duration::from_secs(60)).await;
             client.write_all(&request(2)).await.unwrap();
             assert_eq!(
                 answer(&mut client, &mut received).await,
                 json!({"jsonrpc":"2.0", "id":2, "result":"ok"})
             );
             drop(client);
-            tokio::time::timeout(Duration::from_secs(3), served).await.unwrap().unwrap();
+            wait::completed("the connection ends after its client closes", served).await.unwrap();
         })
         .await;
 }
@@ -289,9 +296,7 @@ async fn http_admission_drains_earlier_output() {
             third["id"] = 3.into();
             assert_eq!(answer(&mut client, &mut received).await, third);
             drop(client);
-            shukuzo_test_utils::wait::completed("the pipelined HTTP connection ends", served)
-                .await
-                .unwrap();
+            wait::completed("the pipelined HTTP connection ends", served).await.unwrap();
             drop(held);
             assert_eq!(root.remaining_shared(), root.limit());
         })
@@ -650,8 +655,10 @@ async fn pipelined_health_proxy_preserves_disconnect_cancellation() {
         .await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn stalled_http_output_releases_its_connection() {
+/// A loopback connection whose server send buffer and client receive buffer are set, which turns
+/// off the kernel's autotuning: macOS grows a buffer it sizes itself once the writer meets
+/// `WouldBlock`. Returns the client, the server's stream and peer, and the bytes both buffers hold.
+async fn fixed_buffers() -> (TcpStream, TcpStream, SocketAddr, usize) {
     let listener = TcpSocket::new_v4().unwrap();
     listener.set_send_buffer_size(1024).unwrap();
     let send = listener.send_buffer_size().unwrap() as usize;
@@ -662,15 +669,26 @@ async fn stalled_http_output_releases_its_connection() {
     let receive = client.recv_buffer_size().unwrap() as usize;
     let client = client.connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
+    (client, stream, peer, send + receive)
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_http_output_releases_its_connection() {
+    let (client, stream, peer, _) = fixed_buffers().await;
     let (mut connection, _stop) = connection(stream, peer, FIRST_REQUEST);
     let endpoint = Arc::clone(&connection.endpoint);
     let open = Arc::clone(&connection._open.0);
     assert!(endpoint.sockets.admit(&peer.ip()).is_none());
     connection.socket.requested();
-    connection.out.push(Chunk::Bytes(vec![0; send + receive + WRITE_BYTES]));
     connection.stream.writable().await.unwrap();
-    connection.out.write(&connection.stream).unwrap();
-    assert!(!connection.out.is_empty());
+    let filler = vec![0; WRITE_BYTES];
+    let full = loop {
+        if let Err(error) = connection.stream.try_write(&filler) {
+            break error;
+        }
+    };
+    assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+    connection.out.push(Chunk::Bytes(filler));
     let written = tokio::time::timeout(KEEPALIVE_TIMEOUT * 2, connection.flushed())
         .await
         .expect("a client withholding reads kept the HTTP flush alive");
@@ -690,24 +708,15 @@ async fn stalled_http_output_releases_its_connection() {
 /// stops, receives all of it.
 #[tokio::test]
 async fn slow_http_output_is_written_whole() {
-    let listener = TcpSocket::new_v4().unwrap();
-    listener.set_send_buffer_size(1024).unwrap();
-    let send = listener.send_buffer_size().unwrap() as usize;
-    listener.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-    let listener = listener.listen(1).unwrap();
-    let client = TcpSocket::new_v4().unwrap();
-    client.set_recv_buffer_size(1024).unwrap();
-    let receive = client.recv_buffer_size().unwrap() as usize;
-    let mut client = client.connect(listener.local_addr().unwrap()).await.unwrap();
-    let (stream, peer) = listener.accept().await.unwrap();
+    let (mut client, stream, peer, held) = fixed_buffers().await;
     let (mut connection, _stop) = connection(stream, peer, FIRST_REQUEST);
-    let total = 6 * (send + receive);
+    let total = 6 * held;
     connection.out.push(Chunk::Bytes(vec![7; total]));
     connection.socket.requested();
     let started = tokio::time::Instant::now();
     let reading = async {
         let mut received = Vec::new();
-        let mut buffer = vec![0; send + receive];
+        let mut buffer = vec![0; held];
         while received.len() < total {
             if started.elapsed() <= KEEPALIVE_TIMEOUT {
                 tokio::time::sleep(KEEPALIVE_TIMEOUT / 4).await;

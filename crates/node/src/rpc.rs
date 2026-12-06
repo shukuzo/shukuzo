@@ -1764,14 +1764,12 @@ impl Events<'_> {
         if let Some(connection) = &self.connection {
             let resumed = tokio::runtime::Handle::current().block_on(async {
                 tokio::select! {
-                    result = connection.resume() => Some(result),
+                    work = connection.acquire() => Some(work),
                     () = self.tx.closed() => None,
                 }
             });
-            match resumed {
-                Some(Ok(work)) => self.permits = Some(work),
-                Some(Err(_)) | None => return false,
-            }
+            let Some(work) = resumed else { return false };
+            self.permits = Some(work);
         }
         true
     }

@@ -17,7 +17,6 @@ use arrow_flight::{Action, ActionType, Criteria, Empty, FlightDescriptor, Ticket
 use futures::TryStreamExt as _;
 use prost::Message as _;
 use shukuzo_sql::flight::{Clock, Connection, Server};
-use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -85,7 +84,7 @@ impl Calls {
 pub(crate) fn run() {
     let (_directory, store) = small::store();
     let calls = Calls {
-        server: Server::new(Arc::new(Head::new(store)), memory::QUERY_BYTES, 2, None),
+        server: Server::new(Arc::new(query::head(store)), memory::QUERY_BYTES, 2, None),
         connection: Arc::new(Connection::new(memory::QUERY_BYTES)),
         clock: Clock::new(|| SystemTime::UNIX_EPOCH),
         runtime: query::runtime(),

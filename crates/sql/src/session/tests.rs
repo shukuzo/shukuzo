@@ -379,7 +379,7 @@ async fn token_bound_statements_fit_the_work_budget() {
     };
     let (_directory, store) = crate::history::tests::genesis_store(4);
     let head = store.authority_set().head().unwrap().clone();
-    let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
+    let mut session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
     let mut statements = vec![
         at_bound("SELECT 0", "+0", "", " v"),
         at_bound("SELECT number FROM blocks WHERE number=1", " OR number=0", "", ""),
@@ -422,7 +422,7 @@ async fn token_bound_statements_fit_the_work_budget() {
         assert!(statement.control.work() <= planning::MAX_WORK);
         assert!(validation_callbacks(&plan) <= 2 * planning::MAX_WORK);
         let physical =
-            super::physical_plan(&session.state, &plan, &statement.control).await.unwrap();
+            super::physical_plan(&mut session.state, &plan, &statement.control).await.unwrap();
         assert!(!physical.schema().fields().is_empty());
     }
 }
