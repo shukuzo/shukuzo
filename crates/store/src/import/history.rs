@@ -718,7 +718,7 @@ impl History {
         // reason: the versions this reader returns lie in its sources' windows, so it serves from
         // their first block; with no source it reads nothing below the capture's head.
         let mut block = self.head.header().number;
-        for point::latest::LatestSource { kind, physical: range, window, absent: _ } in sources {
+        for point::latest::LatestSource { kind, physical: range, window } in sources {
             let (Storage::Snapshot(source) | Storage::Changes(source)) = kind;
             if source != entry {
                 return Err(StoreError::InvalidSource);
@@ -1107,7 +1107,7 @@ impl History {
         entry: &Entry,
         occurrence: Occurrence,
         blocks: &RangeInclusive<u32>,
-        budget: &Arc<shukuzo_core::memory::Budget>,
+        budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<(), StoreError> {
         let start = *blocks.start();
         if occurrence == Occurrence::Keys
@@ -1116,17 +1116,12 @@ impl History {
         {
             return Err(StoreError::MissingParentState { block: start });
         }
-        let mut working = budget.charge(CODE.len())?;
+        let mut working = crate::import::charge(budget, CODE.len())?;
         let code = Entry::Main(Entry::of(CODE).into_owned());
         let selected = availability::entries([&code], &mut working)?;
         let parent = start.saturating_sub(1);
         availability::require(
-            &self.select(
-                &selected,
-                parent..=blocks.end().saturating_sub(1),
-                &selected,
-                Some(budget),
-            )?,
+            &self.select(&selected, parent..=blocks.end().saturating_sub(1), &selected, budget)?,
             &selected,
         )?;
         let sources = self.indices.get(entry).ok_or(StoreError::UnknownIndex { block: start })?;
@@ -1159,7 +1154,7 @@ impl History {
                 }
                 let requested = availability::entries([source], &mut working)?;
                 availability::require(
-                    &self.select(&requested, span.clone(), &requested, Some(budget))?,
+                    &self.select(&requested, span.clone(), &requested, budget)?,
                     &requested,
                 )?;
             }
@@ -1169,7 +1164,7 @@ impl History {
             if !bodies.is_empty() {
                 let requested = availability::entries([&Entry::Extrinsics], &mut working)?;
                 availability::require(
-                    &self.select(&requested, bodies, &requested, Some(budget))?,
+                    &self.select(&requested, bodies, &requested, budget)?,
                     &requested,
                 )?;
             }
@@ -1182,14 +1177,14 @@ impl History {
         store: &Store,
         start: u32,
         parent: u32,
-        budget: &Arc<shukuzo_core::memory::Budget>,
+        budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<(), StoreError> {
         let (typed, _charge) = crate::code::history::typed_in(
             store,
             self.lookup_publication(start),
             parent..=parent,
             None,
-            Some(budget),
+            budget,
         )?;
         if !typed.iter().any(|(range, metadata, _)| range.contains(&parent) && metadata.is_some()) {
             return Err(StoreError::MissingMetadata { block: parent });

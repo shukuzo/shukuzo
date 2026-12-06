@@ -33,7 +33,7 @@ fn setup(
     (directory, blocks, source, store)
 }
 
-fn attempt(store: &Store, source: &Db) -> Result<(), ImportError> {
+fn attempt(store: &Arc<Store>, source: &Db) -> Result<(), ImportError> {
     let (running, _stopped) = tokio::sync::oneshot::channel();
     import::import(store, source, Storage::default(), &running)
 }

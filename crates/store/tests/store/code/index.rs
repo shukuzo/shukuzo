@@ -1,10 +1,9 @@
 use core::num::NonZeroU32;
 use core::ops::RangeInclusive;
-use core::sync::atomic;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Cursor, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{Cursor, Read as _, Write as _};
 use std::sync::Arc;
 
 use frame_decode::storage::encode_storage_key_prefix;
@@ -594,8 +593,9 @@ fn derived_changes_survive_reopen() {
             vec![(Kind::Storage(Storage::Changes(entry("First"))), 28)],
             vec![(Kind::Storage(Storage::Changes(Entry::Extrinsics)), 28)],
         ];
-        // reason: a query prepares an index the store lacks from every source its declaration
-        // names, here on a copy whose catalogue lost the index file and the sources `omitted`.
+        // reason: closing writes an index the store lacks from every source its declaration
+        // names, here on a copy whose catalogue lost the index file and the sources `omitted`;
+        // a range it cannot derive stays without a file, and a query refuses it.
         let prepared = |omitted: &[(Kind, u32)]| {
             let copies = shukuzo_test_utils::directory::scratch();
             let copied = copies.path().join("store");
@@ -618,6 +618,7 @@ fn derived_changes_survive_reopen() {
             write.commit().unwrap();
             drop(db);
             let store = crate::code::open(&copied, &document, None);
+            store.close_all()?;
             let head = store.finalized(None).unwrap().unwrap();
             prepare(&store, &head, 29..=31)?;
             prepare_kind(&store, &head, Occurrence::Signers, 29..=31)?;
@@ -1395,35 +1396,40 @@ fn unclosed_index_preparation_preserves_native_terms() {
                 Ok(true)
             },
         );
-        let prepared = prepare(&store, &head, blocks.clone());
+        let prepared = lookup_rows(&store, &head, blocks.clone(), &[]);
         original.unwrap();
-        prepared.expect("complete unclosed sources must prepare native Index terms");
-        prepare(&store, &head, *blocks.start()..=*blocks.start())
-            .expect("complete unclosed sources must prepare a partial native Index role");
-        let _ = store.pin(&kind, *blocks.start()).unwrap();
         expected.sort_unstable_by(|left, right| {
             (left.key(), left.block).cmp(&(right.key(), right.block))
         });
         assert_ne!(expected, []);
         counts.push(expected.len());
-        let mut oracle = tempfile::tempfile().unwrap();
-        let _ = shukuzo_store::file::write_test(
-            &mut oracle,
-            shukuzo_test_utils::directory::scratch().path(),
-            store.chain(),
-            &kind,
-            &Range::Changes(blocks.clone()),
-            &expected,
-            32 << 20,
-        )
-        .unwrap();
-        let _ = oracle.seek(SeekFrom::Start(0)).unwrap();
-        let mut expected_bytes = Vec::new();
-        let _ = oracle.read_to_end(&mut expected_bytes).unwrap();
-        assert_eq!(
-            pinned(&store, &kind, *blocks.start()),
-            expected_bytes,
-            "unclosed preparation must preserve native key Index bytes"
+        assert_eq!(prepared, expected, "unclosed blocks answer the native key Index rows");
+        let members = expected
+            .iter()
+            .map(|row| {
+                let mut input = row.key();
+                let _ = Vec::<u8>::decode(&mut input).unwrap();
+                row.key()[..row.key().len() - input.len()].to_vec()
+            })
+            .collect::<BTreeSet<_>>();
+        assert!(members.len() > 1);
+        for member in &members {
+            let mut under = expected.clone();
+            under.retain(|row| row.key().starts_with(member));
+            assert_eq!(
+                lookup_rows(&store, &head, blocks.clone(), member),
+                under,
+                "a lookup holds only the open rows under its prefixes"
+            );
+        }
+        let first = *blocks.start();
+        let mut partial = expected.clone();
+        partial.retain(|row| row.block == first);
+        assert_eq!(lookup_rows(&store, &head, first..=first, &[]), partial);
+        assert_matches!(
+            store.pin(&kind, first),
+            Err(ref error) if error.kind() == ErrorKind::Unavailable,
+            "a lookup publishes nothing"
         );
     }
     assert_eq!(
@@ -1431,6 +1437,46 @@ fn unclosed_index_preparation_preserves_native_terms() {
         [counts[0], counts[0]],
         "key derivation is independent of address resolution"
     );
+}
+
+/// Every key row under `prefix` of the account index over `blocks` at `head` a query's lookup
+/// prepared for `prefix` holds, in key and block order.
+fn lookup_rows(
+    store: &Arc<Store>,
+    head: &shukuzo_store::finality::Finalized,
+    blocks: RangeInclusive<u32>,
+    prefix: &[u8],
+) -> Vec<shukuzo_store::file::Row> {
+    let history = store
+        .history(
+            head,
+            &[shukuzo_store::import::Requested {
+                entries: Some(BTreeSet::from([index()])),
+                blocks: blocks.clone(),
+            }],
+            None,
+        )
+        .unwrap();
+    let budget = crate::budget();
+    let prepared = store
+        .prepare_lookup(
+            Arc::new(history),
+            index(),
+            Occurrence::Keys,
+            blocks,
+            &[prefix],
+            &budget,
+            &|| true,
+        )
+        .unwrap();
+    let mut charge = budget.charge(0).unwrap();
+    let mut rows = prepared
+        .rows(&[], usize::MAX, &mut charge, &|| true)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows.sort_unstable_by(|left, right| (left.key(), left.block).cmp(&(right.key(), right.block)));
+    rows
 }
 
 /// Prepares the account index over `blocks` at `head` as a query does.
@@ -1457,7 +1503,15 @@ fn prepare_kind(
         None,
     )?;
     store
-        .prepare_lookup(Arc::new(history), index(), occurrence, blocks, &crate::budget(), &|| true)
+        .prepare_lookup(
+            Arc::new(history),
+            index(),
+            occurrence,
+            blocks,
+            &[&[]],
+            &crate::budget(),
+            &|| true,
+        )
         .map(drop)
 }
 
@@ -1719,6 +1773,7 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
             index(),
             Occurrence::Keys,
             blocks.clone(),
+            &[&[]],
             &small,
             &|| true,
         ) {
@@ -1736,6 +1791,7 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
             index(),
             Occurrence::Keys,
             blocks.clone(),
+            &[&[]],
             &budget,
             &|| false,
         ) {
@@ -1747,183 +1803,11 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
             store.pin(&kind, *blocks.start()),
             Err(ref error) if error.kind() == ErrorKind::Unavailable
         );
-        let names = || {
-            fs::read_dir(directory.path())
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .filter(|name| {
-                    name.to_str().is_some_and(|name| {
-                        name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    })
-                })
-                .collect::<BTreeSet<_>>()
-        };
-        let before = names();
-        // reason: the first-history snapshot request reads from the point before
-        // `first + 1`, which `history`, captured from `blocks`, does not cover.
-        let covering = Arc::new(
-            store
-                .history(
-                    &head,
-                    &[shukuzo_store::import::Requested {
-                        entries: Some(BTreeSet::from([index()])),
-                        blocks: blocks.clone(),
-                    }],
-                    None,
-                )
-                .unwrap(),
-        );
-        let remaining = budget.remaining_shared();
-        {
-            let installed = atomic::AtomicUsize::new(0);
-            let error = match store.prepare_lookup(
-                Arc::clone(&covering),
-                index(),
-                Occurrence::Keys,
-                blocks.clone(),
-                &budget,
-                &|| {
-                    let added = fs::read_dir(directory.path())
-                        .unwrap()
-                        .map(|entry| entry.unwrap().file_name())
-                        .filter(|name| {
-                            name.to_str().is_some_and(|name| {
-                                name.len() == 64
-                                    && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-                            }) && !before.contains(name)
-                        })
-                        .count();
-                    let _ = installed.fetch_max(added, atomic::Ordering::Relaxed);
-                    added == 0
-                },
-            ) {
-                Ok(_) => panic!("post-staging cancellation must not publish Index coverage"),
-                Err(error) => error,
-            };
-            assert_eq!(error.kind(), ErrorKind::Request);
-            assert_eq!(
-                installed.load(atomic::Ordering::Relaxed),
-                1,
-                "cancellation must occur after one canonical Index output was installed"
-            );
-            assert_eq!(budget.remaining_shared(), remaining);
-            assert_eq!(
-                names(),
-                before,
-                "cancelled preparation must remove its newly owned canonical output"
-            );
-            assert_matches!(
-                store.pin(&kind, *blocks.start()),
-                Err(ref error) if error.kind() == ErrorKind::Unavailable
-            );
-        }
-        let refuse = |store: &Arc<Store>,
-                      history: Arc<_>,
-                      span: RangeInclusive<u32>,
-                      admit_preview: bool| {
-            let existing: Vec<_> = before
-                .iter()
-                .map(|name| (name, fs::read(directory.path().join(name)).unwrap()))
-                .collect();
-            let installed = Arc::new(atomic::AtomicBool::new(false));
-            let observed = Arc::clone(&installed);
-            let accounted = atomic::AtomicUsize::new(0);
-            let output = directory.path().to_owned();
-            let prior = before.clone();
-            let preview = atomic::AtomicBool::new(admit_preview);
-            let admitted = budget.child_with_reservation(move |bytes| {
-                if bytes > accounted.load(atomic::Ordering::Relaxed) {
-                    for entry in fs::read_dir(&output).unwrap() {
-                        let name = entry.unwrap().file_name();
-                        if name.to_str().is_some_and(|name| {
-                            name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        }) && !prior.contains(&name)
-                        {
-                            if preview.swap(false, atomic::Ordering::Relaxed) {
-                                break;
-                            }
-                            observed.store(true, atomic::Ordering::Relaxed);
-                            return Err(shukuzo_core::memory::MemoryError::Exhausted);
-                        }
-                    }
-                }
-                accounted.store(bytes, atomic::Ordering::Relaxed);
-                Ok(())
-            });
-            let from = *span.start();
-            let error = match store.prepare_lookup(
-                history,
-                index(),
-                Occurrence::Keys,
-                span,
-                &admitted,
-                &|| true,
-            ) {
-                Ok(_) => panic!("post-staging refusal must not publish Index coverage"),
-                Err(error) => error,
-            };
-            assert_eq!(error.kind(), ErrorKind::Exhausted);
-            assert!(
-                installed.load(atomic::Ordering::Relaxed),
-                "resource refusal must occur after a canonical Index output was installed"
-            );
-            drop(admitted);
-            assert_eq!(budget.remaining_shared(), remaining);
-            assert_eq!(
-                names(),
-                before,
-                "refused preparation must remove its newly owned canonical output"
-            );
-            for (name, bytes) in existing {
-                assert_eq!(fs::read(directory.path().join(name)).unwrap(), bytes);
-            }
-            assert_matches!(
-                store.pin(&kind, from),
-                Err(ref error) if error.kind() == ErrorKind::Unavailable
-            );
-        };
-        refuse(&store, covering, blocks.clone(), false);
-        drop((history, store));
-        let store = crate::code::open(directory.path(), &document, None);
-        assert_eq!(names(), before);
-        assert_matches!(
-            store.pin(&kind, *blocks.start()),
-            Err(ref error) if error.kind() == ErrorKind::Unavailable
-        );
-        let history = Arc::new(
-            store
-                .history(
-                    &head,
-                    &[shukuzo_store::import::Requested {
-                        entries: Some(BTreeSet::from([index()])),
-                        blocks: blocks.clone(),
-                    }],
-                    None,
-                )
-                .unwrap(),
-        );
-        // Allow the prospective catalogue reservation, then refuse result capture.
-        refuse(&store, Arc::clone(&history), blocks.clone(), true);
-        let prepared = store.prepare_lookup(
-            Arc::clone(&history),
-            index(),
-            Occurrence::Keys,
-            blocks.clone(),
-            &budget,
-            &|| true,
-        );
         original.unwrap();
-        let complete =
-            prepared.expect("query-specific Index sources must be complete before lookup");
-        assert_eq!(complete.entry(), &index());
-        assert_eq!(complete.blocks(), blocks);
-        assert!(
-            complete
-                .files()
-                .any(|(kind, range)| matches!(kind, Storage::Changes(_)) && range == blocks)
-        );
-        drop(complete);
-        let held = pinned(&store, &kind, *blocks.start());
+        expected.sort_unstable_by(|left, right| {
+            (left.key(), left.block).cmp(&(right.key(), right.block))
+        });
+        assert_ne!(expected, []);
         let lookup = Arc::new(
             shukuzo_core::memory::Budget::new(shukuzo_store::import::BATCH_BYTES / 2).unwrap(),
         );
@@ -1933,40 +1817,37 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
                 index(),
                 Occurrence::Keys,
                 blocks.clone(),
+                &[&[]],
                 &lookup,
                 &|| true,
             )
-            .expect("complete coverage must not rebuild native ordering input");
+            .expect("open blocks prepare within a lookup's own budget");
+        assert_eq!(complete.entry(), &index());
         assert_eq!(complete.blocks(), blocks);
-        assert_eq!(pinned(&store, &kind, *blocks.start()), held);
-        assert_eq!(store.finalized(None).unwrap().unwrap(), head);
-
-        expected.sort_unstable_by(|left, right| {
+        assert_eq!(complete.files().count(), 0, "open blocks have no files");
+        let mut charge = lookup.charge(0).unwrap();
+        let mut rows = complete
+            .rows(&[], usize::MAX, &mut charge, &|| true)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows.sort_unstable_by(|left, right| {
             (left.key(), left.block).cmp(&(right.key(), right.block))
         });
-        assert_ne!(expected, []);
-        let mut oracle = tempfile::tempfile().unwrap();
-        let _ = shukuzo_store::file::write_test(
-            &mut oracle,
-            shukuzo_test_utils::directory::scratch().path(),
-            store.chain(),
-            &kind,
-            &Range::Changes(blocks.clone()),
-            &expected,
-            32 << 20,
-        )
-        .unwrap();
-        let _ = oracle.seek(SeekFrom::Start(0)).unwrap();
-        let mut expected_bytes = Vec::new();
-        let _ = oracle.read_to_end(&mut expected_bytes).unwrap();
-        assert_eq!(
-            pinned(&store, &kind, *blocks.start()),
-            expected_bytes,
-            "query-specific preparation must preserve native key Index bytes"
+        assert_eq!(rows, expected, "query-specific preparation must derive the native key rows");
+        drop((rows, charge, complete));
+        assert_matches!(
+            store.pin(&kind, *blocks.start()),
+            Err(ref error) if error.kind() == ErrorKind::Unavailable
         );
-        drop((complete, history, store));
+        assert_eq!(store.finalized(None).unwrap().unwrap(), head);
+        drop((history, store));
         let reopened = crate::code::open(directory.path(), &document, None);
-        assert_eq!(pinned(&reopened, &kind, *blocks.start()), expected_bytes);
+        assert_eq!(lookup_rows(&reopened, &head, blocks.clone(), &[]), expected);
+        assert_matches!(
+            reopened.pin(&kind, *blocks.start()),
+            Err(ref error) if error.kind() == ErrorKind::Unavailable
+        );
     }
 }
 
@@ -1988,11 +1869,30 @@ fn syncs(registry: &substrate_prometheus_endpoint::Registry) -> BTreeMap<String,
 /// counts each.
 #[test]
 fn index_publication_counts_its_directory_synchronization() {
-    // reason: the source has not closed its range, so a query prepares the index from the kept
-    // segments and publishes it.
+    // reason: closing writes the index with the range; a store that lost the index file
+    // derives it again in its closing pass and publishes it alone.
     let (directory, source) = withheld();
+    source.close_all().unwrap();
     let chain = Arc::clone(source.chain());
     drop(source);
+    let db = Database::open(directory.path().join("store.redb")).unwrap();
+    let write = db.begin_write().unwrap();
+    {
+        let mut files = write.open_table(crate::code::FILES).unwrap();
+        let kind = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
+        let derived: Vec<_> = files
+            .iter()
+            .unwrap()
+            .map(|row| row.unwrap().0.value())
+            .filter(|(entry, _)| entry == &kind)
+            .collect();
+        assert_ne!(derived, []);
+        for key in derived {
+            assert!(files.remove(key).unwrap().is_some());
+        }
+    }
+    write.commit().unwrap();
+    drop(db);
     let registry = substrate_prometheus_endpoint::Registry::new();
     let receiver = Store::open(
         directory.path(),
@@ -2008,9 +1908,8 @@ fn index_publication_counts_its_directory_synchronization() {
         &crate::RANDOMNESS,
     )
     .unwrap();
-    let head = receiver.finalized(None).unwrap().unwrap();
     let before = syncs(&registry);
-    prepare(&receiver, &head, 30..=31).unwrap();
+    receiver.close_all().unwrap();
     let after = syncs(&registry);
     let delta = |file: &str| after[file] - before[file];
     assert!(delta("history") > 0, "{before:?} {after:?}");
@@ -2020,7 +1919,7 @@ fn index_publication_counts_its_directory_synchronization() {
     assert_eq!(change_rows(&receiver, Occurrence::Keys, 30, 32), expected);
 }
 
-/// Overlapping statements can capture the same head before either prepares its event index.
+/// Overlapping statements can capture the same head and prepare the same open event blocks.
 #[test]
 fn overlapping_event_index_preparations_survive_reopen() {
     let account = [7_u8; 32];
@@ -2065,7 +1964,9 @@ fn overlapping_event_index_preparations_survive_reopen() {
     let budget = crate::budget();
     let prepare = |store: &Arc<Store>, captured, blocks| {
         store
-            .prepare_lookup(captured, index(), Occurrence::Events, blocks, &budget, &|| true)
+            .prepare_lookup(captured, index(), Occurrence::Events, blocks, &[&[]], &budget, &|| {
+                true
+            })
             .unwrap()
     };
     let read = |store: &Arc<Store>| {
@@ -2093,7 +1994,12 @@ fn overlapping_event_index_preparations_survive_reopen() {
             }
         }
         scanned.sort_by_key(|row| row.block);
-        assert_eq!(scanned, rows, "range scans and prefix candidates");
+        let filed = rows
+            .iter()
+            .filter(|row| complete.files().any(|(_, blocks)| blocks.contains(&row.block)))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(scanned, filed, "range scans and prefix candidates of filed blocks");
         rows
     };
     let (_clean_dir, clean, _) = import();
@@ -2122,5 +2028,5 @@ fn overlapping_event_index_preparations_survive_reopen() {
     assert_eq!(read(&store), expected, "durable event occurrences");
     assert_eq!(before, expected, "uninterrupted event occurrences");
 
-    assert_eq!(ranges(&store), [12..=14, 15..=15]);
+    assert_eq!(ranges(&store), Vec::<RangeInclusive<u32>>::new(), "lookups publish nothing");
 }

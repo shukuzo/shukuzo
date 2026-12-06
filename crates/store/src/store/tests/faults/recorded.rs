@@ -910,19 +910,14 @@ fn history(
     };
     assert!(indexed(&source), "the workload must derive real account indices");
     // A query prepares the account index over the open range's kept segments, as SQL and RPC
-    // lookups do, which publishes its files.
+    // lookups do, and writes no file.
     let index = Entry::Index(scale_info::Path {
         segments: vec!["sp_core".into(), "crypto".into(), "AccountId32".into()],
     });
     let open = end + 1..=headers.last().unwrap().number;
+    let catalogue = rows(&source);
     let prepared = prepared_index(&source, &index, &open);
-    let (first, last) = (prepared.first().unwrap(), prepared.last().unwrap());
-    assert!(
-        *first.1.start() <= *open.start()
-            && *last.1.end() >= *open.end()
-            && prepared.windows(2).all(|pair| *pair[1].1.start() <= pair[0].1.end() + 1),
-        "the preparation serves the whole open range: {prepared:?}"
-    );
+    assert!(rows(&source) == catalogue, "the preparation wrote files");
     drop(source);
     let source = open_gap(chain.chain(), &root.join("source"));
     drop(receiver);
@@ -931,17 +926,17 @@ fn history(
     intact(&receiver, 4 * SITE_SEED);
     let catalogue = rows(&source);
     assert_eq!(prepared_index(&source, &index, &open), prepared);
-    assert!(rows(&source) == catalogue, "the restarted preparation wrote files again");
+    assert!(rows(&source) == catalogue, "the restarted preparation wrote files");
     [history_snapshot(&source), history_snapshot(&receiver)]
 }
 
-/// The source files and blocks a query's preparation of the Index `index` over `blocks` serves
-/// from `store`, after checking it spans exactly `blocks`.
+/// The rows a query's preparation of the Index `index` over the open `blocks` holds in memory,
+/// after checking it spans exactly `blocks` and serves no file.
 fn prepared_index(
     store: &Arc<Store>,
     index: &Entry,
     blocks: &core::ops::RangeInclusive<u32>,
-) -> Vec<(file::Storage, core::ops::RangeInclusive<u32>)> {
+) -> Vec<file::Row> {
     let head = store.finalized(None).unwrap().unwrap();
     let captured = store
         .history(
@@ -960,12 +955,15 @@ fn prepared_index(
             index.clone(),
             crate::import::Occurrence::Keys,
             blocks.clone(),
+            &[&[]],
             &budget,
             &|| true,
         )
         .unwrap();
     assert_eq!(prepared.blocks(), *blocks);
-    prepared.files().map(|(kind, served)| (kind.clone(), served)).collect()
+    assert_eq!(prepared.files().count(), 0);
+    let mut charge = budget.charge(0).unwrap();
+    prepared.rows(&[], usize::MAX, &mut charge, &|| true).unwrap().map(Result::unwrap).collect()
 }
 
 #[test]
@@ -1031,10 +1029,11 @@ fn history_sites_survive_power_loss() {
         sites,
         // reason: every closing and an open's removal of unreferenced files sync their
         // directory through `close::synced`, one site; both databases sync through one backend,
-        // the state database's creation and each node file through their own.
+        // the state database's creation and each node file through their own. Closing's fill of
+        // index files it lacks syncs in `import::index::publish`, which this workload never
+        // needs; `process_stop_between_index_file_sync_and_catalogue_commit` cuts there.
         BTreeMap::from([
             ("crates/store/src/close.rs", 2),
-            ("crates/store/src/import/index.rs", 1),
             ("crates/store/src/nodes/file.rs", 1),
             ("crates/store/src/store.rs", 5),
             ("crates/store/src/store/admission.rs", 1),

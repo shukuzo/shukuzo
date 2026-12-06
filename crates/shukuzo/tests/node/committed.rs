@@ -104,7 +104,7 @@ fn rows(
 }
 
 /// Closes every complete file range, recording it.
-fn close(store: &Store, closed: &mut Vec<RangeInclusive<u32>>) {
+fn close(store: &Arc<Store>, closed: &mut Vec<RangeInclusive<u32>>) {
     closed.extend(store.unclosed().unwrap());
     store.close_all().unwrap();
 }

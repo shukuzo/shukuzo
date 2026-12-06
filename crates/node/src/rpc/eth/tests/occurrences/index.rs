@@ -16,7 +16,6 @@ use shukuzo_core::block::Header;
 use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::Store;
-use shukuzo_store::file::Storage;
 use shukuzo_store::import::{Index, Occurrence};
 use shukuzo_test_support::{history, runtime};
 use sp_core::H256;
@@ -95,46 +94,33 @@ fn append(
 
 type Located = (u32, u8, u8, u32);
 
-fn lookup(complete: &Arc<Index>, target: H256) -> (BTreeSet<Located>, usize, usize) {
+fn lookup(complete: &Arc<Index>, target: H256) -> (BTreeSet<Located>, usize) {
     let mut result = BTreeSet::new();
     let mut decoded = 0;
-    let mut files = BTreeSet::new();
-    for (kind, range) in complete.files() {
-        if !matches!(kind, Storage::Changes(_)) {
-            continue;
+    let prefix = target.as_bytes().encode();
+    let mut admission = Arc::new(Budget::new(32 << 20).unwrap()).charge(0).unwrap();
+    for row in complete.rows(&prefix, usize::MAX, &mut admission, &|| true).unwrap() {
+        let row = row.unwrap();
+        decoded += 1;
+        let (member, source, suffix) =
+            <(Vec<u8>, Entry, Vec<u8>)>::decode_all(&mut row.key()).unwrap();
+        assert_eq!(member, target.as_bytes());
+        assert_eq!(
+            source,
+            Entry::Main(Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned())
+        );
+        if shukuzo_store::file::storage(row.payload()).unwrap().is_some() {
+            let (pallet, variant, Compact(position)) =
+                <(u8, u8, Compact<u32>)>::decode_all(&mut &suffix[..]).unwrap();
+            assert!(result.insert((row.block, pallet, variant, position)));
         }
-        let mut cursor = complete.scan(kind, range).unwrap();
-        cursor.restrict_prefix(target.as_bytes().encode()).unwrap();
-        while let Some(rows) = cursor
-            .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
-            .unwrap()
-        {
-            for row in rows {
-                decoded += 1;
-                let (member, source, suffix) =
-                    <(Vec<u8>, Entry, Vec<u8>)>::decode_all(&mut row.key()).unwrap();
-                assert_eq!(member, target.as_bytes());
-                assert_eq!(
-                    source,
-                    Entry::Main(
-                        Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned()
-                    )
-                );
-                if shukuzo_store::file::storage(row.payload()).unwrap().is_some() {
-                    let (pallet, variant, Compact(position)) =
-                        <(u8, u8, Compact<u32>)>::decode_all(&mut &suffix[..]).unwrap();
-                    assert!(result.insert((row.block, pallet, variant, position)));
-                }
-            }
-        }
-        files.extend(cursor.reads().map(|read| read.file.hash()));
     }
-    (result, decoded, files.len())
+    (result, decoded)
 }
 
 #[tokio::test]
 async fn typed_hash_index_counts_preparation_lookup_and_event_positions() {
-    for (count, expected_files) in [(1, 1), (16, 1), (256, 9)] {
+    for count in [1, 16, 256] {
         let (_directory, store, client, finalized) = runtime_client_at_fork();
         crate::tests::closing_commit(&store, &finalized).unwrap();
         let mut parent =
@@ -183,18 +169,21 @@ async fn typed_hash_index_counts_preparation_lookup_and_event_positions() {
             segments: H256::type_info().path.segments.into_iter().map(str::to_owned).collect(),
         });
         let budget = Arc::new(Budget::new(32 << 20).unwrap());
-        let captured = Arc::new(
-            store
-                .history(
-                    &finalized,
-                    &[shukuzo_store::import::Requested {
-                        entries: Some(BTreeSet::from([index.clone()])),
-                        blocks: range.clone(),
-                    }],
-                    Some(&budget),
-                )
-                .unwrap(),
-        );
+        let capture = || {
+            Arc::new(
+                store
+                    .history(
+                        &finalized,
+                        &[shukuzo_store::import::Requested {
+                            entries: Some(BTreeSet::from([index.clone()])),
+                            blocks: range.clone(),
+                        }],
+                        Some(&budget),
+                    )
+                    .unwrap(),
+            )
+        };
+        let captured = capture();
         let mut prepared_rows = 0;
         captured
             .index_rows(&index, range.clone(), 64, Some(&budget), &mut |rows, _charge| {
@@ -203,6 +192,9 @@ async fn typed_hash_index_counts_preparation_lookup_and_event_positions() {
             })
             .unwrap();
         assert_eq!(prepared_rows, 4 * count);
+        drop(captured);
+        store.close_all().unwrap();
+        let captured = capture();
         let complete = Arc::new(
             store
                 .prepare_lookup(
@@ -210,12 +202,17 @@ async fn typed_hash_index_counts_preparation_lookup_and_event_positions() {
                     index,
                     Occurrence::Events,
                     range.clone(),
+                    &[&[]],
                     &budget,
                     &|| true,
                 )
                 .unwrap(),
         );
-        assert_eq!(complete.files().count(), expected_files);
+        let blocks_per_file = store.chain().blocks_per_file();
+        let closed = (first / blocks_per_file..=parent.number / blocks_per_file)
+            .filter(|file| (file + 1) * blocks_per_file - 1 <= parent.number)
+            .count();
+        assert_eq!(complete.files().count(), closed, "closed ranges are read from their files");
         let last = H256::from_low_u64_be(u64::from(parent.number));
         for (hash, expected) in [
             (last, BTreeSet::from([(parent.number, 21, 0, 1)])),
@@ -226,10 +223,9 @@ async fn typed_hash_index_counts_preparation_lookup_and_event_positions() {
                 range.clone().flat_map(|block| [(block, 22, 0, 0), (block, 22, 0, 3)]).collect(),
             ),
         ] {
-            let (actual, decoded, files) = lookup(&complete, hash);
+            let (actual, decoded) = lookup(&complete, hash);
             assert_eq!(actual, expected);
             assert_eq!(decoded, actual.len());
-            assert_eq!(files, expected_files);
             let ethereum = actual.iter().filter(|(_, pallet, _, _)| *pallet == 21);
             let mut verified = 0;
             for (block, _, _, _) in ethereum {

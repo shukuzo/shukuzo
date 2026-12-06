@@ -282,7 +282,7 @@ impl Store {
 
     /// Closes every committed snapshot or complete file range awaiting closing, pruning after
     /// each. Closing takes no import lock, so commits and readers continue through its file I/O.
-    pub fn close_all(&self) -> Result<(), StoreError> {
+    pub fn close_all(self: &Arc<Self>) -> Result<(), StoreError> {
         self.close_each(|| (), |(), _| {})
     }
 

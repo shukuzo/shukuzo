@@ -9,7 +9,6 @@ mod write;
 pub(crate) use directory::{
     Directory, FIND_BYTES, Footer, Format, Location, Region, RegionKey, RegionRole, find_region,
 };
-pub(crate) use write::OUTPUT;
 pub(crate) use write::{Arrays, Facts, Finished, Packed, Sampling};
 
 use crate::StoreError;

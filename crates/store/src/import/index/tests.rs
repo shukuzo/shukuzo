@@ -22,9 +22,9 @@ use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::StateVersion;
 
 use crate::chain::extension::Extension;
-use crate::file::Storage;
-use crate::import::index::snapshot::tests::sizes;
-use crate::import::{Row, index};
+use crate::file::raw::{Presence, presence};
+use crate::file::{Row, Storage};
+use crate::import::index;
 use crate::{ErrorKind, StoreError};
 
 pub(crate) type Keys = BTreeMap<Entry, BTreeSet<Vec<u8>>>;
@@ -43,13 +43,9 @@ fn changes_for_key(
     fold: &mut index::KeyFold<'_, '_>,
 ) -> Result<(), StoreError> {
     let point = fold.points.start().saturating_sub(1);
-    let mut folded = index::Folded::new(if present {
-        index::Presence::Present
-    } else {
-        index::Presence::Absent
-    });
+    let mut folded = index::Folded::new(if present { Presence::Present } else { Presence::Absent });
     for (block, present) in changes {
-        let presence = if present { index::Presence::Present } else { index::Presence::Absent };
+        let presence = if present { Presence::Present } else { Presence::Absent };
         folded.write(block, presence, point, fold)?;
     }
     folded.end(fold)
@@ -57,7 +53,7 @@ fn changes_for_key(
 
 fn sort(rows: &mut [Row]) {
     rows.sort_unstable_by(|left, right| {
-        left.key.cmp(&right.key).then_with(|| left.block.cmp(&right.block))
+        left.key().cmp(right.key()).then_with(|| left.block.cmp(&right.block))
     });
 }
 
@@ -91,15 +87,11 @@ pub(crate) fn emitted(builders: Vec<parking_lot::Mutex<index::RunBuilder>>) -> V
                 .unwrap()
                 .map(|row| {
                     let row = row.unwrap();
-                    Row {
-                        key: row.row.key().to_vec(),
-                        block: row.row.block,
-                        value: if row.membership {
-                            Some(StorageBytes::inline(Vec::new()))
-                        } else {
-                            None
-                        },
-                    }
+                    presence(
+                        row.row.key().to_vec(),
+                        row.row.block,
+                        if row.membership { Presence::Present } else { Presence::Absent },
+                    )
                 })
                 .collect()
         })
@@ -139,7 +131,7 @@ pub(crate) fn storage(
         allocate.grow(3 * members.len() * size_of::<Row>())?;
         return Ok(members
             .into_iter()
-            .map(|key| Row { key, block: point, value: Some(StorageBytes::inline(Vec::new())) })
+            .map(|key| presence(key, point, Presence::Present))
             .collect());
     }
     // Each term includes its source entry and suffix, so different source keys never share a
@@ -408,11 +400,11 @@ fn prefixed<E: TypeInfo + 'static, Address: TypeInfo + 'static>(
 }
 
 fn row(value: &[u8], source: &str, suffix: &[u8], block: u32, present: bool) -> Row {
-    Row {
-        key: (value, entry(source), suffix).encode(),
+    presence(
+        (value, entry(source), suffix).encode(),
         block,
-        value: if present { Some(StorageBytes::inline(Vec::new())) } else { None },
-    }
+        if present { Presence::Present } else { Presence::Absent },
+    )
 }
 
 pub(crate) fn schema(
@@ -468,7 +460,7 @@ fn index_members_do_not_retain_each_encoded_suffix() {
         if first.encode() != other.encode() {
             expected.push(row(&other.encode(), "Repeated", &suffix, 11, true));
         }
-        expected.sort_unstable();
+        sort(&mut expected);
         assert_eq!(actual, expected, "member derivation must preserve native terms and duplicates");
         assert!(charge.bytes() <= 3 * suffix.len() + (64 << 10));
     }
@@ -492,9 +484,9 @@ fn index_members_follow_canonical_scale_length_order() {
             .into_iter()
             .map(|(_, member)| (member, &repeated, suffix.as_slice()).encode())
             .collect();
-        let mut expected = vec![row(&first.encode(), "Repeated", &suffix, 11, true).key];
+        let mut expected = vec![row(&first.encode(), "Repeated", &suffix, 11, true).key().to_vec()];
         if first.encode() != other.encode() {
-            expected.push(row(&other.encode(), "Repeated", &suffix, 11, true).key);
+            expected.push(row(&other.encode(), "Repeated", &suffix, 11, true).key().to_vec());
         }
         expected.sort_unstable();
         assert_eq!(
@@ -553,7 +545,7 @@ fn index_membership_is_derived() {
         row(&bob, "Second", &second, 10, true),
         row(&alice, "Repeated", &repeated, 10, true),
     ];
-    expected.sort_unstable();
+    sort(&mut expected);
     assert_eq!(
         storage(
             &Storage::Snapshot(index.clone()),
@@ -601,7 +593,7 @@ fn index_membership_is_derived() {
         row(&bob, "Repeated", &pair, 13, false),
         row(&bob, "First", &bob, 14, false),
     ];
-    expected.sort_unstable();
+    sort(&mut expected);
     assert_eq!(
         storage(
             &Storage::Changes(index.clone()),
@@ -655,7 +647,7 @@ fn index_membership_is_derived() {
         row(&bob, "Second", &second, 11, true),
         row(&alice, "Repeated", &repeated, 11, true),
     ];
-    expected.sort_unstable();
+    sort(&mut expected);
     assert_eq!(
         storage(
             &Storage::Changes(index.clone()),
@@ -952,11 +944,11 @@ fn index_membership_is_derived_from_signers() {
     let row = body_row(&index, &extension, Some(&table), &signed, 19, 3).unwrap().unwrap();
     assert_eq!(
         row,
-        Row {
-            key: (vec![31_u8; 32], Entry::Extrinsics, Compact(3_u32).encode()).encode(),
-            block: 19,
-            value: Some(StorageBytes::inline(Vec::new())),
-        }
+        presence(
+            (vec![31_u8; 32], Entry::Extrinsics, Compact(3_u32).encode()).encode(),
+            19,
+            Presence::Present
+        )
     );
     let unsigned = body(Preamble::Bare(4));
     assert!(body_row(&index, &extension, Some(&table), &unsigned, 19, 0).unwrap().is_none());
@@ -974,11 +966,8 @@ fn index_membership_is_derived_from_signers() {
         assert_eq!(
             body_row(&index, &extension, Some(&table), &signed, 19, 4).unwrap(),
             account.map(|account| {
-                Row {
-                    key: (account.to_vec(), Entry::Extrinsics, Compact(4_u32).encode()).encode(),
-                    block: 19,
-                    value: Some(StorageBytes::inline(Vec::new())),
-                }
+                let key = (account.to_vec(), Entry::Extrinsics, Compact(4_u32).encode()).encode();
+                presence(key, 19, Presence::Present)
             })
         );
     }
@@ -1062,7 +1051,7 @@ fn walked_signer_preserves_its_decoder_reservation_error() {
     let encoded = payload.encode();
     let extension = extension(false);
     let row = body_row(&index, &extension, Some(&table), &encoded, 19, 3).unwrap().unwrap();
-    assert_eq!(row.key, (expected, Entry::Extrinsics, Compact(3_u32).encode()).encode());
+    assert_eq!(row.key(), (expected, Entry::Extrinsics, Compact(3_u32).encode()).encode());
 
     let budget = Arc::new(
         Budget::with_reservation(32 << 20, |bytes| {
@@ -1123,7 +1112,7 @@ fn finalized_raw_address_signer_has_its_index_row() {
         rows.iter().map(|(position, _)| *position).collect::<Vec<_>>(),
         [3, 4, 5, 6, 7, 8, 9, 10, 11]
     );
-    for (position, Row { key, block, value }) in rows {
+    for (position, row) in rows {
         let encoded = &extrinsics[position];
         let account = table.signed_account(encoded, &mut admission()).unwrap().unwrap();
         assert_eq!(
@@ -1140,8 +1129,8 @@ fn finalized_raw_address_signer_has_its_index_row() {
         if position == raw_signer::RAW {
             assert_eq!(account, raw_signer::ACCOUNT);
         }
-        assert_eq!(key, (account, Entry::Extrinsics, Compact(position as u32).encode()).encode());
-        assert_eq!((block, value), (raw_signer::NUMBER, Some(StorageBytes::inline(Vec::new()))));
+        let key = (account, Entry::Extrinsics, Compact(position as u32).encode()).encode();
+        assert_eq!(row, presence(key, raw_signer::NUMBER, Presence::Present));
     }
 }
 
@@ -1267,15 +1256,11 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
         .map(|row| {
             let row = row.unwrap();
             assert_eq!(row.payload(), [1, 0, 0, 0, 0]);
-            Row {
-                key: row.key().to_vec(),
-                block: row.block,
-                value: Some(StorageBytes::inline(Vec::new())),
-            }
+            row
         })
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
-    assert_eq!(snapshot.charge().bytes(), sizes::RUN);
+    assert_eq!(snapshot.charge().bytes(), snapshot.held());
     let mut publication = store.core().facts();
     let write = store.core().db.begin_write().unwrap();
     {
@@ -1329,15 +1314,11 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
         .map(|row| {
             let row = row.unwrap();
             assert_eq!(row.payload(), [1, 0, 0, 0, 0]);
-            Row {
-                key: row.key().to_vec(),
-                block: row.block,
-                value: Some(StorageBytes::inline(Vec::new())),
-            }
+            row
         })
         .collect::<Vec<_>>();
     assert_eq!(from_files, expected);
-    assert_eq!(held.charge().bytes(), sizes::RUN);
+    assert_eq!(held.charge().bytes(), held.held());
     let before = budget.remaining_shared();
     let checks = core::cell::Cell::new(0_usize);
     let active = || {
@@ -1360,8 +1341,16 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     let mut original = tempfile::NamedTempFile::new().unwrap();
     let mut bounded = tempfile::NamedTempFile::new().unwrap();
     let mut reconstructed = tempfile::NamedTempFile::new().unwrap();
+    let slice = expected
+        .iter()
+        .map(|row| crate::import::Row {
+            key: row.key().to_vec(),
+            block: row.block,
+            value: row.clone().into_stored().unwrap(),
+        })
+        .collect::<Vec<_>>();
     for (rows, output) in [
-        (index::Rows::Slice(&expected), original.as_file_mut()),
+        (index::Rows::Slice(&slice), original.as_file_mut()),
         (index::Rows::Snapshot { snapshot: &snapshot, active: None }, bounded.as_file_mut()),
         (index::Rows::Snapshot { snapshot: &held, active: None }, reconstructed.as_file_mut()),
     ] {
@@ -1587,12 +1576,8 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
             vec![(1..=end, declaration)]
         };
         let declarations = [(1..=end, None)];
-        let wanted = [index::Wanted {
-            occurrence: None,
-            index: &index,
-            declarations: schemas.as_slice(),
-            blocks: if birth { 3 } else { 2 }..=end,
-        }];
+        let wanted =
+            [index::Wanted::new(&index, schemas.as_slice(), if birth { 3 } else { 2 }..=end)];
         let budget = Arc::new(Budget::new(2 << 20).unwrap());
         let builders = builders(&store, &wanted);
         let mut preparation = index::closing::Preparation::new(
@@ -1694,7 +1679,7 @@ fn repeated_membership_transitions_release_temporary_workspace() {
             expected.push(row(&account, "First", &account, block, present));
         }
     }
-    expected.sort_unstable();
+    sort(&mut expected);
     let budget = Arc::new(Budget::new(32 << 20).unwrap());
     {
         let mut charge = budget.charge(0).unwrap();
@@ -1708,17 +1693,8 @@ fn repeated_membership_transitions_release_temporary_workspace() {
         )
         .unwrap();
         assert_eq!(actual, expected);
-        let live = actual.capacity() * size_of::<Row>()
-            + actual
-                .iter()
-                .map(|Row { key, value, .. }| {
-                    key.capacity()
-                        + match value {
-                            Some(value) => value.bytes.capacity(),
-                            None => 0,
-                        }
-                })
-                .sum::<usize>();
+        let live =
+            actual.capacity() * size_of::<Row>() + actual.iter().map(Row::capacity).sum::<usize>();
         assert!(charge.bytes() >= live);
         drop(actual);
     }
@@ -1766,8 +1742,8 @@ fn membership_output_capacity_and_scratch_share_bounded_admission() {
             }
         }
         assert!(actual_rows.next().is_none());
-        let live = actual.capacity() * size_of::<Row>()
-            + actual.iter().map(|row| row.key.capacity()).sum::<usize>();
+        let live =
+            actual.capacity() * size_of::<Row>() + actual.iter().map(Row::capacity).sum::<usize>();
         assert_eq!(charge.bytes(), live);
         drop(actual);
     }
@@ -1848,11 +1824,11 @@ fn v14_bodies_resolve_their_signers() {
                 );
                 assert_eq!(
                     row,
-                    Some(Row {
-                        key: (account, Entry::Extrinsics, Compact(position).encode()).encode(),
-                        block: number,
-                        value: Some(StorageBytes::inline(Vec::new()))
-                    }),
+                    Some(presence(
+                        (account, Entry::Extrinsics, Compact(position).encode()).encode(),
+                        number,
+                        Presence::Present
+                    )),
                     "spec {spec} block {number} extrinsic {position}"
                 );
                 signed += 1;
@@ -2247,12 +2223,8 @@ fn closing_and_kept_file_index_rows_are_equal() {
         }),
     )];
     let ranges = [4092..=4095, 4094..=4095];
-    let wanted = ranges.clone().map(|blocks| index::Wanted {
-        occurrence: None,
-        index: &index,
-        declarations: schemas.as_slice(),
-        blocks,
-    });
+    let wanted =
+        ranges.clone().map(|blocks| index::Wanted::new(&index, schemas.as_slice(), blocks));
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
     let builders = builders(&store, &wanted);
     let mut closing = index::closing::Preparation::new(
@@ -2302,10 +2274,12 @@ fn closing_and_kept_file_index_rows_are_equal() {
         row(value, source, &key[32..], block, present)
     };
     let events = |account: u8, block| row(&[account; 32], "Events", &[0, 0, 0], block, true);
-    let signer = |account: u8, block| Row {
-        key: (vec![account; 32], Entry::Extrinsics, Compact(0_u32).encode()).encode(),
-        block,
-        value: Some(StorageBytes::inline(Vec::new())),
+    let signer = |account: u8, block| {
+        presence(
+            (vec![account; 32], Entry::Extrinsics, Compact(0_u32).encode()).encode(),
+            block,
+            Presence::Present,
+        )
     };
     for (rows, expected) in closed.iter().zip([
         vec![
@@ -2347,12 +2321,12 @@ fn closing_and_kept_file_index_rows_are_equal() {
             &mut |rows, _charge| {
                 assert!(rows.len() <= 2);
                 derived.extend(rows.into_iter().map(|row| {
-                    let present = crate::file::storage(row.payload()).unwrap().is_some();
-                    Row {
-                        key: row.key().to_vec(),
-                        block: row.block,
-                        value: if present { Some(StorageBytes::inline(Vec::new())) } else { None },
-                    }
+                    let presence_of = if crate::file::storage(row.payload()).unwrap().is_some() {
+                        Presence::Present
+                    } else {
+                        Presence::Absent
+                    };
+                    presence(row.key().to_vec(), row.block, presence_of)
                 }));
                 Ok(true)
             },
@@ -2558,7 +2532,7 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
     assert_eq!(cause.downcast_ref::<io::Error>().unwrap().to_string(), "event walk refused");
     assert_eq!(failing.remaining_shared(), failing.limit());
 
-    let output_bytes = expected[0].1.key.len() + 3 * size_of::<Row>();
+    let output_bytes = expected[0].1.bytes() + 3 * size_of::<Row>();
     for refused in 0..=1 {
         let reservations = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&reservations);

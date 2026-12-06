@@ -104,6 +104,7 @@ async fn query_arguments_reencode_exactly() {
             serde_json::json!({}),
             0,
         );
+        genesis.close_all().unwrap();
         let mut index_session = tests::session(&genesis, 64 << 20).await;
         let (_directory, store, _, _document) = closed(
             vec![state.clone(), state.clone(), state],

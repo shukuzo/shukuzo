@@ -8,10 +8,9 @@ use scale_info::TypeDef;
 use shukuzo_core::decode::program::{Program, ScannedMember};
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::alignment::AlignmentError;
 
-use crate::import::Row;
 use crate::schema::Storage;
 use crate::{ErrorKind, IndexInput, StoreError};
 
@@ -139,7 +138,7 @@ impl Events {
         block: u32,
         value: &[u8],
         admit: &mut Charge,
-        mut emit: impl FnMut(Row) -> Result<bool, StoreError>,
+        mut emit: impl FnMut(crate::file::Row) -> Result<bool, StoreError>,
     ) -> Result<bool, StoreError> {
         let mut input = value;
         let count = Compact::<u32>::decode(&mut input)
@@ -179,7 +178,7 @@ impl Events {
         source: &Record<'_>,
         found: &[ScannedMember],
         admit: &mut Charge,
-        emit: &mut impl FnMut(Row) -> Result<bool, StoreError>,
+        emit: &mut impl FnMut(crate::file::Row) -> Result<bool, StoreError>,
     ) -> Result<bool, StoreError> {
         let Record { entry, block, position, bytes: record } = *source;
         let Some((suffix, used)) = event_suffix(record, &self.keyed, position) else {
@@ -239,10 +238,12 @@ impl Events {
         }
         for value in values {
             let term = (value.as_ref(), entry, suffix);
-            admit.grow(term.encoded_size() + 3 * size_of::<Row>())?;
-            let row =
-                Row { key: term.encode(), block, value: Some(StorageBytes::inline(Vec::new())) };
-            if !emit(row)? {
+            admit.grow(
+                term.encoded_size()
+                    + crate::file::raw::PRESENCE_BYTES
+                    + 3 * size_of::<crate::file::Row>(),
+            )?;
+            if !emit(super::indexed(&term, block, crate::file::raw::Presence::Present))? {
                 return Ok(false);
             }
         }

@@ -386,10 +386,6 @@ impl<K: Ord, V> Map<K, V> {
         Self { root: None }
     }
 
-    pub(crate) fn size(&self) -> usize {
-        Node::size(&self.root)
-    }
-
     pub(crate) const fn is_empty(&self) -> bool {
         self.root.is_none()
     }
@@ -630,9 +626,15 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use super::{Iter, Map, relative};
+    use super::{Iter, Map, Node, relative};
     use crate::file::Domain;
     use crate::import::Direction;
+
+    impl<K: Ord, V> Map<K, V> {
+        pub(crate) fn size(&self) -> usize {
+            Node::size(&self.root)
+        }
+    }
 
     impl<K: Ord, V: PartialEq> PartialEq for Map<K, V> {
         fn eq(&self, other: &Self) -> bool {

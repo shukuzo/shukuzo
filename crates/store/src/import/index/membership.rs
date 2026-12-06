@@ -3,16 +3,15 @@ use std::collections::BTreeSet;
 
 use parity_scale_codec::Encode as _;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::Entry;
 
 use crate::StoreError;
-use crate::import::Row;
 use crate::import::index::boundary::{Boundary, Member, prefix};
 use crate::import::index::domain::TypeDomain;
 use crate::import::index::extract::{alignment_error, storage_members};
 use crate::schema::Storage;
 
-use super::Presence;
+use crate::file::raw::Presence;
 
 #[derive(Clone, Copy)]
 pub(crate) struct KeyDeclaration<'source> {
@@ -70,7 +69,11 @@ impl Transition<'_> {
         Ok(members)
     }
 
-    pub(crate) fn rows(&self, admit: &mut Charge, output: &mut Vec<Row>) -> Result<(), StoreError> {
+    pub(crate) fn rows(
+        &self,
+        admit: &mut Charge,
+        output: &mut Vec<crate::file::Row>,
+    ) -> Result<(), StoreError> {
         let Entry::Main(prefix) = self.entry else { return Err(StoreError::UnsupportedEntry) };
         let Some(suffix) = self.key.strip_prefix(prefix.bytes()) else {
             return Err(StoreError::UnexpectedKey);
@@ -94,6 +97,7 @@ impl Transition<'_> {
                 .entry
                 .encoded_size()
                 .checked_add(suffix.encoded_size())
+                .and_then(|bytes| bytes.checked_add(crate::file::raw::PRESENCE_BYTES))
                 .ok_or(StoreError::SizeOverflow)?;
             scratch.reserve(&mut term, extra)?;
             self.entry.encode_to(&mut term);
@@ -103,11 +107,8 @@ impl Transition<'_> {
                 admit.reserve(output, additional)?;
             }
             admit.absorb(scratch.split(term.capacity()));
-            output.push(Row {
-                key: term,
-                block: self.block,
-                value: if present { Some(StorageBytes::inline(Vec::new())) } else { None },
-            });
+            let presence = if present { Presence::Present } else { Presence::Absent };
+            output.push(crate::file::raw::presence(term, self.block, presence));
         }
         Ok(())
     }

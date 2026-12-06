@@ -16,8 +16,9 @@ use sp_runtime::MultiAddress;
 use sp_runtime::generic::Preamble;
 use sp_storage::well_known_keys::CODE;
 
-use crate::file::{Kind, Range, Storage};
-use crate::import::{Occurrence, Row};
+use crate::file::raw::Presence;
+use crate::file::{Kind, Range, Row, Storage};
+use crate::import::Occurrence;
 use crate::{IndexInput, StoreError};
 
 use super::{
@@ -50,7 +51,8 @@ fn event_rows(
     let events = extraction::Events::new(storage, &types, &mut admit)?;
     let mut rows = Vec::new();
     assert!(events.values(&types, source, 10, bytes, &mut admit, |row| {
-        rows.push(row);
+        let presence = if row.value.is_some() { Presence::Present } else { Presence::Absent };
+        rows.push(crate::file::raw::presence(row.key, row.block, presence));
         Ok(true)
     })?);
     Ok(rows)
@@ -286,14 +288,14 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
     let signed = body(Preamble::Signed(MultiAddress::Id(AccountId32::new(account)), [37; 64], ()));
     let signer =
         body_row(&index, &extension(false), Some(&table), &signed, 19, 64).unwrap().unwrap();
-    assert_eq!(signer.key, [&[0x80][..], &account, &[4, 8, 1, 1]].concat());
+    assert_eq!(signer.key(), [&[0x80][..], &account, &[4, 8, 1, 1]].concat());
     assert_eq!(signer.block, 19);
 
     let runtime = evented::<RuntimeEvent>(false, true, false);
     let bytes = [vec![4, 1, 0, 0], account.to_vec(), vec![0]].concat();
     let event = event_rows(&runtime, &index, &extension(false), &bytes).unwrap().remove(0);
     let prefix = frame_decode::storage::encode_storage_key_prefix("Keys", "Events");
-    assert_eq!(event.key, [&[0x80][..], &account, &[0], &prefix, &[12, 0, 0, 0]].concat());
+    assert_eq!(event.key(), [&[0x80][..], &account, &[0], &prefix, &[12, 0, 0, 0]].concat());
     let storage_prefix = frame_decode::storage::encode_storage_key_prefix("Keys", "First");
     let keys = BTreeMap::from([
         (entry("First"), BTreeSet::from([account.to_vec()])),
@@ -315,17 +317,17 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
     .unwrap()
     .remove(0);
     assert_eq!(
-        storage.key,
+        storage.key(),
         [&[0x80][..], &account, &[0], &storage_prefix, &[0x80], &account].concat()
     );
     let present = crate::file::raw::storage(
-        &storage.key,
+        storage.key(),
         19,
         Some(shukuzo_core::merkle::StorageBytes::inline(&[][..])),
         usize::MAX,
     )
     .unwrap();
-    let absent = crate::file::raw::storage(&storage.key, 20, None, usize::MAX).unwrap();
+    let absent = crate::file::raw::storage(storage.key(), 20, None, usize::MAX).unwrap();
     assert_eq!(present.payload(), [1, 0, 0, 0, 0]);
     assert_eq!(absent.payload(), [0]);
 }
@@ -498,7 +500,7 @@ fn prepared_rows(
     key: &[u8],
     value: &[u8],
     member: &[u8],
-) -> Result<Vec<crate::file::Row>, StoreError> {
+) -> Result<Vec<Row>, StoreError> {
     let code = shukuzo_test_support::runtime::metadata_code(
         1,
         1,
@@ -529,7 +531,7 @@ fn prepared_rows(
     )?);
     let expected = store.core().interpretation.entry(occurrence, entry)?;
     let pinned =
-        store.prepare_lookup(history, entry.clone(), occurrence, blocks, &budget, &|| true);
+        store.prepare_lookup(history, entry.clone(), occurrence, blocks, &[&[]], &budget, &|| true);
     if pinned.is_err() {
         let physical = Kind::Storage(Storage::Changes(expected));
         let published = store.core().published.load_full();
@@ -560,7 +562,7 @@ fn prepared_lookup_finds_a_valid_event() {
     let valid = [vec![4, 1, 0, 0], alice.to_vec(), vec![0]].concat();
     let rows = prepared_rows(&metadata, &index, Occurrence::Events, &key, &valid, &alice).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].key(), row(&alice, "Events", &[0, 0, 0], 3, true).key);
+    assert_eq!(rows[0].key(), row(&alice, "Events", &[0, 0, 0], 3, true).key());
     assert_eq!(rows[0].block, 3);
 }
 
@@ -627,7 +629,7 @@ fn prepared_lookup_matches_plain_and_compact_members() {
     let bytes = [4, 1, 0, 0, 28, 0];
     let rows = prepared_rows(&metadata, &index, Occurrence::Events, &key, &bytes, &[7, 0]).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].key(), row(&[7, 0], "Events", &[0, 0, 0], 3, true).key);
+    assert_eq!(rows[0].key(), row(&[7, 0], "Events", &[0, 0, 0], 3, true).key());
 }
 
 #[test]
@@ -638,7 +640,7 @@ fn prepared_lookup_matches_nested_members() {
     let bytes = [4, 1, 0, 0, 4, 0, 0];
     let rows = prepared_rows(&metadata, &index, Occurrence::Events, &key, &bytes, &[0]).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].key(), row(&[0], "Events", &[0, 0, 0], 3, true).key);
+    assert_eq!(rows[0].key(), row(&[0], "Events", &[0, 0, 0], 3, true).key());
 }
 
 fn open_chunk_source(directory: &Path, bad: bool, create: bool) -> (Arc<crate::Store>, Entry) {
@@ -694,7 +696,8 @@ fn open_chunk_source(directory: &Path, bad: bool, create: bool) -> (Arc<crate::S
     }
     drop(table);
     store.commit_flushed(write, published).unwrap();
-    (store, index)
+    drop(store);
+    (chain.reopen_pruned(directory, crate::pruning::Pruning::default()), index)
 }
 
 fn chunk_history(store: &Arc<crate::Store>, entry: &Entry) -> Arc<crate::import::History> {
@@ -725,98 +728,98 @@ fn ready_chunks(store: &crate::Store, logical: &Entry) -> Vec<(u32, u32)> {
         .collect()
 }
 
+fn lookup(
+    store: &Arc<crate::Store>,
+    history: &Arc<crate::import::History>,
+    index: &Entry,
+    occurrence: Occurrence,
+    budget: &Arc<Budget>,
+    active: &dyn Fn() -> bool,
+) -> Result<crate::import::Index, StoreError> {
+    store.prepare_lookup(
+        Arc::clone(history),
+        index.clone(),
+        occurrence,
+        31..=35,
+        &[&[]],
+        budget,
+        active,
+    )
+}
+
+fn all_rows(index: &crate::import::Index) -> usize {
+    index.rows(&[], 5, &mut admission(), &|| true).unwrap().map(Result::unwrap).count()
+}
+
 #[test]
-fn retained_event_chunk_survives_a_later_source_error() {
+fn a_later_source_error_refuses_the_open_blocks_and_keeps_the_filled_range() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), true, true);
+    store.close_all().unwrap();
+    assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     let before = store.revision();
     let history = chunk_history(&store, &index);
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
     for _ in 0..2 {
-        let error = store
-            .prepare_lookup(
-                Arc::clone(&history),
-                index.clone(),
-                Occurrence::Events,
-                31..=35,
-                &budget,
-                &|| true,
-            )
-            .unwrap_err();
+        let error =
+            lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap_err();
         assert!(matches!(error, StoreError::InvalidIndexInput { block: 35, .. }), "{error}");
-        assert_eq!(ready_chunks(&store, &index), [(31, 31)]);
-        assert_eq!(store.revision(), before + 1);
+        assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
+        assert_eq!(store.revision(), before);
     }
-    let signers = store
-        .prepare_lookup(
-            Arc::clone(&history),
-            index.clone(),
-            Occurrence::Signers,
-            31..=35,
-            &budget,
-            &|| true,
-        )
-        .unwrap();
+    let signers = lookup(&store, &history, &index, Occurrence::Signers, &budget, &|| true).unwrap();
     assert!(signers.rows(&[], 0, &mut admission(), &|| true).unwrap().next().is_none());
     drop((signers, history, store));
     let (store, index) = open_chunk_source(directory.path(), true, false);
-    assert_eq!(ready_chunks(&store, &index), [(31, 31)]);
+    assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
 }
 
 #[test]
-fn cancelled_lookup_resumes_and_two_producers_publish_each_region_once() {
+fn lookups_publish_nothing_and_closing_fills_each_missing_region_once() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), false, true);
-    let before = store.revision();
     let history = chunk_history(&store, &index);
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
-    let error = store
-        .prepare_lookup(
-            Arc::clone(&history),
-            index.clone(),
-            Occurrence::Events,
-            31..=35,
-            &budget,
-            &|| store.revision() == before,
-        )
-        .unwrap_err();
+    let before = store.revision();
+    let error =
+        lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap_err();
+    assert!(matches!(error, StoreError::MissingHistory { block: 31 }), "{error}");
+    let error =
+        lookup(&store, &history, &index, Occurrence::Events, &budget, &|| false).unwrap_err();
     assert!(matches!(error, StoreError::QueryClosed), "{error}");
-    assert_eq!(ready_chunks(&store, &index), [(31, 31)]);
+    assert_eq!(ready_chunks(&store, &index), []);
+    assert_eq!(store.revision(), before);
+    store.close_all().unwrap();
+    assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
+    let filled = store.revision();
+    assert_eq!(filled, before + 1);
+    store.close_all().unwrap();
+    assert_eq!(store.revision(), filled);
+    drop(history);
+    let history = chunk_history(&store, &index);
     std::thread::scope(|scope| {
-        let lookup = || {
-            let pinned = store
-                .prepare_lookup(
-                    Arc::clone(&history),
-                    index.clone(),
-                    Occurrence::Events,
-                    31..=35,
-                    &budget,
-                    &|| true,
-                )
-                .unwrap();
-            let mut charge = admission();
-            assert_eq!(
-                pinned
-                    .rows(&[], 5, &mut charge, &|| true)
-                    .unwrap()
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap()
-                    .len(),
-                5
-            );
+        let read = || {
+            let pinned =
+                lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
+            assert_eq!(all_rows(&pinned), 5);
         };
-        let other = scope.spawn(lookup);
-        lookup();
+        let other = scope.spawn(read);
+        read();
         other.join().unwrap();
     });
-    assert_eq!(ready_chunks(&store, &index), [(31, 31), (32, 35)]);
-    assert_eq!(store.revision(), before + 2);
+    assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
+    assert_eq!(store.revision(), filled);
+    drop((history, store));
+    let (store, index) = open_chunk_source(directory.path(), false, false);
+    assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
+    store.close_all().unwrap();
+    assert_eq!(store.revision(), filled);
 }
 
 #[test]
 fn process_stop_between_index_file_sync_and_catalogue_commit() {
     const TEST: &str = "import::index::tests::readiness::process_stop_between_index_file_sync_and_catalogue_commit";
-    const READY: &str = "SECOND_INDEX_FILE_READY";
+    const READY: &str = "INDEX_FILE_READY";
     fn content(directory: &Path) -> BTreeSet<std::ffi::OsString> {
         std::fs::read_dir(directory)
             .unwrap()
@@ -831,23 +834,17 @@ fn process_stop_between_index_file_sync_and_catalogue_commit() {
 
     if let Some(root) = shukuzo_test_utils::process::handed_directory() {
         let directory = root.join("store");
-        let (store, index) = open_chunk_source(&directory, false, false);
-        let history = chunk_history(&store, &index);
-        let budget = Arc::new(Budget::new(64 << 20).unwrap());
-        let initial = content(&directory);
-        let before = store.revision();
-        let _ = store.prepare_lookup(history, index, Occurrence::Events, 31..=35, &budget, &|| {
-            let now = content(&directory);
-            if store.revision() == before + 1 && now.difference(&initial).count() == 2 {
-                std::fs::write(root.join("second-file-ready"), "ready").unwrap();
-                println!("{READY}");
-                loop {
-                    std::thread::park();
-                }
+        let (store, _index) = open_chunk_source(&directory, false, false);
+        let ready = root.join("file-ready");
+        store.inject(crate::store::Site::Written, move || {
+            std::fs::write(ready, "ready").unwrap();
+            println!("{READY}");
+            loop {
+                std::thread::park();
             }
-            true
         });
-        panic!("the second file should reach the stop point");
+        let _ = store.close_all();
+        panic!("the fill should reach the stop point");
     }
 
     let root = shukuzo_test_utils::directory::scratch();
@@ -862,49 +859,39 @@ fn process_stop_between_index_file_sync_and_catalogue_commit() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let signalled = root.path().join("second-file-ready");
     // A child that exits first closes its stdout, and the wait fails on that as on its bound.
     shukuzo_test_utils::wait::stdout(
         &mut child,
-        "the second index file reaches its publication cut",
+        "the filled index file reaches its publication cut",
         Duration::from_secs(20),
         |line| line.contains(READY),
     );
     child.kill().unwrap();
     assert!(!child.wait().unwrap().success());
-    assert!(signalled.exists(), "second file did not reach its publication cut");
-    assert_eq!(content(&directory).difference(&initial).count(), 2);
+    assert!(root.path().join("file-ready").exists(), "the fill did not reach its publication cut");
+    assert_eq!(content(&directory).difference(&initial).count(), 1);
     let (store, index) = open_chunk_source(&directory, false, false);
-    assert_eq!(ready_chunks(&store, &index), [(31, 31)]);
+    assert_eq!(ready_chunks(&store, &index), []);
+    assert_eq!(store.revision(), revision);
+    store.close_all().unwrap();
+    assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), revision + 1);
     let history = chunk_history(&store, &index);
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
-    let pinned = store
-        .prepare_lookup(history, index.clone(), Occurrence::Events, 31..=35, &budget, &|| true)
-        .unwrap();
-    let mut charge = admission();
-    assert_eq!(
-        pinned
-            .rows(&[], 5, &mut charge, &|| true)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-            .len(),
-        5
-    );
-    assert_eq!(ready_chunks(&store, &index), [(31, 31), (32, 35)]);
-    assert_eq!(store.revision(), revision + 2);
+    let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
+    assert_eq!(all_rows(&pinned), 5);
+    assert_eq!(store.revision(), revision + 1);
 }
 
 #[test]
-fn lookup_budget_refusal_keeps_completed_chunks_and_releases_working_memory() {
+fn lookup_budget_refusal_publishes_nothing_and_releases_working_memory() {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), false, true);
+    store.close_all().unwrap();
     let before = store.revision();
-    let work = Arc::clone(&store);
-    let decline = Arc::new(AtomicBool::new(true));
+    let decline = Arc::new(AtomicBool::new(false));
     let declined = Arc::clone(&decline);
     let attempts = Arc::new(AtomicUsize::new(0));
     let growth = Arc::clone(&attempts);
@@ -913,9 +900,8 @@ fn lookup_budget_refusal_keeps_completed_chunks_and_releases_working_memory() {
         Budget::with_reservation(64 << 20, move |used| {
             let previous = remaining.swap(used, Ordering::Relaxed);
             if declined.load(Ordering::Relaxed)
-                && work.revision() == before + 1
                 && used > previous
-                && growth.fetch_add(1, Ordering::Relaxed) >= 12
+                && growth.fetch_add(1, Ordering::Relaxed) >= 1
             {
                 remaining.store(previous, Ordering::Relaxed);
                 return Err(MemoryError::Reservation(Box::new(std::io::Error::other(
@@ -940,36 +926,19 @@ fn lookup_budget_refusal_keeps_completed_chunks_and_releases_working_memory() {
             .unwrap(),
     );
     let admitted = budget.remaining_shared();
-    let error = store
-        .prepare_lookup(
-            Arc::clone(&history),
-            index.clone(),
-            Occurrence::Events,
-            31..=35,
-            &budget,
-            &|| true,
-        )
-        .unwrap_err();
+    decline.store(true, Ordering::Relaxed);
+    let error =
+        lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap_err();
     let StoreError::MemoryAdmission(cause) = error else {
         panic!("the lookup must preserve the reservation refusal: {error}");
     };
     assert_eq!(cause.to_string(), "lookup memory refused");
-    assert!(attempts.load(Ordering::Relaxed) > 12);
-    assert_eq!(ready_chunks(&store, &index), [(31, 31)]);
-    assert_eq!(store.revision(), before + 1);
+    assert!(attempts.load(Ordering::Relaxed) > 1);
+    assert_eq!(store.revision(), before);
     assert_eq!(budget.remaining_shared(), admitted);
 
     decline.store(false, Ordering::Relaxed);
-    let pinned = store
-        .prepare_lookup(
-            Arc::clone(&history),
-            index.clone(),
-            Occurrence::Events,
-            31..=35,
-            &budget,
-            &|| true,
-        )
-        .unwrap();
+    let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
     let active = || true;
     let mut charge = budget.charge(0).unwrap();
     assert_eq!(
@@ -989,8 +958,8 @@ fn lookup_budget_refusal_keeps_completed_chunks_and_releases_working_memory() {
             .collect::<Vec<_>>(),
         [33, 34]
     );
-    assert_eq!(store.revision(), before + 2);
-    assert_eq!(ready_chunks(&store, &index), [(31, 31), (32, 35)]);
+    assert_eq!(store.revision(), before);
+    assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     drop((charge, pinned));
     assert_eq!(budget.remaining_shared(), admitted);
     drop(history);

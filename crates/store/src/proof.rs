@@ -7,6 +7,9 @@ use shukuzo_core::block::Header;
 use sp_core::H256;
 
 pub(crate) const VERSION: u32 = 2;
+/// The memory a proof of this format verifies within. It belongs to the format beside `VERSION`:
+/// a producer writes only proofs that verify within it, so any verifier accepts them.
+pub const VERIFY_BYTES: usize = 256 << 20;
 
 /// The kinds of storage a proof can carry.
 pub mod kind;

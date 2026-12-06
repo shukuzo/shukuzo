@@ -3412,7 +3412,7 @@ fn record_regions(
 }
 
 /// Finalizes empty blocks until the store's window starts at `risen`, then closes and prunes.
-fn raise_window(store: &Store, risen: u32) {
+fn raise_window(store: &Arc<Store>, risen: u32) {
     let mut head = store.header(store.info().finalized_hash).unwrap().unwrap();
     while store.window().start < risen {
         let child = history::child(&head, head.state_root);

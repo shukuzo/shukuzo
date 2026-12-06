@@ -159,7 +159,6 @@ fn recipes(
                 kind: kind.clone(),
                 physical: physical.clone(),
                 window: blocks.clone(),
-                absent: None,
             });
         }
     }

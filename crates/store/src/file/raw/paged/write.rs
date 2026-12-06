@@ -1325,10 +1325,6 @@ impl Sample {
     }
 }
 
-/// Fixed workspace for writing an Index region with staged page rows and no arrays.
-pub(crate) const INDEX_WORKSPACE: usize =
-    2 * (1 << super::WINDOW_LOG) + 2 * 4 * (1 << super::TABLE_LOG) + 10 * PAGE;
-
 /// A paged region's writing: its payload kind and domain, whether it forms arrays and the file's
 /// Keys dictionary its pages compress with, empty for none.
 pub(crate) struct Writing<'dictionary> {

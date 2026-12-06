@@ -8,14 +8,14 @@ use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 
 use crate::chain::extension::Extension;
-use crate::import::Row;
+use crate::file::raw::Presence;
 use crate::import::index::domain::TypeDomain;
 use crate::import::index::extract::{self, alignment_error};
 use crate::import::index::identity::Occurrence;
 use crate::import::index::membership::Domains;
 use crate::import::index::{
-    Body, Events, Folded, KeyFold, Occurrences, Presence, Selection, Wanted, bodies_of,
-    declarations, events,
+    Body, Events, Folded, KeyFold, Occurrences, Selection, Wanted, bodies_of, boundary,
+    declarations, declared_at, events,
 };
 use crate::{ErrorKind, IndexInput, StoreError, file, schema};
 
@@ -107,26 +107,20 @@ fn push(
     outputs: &mut [Output],
     limit: usize,
     at: usize,
-    row: Row,
+    row: file::Row,
     emit: &mut Emit<'_>,
 ) -> Result<bool, StoreError> {
-    let Row { key, block, value } = row;
     // reason: the fold emits only for wanted files, and every one has an output.
     let output = outputs.get_mut(at).expect("every wanted file has an output");
     if output.refused {
         return Ok(true);
     }
-    let bytes = key.len() + 5;
+    let bytes = row.capacity();
     if bytes > crate::import::BATCH_BYTES.saturating_sub(output.bytes) && !output.flush(at, emit)? {
         return Ok(false);
     }
     output.charge.grow(bytes + 4 * size_of::<file::Row>())?;
-    output.rows.push(file::raw::storage(
-        &key,
-        block,
-        value.map(|_| StorageBytes::inline(&[][..])),
-        bytes,
-    )?);
+    output.rows.push(row);
     // reason: a row either fits the batch bytes left or the flush above emptied the batch.
     output.bytes += bytes;
     if output.rows.len() >= limit {
@@ -150,7 +144,7 @@ pub(crate) struct Fold<'wanted> {
     present: Option<bool>,
     folded: Vec<Folded>,
     current: Charge,
-    changes: Vec<Row>,
+    changes: Vec<file::Row>,
     occurrences: Occurrences<'wanted>,
     signer_domains: BTreeMap<(usize, [u8; super::METADATA_HASH_LEN]), TypeDomain>,
     event_scanners: BTreeMap<(usize, [u8; super::METADATA_HASH_LEN]), extract::Events>,
@@ -196,7 +190,8 @@ impl<'wanted> Fold<'wanted> {
         staging.reserve(&mut event_sources, wanted.len())?;
         let mut pending = BTreeSet::new();
         for source in wanted {
-            let Wanted { index, declarations: schemas, blocks, occurrence: _ } = source;
+            let Wanted { index, declarations: schemas, blocks, occurrence: _, prefixes: _ } =
+                source;
             let point = blocks.start().saturating_sub(1).max(history);
             let changed = point.saturating_add(1)..=*blocks.end();
             let mut selected = key_selection(source, &changed, &mut retained)?;
@@ -400,6 +395,31 @@ impl<'wanted> Fold<'wanted> {
         self.present().is_none() || self.key.as_slice() != key
     }
 
+    /// What decides which keys of the active member source the fold needs, where every file it
+    /// folds them into is a lookup's, restricted to prefixes.
+    pub(crate) fn admission(&self) -> Result<Option<Admission<'wanted>>, StoreError> {
+        // reason: only an active member source admits keys.
+        let source = self.source.as_ref().expect("an active source admits keys");
+        let restricted = source
+            .plans
+            .iter()
+            .all(|&at| self.wanted.get(at).is_some_and(|wanted| wanted.prefixes().is_some()));
+        if !restricted {
+            return Ok(None);
+        }
+        let mut charge = crate::import::charge(self.current.budget(), source.entry.encoded_size())?;
+        let mut plans = Vec::new();
+        charge.reserve(&mut plans, source.plans.len())?;
+        plans.extend_from_slice(&source.plans);
+        Ok(Some(Admission {
+            wanted: self.wanted,
+            memberships: Arc::clone(&self.plans),
+            plans,
+            entry: source.entry.clone(),
+            charge,
+        }))
+    }
+
     /// Whether the current key was present at the parent state; `None` between keys.
     pub(crate) const fn present(&self) -> Option<bool> {
         self.present
@@ -540,7 +560,7 @@ impl<'wanted> Fold<'wanted> {
                 reason = "draining the full range keeps the buffer's capacity for the next fold"
             )]
             for row in changes.drain(..) {
-                let bytes = row.key.capacity();
+                let bytes = row.capacity();
                 let more = push(&mut self.outputs, self.limit, at, row, emit)?;
                 self.current.shrink(bytes);
                 if !more {
@@ -781,7 +801,7 @@ impl<'wanted> Fold<'wanted> {
         table: Option<&shukuzo_core::extrinsic::table::Table>,
         body: &Body<'_>,
         admit: &mut Charge,
-    ) -> Result<Option<Row>, StoreError> {
+    ) -> Result<Option<file::Row>, StoreError> {
         let (block, position) = (body.block, body.position);
         let Some(account) = extract::signer(table, body.encoded, block, position, admit)? else {
             return Ok(None);
@@ -818,8 +838,8 @@ impl<'wanted> Fold<'wanted> {
         })?;
         let ordinal = Compact(position).encode();
         let term = (value.as_ref(), Entry::Extrinsics, ordinal.as_slice());
-        admit.grow(term.encoded_size() + 3 * size_of::<Row>())?;
-        Ok(Some(Row { key: term.encode(), block, value: Some(StorageBytes::inline(Vec::new())) }))
+        admit.grow(term.encoded_size() + file::raw::PRESENCE_BYTES + 3 * size_of::<file::Row>())?;
+        Ok(Some(super::indexed(&term, block, Presence::Present)))
     }
 
     /// Emits the buffered rows once every source was consumed.
@@ -856,6 +876,67 @@ impl<'wanted> Fold<'wanted> {
             }
         }
         Ok(true)
+    }
+}
+
+/// Which keys of one member source a fold restricted to prefixes needs.
+pub(crate) struct Admission<'wanted> {
+    wanted: &'wanted [Wanted<'wanted>],
+    memberships: Arc<(Vec<Membership<'wanted>>, Charge)>,
+    plans: Vec<usize>,
+    entry: Entry,
+    charge: Charge,
+}
+
+impl Admission<'_> {
+    /// Whether `key` can lead a row under the prefixes: false only where every plan reads the
+    /// key's members and none leads one. A key whose members do not read is needed, and fails in
+    /// the fold as it would unrestricted.
+    pub(crate) fn admits(&self, key: &[u8]) -> Result<bool, StoreError> {
+        let mut scratch = crate::import::charge(self.charge.budget(), 0)?;
+        for &at in &self.plans {
+            // reason: the plans are positions found in the memberships when the source began.
+            let plan = self.memberships.0.get(at).expect("a source plan is a membership plan");
+            let Some(domains) = plan.domains.as_ref() else { return Ok(true) };
+            // reason: each membership plan is built for the wanted file at its position.
+            let wanted = self.wanted.get(at).expect("a plan has a wanted file");
+            let Some(under) = wanted.prefixes() else { return Ok(true) };
+            for run in 0..plan.selected.runs.len() {
+                let declared = declared_at(&plan.selected.runs, run, &self.entry);
+                let Some(declared) = domains.state(run, declared, Presence::Present).declaration
+                else {
+                    continue;
+                };
+                let Ok(members) = extract::storage_members(
+                    declared.storage,
+                    declared.positions,
+                    &self.entry,
+                    key,
+                    plan.point,
+                    declared.domain,
+                    &mut scratch,
+                ) else {
+                    return Ok(true);
+                };
+                for member in members {
+                    let Ok(encoded) =
+                        declared.domain.encoded(member.declaration, member.bytes, &mut scratch)
+                    else {
+                        return Ok(true);
+                    };
+                    let Ok(lead) = boundary::prefix(&encoded, None, &mut scratch) else {
+                        return Ok(true);
+                    };
+                    if under
+                        .iter()
+                        .any(|prefix| lead.starts_with(prefix) || prefix.starts_with(&lead))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 }
 

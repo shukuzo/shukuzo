@@ -2820,7 +2820,8 @@ fn one_state_window_keeps_unchanged_index_members() {
     let occurrence = crate::import::Occurrence::Keys;
     let physical = reopened.core().interpretation.entry(occurrence, &index).unwrap();
     let kind = Kind::Storage(file::Storage::Changes(physical));
-    // A store can reopen without derived regions after a change in derivation.
+    // A store can reopen without derived regions after a change in derivation; closing writes
+    // them again.
     let mut published = reopened.core().facts();
     let existing = published.catalogue.range((kind.clone(), 0)..=(kind, at)).next_back();
     if let Some((key, kept)) = existing
@@ -2833,6 +2834,8 @@ fn one_state_window_keeps_unchanged_index_members() {
         drop(files);
         published.remove(&key);
         reopened.commit_flushed(write, published).unwrap();
+        reopened.close_all().unwrap();
+        assert!(reopened.core().facts().catalogue.contains_key(&key));
     }
     let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
     let history = reopened
@@ -2847,9 +2850,9 @@ fn one_state_window_keeps_unchanged_index_members() {
         .unwrap();
     let before = reopened.revision();
     let prepared = reopened
-        .prepare_lookup(Arc::new(history), index, occurrence, at..=at, &budget, &|| true)
+        .prepare_lookup(Arc::new(history), index, occurrence, at..=at, &[&[]], &budget, &|| true)
         .unwrap();
-    assert_eq!(reopened.revision(), before + 1);
+    assert_eq!(reopened.revision(), before, "a lookup publishes nothing");
     let mut charge = budget.charge(0).unwrap();
     assert!(prepared.rows(&[], 0, &mut charge, &|| true).unwrap().next().is_none());
 }

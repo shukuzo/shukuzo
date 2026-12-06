@@ -62,7 +62,7 @@ enum Rows<'pin> {
     /// held until the merge's consumer has taken it.
     Keys { rows: Box<kept::HistoryRows<KeyRow>>, block: u32, row: shukuzo_core::memory::Charge },
     /// One storage entry's held rows within a window.
-    Held(Box<Held>),
+    Held(Box<Held<'pin>>),
     /// An unapplied file range's kept segments as one input, through their key index.
     Indexed(Box<Indexed<'pin>>),
 }
@@ -77,6 +77,8 @@ struct Indexed<'pin> {
     allowance: usize,
     /// The key being read, its place and its next version there; `None` before the first key.
     at: Option<(Box<[u8]>, usize, usize)>,
+    /// The keys whose versions are read, the others passed over before their segment opens.
+    keys: Option<&'pin Keys<'pin>>,
 }
 
 impl Indexed<'_> {
@@ -87,7 +89,8 @@ impl Indexed<'_> {
             let Some((key, place, version)) = self.at.take() else { return Ok(None) };
             // reason: positions are taken only from the index's own keys.
             let places = keys.get(&key).expect("positions come from index keys");
-            let Some(held) = places.get(place) else {
+            let passed = place == 0 && version == 0 && !wanted(self.keys, &key)?;
+            let Some(held) = places.get(place).filter(|_| !passed) else {
                 self.at = keys
                     .range::<[u8], _>((Bound::Excluded(&*key), Bound::Unbounded))
                     .next()
@@ -155,7 +158,7 @@ impl Indexed<'_> {
 }
 
 /// One storage entry's held rows within a window, in key order, each key's oldest first.
-struct Held {
+struct Held<'pin> {
     /// The held part of the state after the window's last block.
     branch: Arc<Branch>,
     cursor: Cursor,
@@ -167,6 +170,8 @@ struct Held {
     charge: shukuzo_core::memory::Charge,
     /// The charge of the last row built, held until the merge's consumer has taken it.
     row: shukuzo_core::memory::Charge,
+    /// The keys whose writes are read.
+    keys: Option<&'pin Keys<'pin>>,
 }
 
 /// The parent state of a merged entry, at one block.
@@ -182,6 +187,7 @@ pub(crate) enum Parent<'pin> {
 pub(crate) struct Selection<'published, 'pin> {
     committed: &'published crate::store::Committed,
     hold: fn(Pin<'published>) -> Pin<'pin>,
+    keys: Option<&'pin Keys<'pin>>,
 }
 
 impl<'published, 'pin> Selection<'published, 'pin> {
@@ -190,7 +196,24 @@ impl<'published, 'pin> Selection<'published, 'pin> {
         committed: &'published crate::store::Committed,
         hold: fn(Pin<'published>) -> Pin<'pin>,
     ) -> Self {
-        Self { committed, hold }
+        Self { committed, hold, keys: None }
+    }
+
+    /// The selection of only the keys `keys` wants, decided before any of a key's versions is
+    /// read where the source can pass over a key unread.
+    pub(crate) const fn only(self, keys: &'pin Keys<'pin>) -> Self {
+        Self { keys: Some(keys), ..self }
+    }
+}
+
+/// Whether a merge reads a key's versions.
+pub(crate) type Keys<'keys> = dyn Fn(&[u8]) -> Result<bool, StoreError> + 'keys;
+
+/// Whether `keys`, if any, wants `key`.
+fn wanted(keys: Option<&Keys<'_>>, key: &[u8]) -> Result<bool, StoreError> {
+    match keys {
+        Some(keys) => keys(key),
+        None => Ok(true),
     }
 }
 
@@ -243,12 +266,13 @@ impl<'pin> Input<'pin> {
     }
 }
 
-impl Held {
+impl<'pin> Held<'pin> {
     /// The rows of `entry`, a main storage entry, that `branch` holds within `window`.
     fn new(
         branch: &Arc<Branch>,
         entry: &Entry,
         window: RangeInclusive<u32>,
+        keys: Option<&'pin Keys<'pin>>,
         budget: Option<&Arc<Budget>>,
     ) -> Result<Self, StoreError> {
         let Entry::Main(prefix) = entry else {
@@ -263,6 +287,7 @@ impl Held {
             places: Vec::new(),
             charge,
             row: crate::import::charge(budget, 0)?,
+            keys,
         })
     }
 
@@ -288,9 +313,9 @@ impl Held {
             if !key.starts_with(prefix.bytes()) {
                 return Ok(None);
             }
-            let wanted = Entry::of(key) == *prefix;
+            let read = Entry::of(key) == *prefix && wanted(self.keys, key)?;
             self.cursor.advance();
-            if !wanted {
+            if !read {
                 continue;
             }
             for place in self.branch.history(newest, *self.window.start()) {
@@ -521,6 +546,7 @@ pub(crate) struct Merge<'pin> {
     inputs: Vec<Input<'pin>>,
     heads: BinaryHeap<Reverse<Head>>,
     pending: Option<usize>,
+    keys: Option<&'pin Keys<'pin>>,
 }
 
 /// Where one entry's changes within a window are kept.
@@ -595,7 +621,7 @@ impl<'pin> Merge<'pin> {
                 Role::Change,
             ));
         }
-        Self::new(inputs)
+        Self::new(inputs, None)
     }
 
     /// Merges `entry`'s `base` rows, if any, with its changes within `window` from the sources a
@@ -608,7 +634,7 @@ impl<'pin> Merge<'pin> {
         entry: &Entry,
         base: Option<Parent<'pin>>,
         window: RangeInclusive<u32>,
-        selection: Selection<'_, 'pin>,
+        selection: &Selection<'_, 'pin>,
         budget: Option<&Arc<Budget>>,
     ) -> Result<(Self, shukuzo_core::memory::Charge), StoreError> {
         let Inputs { pins, indexed, held: held_input } =
@@ -657,9 +683,9 @@ impl<'pin> Merge<'pin> {
         let mut inputs = Vec::with_capacity(count);
         Self::push_base(&mut inputs, base, budget)?;
         Self::push_pins(&mut inputs, sized_pins)?;
-        Self::push_indexed(&mut inputs, sized_indexed, entry);
+        Self::push_indexed(&mut inputs, sized_indexed, entry, selection.keys);
         inputs.extend(held_input);
-        Ok((Self::new(inputs)?, charge))
+        Ok((Self::new(inputs, selection.keys)?, charge))
     }
 
     /// The kept files, segments and held blocks holding `entry`'s changes within `window`, as the
@@ -668,10 +694,10 @@ impl<'pin> Merge<'pin> {
         chain: &H256,
         entry: &Entry,
         window: &RangeInclusive<u32>,
-        selection: Selection<'_, 'pin>,
+        selection: &Selection<'_, 'pin>,
         budget: Option<&Arc<Budget>>,
     ) -> Result<Inputs<'pin>, StoreError> {
-        let Selection { committed, hold } = selection;
+        let &Selection { committed, hold, keys } = selection;
         let published = &committed.published;
         let Entry::Main(_) = entry else {
             unreachable!("the caller merges only main storage entries");
@@ -733,7 +759,7 @@ impl<'pin> Merge<'pin> {
         let held = match above {
             Some(covered) => {
                 let branch = committed.branch_at(*covered.end());
-                let rows = Rows::Held(Box::new(Held::new(branch, entry, covered, budget)?));
+                let rows = Rows::Held(Box::new(Held::new(branch, entry, covered, keys, budget)?));
                 Some(Input::new(rows, PayloadKind::Storage, Role::Change))
             }
             None => None,
@@ -782,11 +808,12 @@ impl<'pin> Merge<'pin> {
         inputs: &mut Vec<Input<'pin>>,
         sized_indexed: Vec<(Segments<'pin>, RangeInclusive<u32>, usize)>,
         entry: &Entry,
+        keys: Option<&'pin Keys<'pin>>,
     ) {
         for (segments, covered, allowance) in sized_indexed {
             let at = segments
                 .kept_keys(entry)
-                .and_then(|keys| keys.keys().next())
+                .and_then(|index| index.keys().next())
                 .map(|key| (key.clone(), 0, 0));
             inputs.push(Input::new(
                 Rows::Indexed(Box::new(Indexed {
@@ -795,6 +822,7 @@ impl<'pin> Merge<'pin> {
                     window: covered,
                     allowance,
                     at,
+                    keys,
                 })),
                 PayloadKind::Storage,
                 Role::Change,
@@ -802,14 +830,15 @@ impl<'pin> Merge<'pin> {
         }
     }
 
-    /// Merges `inputs`, which deliver rows in one key order, from their first rows.
-    fn new(inputs: Vec<Input<'pin>>) -> Result<Self, StoreError> {
+    /// Merges `inputs`, which deliver rows in one key order, from their first rows, reading of a
+    /// file only the keys `keys` wants.
+    fn new(inputs: Vec<Input<'pin>>, keys: Option<&'pin Keys<'pin>>) -> Result<Self, StoreError> {
         assert!(
             !inputs.array_windows::<2>().any(|[first, second]| first.kind != second.kind),
             "the inputs are built for one key order by their one caller"
         );
         let heads = BinaryHeap::with_capacity(inputs.len());
-        let mut merge = Self { inputs, heads, pending: None };
+        let mut merge = Self { inputs, heads, pending: None, keys };
         for input in 0..merge.inputs.len() {
             merge.push(input)?;
         }
@@ -817,11 +846,17 @@ impl<'pin> Merge<'pin> {
     }
 
     fn push(&mut self, input: usize) -> Result<(), StoreError> {
+        let keys = self.keys;
         let source = self.inputs.get_mut(input).expect("the input index is below the input count");
         loop {
             if let Some(row) = source.page.next() {
                 // reason: the one validation of the row's key, under its input's kind.
                 let _ = key_order(source.kind, row.key(), row.key())?;
+                if matches!(source.rows, Rows::File { rows: _, allowance: _ })
+                    && !wanted(keys, row.key())?
+                {
+                    continue;
+                }
                 self.heads.push(Reverse(Head { row, role: source.role, input }));
                 return Ok(());
             }

@@ -1,7 +1,7 @@
 //! The account index lookup, as SQL's index relations read where an account appears: a history
-//! captured for the index of `AccountId32` keys at the store's head, its index sources prepared,
-//! which derives the index files the store lacks once, then each index file's rows under the
-//! account read batch by batch. Over 1, 16 and 64 blocks of the newest closed range of the store
+//! captured for the index of `AccountId32` keys at the store's head, its index sources prepared
+//! from the files closing wrote, then each index file's rows under the account read batch by
+//! batch. Over 1, 16 and 64 blocks of the newest closed range of the store
 //! `places` builds, for the account of the System.Account key the slice's blocks rewrite most
 //! often.
 
@@ -31,7 +31,15 @@ fn lookup(store: &Arc<Store>, account: &[u8], blocks: RangeInclusive<u32>) -> us
     let history = store.history(&head, &inputs, Some(&budget)).unwrap();
     let index = Arc::new(
         store
-            .prepare_lookup(Arc::new(history), entry, Occurrence::Keys, blocks, &budget, &|| true)
+            .prepare_lookup(
+                Arc::new(history),
+                entry,
+                Occurrence::Keys,
+                blocks,
+                &[account],
+                &budget,
+                &|| true,
+            )
             .unwrap(),
     );
     let mut found = 0;

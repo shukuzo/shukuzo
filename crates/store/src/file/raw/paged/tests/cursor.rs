@@ -495,11 +495,11 @@ fn block_order_resumes_inside_a_block() {
     }
 }
 
-/// A key-order position names a version of a run in its own file, so a reader resumed there
-/// continues the run. In a file that adds versions to that run, the logical position (key,
-/// block) resumes instead, delivering the added later version and none before it.
+/// A key-order reader kept open continues its run in its own file. In a file that adds versions
+/// to that run, the logical position (key, block) resumes instead, delivering the added later
+/// version and none before it.
 #[test]
-fn key_positions_resume_their_file_and_logical_seeks_another() {
+fn key_order_readers_continue_their_file_and_logical_seeks_another() {
     let domain = Domain { first: 1, last: 60 };
     let original =
         [(b"a", 5), (b"k", 20), (b"k", 40), (b"z", 7)].map(|(key, block)| versioned(key, block));
@@ -523,9 +523,7 @@ fn key_positions_resume_their_file_and_logical_seeks_another() {
             versioned(b"z", 7),
         ]
     );
-    let mut same = key_ordered(&original_file, &original_descriptor, None);
-    same.resume(&rows.position()).unwrap();
-    assert_eq!(next(&mut same).unwrap(), [versioned(b"k", 40)]);
+    assert_eq!(next(&mut rows).unwrap(), [versioned(b"k", 40)]);
 }
 
 /// A key-order read stopped after any row of a file resumes in a file that merged its rows with
@@ -561,10 +559,10 @@ fn logical_key_seeks_resume_after_every_row_in_a_merged_file() {
     }
 }
 
-/// A latest-version key-order read stopped after one key's row, having found the next key's
-/// row without delivering it, gives a position that resumes at that next key.
+/// A latest-version key-order reader stopped after one key's row, having found the next key's
+/// row without delivering it, delivers that next key's row first.
 #[test]
-fn latest_positions_keep_the_next_run_found() {
+fn latest_readers_keep_the_next_run_found() {
     let keys = [b"a", b"b", b"c"];
     let source: Vec<Row> =
         keys.iter().flat_map(|key| [versioned(*key, 1), versioned(*key, 2)]).collect();
@@ -574,10 +572,7 @@ fn latest_positions_keep_the_next_run_found() {
     let mut found = next(&mut initial).unwrap();
     assert_eq!(found, [versioned(b"a", 2)]);
     assert!(initial.required().unwrap().is_some());
-    let mut resumed = key_ordered(&file, &descriptor, None);
-    resumed.latest();
-    resumed.resume(&initial.position()).unwrap();
-    found.extend(read_all(resumed));
+    found.extend(read_all(initial));
     assert_eq!(found, keys.map(|key| versioned(key, 2)));
 }
 
@@ -603,10 +598,10 @@ fn block_order_reads_end_at_the_last_block_number() {
     }
 }
 
-/// Prefixed reads that open a new cursor for every call resume where the previous call
-/// stopped, and each delivers every prefixed row once: in block order after the progress
-/// `take_scanned` returns, its last row, decoding no page whose block span ends before that
-/// row's block; in key order at the previous call's position, decoding at most two pages.
+/// Prefixed reads deliver every prefixed row once across calls: in block order a new cursor for
+/// every call resumes after the progress `take_scanned` returns, its last row, decoding no page
+/// whose block span ends before that row's block; in key order one cursor kept open across the
+/// calls decodes at most two pages a call and no page twice.
 #[test]
 fn prefixed_reads_resume_without_decoding_completed_pages() {
     let domain = Domain { first: 64, last: 95 };
@@ -671,24 +666,16 @@ fn prefixed_reads_resume_without_decoding_completed_pages() {
     assert_eq!(found, chronological);
 
     let mut found = Vec::new();
-    let mut position = None;
-    loop {
-        let mut rows = key_ordered(&file, &descriptor, Some(&prefix));
-        if let Some(position) = &position {
-            rows.resume(position).unwrap();
-        }
-        let Some(required) = rows.required().unwrap() else {
-            break;
-        };
+    let mut decoded = 0;
+    let mut rows = key_ordered(&file, &descriptor, Some(&prefix));
+    while let Some(required) = rows.required().unwrap() {
         found.extend(rows.read(required + (2 << 10)).unwrap().unwrap());
-        assert!(
-            rows.reads().unit_decodes <= 2,
-            "a resumed call decoded {} pages",
-            rows.reads().unit_decodes
-        );
-        position = Some(rows.position());
+        let call = core::mem::take(rows.reads_mut()).unit_decodes;
+        assert!(call <= 2, "a call decoded {call} pages");
+        decoded += call;
     }
     assert_eq!(found, expected);
+    assert!(decoded <= index.len() as u64, "{decoded} decodes of {} pages", index.len());
 }
 
 /// A key-order read of one key's long run, whose every version spans value pages, holds one

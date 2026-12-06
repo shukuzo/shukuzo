@@ -118,7 +118,7 @@ fn partitions<'entries>(
 }
 
 /// Adds to `wanted` the part of each applicable range of an index that `within` holds.
-fn wanted_ranges<'index>(
+pub(crate) fn wanted_ranges<'index>(
     wanted: &mut Vec<index::Wanted<'index>>,
     entry: &'index Entry,
     sources: &'index [(RangeInclusive<u32>, Option<index::Sources>)],
@@ -165,7 +165,7 @@ fn wanted_ranges<'index>(
 }
 
 /// Removes already held ranges from the Index jobs a closing would derive.
-fn missing_indices<'index>(
+pub(crate) fn missing_indices<'index>(
     wanted: Vec<index::Wanted<'index>>,
     interpretation: &Interpretation,
     catalogue: &crate::store::Catalogue,

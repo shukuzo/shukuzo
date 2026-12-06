@@ -302,41 +302,27 @@ async fn prepared_unclosed_index_ranges_do_not_repeat_open_rows() {
     assert_eq!(expected.num_rows(), 4);
     drop(session);
 
-    // reason: the SQL statement can prepare missing ranges, so each prefix uses a fresh store.
-    for (prepared, ranges) in [
-        (once(3..=3).collect(), once(3..=3).collect()),
-        (vec![3..=3, 2..=5], vec![2..=2, 3..=3, 4..=5]),
-        (vec![3..=3, 2..=5, 3..=4], vec![2..=2, 3..=3, 4..=5]),
-        (once(2..=4).collect(), once(2..=4).collect()),
-        (vec![2..=4, 3..=5], vec![2..=4, 5..=5]),
+    for prepared in [
+        once(3..=3).collect(),
+        vec![3..=3, 2..=5],
+        vec![3..=3, 2..=5, 3..=4],
+        once(2..=4).collect(),
+        vec![2..=4, 3..=5],
     ] {
         let (_directory, store) = world();
         for blocks in prepared {
-            let previous = if blocks == (3..=4) {
-                Some(store.pin_lookup_changes(&entry, Occurrence::Keys, 2).unwrap().file())
-            } else {
-                None
-            };
             prepare_index_range(&store, &entry, blocks);
-            if let Some(previous) = previous {
-                assert_eq!(
-                    store.pin_lookup_changes(&entry, Occurrence::Keys, 2).unwrap().file(),
-                    previous,
-                    "nested preparation must reuse its complete native Index role"
-                );
-            }
         }
-        let native = native_index_ranges(&store, &entry);
-        assert!(
-            native.windows(2).all(|pair| pair[0].end() < pair[1].start()),
-            "prepared native Index ranges must remain disjoint"
+        assert_eq!(
+            native_index_ranges(&store, &entry),
+            Vec::<RangeInclusive<u32>>::new(),
+            "preparing open blocks publishes no native Index range"
         );
-        assert_eq!(native, ranges, "crossing preparation must fill only the missing native ranges");
         let mut session = tests::session(&store, 64 << 20).await;
         assert_eq!(
             tests::rows(&mut session, sql).await,
             expected,
-            "prepared native Index coverage must replace exactly its raw Open span"
+            "prepared open blocks answer as the raw Open span"
         );
     }
 }
@@ -357,7 +343,7 @@ fn prepare_index_range(store: &Arc<Store>, entry: &Entry, blocks: RangeInclusive
             .unwrap(),
     );
     let _ = store
-        .prepare_lookup(history, entry.clone(), Occurrence::Keys, blocks, &budget, &|| true)
+        .prepare_lookup(history, entry.clone(), Occurrence::Keys, blocks, &[&[]], &budget, &|| true)
         .unwrap();
 }
 
@@ -712,7 +698,7 @@ async fn due_snapshot_merges_previous_and_changes() {
 }
 
 #[tokio::test]
-async fn unclosed_index_queries_publish_complete_sources_before_lookup() {
+async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing() {
     let key =
         [frame_decode::storage::encode_storage_key_prefix("System", "First").as_slice(), &[3; 32]]
             .concat();
@@ -763,11 +749,13 @@ async fn unclosed_index_queries_publish_complete_sources_before_lookup() {
         "Index preparation must preserve all four membership transitions"
     );
     drop(session);
-    assert!(
-        store.pin_lookup_changes(&entry, Occurrence::Keys, 2).is_ok(),
-        "Index query must materialize complete native sources before lookup"
-    );
-    let identity = store.pin_lookup_changes(&entry, Occurrence::Keys, 2).unwrap().file();
+    let unpublished = |store: &Arc<Store>| {
+        matches!(
+            store.pin_lookup_changes(&entry, Occurrence::Keys, 2),
+            Err(error) if error.kind() == ErrorKind::Unavailable
+        )
+    };
+    assert!(unpublished(&store), "an Index query must publish nothing");
     let repeated = tests::session(&store, 64 << 20).await;
     let (plan, capture) =
         repeated.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
@@ -776,11 +764,7 @@ async fn unclosed_index_queries_publish_complete_sources_before_lookup() {
         .await
         .unwrap();
     assert_eq!(arrow::compute::concat_batches(&schema, &later).unwrap(), expected);
-    assert_eq!(
-        store.pin_lookup_changes(&entry, Occurrence::Keys, 2).unwrap().file(),
-        identity,
-        "complete captured coverage must be reused by the next Index query"
-    );
+    assert!(unpublished(&store), "an Index query must publish nothing");
     drop((capture, later, repeated));
 }
 
@@ -900,7 +884,10 @@ async fn dropped_index_preparation_releases_its_work_without_publishing() {
     assert_eq!(rows.num_rows(), 1);
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().value(0), 1);
     assert!(!rows.column(1).as_boolean().value(0));
-    let _ = store.pin_lookup_changes(&entry, Occurrence::Keys, 1).unwrap();
+    assert!(matches!(
+        store.pin_lookup_changes(&entry, Occurrence::Keys, 1),
+        Err(error) if error.kind() == ErrorKind::Unavailable
+    ));
 }
 
 #[tokio::test]
@@ -951,6 +938,9 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
     for at in 1..states.len() {
         runtimes::append(&store, &mut authority, &headers[at], &states[at - 1], &states[at]);
     }
+    // The closing task writes the genesis block's event and signer files once nothing else is
+    // due.
+    store.close_all().unwrap();
 
     let mut session = tests::session(&store, 64 << 20).await;
     let account = account(3).to_ss58check();

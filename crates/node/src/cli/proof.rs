@@ -10,7 +10,7 @@ use shukuzo_core::block::Block;
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::scale::MAX_DECODE_BYTES;
 use shukuzo_store::chain::Spec;
-use shukuzo_store::proof::{Proof, produce};
+use shukuzo_store::proof::{Proof, VERIFY_BYTES, produce};
 use shukuzo_store::{Store, StoreError, verify};
 use sp_runtime::generic::BlockId;
 use sp_storage::{ChildInfo, StorageKey};
@@ -184,14 +184,6 @@ pub(crate) fn trie(input: &str) -> Result<ChildInfo, cli::ArgumentError> {
     cli::bytes(input).map(|key| ChildInfo::new_default(&key))
 }
 
-/// The memory `verify` verifies a proof within, the bound one receive budget puts on foreign input.
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    reason = "const fn: TryFrom is not callable in a constant, and the 256 MiB cache fits every pointer width"
-)]
-pub const VERIFY_BYTES: usize = crate::service::CACHE_BYTES as usize;
-
 impl Prove {
     /// What the proof covers.
     pub fn scope(&self) -> Scope {
@@ -209,6 +201,8 @@ impl Prove {
 
     /// Reads the proof on Tokio's blocking pool; an interrupted command leaves that read running
     /// until it ends.
+    /// Writes the proof only when `verify` verifies it within `budget`, `VERIFY_BYTES` for the
+    /// command.
     pub async fn run(&self, store: Arc<Store>, budget: usize) -> Result<(), ProofError> {
         let proof = match self.scope() {
             Scope::Point { at, keys, trie } => {
@@ -258,12 +252,7 @@ impl CliConfiguration for Verify {
 }
 
 impl Verify {
-    pub fn run<T: Sized>(
-        &self,
-        chain: &Spec<T>,
-        budget: usize,
-        output: &mut dyn Write,
-    ) -> Result<(), ProofError> {
+    pub fn run<T: Sized>(&self, chain: &Spec<T>, output: &mut dyn Write) -> Result<(), ProofError> {
         let mut bytes = Vec::new();
         let _ = File::open(&self.proof)
             .map_err(|source| ProofError::Open { path: self.proof.clone(), source })?
@@ -272,7 +261,7 @@ impl Verify {
             .map_err(|source| ProofError::Read { path: self.proof.clone(), source })?;
         let proof = decoded(&bytes)?;
         drop(bytes);
-        let checked = verified(&proof, chain, budget)?;
+        let checked = verified(&proof, chain, VERIFY_BYTES)?;
         let report = match checked {
             Either::Left(read) => serde_json::json!({
                 "genesis_hash": chain.genesis().hash(),
@@ -324,8 +313,7 @@ fn decoded(bytes: &[u8]) -> Result<Proof, ProofError> {
     Ok(Proof::from_bytes(bytes)?)
 }
 
-/// `proof` verified against `chain` as `verify` verifies it, within a `budget`-byte verification
-/// budget.
+/// `proof` verified against `chain` within a `budget`-byte verification budget.
 fn verified<T: Sized>(
     proof: &Proof,
     chain: &Spec<T>,

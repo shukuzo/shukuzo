@@ -29,44 +29,6 @@ pub(crate) fn count_version() {
     }
 }
 
-/// The next key-order run and version, valid for the file identity that returned them; `None`
-/// once delivery ended.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Position {
-    at: Option<At>,
-    index: u64,
-    done: bool,
-}
-
-impl Position {
-    pub(crate) fn done(&self) -> bool {
-        self.done
-    }
-}
-
-/// A key-order reader's last decoded page and current run, carried between the readers of one
-/// file identity.
-#[derive(Default)]
-pub(crate) struct Decoded {
-    page: Option<(usize, crate::cache::Frame)>,
-    run: Option<Loaded>,
-}
-
-impl Decoded {
-    /// The decoded bytes the carried page and run share.
-    pub(crate) fn bytes(&self) -> usize {
-        let page = match &self.page {
-            Some((_, page)) => page.len(),
-            None => 0,
-        };
-        let run = match &self.run {
-            Some(loaded) => loaded.held.len(),
-            None => 0,
-        };
-        page + run
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Next {
     index: usize,
@@ -239,10 +201,6 @@ impl fmt::Debug for BlockRows<'_> {
     }
 }
 
-fn run_index(index: usize) -> u64 {
-    u64::try_from(index).expect("a run index fits 64 bits")
-}
-
 /// The block of version `version` of `loaded`, from `base`, the first block of its array's
 /// segment or of the region.
 fn block_at(loaded: &Loaded, array: Option<usize>, base: u32, version: usize) -> u32 {
@@ -372,8 +330,8 @@ impl<'file> KeyRows<'file> {
         }
     }
 
-    pub(crate) fn reads(&self) -> &Reads {
-        &self.pages.reads
+    pub(crate) const fn reads_mut(&mut self) -> &mut Reads {
+        self.pages.reads_mut()
     }
 
     fn reset_keyed(&mut self) {
@@ -397,33 +355,6 @@ impl<'file> KeyRows<'file> {
     pub(crate) fn latest(&mut self) {
         self.latest = true;
         self.keyed.next = None;
-    }
-
-    pub(crate) fn position(&self) -> Position {
-        if self.keyed.done {
-            return Position { at: None, index: 0, done: true };
-        }
-        match (self.keyed.next, &self.keyed.run) {
-            (Some(next), Some(run)) => {
-                Position { at: Some(run.at), index: run_index(next.index), done: false }
-            }
-            _ => Position { at: self.keyed.at, index: run_index(self.keyed.index), done: false },
-        }
-    }
-
-    pub(crate) fn resume(&mut self, position: &Position) -> Result<(), StoreError> {
-        self.reset_keyed();
-        self.keyed.started = true;
-        if position.done {
-            self.keyed.done = true;
-            return Ok(());
-        }
-        self.keyed.at = match position.at {
-            Some(at) => Some(at),
-            None => self.start()?,
-        };
-        self.keyed.index = size(position.index)?;
-        Ok(())
     }
 
     /// The walk position of the first run at or after the cursor's key bound and prefix.
@@ -666,12 +597,6 @@ impl<'file> KeyRows<'file> {
         }
     }
 
-    /// Takes the reader's last decoded page and current run, which a key-order caller keeps
-    /// beside its [`Position`] so the next call's reader resumes without decoding them again.
-    pub(crate) fn take_decoded(&mut self) -> Decoded {
-        Decoded { page: self.pages.last.take(), run: self.keyed.run.take() }
-    }
-
     /// A merge reuses the decoder without evicting another stream's current page.
     pub(crate) fn take_decoder(&mut self) -> Option<zstd::zstd_safe::DCtx<'static>> {
         self.pages.decoder.take()
@@ -679,17 +604,6 @@ impl<'file> KeyRows<'file> {
 
     pub(crate) fn restore_decoder(&mut self, decoder: Option<zstd::zstd_safe::DCtx<'static>>) {
         self.pages.decoder = decoder;
-    }
-
-    /// Gives a reader resumed at its [`Position`] what [`KeyRows::take_decoded`] took from its
-    /// file identity: the run is its current run again when the position names it.
-    pub(crate) fn restore_decoded(&mut self, decoded: Decoded) {
-        self.pages.last = decoded.page;
-        if let Some(loaded) = decoded.run
-            && self.keyed.at == Some(loaded.at)
-        {
-            self.keyed.run = Some(loaded);
-        }
     }
 
     /// The reader's workspace for filling rows: the current run borrows its page or assembled
@@ -1282,6 +1196,10 @@ mod tests {
     impl KeyRows<'_> {
         pub(crate) fn key_counts() -> (usize, usize) {
             (KEY_RUNS.get(), KEY_VERSIONS.get())
+        }
+
+        pub(crate) fn reads(&self) -> &super::Reads {
+            &self.pages.reads
         }
 
         pub(crate) fn decoded_bytes(&self) -> usize {

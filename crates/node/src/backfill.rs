@@ -92,7 +92,12 @@ pub const MAX_HELD_JUSTIFICATIONS: usize = 2 * 17_329;
 ///
 /// It is one receive resource's budget, and the one settlement task can own a snapshot no larger
 /// than that.
-pub const MAX_HELD_JUSTIFICATION_BYTES: usize = crate::cli::proof::VERIFY_BYTES;
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "const fn: TryFrom is not callable in a constant, and the 256 MiB budget fits every pointer width"
+)]
+pub const MAX_HELD_JUSTIFICATION_BYTES: usize = crate::service::CACHE_BYTES as usize;
 
 type JustificationsHeld = BTreeMap<u32, (H256, Vec<u8>, PeerId)>;
 

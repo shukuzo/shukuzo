@@ -1616,6 +1616,8 @@ pub struct Store {
     /// them. Commit never takes it, so import continues while a file range closes.
     /// The value is the last finalized head whose drain work was probed.
     closing: Mutex<Option<(u32, H256)>>,
+    /// Under closing. The index files closing still writes for ranges closed without them.
+    fill: Mutex<import::index::fill::Fill>,
     /// Leaf, under writing. The writer's generation builder; readers use Core.published.
     overlay: RwLock<GenerationQueue>,
     /// Leaf SDK header-metadata cache, as `sc-client-db` keeps it.
@@ -3602,6 +3604,7 @@ impl Store {
                 core,
                 import_lock: RwLock::new(()),
                 closing: Mutex::new(None),
+                fill: Mutex::default(),
                 overlay: RwLock::new(overlay),
                 header_metadata: HeaderMetadataCache::default(),
                 headers,
@@ -5683,17 +5686,33 @@ impl Store {
         Changes::open(held)
     }
 
-    /// Prepares and pins complete coverage of one kind of typed occurrence.
+    /// Prepares and pins complete coverage of one kind of typed occurrence. Rows of blocks no
+    /// closing has filed yet are kept only under `prefixes`, the only ones the lookup reads.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one lookup's capture, entry, occurrence, blocks and prefixes, with its budget and cancellation"
+    )]
     pub fn prepare_lookup(
         self: &Arc<Self>,
         history: Arc<import::History>,
         entry: Entry,
         occurrence: import::Occurrence,
         blocks: RangeInclusive<u32>,
+        prefixes: &[&[u8]],
         budget: &Arc<shukuzo_core::memory::Budget>,
         active: &dyn Fn() -> bool,
     ) -> Result<import::Index, StoreError> {
-        import::index::prepare::prepare(self, history, entry, &[occurrence], blocks, budget, active)
+        let occurrences = &[occurrence];
+        import::index::prepare::prepare(
+            self,
+            history,
+            entry,
+            occurrences,
+            blocks,
+            prefixes,
+            budget,
+            active,
+        )
     }
 
     /// Removes unpinned files outside pruning, committing each reference before unlinking, and
@@ -5705,20 +5724,34 @@ impl Store {
         close::gap::prune(self, start).map(|()| Some(start))
     }
 
-    /// Closes every committed snapshot and complete file range awaiting closing. Calls `begin`
+    /// Closes every committed snapshot and complete file range awaiting closing, then writes the
+    /// index files of earlier closed ranges that lack them, one per pass. Calls `begin`
     /// before each attempt and `closed` after a successful closing, before pruning. Closing takes
     /// no import lock, so commits and readers can continue through its file I/O.
     pub fn close_each<Begun, Begin: FnMut() -> Begun, Report: FnMut(Begun, RangeInclusive<u32>)>(
-        &self,
+        self: &Arc<Self>,
         mut begin: Begin,
         mut closed: Report,
     ) -> Result<(), StoreError> {
         loop {
             let begun = begin();
-            let Some(blocks) = self.close()? else { return Ok(()) };
-            closed(begun, blocks);
-            let _ = self.prune()?;
+            if let Some(blocks) = self.close()? {
+                closed(begun, blocks);
+                let _ = self.prune()?;
+            } else if self.ended().is_some() || !self.fill()? {
+                return Ok(());
+            }
         }
+    }
+
+    /// Writes one index file of a range closed without it, returning whether more may remain.
+    fn fill(self: &Arc<Self>) -> Result<bool, StoreError> {
+        let _closing_guard = self.closing.lock();
+        let mut fill = self.fill.lock();
+        self.closing_pool
+            .install(|| import::index::fill::next(self, &mut fill))
+            // reason: a failure to read or write the store's own files ends it, as closing's does.
+            .map_err(|error| self.progress.fail(error))
     }
 }
 

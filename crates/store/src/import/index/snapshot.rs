@@ -3,6 +3,7 @@ use core::fmt::Write as _;
 use core::iter;
 use core::num::NonZero;
 use core::ops::RangeInclusive;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write as _};
 use std::path::PathBuf;
@@ -12,7 +13,7 @@ use either::Either;
 use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::merkle::Entry;
 
-use crate::file::raw;
+use crate::file::raw::{self, Presence};
 use crate::{Store, StoreError};
 use shukuzo_core::memory::{Budget, Charge};
 
@@ -90,34 +91,66 @@ const _: () = assert!(
     "a merge input is at most its cursor and one word of role",
 );
 
-/// One merge input as `file_terms` reads it: a cursor and its role, or one run of a source.
+/// One merge input as `file_terms` reads it: a cursor and its role, one spilled run of a source,
+/// or a source's rows still in memory.
 #[derive(Clone, Copy)]
 enum Part<'source> {
     File { cursor: &'source Cursor, change: bool },
     Run { run: &'source Run, blocks: &'source RangeInclusive<u32> },
+    Rows { rows: &'source [raw::Row], blocks: &'source RangeInclusive<u32> },
 }
 
-/// The merge inputs of `inputs` in order, each run of a run source counting as one.
+/// The merge inputs of `inputs` in order, each part of a run source counting as one.
 fn parts(inputs: &[Input]) -> impl Iterator<Item = Part<'_>> {
     inputs.iter().flat_map(|input| match input {
         Input::File { cursor, change } => {
             Either::Left(iter::once(Part::File { cursor, change: *change }))
         }
-        Input::Runs { source, blocks } => {
-            Either::Right(source.source.iter().map(move |run| Part::Run { run, blocks }))
-        }
+        Input::Runs { source, blocks } => Either::Right(source.source.parts(blocks)),
     })
 }
 
+/// Sorted rows: the runs spilled to scratch, oldest first, then the newest rows, still in memory.
+pub(crate) struct Sorted {
+    runs: Vec<Run>,
+    rows: Vec<raw::Row>,
+}
+
+impl Sorted {
+    fn parts<'sorted>(
+        &'sorted self,
+        blocks: &'sorted RangeInclusive<u32>,
+    ) -> impl Iterator<Item = Part<'sorted>> {
+        let rows =
+            if self.rows.is_empty() { None } else { Some(Part::Rows { rows: &self.rows, blocks }) };
+        self.runs.iter().map(move |run| Part::Run { run, blocks }).chain(rows)
+    }
+
+    /// The sorted terms: the rows in memory as they are, or merged with the spilled runs.
+    fn terms<'sorted>(
+        &'sorted self,
+        budget: Option<&Arc<Budget>>,
+    ) -> Result<Box<dyn Iterator<Item = Result<Term<'sorted>, StoreError>> + 'sorted>, StoreError>
+    {
+        if self.runs.is_empty() {
+            return Ok(Box::new(self.rows.iter().map(|row| Term::new(Cow::Borrowed(row), 0))));
+        }
+        let blocks = &(0..=u32::MAX);
+        let count = self.runs.len() + usize::from(!self.rows.is_empty());
+        let (terms, _) = merged(self.parts(blocks), count, budget)?;
+        Ok(terms)
+    }
+}
+
 pub(crate) enum Source {
-    Runs(Vec<Run>),
+    Runs(Sorted),
     Files { inputs: Vec<Input>, excluded: Arc<(BTreeSet<Entry>, Charge)> },
     MergedRuns(Vec<Run>),
 }
 
 pub(crate) struct Held<S> {
     source: S,
-    _directory: tempfile::TempDir,
+    _directory: Option<tempfile::TempDir>,
     charge: Charge,
     _lease: Arc<crate::store::Lease>,
     point: u32,
@@ -125,7 +158,7 @@ pub(crate) struct Held<S> {
 }
 
 pub(crate) type Snapshot = Held<Source>;
-pub(crate) type Runs = Held<Vec<Run>>;
+pub(crate) type Runs = Held<Sorted>;
 
 impl<S> Held<S> {
     pub(crate) fn maximum(&self) -> usize {
@@ -133,53 +166,45 @@ impl<S> Held<S> {
     }
 }
 
-struct Term {
-    key: Vec<u8>,
-    block: u32,
+/// One merge term: a row, whether it stores a value, and the input it came from.
+struct Term<'row> {
+    row: Cow<'row, raw::Row>,
     present: bool,
     source: usize,
-    ordinal: usize,
-    _key: Charge,
 }
 
-impl Term {
-    fn new(
-        key: &[u8],
-        block: u32,
-        source: usize,
-        ordinal: usize,
-        budget: Option<&Arc<Budget>>,
-    ) -> Result<Self, StoreError> {
-        let mut charge = crate::import::charge(budget, 0)?;
-        let mut owned = Vec::new();
-        charge.reserve(&mut owned, key.len())?;
-        owned.extend_from_slice(key);
-        Ok(Self { key: owned, block, present: false, source, ordinal, _key: charge })
+impl<'row> Term<'row> {
+    fn new(row: Cow<'row, raw::Row>, source: usize) -> Result<Self, StoreError> {
+        let present = crate::file::storage(row.payload())?.is_some();
+        Ok(Self { row, present, source })
+    }
+
+    fn same_row(&self, other: &Self) -> bool {
+        self.row.key() == other.row.key() && self.row.block == other.row.block
     }
 }
 
-impl PartialEq for Term {
+impl PartialEq for Term<'_> {
     fn eq(&self, other: &Self) -> bool {
-        let same_row = self.key == other.key && self.block == other.block;
-        let same_origin = self.source == other.source && self.ordinal == other.ordinal;
-        same_row && same_origin && self.present == other.present
+        self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for Term {}
+impl Eq for Term<'_> {}
 
-impl Ord for Term {
+/// The heap pops the smallest key and block first, and of equal rows the latest source.
+impl Ord for Term<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         other
-            .key
-            .cmp(&self.key)
-            .then_with(|| other.block.cmp(&self.block))
+            .row
+            .key()
+            .cmp(self.row.key())
+            .then_with(|| other.row.block.cmp(&self.row.block))
             .then_with(|| self.source.cmp(&other.source))
-            .then_with(|| other.ordinal.cmp(&self.ordinal))
     }
 }
 
-impl PartialOrd for Term {
+impl PartialOrd for Term<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -202,11 +227,11 @@ fn read_whole(input: &mut impl Read, output: &mut [u8]) -> Result<(), StoreError
     Ok(())
 }
 
-fn write_run(
+fn write_run<'row>(
     directory: &std::path::Path,
     ordinal: usize,
     level: usize,
-    rows: impl Iterator<Item = Result<Term, StoreError>>,
+    rows: impl Iterator<Item = Result<Term<'row>, StoreError>>,
     budget: Option<&Arc<Budget>>,
 ) -> Result<Run, StoreError> {
     let path_bytes = directory
@@ -227,14 +252,15 @@ fn write_run(
         IO_BUFFER,
         std::fs::File::create_new(&path).map_err(StoreError::Create)?,
     );
-    for row in rows {
-        let row = row?;
-        let Ok(key) = u32::try_from(row.key.len()) else { return Err(StoreError::KeyTooLong) };
-        output.write_all(&key.to_le_bytes()).map_err(StoreError::Write)?;
+    for term in rows {
+        let Term { row, present, source: _ } = term?;
+        let key = row.key();
+        let Ok(length) = u32::try_from(key.len()) else { return Err(StoreError::KeyTooLong) };
+        output.write_all(&length.to_le_bytes()).map_err(StoreError::Write)?;
         output.write_all(&row.block.to_le_bytes()).map_err(StoreError::Write)?;
-        output.write_all(&[u8::from(row.present)]).map_err(StoreError::Write)?;
-        output.write_all(&row.key).map_err(StoreError::Write)?;
-        written(TERM_HEADER_BYTES + row.key.len());
+        output.write_all(&[u8::from(present)]).map_err(StoreError::Write)?;
+        output.write_all(key).map_err(StoreError::Write)?;
+        written(TERM_HEADER_BYTES + key.len());
     }
     output.flush().map_err(StoreError::Write)?;
     Ok(Run { path, level, _charge: charge })
@@ -254,11 +280,10 @@ fn read_run(path: &std::path::Path) -> Result<BufReader<std::fs::File>, StoreErr
     Ok(BufReader::with_capacity(IO_BUFFER, std::fs::File::open(path).map_err(StoreError::Open)?))
 }
 
-fn next_run(
+fn next_run<'row>(
     input: &mut impl BufRead,
     source: usize,
-    budget: Option<&Arc<Budget>>,
-) -> Result<Option<Term>, StoreError> {
+) -> Result<Option<Term<'row>>, StoreError> {
     let mut header = [0; TERM_HEADER_BYTES];
     let first = input.read(&mut header[..1]).map_err(StoreError::Read)?;
     match first {
@@ -273,18 +298,55 @@ fn next_run(
         return Err(StoreError::KeyTooLong);
     };
     let block = u32::from_le_bytes([block0, block1, block2, block3]);
-    let mut charge = crate::import::charge(budget, 0)?;
     let mut key = Vec::new();
-    charge.reserve(&mut key, length)?;
+    let Ok(()) = key.try_reserve_exact(length.saturating_add(raw::PRESENCE_BYTES)) else {
+        return Err(StoreError::OutOfMemory);
+    };
     key.resize(length, 0);
     read_whole(input, &mut key)?;
-    Ok(Some(Term { key, block, present: present != 0, source, ordinal: 0, _key: charge }))
+    let (present, presence) =
+        if present == 0 { (false, Presence::Absent) } else { (true, Presence::Present) };
+    Ok(Some(Term { row: Cow::Owned(raw::presence(key, block, presence)), present, source }))
 }
 
-fn merged_runs<'runs>(
-    runs: &'runs [Run],
-    budget: Option<&'runs Arc<Budget>>,
-) -> Result<impl Iterator<Item = Result<Term, StoreError>>, StoreError> {
+/// Merged terms in key and block order.
+type Terms<'row> = Box<dyn Iterator<Item = Result<Term<'row>, StoreError>> + 'row>;
+
+/// The terms of `parts` in merge order, each row once, read through one leaf per part.
+fn merged<'parts>(
+    parts: impl Iterator<Item = Part<'parts>>,
+    count: usize,
+    budget: Option<&Arc<Budget>>,
+) -> Result<(Terms<'parts>, Vec<bool>), StoreError> {
+    let mut charge = crate::import::charge(budget, 0)?;
+    let mut inputs = Vec::new();
+    let mut changes = Vec::new();
+    charge.reserve(&mut inputs, count)?;
+    charge.reserve(&mut changes, count)?;
+    for part in parts {
+        let (leaf, change) = match part {
+            Part::File { cursor, change } => {
+                charge.grow(cursor.allowance)?;
+                let rows = cursor.pin.scan_keys(cursor.allowance, cursor.blocks.clone(), None)?;
+                let page = Vec::new().into_iter();
+                (Leaf::File { rows, allowance: cursor.allowance, page }, change)
+            }
+            Part::Run { run, blocks } => {
+                charge.grow(IO_BUFFER)?;
+                (Leaf::Run { input: read_run(&run.path)?, blocks }, true)
+            }
+            Part::Rows { rows, blocks } => (Leaf::Rows { rows: rows.iter(), blocks }, true),
+        };
+        inputs.push(leaf);
+        changes.push(change);
+    }
+    Ok((Box::new(merge(inputs, charge, Leaf::next)?), changes))
+}
+
+fn merged_runs<'row>(
+    runs: &[Run],
+    budget: Option<&Arc<Budget>>,
+) -> Result<impl Iterator<Item = Result<Term<'row>, StoreError>>, StoreError> {
     let mut charge = crate::import::charge(budget, 0)?;
     let mut inputs = Vec::new();
     charge.reserve(&mut inputs, runs.len())?;
@@ -295,35 +357,34 @@ fn merged_runs<'runs>(
     merge(inputs, charge, next_run)
 }
 
-fn merge<T>(
+fn merge<'row, T>(
     mut inputs: Vec<T>,
     mut charge: Charge,
-    mut next: impl FnMut(&mut T, usize, Option<&Arc<Budget>>) -> Result<Option<Term>, StoreError>,
-) -> Result<impl Iterator<Item = Result<Term, StoreError>>, StoreError> {
+    mut next: impl FnMut(&mut T, usize) -> Result<Option<Term<'row>>, StoreError>,
+) -> Result<impl Iterator<Item = Result<Term<'row>, StoreError>>, StoreError> {
     let mut heap = BinaryHeap::new();
-    charge.grow(inputs.len() * size_of::<Term>())?;
+    charge.grow(inputs.len() * size_of::<Term<'_>>())?;
     heap.reserve(inputs.len());
     for (source, input) in inputs.iter_mut().enumerate() {
-        let first = next(input, source, charge.budget())?;
-        if let Some(row) = first {
+        if let Some(row) = next(input, source)? {
             heap.push(row);
         }
     }
     Ok(iter::from_fn(move || {
+        let _charge = &charge;
         let row = heap.pop()?;
-        let source = row.source;
-        let input = inputs.get_mut(source).expect("a heap term's source indexes an input");
-        match next(input, source, charge.budget()) {
+        let input = inputs.get_mut(row.source).expect("a heap term's source indexes an input");
+        match next(input, row.source) {
             Ok(Some(term)) => heap.push(term),
             Ok(None) => {}
             Err(error) => return Some(Err(error)),
         }
-        while heap.peek().is_some_and(|peeked| peeked.key == row.key && peeked.block == row.block) {
+        while heap.peek().is_some_and(|peeked| peeked.same_row(&row)) {
             // reason: the heap predicate above establishes that this duplicate exists.
             let duplicate = heap.pop().expect("the peeked duplicate is still in the heap");
             let duplicate_input =
                 inputs.get_mut(duplicate.source).expect("a heap term's source indexes an input");
-            match next(duplicate_input, duplicate.source, charge.budget()) {
+            match next(duplicate_input, duplicate.source) {
                 Ok(Some(term)) => heap.push(term),
                 Ok(None) => {}
                 Err(error) => return Some(Err(error)),
@@ -333,19 +394,27 @@ fn merge<T>(
     }))
 }
 
-/// The term of a changes row: its key, block and whether it stores a value.
-fn row_term(row: &crate::file::Row) -> Result<(&[u8], u32, bool), StoreError> {
-    Ok((row.key(), row.block, crate::file::storage(row.payload())?.is_some()))
-}
-
-/// Folds `later` into `earlier` when both are one key at one block: the later presence wins.
-fn supersede(later: &mut Term, earlier: &mut Term) -> bool {
-    if later.key == earlier.key && later.block == earlier.block {
-        earlier.present = later.present;
-        true
-    } else {
-        false
-    }
+/// Sorts `rows` by key and block, keeping of equal rows the last inserted. The stable sort's
+/// buffer, at most one slot per row, is charged to `charge` while it sorts.
+fn sort(rows: &mut Vec<raw::Row>, charge: &mut Charge) -> Result<(), StoreError> {
+    let buffer = rows.len() * size_of::<raw::Row>();
+    charge.grow(buffer)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "of rows with one key and block the last pushed wins, so equal rows keep their order"
+    )]
+    rows.sort_by(|left, right| {
+        left.key().cmp(right.key()).then_with(|| left.block.cmp(&right.block))
+    });
+    charge.shrink(buffer);
+    rows.dedup_by(|later, earlier| {
+        let same = later.key() == earlier.key() && later.block == earlier.block;
+        if same {
+            core::mem::swap(later, earlier);
+        }
+        same
+    });
+    Ok(())
 }
 
 fn merge_level(
@@ -364,7 +433,6 @@ fn merge_level(
     }
     let next_level = level + usize::from(fan_in > 1);
     let group = runs.get(first..first + count).expect("the counted runs lie within the list");
-    // A scratch merge needs one output descriptor; native emission reserves two.
     let replacement =
         write_run(directory, *next_run, next_level, merged_runs(group, budget)?, budget)?;
     *next_run += 1;
@@ -398,7 +466,6 @@ fn finish_runs(
         for group in runs.chunks(width.get()) {
             let level =
                 group.iter().fold(0, |level, run| level.max(run.level)) + usize::from(fan_in > 1);
-            // A scratch merge needs one output descriptor; native emission reserves two.
             next.push(write_run(directory, *next_run, level, merged_runs(group, budget)?, budget)?);
             *next_run += 1;
             for run in group {
@@ -470,7 +537,7 @@ impl Snapshot {
                 budget,
             )?)
         };
-        Ok(Self { source, _directory: directory, charge, _lease: lease, point, maximum })
+        Ok(Self { source, _directory: Some(directory), charge, _lease: lease, point, maximum })
     }
 
     pub(crate) fn indexed_rows<'snapshot>(
@@ -480,43 +547,42 @@ impl Snapshot {
         removals: Removals,
     ) -> Result<Box<dyn Iterator<Item = Result<IndexedRow, StoreError>> + 'snapshot>, StoreError>
     {
-        let merged = !matches!(self.source, Source::Runs(_));
-        let rows: Box<dyn Iterator<Item = Result<Term, StoreError>> + 'snapshot> =
+        let budget = self.charge.budget();
+        let (rows, point): (Box<dyn Iterator<Item = Result<Term<'_>, StoreError>> + '_>, _) =
             match &self.source {
-                Source::Runs(runs) | Source::MergedRuns(runs) => {
-                    Box::new(merged_runs(runs, self.charge.budget())?)
+                Source::Runs(sorted) => (sorted.terms(budget)?, None),
+                Source::MergedRuns(runs) => {
+                    (Box::new(merged_runs(runs, budget)?), Some(self.point))
                 }
-                Source::Files { inputs, excluded } => Box::new(file_terms(
-                    parts(inputs),
-                    parts(inputs).count(),
-                    &excluded.0,
-                    self.charge.budget(),
-                    active,
-                )?),
+                Source::Files { inputs, excluded } => (
+                    file_terms(parts(inputs), parts(inputs).count(), &excluded.0, budget, active)?,
+                    Some(self.point),
+                ),
             };
-        Ok(terms_to_rows(
-            rows,
-            if merged { Some(self.point) } else { None },
-            allowance,
-            active,
-            removals,
-        ))
+        Ok(terms_to_rows(rows, point, allowance, active, removals))
     }
 }
 
+/// Sorts rows in memory up to its byte limit, spilling each full batch as one sorted run, and
+/// keeps the last rows in memory when it finishes.
 pub(crate) struct RunBuilder {
+    rows: Vec<raw::Row>,
+    bytes: usize,
+    limit: usize,
     runs: Vec<Run>,
     refusal: Option<StoreError>,
-    directory: tempfile::TempDir,
+    /// Where full batches spill and how many runs one merge reads; none for a builder that
+    /// never spills.
+    scratch: Option<Scratch>,
     charge: Charge,
     lease: Arc<crate::store::Lease>,
     point: u32,
     maximum: usize,
-    fan_in: usize,
     next_run: usize,
 }
 
 impl RunBuilder {
+    /// A builder that spills to the store's pending directory past `BATCH_BYTES`.
     pub(crate) fn new(
         store: &Store,
         point: u32,
@@ -533,17 +599,29 @@ impl RunBuilder {
         budget: Option<&Arc<Budget>>,
         lease: Arc<crate::store::Lease>,
     ) -> Result<Self, StoreError> {
-        let Scratch { directory, fan_in } = scratch;
-        let charge = crate::import::charge(budget, 0)?;
+        let mut builder = Self::in_memory(point, budget, lease)?;
+        builder.scratch = Some(scratch);
+        builder.limit = crate::import::BATCH_BYTES;
+        Ok(builder)
+    }
+
+    /// A builder that never spills: `budget` bounds what it holds.
+    pub(crate) fn in_memory(
+        point: u32,
+        budget: Option<&Arc<Budget>>,
+        lease: Arc<crate::store::Lease>,
+    ) -> Result<Self, StoreError> {
         Ok(Self {
+            rows: Vec::new(),
+            bytes: 0,
+            limit: usize::MAX,
             runs: Vec::new(),
             refusal: None,
-            directory,
-            charge,
+            scratch: None,
+            charge: crate::import::charge(budget, 0)?,
             lease,
             point,
             maximum: 0,
-            fan_in,
             next_run: 0,
         })
     }
@@ -555,6 +633,10 @@ impl RunBuilder {
     pub(crate) fn refuse(&mut self, error: StoreError) {
         if self.refusal.is_none() {
             self.refusal = Some(error);
+            let held = self.charge.bytes();
+            self.rows = Vec::new();
+            self.bytes = 0;
+            self.charge.shrink(held);
         }
     }
 
@@ -562,87 +644,94 @@ impl RunBuilder {
         self.refusal.is_some()
     }
 
-    pub(crate) fn finish(mut self) -> Result<Runs, StoreError> {
-        if let Some(error) = self.refusal.take() {
-            return Err(error);
-        }
-        let budget = self.charge.budget().cloned();
-        let runs = finish_runs(
-            self.runs,
-            self.fan_in,
-            self.directory.path(),
-            &mut self.next_run,
-            &mut self.charge,
-            budget.as_ref(),
-        )?;
-        Ok(Held {
-            source: runs,
-            _directory: self.directory,
-            charge: self.charge,
-            _lease: self.lease,
-            point: self.point,
-            maximum: self.maximum,
-        })
-    }
-
-    pub(crate) fn insert(&mut self, keys: &[Vec<u8>]) -> Result<(), StoreError> {
-        let point = self.point;
-        self.insert_terms(keys.len(), keys.iter().map(move |key| Ok((key.as_slice(), point, true))))
-    }
-
-    pub(crate) fn insert_rows(&mut self, rows: &[crate::file::Row]) -> Result<(), StoreError> {
+    /// Adds one row; of rows with one key and block, the last added wins.
+    pub(crate) fn push(&mut self, row: raw::Row) -> Result<(), StoreError> {
         if self.refused() {
             return Ok(());
         }
-        self.insert_terms(rows.len(), rows.iter().map(row_term))
+        let size = row.key().len().checked_add(16).ok_or(StoreError::SizeOverflow)?;
+        self.maximum = self.maximum.max(size);
+        let bytes = row.capacity();
+        let held = bytes.checked_add(size_of::<raw::Row>()).ok_or(StoreError::SizeOverflow)?;
+        if held > self.limit.saturating_sub(self.bytes) && !self.rows.is_empty() {
+            self.spill()?;
+        }
+        if self.rows.len() == self.rows.capacity() {
+            let additional = self.rows.len().max(64);
+            self.charge.reserve(&mut self.rows, additional)?;
+        }
+        self.charge.grow(bytes)?;
+        self.rows.push(row);
+        self.bytes += held;
+        Ok(())
     }
 
-    /// Sorts and writes one run of the `count` terms of `rows`, reserving their slots once.
-    fn insert_terms<'rows>(
-        &mut self,
-        count: usize,
-        rows: impl Iterator<Item = Result<(&'rows [u8], u32, bool), StoreError>>,
-    ) -> Result<(), StoreError> {
+    pub(crate) fn extend(&mut self, rows: Vec<raw::Row>) -> Result<(), StoreError> {
+        for row in rows {
+            self.push(row)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the rows in memory as one sorted run, then merges any level that grew past the
+    /// fan-in.
+    fn spill(&mut self) -> Result<(), StoreError> {
+        let Some(Scratch { directory, fan_in }) = &self.scratch else { return Ok(()) };
         let budget = self.charge.budget().cloned();
         let budget = budget.as_ref();
-        let mut working = crate::import::charge(budget, 0)?;
-        let mut owned = Vec::new();
-        working.reserve(&mut owned, count)?;
-        for (ordinal, row) in rows.enumerate() {
-            let (key, block, present) = row?;
-            let size = key.len().checked_add(16).ok_or(StoreError::SizeOverflow)?;
-            self.maximum = self.maximum.max(size);
-            let mut term = Term::new(key, block, 0, ordinal, budget)?;
-            term.present = present;
-            owned.push(term);
-        }
-        if owned.is_empty() {
-            return Ok(());
-        }
-        owned.sort_unstable_by(|left, right| {
-            left.key
-                .cmp(&right.key)
-                .then_with(|| left.block.cmp(&right.block))
-                .then_with(|| left.ordinal.cmp(&right.ordinal))
-        });
-        owned.dedup_by(supersede);
+        let mut rows = core::mem::take(&mut self.rows);
+        sort(&mut rows, &mut self.charge)?;
         self.charge.reserve(&mut self.runs, 1)?;
-        let run =
-            write_run(self.directory.path(), self.next_run, 0, owned.into_iter().map(Ok), budget)?;
+        let terms = rows.iter().map(|row| Term::new(Cow::Borrowed(row), 0));
+        let run = write_run(directory.path(), self.next_run, 0, terms, budget)?;
+        let held = rows.iter().map(raw::Row::capacity).sum::<usize>()
+            + rows.capacity() * size_of::<raw::Row>();
+        drop(rows);
+        self.charge.shrink(held.min(self.charge.bytes()));
+        self.bytes = 0;
         self.next_run += 1;
         self.runs.push(run);
         let mut level = 0;
         while merge_level(
             &mut self.runs,
             level,
-            self.fan_in,
-            self.directory.path(),
+            *fan_in,
+            directory.path(),
             &mut self.next_run,
             budget,
         )? {
             level += 1;
         }
         Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<Runs, StoreError> {
+        if let Some(error) = self.refusal.take() {
+            return Err(error);
+        }
+        sort(&mut self.rows, &mut self.charge)?;
+        let runs = match &self.scratch {
+            Some(Scratch { directory, fan_in }) => {
+                let budget = self.charge.budget().cloned();
+                finish_runs(
+                    self.runs,
+                    *fan_in,
+                    directory.path(),
+                    &mut self.next_run,
+                    &mut self.charge,
+                    budget.as_ref(),
+                )?
+            }
+            None => self.runs,
+        };
+        Ok(Held {
+            source: Sorted { runs, rows: self.rows },
+            _directory: self.scratch.map(|scratch| scratch.directory),
+            charge: self.charge,
+            _lease: self.lease,
+            point: self.point,
+            maximum: self.maximum,
+        })
     }
 }
 
@@ -653,12 +742,17 @@ impl Runs {
         active: Option<&'runs dyn Fn() -> bool>,
     ) -> Result<Box<dyn Iterator<Item = Result<IndexedRow, StoreError>> + 'runs>, StoreError> {
         Ok(terms_to_rows(
-            Box::new(merged_runs(&self.source, self.charge.budget())?),
+            self.source.terms(self.charge.budget())?,
             None,
             allowance,
             active,
             Removals::Included,
         ))
+    }
+
+    /// The sorted rows still in memory, every row when nothing spilled.
+    pub(crate) fn rows(&self) -> &[raw::Row] {
+        &self.source.rows
     }
 }
 
@@ -677,7 +771,7 @@ impl From<Runs> for Snapshot {
 }
 
 fn terms_to_rows<'rows>(
-    rows: Box<dyn Iterator<Item = Result<Term, StoreError>> + 'rows>,
+    rows: Box<dyn Iterator<Item = Result<Term<'rows>, StoreError>> + 'rows>,
     point: Option<u32>,
     allowance: usize,
     active: Option<&'rows dyn Fn() -> bool>,
@@ -690,97 +784,69 @@ fn terms_to_rows<'rows>(
                 return Some(Err(StoreError::QueryClosed));
             }
             let next = rows.next()?;
-            let row = match next {
-                Ok(row) => row,
+            let term = match next {
+                Ok(term) => term,
                 Err(error) => return Some(Err(error)),
             };
-            let row = match point {
-                Some(point) => match settled(&mut rows, row, point, removals) {
-                    Ok(Some(row)) => row,
+            let term = match point {
+                Some(_) => match settled(&mut rows, term, removals) {
+                    Ok(Some(term)) => term,
                     Ok(None) => continue,
                     Err(error) => return Some(Err(error)),
                 },
-                None => row,
+                None => term,
             };
-            return Some(
-                raw::storage(
-                    &row.key,
-                    row.block,
-                    if row.present {
-                        Some(shukuzo_core::merkle::StorageBytes::inline(&[]))
-                    } else {
-                        None
-                    },
-                    allowance,
-                )
-                .map(|native| IndexedRow { row: native, membership: row.present }),
-            );
+            let Term { row, present, source: _ } = term;
+            if row.bytes() > allowance {
+                return Some(Err(StoreError::InsufficientMemory));
+            }
+            let mut row = row.into_owned();
+            if let Some(point) = point {
+                row.block = point;
+            }
+            return Some(Ok(IndexedRow { row, membership: present }));
         }
     }))
 }
 
-/// The last term of `row`'s key moved to `point`, or `None` for a removal that is not wanted.
-fn settled<I: Iterator<Item = Result<Term, StoreError>>>(
+/// The last term of `row`'s key, or `None` for a removal that is not wanted.
+fn settled<'row, I: Iterator<Item = Result<Term<'row>, StoreError>>>(
     rows: &mut iter::Peekable<I>,
-    mut row: Term,
-    point: u32,
+    mut row: Term<'row>,
     removals: Removals,
-) -> Result<Option<Term>, StoreError> {
-    while let Some(next) = rows.next_if(|next| next.as_ref().is_ok_and(|next| next.key == row.key))
+) -> Result<Option<Term<'row>>, StoreError> {
+    while let Some(next) =
+        rows.next_if(|next| next.as_ref().is_ok_and(|next| next.row.key() == row.row.key()))
     {
         row = next?;
     }
     if !row.present && removals == Removals::Dropped {
         return Ok(None);
     }
-    row.block = point;
     Ok(Some(row))
 }
 
 /// Whether a change of a merge input is kept: it is dropped when its entry is the extrinsics or
 /// excluded.
 fn change_kept(
-    row: &Term,
+    row: &Term<'_>,
     excluded: &BTreeSet<Entry>,
     budget: Option<&Arc<Budget>>,
 ) -> Result<bool, StoreError> {
-    let (entry, _entry_guard) = entry(&row.key, budget)?;
+    let (entry, _entry_guard) = entry(row.row.key(), budget)?;
     Ok(entry != Entry::Extrinsics && !excluded.contains(&entry))
 }
 
-fn file_terms<'call, 'parts>(
+fn file_terms<'call, 'parts: 'call>(
     parts: impl Iterator<Item = Part<'parts>>,
     count: usize,
     excluded: &'call BTreeSet<Entry>,
     budget: Option<&Arc<Budget>>,
     active: Option<&'call dyn Fn() -> bool>,
-) -> Result<impl Iterator<Item = Result<Term, StoreError>>, StoreError> {
-    let mut charge = crate::import::charge(budget, 0)?;
-    let mut inputs = Vec::new();
-    let mut changes = Vec::new();
-    charge.reserve(&mut inputs, count)?;
-    charge.reserve(&mut changes, count)?;
-    for part in parts {
-        match part {
-            Part::File { cursor, change } => {
-                charge.grow(cursor.allowance)?;
-                inputs.push(Leaf::File {
-                    rows: cursor.pin.scan_keys(cursor.allowance, cursor.blocks.clone(), None)?,
-                    allowance: cursor.allowance,
-                    page: Vec::new().into_iter(),
-                });
-                changes.push(change);
-            }
-            Part::Run { run, blocks } => {
-                charge.grow(IO_BUFFER)?;
-                inputs.push(Leaf::Run { input: read_run(&run.path)?, blocks: blocks.clone() });
-                changes.push(true);
-            }
-        }
-    }
-    let mut rows = merge(inputs, charge, Leaf::next)?;
+) -> Result<Box<dyn Iterator<Item = Result<Term<'parts>, StoreError>> + 'call>, StoreError> {
+    let (mut rows, changes) = merged(parts, count, budget)?;
     let budget = budget.cloned();
-    Ok(iter::from_fn(move || {
+    Ok(Box::new(iter::from_fn(move || {
         loop {
             if active.is_some_and(|active| !active()) {
                 return Some(Err(StoreError::QueryClosed));
@@ -799,7 +865,7 @@ fn file_terms<'call, 'parts>(
                 Err(error) => return Some(Err(error)),
             }
         }
-    }))
+    })))
 }
 
 fn entry(mut input: &[u8], budget: Option<&Arc<Budget>>) -> Result<(Entry, Charge), StoreError> {
@@ -830,8 +896,8 @@ fn entry(mut input: &[u8], budget: Option<&Arc<Budget>>) -> Result<(Entry, Charg
     Ok((entry, charge))
 }
 
-/// One merge input's reader: a kept file's rows with its current page, or one run of a
-/// source with the blocks it contributes.
+/// One merge input's reader: a kept file's rows with its current page, one spilled run with the
+/// blocks it contributes, or rows still in memory with the blocks they contribute.
 #[expect(
     clippy::large_enum_variant,
     reason = "a merge holds at most the fan-in of inputs inline; boxing adds an allocation per kept-file input"
@@ -844,43 +910,37 @@ enum Leaf<'file> {
     },
     Run {
         input: BufReader<std::fs::File>,
-        blocks: RangeInclusive<u32>,
+        blocks: &'file RangeInclusive<u32>,
+    },
+    Rows {
+        rows: core::slice::Iter<'file, raw::Row>,
+        blocks: &'file RangeInclusive<u32>,
     },
 }
 
-impl Leaf<'_> {
-    fn next(
-        &mut self,
-        source: usize,
-        budget: Option<&Arc<Budget>>,
-    ) -> Result<Option<Term>, StoreError> {
-        Ok(match self {
+impl<'file> Leaf<'file> {
+    fn next(&mut self, source: usize) -> Result<Option<Term<'file>>, StoreError> {
+        match self {
             Leaf::File { rows, allowance, page } => {
                 if page.len() == 0 {
                     *page = Vec::new().into_iter();
-                    let read = rows.read(*allowance)?;
-                    if let Some(read) = read {
+                    if let Some(read) = rows.read(*allowance)? {
                         *page = read.into_iter();
                     }
                 }
-                match page.next() {
-                    Some(row) => {
-                        let present = crate::file::storage(row.payload())?.is_some();
-                        let mut term = Term::new(row.key(), row.block, source, 0, budget)?;
-                        term.present = present;
-                        Some(term)
-                    }
-                    None => None,
-                }
+                page.next().map(|row| Term::new(Cow::Owned(row), source)).transpose()
             }
             Leaf::Run { input, blocks } => loop {
-                let next = next_run(input, source, budget)?;
-                match next {
-                    Some(term) if !blocks.contains(&term.block) => {}
-                    term => break term,
+                match next_run(input, source)? {
+                    Some(term) if !blocks.contains(&term.row.block) => {}
+                    term => return Ok(term),
                 }
             },
-        })
+            Leaf::Rows { rows, blocks } => rows
+                .find(|row| blocks.contains(&row.block))
+                .map(|row| Term::new(Cow::Borrowed(row), source))
+                .transpose(),
+        }
     }
 }
 
@@ -936,7 +996,6 @@ pub(crate) mod tests {
         use crate::import::index::snapshot;
 
         pub(crate) const IO_BUFFER: usize = snapshot::IO_BUFFER;
-        pub(crate) const RUN: usize = size_of::<snapshot::Run>();
     }
 
     use core::cell::Cell;
@@ -957,8 +1016,32 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn directory(&self) -> &tempfile::TempDir {
-            &self._directory
+            self._directory.as_ref().expect("a builder with scratch keeps its directory")
         }
+    }
+
+    impl Snapshot {
+        /// The bytes a sorted snapshot holds: its run descriptors and the rows kept in memory.
+        pub(crate) fn held(&self) -> usize {
+            let Source::Runs(sorted) = &self.source else { panic!("a sorted snapshot") };
+            sorted.runs.capacity() * size_of::<Run>()
+                + sorted.rows.capacity() * size_of::<raw::Row>()
+                + sorted.rows.iter().map(raw::Row::capacity).sum::<usize>()
+        }
+    }
+
+    impl RunBuilder {
+        /// Adds `rows` and spills them as one run, as a full batch does.
+        fn batch(&mut self, rows: &[raw::Row]) -> Result<(), StoreError> {
+            for row in rows {
+                self.push(row.clone())?;
+            }
+            self.spill()
+        }
+    }
+
+    fn key(key: &[u8], block: u32) -> raw::Row {
+        raw::presence(key.to_vec(), block, Presence::Present)
     }
 
     impl Snapshot {
@@ -973,8 +1056,9 @@ pub(crate) mod tests {
                 store.core().lease(point)
             };
             let mut ordered = RunBuilder::new(store, point, Some(budget), Arc::new(lease))?;
-            let keys: Vec<_> = rows.iter().map(|row| row.key.clone()).collect();
-            ordered.insert(&keys)?;
+            for row in rows {
+                ordered.push(raw::presence(row.key.clone(), point, Presence::Present))?;
+            }
             ordered.finish().map(Self::from)
         }
     }
@@ -1146,7 +1230,7 @@ pub(crate) mod tests {
                     rows.next().unwrap().unwrap()
                 });
             assert_eq!(allocated, [0, 0]);
-            assert_eq!(actual.key, key);
+            assert_eq!(actual.row.key(), key);
             assert!(actual.present);
             assert!(rows.next().is_none());
         }
@@ -1164,7 +1248,7 @@ pub(crate) mod tests {
         let mut builder =
             RunBuilder::new(&store, 1, Some(&budget), Arc::new(store.core().lease(1))).unwrap();
         builder
-            .insert_rows(&[
+            .batch(&[
                 raw::storage(&key, 1, None, BATCH_BYTES).unwrap(),
                 raw::storage(&key, 2, Some(merkle::StorageBytes::inline(&[])), BATCH_BYTES)
                     .unwrap(),
@@ -1172,7 +1256,7 @@ pub(crate) mod tests {
             .unwrap();
         let source: Arc<Runs> = Arc::new(builder.finish().unwrap());
         let weak = Arc::downgrade(&source);
-        let path = source._directory.path().to_path_buf();
+        let path = source.directory().path().to_path_buf();
         let inputs = [Input::Runs { source: Arc::clone(&source), blocks: 1..=2 }];
         drop(source);
         assert!(weak.upgrade().is_some());
@@ -1183,7 +1267,7 @@ pub(crate) mod tests {
             .unwrap()
             .map(|term| {
                 let term = term.unwrap();
-                (term.key, term.block, term.present)
+                (term.row.key().to_vec(), term.row.block, term.present)
             })
             .collect::<Vec<_>>();
         assert_eq!(rows, [(key.clone(), 1, false), (key, 2, true)]);
@@ -1218,7 +1302,7 @@ pub(crate) mod tests {
             let mut ordered =
                 RunBuilder::new(&store, 1, None, Arc::new(store.core().lease(1))).unwrap();
             ordered
-                .insert_rows(&[raw::storage(
+                .batch(&[raw::storage(
                     &key,
                     1,
                     Some(merkle::StorageBytes::inline(&[])),
@@ -1233,7 +1317,7 @@ pub(crate) mod tests {
             match rows.next().unwrap() {
                 Ok(term) => {
                     assert!(valid);
-                    assert_eq!(term.key, key);
+                    assert_eq!(term.row.key(), key);
                     assert!(rows.next().is_none());
                 }
                 Err(error) => {
@@ -1271,20 +1355,10 @@ pub(crate) mod tests {
     #[test]
     fn merged_files_repartition_above_fan_in() {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
+        let store = crate::store::tests::open(
             directory.path(),
-            crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
-            Vec::new(),
-            Some(crate::pruning::Pruning::default()),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap();
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
         let budget = Arc::new(Budget::new(64 << 20).unwrap());
         let snapshot = merged_files(&store, &budget, 9, 2);
         let actual = snapshot
@@ -1300,20 +1374,10 @@ pub(crate) mod tests {
     #[test]
     fn merged_files_finish_bounds_replay() {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
+        let store = crate::store::tests::open(
             directory.path(),
-            crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
-            Vec::new(),
-            Some(crate::pruning::Pruning::default()),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                pools: crate::store::tests::pools(),
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap();
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
         let budget = Arc::new(Budget::new(64 << 20).unwrap());
         let snapshot = merged_files(&store, &budget, 26, 2);
         assert!(matches!(
@@ -1342,7 +1406,7 @@ pub(crate) mod tests {
             store.core().lease(0)
         };
         let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
-        ordered.fan_in = 1;
+        ordered.scratch.as_mut().unwrap().fan_in = 1;
         let term = |value: u8| (vec![value], Entry::Extrinsics, vec![0_u8]).encode();
         let row = |value, block, present: bool| {
             raw::storage(
@@ -1355,10 +1419,8 @@ pub(crate) mod tests {
         };
         let expected =
             vec![row(1, 11, false), row(1, 12, true), row(2, 11, true), row(2, 13, false)];
-        ordered.insert_rows(&[expected[3].clone(), expected[1].clone()]).unwrap();
-        ordered
-            .insert_rows(&[expected[2].clone(), expected[0].clone(), expected[1].clone()])
-            .unwrap();
+        ordered.batch(&[expected[3].clone(), expected[1].clone()]).unwrap();
+        ordered.batch(&[expected[2].clone(), expected[0].clone(), expected[1].clone()]).unwrap();
         assert!(ordered.runs.len() <= 1);
         let ordered = ordered.finish().unwrap();
         let actual = ordered
@@ -1406,11 +1468,11 @@ pub(crate) mod tests {
             }),
         );
         let mut snapshot = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
-        snapshot.insert(&[vec![1]]).unwrap();
+        snapshot.batch(&[key(&[1], 11)]).unwrap();
         let snapshot = snapshot.finish().unwrap();
         drop(observing);
         assert_eq!(syncs.load(atomic::Ordering::Relaxed), 0);
-        assert!(!snapshot._directory.path().join("terms.redb").exists());
+        assert!(!snapshot.directory().path().join("terms.redb").exists());
     }
 
     #[test]
@@ -1429,16 +1491,16 @@ pub(crate) mod tests {
             store.core().lease(0)
         };
         let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
-        ordered.fan_in = 2;
+        ordered.scratch.as_mut().unwrap().fan_in = 2;
         assert_eq!(ordered.charge.bytes(), 0);
         WRITTEN_BYTES.set(0);
         for batch in 0..BATCHES as u8 {
-            ordered.insert(&[vec![batch]]).unwrap();
+            ordered.batch(&[key(&[batch], 11)]).unwrap();
             assert_eq!(ordered.charge.bytes(), ordered.runs.capacity() * size_of::<Run>());
         }
         let ordered = ordered.finish().unwrap();
-        assert!(ordered.source.len() <= 2);
-        assert_eq!(ordered.charge.bytes(), ordered.source.capacity() * size_of::<Run>());
+        assert!(ordered.source.runs.len() <= 2);
+        assert_eq!(ordered.charge.bytes(), ordered.source.runs.capacity() * size_of::<Run>());
         let actual = ordered
             .indexed_rows(BATCH_BYTES, None)
             .unwrap()
@@ -1482,7 +1544,8 @@ pub(crate) mod tests {
             )
             .unwrap()
         };
-        ordered.insert_rows(&[row(true), row(false)]).unwrap();
+        ordered.push(row(true)).unwrap();
+        ordered.push(row(false)).unwrap();
         let actual = ordered
             .finish()
             .unwrap()
@@ -1508,7 +1571,7 @@ pub(crate) mod tests {
                 store.core().lease(0)
             };
             let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
-            ordered.fan_in = fan_in;
+            ordered.scratch.as_mut().unwrap().fan_in = fan_in;
             for (batch, present) in [true, false, true, false].into_iter().enumerate() {
                 let expected = raw::storage(
                     b"term",
@@ -1517,12 +1580,12 @@ pub(crate) mod tests {
                     BATCH_BYTES,
                 )
                 .unwrap();
-                ordered.insert_rows(core::slice::from_ref(&expected)).unwrap();
+                ordered.batch(core::slice::from_ref(&expected)).unwrap();
                 let actual = merged_runs(&ordered.runs, Some(&budget))
                     .unwrap()
                     .map(|term| {
                         let term = term.unwrap();
-                        (term.key, term.block, term.present)
+                        (term.row.key().to_vec(), term.row.block, term.present)
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(
@@ -1559,7 +1622,7 @@ pub(crate) mod tests {
         };
         let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
         ceiling.store(ordered.charge.bytes(), atomic::Ordering::Relaxed);
-        assert!(ordered.insert(&[vec![1]]).is_err());
+        assert!(ordered.push(key(&[1], 11)).is_err());
 
         let refusing = Arc::new(
             Budget::with_reservation(32 << 20, |_| {
@@ -1573,7 +1636,7 @@ pub(crate) mod tests {
                 directory.path(),
                 usize::MAX,
                 0,
-                iter::empty::<Result<Term, StoreError>>(),
+                iter::empty::<Result<Term<'static>, StoreError>>(),
                 Some(&refusing),
             )
         });
@@ -1586,7 +1649,7 @@ pub(crate) mod tests {
             store.core().lease(0)
         };
         let mut ordered = RunBuilder::new(&store, 11, Some(&normal), Arc::new(lease)).unwrap();
-        ordered.insert(&[vec![1]]).unwrap();
+        ordered.batch(&[key(&[1], 11)]).unwrap();
         let buffer = normal.child_with_reservation(|used| {
             if used > size_of::<BufReader<std::fs::File>>() {
                 return Err(shukuzo_core::memory::MemoryError::Exhausted);
@@ -1600,8 +1663,8 @@ pub(crate) mod tests {
         assert_eq!(crate::close::snapshot::live_members(&merged).unwrap(), 11);
         let base = usage.load(atomic::Ordering::Relaxed);
         let Source::Files { inputs, .. } = &merged.source else { panic!("file inputs") };
-        let metadata =
-            inputs.len() * (size_of::<Leaf<'static>>() + size_of::<bool>() + size_of::<Term>());
+        let metadata = inputs.len()
+            * (size_of::<Leaf<'static>>() + size_of::<bool>() + size_of::<Term<'static>>());
         let allowances = inputs
             .iter()
             .map(|input| match input {
@@ -1609,11 +1672,14 @@ pub(crate) mod tests {
                 Input::Runs { .. } => panic!("kept file inputs"),
             })
             .collect::<Vec<_>>();
-        for bytes in [metadata + allowances[0] - 1, metadata + allowances.iter().sum::<usize>()] {
+        let needed = metadata + allowances.iter().sum::<usize>();
+        for bytes in [metadata + allowances[0] - 1, needed - 1] {
             ceiling.store(base + bytes, atomic::Ordering::Relaxed);
             let error = crate::close::snapshot::live_members(&merged).unwrap_err();
             assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
         }
+        ceiling.store(base + needed, atomic::Ordering::Relaxed);
+        assert_eq!(crate::close::snapshot::live_members(&merged).unwrap(), 11);
 
         ceiling.store(usize::MAX, atomic::Ordering::Relaxed);
         let subject = Entry::Index(crate::import::index::tests::path(

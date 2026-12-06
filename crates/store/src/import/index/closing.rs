@@ -6,9 +6,10 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 
+use crate::file::raw::Presence;
 use crate::file::{self, Kind, Storage};
 use crate::import::index::fold::{Batch, Begun, Emit, Fold};
-use crate::import::index::{Presence, RunBuilder, Wanted};
+use crate::import::index::{RunBuilder, Wanted};
 use crate::{Store, StoreError, schema};
 use shukuzo_core::memory::Budget;
 
@@ -66,7 +67,7 @@ fn insert(builders: &[Mutex<RunBuilder>]) -> impl FnMut(usize, Batch) -> Result<
         // reason: the fold emits only for wanted files, and every one has a run builder.
         let builder = builders.get(at).expect("every wanted file has a run builder");
         match batch {
-            Batch::Rows { rows, charge: _charge } => builder.lock().insert_rows(&rows)?,
+            Batch::Rows { rows, charge: _charge } => builder.lock().extend(rows)?,
             Batch::Refused(error) => builder.lock().refuse(error),
         }
         Ok(true)
@@ -431,12 +432,8 @@ mod tests {
             } else {
                 vec![(4092..=4095, Some(sources.clone()))]
             };
-            let wanted = [crate::import::index::Wanted {
-                occurrence: None,
-                index: &index,
-                declarations: declarations.as_slice(),
-                blocks: 4093..=4095,
-            }];
+            let wanted =
+                [crate::import::index::Wanted::new(&index, declarations.as_slice(), 4093..=4095)];
             let builders = crate::import::index::tests::builders(&store, &wanted);
             let mut capture = Preparation::new(
                 &store,

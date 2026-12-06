@@ -121,6 +121,7 @@ pub(crate) enum Frame {
 
 impl Frame {
     /// The decoded bytes and parsed facts the frame holds, without shared-allocation overhead.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Payload { bytes, runs } => bytes.len() + Self::runs_len(runs.as_ref()),

@@ -16,7 +16,7 @@ pub(crate) mod write;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use rows::{BlockScan, Decoded, Position};
+pub(crate) use rows::BlockScan;
 pub(crate) use write::{Copying, Merging, Sample, Sink, Source, write};
 
 use core::num::NonZero;
@@ -1446,6 +1446,7 @@ fn array_word(bytes: &[u8], page: usize, at: usize) -> u32 {
 
 impl ArrayIndex {
     /// The checked bytes and parsed offsets, without shared-allocation overhead.
+    #[cfg(test)]
     pub(crate) fn memory_usage(&self) -> usize {
         self.bytes.len() + size_of_val(&*self.offsets)
     }

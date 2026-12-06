@@ -6,10 +6,10 @@ use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
-use shukuzo_node::cli::proof::{ProofError, VERIFY_BYTES, Verify};
+use shukuzo_node::cli::proof::{ProofError, Verify};
 use shukuzo_node::cli::{Cli, Subcommand};
-use shukuzo_store::proof::Proof;
 use shukuzo_store::proof::kind::{Kind, Merkle};
+use shukuzo_store::proof::{Proof, VERIFY_BYTES};
 use shukuzo_store::{ErrorKind, Store, Unfinalized};
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::wait;
@@ -127,7 +127,7 @@ fn proof_commands_verify_raw_scope_without_a_store() {
             verify(&directory.path().join("chain.json"), &directory.path().join("proof.scale"));
         std::fs::write(&verify.proof, proof.encode()).unwrap();
         let mut output = Vec::new();
-        verify.run(&chain, VERIFY_BYTES, &mut output).unwrap();
+        verify.run(&chain, &mut output).unwrap();
         let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(result["genesis_hash"], serde_json::to_value(chain.genesis().hash()).unwrap());
         assert_eq!(result["block"]["hash"], serde_json::to_value(header.hash()).unwrap());
@@ -149,7 +149,7 @@ fn proof_commands_verify_raw_scope_without_a_store() {
         rows[0].1 = Some(vec![99]);
         std::fs::write(&verify.proof, proof.encode()).unwrap();
         output.clear();
-        refused(verify.run(&chain, VERIFY_BYTES, &mut output), ErrorKind::Source, |error| {
+        refused(verify.run(&chain, &mut output), ErrorKind::Source, |error| {
             matches!(error, shukuzo_store::StoreError::InvalidProof)
         });
         assert_eq!(output, Vec::<u8>::new());
@@ -175,7 +175,7 @@ fn proof_commands_verify_raw_scope_without_a_store() {
         verify(&directory.path().join("chain.json"), &directory.path().join("interval.scale"));
     std::fs::write(&verify.proof, proof.encode()).unwrap();
     let mut output = Vec::new();
-    verify.run(&chain, VERIFY_BYTES, &mut output).unwrap();
+    verify.run(&chain, &mut output).unwrap();
     let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(
         report,
@@ -189,18 +189,14 @@ fn proof_commands_verify_raw_scope_without_a_store() {
     encoded.push(0);
     std::fs::write(&verify.proof, encoded).unwrap();
     output.clear();
-    refused(verify.run(&chain, VERIFY_BYTES, &mut output), ErrorKind::Source, |error| {
+    refused(verify.run(&chain, &mut output), ErrorKind::Source, |error| {
         matches!(error, shukuzo_store::StoreError::InvalidScale(_))
     });
     assert_eq!(output, Vec::<u8>::new());
     std::fs::write(&verify.proof, proof.encode()).unwrap();
     for flush in [false, true] {
         assert!(
-            verify
-                .run(&chain, VERIFY_BYTES, &mut Broken(flush))
-                .unwrap_err()
-                .to_string()
-                .contains("broken pipe")
+            verify.run(&chain, &mut Broken(flush)).unwrap_err().to_string().contains("broken pipe")
         );
     }
 }

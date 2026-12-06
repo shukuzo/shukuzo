@@ -4,6 +4,7 @@ pub(crate) mod domain;
 mod encoding;
 pub use encoding::LookupEncoding;
 pub(crate) mod extract;
+pub(crate) mod fill;
 pub(crate) mod fold;
 pub(crate) mod identity;
 pub(crate) mod membership;
@@ -19,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use frame_decode::storage::decode_storage_key_with_info;
-use parity_scale_codec::{Compact, Decode as _, Encode as _};
+use parity_scale_codec::{Compact, Decode as _, Encode};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
@@ -27,7 +28,7 @@ use shukuzo_core::merkle::{Entry, Key};
 
 use crate::chain::extension::Extension;
 use crate::file::Kind;
-use crate::import::Row;
+use crate::file::raw::Presence;
 use crate::schema::Storage;
 use crate::store::Lease;
 use crate::{
@@ -83,7 +84,7 @@ impl Drop for StagedPath<'_> {
 }
 
 fn record<'store>(
-    store: &'store Arc<Store>,
+    store: &'store Store,
     state: &BlockTrie<FlatStorage>,
     kind: file::Storage,
     blocks: RangeInclusive<u32>,
@@ -142,7 +143,7 @@ fn record<'store>(
 }
 
 fn publish(
-    store: &Arc<Store>,
+    store: &Store,
     state: BlockTrie<FlatStorage>,
     mut records: Vec<Prepared>,
     unpublished: &mut [Option<StagedPath<'_>>],
@@ -470,37 +471,6 @@ fn snapshot_state_keys<B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo
     Ok(())
 }
 
-/// Adds one encoded member row to `rows`, first handing the rows to `snapshot` when the batch
-/// would exceed its bytes.
-fn push_row(
-    snapshot: &mut RunBuilder,
-    rows: &mut Vec<Vec<u8>>,
-    charge: &mut Charge,
-    term: &(&[u8], &Entry, &[u8]),
-) -> Result<(), StoreError> {
-    let bytes = term.encoded_size();
-    let slots = if rows.len() == rows.capacity() {
-        rows.capacity().max(4) * size_of::<Vec<u8>>()
-    } else {
-        0
-    };
-    if !rows.is_empty() && bytes + slots > import::BATCH_BYTES.saturating_sub(charge.bytes()) {
-        snapshot.insert(rows)?;
-        drop(core::mem::take(rows));
-        charge.shrink(charge.bytes());
-    }
-    if rows.len() == rows.capacity() {
-        let capacity = (2 * rows.capacity()).max(4);
-        charge.grow((capacity - rows.capacity()) * size_of::<Vec<u8>>())?;
-        rows.reserve_exact(capacity - rows.len());
-    }
-    charge.grow(bytes)?;
-    let mut encoded = Vec::with_capacity(bytes);
-    term.encode_to(&mut encoded);
-    rows.push(encoded);
-    Ok(())
-}
-
 fn snapshot_keys(
     mut snapshot: RunBuilder,
     sources: Option<&Sources>,
@@ -513,8 +483,6 @@ fn snapshot_keys(
         &mut dyn FnMut(&[u8]) -> Result<(), StoreError>,
     ) -> Result<(), StoreError>,
 ) -> Result<Snapshot, StoreError> {
-    let mut rows = Vec::<Vec<u8>>::new();
-    let mut charge = import::charge(budget, 0)?;
     let point = snapshot.point();
     for (entry, (schema, positions)) in sources.into_iter().flatten() {
         if positions.is_empty() {
@@ -547,14 +515,16 @@ fn snapshot_keys(
                 let _ = members.insert(bytes);
             }
             for member in members {
-                let term = (member.as_ref(), entry, suffix);
-                push_row(&mut snapshot, &mut rows, &mut charge, &term)?;
+                snapshot.push(indexed(
+                    &(member.as_ref(), entry, suffix),
+                    point,
+                    Presence::Present,
+                ))?;
             }
             Ok(())
         })?;
     }
     import::require_active(active)?;
-    snapshot.insert(&rows)?;
     snapshot.finish().map(Snapshot::from)
 }
 
@@ -568,6 +538,8 @@ pub(crate) struct Wanted<'index> {
     declarations: &'index [(RangeInclusive<u32>, Option<Sources>)],
     /// The blocks the file covers.
     blocks: RangeInclusive<u32>,
+    /// The prefixes a lookup keeps of the rows; a closing keeps them all.
+    prefixes: Option<&'index [&'index [u8]]>,
 }
 
 impl<'index> Wanted<'index> {
@@ -576,7 +548,7 @@ impl<'index> Wanted<'index> {
         declarations: &'index [(RangeInclusive<u32>, Option<Sources>)],
         blocks: RangeInclusive<u32>,
     ) -> Self {
-        Self { index, occurrence: None, declarations, blocks }
+        Self { index, occurrence: None, declarations, blocks, prefixes: None }
     }
 
     pub(crate) const fn kind(mut self, occurrence: identity::Occurrence) -> Self {
@@ -586,6 +558,16 @@ impl<'index> Wanted<'index> {
 
     pub(crate) const fn occurrence(&self) -> Option<identity::Occurrence> {
         self.occurrence
+    }
+
+    /// The region of a lookup that keeps only the rows under `prefixes`.
+    pub(crate) const fn under(mut self, prefixes: &'index [&'index [u8]]) -> Self {
+        self.prefixes = Some(prefixes);
+        self
+    }
+
+    pub(crate) const fn prefixes(&self) -> Option<&'index [&'index [u8]]> {
+        self.prefixes
     }
 
     fn derives(&self, requested: identity::Occurrence) -> bool {
@@ -598,6 +580,7 @@ impl<'index> Wanted<'index> {
             occurrence: self.occurrence,
             declarations: self.declarations,
             blocks,
+            prefixes: self.prefixes,
         }
     }
 
@@ -725,15 +708,6 @@ fn merge(next: &mut Declaration<'_>, previous: &mut Declaration<'_>) -> bool {
     true
 }
 
-/// Whether a key is in its parent's membership before the folded blocks.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Presence {
-    /// The key is not a member.
-    Absent,
-    /// The key is a member.
-    Present,
-}
-
 /// What one key's membership fold in one plan reads and where it emits its rows.
 struct KeyFold<'fold, 'sources> {
     /// The plan's declarations in block order.
@@ -745,7 +719,7 @@ struct KeyFold<'fold, 'sources> {
     /// The full storage key.
     key: &'fold [u8],
     /// Receives the encoded membership rows.
-    output: &'fold mut Vec<Row>,
+    output: &'fold mut Vec<file::Row>,
     /// Admits the bytes the rows and the workspace grow by.
     admit: &'fold mut Charge,
     /// The representative domains of the declaration runs and their boundary comparisons.
@@ -887,26 +861,18 @@ impl Folded {
         } else {
             BTreeSet::new()
         };
-        for (keys, present) in [(before.difference(&next), false), (next.difference(&before), true)]
-        {
+        for (keys, presence) in [
+            (before.difference(&next), Presence::Absent),
+            (next.difference(&before), Presence::Present),
+        ] {
             for (_, member) in keys {
                 let term = (*member, entry, suffix);
                 let bytes = term.encoded_size();
                 if output.len() == output.capacity() {
                     grow_rows(output, &mut scratch, admit)?;
                 }
-                admit.grow(bytes)?;
-                let mut encoded = Vec::with_capacity(bytes);
-                term.encode_to(&mut encoded);
-                output.push(Row {
-                    key: encoded,
-                    block,
-                    value: if present {
-                        Some(shukuzo_core::merkle::StorageBytes::inline(Vec::new()))
-                    } else {
-                        None
-                    },
-                });
+                admit.grow(bytes + file::raw::PRESENCE_BYTES)?;
+                output.push(indexed(&term, block, presence));
             }
         }
         Ok(())
@@ -940,16 +906,23 @@ fn declared_at<'sources>(
 
 /// Doubles the capacity of a full row vector after admitting the bytes it needs.
 fn grow_rows(
-    output: &mut Vec<Row>,
+    output: &mut Vec<file::Row>,
     scratch: &mut Charge,
     admit: &mut Charge,
 ) -> Result<(), StoreError> {
     let previous = output.capacity();
     let capacity = previous.max(2).checked_mul(2).ok_or(StoreError::SizeOverflow)?;
     // The old allocation overlaps the new one only during this scratch fold.
-    scratch.grow(previous * size_of::<Row>())?;
+    scratch.grow(previous * size_of::<file::Row>())?;
     admit.reserve(output, capacity - output.len())?;
     Ok(())
+}
+
+/// The index row of `term` at `block`, encoded once into the buffer that becomes the row.
+pub(crate) fn indexed(term: &impl Encode, block: u32, presence: Presence) -> file::Row {
+    let mut key = Vec::with_capacity(term.encoded_size() + file::raw::PRESENCE_BYTES);
+    term.encode_to(&mut key);
+    file::raw::presence(key, block, presence)
 }
 
 pub(crate) fn ranges(
@@ -991,7 +964,7 @@ pub(crate) fn bodies_of(
     table: Option<&Table>,
     body: &Body<'_>,
     admit: &mut Charge,
-    emit: &mut dyn FnMut(usize, Row) -> Result<bool, StoreError>,
+    emit: &mut dyn FnMut(usize, file::Row) -> Result<bool, StoreError>,
 ) -> Result<bool, StoreError> {
     let Body { encoded, block, position } = *body;
     let Some(table) = table else { return Ok(true) };
@@ -1018,17 +991,8 @@ pub(crate) fn bodies_of(
         let index = indexes.get(user).expect("a user position names a declared index");
         let Entry::Index(index_path) = index else { return Err(StoreError::UnsupportedEntry) };
         if extension.index_path(path) == extension.index_path(index_path) {
-            admit.grow(bytes + 3 * size_of::<Row>())?;
-            let mut key = Vec::with_capacity(bytes);
-            term.encode_to(&mut key);
-            if !emit(
-                user,
-                Row {
-                    key,
-                    block,
-                    value: Some(shukuzo_core::merkle::StorageBytes::inline(Vec::new())),
-                },
-            )? {
+            admit.grow(bytes + file::raw::PRESENCE_BYTES + 3 * size_of::<file::Row>())?;
+            if !emit(user, indexed(&term, block, Presence::Present))? {
                 return Ok(false);
             }
         }
@@ -1137,7 +1101,7 @@ impl<'declarations> Occurrences<'declarations> {
         block: u32,
         value: &[u8],
         admit: &mut Charge,
-        emit: &mut dyn FnMut(usize, Row) -> Result<bool, StoreError>,
+        emit: &mut dyn FnMut(usize, file::Row) -> Result<bool, StoreError>,
     ) -> Result<bool, StoreError> {
         admit.grow(eligible.len() * 3 * size_of::<(usize, &Storage, &BTreeSet<u32>)>())?;
         let events = Arc::clone(&self.events);
@@ -1235,7 +1199,7 @@ fn emit_decoded(
     decoding: &[(usize, &Storage, &BTreeSet<u32>)],
     event: &EventRecord<'_>,
     admit: &mut Charge,
-    emit: &mut dyn FnMut(usize, Row) -> Result<bool, StoreError>,
+    emit: &mut dyn FnMut(usize, file::Row) -> Result<bool, StoreError>,
 ) -> Result<bool, StoreError> {
     let EventRecord { entry, block, record, found, suffix } = *event;
     for (at, _, types) in decoding {
@@ -1253,17 +1217,11 @@ fn emit_decoded(
             let _ = members.insert(member);
         }
         for member in members {
-            let bytes = (member, entry, suffix).encoded_size() + 3 * size_of::<Row>();
+            let term = (member, entry, suffix);
+            let bytes =
+                term.encoded_size() + file::raw::PRESENCE_BYTES + 3 * size_of::<file::Row>();
             admit.grow(bytes)?;
-            let key = (member, entry, suffix).encode();
-            if !emit(
-                *at,
-                Row {
-                    key,
-                    block,
-                    value: Some(shukuzo_core::merkle::StorageBytes::inline(Vec::new())),
-                },
-            )? {
+            if !emit(*at, indexed(&term, block, Presence::Present))? {
                 return Ok(false);
             }
         }

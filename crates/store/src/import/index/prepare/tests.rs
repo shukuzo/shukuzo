@@ -6,26 +6,6 @@ use parity_scale_codec::Encode as _;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 
 #[test]
-fn index_gaps_end_at_the_configured_last_file_range() {
-    let first = u32::MAX - 4;
-    for (blocks_per_file, expected) in [
-        (1, (first..=u32::MAX).map(|number| number..=number).collect::<Vec<_>>()),
-        (3, vec![first..=first, first + 1..=u32::MAX - 1, u32::MAX..=u32::MAX]),
-        (16, core::iter::once(first..=u32::MAX).collect()),
-        (4096, core::iter::once(first..=u32::MAX).collect()),
-    ] {
-        let mut next = Some(first);
-        let mut scheduled = Vec::new();
-        while let Some(from) = next {
-            let end = super::gap_end(from, u32::MAX, blocks_per_file);
-            scheduled.push(from..=end);
-            next = end.checked_add(1);
-        }
-        assert_eq!(scheduled, expected, "blocks per file {blocks_per_file}");
-    }
-}
-
-#[test]
 fn index_preparation_refuses_foreign_history_and_non_index_entries_without_writes() {
     use crate::store::tests::Signed;
     use crate::store::tests::finalization::snapshot;
@@ -70,6 +50,7 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
                 entry,
                 super::Occurrence::Keys,
                 blocks.clone(),
+                &[&[]],
                 &budget,
                 &|| {
                     let _ = calls.fetch_add(1, Ordering::Relaxed);
@@ -85,7 +66,7 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
         assert_eq!(budget.remaining_shared(), budget.limit());
     }
     let error = store
-        .prepare_lookup(history, index, super::Occurrence::Keys, blocks, &budget, &|| false)
+        .prepare_lookup(history, index, super::Occurrence::Keys, blocks, &[&[]], &budget, &|| false)
         .unwrap_err();
     assert!(matches!(error, crate::StoreError::QueryClosed), "{error}");
     assert_eq!((snapshot(&store), snapshot(&foreign)), before);
@@ -161,7 +142,7 @@ fn prepared(
             .unwrap(),
     );
     let index = store
-        .prepare_lookup(history, entry, super::Occurrence::Keys, blocks, &budget, &|| true)
+        .prepare_lookup(history, entry, super::Occurrence::Keys, blocks, &[&[]], &budget, &|| true)
         .unwrap();
     (directory, store, index, budget)
 }
@@ -171,13 +152,15 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
     let (_directory, store, complete, budget) = prepared(33, 256);
     let mut admit = Charge::default();
     let active = || true;
-    for (count, files) in [(1, 1), (16, 1), (256, 9)] {
+    // The eight closed file ranges through block 287; block 288 is open and held in memory.
+    for (count, files) in [(1, 1), (16, 1), (256, 8)] {
         let index = store
             .prepare_lookup(
                 complete.history(),
                 complete.entry().clone(),
                 super::Occurrence::Keys,
                 33..=33 + count - 1,
+                &[&[]],
                 &budget,
                 &|| true,
             )
@@ -283,6 +266,7 @@ fn prepared_prefix_rows_release_partial_reservations_on_external_refusal() {
             captured.entry().clone(),
             super::Occurrence::Keys,
             captured.blocks(),
+            &[&[]],
             &prepared,
             &|| true,
         )
@@ -385,7 +369,8 @@ fn native_prepared(
     };
     index.catalogue = crate::store::Catalogue::new_sync();
     index.catalogue.insert_mut((file_kind, 2), kept);
-    index.kinds[0].first = 2;
+    index.kinds[0].open = None;
+    index.kinds[0].tail = Vec::new();
     index.blocks = blocks;
     (directory, store, index, budget)
 }

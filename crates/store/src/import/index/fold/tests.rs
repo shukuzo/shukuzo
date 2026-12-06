@@ -14,8 +14,7 @@ fn folded_capacity_stays_charged_across_sources() {
     let mut selected = schema(&metadata(false), &extension(false), &index).unwrap().unwrap();
     selected.retain(|entry, _| sources.contains(entry));
     let schemas = [(0..=6, Some(selected))];
-    let wanted =
-        [Wanted { index: &index, occurrence: None, declarations: &schemas[..], blocks: 1..=6 }];
+    let wanted = [Wanted::new(&index, &schemas[..], 1..=6)];
     let extension = extension(false);
     let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(16 << 20).unwrap());
     let mut fold = Fold::new(&wanted, &[], &extension, 0, budget.charge(0).unwrap(), 1).unwrap();

@@ -74,10 +74,13 @@ impl Prepared {
         if let Some(first) = next.filter(|first| first <= blocks.end()) {
             return Err(unindexed(statement, &entry, first)?);
         }
+        let mut prefixes = Vec::new();
+        charge.reserve(&mut prefixes, 2 * seeks.len()).map_err(memory)?;
+        prefixes.extend(seeks.iter().flat_map(Seek::queries).map(|(_, prefix)| prefix));
         let index = statement
             .tables
             .store
-            .prepare_lookup(history, entry, occurrence, blocks, &query, &|| {
+            .prepare_lookup(history, entry, occurrence, blocks, &prefixes, &query, &|| {
                 statement.control.authority().check().is_ok()
             })
             .map_err(external("lookup"))?;

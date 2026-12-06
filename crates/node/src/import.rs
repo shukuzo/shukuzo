@@ -254,7 +254,7 @@ fn bootstrap_row(
 }
 
 fn import(
-    store: &Store,
+    store: &Arc<Store>,
     source: &Db,
     storage: Storage,
     running: &oneshot::Sender<()>,
@@ -332,7 +332,7 @@ fn conclude(
     Ok(())
 }
 
-fn close(store: &Store, woken: &Receiver<()>) -> Result<(), ImportError> {
+fn close(store: &Arc<Store>, woken: &Receiver<()>) -> Result<(), ImportError> {
     let mut stopped = crate::closing::guard(|error| {
         let _ = store.end(End::Failed(Arc::new(error)));
     });
@@ -494,7 +494,7 @@ fn proven(
 /// ending a file range first waits for the closing of the complete one before it, and a commit
 /// waits for a closing's one write transaction.
 fn commit(
-    store: &Store,
+    store: &Arc<Store>,
     read: Receiver<ReadBlock>,
     wake: &SyncSender<()>,
     running: &oneshot::Sender<()>,

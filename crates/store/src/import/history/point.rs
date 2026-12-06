@@ -4155,14 +4155,12 @@ pub(crate) mod tests {
                 kind: Storage::Snapshot(entry.clone()),
                 physical: 1..=1,
                 window: 1..=last,
-                absent: None,
             }];
             if overlap {
                 sources.push(latest::LatestSource {
                     kind: Storage::Changes(entry.clone()),
                     physical: 2..=last,
                     window: 1..=last,
-                    absent: None,
                 });
             }
             let mut selected = latest::LatestRows::new(

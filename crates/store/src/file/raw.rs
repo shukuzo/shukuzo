@@ -5,7 +5,7 @@ use shukuzo_core::merkle::{Entry, StorageBytes};
 pub mod paged;
 
 use crate::{ErrorKind, StoreError};
-pub(crate) use paged::{BlockScan, Decoded, Pages, Position};
+pub(crate) use paged::{BlockScan, Pages};
 use parity_scale_codec::{Compact, CompactLen, Decode as _, Encode};
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
@@ -709,6 +709,32 @@ pub(crate) fn owned(
     };
     let state = if hashed { sp_storage::StateVersion::V1 } else { sp_storage::StateVersion::V0 };
     body(version.block, state, &[bytes], allowance)
+}
+
+/// The payload bytes of a present empty value, the longer of the two presence payloads.
+pub(crate) const PRESENCE_BYTES: usize = 5;
+
+/// Whether a key is a member: in an index's membership, or held by an index row.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Presence {
+    /// The key is not a member; its index row is a deletion.
+    Absent,
+    /// The key is a member; its index row holds an empty value.
+    Present,
+}
+
+/// The storage row of `key` holding an empty value when [`Presence::Present`], or a deletion. The
+/// key's buffer becomes the row's, so a caller that reserves [`PRESENCE_BYTES`] more moves no byte.
+pub(crate) fn presence(mut key: Vec<u8>, block: u32, presence: Presence) -> Row {
+    let key_end = key.len();
+    match presence {
+        Presence::Present => {
+            key.push(1);
+            word(&mut key, 0);
+        }
+        Presence::Absent => key.push(0),
+    }
+    Row { bytes: key, key_end, block, seed: false }
 }
 
 /// Copies authenticated header and justification bytes without re-encoding them.

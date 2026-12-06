@@ -507,17 +507,14 @@ fn run(
             Ok(prove
                 .run(
                     open_existing(&config, prove, hasher(&draw_entropy())).await?,
-                    cli::proof::VERIFY_BYTES,
+                    shukuzo_store::proof::VERIFY_BYTES,
                 )
                 .await?)
         })?,
         Subcommand::Verify(verify) => output(async |handle| {
             let config = cli.create_configuration(verify, handle)?;
-            Ok(verify.run(
-                &chain(&config, &verify.chain_id(verify.is_dev()?)?, None, None)?.0,
-                cli::proof::VERIFY_BYTES,
-                stdout,
-            )?)
+            Ok(verify
+                .run(&chain(&config, &verify.chain_id(verify.is_dev()?)?, None, None)?.0, stdout)?)
         })?,
         Subcommand::CheckStore(check) => output(async |handle| {
             let config = cli.create_configuration(check, handle)?;

@@ -4,7 +4,7 @@ use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use std::borrow::Cow;
 
-use super::Presence;
+use crate::file::raw::Presence;
 
 pub(crate) struct Member<'bytes> {
     pub declaration: usize,

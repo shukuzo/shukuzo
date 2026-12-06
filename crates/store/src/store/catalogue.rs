@@ -46,10 +46,6 @@ impl Catalogue {
         Self { public: Map::new_sync(), replay: Map::new_sync(), per_file: 1 }
     }
 
-    pub(crate) fn size(&self) -> usize {
-        self.public.size() + self.replay.size()
-    }
-
     pub(crate) fn row(&self, key: &(Kind, u32)) -> Option<(&(Kind, u32), &Kept)> {
         self.public.row(key).or_else(|| self.replay.row(key)).map(|(key, row)| (key, row.kept()))
     }
@@ -448,6 +444,10 @@ mod tests {
     }
 
     impl Catalogue {
+        pub(crate) fn size(&self) -> usize {
+            self.public.size() + self.replay.size()
+        }
+
         pub(crate) fn contains_key(&self, key: &(Kind, u32)) -> bool {
             self.get(key).is_some()
         }

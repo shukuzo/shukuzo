@@ -4362,7 +4362,7 @@ pub(crate) mod tests {
             &entry,
             None,
             start..=2 * start - 1,
-            crate::close::merge::Selection::new(&published, crate::pin::Pin::owned),
+            &crate::close::merge::Selection::new(&published, crate::pin::Pin::owned),
             Some(&budget),
         )
         .unwrap();
@@ -4452,7 +4452,7 @@ pub(crate) mod tests {
             &entry,
             None,
             interval..=2 * interval - 1,
-            crate::close::merge::Selection::new(&published, crate::pin::Pin::owned),
+            &crate::close::merge::Selection::new(&published, crate::pin::Pin::owned),
             Some(&budget),
         )
         .unwrap();

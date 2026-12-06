@@ -205,6 +205,11 @@ opt-level = 1
 [profile.dev.package.shukuzo-sql]
 opt-level = 1
 
+# The store's tests take three times as long with the store unoptimized: the redb tables they run
+# are generic code instantiated in the store, which builds at the store's opt level.
+[profile.dev.package.shukuzo-store]
+opt-level = 1
+
 # The executor runs every host call of every executed block and monomorphizes the SDK's allocator and
 # host functions; it builds as the SDK's executor it replaces does.
 [profile.dev.package.shukuzo-executor]
@@ -231,7 +236,7 @@ opt-level = 1
 opt-level = 1
 
 [profile.release-test.package.shukuzo-store]
-opt-level = 0
+opt-level = 1
 
 [profile.release-test.package.shukuzo-node]
 opt-level = 0
