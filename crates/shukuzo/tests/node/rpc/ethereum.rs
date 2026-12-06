@@ -5,6 +5,8 @@ use parity_scale_codec::Encode as _;
 use sc_client_api::{HeaderBackend as _, backend::NewBlockState};
 use sc_transaction_pool_api::{ChainEvent, MaintainedTransactionPool as _};
 use serde_json::{Value, json};
+use shukuzo_core::block::Header;
+use shukuzo_store::ethereum::{Lookup, Scope, Target, lookup};
 use shukuzo_test_support::generated;
 use sp_core::H256;
 use sp_runtime::transaction_validity::{TransactionSource, TransactionValidity, ValidTransaction};
@@ -13,13 +15,15 @@ use sp_state_machine::InMemoryBackend;
 use sp_storage::{StateVersion, well_known_keys::CODE};
 use std::collections::BTreeMap;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn signed_ethereum_submission_returns_its_envelope_hash_only_after_native_admission() {
+/// A node whose best block runs an Ethereum runtime that admits the Finney vector's signed
+/// envelope to the pool, with the vector, that block and its state.
+async fn admitting(
+    directory: &std::path::Path,
+) -> (crate::rpc::Node, Value, Header, InMemoryBackend<BlakeTwo256>) {
     let vector: Value = serde_json::from_str(include_str!(
         "../../../../../vectors/finney/8867449-ethereum-transaction.json"
     ))
     .unwrap();
-    let raw = vector["envelope"].as_str().unwrap();
     let native =
         hex::decode(vector["extrinsic"].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap();
     // Two SCALE length bytes, followed by unsigned version 4 and the Ethereum.transact call.
@@ -56,9 +60,8 @@ async fn signed_ethereum_submission_returns_its_envelope_hash_only_after_native_
             ),
         ],
     );
-    let directory = shukuzo_test_utils::directory::scratch();
     let genesis_code = generated::code();
-    let node = start_code(directory.path(), genesis_code.clone());
+    let node = start_code(directory, genesis_code.clone());
     let genesis = node.client.header(node.client.info().genesis_hash).unwrap().unwrap();
     let mut state = InMemoryBackend::<BlakeTwo256>::from((
         BTreeMap::from([(CODE.to_vec(), genesis_code)]),
@@ -79,6 +82,14 @@ async fn signed_ethereum_submission_returns_its_envelope_hash_only_after_native_
         digest,
     );
     node.pool.maintain(ChainEvent::NewBestBlock { hash: best.hash(), tree_route: None }).await;
+    (node, vector, best, state)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_ethereum_submission_returns_its_envelope_hash_only_after_native_admission() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (node, vector, _, _) = admitting(directory.path()).await;
+    let raw = vector["envelope"].as_str().unwrap();
     for (input, message) in [
         ("0x".to_owned(), "transaction data is empty"),
         ("0xff".to_owned(), "decode transaction failed"),
@@ -151,6 +162,51 @@ async fn signed_ethereum_submission_returns_its_envelope_hash_only_after_native_
     assert_eq!(missing["error"]["code"], -32603);
     let duplicate = node.call("eth_sendRawTransaction", json!([raw])).await;
     assert_eq!(duplicate["error"]["message"], "already known");
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hashes_outside_the_kept_history_answer_from_the_pool_or_null() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (node, vector, best, mut state) = admitting(directory.path()).await;
+    let hash = &vector["transactionHash"];
+    let accepted = node.call("eth_sendRawTransaction", json!([vector["envelope"]])).await;
+    assert_eq!(accepted["result"], *hash, "{accepted}");
+    let pending = shukuzo_test_utils::wait::completed("the pooled Ethereum transaction", async {
+        loop {
+            let answer = node.call("eth_pendingTransactions", json!([])).await;
+            if let Some(found) = answer["result"].get(0) {
+                break found.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    // An Ethereum block without a Frontier digest leaves the hash index without a proof of
+    // absence, as the blocks below a warp start do until they are fetched.
+    let _ = node.import_block(
+        &best,
+        &mut state,
+        Vec::new(),
+        NewBlockState::Best,
+        Vec::new(),
+        Digest::default(),
+    );
+    let unknown = H256::repeat_byte(0xAB);
+    for target in [Target::Block, Target::Transaction] {
+        let found = lookup(&node.store, target, &unknown, Scope::Canonical).unwrap();
+        assert_eq!(found, Lookup::Incomplete);
+    }
+    let by_hash = node.call("eth_getTransactionByHash", json!([hash])).await;
+    assert_eq!(by_hash["result"], pending, "{by_hash}");
+    for (method, params) in [
+        ("eth_getTransactionReceipt", json!([hash])),
+        ("eth_getTransactionByHash", json!([unknown])),
+        ("eth_getTransactionReceipt", json!([unknown])),
+    ] {
+        let answer = node.call(method, params).await;
+        assert_eq!(answer.get("result"), Some(&Value::Null), "{method} {answer}");
+    }
     node.shutdown().await;
 }
 

@@ -374,7 +374,7 @@ mod tests {
         Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
     };
     use shukuzo_core::block::Header;
-    use shukuzo_test_support::{history, justification, runtime, spec};
+    use shukuzo_test_support::{generated, history, justification, runtime, spec};
     use sp_blockchain::HeaderBackend as _;
     use sp_consensus_grandpa::AuthorityPair;
     use sp_core::{H256, Pair as _};
@@ -545,6 +545,30 @@ mod tests {
         assert_miss(&store, Scope::Canonical, Lookup::Incomplete);
         finalize(&store, &[&first]);
         assert_miss(&store, Scope::Canonical, Lookup::Incomplete);
+    }
+
+    #[test]
+    fn a_warp_start_leaves_incomplete_coverage_below_its_target() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (store, storage) = crate::execution::tests::warped_store(directory.path());
+        let mut headers = vec![store.chain().genesis().clone()];
+        for _ in 1..=4 {
+            headers.push(history::child(headers.last().unwrap(), headers[0].state_root));
+        }
+        let target = &headers[4];
+        let key = AuthorityPair::from_seed(&generated::SEED);
+        let justification = justification::justification(target, core::slice::from_ref(&key), 1, 0);
+        let fragment = crate::finality::WarpSyncFragment { header: target.clone(), justification };
+        store.warp(&[fragment]).unwrap();
+        let mut operation = store.begin_operation().unwrap();
+        let _ = operation.reset_storage(storage, StateVersion::V1).unwrap();
+        operation
+            .set_block_data(target.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+            .unwrap();
+        store.commit_operation(operation).unwrap();
+        for scope in [Scope::Canonical, Scope::Retained] {
+            assert_miss(&store, scope, Lookup::Incomplete);
+        }
     }
 
     #[test]

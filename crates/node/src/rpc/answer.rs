@@ -1568,11 +1568,11 @@ pub(crate) mod tests {
 
     #[test]
     fn archive_call_allowances_count_the_success_object() {
-        let value = crate::rpc::memo::Answer::Bytes(vec![7; 64].into());
+        let value = crate::rpc::Answered::Bytes(vec![7; 64].into());
         let success = crate::rpc::ArchiveCallSuccess { success: true, value: value.clone() };
         let empty = crate::rpc::ArchiveCallSuccess {
             success: true,
-            value: crate::rpc::memo::Answer::Bytes(bytes::Bytes::new()),
+            value: crate::rpc::Answered::Bytes(bytes::Bytes::new()),
         };
         let extra = length(&empty).unwrap() - b"\"0x\"".len();
         let id = Id::Str("archive\"\n".into());

@@ -45,7 +45,7 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
         if matches!(request.number_or_hash, BlockNumberOrHash::Pending) {
             return Ok(None);
         }
-        let Some(native) = super::optional(&calls, &request.number_or_hash)? else {
+        let Some(native) = super::known(super::optional(&calls, &request.number_or_hash))? else {
             return Ok(None);
         };
         receipt::format::at(&calls, &ext, &native, None).await
@@ -91,7 +91,8 @@ pub(crate) fn by_number(
                 return format::speculative(&context, &ext, request.full).await;
             }
             let calls = &context.calls;
-            let Some(native) = super::optional(calls, &request.number_or_hash)? else {
+            let Some(native) = super::known(super::optional(calls, &request.number_or_hash))?
+            else {
                 return Ok(None);
             };
             format::included(calls, &ext, &native, digest_at(calls, &native)?, request.full).await

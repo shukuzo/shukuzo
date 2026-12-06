@@ -107,13 +107,13 @@ fn memo_key_at(block: u8, method: &str, arguments: &[u8]) -> crate::rpc::memo::K
     }
 }
 
-fn memo_answer(bytes: &[u8]) -> crate::rpc::memo::Answer {
-    crate::rpc::memo::Answer::Bytes(bytes.to_vec().into())
+fn memo_answer(bytes: &[u8]) -> bytes::Bytes {
+    bytes.to_vec().into()
 }
 
-/// The JSON an answer writes to its response.
-fn rendered(answer: &crate::rpc::memo::Answer) -> String {
-    serde_json::to_string(answer).unwrap()
+/// The JSON a runtime call's answer writes to its response.
+fn rendered(answer: &bytes::Bytes) -> String {
+    serde_json::to_string(&crate::rpc::Answered::Bytes(answer.clone())).unwrap()
 }
 
 fn memo(bytes: usize) -> Arc<crate::rpc::memo::Memo> {
@@ -255,7 +255,7 @@ async fn state_call_repeated_at_a_block_executes_once() {
     let served = crate::rpc::state_metadata_module(calls).unwrap();
     let request = serde_json::json!({
         "jsonrpc":"2.0", "id":1, "method":"state_call",
-        "params":["Core_version", "0x", store.chain().genesis_hash()]
+        "params":["Core_version", "0x00", store.chain().genesis_hash()]
     })
     .to_string();
     let first =
@@ -334,9 +334,6 @@ async fn memo_keeps_nine_of_twelve_large_answers_within_its_bound() {
         )
         .await
         .unwrap();
-        let crate::rpc::memo::Answer::Bytes(hit) = hit else {
-            panic!("a runtime answer is its bytes")
-        };
         assert_eq!(&hit[..], &bytes[..]);
     }
     drop(held);
@@ -349,9 +346,6 @@ async fn memo_keeps_nine_of_twelve_large_answers_within_its_bound() {
         )
         .await
         .unwrap();
-        let crate::rpc::memo::Answer::Bytes(answer) = answer else {
-            panic!("a runtime answer is its bytes")
-        };
         assert_eq!(&answer[..], &bytes[..]);
     }
     assert_eq!(memo.executions().load(Ordering::Relaxed), 15);
@@ -526,7 +520,7 @@ shukuzo_store::SeedableRandomState::fixed() ,
                             arguments: Vec::new(),
                         },
                         None,
-                        |_| Ok(crate::rpc::memo::Answer::Bytes(vec![7; 8 * MAX_RESPONSE_BYTES].into())),
+                        |_| Ok(vec![7; 8 * MAX_RESPONSE_BYTES].into()),
                     )
                     .await
                     .unwrap(),
@@ -977,8 +971,8 @@ async fn memo_cross_rpc_single_flight() {
         crate::rpc::replaced(sdk.clone(), &client, &store, tasks.spawn_handle(), Arc::clone(&memo))
             .unwrap();
     let hash = store.chain().genesis_hash();
-    let state = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"state_call", "params":["Core_version", "0x", hash]}).to_string();
-    let archive = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"archive_v1_call", "params":[hash,"Core_version","0x"]}).to_string();
+    let state = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"state_call", "params":["Core_version", "0x00", hash]}).to_string();
+    let archive = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"archive_v1_call", "params":[hash,"Core_version","0x00"]}).to_string();
     let held =
         wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
             .await
@@ -1530,7 +1524,7 @@ async fn archive_call_writes_the_memo_answer() {
     .unwrap();
     let crate::rpc::ArchiveCallResult::Ok(answer) = &result else { panic!("success") };
     assert!(answer.success);
-    assert_eq!(rendered(&cached), rendered(&answer.value));
+    assert_eq!(rendered(&cached), serde_json::to_string(&answer.value).unwrap());
     assert_eq!(
         serde_json::to_string(&result).unwrap(),
         format!("{{\"success\":true,\"value\":{}}}", rendered(&cached))
@@ -1921,7 +1915,7 @@ async fn replaced_methods_take_their_sdk_aliases() {
     assert!(replaced >= 8, "{replaced} SDK handlers replaced");
     let hash = store.chain().genesis_hash();
     let request = |method: &str| {
-        serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":["Core_version", "0x", hash]})
+        serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":["Core_version", "0x00", hash]})
             .to_string()
     };
     let answer = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap();
@@ -2019,7 +2013,7 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
     let host = address.to_string();
     let hash = store.chain().genesis_hash();
     let call = |method: &str| {
-        let body = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":["Core_version", "0x", hash]})
+        let body = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":["Core_version", "0x00", hash]})
             .to_string();
         let host = host.clone();
         async move {

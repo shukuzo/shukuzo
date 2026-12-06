@@ -18,7 +18,6 @@ use sp_core::H256;
 use sp_core::hashing::{blake2_64, keccak_256};
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::transaction_validity::{InvalidTransaction, TransactionSource};
-use sp_version::RuntimeVersion;
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -117,8 +116,9 @@ async fn convert(
     transaction: TransactionV3,
     message: &'static str,
 ) -> Result<OpaqueExtrinsic, RpcError> {
-    let version: RuntimeVersion = call(calls, ext, "Core_version", Vec::new(), at, message).await?;
-    let arguments = match version.api_version(&blake2_64(b"ConvertTransactionRuntimeApi")) {
+    let version =
+        super::stored::api_version(at, blake2_64(b"ConvertTransactionRuntimeApi"), message)?;
+    let arguments = match version {
         Some(2) => Encode::encode(&transaction),
         Some(1) => match transaction {
             TransactionV3::Legacy(legacy) => Encode::encode(&legacy),

@@ -11,6 +11,7 @@ use sc_client_api::{BlockBackend as _, Finalizer as _, HeaderBackend as _};
 use serde_json::{Value, json};
 use shukuzo_core::block::Block;
 use shukuzo_core::block::ethereum::{CURRENT_BLOCK, CURRENT_STATUSES};
+use shukuzo_store::ethereum::{Lookup, Scope, Target, lookup};
 use shukuzo_test_support::runtime;
 use sp_core::{Bytes, H160, H256, Pair as _, U256};
 use sp_runtime::DigestItem;
@@ -431,6 +432,48 @@ fn pending_recovers_each_signed_envelope_and_has_no_inclusion_coordinates() {
         for field in ["blockNumber", "blockHash", "transactionIndex", "creates"] {
             assert_eq!(answer.get(field), Some(&Value::Null));
         }
+    }
+}
+
+#[tokio::test]
+async fn unknown_hashes_answer_null_where_frontier_does_and_coverage_errors_elsewhere() {
+    let node = native(false);
+    let unknown = H256::repeat_byte(0xAB);
+    let nulls = [
+        ("eth_getTransactionByHash", json!([unknown])),
+        ("eth_getTransactionReceipt", json!([unknown])),
+        ("debug_getRawTransaction", json!([unknown])),
+        ("eth_getBlockByHash", json!([unknown, false])),
+        ("eth_getBlockTransactionCountByHash", json!([unknown])),
+        ("eth_getTransactionByBlockHashAndIndex", json!([unknown, 0])),
+        ("eth_getBlockReceipts", json!([{"blockHash":unknown}])),
+        ("eth_getBlockByNumber", json!([{"blockHash":unknown}, false])),
+    ];
+    for covered in [true, false] {
+        if !covered {
+            // A block that the Ethereum runtime produced without a Frontier digest leaves the hash
+            // index without a proof of absence, as the blocks below a warp start do until they
+            // are fetched. The block installing that runtime was produced by its predecessor.
+            let _ = import_storage(&node, holding(3, &typed(3)));
+            let _ = append(&node, Vec::new());
+        }
+        let expected = if covered { Lookup::Absent } else { Lookup::Incomplete };
+        for target in [Target::Block, Target::Transaction] {
+            assert_eq!(lookup(&node.store, target, &unknown, Scope::Canonical).unwrap(), expected);
+        }
+        for (method, params) in &nulls {
+            assert_eq!(result(&node.module, method, params.clone()).await, Value::Null, "{method}");
+        }
+    }
+    for (method, params) in [
+        ("eth_getLogs", json!([{"blockHash":unknown}])),
+        ("eth_getBalance", json!([H160::zero(), {"blockHash":unknown}])),
+        ("eth_feeHistory", json!(["0x1", {"blockHash":unknown}, []])),
+    ] {
+        let answer = response(&node.module, method, params).await;
+        assert_eq!(answer["error"]["code"], -32001, "{method} {answer}");
+        let message = "Ethereum hash lookup has incomplete historical coverage";
+        assert_eq!(answer["error"]["message"], message, "{method}");
     }
 }
 

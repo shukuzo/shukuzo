@@ -84,11 +84,19 @@ fn absent(calls: &RuntimeCalls, native: &H256) -> Result<(), RpcError> {
 
 /// The Ethereum API version of the runtime that answers calls on `at`.
 pub(crate) fn api(at: &Captured) -> Result<u32, RpcError> {
-    let selection =
-        at.state.execution_code(CallContext::Offchain).map_err(|source| EthError::Call {
-            message: VERSION_FAILED,
-            source: Arc::new(sp_blockchain::Error::from(source)),
-        })?;
-    let version = selection.code().version().api_version(&super::API);
+    let version = api_version(at, super::API, VERSION_FAILED)?;
     Ok(version.ok_or(EthError::Internal("Ethereum runtime API is unavailable"))?)
+}
+
+/// The version of runtime API `id` that the code answering calls on `at` declares; `message`
+/// names a failed code selection.
+pub(crate) fn api_version(
+    at: &Captured,
+    id: sp_version::ApiId,
+    message: &'static str,
+) -> Result<Option<u32>, RpcError> {
+    let selection = at.state.execution_code(CallContext::Offchain).map_err(|source| {
+        EthError::Call { message, source: Arc::new(sp_blockchain::Error::from(source)) }
+    })?;
+    Ok(selection.code().version().api_version(&id))
 }

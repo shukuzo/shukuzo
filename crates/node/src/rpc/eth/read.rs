@@ -377,7 +377,7 @@ async fn query<R: DecodeAll>(
         .execute(extensions, String::from(function), Bytes(arguments), Some(&at))
         .await
         .map_err(|cause| failure(cause, message))?;
-    decode(function, answer, message)
+    decode_bytes(function, &answer, message)
 }
 
 /// The state of block `at` that each runtime call of one request answers from; a refusal is
@@ -402,20 +402,7 @@ pub(crate) async fn call<R: DecodeAll>(
         .execute_at(extensions, String::from(function), Bytes(arguments), at)
         .await
         .map_err(|cause| failure(cause, message))?;
-    decode(function, answer, message)
-}
-
-/// The runtime's answer to `function`, decoded.
-fn decode<R: DecodeAll>(
-    function: &'static str,
-    answer: memo::Answer,
-    message: &'static str,
-) -> Result<R, RpcError> {
-    let bytes = match answer {
-        memo::Answer::Bytes(bytes) => bytes,
-        memo::Answer::Rendered(_) => unreachable!("Ethereum runtime APIs return SCALE bytes"),
-    };
-    decode_bytes(function, &bytes, message)
+    decode_bytes(function, &answer, message)
 }
 
 pub(crate) fn decode_bytes<R: DecodeAll>(

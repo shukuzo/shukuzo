@@ -144,18 +144,13 @@ async fn query<R: Decode>(
             | memo::Failure::Exceeded { maximum: _ }
             | memo::Failure::Join(_)) => RpcError::Call(failure),
         })?;
-    let bytes = match answer {
-        memo::Answer::Bytes(bytes) => bytes,
-        // reason: only Core and Metadata calls have rendered code facts; payment calls execute.
-        memo::Answer::Rendered(_) => unreachable!("payment runtime APIs return SCALE bytes"),
-    };
-    match R::decode(&mut &bytes[..]) {
+    match R::decode(&mut &answer[..]) {
         Ok(decoded) => Ok(decoded),
         Err(error) => {
             let source = sp_api::ApiError::FailedToDecodeReturnValue {
                 function,
                 error,
-                raw: Vec::from(&bytes[..]),
+                raw: Vec::from(&answer[..]),
             };
             Err(RpcError::from(PaymentError::MalformedFee { message, source: Box::new(source) }))
         }

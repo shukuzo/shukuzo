@@ -1200,7 +1200,7 @@ impl<F: Future + Unpin> Future for Entered<'_, F> {
 pub(crate) mod tests {
     use super::*;
     use crate::rpc::answer::tests::{native_entries, sdk_module};
-    use crate::rpc::memo::{Answer, Key, Memo};
+    use crate::rpc::memo::{Key, Memo};
     use crate::rpc::server::connection::{Chunk, Output};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use shukuzo_test_utils::allocations;
@@ -2302,7 +2302,7 @@ pub(crate) mod tests {
 
     #[derive(Clone)]
     struct Observed {
-        answer: Answer,
+        answer: bytes::Bytes,
         response: Response,
         charged: Arc<AtomicUsize>,
     }
@@ -2310,7 +2310,7 @@ pub(crate) mod tests {
     impl serde::Serialize for Observed {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             let before = allocations::thread().unwrap();
-            let result = serde::Serialize::serialize(&self.answer, serializer);
+            let result = crate::rpc::memo::serialize_hex(&self.answer, serializer);
             let allocated = allocations::thread().unwrap().since(before).bytes;
             if allocated >= (2 * VALUE_BYTES) as u64 {
                 let budget = self.response.budget();
@@ -2334,11 +2334,7 @@ pub(crate) mod tests {
             method: "large".to_owned(),
             arguments: Vec::new(),
         };
-        drop(
-            memo.call(key(), None, |_| Ok(Answer::Bytes(vec![7; VALUE_BYTES].into())))
-                .await
-                .unwrap(),
-        );
+        drop(memo.call(key(), None, |_| Ok(vec![7; VALUE_BYTES].into())).await.unwrap());
         assert!(memo.resident_bytes() >= VALUE_BYTES);
         assert!(memo.resident_bytes() <= crate::rpc::memo::CALL_MEMO_BYTES);
         let charged = Arc::new(AtomicUsize::new(usize::MAX));

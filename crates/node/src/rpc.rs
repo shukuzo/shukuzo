@@ -757,7 +757,24 @@ fn archive_body_module(context: BlockReads) -> Result<RpcModule<()>, RegisterMet
 #[derive(Clone, Serialize)]
 pub(crate) struct ArchiveCallSuccess {
     success: bool,
-    value: memo::Answer,
+    value: Answered,
+}
+
+/// A `state_call` answer: a code-only fact as the store keeps it rendered, or a runtime call's
+/// SCALE bytes written as the `0x` hex string `sp_core::Bytes` serializes.
+#[derive(Clone)]
+pub(crate) enum Answered {
+    Fact(Arc<RawValue>),
+    Bytes(bytes::Bytes),
+}
+
+impl Serialize for Answered {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Fact(rendered) => rendered.serialize(serializer),
+            Self::Bytes(bytes) => memo::serialize_hex(bytes, serializer),
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -831,21 +848,13 @@ impl RuntimeCalls {
             Err(error) => return Err(RpcError::Call(error)),
         };
         if let Some(response) = ext.get::<answer::Response>() {
-            let empty = ArchiveCallSuccess {
-                success: true,
-                value: memo::Answer::Bytes(bytes::Bytes::new()),
-            };
+            let empty =
+                ArchiveCallSuccess { success: true, value: Answered::Bytes(bytes::Bytes::new()) };
             let response = response.nested(answer::length(&empty)? - b"\"0x\"".len());
             let _ = ext.insert(response);
         }
         match self
-            .execute_bytes(
-                ext.get::<answer::Response>().map(memo::Output::Json),
-                function,
-                input,
-                &hash,
-                move || state,
-            )
+            .respond(ext.get::<answer::Response>(), function, input, &hash, move || state)
             .await
         {
             Ok(value) => Ok(ArchiveCallResult::Ok(ArchiveCallSuccess { success: true, value })),
@@ -862,7 +871,7 @@ impl RuntimeCalls {
         method: String,
         input: sp_core::Bytes,
         hash: Option<&H256>,
-    ) -> Result<memo::Answer, memo::Failure> {
+    ) -> Result<bytes::Bytes, memo::Failure> {
         let (block, state) = self.capture(hash)?;
         self.execute_bytes(
             ext.get::<answer::Response>().map(memo::Output::Scale),
@@ -881,7 +890,7 @@ impl RuntimeCalls {
         method: String,
         input: sp_core::Bytes,
         captured: &Captured,
-    ) -> Result<memo::Answer, memo::Failure> {
+    ) -> Result<bytes::Bytes, memo::Failure> {
         let output = match ext.get::<Arc<concurrency::Subscription>>() {
             Some(subscription) => Some(memo::Output::Subscription(subscription)),
             None => ext.get::<answer::Response>().map(memo::Output::Scale),
@@ -923,6 +932,35 @@ impl RuntimeCalls {
         }
     }
 
+    /// `method` at block `at` for a JSON answer: a code-only fact from the code `state` selects,
+    /// any other call through the memo.
+    async fn respond<State: Borrow<BlockTrie<FlatStorage>> + Send + 'static>(
+        &self,
+        response: Option<&answer::Response>,
+        method: String,
+        input: sp_core::Bytes,
+        at: &H256,
+        state: impl FnOnce() -> State + Send,
+    ) -> Result<Answered, memo::Failure> {
+        let Some(call) = shukuzo_store::runtime::Call::parse(&method, &input) else {
+            return self
+                .execute_bytes(response.map(memo::Output::Json), method, input, at, state)
+                .await
+                .map(Answered::Bytes);
+        };
+        let (client, block, state) = (Arc::clone(&self.client), *at, state());
+        let fact = tokio::task::spawn_blocking(move || fact(&client, state.borrow(), &block, call))
+            .await
+            .map_err(|error| memo::Failure::Join(Arc::new(error)))?
+            .map_err(|error| memo::Failure::Execution(Arc::from(error)))?;
+        if let Some(response) = response
+            && !response.fits(fact.get().len())
+        {
+            return Err(memo::Failure::Exceeded { maximum: response.maximum() });
+        }
+        Ok(Answered::Fact(fact))
+    }
+
     /// A kept answer leaves its request's state in place. The elected producer takes that
     /// state into the blocking execution only after it has its permits.
     async fn execute_bytes<State: Borrow<BlockTrie<FlatStorage>> + Send + 'static>(
@@ -932,7 +970,7 @@ impl RuntimeCalls {
         input: sp_core::Bytes,
         at: &H256,
         state: impl FnOnce() -> State + Send,
-    ) -> Result<memo::Answer, memo::Failure> {
+    ) -> Result<bytes::Bytes, memo::Failure> {
         let block = *at;
         self.memo
             .answer(memo::Key { block, method, arguments: input.0 }, response, || {
@@ -992,40 +1030,45 @@ struct CallParams {
     hash: Option<H256>,
 }
 
-/// `key`'s call at block `block` over `state`: a code-only fact from the code the store selects,
-/// any other call executed over `state` with that code.
-fn answer(
+/// The code-only fact `call` of the code the store selects at block `block` over `state`, which
+/// that code keeps.
+fn fact(
     client: &Client,
-    executor: &Executor<HostFunctions>,
     state: &BlockTrie<FlatStorage>,
     block: &H256,
-    key: &memo::Key,
-) -> Result<memo::Answer, Box<sp_blockchain::Error>> {
-    let call = shukuzo_store::runtime::Call::parse(&key.method, &key.arguments);
+    call: shukuzo_store::runtime::Call,
+) -> Result<Arc<RawValue>, Box<sp_blockchain::Error>> {
     let selection = match state.execution_code(CallContext::Offchain) {
         Ok(selection) => selection,
-        // reason: the SDK's code provider owns missing-code and invalid-version errors, so a call
-        // the store does not answer is the SDK's own call.
-        Err(_) if call.is_none() => {
-            return client
-                .executor()
-                .call(*block, &key.method, &key.arguments, CallContext::Offchain)
-                .map(|bytes| memo::Answer::Bytes(bytes::Bytes::from(bytes.into_boxed_slice())))
-                .map_err(Box::new);
-        }
         Err(fault) => {
             // reason: the SDK's successful selection cannot replace a failed store preparation.
             let _ = client.code_at(*block)?;
             return Err(Box::new(sp_blockchain::Error::from(fault)));
         }
     };
-    if let Some(call) = call {
-        return selection
-            .code()
-            .serialized_call(call)
-            .map(|value| memo::Answer::Rendered(memo::Rendered::from(value)))
-            .map_err(|error| Box::new(sp_blockchain::Error::from(error)));
-    }
+    selection
+        .code()
+        .serialized_call(call)
+        .map_err(|error| Box::new(sp_blockchain::Error::from(error)))
+}
+
+/// `key`'s call at block `block`, executed over `state` with the code the store selects there.
+fn answer(
+    client: &Client,
+    executor: &Executor<HostFunctions>,
+    state: &BlockTrie<FlatStorage>,
+    block: &H256,
+    key: &memo::Key,
+) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> {
+    // reason: the SDK's code provider owns missing-code and invalid-version errors, so a call
+    // the store does not answer is the SDK's own call.
+    let Ok(selection) = state.execution_code(CallContext::Offchain) else {
+        return client
+            .executor()
+            .call(*block, &key.method, &key.arguments, CallContext::Offchain)
+            .map(|bytes| bytes::Bytes::from(bytes.into_boxed_slice()))
+            .map_err(Box::new);
+    };
     call_at(
         client,
         executor,
@@ -1035,7 +1078,7 @@ fn answer(
         &(&key.method, &key.arguments),
         &mut OverlayedChanges::default(),
     )
-    .map(|bytes| memo::Answer::Bytes(bytes::Bytes::from(bytes.into_boxed_slice())))
+    .map(|bytes| bytes::Bytes::from(bytes.into_boxed_slice()))
 }
 
 /// A call over `state`, block `block`'s, as the SDK's call executor executes it
@@ -1100,13 +1143,7 @@ fn state_metadata_module(context: RuntimeCalls) -> Result<RpcModule<()>, Registe
         })?;
         let (block, state) = calls.capture(named.hash.as_ref()).map_err(RpcError::Call)?;
         calls
-            .execute_bytes(
-                ext.get::<answer::Response>().map(memo::Output::Json),
-                named.name,
-                named.bytes,
-                &block,
-                move || state,
-            )
+            .respond(ext.get::<answer::Response>(), named.name, named.bytes, &block, move || state)
             .await
             .map_err(RpcError::Call)
     })?;

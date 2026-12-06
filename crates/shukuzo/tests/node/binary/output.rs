@@ -293,7 +293,7 @@ fn status(rpc: &str, prometheus: &str) {
     let _ = crate::binary::rpc(
         rpc,
         "state_call",
-        serde_json::json!(["Core_version", "0x"]),
+        serde_json::json!(["AuraApi_slot_duration", "0x"]),
         wait::ANSWER,
     );
     let phases = metrics(prometheus);

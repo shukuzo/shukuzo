@@ -7,7 +7,6 @@ use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use futures::future::Either;
 use parking_lot::Mutex;
 use schnellru::{Limiter, LruMap};
-use serde_json::value::RawValue;
 use shukuzo_store::SeedableRandomState;
 use sp_core::H256;
 use std::collections::HashMap;
@@ -66,11 +65,8 @@ struct Bytes {
     table: usize,
 }
 
-fn bytes(key: &Key, answer: &Answer) -> usize {
-    let owner = match answer {
-        Answer::Rendered(_) => size_of::<Retained>() + 2 * size_of::<usize>(),
-        Answer::Bytes(_) => size_of::<CachedBytes>() + size_of::<usize>(),
-    };
+fn bytes(key: &Key, answer: &bytes::Bytes) -> usize {
+    let owner = size_of::<CachedBytes>() + size_of::<usize>();
     size_of::<Key>()
         + key.method.capacity()
         + key.arguments.capacity()
@@ -111,65 +107,11 @@ impl AsRef<[u8]> for CachedBytes {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct Rendered {
-    value: Arc<RawValue>,
-    retained: Option<Arc<Retained>>,
-}
-
-impl From<Arc<RawValue>> for Rendered {
-    fn from(value: Arc<RawValue>) -> Self {
-        Self { value, retained: None }
-    }
-}
-
-impl Rendered {
-    pub(crate) fn get(&self) -> &str {
-        self.value.get()
-    }
-}
-
-impl core::fmt::Debug for Rendered {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(&self.value, f)
-    }
-}
-
-/// A runtime call's answer: its SCALE bytes, written out as the `0x` hex string
-/// `sp_core::Bytes` serializes, or the store's per-code answer, already rendered.
-#[derive(Debug, Clone)]
-pub(crate) enum Answer {
-    Rendered(Rendered),
-    Bytes(bytes::Bytes),
-}
-
-impl Answer {
-    /// The bytes the answer keeps.
-    fn len(&self) -> usize {
-        match self {
-            Self::Rendered(rendered) => rendered.get().len(),
-            Self::Bytes(bytes) => bytes.len(),
-        }
-    }
-
-    fn serialized_length(&self) -> usize {
-        match self {
-            Self::Rendered(rendered) => rendered.get().len(),
-            Self::Bytes(bytes) => bytes.len().saturating_mul(2).saturating_add(4),
-        }
-    }
-}
-
-impl serde::Serialize for Answer {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Rendered(rendered) => rendered.value.serialize(serializer),
-            Self::Bytes(bytes) => serialize_hex(bytes, serializer),
-        }
-    }
-}
-
-fn serialize_hex<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+/// Bytes as `sp_core::Bytes` serializes them: a `0x` hex string.
+pub(crate) fn serialize_hex<S: serde::Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     const SHORT_BYTES: usize = 32;
     if bytes.len() > SHORT_BYTES {
         // reason: `collect_str` streams long results into the response buffer.
@@ -205,7 +147,7 @@ impl core::fmt::Display for Hex<'_> {
     }
 }
 
-impl Limiter<Arc<Key>, Answer> for Bytes {
+impl Limiter<Arc<Key>, bytes::Bytes> for Bytes {
     type KeyToInsert<'key> = Arc<Key>;
     type LinkType = u32;
 
@@ -214,7 +156,12 @@ impl Limiter<Arc<Key>, Answer> for Bytes {
         self.payload.load(Ordering::Relaxed) > self.capacity.saturating_sub(self.table)
     }
 
-    fn on_insert(&mut self, _: usize, key: Arc<Key>, value: Answer) -> Option<(Arc<Key>, Answer)> {
+    fn on_insert(
+        &mut self,
+        _: usize,
+        key: Arc<Key>,
+        value: bytes::Bytes,
+    ) -> Option<(Arc<Key>, bytes::Bytes)> {
         Some((key, value))
     }
 
@@ -223,14 +170,14 @@ impl Limiter<Arc<Key>, Answer> for Bytes {
         _: usize,
         old_key: &mut Arc<Key>,
         new_key: Arc<Key>,
-        _: &mut Answer,
-        _: &mut Answer,
+        _: &mut bytes::Bytes,
+        _: &mut bytes::Bytes,
     ) -> bool {
         *old_key = new_key;
         true
     }
 
-    fn on_removed(&mut self, _: &mut Arc<Key>, _: &mut Answer) {}
+    fn on_removed(&mut self, _: &mut Arc<Key>, _: &mut bytes::Bytes) {}
 
     fn on_cleared(&mut self) {}
 
@@ -271,18 +218,18 @@ pub(crate) struct Memo {
 }
 
 struct Entries {
-    answers: LruMap<Arc<Key>, Answer, Bytes, SeedableRandomState>,
+    answers: LruMap<Arc<Key>, bytes::Bytes, Bytes, SeedableRandomState>,
     running: HashMap<Arc<Key>, watch::Receiver<Publication>, SeedableRandomState>,
 }
 
 impl Entries {
-    fn kept(&mut self, key: &Key) -> Option<Answer> {
+    fn kept(&mut self, key: &Key) -> Option<bytes::Bytes> {
         // reason: both tables take the same state, so one precomputed hash finds the answer.
         let hash = self.running.hasher().hash_one(key);
         self.answers.get_by_hash(hash, |stored, _| stored.as_ref() == key).cloned()
     }
 
-    fn retain(&mut self, key: Arc<Key>, answer: Answer) -> Answer {
+    fn retain(&mut self, key: Arc<Key>, answer: bytes::Bytes) -> bytes::Bytes {
         let owned = bytes(&key, &answer);
         let limiter = self.answers.limiter();
         let available = limiter.capacity.saturating_sub(limiter.table);
@@ -302,15 +249,7 @@ impl Entries {
         // reason: the payload is a statistic of the cache's size; no other memory is published through it.
         let _ = payload.fetch_add(owned, Ordering::Relaxed);
         let retained = Retained { _key: Arc::clone(&key), payload, bytes: owned };
-        let answer = match answer {
-            Answer::Bytes(value) => {
-                Answer::Bytes(bytes::Bytes::from_owner(CachedBytes { value, _retained: retained }))
-            }
-            Answer::Rendered(mut value) => {
-                value.retained = Some(Arc::new(retained));
-                Answer::Rendered(value)
-            }
-        };
+        let answer = bytes::Bytes::from_owner(CachedBytes { value: answer, _retained: retained });
         let _ = self.answers.insert(key, answer.clone());
         answer
     }
@@ -320,7 +259,7 @@ impl Entries {
 enum Outcome {
     Pending,
     Abandoned,
-    Answer(Result<Answer, Failure>),
+    Answer(Result<bytes::Bytes, Failure>),
 }
 
 struct Publication {
@@ -459,13 +398,13 @@ impl Memo {
 
     /// Looks up the key before building the asynchronous producer state.
     pub(crate) fn answer<
-        Execute: FnOnce(&Key) -> Result<Answer, Box<sp_blockchain::Error>> + Send + 'static,
+        Execute: FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> + Send + 'static,
     >(
         self: &Arc<Self>,
         key: Key,
         response: Option<Output<'_>>,
         prepare: impl FnOnce() -> Execute + Send,
-    ) -> impl Future<Output = Result<Answer, Failure>> + Send {
+    ) -> impl Future<Output = Result<bytes::Bytes, Failure>> + Send {
         let mut entries = self.entries.lock();
         if let Some(answer) = entries.kept(&key) {
             drop(entries);
@@ -477,14 +416,14 @@ impl Memo {
     }
 
     async fn answer_waiting<
-        Execute: FnOnce(&Key) -> Result<Answer, Box<sp_blockchain::Error>> + Send + 'static,
+        Execute: FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> + Send + 'static,
     >(
         self: &Arc<Self>,
         key: Arc<Key>,
         mut entry: Entry,
         response: Option<Output<'_>>,
         prepare: impl FnOnce() -> Execute + Send,
-    ) -> Result<Answer, Failure> {
+    ) -> Result<bytes::Bytes, Failure> {
         let mut prepare = Some(prepare);
         loop {
             let (receiver, producer) = match entry {
@@ -536,7 +475,7 @@ impl Memo {
 
     /// Starts the call's execution when this call was elected producer.
     async fn produce<
-        Execute: FnOnce(&Key) -> Result<Answer, Box<sp_blockchain::Error>> + Send + 'static,
+        Execute: FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> + Send + 'static,
     >(
         &self,
         producer: Option<Running>,
@@ -610,13 +549,14 @@ impl Memo {
 }
 
 enum Entry {
-    Kept(Answer),
+    Kept(bytes::Bytes),
     Waiting { receiver: watch::Receiver<Publication>, producer: Option<Running> },
 }
 
-fn admit(response: Option<Output<'_>>, answer: &Answer) -> Result<(), Failure> {
+fn admit(response: Option<Output<'_>>, answer: &bytes::Bytes) -> Result<(), Failure> {
     let Some(output) = response else { return Ok(()) };
-    output.admit(answer.serialized_length())
+    // reason: `0x` and two digits a byte, quoted.
+    output.admit(answer.len().saturating_mul(2).saturating_add(4))
 }
 
 /// The answer of the running producer, or `None` when it was abandoned and the call must elect again.
@@ -628,7 +568,7 @@ async fn wait(
     mut receiver: watch::Receiver<Publication>,
     queued: Option<Queued>,
     response: Option<Output<'_>>,
-) -> Result<Option<Answer>, Failure> {
+) -> Result<Option<bytes::Bytes>, Failure> {
     let since = matches!(response, Some(Output::Subscription(_))).then(Instant::now);
     loop {
         let outcome = {
@@ -677,14 +617,13 @@ pub(crate) enum Failure {
 #[cfg(test)]
 mod tests {
     use crate::rpc::answer::tests::response;
-    use crate::rpc::memo::{Answer, CALL_MEMO_BYTES, Failure, Key, Memo, Output};
+    use crate::rpc::memo::{CALL_MEMO_BYTES, Failure, Key, Memo, Output, serialize_hex};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use futures::FutureExt as _;
     use jsonrpsee::core::server::{MethodResponse, ResponsePayload};
     use jsonrpsee::types::Id;
     use jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE;
     use parity_scale_codec::{DecodeAll as _, Encode as _};
-    use serde_json::value::RawValue;
     use shukuzo_test_utils::allocations;
     use sp_core::{H256, U256};
     use std::sync::Arc;
@@ -694,8 +633,10 @@ mod tests {
             self: &Arc<Self>,
             key: Key,
             response: Option<Output<'_>>,
-            execute: impl FnOnce(&Key) -> Result<Answer, Box<sp_blockchain::Error>> + Send + 'static,
-        ) -> Result<Answer, Failure> {
+            execute: impl FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>>
+            + Send
+            + 'static,
+        ) -> Result<bytes::Bytes, Failure> {
             self.answer(key, response, || execute).await
         }
 
@@ -720,8 +661,9 @@ mod tests {
         for length in [0, 1, 4, 32, 33, 2049] {
             let bytes: Vec<u8> = (0_u8..=u8::MAX).cycle().take(length).collect();
             let expected = serde_json::to_vec(&sp_core::Bytes(bytes.clone())).unwrap();
-            let answer = Answer::Bytes(bytes.into());
-            assert_eq!(serde_json::to_vec(&answer).unwrap(), expected);
+            let mut written = Vec::new();
+            serialize_hex(&bytes, &mut serde_json::Serializer::new(&mut written)).unwrap();
+            assert_eq!(written, expected);
         }
     }
 
@@ -750,12 +692,9 @@ mod tests {
         assert!(producer.is_panic());
         assert!(Arc::ptr_eq(&producer, &waiter));
 
-        let answer = memo
-            .call(key(), None, |_| Ok(Answer::Bytes(bytes::Bytes::from_static(b"ok"))))
-            .await
-            .unwrap();
-        let Answer::Bytes(bytes) = answer else { panic!("the new producer answered with bytes") };
-        assert_eq!(bytes.as_ref(), b"ok");
+        let answer =
+            memo.call(key(), None, |_| Ok(bytes::Bytes::from_static(b"ok"))).await.unwrap();
+        assert_eq!(answer.as_ref(), b"ok");
     }
 
     /// A producer without output refuses once the pool stays full for `TARGET`; its follower
@@ -783,14 +722,12 @@ mod tests {
             crate::rpc::concurrency::Subscription::new(None, Arc::clone(memo.serving()));
         let continue_subscription =
             memo.answer(key(), Some(Output::Subscription(&subscription)), || {
-                |_| Ok(Answer::Bytes(bytes::Bytes::from_static(b"ok")))
+                |_| Ok(bytes::Bytes::from_static(b"ok"))
             });
         let (produce, follow, continued) = tokio::join!(produce, follow, continue_subscription);
         assert!(matches!(produce, Err(Failure::Busy)));
         assert!(matches!(follow, Err(Failure::Busy)));
-        let Answer::Bytes(bytes) = continued.unwrap() else {
-            panic!("the continuation reads bytes")
-        };
+        let bytes = continued.unwrap();
         assert_eq!(bytes.as_ref(), b"ok");
     }
 
@@ -807,7 +744,7 @@ mod tests {
                 || Key { block: H256::zero(), method: "count".to_owned(), arguments: Vec::new() };
             let cold = memo
                 .call(key(), Some(Output::Scale(&response)), move |_| {
-                    Ok(Answer::Bytes(vec![vec![7_u8; length]].encode().into()))
+                    Ok(vec![vec![7_u8; length]].encode().into())
                 })
                 .await
                 .unwrap();
@@ -827,9 +764,6 @@ mod tests {
                     )
                 }
                 None => panic!("a retained SCALE result waited for execution"),
-            };
-            let (Answer::Bytes(cold), Answer::Bytes(warm)) = (cold, warm) else {
-                panic!("runtime results contain SCALE bytes")
             };
             assert!(cold == warm, "the retained result changed");
             assert_eq!(cold.as_ptr(), warm.as_ptr());
@@ -858,7 +792,7 @@ mod tests {
         };
         let cold = memo
             .call(key(), Some(Output::Scale(&response)), |_| {
-                Ok(Answer::Bytes((U256::zero(), U256::zero()).encode().into()))
+                Ok((U256::zero(), U256::zero()).encode().into())
             })
             .await
             .unwrap();
@@ -875,8 +809,7 @@ mod tests {
         let allocated = allocations::thread().unwrap().since(before);
         assert_eq!(allocated.allocations, 0);
         assert!(!prepared);
-        for answer in [cold, warm] {
-            let Answer::Bytes(bytes) = answer else { panic!("a runtime API returns SCALE bytes") };
+        for bytes in [cold, warm] {
             let (balance, nonce) = <(U256, U256)>::decode_all(&mut &bytes[..]).unwrap();
             assert_eq!(nonce, U256::zero());
             let answer = MethodResponse::response(
@@ -909,26 +842,18 @@ mod tests {
                         method: method.to_owned(),
                         arguments: Vec::new(),
                     };
-                    let _ = memo
-                        .call(key("warm"), None, |_| Ok(Answer::Bytes(vec![7].into())))
-                        .await
-                        .unwrap();
+                    let _ = memo.call(key("warm"), None, |_| Ok(vec![7].into())).await.unwrap();
                     for (method, length) in [("ten", 10 << 20), ("twenty", 20 << 20)] {
                         let source = bytes::Bytes::from(vec![7; length]);
                         let inserted = source.clone();
                         let before = allocations::process().unwrap();
-                        let answer = memo
-                            .call(key(method), None, move |_| Ok(Answer::Bytes(inserted)))
-                            .await
-                            .unwrap();
+                        let answer =
+                            memo.call(key(method), None, move |_| Ok(inserted)).await.unwrap();
                         let allocated = allocations::process().unwrap().since(before).bytes;
                         assert!(
                             allocated <= 16 * 1024,
                             "inserting {length} raw bytes allocated {allocated} bytes"
                         );
-                        let Answer::Bytes(answer) = answer else {
-                            panic!("runtime answers contain bytes")
-                        };
                         assert_eq!(answer, source);
                         assert_eq!(answer.as_ptr(), source.as_ptr());
                         assert!(memo.resident_bytes() >= length);
@@ -940,63 +865,49 @@ mod tests {
 
     #[test]
     fn memo_residency_follows_borrowers_after_eviction_and_drop() {
-        for source in [
-            Answer::Bytes(vec![7; 3000].into()),
-            Answer::Rendered(
-                Arc::<RawValue>::from(
-                    RawValue::from_string(format!("\"{}\"", "a".repeat(3000))).unwrap(),
-                )
-                .into(),
-            ),
-        ] {
-            let memo = Memo::new(
-                8192,
-                Arc::new(tokio::sync::Semaphore::new(1)),
-                shukuzo_store::SeedableRandomState::fixed(),
-            );
-            let key = |method: &str| {
-                Arc::new(Key {
-                    block: H256::zero(),
-                    method: method.to_owned(),
-                    arguments: Vec::new(),
-                })
-            };
-            let expected = serde_json::to_vec(&source).unwrap();
-            let mut entries = memo.entries.lock();
-            let held = entries.retain(key("held"), source);
-            let payload = Arc::clone(&entries.answers.limiter().payload);
-            let charged = payload.load(Ordering::Relaxed);
-            assert!(charged > 3000);
-            drop(entries.answers.pop_oldest().unwrap());
-            assert_eq!(payload.load(Ordering::Relaxed), charged);
-            assert_eq!(serde_json::to_vec(&held).unwrap(), expected);
-            let other = held.clone();
-            drop(held);
-            assert_eq!(payload.load(Ordering::Relaxed), charged);
+        let source = bytes::Bytes::from(vec![7; 3000]);
+        let memo = Memo::new(
+            8192,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            shukuzo_store::SeedableRandomState::fixed(),
+        );
+        let key = |method: &str| {
+            Arc::new(Key { block: H256::zero(), method: method.to_owned(), arguments: Vec::new() })
+        };
+        let expected = source.clone();
+        let mut entries = memo.entries.lock();
+        let held = entries.retain(key("held"), source);
+        let payload = Arc::clone(&entries.answers.limiter().payload);
+        let charged = payload.load(Ordering::Relaxed);
+        assert!(charged > 3000);
+        drop(entries.answers.pop_oldest().unwrap());
+        assert_eq!(payload.load(Ordering::Relaxed), charged);
+        assert_eq!(held, expected);
+        let other = held.clone();
+        drop(held);
+        assert_eq!(payload.load(Ordering::Relaxed), charged);
 
-            // reason: a borrower keeps the cache's allowance even after its entry is evicted.
-            let uncached = entries.retain(key("cannot_fit"), Answer::Bytes(vec![8; 6000].into()));
-            assert!(entries.answers.is_empty());
-            assert_eq!(payload.load(Ordering::Relaxed), charged);
-            let Answer::Bytes(uncached) = uncached else { panic!("runtime answers contain bytes") };
-            assert_eq!(&uncached[..], &[8; 6000]);
-            drop(uncached);
-            drop(other);
-            assert_eq!(payload.load(Ordering::Relaxed), 0);
+        // reason: a borrower keeps the cache's allowance even after its entry is evicted.
+        let uncached = entries.retain(key("cannot_fit"), vec![8; 6000].into());
+        assert!(entries.answers.is_empty());
+        assert_eq!(payload.load(Ordering::Relaxed), charged);
+        assert_eq!(&uncached[..], &[8; 6000]);
+        drop(uncached);
+        drop(other);
+        assert_eq!(payload.load(Ordering::Relaxed), 0);
 
-            let held = entries.retain(key("after_release"), Answer::Bytes(vec![9; 6000].into()));
-            assert_eq!(entries.answers.len(), 1);
-            let charged = payload.load(Ordering::Relaxed);
-            assert!(charged > 6000);
-            drop(entries);
-            drop(memo);
-            assert_eq!(payload.load(Ordering::Relaxed), charged);
-            let other = held.clone();
-            drop(held);
-            assert_eq!(payload.load(Ordering::Relaxed), charged);
-            drop(other);
-            assert_eq!(payload.load(Ordering::Relaxed), 0);
-        }
+        let held = entries.retain(key("after_release"), vec![9; 6000].into());
+        assert_eq!(entries.answers.len(), 1);
+        let charged = payload.load(Ordering::Relaxed);
+        assert!(charged > 6000);
+        drop(entries);
+        drop(memo);
+        assert_eq!(payload.load(Ordering::Relaxed), charged);
+        let other = held.clone();
+        drop(held);
+        assert_eq!(payload.load(Ordering::Relaxed), charged);
+        drop(other);
+        assert_eq!(payload.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -1008,10 +919,7 @@ mod tests {
             shukuzo_store::SeedableRandomState::fixed(),
         ));
         let key = || Key { block: H256::zero(), method: "large".to_owned(), arguments: Vec::new() };
-        let _ = memo
-            .call(key(), None, move |_| Ok(Answer::Bytes(vec![7; length].into())))
-            .await
-            .unwrap();
+        let _ = memo.call(key(), None, move |_| Ok(vec![7; length].into())).await.unwrap();
         let response = response(1024, &Id::Null);
         let before = response.budget().remaining();
         let allocated = allocations::thread().unwrap();

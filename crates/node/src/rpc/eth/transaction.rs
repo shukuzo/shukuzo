@@ -41,7 +41,7 @@ pub(crate) async fn by_number(
     at(calls, extensions, &block_hash, complete, index.get(), None).await
 }
 
-/// A canonical included transaction, or conclusive absence before consulting the native pool.
+/// A canonical included transaction, or none before consulting the native pool.
 pub(crate) async fn by_hash(
     calls: &RuntimeCalls,
     extensions: &Extensions,
@@ -151,9 +151,8 @@ pub(crate) fn occurrence(
     calls: &RuntimeCalls,
     hash: &H256,
 ) -> Result<Option<(H256, usize)>, RpcError> {
-    let Some((native, index)) =
-        super::block::occurrence(calls, Target::Transaction, hash, Scope::Canonical)?
-    else {
+    let found = super::block::occurrence(calls, Target::Transaction, hash, Scope::Canonical);
+    let Some((native, index)) = super::block::known(found.map_err(RpcError::from))? else {
         return Ok(None);
     };
     let index =

@@ -479,12 +479,7 @@ impl Method {
         self.result(answer)
     }
 
-    fn result(&self, answer: memo::Answer) -> Result<Answer, RpcError> {
-        let bytes = match answer {
-            memo::Answer::Bytes(bytes) => bytes,
-            // reason: only Core and Metadata calls have rendered code facts.
-            memo::Answer::Rendered(_) => unreachable!("Subtensor runtime APIs return SCALE bytes"),
-        };
+    fn result(&self, bytes: bytes::Bytes) -> Result<Answer, RpcError> {
         let result = match self.result {
             ResultEncoding::Bytes => return Ok(Answer::Bytes(bytes)),
             ResultEncoding::U64 => u64::decode(&mut &bytes[..]).map(Answer::U64),

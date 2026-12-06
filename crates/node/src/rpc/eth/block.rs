@@ -168,7 +168,17 @@ pub(crate) fn occurrence(
 
 /// The canonical native block carrying the given Ethereum header hash.
 pub(crate) fn by_hash(calls: &RuntimeCalls, hash: &H256) -> Result<Option<H256>, RpcError> {
-    Ok(occurrence(calls, Target::Block, hash, Scope::Canonical)?.map(|(native, _)| native))
+    let found = occurrence(calls, Target::Block, hash, Scope::Canonical).map_err(RpcError::from);
+    Ok(known(found)?.map(|(native, _)| native))
+}
+
+/// A located answer whose unknown hash reads as null. A hash outside the kept history is unknown
+/// to this node, as a hash Frontier's mapping lacks is to Frontier, which answers null for it.
+pub(crate) fn known<T>(found: Result<Option<T>, RpcError>) -> Result<Option<T>, RpcError> {
+    match found {
+        Err(RpcError::Eth(EthError::HashLookup { hash: _, canonical: _ })) => Ok(None),
+        answer => answer,
+    }
 }
 
 /// The committed Ethereum hash at a native header, including when the digest holds only hashes.
