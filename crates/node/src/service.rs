@@ -48,7 +48,9 @@ use sc_client_api::execution_extensions::ExecutionExtensions;
 use sc_consensus::{BasicQueue, ImportQueue as _, LongestChain};
 use sc_consensus_grandpa::{GrandpaParams, LinkHalf, SharedVoterState, VotingRulesBuilder};
 use sc_executor::error::WasmError;
-use sc_network::config::{FullNetworkConfiguration, NodeKeyConfig, Secret, ed25519};
+use sc_network::config::{
+    FullNetworkConfiguration, NetworkConfiguration, NodeKeyConfig, Secret, ed25519,
+};
 use sc_network::service::traits::{NetworkService, RequestResponseConfig as _};
 use sc_network::{
     Litep2pNetworkBackend, NetworkBackend, NetworkBlock as _, NetworkPeers as _,
@@ -529,40 +531,81 @@ pub fn overrides(path: Option<&Path>) -> Result<Vec<Vec<u8>>, std::io::Error> {
     Ok(blobs)
 }
 
+/// The historical executions that run at once over `store`, kept in `directory`: `slots`, within
+/// the free space of its file system (`execution::width`), read once at start.
+pub fn execution_width(
+    store: &Store,
+    directory: &Path,
+    slots: core::num::NonZeroUsize,
+) -> Result<core::num::NonZeroUsize, OpenError> {
+    let space = rustix::fs::statvfs(directory).map_err(std::io::Error::from)?;
+    let free = space.f_bavail.saturating_mul(space.f_frsize);
+    Ok(crate::execution::width(slots, free, store.state_bytes()?))
+}
+
+/// Why the service's store or its peer key was not opened.
+#[derive(Debug)]
+pub enum OpenError {
+    /// A file or directory the node keeps was refused.
+    Io(std::io::Error),
+    /// The store refused to open.
+    Store(Box<shukuzo_store::StoreError>),
+}
+
+impl core::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Io(source) => core::fmt::Display::fmt(source, f),
+            Self::Store(source) => core::fmt::Display::fmt(source, f),
+        }
+    }
+}
+
+impl core::error::Error for OpenError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io(source) => source.source(),
+            Self::Store(source) => source.source(),
+        }
+    }
+}
+
+impl From<std::io::Error> for OpenError {
+    fn from(source: std::io::Error) -> Self {
+        Self::Io(source)
+    }
+}
+
+impl From<shukuzo_store::StoreError> for OpenError {
+    fn from(source: shukuzo_store::StoreError) -> Self {
+        Self::Store(Box::new(source))
+    }
+}
+
 /// The service's store of `chain` under `config` and its resolved network key.
 ///
-/// Any mode but warp is refused where the
-/// chain's first hard fork is not genesis and the store holds no state at or after it, since
-/// GRANDPA's set enters with that hard fork's state import and SDK GRANDPA cannot follow finality
-/// from genesis there. A store holding that state syncs on in full sync under either mode, as the
-/// SDK switches warp to full over a synced database (`warp.rs:240-244`).
-///
+/// A new store of a live chain warps, and one of a local or development chain, whose few peers
+/// may not reach the SDK's warp minimum, syncs in full from genesis unless its first hard fork is
+/// a later block; a store holding finalized state syncs on in full, as the SDK switches warp to
+/// full over a synced database (`warp.rs:240-244`).
 /// An archive warp-syncs as a window does: the SDK refuses warp sync only for a client that
 /// `requires_full_sync` (`builder.rs:1418-1424`), which the store never does, since it executes
 /// every block it backfills behind the warp target.
-#[expect(
-    clippy::result_large_err,
-    reason = "sc-cli's own `sc_cli::Error`, whose application errors render as themselves on the operator's Error line"
-)]
 pub fn open(
     config: &Configuration,
     chain: Request,
     pruning: shukuzo_store::pruning::Request,
     resources: shukuzo_store::Resources,
     randomness: &Randomness,
-) -> Result<(Arc<Store>, NodeKeyConfig), sc_cli::Error> {
+) -> Result<(Arc<Store>, NodeKeyConfig), OpenError> {
     data_path(config.base_path.path(), &config.data_path)?;
     let directory = store_directory(&config.data_path);
-    let admission = Store::admit_to_create(&directory, CACHE_BYTES).map_err(stored)?;
+    let admission = Store::admit_to_create(&directory, CACHE_BYTES)?;
     open_admitted(config, admission, chain, pruning, resources, randomness)
 }
 
 /// Open the store under its admission lock. Read an existing identity before writable open,
 /// and generate a missing identity only after the store opens.
-#[expect(
-    clippy::result_large_err,
-    reason = "sc-cli's own error preserves the native Store and SDK key error displays"
-)]
 pub fn open_admitted(
     config: &Configuration,
     admission: shukuzo_store::Admission,
@@ -570,40 +613,31 @@ pub fn open_admitted(
     pruning: shukuzo_store::pruning::Request,
     resources: shukuzo_store::Resources,
     randomness: &Randomness,
-) -> Result<(Arc<Store>, NodeKeyConfig), sc_cli::Error> {
-    let sync = config.network.sync_mode;
-    let (hash, number) = chain.first_hard_fork();
-    let full = number != 0 && !sync.is_warp();
+) -> Result<(Arc<Store>, NodeKeyConfig), OpenError> {
     let existing = admission.exists();
-    // reason: only a store that published a head can hold the first hard fork's state.
-    if full && !admission.has_head().map_err(stored)? {
-        return Err(unwarped(number, &hash));
-    }
     let existing_key = existing_node_key(&config.network.node_key)?;
     let overrides = overrides(config.wasm_runtime_overrides.as_deref())?;
     let _ = crate::rpc::keystore::location(config)?;
     let _ = existing_directory(&config.data_path.join("executor"))?;
     let sync_with = resources.pools.sync;
     let registry = config.prometheus_registry();
-    let accepted = admission
-        .accept(chain, overrides, pruning, resources, registry, randomness)
-        .map_err(stored)?;
+    let accepted = admission.accept(chain, overrides, pruning, resources, registry, randomness)?;
     // reason: a refused start makes nothing, so the directories a new store needs are made after
     // every refusal the node and the store decide from their inputs.
     data_directories(config.base_path.path(), &config.data_path, sync_with)?;
-    let mut opening = accepted.opening().map_err(stored)?;
+    let mut opening = accepted.opening()?;
     let store = loop {
         match opening {
             shukuzo_store::Opening::Ready(store) => break store,
             shukuzo_store::Opening::Work(work) => {
                 crate::cli::logging::event::Settling::announce(work.step());
-                opening = work.run().map_err(stored)?;
+                opening = work.run()?;
             }
         }
     };
     if !existing {
         let _ = create_cache_directory(&config.data_path.join("executor"))
-            .map_err(|error| stored(shukuzo_store::StoreError::from(error)))?;
+            .map_err(shukuzo_store::StoreError::from)?;
     }
     let key = match existing_key {
         Some(key) => key,
@@ -613,6 +647,22 @@ pub fn open_admitted(
         }
     };
     Ok((store, key))
+}
+
+/// Gives `network` its resolved peer `key` and names the node by the key's peer ID, which is
+/// already unique, so no name is chosen or stated for it.
+///
+/// # Errors
+///
+/// A key that does not decode.
+pub fn identify(
+    network: &mut NetworkConfiguration,
+    key: NodeKeyConfig,
+) -> Result<(), std::io::Error> {
+    let peer = key.clone().into_keypair()?.public().to_peer_id();
+    network.node_name = format!("{peer}");
+    network.node_key = key;
+    Ok(())
 }
 
 /// Read an existing SDK node key without creating one where the path is absent.
@@ -652,18 +702,6 @@ pub fn existing_node_key(config: &NodeKeyConfig) -> Result<Option<NodeKeyConfig>
     let secret =
         result.map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     Ok(Some(NodeKeyConfig::Ed25519(Secret::Input(secret))))
-}
-
-/// The error of a store the service cannot open.
-fn stored(error: shukuzo_store::StoreError) -> sc_cli::Error {
-    sc_cli::Error::Application(Box::new(error))
-}
-
-/// The refusal of full sync where GRANDPA cannot follow finality from genesis.
-fn unwarped(number: u32, hash: &H256) -> sc_cli::Error {
-    sc_cli::Error::Application(Box::<dyn core::error::Error + Send + Sync>::from(format!(
-        "--sync full follows GRANDPA from genesis, but the chain's first hard fork is block {number} {hash:?} and the store holds no state from it; start with --sync warp"
-    )))
 }
 
 struct Genesis {
@@ -742,8 +780,7 @@ pub fn client_config(config: &Configuration, chain: &Chain) -> ClientConfig<Bloc
 /// Assembles the client with the chain input's fork blocks, bad blocks and code
 /// substitutes, which reuses the chain's derived genesis header and version while checking the
 /// supplied storage root before importing it, committing its state unless `config.no_genesis()`;
-/// then the transaction pool within the limits `pool` states (`--pool-limit`, `--pool-kbytes`,
-/// `--tx-ban-seconds`; `None` is sc-cli's defaults) and the
+/// then the transaction pool within the SDK's default limits (`pool::Limits`) and the
 /// import queue, Aura and BABE over GRANDPA's `block_import` selected by each header's pre-runtime
 /// digest (`node/src/consensus/hybrid_import_queue.rs`). The Prometheus registry reaches the task
 /// manager, client, pool and queue as the SDK's `new_full_parts` passes it; no telemetry worker
@@ -757,7 +794,6 @@ pub fn new_partial(
     config: &Configuration,
     store: Arc<Store>,
     genesis: Storage,
-    pool: Option<&sc_cli::TransactionPoolParams>,
 ) -> Result<Service, sc_service::Error> {
     let _client_guard = phase(
         config,
@@ -785,7 +821,7 @@ pub fn new_partial(
         Box::new(startup.clone()),
     )?;
     let select_chain = LongestChain::new(Arc::clone(&store));
-    let transaction_pool = build_pool(config, &client, &store, &startup, pool)?;
+    let transaction_pool = build_pool(config, &client, &store, &startup)?;
     // The store writes GRANDPA's authority set when it is created, so GRANDPA loads it and
     // never asks the client for genesis authorities.
     let (grandpa, link) = sc_consensus_grandpa::block_import(
@@ -840,10 +876,8 @@ fn build_pool(
     client: &Arc<Client>,
     store: &Arc<Store>,
     startup: &Startup,
-    params: Option<&sc_cli::TransactionPoolParams>,
 ) -> Result<Arc<TransactionPool>, sc_service::Error> {
-    let limits = crate::pool::Limits::new(params)
-        .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
+    let limits = crate::pool::Limits::sdk();
     // reason: `Startup` keeps every future it spawns for the task manager, and the pool spawns
     // one validation per transaction and block.
     let validations: Arc<dyn SpawnNamed> = Arc::new(startup.spawn.clone());
@@ -942,8 +976,11 @@ fn new_full(
     );
     // reason: the node drives SDK warp sync itself and streams its target's state; SDK sync
     // follows in full, which it also does over a store holding finalized state
-    // (`warp.rs:240-244`).
-    let warping = config.network.sync_mode.is_warp() && client.info().finalized_state.is_none();
+    // (`warp.rs:240-244`). GRANDPA cannot follow finality from genesis where the first hard fork
+    // is a later block, so a store without its state warps there under either mode.
+    let after_genesis = store.chain().first_hard_fork().1 != 0;
+    let warping = (config.network.sync_mode.is_warp() || after_genesis)
+        && client.info().finalized_state.is_none();
     net_config.network_config.sync_mode = SyncMode::Full;
     let metrics =
         <Litep2pNetworkBackend as NetworkBackend<Block, H256>>::register_notification_metrics(

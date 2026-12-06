@@ -1,10 +1,8 @@
-use crate::cli::{Cli, pruning};
+use crate::cli::pruning;
 use crate::rpc::{QueryStorage, StorageDiff, query_storage_module, storage_diff_module};
 use crate::service;
-use clap::CommandFactory as _;
 use core::assert_matches;
 use jsonrpsee::RpcModule;
-use sc_cli::SubstrateCli as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_api::state::StateApiServer as _;
@@ -21,7 +19,6 @@ use sp_storage::well_known_keys::CODE;
 use sp_storage::{StateVersion, Storage};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use tokio::runtime::Handle;
 
 async fn events(module: &RpcModule<()>, request: &str) -> Vec<Value> {
     let (_, mut notifications) = wait::completed(
@@ -65,28 +62,23 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let path = directory.path().join("chain.json");
     std::fs::write(&path, &document).unwrap();
-    let matches = Cli::setup_command(Cli::command())
-        .try_get_matches_from([
-            "shukuzo",
+    let (run, mut config) = crate::tests::configured(
+        &document,
+        &[
             "--chain",
             path.to_str().unwrap(),
             "--base-path",
             directory.path().to_str().unwrap(),
-            "--sync=full",
-            "--state-pruning=all",
+            "--state-pruning=archive-canonical",
             "--listen-addr=/ip4/127.0.0.1/tcp/0",
             "--rpc-port=0",
             "--no-prometheus",
-        ])
-        .unwrap();
-    let (cli, _) = crate::cli::parse(&matches).unwrap();
-    let config = crate::cli::configuration(&cli, Handle::current()).unwrap();
+        ],
+    );
+    config.network.sync_mode = sc_network::config::SyncMode::Full;
     let (chain, genesis) =
         service::chain(&config, &document, None, core::num::NonZeroU32::new(4096)).unwrap();
-    let crate::cli::Subcommand::Run(run) = &cli.command else {
-        panic!("service command");
-    };
-    let pruning = pruning::parse(&run.store_params, pruning::Existence::New);
+    let pruning = pruning::parse(run.pruning, pruning::Existence::New);
     let (store, _) = service::open(
         &config,
         chain,
@@ -195,7 +187,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         .unwrap();
     }
     let service::Service { task_manager, parts: service::Parts { client, .. } } =
-        service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
+        service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     // Committed files do not validate their state; historical execution supplies the prefix.
     // history_above_validated_is_unavailable exercises the joined-state transition path.
     assert_matches!(

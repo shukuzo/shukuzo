@@ -182,7 +182,7 @@ fn pruning_refusal_names_flags() {
     };
     assert_eq!(
         error.to_string(),
-        "store keeps every state; omit --state-pruning or give --state-pruning all"
+        "store keeps every state; omit --state-pruning or give --state-pruning archive-canonical"
     );
 }
 

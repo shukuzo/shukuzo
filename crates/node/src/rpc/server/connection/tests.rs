@@ -483,14 +483,10 @@ async fn pipelined_input_overflow_cancels_before_allocating_past_its_limit() {
 
 #[test]
 fn default_input_completion_fits_the_shared_ceiling() {
-    let cli = crate::cli::Cli::try_from_iter(["shukuzo", "--chain", "chain.json"]).unwrap();
-    let crate::cli::Subcommand::Run(run) = cli.command else {
-        panic!("service command");
-    };
-    let flags = &run.rpc_params;
-    assert_eq!(flags.rpc_max_connections, 10_000);
-    assert_eq!(flags.rpc_max_request_size, 15);
-    let maximum = flags.rpc_max_request_size as usize * MEGABYTE as usize + framing::HEAD_BYTES;
+    assert_eq!(crate::cli::RPC_MAX_CONNECTIONS, 10_000);
+    assert_eq!(crate::cli::RPC_MAX_REQUEST_MEGABYTES, 15);
+    let maximum =
+        crate::cli::RPC_MAX_REQUEST_MEGABYTES as usize * MEGABYTE as usize + framing::HEAD_BYTES;
     assert_eq!(maximum, 16_146_432);
     assert!(crate::rpc::server::input::completion(maximum) <= crate::rpc::server::INPUT_BYTES);
     assert_eq!(crate::rpc::server::INPUT_BYTES, 536_870_912);

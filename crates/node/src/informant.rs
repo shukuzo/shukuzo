@@ -116,12 +116,12 @@ pub(crate) enum InformantError {
     NetworkClosed,
 }
 
-/// The node ends with an informant failure as the SDK's I/O error.
+/// The node ends with an informant failure as an I/O error.
 impl From<InformantError> for Box<dyn core::error::Error + Send + Sync> {
     fn from(failure: InformantError) -> Self {
         match failure {
             InformantError::NetworkClosed => {
-                Box::new(sc_cli::Error::Io(std::io::Error::other("network backend terminated")))
+                Box::new(std::io::Error::other("network backend terminated"))
             }
         }
     }

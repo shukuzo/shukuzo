@@ -23,6 +23,7 @@ use jsonrpsee::types::SubscriptionId;
 use sc_client_api::Finalizer as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_rpc_server::RpcEndpoint;
+use sc_service::config::RpcBatchRequestConfig;
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_test_support::{generated, history};
@@ -41,22 +42,29 @@ use crate::rpc::{Node, configured, document, genesis, genesis_state, writes};
 const BLOCKS_PER_FILE: u32 = 32;
 /// The served chain's head; every block is finalized.
 const HEAD: u32 = 70;
-/// The limits both servers serve, small enough for a case to cross each.
-const FLAGS: [&str; 9] = [
-    "--sync=full",
-    "--rpc-cors",
-    "http://allowed.test",
-    "--rpc-max-request-size",
-    "1",
-    "--rpc-max-response-size",
-    "1",
-    "--rpc-max-subscriptions-per-connection",
-    "2",
-];
 /// The batch limit the cases' servers serve.
-const BATCHES: [&str; 2] = ["--rpc-max-batch-request-len", "4"];
-/// One mebibyte, the unit of `--rpc-max-request-size` and `--rpc-max-response-size`.
+const BATCHES: RpcBatchRequestConfig = RpcBatchRequestConfig::Limit(4);
+/// One mebibyte, the unit of the request and response limits.
 const MEBIBYTE: usize = 1024 * 1024;
+
+/// Sets the limits both servers serve, small enough for a case to cross each, with `batches`:
+/// one allowed origin, 1 MiB requests and answers and two subscriptions per connection, on the
+/// configuration and each endpoint, whose values the server reads.
+fn limited(rpc: &mut sc_service::config::RpcConfiguration, batches: RpcBatchRequestConfig) {
+    let cors = Some(vec![String::from("http://allowed.test")]);
+    rpc.cors.clone_from(&cors);
+    rpc.max_request_size = 1;
+    rpc.max_response_size = 1;
+    rpc.max_subs_per_conn = 2;
+    rpc.batch_config = batches;
+    for endpoint in rpc.addr.iter_mut().flatten() {
+        endpoint.cors.clone_from(&cors);
+        endpoint.max_payload_in_mb = 1;
+        endpoint.max_payload_out_mb = 1;
+        endpoint.max_subscriptions_per_connection = 2;
+        endpoint.batch_config = batches;
+    }
+}
 /// Subscription ids `s0`, `s1`, ... in the order a server hands them out.
 #[derive(Debug, Clone, Default)]
 struct Sequence(Arc<AtomicU64>);
@@ -86,22 +94,29 @@ struct Pair {
 }
 
 impl Pair {
-    /// The pair serving through `last` under `FLAGS` and `extra`.
-    async fn start(path: &std::path::Path, extra: &[&str], last: u32) -> Self {
-        Self::start_pinned(path, extra, last, &[]).await
+    /// The pair serving through `last` under `limited` with `batches` and the flags `extra`.
+    async fn start(
+        path: &std::path::Path,
+        batches: RpcBatchRequestConfig,
+        extra: &[&str],
+        last: u32,
+    ) -> Self {
+        Self::start_pinned(path, batches, extra, last, &[]).await
     }
 
     /// Starts the pair with the stated SDK pins installed before finality runs.
     async fn start_pinned(
         path: &std::path::Path,
+        batches: RpcBatchRequestConfig,
         extra: &[&str],
         last: u32,
         pinned: &[u32],
     ) -> Self {
-        let flags = FLAGS.iter().chain(extra).copied().collect::<Vec<_>>();
+        let flags = ["--sync=full"].iter().chain(extra).copied().collect::<Vec<_>>();
         let document = document(genesis());
         let (mut config, command) =
             crate::node::configuration(&document, path, &flags, BLOCKS_PER_FILE);
+        limited(&mut config.rpc, batches);
         config.rpc.id_provider = Some(Box::new(Sequence::default()));
         let endpoint = endpoint(&config.rpc);
         let node = configured(config, command, &document);
@@ -959,7 +974,7 @@ fn differences(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_server_answers_as_the_sdk_server() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let pair = Pair::start(directory.path(), &BATCHES, HEAD).await;
+    let pair = Pair::start(directory.path(), BATCHES, &[], HEAD).await;
     let http = http_cases(&pair.hashes);
     let ws = ws_sessions(&pair.hashes);
     for (name, pieces) in http.iter().filter(|(name, _)| name.contains('@')) {
@@ -980,8 +995,14 @@ async fn node_server_answers_as_the_sdk_server() {
 async fn storage_reads_answer_as_the_sdk_server_at_every_state() {
     let directory = shukuzo_test_utils::directory::scratch();
     // Both servers open fresh reads while background closing and pruning run.
-    let mut pair =
-        Pair::start_pinned(directory.path(), &["--state-pruning", "4"], HEAD, &[0]).await;
+    let mut pair = Pair::start_pinned(
+        directory.path(),
+        RpcBatchRequestConfig::Unlimited,
+        &["--state-pruning", "4"],
+        HEAD,
+        &[0],
+    )
+    .await;
     let best = pair.unfinalized(b"c");
     let at = |number: u32| json!(pair.hashes[usize::try_from(number).unwrap()]);
     let points = [
@@ -1025,10 +1046,10 @@ impl Pair {
     /// execution reaches them.
     async fn warped(path: &std::path::Path) -> Self {
         use sp_core::Pair as _;
-        let flags = FLAGS.iter().chain(&BATCHES).copied().collect::<Vec<_>>();
         let document = document(genesis());
         let (mut config, command) =
-            crate::node::configuration(&document, path, &flags, BLOCKS_PER_FILE);
+            crate::node::configuration(&document, path, &["--sync=full"], BLOCKS_PER_FILE);
+        limited(&mut config.rpc, BATCHES);
         config.rpc.id_provider = Some(Box::new(Sequence::default()));
         let top = std::collections::BTreeMap::from([
             (CODE.to_vec(), generated::code()),
@@ -1121,7 +1142,7 @@ async fn point_reads_answer_as_the_sdk_server_below_the_warp_target() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disabled_batches_answer_as_the_sdk_server() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let pair = Pair::start(directory.path(), &["--rpc-disable-batch-requests"], 1).await;
+    let pair = Pair::start(directory.path(), RpcBatchRequestConfig::Disabled, &[], 1).await;
     assert_eq!(pair.hashes.len(), 2);
     let block = call(&json!(1), "chain_getBlockHash", &json!([1]));
     let batch = format!("[{block}]");
@@ -1143,7 +1164,7 @@ async fn disabled_batches_answer_as_the_sdk_server() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_ping_behind_full_output_is_answered_without_further_input() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let pair = Pair::start(directory.path(), &[], HEAD).await;
+    let pair = Pair::start(directory.path(), RpcBatchRequestConfig::Unlimited, &[], HEAD).await;
     let head = json!(pair.hashes[usize::try_from(HEAD).unwrap()]);
     // reason: a call padded to 256 KiB grows the session's read buffer, so one read takes every
     // header call and the ping. A call read while the output is full waits, and its answer

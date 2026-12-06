@@ -5,9 +5,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use clap::CommandFactory as _;
 use futures::StreamExt as _;
-use sc_cli::SubstrateCli as _;
 use sc_consensus::ImportQueue as _;
 use sc_network::config::{FullNetworkConfiguration, Params};
 use sc_network::service::traits::{
@@ -30,9 +28,9 @@ use sp_core::H256;
 use tokio::runtime::Handle;
 
 use crate::cli::logging::tests::{CLEAR, capture, local, terminal};
+use crate::cli::pruning;
 use crate::cli::pruning::Existence;
 use crate::cli::stop::{Ended, Signals, until};
-use crate::cli::{Cli, pruning};
 use crate::execution::state::Progress;
 use crate::execution::worker;
 use crate::informant::{Informant, Moment, Sample, Status, View};
@@ -359,26 +357,21 @@ async fn terminated_network_backend_ends_the_node() {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let chain_path = directory.path().join("chain.json");
     std::fs::write(&chain_path, &document).unwrap();
-    let matches = Cli::setup_command(Cli::command())
-        .try_get_matches_from([
-            "shukuzo",
+    let (run, mut config) = crate::tests::configured(
+        &document,
+        &[
             "--chain",
             chain_path.to_str().unwrap(),
             "--base-path",
             directory.path().to_str().unwrap(),
-            "--sync=full",
             "--listen-addr=/ip4/127.0.0.1/tcp/0",
             "--rpc-port=0",
             "--no-prometheus",
-        ])
-        .unwrap();
-    let (cli, _) = crate::cli::parse(&matches).unwrap();
-    let config = crate::cli::configuration(&cli, Handle::current()).unwrap();
+        ],
+    );
+    config.network.sync_mode = sc_network::config::SyncMode::Full;
     let (chain, genesis) = service::chain(&config, &document, None, NonZeroU32::new(4096)).unwrap();
-    let crate::cli::Subcommand::Run(run) = &cli.command else {
-        panic!("service command");
-    };
-    let pruning = pruning::parse(&run.store_params, Existence::New);
+    let pruning = pruning::parse(run.pruning, Existence::New);
     let (store, _) = service::open(
         &config,
         chain,
@@ -387,7 +380,7 @@ async fn terminated_network_backend_ends_the_node() {
         &crate::tests::RANDOMNESS,
     )
     .unwrap();
-    let node = service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
+    let node = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     let mut client_tasks = node.task_manager;
     let spawn = client_tasks.spawn_handle();
     let mut network_tasks = TaskManager::new(Handle::current(), None).unwrap();
@@ -603,9 +596,7 @@ async fn terminated_network_backend_ends_the_node() {
     match ended.unwrap() {
         Ended::Failed(error) => {
             assert_eq!(shukuzo_core::error::report(&*error), "network backend terminated");
-            let sc_cli::Error::Io(source) = error.downcast_ref::<sc_cli::Error>().unwrap() else {
-                panic!("network termination must preserve its native informant error");
-            };
+            let source = error.downcast_ref::<io::Error>().unwrap();
             assert_eq!(source.kind(), io::ErrorKind::Other);
             assert_eq!(source.to_string(), "network backend terminated");
         }
@@ -631,7 +622,7 @@ async fn store_failure_preserves_its_cause() {
         "shukuzo-informant",
         None,
         service::supervised(Arc::downgrade(&store), "shukuzo-informant", async move {
-            Err::<(), sc_cli::Error>(sc_cli::Error::Application(Box::new(source)))
+            Err::<(), StoreError>(source)
         }),
     );
     let signals = Signals::capture().unwrap();
@@ -639,11 +630,7 @@ async fn store_failure_preserves_its_cause() {
         Ended::Failed(error) => {
             assert_eq!(shukuzo_core::error::report(&*error), expected);
             assert_eq!(expected, "file read failed: permission denied");
-            let sc_cli::Error::Application(source) = error.downcast_ref::<sc_cli::Error>().unwrap()
-            else {
-                panic!("the store cause must remain typed");
-            };
-            let stored = source.downcast_ref::<StoreError>().unwrap();
+            let stored = error.downcast_ref::<StoreError>().unwrap();
             assert_eq!(stored.kind(), ErrorKind::Backend);
             let StoreError::Read(cause) = stored else {
                 panic!("the store cause must remain the read failure: {stored:?}");
@@ -813,19 +800,17 @@ fn import_client() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, servi
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let path = directory.path().join("chain.json");
     std::fs::write(&path, &document).unwrap();
-    let matches = Cli::setup_command(Cli::command())
-        .try_get_matches_from([
-            "shukuzo",
+    let (_, mut config) = crate::tests::configured(
+        &document,
+        &[
             "--chain",
             path.to_str().unwrap(),
             "--base-path",
             directory.path().to_str().unwrap(),
-            "--sync=full",
             "--no-prometheus",
-        ])
-        .unwrap();
-    let (cli, _) = crate::cli::parse(&matches).unwrap();
-    let config = crate::cli::configuration(&cli, Handle::current()).unwrap();
+        ],
+    );
+    config.network.sync_mode = sc_network::config::SyncMode::Full;
     let (chain, genesis) = service::chain(&config, &document, None, NonZeroU32::new(32)).unwrap();
     let store = Store::open(
         &directory.path().join("store"),
@@ -841,7 +826,7 @@ fn import_client() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, servi
         &crate::tests::RANDOMNESS,
     )
     .unwrap();
-    let partial = service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
+    let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     (directory, store, partial)
 }
 

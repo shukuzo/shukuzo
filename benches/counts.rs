@@ -95,7 +95,7 @@ fn run(
     for (_, (group, _)) in catalogue.groups().filter(|(_, (name, _))| name.contains(selection)) {
         matched = true;
         for (name, observation) in observe(program, group, output)? {
-            for (field, samples) in observation.varied() {
+            for (field, samples) in observation.varied(&allowed(group, &name)) {
                 writeln!(errors, "{group}/{name}\t{field}\t{samples}\tdirect counts vary")?;
                 exact = false;
             }
@@ -111,6 +111,32 @@ const COUNTERS: [&str; 4] = ["allocations", "allocated_bytes", "reads", "writes"
 
 type Sample = [u64; COUNTERS.len()];
 
+/// A direct operation whose allocation counters may differ across its samples by at most a
+/// measured spread, for a cause outside this repository; every other direct counter repeats.
+struct Spread {
+    group: &'static str,
+    operation: &'static str,
+    allocations: u64,
+    bytes: u64,
+}
+
+// DataFusion's common subexpression elimination keys its candidates by a seeded hash, and some
+// seeds add a projection whose 2-byte field metadata is derived again; 39 samples spread at most
+// 10 allocations and 20 bytes over 10 iterations.
+const SPREADS: [Spread; 2] = [
+    Spread { group: "statements", operation: "plan metagraph", allocations: 10, bytes: 20 },
+    Spread { group: "statements", operation: "answer metagraph", allocations: 10, bytes: 20 },
+];
+
+/// How far each counter of `operation` in `group` may differ across its samples.
+fn allowed(group: &str, operation: &str) -> Sample {
+    SPREADS
+        .iter()
+        .find(|spread| spread.group == group && spread.operation == operation)
+        .map(|spread| [spread.allocations, spread.bytes, 0, 0])
+        .unwrap_or([0; COUNTERS.len()])
+}
+
 struct Measurement {
     instructions: u64,
     iterations: u64,
@@ -124,30 +150,32 @@ struct Observation {
 }
 
 impl Observation {
-    /// The counters of a direct operation that differ across its samples: only the operation
-    /// changes them, so they must repeat exactly.
-    fn varied(&self) -> impl Iterator<Item = (&'static str, Triplet)> {
+    /// The counters of a direct operation that differ across its samples by more than `allowed`:
+    /// only the operation changes them, so they must repeat exactly unless a spread is named.
+    fn varied(&self, allowed: &Sample) -> impl Iterator<Item = (&'static str, Triplet)> {
         COUNTERS
             .into_iter()
+            .zip(*allowed)
             .enumerate()
             .filter(|_| self.scope == Scope::Direct)
-            .map(|(column, field)| {
+            .map(|(column, (field, spread))| {
                 let samples = self
                     .samples
                     .each_ref()
                     .map(|sample| *sample.get(column).expect("column from the counter table"));
-                (field, Triplet(samples))
+                (field, Triplet(samples), spread)
             })
-            .filter(|(_, samples)| !samples.repeats())
+            .filter(|(_, samples, spread)| samples.spread() > *spread)
+            .map(|(field, samples, _)| (field, samples))
     }
 }
 
 struct Triplet([u64; 3]);
 
 impl Triplet {
-    const fn repeats(&self) -> bool {
+    fn spread(&self) -> u64 {
         let [first, second, third] = self.0;
-        first == second && first == third
+        first.max(second).max(third) - first.min(second).min(third)
     }
 }
 
@@ -250,16 +278,36 @@ fn observe(
 
 #[cfg(test)]
 mod tests {
-    use super::{Observation, Scope};
+    use super::{COUNTERS, Observation, Scope, allowed};
 
     #[test]
     fn a_direct_counter_that_varies_is_reported() {
         let mut observation = Observation { scope: Scope::Direct, samples: [[1, 2, 3, 4]; 3] };
-        assert_eq!(observation.varied().count(), 0);
+        assert_eq!(observation.varied(&[0; COUNTERS.len()]).count(), 0);
         observation.samples[2][1] += 1;
-        let varied =
-            observation.varied().map(|(field, samples)| (field, samples.0)).collect::<Vec<_>>();
+        let varied = observation
+            .varied(&[0; COUNTERS.len()])
+            .map(|(field, samples)| (field, samples.0))
+            .collect::<Vec<_>>();
         assert_eq!(varied, [("allocated_bytes", [2, 2, 3])]);
+    }
+
+    #[test]
+    fn a_named_spread_bounds_only_its_operation_allocations() {
+        assert_eq!(allowed("statements", "plan blocks"), [0; COUNTERS.len()]);
+        assert_eq!(allowed("history", "plan metagraph"), [0; COUNTERS.len()]);
+        let [allocations, bytes, reads, writes] = allowed("statements", "plan metagraph");
+        assert!(allocations > 0 && bytes > 0);
+        assert_eq!((reads, writes), (0, 0));
+        let mut observation = Observation { scope: Scope::Direct, samples: [[100, 1000, 3, 4]; 3] };
+        observation.samples[1][0] += allocations;
+        observation.samples[2][1] += bytes;
+        let spread = [allocations, bytes, reads, writes];
+        assert_eq!(observation.varied(&spread).count(), 0);
+        observation.samples[0][0] -= 1;
+        observation.samples[2][2] += 1;
+        let varied = observation.varied(&spread).map(|(field, _)| field).collect::<Vec<_>>();
+        assert_eq!(varied, ["allocations", "reads"]);
     }
 
     #[test]
@@ -267,6 +315,6 @@ mod tests {
         let mut observation =
             Observation { scope: Scope::SharedProcess, samples: [[1, 2, 3, 4]; 3] };
         observation.samples[0][0] += 1;
-        assert_eq!(observation.varied().count(), 0);
+        assert_eq!(observation.varied(&[0; COUNTERS.len()]).count(), 0);
     }
 }

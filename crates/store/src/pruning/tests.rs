@@ -17,9 +17,9 @@ pub(crate) mod retention;
 fn pruning_display_names_all_or_its_window() {
     let count = core::num::NonZeroU32::new;
     for (states, blocks, expected) in [
-        (None, None, "--state-pruning all --blocks-pruning all"),
-        (count(1), None, "--state-pruning 1 --blocks-pruning all"),
-        (None, count(7), "--state-pruning all --blocks-pruning 7"),
+        (None, None, "--state-pruning archive-canonical --blocks-pruning archive-canonical"),
+        (count(1), None, "--state-pruning 1 --blocks-pruning archive-canonical"),
+        (None, count(7), "--state-pruning archive-canonical --blocks-pruning 7"),
         (count(u32::MAX), count(1), "--state-pruning 4294967295 --blocks-pruning 1"),
     ] {
         assert_eq!(Pruning { states, blocks }.to_string(), expected);

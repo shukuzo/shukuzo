@@ -125,19 +125,20 @@ async fn endpoints_with_timeout(first_request: Duration) -> Endpoints {
 
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = directory.path().join("chain.json");
-    std::fs::write(&chain, shukuzo_test_support::generated::document(&[])).unwrap();
-    let cli = crate::cli::Cli::try_from_iter([
-        "shukuzo",
-        "--chain",
-        chain.to_str().unwrap(),
-        "--base-path",
-        directory.path().to_str().unwrap(),
-        "--listen-addr=/ip4/127.0.0.1/tcp/0",
-        "--rpc-port=0",
-        "--no-prometheus",
-    ])
-    .unwrap();
-    let mut config = crate::cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap();
+    let document = shukuzo_test_support::generated::document(&[]);
+    std::fs::write(&chain, &document).unwrap();
+    let (_, mut config) = crate::tests::configured(
+        &document,
+        &[
+            "--chain",
+            chain.to_str().unwrap(),
+            "--base-path",
+            directory.path().to_str().unwrap(),
+            "--listen-addr=/ip4/127.0.0.1/tcp/0",
+            "--rpc-port=0",
+            "--no-prometheus",
+        ],
+    );
     let port = SocketAddr::from(([127, 0, 0, 1], 0));
     config.prometheus_config = Some(PrometheusConfig { port, registry });
     let listeners =

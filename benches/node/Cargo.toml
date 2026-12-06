@@ -16,7 +16,6 @@ bench = false
 arrow-flight.workspace = true
 async-channel.workspace = true
 bytes.workspace = true
-clap = { workspace = true, features = ["derive", "error-context", "help", "std", "string", "usage"] }
 frame-metadata = { workspace = true, features = ["current"] }
 futures = { workspace = true, features = ["executor", "std"] }
 hex.workspace = true
@@ -30,7 +29,6 @@ parity-scale-codec.workspace = true
 prost.workspace = true
 prost-sdk.workspace = true
 rayon.workspace = true
-sc-cli.workspace = true
 sc-client-api.workspace = true
 sc-consensus.workspace = true
 sc-executor.workspace = true

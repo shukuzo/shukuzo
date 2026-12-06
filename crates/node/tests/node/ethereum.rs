@@ -67,7 +67,6 @@ struct Method {
     service_facts: Vec<String>,
     below_window: String,
     intended_differences: String,
-    comment: String,
 }
 
 #[derive(Deserialize)]
@@ -294,7 +293,6 @@ fn ethereum_manifest_contracts_name_native_reads() {
     for method in &manifest.methods {
         nonempty(&method.answer);
         nonempty(&method.below_window);
-        public_source(&method.comment, &manifest.repository, &manifest.commit);
         assert!(manifest.shapes.contains_key(&method.result));
         assert!(manifest.selectors.contains_key(&method.selectors));
         let mut parameters = BTreeSet::new();
@@ -343,16 +341,20 @@ fn ethereum_manifest_intended_differences_are_explicit() {
 }
 
 #[test]
-fn stock_ethereum_limit_options_are_refused_and_the_log_bound_is_documented() {
+fn ethereum_limit_options_are_unknown_and_the_log_bound_is_documented() {
     for option in ["--max-past-logs", "--fee-history-limit", "--execute-gas-limit-multiplier"] {
-        let error = shukuzo_node::cli::Cli::try_from_iter(["shukuzo", option, "1"]).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation, "{error}");
-        let message = error.to_string();
-        assert!(message.starts_with(&format!("error: {option}: refused; ")), "{message}");
+        let arguments = ["shukuzo", option, "1"].map(std::ffi::OsString::from);
+        let error = shukuzo_node::cli::options::parse(&arguments).unwrap_err();
+        assert_eq!(
+            *error.misuse,
+            shukuzo_node::cli::options::Misuse::Unexpected(std::ffi::OsString::from(option))
+        );
     }
     let manifest = manifest();
     for name in ["eth_getLogs", "eth_getFilterLogs", "eth_getFilterChanges"] {
         let row = manifest.methods.iter().find(|row| row.method == name).unwrap();
-        assert!(row.intended_differences.contains("10,000-log bound is fixed at stock's default"));
+        assert!(
+            row.intended_differences.contains("10,000-log bound is fixed and is not an option")
+        );
     }
 }

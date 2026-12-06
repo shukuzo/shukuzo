@@ -119,7 +119,6 @@ sc-network = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = 
 sc-network-common = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
 sc-network-sync = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
 sp-keystore = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
-sc-cli = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
 sc-rpc = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
 sc-rpc-api = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
 sp-rpc = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
@@ -152,7 +151,6 @@ prost = { version = "=0.14.4", default-features = false }
 prost-sdk = { package = "prost", version = "=0.12.6", default-features = false }
 parquet = { version = "=59.3.3", default-features = false }
 tokio = { version = "=1.53.3", default-features = false }
-clap = { version = "=4.5.48", default-features = false }
 rustyline = { version = "=18.0.1", default-features = false }
 tracing = { version = "=0.1.44", default-features = false }
 tracing-log = { version = "=0.2.0", default-features = false }

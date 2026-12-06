@@ -245,8 +245,7 @@ fn run_with(prepare: impl FnOnce() -> network::Serving, operation: impl FnOnce(C
     let config = network::configuration(&built.document, directory.path(), &runtime);
     assert_eq!(config.network.boot_nodes, []);
     let partial =
-        service::new_partial(&config, Arc::clone(&built.store), built.storage.clone(), None)
-            .unwrap();
+        service::new_partial(&config, Arc::clone(&built.store), built.storage.clone()).unwrap();
     built.client = Arc::clone(&partial.parts.client);
     let service::Started { task_manager: tasks, network, rpc, shutdown } =
         service::start(crate::rpc_listeners(&config), config, partial, None)

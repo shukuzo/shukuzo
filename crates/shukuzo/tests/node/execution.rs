@@ -223,7 +223,7 @@ pub(crate) async fn joined_ranges() {
             .collect(),
     )
     .unwrap();
-    let service = service::new_partial(&config, Arc::clone(&store), storage.clone(), None).unwrap();
+    let service = service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
     let source = sp_state_machine::new_in_mem::<BlakeTwo256>();
     let (root, nodes) = source.full_storage_root(
         storage.top.iter().map(|(key, value)| (&key[..], Some(&value[..]))),

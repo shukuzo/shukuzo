@@ -333,55 +333,48 @@ const _: () = assert!(
         .next_multiple_of(align_of::<EndpointListener>())
 );
 
-/// Binds `config`'s endpoints, or sc-rpc-server's localhost pair at its port where it states none,
-/// as sc-rpc-server binds them (`lib.rs:130-140`, `utils.rs:134-145`), each through
-/// `listener::listen`: an optional endpoint whose address the host has no interface for is left
-/// out, and any other refusal names the listener and its address. An endpoint retries on a random
-/// port only where `--experimental-rpc-endpoint` asks it to; `cli::Run::rpc_addr` binds
-/// `--rpc-port`'s endpoints without the retry sc-cli gives them.
+/// Binds `config`'s addresses, or sc-rpc-server's localhost pair at its port where it states none
+/// (`lib.rs:130-140`), each through `listener::listen`: an optional address the host has no
+/// interface for is left out, and any other refusal names the listener and its address. Every
+/// endpoint serves with `config`'s own limits, which are the node's one statement of them.
 pub(crate) fn bind(
     config: &RpcConfiguration,
     runtime: &tokio::runtime::Handle,
 ) -> Result<Bound, BoxError> {
-    let endpoints = match &config.addr {
-        Some(endpoints) => endpoints.clone(),
-        None => [(IpAddr::V4(Ipv4Addr::LOCALHOST), false), (IpAddr::V6(Ipv6Addr::LOCALHOST), true)]
-            .into_iter()
-            .map(|(ip, is_optional)| RpcEndpoint {
-                listen_addr: SocketAddr::new(ip, config.port),
-                is_optional,
-                retry_random_port: false,
-                batch_config: config.batch_config,
-                max_connections: config.max_connections,
-                max_payload_in_mb: config.max_request_size,
-                max_payload_out_mb: config.max_response_size,
-                max_subscriptions_per_connection: config.max_subs_per_conn,
-                max_buffer_capacity_per_connection: config.message_buffer_capacity,
-                rate_limit: config.rate_limit,
-                rate_limit_trust_proxy_headers: config.rate_limit_trust_proxy_headers,
-                rate_limit_whitelisted_ips: config.rate_limit_whitelisted_ips.clone(),
-                cors: config.cors.clone(),
-                rpc_methods: config.methods,
-            })
-            .collect(),
+    let addresses: Vec<(SocketAddr, bool)> = match &config.addr {
+        Some(endpoints) => {
+            endpoints.iter().map(|endpoint| (endpoint.listen_addr, endpoint.is_optional)).collect()
+        }
+        None => vec![
+            (SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config.port), false),
+            (SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), config.port), true),
+        ],
     };
     let _runtime_guard = runtime.enter();
     let mut bound = Vec::new();
-    for endpoint in endpoints {
-        let presence = if endpoint.is_optional { Presence::Optional } else { Presence::Required };
-        let listener = match listener::listen("JSON-RPC", &endpoint.listen_addr, presence) {
-            Err(_) if endpoint.retry_random_port => {
-                let mut retry = endpoint.listen_addr;
-                retry.set_port(0);
-                listener::listen("JSON-RPC", &retry, presence)?
-            }
-            listener => listener?,
-        };
-        let Some(listener) = listener else {
-            tracing::debug!(target: "rpc", "Optional RPC address {} unavailable", endpoint.listen_addr);
+    for (listen_addr, is_optional) in addresses {
+        let presence = if is_optional { Presence::Optional } else { Presence::Required };
+        let Some(listener) = listener::listen("JSON-RPC", &listen_addr, presence)? else {
+            tracing::debug!(target: "rpc", "Optional RPC address {listen_addr} unavailable");
             continue;
         };
         let address = listener.local_addr()?;
+        let endpoint = RpcEndpoint {
+            listen_addr,
+            is_optional,
+            retry_random_port: false,
+            batch_config: config.batch_config,
+            max_connections: config.max_connections,
+            max_payload_in_mb: config.max_request_size,
+            max_payload_out_mb: config.max_response_size,
+            max_subscriptions_per_connection: config.max_subs_per_conn,
+            max_buffer_capacity_per_connection: config.message_buffer_capacity,
+            rate_limit: config.rate_limit,
+            rate_limit_trust_proxy_headers: config.rate_limit_trust_proxy_headers,
+            rate_limit_whitelisted_ips: config.rate_limit_whitelisted_ips.clone(),
+            cors: config.cors.clone(),
+            rpc_methods: config.methods,
+        };
         bound.push(EndpointListener { endpoint, listener: listener.into_std()?, address });
     }
     if bound.is_empty() {
@@ -465,6 +458,27 @@ pub(crate) fn start(
     let separator = if addresses.len() == 1 { "," } else { "" };
     tracing::info!(target: "rpc", "Running JSON-RPC server: addr={}{separator}", addresses.iter().map(|address| format!("{address}")).collect::<Vec<_>>().join(","));
     Ok((Server { addresses, stop: Stopped(Arc::new(stop)) }, methods))
+}
+
+/// The largest answer, in whole MiB, whose completion for requests of up to `request` MiB takes no
+/// more than half the shared answer allowance, so the other half holds the small credits of the
+/// requests served beside it: the answer limit `answer_slots` checks, the same on every machine.
+pub(crate) fn answer_megabytes(request: u32) -> u32 {
+    let largest = ANSWER_BYTES / widen(MEGABYTE);
+    (request..=u32::try_from(largest).expect("the allowance in MiB fits u32"))
+        .rev()
+        .find(|&megabytes| fits(megabytes, request))
+        .unwrap_or(request)
+}
+
+/// Whether the completion of answers of up to `megabytes` MiB to requests of up to `request` MiB
+/// takes no more than half the shared answer allowance.
+fn fits(megabytes: u32, request: u32) -> bool {
+    crate::rpc::answer::Request::allowance(
+        widen(megabytes) * widen(MEGABYTE),
+        widen(request) * widen(MEGABYTE),
+        crate::rpc::answer::Rendering::Sdk,
+    ) <= ANSWER_BYTES / 2
 }
 
 /// The requests the shared answer allowance covers at once, each with its small answer credit,

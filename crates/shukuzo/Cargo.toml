@@ -19,10 +19,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "fs", "io-util
 sc-service.workspace = true
 sc-client-api.workspace = true
 sc-network.workspace = true
-sc-cli.workspace = true
 rustyline.workspace = true
-sp-storage = { workspace = true }
-clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context", "string"] }
 either.workspace = true
 foldhash = { workspace = true, features = ["std"] }
 shukuzo-allocator.workspace = true
@@ -32,6 +29,7 @@ sp-runtime = { workspace = true, features = ["std"] }
 substrate-prometheus-endpoint.workspace = true
 
 [dev-dependencies]
+sp-storage = { workspace = true }
 tracing-log = { workspace = true, features = ["log-tracer", "std"] }
 tracing-subscriber = { workspace = true, features = ["registry", "env-filter", "std"] }
 sp-panic-handler.workspace = true

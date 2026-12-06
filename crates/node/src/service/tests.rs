@@ -4,12 +4,11 @@ use core::task::{Context, Waker};
 use std::sync::{Arc, mpsc};
 
 use futures::FutureExt as _;
-use sc_cli::SubstrateCli as _;
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, PreCommitActions as _};
 use sc_consensus::{
     BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
 };
-use sc_network::config::{NodeKeyConfig, Secret};
+use sc_network::config::{NodeKeyConfig, Secret, SyncMode};
 use shukuzo_store::{Cause, End};
 use shukuzo_test_support::{generated, history, justification};
 use shukuzo_test_utils::wait;
@@ -28,22 +27,19 @@ async fn prepared_import_skips_queued_without_import_existing() {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let path = directory.path().join("chain.json");
     std::fs::write(&path, &document).unwrap();
-    let cli = crate::cli::Cli::try_from_iter([
-        "shukuzo",
-        "--chain",
-        path.to_str().unwrap(),
-        "--base-path",
-        directory.path().to_str().unwrap(),
-        "--no-prometheus",
-        "--sync=full",
-    ])
-    .unwrap();
-    let crate::cli::Subcommand::Run(run) = &cli.command else {
-        panic!("service command");
-    };
-    let config = cli.create_configuration(run, tokio::runtime::Handle::current()).unwrap();
+    let (_, mut config) = crate::tests::configured(
+        &document,
+        &[
+            "--chain",
+            path.to_str().unwrap(),
+            "--base-path",
+            directory.path().to_str().unwrap(),
+            "--no-prometheus",
+        ],
+    );
+    config.network.sync_mode = SyncMode::Full;
     let (store, storage) = open(&directory.path().join("store"));
-    let partial = crate::service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+    let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let (grandpa, _) = sc_consensus_grandpa::block_import(
         Arc::clone(&partial.parts.client),
         crate::service::GRANDPA_JUSTIFICATION_PERIOD,
@@ -720,30 +716,31 @@ fn configured(
     base: &std::path::Path,
 ) -> (sc_service::Configuration, Vec<u8>) {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
-    (configured_over(directory, base, &document, "--sync=full"), document)
+    (configured_over(directory, base, &document, SyncMode::Full), document)
 }
 
 /// The configuration of a node of the chain `document`, written in `directory`, at the base path
-/// `base` with the sync mode argument `sync`.
+/// `base`, syncing in the mode `sync`.
 fn configured_over(
     directory: &std::path::Path,
     base: &std::path::Path,
     document: &[u8],
-    sync: &str,
+    sync: SyncMode,
 ) -> sc_service::Configuration {
     let path = directory.join("chain.json");
     std::fs::write(&path, document).unwrap();
-    let cli = crate::cli::Cli::try_from_iter([
-        "shukuzo",
-        "--chain",
-        path.to_str().unwrap(),
-        "--base-path",
-        base.to_str().unwrap(),
-        "--no-prometheus",
-        sync,
-    ])
-    .unwrap();
-    crate::cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap()
+    let (_, mut config) = crate::tests::configured(
+        document,
+        &[
+            "--chain",
+            path.to_str().unwrap(),
+            "--base-path",
+            base.to_str().unwrap(),
+            "--no-prometheus",
+        ],
+    );
+    config.network.sync_mode = sync;
+    config
 }
 
 /// The store a start under `config` opens or creates, or the text of its refusal.
@@ -838,25 +835,6 @@ async fn refused_store_inputs_leave_no_directory() {
     pools.closing = Arc::clone(&pools.state);
     let Err(refused) = started_over(&config, &document, pools) else { panic!("one pool twice") };
     assert!(!base.exists(), "{refused}");
-}
-
-/// A full-sync start of an existing store that holds no head, on a chain whose first hard fork is
-/// not genesis, is refused before the store opens for writing or anything is synchronized.
-#[tokio::test]
-async fn a_full_sync_refusal_of_a_store_without_a_head_precedes_its_open() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let root = std::fs::canonicalize(directory.path()).unwrap();
-    let base = root.join("base");
-    let genesis = generated::genesis();
-    let first = history::header(1, genesis.hash(), genesis.state_root);
-    let document = generated::document(&[(first.hash(), 1)]);
-    let config = configured_over(&root, &base, &document, "--sync=warp");
-    drop(started(&config, &document).unwrap());
-    let config = configured_over(&root, &base, &document, "--sync=full");
-    let (synced, _observing) = recorded(&root);
-    let Err(refused) = started(&config, &document) else { panic!("a full sync without a head") };
-    assert!(refused.contains("--sync full follows GRANDPA from genesis"), "{refused}");
-    assert!(synced.lock().is_empty(), "{:?}", synced.lock());
 }
 
 /// A start whose keystore path is a file, or holds the earlier generational layout, is refused
@@ -966,7 +944,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
         let directory = shukuzo_test_utils::directory::scratch();
         let root = std::fs::canonicalize(directory.path()).unwrap();
         let base = root.join("base");
-        let config = configured_over(&root, &base, &document, "--sync=full");
+        let config = configured_over(&root, &base, &document, SyncMode::Full);
         let (chain, storage) =
             crate::service::chain(&config, &document, None, core::num::NonZeroU32::new(32))
                 .unwrap();
@@ -981,8 +959,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
             &crate::tests::RANDOMNESS,
         )
         .unwrap();
-        let partial =
-            crate::service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+        let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
         assert!(partial.parts.genesis.top.contains_key(CODE));
 
         let header = history::header(
@@ -1000,7 +977,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
         drop(store);
 
         // Reopen with a fresh executor. Opening prepares the code of the finalized head.
-        let config = configured_over(&root, &base, &document, "--sync=full");
+        let config = configured_over(&root, &base, &document, SyncMode::Full);
         let (chain, storage) =
             crate::service::chain(&config, &document, None, core::num::NonZeroU32::new(32))
                 .unwrap();
@@ -1015,8 +992,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
             &crate::tests::RANDOMNESS,
         )
         .unwrap();
-        let partial =
-            crate::service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+        let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
         let prepared = PreparedCount::default();
         let subscriber = tracing_subscriber::registry()
             .with(tracing_subscriber::EnvFilter::new("wasm-runtime=debug"))

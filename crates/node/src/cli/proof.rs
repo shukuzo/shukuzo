@@ -1,11 +1,10 @@
 use crate::cli;
+use crate::cli::options;
 use crate::cli::output;
 use crate::cli::output::OutputError;
-use clap::ArgGroup;
 use core::{error, fmt};
 use either::Either;
 use parity_scale_codec::Encode as _;
-use sc_cli::{CliConfiguration, SharedParams};
 use shukuzo_core::block::Block;
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::scale::MAX_DECODE_BYTES;
@@ -122,59 +121,121 @@ impl From<StoreError> for ProofError {
     }
 }
 
-#[derive(Debug, clap::Args)]
+/// A state proof written from a stopped store.
+#[derive(Debug)]
 pub struct Prove {
-    #[command(flatten)]
-    shared_params: SharedParams,
-    #[command(flatten)]
-    scope: ScopeArguments,
-    /// The file the proof is written to (required).
-    #[arg(long, value_name = "PATH")]
-    output: PathBuf,
+    pub location: cli::Location,
+    pub scope: Scope,
+    /// The file the proof is written to.
+    pub output: PathBuf,
 }
 
-impl CliConfiguration for Prove {
-    fn shared_params(&self) -> &SharedParams {
-        &self.shared_params
-    }
-}
-
-/// The arguments of a proof's scope, which clap holds to one of the two shapes of [`Scope`].
-#[derive(Debug, clap::Args)]
-#[group(skip)]
-#[command(group(ArgGroup::new("scope").args(["at", "from"]).required(true)))]
-struct ScopeArguments {
-    /// The finalized block whose state a point proof reads; give --at or --from (required).
-    #[arg(long, value_name = "BLOCK", value_parser = crate::cli::block, requires = "keys")]
-    at: Option<BlockId<Block>>,
-    /// A 0x-prefixed storage key; required with --at; repeat for more keys.
-    #[arg(
-        long = "key",
-        value_name = "KEY",
-        value_parser = key,
-        requires = "at",
-        conflicts_with_all = ["from", "to", "entries"]
-    )]
-    keys: Vec<StorageKey>,
-    /// The 0x-prefixed key of the child trie whose keys --key names; requires --at.
-    #[arg(long, value_name = "KEY", value_parser = trie, requires = "at", conflicts_with_all = ["from", "to", "entries"])]
-    trie: Option<ChildInfo>,
-    /// The first block whose changes an interval proof covers; required with --to or --entry.
-    #[arg(long, value_name = "BLOCK", requires_all = ["to", "entries"], conflicts_with_all = ["at", "keys", "trie"])]
-    from: Option<u32>,
-    /// The last block whose changes an interval proof covers (required with --from).
-    #[arg(long, value_name = "BLOCK", requires = "from", conflicts_with_all = ["at", "keys", "trie"])]
-    to: Option<u32>,
-    /// A storage item, child trie or index type whose changes the proof covers; required with --from.
-    #[arg(long = "entry", value_name = "ENTRY", value_parser = crate::cli::entry, requires = "from", conflicts_with_all = ["at", "keys", "trie"])]
-    entries: Vec<Entry>,
-}
-
+/// What a proof covers.
 #[derive(Debug)]
 pub enum Scope {
     Point { at: BlockId<Block>, keys: Vec<StorageKey>, trie: Option<ChildInfo> },
     Interval { from: u32, to: u32, entries: Vec<Entry> },
 }
+
+/// A proof's scope as its options give it, before it is one of the two shapes of [`Scope`].
+#[derive(Debug, Default)]
+pub(crate) struct Arguments {
+    at: Option<BlockId<Block>>,
+    keys: Vec<StorageKey>,
+    trie: Option<ChildInfo>,
+    from: Option<u32>,
+    to: Option<u32>,
+    entries: Vec<Entry>,
+}
+
+impl Arguments {
+    /// Reads the scope option `name`, or returns `false` where it is none.
+    pub(crate) fn read<'arguments>(
+        &mut self,
+        reader: &mut options::Reader<'arguments>,
+        option: &str,
+        name: &str,
+        inline: Option<&'arguments str>,
+    ) -> Result<bool, options::UsageError> {
+        let expected = match name {
+            "at" => BLOCK,
+            "key" | "trie" => KEY,
+            "from" | "to" => NUMBER,
+            "entry" => ENTRY,
+            _ => return Ok(false),
+        };
+        let value = reader.value(option, inline)?;
+        let text = reader.text(option, value)?;
+        match name {
+            "at" => {
+                let Ok(at) = cli::block(text) else {
+                    return Err(reader.invalid(option, value, expected));
+                };
+                reader.once(&mut self.at, option, at)?;
+            }
+            "key" => {
+                let Ok(key) = key(text) else {
+                    return Err(reader.invalid(option, value, expected));
+                };
+                self.keys.push(key);
+            }
+            "trie" => {
+                let Ok(child) = trie(text) else {
+                    return Err(reader.invalid(option, value, expected));
+                };
+                reader.once(&mut self.trie, option, child)?;
+            }
+            "from" | "to" => {
+                let Ok(number) = text.parse() else {
+                    return Err(reader.invalid(option, value, expected));
+                };
+                let slot = if name == "from" { &mut self.from } else { &mut self.to };
+                reader.once(slot, option, number)?;
+            }
+            _ => {
+                let Ok(entry) = cli::entry(text) else {
+                    return Err(reader.invalid(option, value, expected));
+                };
+                self.entries.push(entry);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The scope these options give: `--at` with keys, or `--from`, `--to` and entries.
+    pub(crate) fn scope(self) -> Result<Scope, options::Misuse> {
+        let Self { at, keys, trie, from, to, entries } = self;
+        let point = at.is_some() || !keys.is_empty() || trie.is_some();
+        let interval = from.is_some() || to.is_some() || !entries.is_empty();
+        if point && interval {
+            return Err(options::Misuse::Conflict {
+                first: "--at, --key and --trie",
+                second: "--from, --to and --entry",
+            });
+        }
+        if let Some(at) = at {
+            if keys.is_empty() {
+                return Err(options::Misuse::Requires { option: "--at", required: "--key" });
+            }
+            return Ok(Scope::Point { at, keys, trie });
+        }
+        if point {
+            return Err(options::Misuse::Requires { option: "--key and --trie", required: "--at" });
+        }
+        let (Some(from), Some(to)) = (from, to) else {
+            return Err(options::Misuse::Missing("--at, or --from and --to,"));
+        };
+        if entries.is_empty() {
+            return Err(options::Misuse::Requires { option: "--from", required: "--entry" });
+        }
+        Ok(Scope::Interval { from, to, entries })
+    }
+}
+
+const BLOCK: &str = "a block number or 0x-prefixed 32-byte hash";
+const KEY: &str = "0x-prefixed hex bytes";
+const NUMBER: &str = "a block number";
+const ENTRY: &str = "Pallet.Entry, a 0x-prefixed child key or a complete type path";
 
 pub(crate) fn key(input: &str) -> Result<StorageKey, cli::ArgumentError> {
     cli::bytes(input).map(StorageKey)
@@ -185,28 +246,15 @@ pub(crate) fn trie(input: &str) -> Result<ChildInfo, cli::ArgumentError> {
 }
 
 impl Prove {
-    /// What the proof covers.
-    pub fn scope(&self) -> Scope {
-        let ScopeArguments { at, keys, trie, from, to, entries } = &self.scope;
-        match at {
-            Some(at) => Scope::Point { at: *at, keys: keys.clone(), trie: trie.clone() },
-            None => Scope::Interval {
-                // reason: clap requires --at or --from, and --to with --from.
-                from: from.expect("clap requires --from without --at"),
-                to: to.expect("clap requires --to with --from"),
-                entries: entries.clone(),
-            },
-        }
-    }
-
     /// Reads the proof on Tokio's blocking pool; an interrupted command leaves that read running
     /// until it ends.
     /// Writes the proof only when `verify` verifies it within `budget`, `VERIFY_BYTES` for the
     /// command.
     pub async fn run(&self, store: Arc<Store>, budget: usize) -> Result<(), ProofError> {
-        let proof = match self.scope() {
+        let proof = match &self.scope {
             Scope::Point { at, keys, trie } => {
-                let keys = keys.into_iter().map(|key| key.0).collect();
+                let (at, trie) = (*at, trie.clone());
+                let keys = keys.iter().map(|key| key.0.clone()).collect();
                 let store = Arc::clone(&store);
                 crate::blocking::run(move || -> Result<_, ProofError> {
                     let block = number(&store, &at)?;
@@ -215,7 +263,8 @@ impl Prove {
                 .await??
             }
             Scope::Interval { from, to, entries } => {
-                let entries = entries.into_iter().collect();
+                let (from, to) = (*from, *to);
+                let entries = entries.iter().cloned().collect();
                 let store = Arc::clone(&store);
                 crate::blocking::run(move || produce::interval(&store, from..=to, &entries, None))
                     .await??
@@ -237,18 +286,12 @@ impl Prove {
     }
 }
 
-#[derive(Debug, clap::Args)]
+/// A proof file to verify against its chain.
+#[derive(Debug)]
 pub struct Verify {
-    #[command(flatten)]
-    pub shared_params: SharedParams,
-    /// The proof file shukuzo prove wrote (required).
+    pub chain: cli::Chain,
+    /// The proof file `shukuzo prove` wrote.
     pub proof: PathBuf,
-}
-
-impl CliConfiguration for Verify {
-    fn shared_params(&self) -> &SharedParams {
-        &self.shared_params
-    }
 }
 
 impl Verify {

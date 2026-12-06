@@ -20,18 +20,45 @@ macro_rules! emit {
 /// What the start states before it serves.
 #[derive(Debug)]
 pub enum Opening<'text> {
-    Shukuzo { version: &'text str, chain: &'text str },
-    Genesis { hash: &'text str },
-    NewData { path: &'text str },
-    Data { path: &'text str, bytes: u64, best: u32, finalized: u32 },
-    Resumed { from: u32, to: u32 },
+    Shukuzo {
+        version: &'text str,
+        chain: &'text str,
+    },
+    Genesis {
+        hash: &'text str,
+    },
+    NewData {
+        path: &'text str,
+    },
+    Data {
+        path: &'text str,
+        bytes: u64,
+        best: u32,
+        finalized: u32,
+    },
+    Resumed {
+        from: u32,
+        to: u32,
+    },
     WarpSync,
-    FullSync { best: u32 },
+    FullSync {
+        best: u32,
+    },
+    /// The Substrate node options given whose answer the node decides itself, each named once.
+    Decided {
+        options: &'text str,
+    },
+    /// `archive` was given for a pruning flag; the store keeps what `archive-canonical` keeps.
+    Archive,
 }
 
 impl Opening<'_> {
     /// Sends the event's machine fields through tracing; the private operator field lets the
     /// terminal render the borrowed value without reconstructing it from field names.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per line the start states, each its fields: split, the lines would be two lists"
+    )]
     pub fn emit(&self) {
         match self {
             Self::Shukuzo { version, chain } => emit!(
@@ -92,6 +119,22 @@ impl Opening<'_> {
                 mode = "full",
                 best = *best
             ),
+            Self::Decided { options } => emit!(
+                "shukuzo.operator",
+                self,
+                Level::INFO,
+                "shukuzo::node",
+                "Options",
+                no_effect = *options
+            ),
+            Self::Archive => emit!(
+                "shukuzo.operator",
+                self,
+                Level::INFO,
+                "shukuzo::store",
+                "Pruning",
+                archive = "archive-canonical"
+            ),
         }
     }
 
@@ -115,6 +158,12 @@ impl Opening<'_> {
             Self::FullSync { best } => {
                 format!("full from #{}", grouped(best))
             }
+            Self::Decided { options } => {
+                format!("{} have no effect on Shukuzo and can be removed", printable(options))
+            }
+            Self::Archive => String::from(
+                "archive keeps every finalized block, as archive-canonical does; displaced forks are not kept",
+            ),
         }
     }
 }
@@ -193,9 +242,10 @@ pub enum Serving<'text> {
     FlightSql {
         addresses: &'text str,
     },
-    /// `--flight-external` serves Flight SQL on every interface, without authentication or
-    /// encryption; a proxy in front provides both.
-    FlightSqlExternal {
+    /// The listeners on every interface, `--rpc-external`'s JSON-RPC and Flight SQL and
+    /// `--prometheus-external`'s metrics, each named with its addresses: none authenticates or
+    /// encrypts, so a proxy in front provides both.
+    Public {
         addresses: &'text str,
     },
 }
@@ -230,7 +280,7 @@ impl Serving<'_> {
                 "Flight SQL",
                 addresses = *addresses
             ),
-            Self::FlightSqlExternal { addresses } => {
+            Self::Public { addresses } => {
                 // reason: machine formats write only the public fields, so the fields carry the
                 // warning the terminal writes in words.
                 emit!(
@@ -238,7 +288,7 @@ impl Serving<'_> {
                     self,
                     Level::WARN,
                     "shukuzo::serve",
-                    "Flight SQL",
+                    "Public",
                     addresses = *addresses,
                     authentication = "none",
                     encryption = "none",
@@ -254,7 +304,7 @@ impl Serving<'_> {
                 joined(vec![Some(text(addresses)), Some(short(&printable(peer_id), 10))])
             }
             Self::Rpc { addresses } | Self::FlightSql { addresses } => printable(addresses),
-            Self::FlightSqlExternal { addresses } => {
+            Self::Public { addresses } => {
                 format!(
                     "{}  every interface  no authentication or encryption  a proxy in front \
                  must provide both",
@@ -1389,11 +1439,19 @@ mod tests {
     }
 
     #[test]
-    fn flight_external_names_the_proxy() {
+    fn public_listeners_name_the_proxy() {
         assert_eq!(
-            event::Serving::FlightSqlExternal { addresses: "0.0.0.0:8815,[::]:8815" }.to_string(),
-            "0.0.0.0:8815,[::]:8815  every interface  no authentication or encryption  a proxy in \
-             front must provide both"
+            event::Serving::Public { addresses: "Flight SQL 0.0.0.0:8815,[::]:8815" }.to_string(),
+            "Flight SQL 0.0.0.0:8815,[::]:8815  every interface  no authentication or encryption  \
+             a proxy in front must provide both"
+        );
+    }
+
+    #[test]
+    fn decided_options_are_named_as_removable() {
+        assert_eq!(
+            event::Opening::Decided { options: "--name, --sync" }.to_string(),
+            "--name, --sync have no effect on Shukuzo and can be removed"
         );
     }
 }

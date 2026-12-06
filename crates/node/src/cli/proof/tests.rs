@@ -1,4 +1,4 @@
-use crate::cli::{Cli, Subcommand};
+use crate::cli::Command;
 use crate::tests::chain;
 use std::fs;
 
@@ -7,12 +7,12 @@ fn verify_reports_a_future_proof_version_before_decoding_its_body() {
     let directory = shukuzo_test_utils::directory::scratch();
     let proof = directory.path().join("proof");
     fs::write(&proof, [3, 0, 0, 0, 255]).unwrap();
-    let Subcommand::Verify(command) = Cli::try_from_iter([
-        "shukuzo".as_ref(),
-        "verify".as_ref(),
-        "--chain".as_ref(),
-        "fixture".as_ref(),
-        proof.as_os_str(),
+    let Command::Verify(command) = crate::cli::options::parse(&[
+        "shukuzo".into(),
+        "verify".into(),
+        "--chain".into(),
+        "fixture".into(),
+        proof.into_os_string(),
     ])
     .unwrap()
     .command

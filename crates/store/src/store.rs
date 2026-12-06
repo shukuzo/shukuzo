@@ -5649,6 +5649,11 @@ impl Store {
         close::unclosed(&self.core.db.begin_read()?, self.chain.blocks_per_file())
     }
 
+    /// The length of the head's state database, which a historical execution's seed copies.
+    pub fn state_bytes(&self) -> Result<u64, StoreError> {
+        Ok(fs::metadata(self.core.directory.join(view::FILE)).map_err(StoreError::Inspect)?.len())
+    }
+
     /// Bytes held by the database and its referenced immutable files.
     pub fn bytes(&self) -> Result<u64, StoreError> {
         let published = self.core.published.load_full();

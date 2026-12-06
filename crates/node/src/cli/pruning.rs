@@ -1,7 +1,4 @@
-use crate::cli::StoreParams;
 use core::num::NonZeroU32;
-use core::{error, fmt};
-use sc_cli::DatabasePruningMode;
 use sc_service::{BlocksPruning, PruningMode};
 use shukuzo_store::pruning::{Count, Pruning, Request};
 
@@ -14,70 +11,73 @@ pub enum Existence {
     Existing,
 }
 
-/// The pruning `params` request of a store, by its `existence`.
+/// A stated pruning mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// `archive-canonical`: every finalized block from genesis.
+    ArchiveCanonical,
+    /// The SDK's `archive`, which also keeps displaced forks; the store keeps finalized history
+    /// alone, so it keeps what `archive-canonical` keeps, and the start says so.
+    Archive,
+    /// The last `N` finalized blocks.
+    Last(NonZeroU32),
+}
+
+impl Mode {
+    /// The mode `text` names: `archive-canonical`, `archive` or a positive number of blocks.
+    pub fn named(text: &str) -> Option<Self> {
+        match text {
+            "archive-canonical" => Some(Self::ArchiveCanonical),
+            "archive" => Some(Self::Archive),
+            number => number.parse().ok().map(Self::Last),
+        }
+    }
+
+    /// The count the store keeps.
+    fn count(self) -> Count {
+        match self {
+            Self::ArchiveCanonical | Self::Archive => Count::All,
+            Self::Last(blocks) => Count::Last(blocks),
+        }
+    }
+}
+
+/// `--state-pruning` and `--blocks-pruning` as given.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Retention {
+    pub states: Option<Mode>,
+    pub blocks: Option<Mode>,
+}
+
+impl Retention {
+    /// Whether either flag states the SDK's `archive`.
+    pub fn archive(self) -> bool {
+        self.states == Some(Mode::Archive) || self.blocks == Some(Mode::Archive)
+    }
+}
+
+/// The pruning `retention` requests of a store, by its `existence`.
 ///
 /// The store keeps states and bodies by two counts. `--state-pruning` states the first and
-/// `--blocks-pruning` the second, each as `all`, which keeps it for every finalized block from
-/// genesis, or a positive `N`, keeping it for the last `N` blocks; the compatibility boundary
-/// refuses every other value. Where a flag is not on the command line, an existing store keeps
-/// its own count, and a new store keeps the SDK's own window of states, [`sdk_window`], and
-/// every body, as an SDK node started without the flags does. History reaches genesis whatever
-/// the chain's first hard fork, so keeping all is honoured over every chain.
-pub fn parse(params: &StoreParams, existence: Existence) -> Request {
-    let states = match (params.pruning_params.state_pruning, existence) {
-        (None, Existence::New) => Count::Last(sdk_window()),
+/// `--blocks-pruning` the second, each as `archive-canonical`, which keeps it for every finalized
+/// block from genesis, or a positive `N`, keeping it for the last `N` blocks. Where a flag is
+/// absent, an existing store keeps its own count, and a new store keeps the SDK's own window of
+/// states, [`sdk_window`], and every body, as an SDK node started without the flags does.
+/// History reaches genesis whatever the chain's first hard fork.
+pub fn parse(retention: Retention, existence: Existence) -> Request {
+    Request {
+        states: count(retention.states, existence, Count::Last(sdk_window())),
+        blocks: count(retention.blocks, existence, Count::All),
+    }
+}
+
+/// The count `mode` states, or where it is absent, `new` for a new store and the stored one for
+/// an existing store.
+fn count(mode: Option<Mode>, existence: Existence, new: Count) -> Count {
+    match (mode, existence) {
+        (Some(mode), _) => mode.count(),
+        (None, Existence::New) => new,
         (None, Existence::Existing) => Count::Stored,
-        (Some(mode), _) => count(mode),
-    };
-    // reason: the SDK's parser gives the flag its own default where it is absent, and the
-    // compatibility boundary refuses that spelling on the command line, so only an absent flag
-    // carries it.
-    let blocks = match (params.pruning_params.blocks_pruning, existence) {
-        (DatabasePruningMode::ArchiveCanonical, Existence::New) => Count::All,
-        (DatabasePruningMode::ArchiveCanonical, Existence::Existing) => Count::Stored,
-        (mode @ (DatabasePruningMode::Archive | DatabasePruningMode::Custom(_)), _) => count(mode),
-    };
-    Request { states, blocks }
-}
-
-/// The count a stated mode keeps: its blocks, or every block.
-fn count(mode: DatabasePruningMode) -> Count {
-    match mode {
-        // reason: all keeps finalized history; the catalogue refuses the SDK's old spellings.
-        DatabasePruningMode::Archive | DatabasePruningMode::ArchiveCanonical => Count::All,
-        DatabasePruningMode::Custom(blocks) => Count::Last(
-            NonZeroU32::new(blocks)
-                .expect("the compatibility boundary permits only a positive number of blocks"),
-        ),
-    }
-}
-
-/// A pruning value the SDK does not read, with its parser's message.
-#[derive(Debug)]
-pub(crate) struct PruningModeError(String);
-
-impl fmt::Display for PruningModeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl error::Error for PruningModeError {}
-
-pub(crate) fn mode(value: &str) -> Result<DatabasePruningMode, PruningModeError> {
-    match value {
-        "all" => Ok(DatabasePruningMode::ArchiveCanonical),
-        other => other.parse().map_err(PruningModeError),
-    }
-}
-
-/// A `--blocks-pruning` value. `all` reads as the SDK's `archive`, which keeps every block as
-/// its `archive-canonical` does, so a stated `all` differs from the flag's absence, whose value
-/// is the SDK's default `archive-canonical`.
-pub(crate) fn bodies(value: &str) -> Result<DatabasePruningMode, PruningModeError> {
-    match value {
-        "all" => Ok(DatabasePruningMode::Archive),
-        other => other.parse().map_err(PruningModeError),
     }
 }
 

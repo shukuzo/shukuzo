@@ -28,6 +28,28 @@ pub(crate) fn chain(
     .0
 }
 
+/// The service command of `arguments`, after the program name, over the chain `document`, and
+/// the node's configuration of it on the current Tokio runtime. A test that syncs in full or
+/// runs another JSON-RPC method set sets the configuration's own field, as the node decides both.
+pub(crate) fn configured(
+    document: &[u8],
+    arguments: &[&str],
+) -> (crate::cli::Run, sc_service::Configuration) {
+    let mut line = vec![std::ffi::OsString::from("shukuzo")];
+    line.extend(arguments.iter().map(std::ffi::OsString::from));
+    let crate::cli::Command::Run(run) = crate::cli::options::parse(&line).unwrap().command else {
+        panic!("the service command")
+    };
+    let config = crate::cli::configuration(
+        &run,
+        crate::cli::chain_spec(document).unwrap(),
+        core::num::NonZeroUsize::new(2).unwrap(),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    (run, config)
+}
+
 /// A state and a closing pool of their own for one store, so no other test's work runs on
 /// their threads.
 pub(crate) fn pools() -> shukuzo_store::Pools {

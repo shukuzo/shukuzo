@@ -1,15 +1,16 @@
 //! The binary's configuration and store of an in-process node.
 
-use clap::CommandFactory as _;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::pin::Pin;
 use futures::FutureExt as _;
 use rayon::ThreadPoolBuilder;
-use sc_cli::SubstrateCli as _;
+use sc_network::config::SyncMode;
+use sc_service::config::RpcMethods;
 use sc_service::{Configuration, RpcHandlers, TaskManager};
-use shukuzo_node::cli::{Cli, Subcommand};
 use shukuzo_node::{cli, service};
 use shukuzo_store::Store;
 use sp_storage::Storage;
+use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::runtime::Handle;
@@ -23,15 +24,18 @@ pub(crate) fn run(test: impl Future<Output = ()>) {
         .block_on(shukuzo_test_utils::wait::completed("the node test completes", test));
 }
 
-/// A service command line as the binary parses it.
+/// The parallelism an in-process node's configuration is derived for.
+const PARALLELISM: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+
+/// A service command line as the binary parses it, and the file range length of its store.
 pub(crate) struct Command {
-    pub cli: Cli,
+    pub run: cli::Run,
+    pub blocks_per_file: NonZeroU32,
 }
 
 impl Command {
     pub(crate) fn run(&self) -> &cli::Run {
-        let Subcommand::Run(run) = &self.cli.command else { panic!("service command") };
-        run
+        &self.run
     }
 }
 
@@ -39,13 +43,18 @@ impl Command {
 /// to `path/chain.json`, spawning on the current Tokio runtime: the service command line of these
 /// flags then `args`. Peers bind an ephemeral loopback TCP port, JSON-RPC listens on an ephemeral
 /// local port, and neither Prometheus nor mDNS runs. Its bootnodes are the `--bootnodes` of `args`
-/// alone: sc-cli adds the chain spec's (`network_params.rs:235-236`), and a live chain's would
+/// alone: the node adds the chain spec's, and a live chain's would
 /// connect a test to its public network. Tests on one machine run nodes of the same generated
 /// chain at once, so a node's address reaches only the nodes its test hands it: no mDNS announces
 /// it, its DHT drops the loopback addresses peers report of themselves and so holds only the
 /// bootnodes and reserved peers the test names and the addresses those peers return, and a
 /// dialler verifies the peer id it names.
 /// Warp sync starts with one peer, the most a test's network holds, which no flag states.
+///
+/// The node decides its sync mode and JSON-RPC method set itself, so the binary reads no option
+/// for either; here `--sync=full` or `--sync=warp` sets the in-process node's sync mode and
+/// `--rpc-methods=safe` or `--rpc-methods=unsafe` its method set, which a test states directly.
+/// The store's file range length is `blocks_per_file`, the library's own input.
 pub(crate) fn configuration(
     document: &[u8],
     path: &Path,
@@ -55,30 +64,46 @@ pub(crate) fn configuration(
     std::fs::create_dir_all(path).unwrap();
     let chain = path.join("chain.json");
     std::fs::write(&chain, document).unwrap();
-    let matches = Cli::setup_command(Cli::command())
-        .try_get_matches_from(
-            [
-                "shukuzo",
-                "--blocks-per-file",
-                &blocks_per_file.to_string(),
-                "--chain",
-                chain.to_str().unwrap(),
-                "--base-path",
-                path.to_str().unwrap(),
-                "--listen-addr=/ip4/127.0.0.1/tcp/0",
-                "--rpc-port=0",
-                "--no-prometheus",
-            ]
-            .iter()
-            .chain(args),
-        )
-        .unwrap();
-    let (cli, _) = cli::parse(&matches).unwrap();
-    let mut config = cli::configuration(&cli, Handle::current()).unwrap();
-    let Subcommand::Run(run) = &cli.command else { panic!("service command") };
-    config.network.boot_nodes = run.network_params.bootnodes.clone();
+    let mut line: Vec<OsString> = vec![
+        OsString::from("shukuzo"),
+        OsString::from("--chain"),
+        chain.into_os_string(),
+        OsString::from("--base-path"),
+        path.as_os_str().to_os_string(),
+        OsString::from("--listen-addr=/ip4/127.0.0.1/tcp/0"),
+        OsString::from("--rpc-port=0"),
+        OsString::from("--no-prometheus"),
+    ];
+    let (mut sync, mut methods) = (None, None);
+    for arg in args {
+        match *arg {
+            "--sync=full" => sync = Some(SyncMode::Full),
+            "--sync=warp" => sync = Some(SyncMode::Warp),
+            "--rpc-methods=safe" => methods = Some(RpcMethods::Safe),
+            "--rpc-methods=unsafe" => methods = Some(RpcMethods::Unsafe),
+            other => line.push(OsString::from(other)),
+        }
+    }
+    let cli::Command::Run(run) = cli::options::parse(&line).unwrap().command else {
+        panic!("service command")
+    };
+    let mut config = cli::configuration(
+        &run,
+        cli::chain_spec(document).unwrap(),
+        PARALLELISM,
+        Handle::current(),
+    )
+    .unwrap();
+    config.network.boot_nodes = run.bootnodes.clone();
     config.network.min_peers_to_start_warp_sync = Some(1);
-    (config, Command { cli })
+    if let Some(sync) = sync {
+        config.network.sync_mode = sync;
+    }
+    if let Some(methods) = methods {
+        config.rpc.methods = methods;
+    }
+    let blocks_per_file = NonZeroU32::new(blocks_per_file).unwrap();
+    (config, Command { run, blocks_per_file })
 }
 
 /// The store of the node `config` configures over `document`, opened as the service opens it with
@@ -89,22 +114,21 @@ pub(crate) fn store(
     command: &Command,
     document: &[u8],
     threads: usize,
-) -> Result<(Arc<Store>, Storage), Box<sc_cli::Error>> {
+) -> Result<(Arc<Store>, Storage), Box<dyn core::error::Error + Send + Sync>> {
     let (chain, genesis) = service::chain(
         config,
         document,
         Some(&shukuzo_test_support::runtime::executor_cache()),
-        command.run().store_params.blocks_per_file,
-    )
-    .map_err(application)?;
+        Some(command.blocks_per_file),
+    )?;
     let path = service::store_directory(&config.data_path);
-    let admission = Store::admit_to_create(&path, service::CACHE_BYTES).map_err(application)?;
+    let admission = Store::admit_to_create(&path, service::CACHE_BYTES)?;
     let existence = if admission.exists() {
         cli::pruning::Existence::Existing
     } else {
         cli::pruning::Existence::New
     };
-    let pruning = cli::pruning::parse(&command.run().store_params, existence);
+    let pruning = cli::pruning::parse(command.run().pruning, existence);
     let (store, _) = service::open_admitted(
         config,
         admission,
@@ -112,12 +136,8 @@ pub(crate) fn store(
         pruning,
         service::resources(
             shukuzo_store::Pools {
-                state: Arc::new(
-                    ThreadPoolBuilder::new().num_threads(threads).build().map_err(application)?,
-                ),
-                closing: Arc::new(
-                    ThreadPoolBuilder::new().num_threads(threads).build().map_err(application)?,
-                ),
+                state: Arc::new(ThreadPoolBuilder::new().num_threads(threads).build()?),
+                closing: Arc::new(ThreadPoolBuilder::new().num_threads(threads).build()?),
                 sync: shukuzo_store::sync::testing::observed,
             },
             shukuzo_store::SeedableRandomState::fixed(),
@@ -125,11 +145,6 @@ pub(crate) fn store(
         &crate::RANDOMNESS,
     )?;
     Ok((store, genesis))
-}
-
-/// `error` as sc-cli carries an application's.
-fn application(error: impl core::error::Error + Send + Sync + 'static) -> Box<sc_cli::Error> {
-    Box::new(sc_cli::Error::Application(Box::new(error)))
 }
 
 /// The file range length is a store input, so chain inputs differing only in it share the SDK chain
@@ -142,7 +157,7 @@ fn blocks_per_file_keeps_sdk_chain_identity() {
         shukuzo_store::chain::Request::new(
             &document,
             &crate::support::executor(),
-            Some(core::num::NonZeroU32::new(length).unwrap()),
+            Some(NonZeroU32::new(length).unwrap()),
         )
         .unwrap()
         .0

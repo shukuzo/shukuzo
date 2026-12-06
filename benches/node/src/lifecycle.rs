@@ -195,7 +195,6 @@ pub(crate) fn run() {
                         &opened.prepared.config,
                         Arc::clone(&opened.store),
                         opened.storage.clone(),
-                        None,
                     )
                     .unwrap()
                 };
@@ -350,7 +349,7 @@ fn start(
     let Opened { prepared, store, storage } = open(prepared, document, pools);
     let Prepared { runtime, config, mut signals, directory } = prepared;
     let _entered = runtime.enter();
-    let partial = service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+    let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let service::Started { task_manager: tasks, network, rpc, shutdown } =
         service::start(listeners, config, partial, None).map_err(|failure| failure.error).unwrap();
     assert_ne!(rpc.listen_addresses(), []);

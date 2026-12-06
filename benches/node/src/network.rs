@@ -1,7 +1,5 @@
-use clap::CommandFactory as _;
 use core::num::NonZeroU32;
 use parity_scale_codec::Encode;
-use sc_cli::SubstrateCli as _;
 use sc_client_api::backend::{
     Backend as _, BlockImportOperation as _, LocalBackend, NewBlockState,
 };
@@ -10,7 +8,6 @@ use sc_network::request_responses::IncomingRequest;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_executor::Executor;
-use shukuzo_node::cli::Cli;
 use shukuzo_node::{cli, service};
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
@@ -503,18 +500,27 @@ pub(crate) fn configuration(
 ) -> sc_service::Configuration {
     let path = directory.join("chain.json");
     std::fs::write(&path, document).unwrap();
-    let matches = Cli::setup_command(Cli::command())
-        .try_get_matches_from([
-            "shukuzo",
-            "--sync=full",
-            "--chain",
-            path.to_str().unwrap(),
-            "--base-path",
-            directory.to_str().unwrap(),
-            "--listen-addr=/ip4/127.0.0.1/tcp/0",
-            "--rpc-port=0",
-            "--no-prometheus",
-        ])
-        .unwrap();
-    cli::configuration(&cli::parse(&matches).unwrap().0, runtime.handle().clone()).unwrap()
+    let line = [
+        "shukuzo",
+        "--chain",
+        path.to_str().unwrap(),
+        "--base-path",
+        directory.to_str().unwrap(),
+        "--listen-addr=/ip4/127.0.0.1/tcp/0",
+        "--rpc-port=0",
+        "--no-prometheus",
+    ]
+    .map(std::ffi::OsString::from);
+    let cli::Command::Run(run) = cli::options::parse(&line).unwrap().command else {
+        panic!("the service command")
+    };
+    let mut config = cli::configuration(
+        &run,
+        cli::chain_spec(document).unwrap(),
+        core::num::NonZeroUsize::new(4).unwrap(),
+        runtime.handle().clone(),
+    )
+    .unwrap();
+    config.network.sync_mode = sc_network::config::SyncMode::Full;
+    config
 }

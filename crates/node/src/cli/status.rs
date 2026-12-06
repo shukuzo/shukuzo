@@ -2,15 +2,13 @@
 
 use crate::informant::rpc::{REPLY_BYTES, Response};
 use bytes::Bytes;
-use clap::Args;
-use clap::builder::TypedValueParser;
 use core::{error, fmt};
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use jsonrpsee::core::ClientError;
 use jsonrpsee::types::{Id, ResponsePayload};
-use sc_cli::{CliConfiguration, SharedParams};
+use std::ffi::OsStr;
 
 /// The running node's status was not read.
 #[derive(Debug)]
@@ -33,56 +31,30 @@ impl error::Error for StatusError {
     }
 }
 
-#[derive(Debug, Args)]
-#[command(mut_args(hide_local_sources))]
+/// One request for the running node's status.
+#[derive(Debug)]
 pub struct Status {
-    #[command(flatten)]
-    shared_params: SharedParams,
     /// The running node's HTTP JSON-RPC URI.
-    #[arg(long, value_name = "URI", default_value = "http://127.0.0.1:9944", value_parser = Uri)]
-    uri: url::Url,
-    #[arg(id = "prometheus_uri", long = "prometheus-uri", hide = true)]
-    _prometheus_uri: Option<String>,
+    pub uri: url::Url,
 }
 
-fn hide_local_sources(arg: clap::Arg) -> clap::Arg {
-    if matches!(arg.get_id().as_str(), "chain" | "base_path") { arg.hide(true) } else { arg }
+/// The local node's JSON-RPC URI, at its default port.
+pub fn default_uri() -> url::Url {
+    url::Url::parse("http://127.0.0.1:9944").expect("the default JSON-RPC URI parses")
 }
 
-impl CliConfiguration for Status {
-    fn shared_params(&self) -> &SharedParams {
-        &self.shared_params
+/// `uri` as `status --connect` reads it: HTTP, without user information.
+pub(crate) fn uri(uri: url::Url) -> Result<url::Url, crate::cli::options::Misuse> {
+    if uri.scheme() != "http" || !uri.username().is_empty() || uri.password().is_some() {
+        // A refusal never repeats a password it was given.
+        let shown = [&uri[..url::Position::BeforeUsername], &uri[url::Position::BeforeHost..]];
+        return Err(crate::cli::options::Misuse::invalid(
+            "--connect",
+            OsStr::new(&shown.concat()),
+            "an HTTP JSON-RPC URI without user information",
+        ));
     }
-}
-
-#[derive(Clone)]
-struct Uri;
-
-impl TypedValueParser for Uri {
-    type Value = url::Url;
-
-    fn parse_ref(
-        &self,
-        _: &clap::Command,
-        _: Option<&clap::Arg>,
-        value: &std::ffi::OsStr,
-    ) -> Result<url::Url, clap::Error> {
-        let Some(text) = value.to_str() else {
-            return Err(refused(String::from("status --uri requires a UTF-8 HTTP URI")));
-        };
-        let uri =
-            url::Url::parse(text).map_err(|error| refused(format!("status --uri: {error}")))?;
-        if uri.scheme() != "http" || !uri.username().is_empty() || uri.password().is_some() {
-            return Err(refused(String::from(
-                "status --uri requires an HTTP JSON-RPC URI without user information",
-            )));
-        }
-        Ok(uri)
-    }
-}
-
-fn refused(cause: String) -> clap::Error {
-    clap::Error::raw(clap::error::ErrorKind::ValueValidation, cause)
+    Ok(uri)
 }
 
 impl Status {

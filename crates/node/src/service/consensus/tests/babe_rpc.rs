@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use jsonrpsee::RpcModule;
 use parity_scale_codec::Encode as _;
-use sc_cli::SubstrateCli as _;
 use sc_client_api::HeaderBackend as _;
 use sc_consensus::{BlockImport as _, Verifier as _};
 use serde_json::{Value, json};
@@ -120,25 +119,20 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let path = directory.path().join("chain.json");
     std::fs::write(&path, &document).unwrap();
-    let cli = crate::cli::Cli::try_from_iter([
-        "shukuzo",
-        "--chain",
-        path.to_str().unwrap(),
-        "--base-path",
-        directory.path().to_str().unwrap(),
-        "--no-prometheus",
-        "--sync=warp",
-    ])
-    .unwrap();
-    let crate::cli::Subcommand::Run(run) = &cli.command else {
-        panic!("service command");
-    };
-    let config = cli.create_configuration(run, tokio::runtime::Handle::current()).unwrap();
+    let (_, config) = crate::tests::configured(
+        &document,
+        &[
+            "--chain",
+            path.to_str().unwrap(),
+            "--base-path",
+            directory.path().to_str().unwrap(),
+            "--no-prometheus",
+            "--sync=warp",
+        ],
+    );
     assert!(config.no_genesis());
     let open = || {
-        let (chain, storage) =
-            crate::service::chain(&config, &document, None, run.store_params.blocks_per_file)
-                .unwrap();
+        let (chain, storage) = crate::service::chain(&config, &document, None, None).unwrap();
         std::fs::create_dir_all(
             std::path::Path::new(&crate::service::store_directory(&config.data_path))
                 .parent()
@@ -159,8 +153,7 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
             &crate::tests::RANDOMNESS,
         )
         .unwrap();
-        let partial =
-            crate::service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+        let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
         (store, partial)
     };
     let (store, partial) = open();

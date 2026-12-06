@@ -7,9 +7,7 @@ use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::sync::{Arc, mpsc};
 
-use clap::CommandFactory as _;
 use futures::{SinkExt as _, StreamExt as _};
-use sc_cli::SubstrateCli as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_network::service::traits::RequestResponseConfig as _;
 use sc_network_sync::{SyncEvent, SyncingService};
@@ -526,18 +524,16 @@ fn configured_store(
     let chain_spec = shukuzo_test_utils::directory::scratch();
     let path = chain_spec.path().join("chain.json");
     std::fs::write(&path, document).unwrap();
-    let matches = crate::cli::Cli::setup_command(crate::cli::Cli::command())
-        .try_get_matches_from([
-            "shukuzo",
+    let (_, config) = crate::tests::configured(
+        document,
+        &[
             "--chain",
             path.to_str().unwrap(),
             "--base-path",
             directory.to_str().unwrap(),
             "--no-prometheus",
-        ])
-        .unwrap();
-    let (cli, _) = crate::cli::parse(&matches).unwrap();
-    let config = crate::cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap();
+        ],
+    );
     let (chain, storage) =
         crate::service::chain(&config, document, None, NonZeroU32::new(32)).unwrap();
     let store = shukuzo_store::Store::open(
@@ -855,19 +851,17 @@ async fn executes_window(window: u32, target_number: u32, rise: u32) -> Vec<u32>
     let chain_spec = shukuzo_test_utils::directory::scratch();
     let path = chain_spec.path().join("chain.json");
     std::fs::write(&path, &document).unwrap();
-    let matches = crate::cli::Cli::setup_command(crate::cli::Cli::command())
-        .try_get_matches_from([
-            "shukuzo",
+    let (_, configured) = crate::tests::configured(
+        &document,
+        &[
             "--chain",
             path.to_str().unwrap(),
             "--base-path",
             directory.path().to_str().unwrap(),
             "--no-prometheus",
-        ])
-        .unwrap();
-    let (cli, _) = crate::cli::parse(&matches).unwrap();
-    let service =
-        Arc::new(crate::cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap());
+        ],
+    );
+    let service = Arc::new(configured);
     let (chain, storage) =
         crate::service::chain(&service, &document, None, NonZeroU32::new(32)).unwrap();
     let store = shukuzo_store::Store::open(

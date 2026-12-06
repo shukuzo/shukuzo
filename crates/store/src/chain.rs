@@ -179,6 +179,9 @@ struct Declaration {
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     timestamp: Option<(H256, TypeDefPrimitive)>,
     index_aliases: Vec<BTreeSet<Path<PortableForm>>>,
+    /// The file range length a new store takes, absent for `DEFAULT_BLOCKS_PER_FILE`.
+    #[serde(default)]
+    blocks_per_file: Option<NonZeroU32>,
 }
 
 /// An authority set change the chain input declares rather than its runtime signals:
@@ -449,10 +452,12 @@ impl Request {
         executor: &Executor<HostFunctions>,
         blocks_per_file: Option<NonZeroU32>,
     ) -> Result<(Self, Storage), StoreError> {
+        let spec: Document<'_> = serde_json::from_slice(document)?;
+        let blocks_per_file = blocks_per_file
+            .or_else(|| spec.shukuzo.as_ref().and_then(|declared| declared.blocks_per_file));
         if let Some(requested) = blocks_per_file {
             validate_blocks_per_file(requested)?;
         }
-        let spec: Document<'_> = serde_json::from_slice(document)?;
         let ss58_format = declared_ss58_format(&spec)?;
         let checkpoint = spec
             .grandpa_warp_sync_checkpoint

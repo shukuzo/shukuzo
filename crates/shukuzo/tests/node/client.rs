@@ -128,7 +128,7 @@ pub(crate) fn execution_client(
 pub(crate) fn start(path: &Path, document: &[u8]) -> (Arc<Store>, Service) {
     let (config, command) = node::configuration(document, path, &["--sync=full"], 32);
     let (store, genesis) = node::store(&config, &command, document, 1).unwrap();
-    let service = service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
+    let service = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     (store, service)
 }
 
@@ -154,7 +154,7 @@ impl GeneratedHistory {
         node::configuration(
             &self.document,
             path,
-            &["--sync=full", "--state-pruning=all"],
+            &["--sync=full", "--state-pruning=archive-canonical"],
             self.chain.requested_blocks_per_file().unwrap().get(),
         )
         .0
@@ -460,8 +460,7 @@ async fn check_cell(
                 consensus: _,
                 voter: _,
             },
-    } = service::new_partial(&config, Arc::clone(&store), history.genesis_storage.clone(), None)
-        .unwrap();
+    } = service::new_partial(&config, Arc::clone(&store), history.genesis_storage.clone()).unwrap();
     if !recorded {
         // Unjoined imported rows are no longer execution parents. The joined-range regression
         // exercises native parents after execution joins.
@@ -741,7 +740,7 @@ fn hidden_execution_parent_is_executable() {
         )
         .unwrap();
         let mut service =
-            service::new_partial(&config, Arc::clone(&store), storage.clone(), None).unwrap();
+            service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
         let mut wrong_genesis = storage.clone();
         let _ = wrong_genesis.top.insert(b"unbound".to_vec(), b"value".to_vec());
         assert!(matches!(
@@ -920,7 +919,7 @@ async fn prepared_genesis_refuses_other_storage() {
     let (config, command) = node::configuration(&document, directory.path(), &["--sync=full"], 32);
     let (store, mut genesis) = node::store(&config, &command, &document, 1).unwrap();
     let _ = genesis.top.insert(CODE.to_vec(), b"another genesis".to_vec());
-    let error = service::new_partial(&config, Arc::clone(&store), genesis, None)
+    let error = service::new_partial(&config, Arc::clone(&store), genesis)
         .err()
         .expect("different genesis storage is refused");
     assert!(
@@ -1147,7 +1146,7 @@ fn upgraded(path: &Path) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H25
                 consensus: _,
                 voter: _,
             },
-    } = service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
+    } = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     let blocks = image.headers.each_ref().map(Header::hash);
     assert_eq!(client.info().genesis_hash, blocks[0]);
     assert_eq!(store.head(), Some((1, blocks[1])));
@@ -1456,7 +1455,7 @@ async fn calls_pin_their_block() {
                 consensus: _,
                 voter: _,
             },
-    } = service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
+    } = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     let import = |header: &Header| {
         let mut operation = store.begin_operation().unwrap();
         store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
@@ -1632,7 +1631,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             &crate::RANDOMNESS,
         )
         .unwrap();
-        let partial = service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
+        let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
         assert_eq!(partial.parts.client.info().genesis_hash, store.chain().genesis().hash());
         assert_eq!(partial.parts.client.info().finalized_number, 0);
         let (mut tasks, network, rpc, _) = node::Running::start(config, partial);
@@ -2063,17 +2062,15 @@ fn execution_clients_share_runtimes() {
             &[spec::fork(0, (genesis.hash(), 0))],
         ))
         .unwrap();
-        let (config, command) = node::configuration(
-            &document,
-            directory.path(),
-            &["--sync=full", "--history-executions=4"],
-            32,
-        );
+        // reason: the in-process node's configuration is derived for four threads, so four
+        // execution slots.
+        let (config, command) =
+            node::configuration(&document, directory.path(), &["--sync=full"], 32);
         assert_eq!(config.executor.runtime_cache_size, 2);
         assert_eq!(config.executor.max_runtime_instances, 68);
         let (store, storage) = node::store(&config, &command, &document, 1).unwrap();
         let mut service =
-            service::new_partial(&config, Arc::clone(&store), storage.clone(), None).unwrap();
+            service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
         let mut headers = vec![genesis];
         for code in &codes[1..] {
             let parent = headers.last().unwrap();
@@ -2303,7 +2300,7 @@ fn closing_compiles_no_executed_runtime() {
                     );
                     let (store, storage) = node::store(&config, &command, &document, 1).unwrap();
                     let service =
-                        service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+                        service::new_partial(&config, Arc::clone(&store), storage).unwrap();
                     // reason: the block ending a file range waits until the genesis snapshot has closed.
                     store.close_all().unwrap();
                     let mut parent = genesis;

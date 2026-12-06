@@ -1,9 +1,8 @@
 pub(crate) mod sdk;
 
-use crate::pool::{Limits, PoolError, TRANSACTION_BYTES, Transaction};
+use crate::pool::{Limits, TRANSACTION_BYTES, Transaction};
 use core::time::Duration;
 use parity_scale_codec::Encode as _;
-use sc_cli::{TransactionPoolParams, TransactionPoolType};
 use sc_transaction_pool_api::error::Error;
 use shukuzo_core::memory::Budget;
 use sp_runtime::OpaqueExtrinsic;
@@ -53,36 +52,13 @@ fn hash_workspace_refusal_allocates_no_buffer_sized_by_the_extrinsic() {
     }
 }
 
-/// A command line of the pool's flags alone.
-#[derive(clap::Parser)]
-struct Line {
-    #[clap(flatten)]
-    pool: TransactionPoolParams,
-}
-
+/// The pool keeps the SDK's default limits as `TransactionPoolOptions::new_with_params` derives
+/// them from its default `--pool-limit` and `--pool-kbytes`: the future queue a tenth of the
+/// ready one, and the SDK's 30-minute ban.
 #[test]
-fn limits_are_what_the_sdk_derives_from_the_pool_flags() {
-    let stated = |pool_limit, pool_kbytes, tx_ban_seconds| TransactionPoolParams {
-        pool_limit,
-        pool_kbytes,
-        tx_ban_seconds,
-        pool_type: TransactionPoolType::ForkAware,
-    };
-    let limits = Limits::new(Some(&stated(105, 3, Some(7)))).unwrap();
-    assert_eq!((limits.ready.count, limits.ready.total_bytes), (105, 3072));
-    assert_eq!((limits.future.count, limits.future.total_bytes), (10, 307));
-    assert_eq!(limits.ban_time, Duration::from_secs(7));
-
-    let parsed = <Line as clap::Parser>::try_parse_from(["pool"]).unwrap();
-    let defaults = Limits::new(None).unwrap();
-    let absent = Limits::new(Some(&parsed.pool)).unwrap();
-    for limits in [&defaults, &absent] {
-        assert_eq!((limits.ready.count, limits.ready.total_bytes), (8192, 20 << 20));
-        assert_eq!((limits.future.count, limits.future.total_bytes), (819, 2 << 20));
-        assert_eq!(limits.ban_time, Duration::from_secs(30 * 60));
-    }
-    assert!(matches!(
-        Limits::new(Some(&stated(1, usize::MAX, None))),
-        Err(PoolError::LimitOverflow)
-    ));
+fn limits_are_what_the_sdk_derives_from_its_defaults() {
+    let limits = Limits::sdk();
+    assert_eq!((limits.ready.count, limits.ready.total_bytes), (8192, 20 << 20));
+    assert_eq!((limits.future.count, limits.future.total_bytes), (819, 2 << 20));
+    assert_eq!(limits.ban_time, Duration::from_secs(30 * 60));
 }

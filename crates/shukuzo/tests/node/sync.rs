@@ -104,7 +104,7 @@ pub(crate) fn run<const N: usize>(
 pub(crate) fn open(path: &Path, document: &[u8], args: &[&str]) -> (Configuration, Service) {
     let (config, command) = node::configuration(document, path, args, 32);
     let (store, genesis) = node::store(&config, &command, document, 1).unwrap();
-    let service = service::new_partial(&config, store, genesis, None).unwrap();
+    let service = service::new_partial(&config, store, genesis).unwrap();
     (config, service)
 }
 
@@ -733,7 +733,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                         node::configuration(&input, directory.path(), &["--sync=full"], 32);
                     config.wasm_runtime_overrides = Some(directory.path().to_owned());
                     let (store, initial_state) = node::store(&config, &command, &input, 1).unwrap();
-                    let mut service = service::new_partial(&config, store, initial_state, None).unwrap();
+                    let mut service = service::new_partial(&config, store, initial_state).unwrap();
                     let store = service.parts.backend.clone();
                     let result = core::panic::AssertUnwindSafe(async {
                         assert_eq!(service.parts.client.info().genesis_hash, genesis.hash());
@@ -1415,25 +1415,19 @@ where
     (network, sync, notifications, protocol_name, ended, Box::new((system_rpc, transactions)))
 }
 
-/// The service refuses a sync mode it cannot follow before it creates its store: `--sync full` over
-/// a chain whose first hard fork is not genesis while the store holds no state from it, naming the
-/// hard fork, because SDK GRANDPA cannot follow finality from genesis there. A chain finalized from
-/// genesis starts in full sync, and an archive warp-syncs.
+/// A new store opens over a chain whose first hard fork is genesis or a later block, under warp
+/// sync, which the node takes over a store without finalized state, and under full sync, which it
+/// takes once the store holds finalized state; an archive warp-syncs.
 #[test]
-fn sync_mode_follows_first_hard_fork() {
+fn a_new_store_opens_over_any_first_hard_fork() {
     run(async |[root]| {
         let third = aura(&aura(&aura(&genesis(), 1, Vec::new()), 2, Vec::new()), 3, Vec::new());
-        let hard_fork = format!(
-            "--sync full follows GRANDPA from genesis, but the chain's first hard fork is block 3 {:?} and the store holds no state from it; start with --sync warp",
-            third.hash()
-        );
         let later = (third.hash(), 3);
         let first = (genesis().hash(), 0);
-        for (index, (fork, args, refused)) in [
-            (later, &["--sync=full"][..], Some(hard_fork.as_str())),
-            (later, &["--sync=warp"][..], None),
-            (first, &["--sync=full"][..], None),
-            (first, &["--sync=warp", "--state-pruning=all"][..], None),
+        for (index, (fork, args)) in [
+            (later, &["--sync=warp"][..]),
+            (first, &["--sync=full"][..]),
+            (first, &["--sync=warp", "--state-pruning=archive-canonical"][..]),
         ]
         .into_iter()
         .enumerate()
@@ -1441,76 +1435,35 @@ fn sync_mode_follows_first_hard_fork() {
             let directory = root.path().join(index.to_string());
             let input = document(&[fork]);
             let (config, command) = node::configuration(&input, &directory, args, 32);
-            match (node::store(&config, &command, &input, 1), refused) {
-                (Err(error), Some(refusal)) => {
-                    // reason: the refusal reaches the operator as itself, with no error-type prefix.
-                    assert_eq!(shukuzo_core::error::report(&error), refusal);
-                    assert!(
-                        !service::store_directory(&config.data_path).try_exists().unwrap(),
-                        "{args:?} over the hard fork at {fork:?} created its store"
-                    );
-                }
-                (Ok((store, genesis)), None) => {
-                    let service = service::new_partial(&config, store, genesis, None).unwrap();
-                    let (tasks, network, rpc, _) = Running::start(config, service);
-                    // reason: the JSON-RPC handlers hold the transaction pool, whose background task
-                    // serves it until its last handle drops.
-                    drop((network, rpc));
-                    tasks.stop().await;
-                }
-                (opened, _) => {
-                    panic!("{args:?} over the hard fork at {fork:?}: {:?}", opened.err())
-                }
-            }
+            let (store, genesis) = node::store(&config, &command, &input, 1)
+                .unwrap_or_else(|error| panic!("{args:?} over the hard fork at {fork:?}: {error}"));
+            let service = service::new_partial(&config, store, genesis).unwrap();
+            let (tasks, network, rpc, _) = Running::start(config, service);
+            // reason: the JSON-RPC handlers hold the transaction pool, whose background task
+            // serves it until its last handle drops.
+            drop((network, rpc));
+            tasks.stop().await;
         }
     });
 }
 
-/// Subtensor's Finney chain spec as it ships starts at genesis with set 0, so `--sync full` opens
-/// over it, and the client over its store at Finney's genesis hash and header, as an unmodified
-/// `node-subtensor` full-syncs Finney; the same spec with Shukuzo's extension declaring no hard
-/// fork, whose first is then the trusted checkpoint, is still refused before its store is
-/// created, naming block 8,867,448.
+/// Subtensor's Finney chain spec as it ships starts at genesis with set 0, so its store opens with
+/// the client at Finney's genesis hash and header, as Subtensor's unmodified node syncs Finney.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finney_full_sync_follows_its_genesis_first_hard_fork() {
+async fn finney_store_opens_at_its_genesis() {
     let shipped = shukuzo_test_utils::vectors::protected("chain/finney/source.json");
-    let declared = shukuzo_test_support::spec::finney(&[]);
-    let checkpoint =
-        shukuzo_test_support::spec::checkpoint(&serde_json::from_slice(&shipped).unwrap());
-    for (input, refused) in [
-        (shipped.clone(), None),
-        (
-            declared,
-            Some(format!(
-                "--sync full follows GRANDPA from genesis, but the chain's first hard fork is block 8867448 {:?} and the store holds no state from it; start with --sync warp",
-                checkpoint.hash()
-            )),
-        ),
-    ] {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (config, command) = node::configuration(&input, directory.path(), &["--sync=full"], 32);
-        match (node::store(&config, &command, &input, 1), refused) {
-            (Ok((store, genesis)), None) => {
-                let expected: serde_json::Value = serde_json::from_slice(
-                    &shukuzo_test_utils::vectors::protected("chain/finney/expected.json"),
-                )
-                .unwrap();
-                let hash: H256 = serde_json::from_value(expected["genesis_hash"].clone()).unwrap();
-                assert_eq!(store.chain().first_hard_fork(), (hash, 0));
-                let client = service::new_partial(&config, Arc::clone(&store), genesis, None)
-                    .unwrap()
-                    .parts
-                    .client;
-                assert_eq!(client.info().genesis_hash, hash);
-                assert_eq!(client.header(hash).unwrap().as_ref(), Some(store.chain().genesis()));
-            }
-            (Err(error), Some(refusal)) => {
-                assert_eq!(shukuzo_core::error::report(&error), refusal);
-                assert!(!service::store_directory(&config.data_path).try_exists().unwrap());
-            }
-            (opened, refused) => panic!("{refused:?}: {:?}", opened.err()),
-        }
-    }
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (config, command) = node::configuration(&shipped, directory.path(), &["--sync=full"], 32);
+    let (store, genesis) = node::store(&config, &command, &shipped, 1).unwrap();
+    let expected: serde_json::Value = serde_json::from_slice(
+        &shukuzo_test_utils::vectors::protected("chain/finney/expected.json"),
+    )
+    .unwrap();
+    let hash: H256 = serde_json::from_value(expected["genesis_hash"].clone()).unwrap();
+    assert_eq!(store.chain().first_hard_fork(), (hash, 0));
+    let client = service::new_partial(&config, Arc::clone(&store), genesis).unwrap().parts.client;
+    assert_eq!(client.info().genesis_hash, hash);
+    assert_eq!(client.header(hash).unwrap().as_ref(), Some(store.chain().genesis()));
 }
 
 /// The node's GRANDPA voter, a non-authority at Subtensor's justification period of 512 blocks,
@@ -1543,7 +1496,7 @@ fn voter_finalization_commits() {
                     serving: _,
                     consensus: _,
                 },
-        } = service::new_partial(&config, store, storage, None).unwrap();
+        } = service::new_partial(&config, store, storage).unwrap();
         let _ = keystore
             .keystore()
             .ed25519_generate_new(
@@ -1699,11 +1652,8 @@ fn directory_reopens_once_the_store_is_released() {
         let refused = node::store(&config, &command, &input, 1).map(drop).unwrap_err();
         assert!(
             matches!(
-                &*refused,
-                sc_cli::Error::Application(cause) if matches!(
-                    cause.downcast_ref::<shukuzo_store::StoreError>(),
-                    Some(shukuzo_store::StoreError::StoreBusy)
-                )
+                refused.downcast_ref::<shukuzo_store::StoreError>(),
+                Some(shukuzo_store::StoreError::StoreBusy)
             ),
             "{refused:#}"
         );
@@ -1792,9 +1742,6 @@ fn node_warp_syncs_from_node() {
 
 #[tokio::test]
 async fn node_configuration_preserves_chain_bootnodes_and_explicit_peers() {
-    use clap::CommandFactory as _;
-    use sc_cli::SubstrateCli as _;
-
     let input = shukuzo_test_support::spec::finney(&[]);
     let document: serde_json::Value = serde_json::from_slice(&input).unwrap();
     let bootnodes: Vec<MultiaddrWithPeerId> = document["bootNodes"]
@@ -1819,7 +1766,6 @@ async fn node_configuration_preserves_chain_bootnodes_and_explicit_peers() {
             chain.to_str().unwrap().to_owned(),
             "--base-path".to_owned(),
             directory.path().to_str().unwrap().to_owned(),
-            "--sync=warp".to_owned(),
             "--no-prometheus".to_owned(),
         ];
         let mut expected = bootnodes.clone();
@@ -1827,10 +1773,17 @@ async fn node_configuration_preserves_chain_bootnodes_and_explicit_peers() {
             arguments.push(format!("--bootnodes={peer}"));
             expected.push(peer.clone());
         }
-        let matches =
-            cli::Cli::setup_command(cli::Cli::command()).try_get_matches_from(arguments).unwrap();
-        let (parsed, _) = cli::parse(&matches).unwrap();
-        let config = cli::configuration(&parsed, tokio::runtime::Handle::current()).unwrap();
+        let arguments: Vec<std::ffi::OsString> = arguments.into_iter().map(Into::into).collect();
+        let cli::Command::Run(run) = cli::options::parse(&arguments).unwrap().command else {
+            panic!("the service command")
+        };
+        let config = cli::configuration(
+            &run,
+            cli::chain_spec(&input).unwrap(),
+            core::num::NonZeroUsize::new(2).unwrap(),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
         assert_eq!(config.network.boot_nodes, expected, "explicit={explicit}");
     }
 }
@@ -1901,7 +1854,7 @@ fn reserved_node_serves_blocks() {
         );
         let (node_store, genesis) = node::store(&node_config, &command, &input, 1).unwrap();
         let node_service =
-            service::new_partial(&node_config, Arc::clone(&node_store), genesis, None).unwrap();
+            service::new_partial(&node_config, Arc::clone(&node_store), genesis).unwrap();
         let node_client = Arc::clone(&node_service.parts.client);
         let (mut warping, ..) = Running::start(node_config, node_service);
         until(
@@ -1977,7 +1930,7 @@ async fn imported(
     blocks: &[(Header, Option<Vec<u8>>)],
 ) -> (Configuration, Service) {
     let (config, mut service) =
-        open(path, &document(forks), &["--sync=full", "--state-pruning=all"]);
+        open(path, &document(forks), &["--sync=full", "--state-pruning=archive-canonical"]);
     for blocks in blocks.chunks(service::GRANDPA_JUSTIFICATION_PERIOD as usize) {
         for (result, hash) in queue::import(
             &mut service.task_manager,
@@ -2060,7 +2013,7 @@ fn warping_through(
     Box<dyn sc_consensus::import_queue::ImportQueueService<Block>>,
     Running,
 ) {
-    let args = [&["--sync=warp", "--state-pruning=all"][..], peering].concat();
+    let args = [&["--sync=warp", "--state-pruning=archive-canonical"][..], peering].concat();
     let (config, service) = open(path, &document(forks), &args);
     let (store, client) = (Arc::clone(&service.parts.backend), Arc::clone(&service.parts.client));
     let imports = service.parts.import_queue.service();
@@ -2344,7 +2297,7 @@ pub(crate) fn sdk_node<Net: NetworkBackend<Block, H256>>(
     role: Role,
     gossips: bool,
 ) -> SdkNode {
-    let (mut config, _) = node::configuration(input, directory, args, 32);
+    let (mut config, command) = node::configuration(input, directory, args, 32);
     // reason: the stock node builds its genesis storage through the SDK's spec, which Shukuzo's
     // raw spec refuses to do.
     config.chain_spec = Box::new(
@@ -2353,6 +2306,18 @@ pub(crate) fn sdk_node<Net: NetworkBackend<Block, H256>>(
     );
     config.role = role;
     config.database = DatabaseSource::ParityDb { path: directory.join("db") };
+    // reason: the SDK's node keeps the pruning its flags state, as the store keeps it.
+    let retention = command.run().pruning;
+    config.state_pruning = retention.states.map(|mode| match mode {
+        cli::pruning::Mode::Last(blocks) => sc_client_db::PruningMode::blocks_pruning(blocks.get()),
+        cli::pruning::Mode::ArchiveCanonical | cli::pruning::Mode::Archive => {
+            sc_client_db::PruningMode::ArchiveCanonical
+        }
+    });
+    config.blocks_pruning = match retention.blocks {
+        Some(cli::pruning::Mode::Last(blocks)) => sc_client_db::BlocksPruning::Some(blocks.get()),
+        _ => sc_client_db::BlocksPruning::KeepFinalized,
+    };
     let (client, backend, keystore, tasks) = sc_service::new_full_parts::<
         Block,
         service::RuntimeApi,
@@ -2492,7 +2457,7 @@ fn metered(input: &[u8], directory: &Path) -> (Configuration, Service, Storage, 
         registry: metrics.clone(),
     });
     let (store, storage) = node::store(&config, &command, input, 1).unwrap();
-    let service = service::new_partial(&config, store, storage.clone(), None).unwrap();
+    let service = service::new_partial(&config, store, storage.clone()).unwrap();
     (config, service, storage, metrics)
 }
 
@@ -2588,7 +2553,7 @@ fn sdk_node_warp_syncs_from_an_imported_archive() {
         );
         shukuzo_node::import::run(Arc::clone(&store), source, storage.clone()).await.unwrap();
         assert_eq!(store.head(), Some((3, target.hash())));
-        let service = service::new_partial(&config, store, storage, None).unwrap();
+        let service = service::new_partial(&config, store, storage).unwrap();
         let service::Started { task_manager: mut tasks, network, rpc: _, shutdown: _ } =
             service::start(crate::rpc::rpc_listeners(&config), config, service, None)
                 .map_err(|failure| failure.error)
@@ -2898,7 +2863,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
     let (config, command) =
         node::configuration(&input, target_directory.path(), &["--sync=full", &boot], 32);
     let (chain, storage) =
-        service::chain(&config, &input, None, command.run().store_params.blocks_per_file).unwrap();
+        service::chain(&config, &input, None, Some(command.blocks_per_file)).unwrap();
     let closing = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     let state = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     std::fs::create_dir_all(
@@ -2923,7 +2888,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
         &crate::RANDOMNESS,
     )
     .unwrap();
-    let partial = service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+    let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let client = Arc::clone(&partial.parts.client);
     let mut imports = partial.parts.import_queue.service();
     let (mut tasks, network, rpc, _) = Running::start(config, partial);
@@ -3115,7 +3080,7 @@ impl Following {
         });
         let (store, storage) = node::store(&config, &command, input, 1).unwrap();
         let closed = store.closed();
-        let service = service::new_partial(&config, store, storage, None).unwrap();
+        let service = service::new_partial(&config, store, storage).unwrap();
         let client = Arc::clone(&service.parts.client);
         let store = Arc::clone(&service.parts.backend);
         assert_eq!(client.info().finalized_hash, finalized);
@@ -3560,7 +3525,11 @@ fn backfill_fills_blocks_below_warp_target() {
         let (config, service) = open(
             node_directory.path(),
             &document(&[(genesis().hash(), 0)]),
-            &["--sync=warp", "--state-pruning=all", &format!("--bootnodes={}", peer.address())],
+            &[
+                "--sync=warp",
+                "--state-pruning=archive-canonical",
+                &format!("--bootnodes={}", peer.address()),
+            ],
         );
         let (store, node) = (Arc::clone(&service.parts.backend), Arc::clone(&service.parts.client));
         let serving = Arc::clone(&service.parts.serving);
@@ -3808,7 +3777,7 @@ fn warp_target_builds_babe() {
         let (config, service) = open(
             directory.path(),
             &document(&[(genesis().hash(), 0)]),
-            &["--sync=warp", "--state-pruning=all", &peer],
+            &["--sync=warp", "--state-pruning=archive-canonical", &peer],
         );
         let mut publication = service.parts.consensus.state();
         assert!(matches!(publication.borrow().as_ref(), service::ConsensusMode::Aura));
@@ -3998,7 +3967,7 @@ fn binary_keeps_commits_at_stop_signals() {
                     "--sync",
                     "full",
                     "--state-pruning",
-                    "all",
+                    "archive-canonical",
                     "--no-prometheus",
                     "--reserved-nodes",
                     &reserved,
@@ -4106,8 +4075,7 @@ fn warp_state_import_updates_block_announce_handshake() {
         let (config, command) =
             node::configuration(&input, directory.path(), &["--sync=warp"], BLOCKS_PER_FILE);
         let (store, storage) = node::store(&config, &command, &input, 1).unwrap();
-        let service =
-            service::new_partial(&config, Arc::clone(&store), storage.clone(), None).unwrap();
+        let service = service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
         let client = Arc::clone(&service.parts.client);
         let mut importing = service.parts.import_queue.service();
         let key = sp_consensus_grandpa::AuthorityPair::from_seed(&SEED);
@@ -4512,8 +4480,7 @@ async fn every_operation_is_measured() {
     });
     let (store, storage) = node::store(&config, &command, &input, 1).unwrap();
     let code = storage.top.get(CODE).cloned();
-    let mut service =
-        service::new_partial(&config, Arc::clone(&store), storage.clone(), None).unwrap();
+    let mut service = service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
     warp_through_queue(&mut service, storage, &[(target.clone(), 0)]).await;
     let _ = shukuzo_store::testing::record_ancestry(
         &store,
@@ -4691,15 +4658,13 @@ async fn service_open_preserves_the_typed_store_cause() {
         Ok(_) => panic!("a regular file cannot hold the store"),
         Err(error) => error,
     };
-    let sc_cli::Error::Application(cause) = &error else {
-        panic!("native application cause: {error}")
+    let service::OpenError::Store(stored) = &error else {
+        panic!("the store's own refusal: {error}")
     };
-    let stored =
-        cause.downcast_ref::<shukuzo_store::StoreError>().expect("the Store error remains typed");
     assert_eq!(stored.kind(), shukuzo_store::ErrorKind::Backend);
-    assert!(matches!(stored, shukuzo_store::StoreError::Create(_)), "{stored:?}");
+    assert!(matches!(**stored, shukuzo_store::StoreError::Create(_)), "{stored:?}");
     assert_eq!(error.to_string(), stored.to_string());
-    assert_eq!(shukuzo_core::error::report(&error), shukuzo_core::error::report(stored));
+    assert_eq!(shukuzo_core::error::report(&error), shukuzo_core::error::report(&**stored));
     assert_eq!(std::fs::read(path).unwrap(), b"a file cannot be a store directory");
 }
 
@@ -4792,46 +4757,6 @@ async fn overload_preserves_import_and_flight() {
 }
 
 #[tokio::test]
-async fn full_sync_refuses_an_existing_store_without_finalized_state() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let third = aura(&aura(&aura(&genesis(), 1, Vec::new()), 2, Vec::new()), 3, Vec::new());
-    let input = document(&[(third.hash(), 3)]);
-    let (config, command) = node::configuration(&input, directory.path(), &["--sync=warp"], 32);
-    let path = service::store_directory(&config.data_path);
-    let (store, _) = node::store(&config, &command, &input, 1).unwrap();
-    assert!(path.is_dir());
-    assert_eq!(store.head(), None);
-    let before = (store.head(), store.validated().unwrap(), store.executed_ranges().unwrap());
-    let closed = store.closed();
-    drop(store);
-    shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
-
-    let (config, _) = node::configuration(&input, directory.path(), &["--sync=full"], 32);
-    let (chain, _) = service::chain(&config, &input, None, core::num::NonZeroU32::new(32)).unwrap();
-    let Err(error) = service::open(
-        &config,
-        chain,
-        shukuzo_store::pruning::Request::default(),
-        service::resources(crate::support::pools(), shukuzo_store::SeedableRandomState::fixed()),
-        &crate::RANDOMNESS,
-    ) else {
-        panic!("full sync opened a checkpoint store without finalized state");
-    };
-    assert_eq!(
-        shukuzo_core::error::report(&error),
-        format!(
-            "--sync full follows GRANDPA from genesis, but the chain's first hard fork is block 3 {:?} and the store holds no state from it; start with --sync warp",
-            third.hash(),
-        ),
-    );
-    let store = crate::setup::store(&path, &input, 32);
-    assert_eq!(
-        (store.head(), store.validated().unwrap(), store.executed_ranges().unwrap(),),
-        before,
-    );
-}
-
-#[tokio::test]
 async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justifications() {
     use sc_network_common::sync::message::BlockAttributes;
     use sc_network_sync::block_request::FromBlock;
@@ -4840,7 +4765,7 @@ async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justif
     let input = document(&[(genesis().hash(), 0)]);
     let (config, command) = node::configuration(&input, directory.path(), &["--sync=warp"], 32);
     let (store, storage) = node::store(&config, &command, &input, 1).unwrap();
-    let service = service::new_partial(&config, Arc::clone(&store), storage.clone(), None).unwrap();
+    let service = service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
     let ours = Arc::clone(&service.parts.client);
     let sdk_backend = Arc::new(sc_client_db::Backend::<Block>::new_test(256, 0));
     let executor = crate::support::executor();

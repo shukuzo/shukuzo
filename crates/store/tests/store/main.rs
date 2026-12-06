@@ -92,13 +92,37 @@ fn blocks_per_file_is_recorded_and_refused_before_recovery() {
         assert_eq!(
             error.to_string(),
             format!(
-                "store keeps files of {stored} blocks; omit --blocks-per-file or give --blocks-per-file {stored}"
+                "store keeps files of {stored} blocks; declare blocksPerFile {stored} in the chain spec's shukuzo section, or omit it"
             )
         );
         assert_eq!(fs::read(&pending).unwrap(), b"keep");
         let store = open_chain(&path, configured(stored)).unwrap();
         assert_eq!(store.chain().blocks_per_file(), stored);
     }
+}
+
+/// A chain that declares its file range creates its store with it; the same chain without the
+/// declaration opens that store at its recorded range; a range off the segment length is refused.
+#[test]
+fn a_declared_file_range_is_the_new_stores() {
+    let root = shukuzo_test_utils::directory::scratch();
+    let path = root.path().join("store");
+    let declared = |blocks: Option<u32>| {
+        let mut input = input();
+        if let Some(blocks) = blocks {
+            input["shukuzo"]["blocksPerFile"] = json!(blocks);
+        }
+        Request::new(&serde_json::to_vec(&input).unwrap(), &executor(), None)
+    };
+    let store = open_chain(&path, declared(Some(64)).unwrap().0).unwrap();
+    assert_eq!(store.chain().blocks_per_file(), 64);
+    drop(store);
+    let store = open_chain(&path, declared(None).unwrap().0).unwrap();
+    assert_eq!(store.chain().blocks_per_file(), 64);
+    drop(store);
+    let error = open_chain(&path, declared(Some(32)).unwrap().0).err().unwrap();
+    assert!(matches!(error, StoreError::BlocksPerFileMismatch { stored: 64 }), "{error:?}");
+    assert!(matches!(declared(Some(33)).err(), Some(StoreError::InvalidBlocksPerFile)));
 }
 
 #[test]

@@ -24,7 +24,6 @@ use jsonrpsee::types::{ErrorCode, ErrorObjectOwned};
 use jsonrpsee::{RpcModule, rpc_params};
 use parity_scale_codec::Encode;
 use redb::{ReadableDatabase as _, ReadableTableMetadata as _, TableHandle as _};
-use sc_cli::{CliConfiguration as _, SubstrateCli as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, Finalizer as _, HeaderBackend as _};
 use sc_rpc::SubscriptionTaskExecutor;
@@ -34,7 +33,7 @@ use sc_service::config::PrometheusConfig;
 use sc_service::{ChainSpec, RpcHandlers, TaskManager};
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
-use shukuzo_node::cli::Cli;
+use shukuzo_node::cli;
 use shukuzo_node::service;
 use shukuzo_store::Store;
 use shukuzo_test_support::{generated, history, runtime};
@@ -115,7 +114,7 @@ fn configured_store(
     genesis: sp_storage::Storage,
     permits: usize,
 ) -> Node {
-    let mut partial = service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
+    let mut partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     partial.parts.serving = Arc::new(tokio::sync::Semaphore::new(permits));
     let consensus = partial.parts.consensus.clone();
     let (client, pool) =
@@ -141,7 +140,7 @@ async fn metrics_use_published_status_without_a_periodic_sampler() {
             registry: registry.clone(),
         });
         let (store, genesis) = node::store(&config, &command, &document, 1).unwrap();
-        let partial = service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
+        let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
         let consensus = partial.parts.consensus.clone();
         if !enabled {
             config.prometheus_config = None;
@@ -319,8 +318,8 @@ impl Node {
             Arc::clone(&self.pool),
             keystore,
             sc_utils::mpsc::tracing_unbounded("mpsc_system_rpc", 1).0,
-            Cli::impl_name(),
-            Cli::impl_version(),
+            String::from(cli::NAME),
+            String::from(cli::version()),
             self.chain_spec.as_ref(),
             &pruning.0,
             pruning.1,
@@ -417,16 +416,25 @@ impl Node {
     }
 }
 
-/// The SDK's state and block pruning the node configures from `flags`.
+/// The SDK's state and block pruning by which the node selects its JSON-RPC set over a new store
+/// started with `flags`.
 fn pruning(flags: &[&str]) -> (Option<sc_service::PruningMode>, sc_service::BlocksPruning) {
-    let cli = Cli::try_from_iter(
-        ["shukuzo", "--chain=chain.json"].into_iter().chain(flags.iter().copied()),
-    )
-    .unwrap();
-    let shukuzo_node::cli::Subcommand::Run(run) = &cli.command else {
+    use shukuzo_store::pruning::Count;
+    let line = ["shukuzo"].iter().chain(flags).map(std::ffi::OsString::from).collect::<Vec<_>>();
+    let cli::Command::Run(run) = cli::options::parse(&line).unwrap().command else {
         panic!("service command");
     };
-    (run.state_pruning().unwrap(), run.blocks_pruning().unwrap())
+    let request = cli::pruning::parse(run.pruning, cli::pruning::Existence::New);
+    let kept = |count| match count {
+        Count::All => None,
+        Count::Last(blocks) => Some(blocks),
+        Count::Stored => panic!("a new store states its pruning"),
+    };
+    let (states, blocks) = cli::pruning::sdk(&shukuzo_store::pruning::Pruning {
+        states: kept(request.states),
+        blocks: kept(request.blocks),
+    });
+    (Some(states), blocks)
 }
 
 /// A block's writes, by trie.
@@ -703,22 +711,19 @@ async fn status_metrics_preserve_sdk_descriptors_and_global_registrations() {
         .unwrap()
     };
     let sdk_registry = registry();
+    // reason: the binary names a node by its peer ID as it starts; an in-process node is
+    // unnamed.
     let sdk = sc_service::MetricsService::with_prometheus(
         None,
         &sdk_registry,
         sc_service::config::Role::Full,
-        "status",
-        &Cli::impl_version(),
+        "",
+        cli::version(),
     )
     .unwrap();
     let native_registry = registry();
     let directory = shukuzo_test_utils::directory::scratch();
-    let node = start(
-        directory.path(),
-        genesis(),
-        &["--sync=full", "--name=status"],
-        Some(native_registry.clone()),
-    );
+    let node = start(directory.path(), genesis(), &["--sync=full"], Some(native_registry.clone()));
     let _observation = node.call("shukuzo_status", json!([])).await;
     let mut sampling =
         Box::pin(sdk.run(Arc::clone(&node.client), Arc::clone(&node.pool), Sync, Sync));
@@ -798,7 +803,7 @@ async fn status_metrics_preserve_sdk_descriptors_and_global_registrations() {
 /// The node serves exactly the set an SDK node mounts through `gen_rpc_module` under the same
 /// sc-cli pruning flags, from which the store's pruning is parsed too, with `rpc_methods`,
 /// `substrate-frame-rpc-system`, `shukuzo_status`, the Ethereum manifest's served methods and
-/// offchain storage added: `archive_v1` under `--state-pruning all` over
+/// offchain storage added: `archive_v1` under `--state-pruning archive-canonical` over
 /// a genesis first hard fork, as on an SDK archive node; not without pruning flags, over a genesis
 /// first hard fork or a later one, nor under `--state-pruning N`, as an SDK node without archive
 /// state pruning leaves it out. Both payment queries and the Subtensor queries
@@ -823,7 +828,7 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
         .collect::<Vec<_>>();
     let later = (H256::repeat_byte(1), 3);
     for (first, flags, archive) in [
-        (genesis(), &["--sync=full", "--state-pruning=all"][..], true),
+        (genesis(), &["--sync=full", "--state-pruning=archive-canonical"][..], true),
         (genesis(), &["--sync=full"][..], false),
         (later, &["--sync=warp"][..], false),
         (genesis(), &["--sync=full", "--state-pruning=16"][..], false),
@@ -968,7 +973,7 @@ async fn documented_rpc_read_proof_checks_a_trusted_root() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_store_started_without_pruning_flags_serves_archive_v1() {
     let directory = shukuzo_test_utils::directory::scratch();
-    for flags in [&["--sync=full", "--state-pruning=all"][..], &["--sync=full"][..]] {
+    for flags in [&["--sync=full", "--state-pruning=archive-canonical"][..], &["--sync=full"][..]] {
         let node = start(directory.path(), genesis(), flags, None);
         assert_eq!(node.store.pruning().states, None, "{flags:?}");
         let served = node.call("rpc_methods", json!([])).await["result"]["methods"]
@@ -980,24 +985,6 @@ async fn archive_store_started_without_pruning_flags_serves_archive_v1() {
         assert!(served.contains("archive_v1_call"), "{flags:?}");
         node.shutdown().await;
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rpc_endpoint_with_retry_serves_an_announced_free_port() {
-    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = occupied.local_addr().unwrap();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let document = document(genesis());
-    let (mut config, command) =
-        node::configuration(&document, directory.path(), &["--sync=full"], 32);
-    let mut endpoint = config.rpc.addr.take().unwrap().remove(0);
-    endpoint.listen_addr = address;
-    endpoint.retry_random_port = true;
-    config.rpc.addr = Some(vec![endpoint]);
-    let node = configured(config, command, &document);
-    assert_ne!(node.address().port(), address.port());
-    assert_eq!(node.call("system_health", json!([])).await["result"]["peers"], 0);
-    node.shutdown().await;
 }
 
 /// `state_queryStorage` answers every call byte for byte as the SDK's own implementation answers it
@@ -1105,7 +1092,7 @@ async fn query_storage_answers_as_the_sdk() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn block_bodies_match_the_sdk() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let flags = ["--sync=full", "--state-pruning=all"];
+    let flags = ["--sync=full", "--state-pruning=archive-canonical"];
     let node = start(directory.path(), genesis(), &flags, None);
     assert!(shukuzo_store::testing::archive_history_complete(&node.store).unwrap());
     let sdk = node.sdk(&flags, DenyUnsafe::No);
@@ -1316,7 +1303,12 @@ async fn storage_diff_is_the_sdk_states_difference() {
     use shukuzo_sql::ParamValues;
     use shukuzo_sql::session::{Head, Session};
     let directory = shukuzo_test_utils::directory::scratch();
-    let node = start(directory.path(), genesis(), &["--sync=full", "--state-pruning=all"], None);
+    let node = start(
+        directory.path(),
+        genesis(),
+        &["--sync=full", "--state-pruning=archive-canonical"],
+        None,
+    );
     let (first_child, second_child) = (ChildInfo::new_default(b"c"), ChildInfo::new_default(b"d"));
     let mut state = genesis_state();
     let both = |main: Changes, child: Changes| [main, child].concat();
@@ -1620,26 +1612,31 @@ async fn session(
     .await
 }
 
-/// The served limits are Subtensor's where the flags are absent and the command line's where it
-/// states them: a node accepts 1,000 WebSocket sessions, failing at the 101st under sc-cli's
-/// defaults, and `--rpc-max-connections 5` refuses the sixth. The endpoints carry the limits,
-/// which the server reads in place of the configuration's.
+/// The server holds the connection limit its configuration states: a node accepts 1,000 WebSocket
+/// sessions under the node's own limit of 10,000, and refuses the sixth under a limit of 5.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rpc_limits_apply() {
-    for (flags, limit) in
-        [(&["--sync=full"][..], 1_000), (&["--sync=full", "--rpc-max-connections", "5"][..], 5)]
-    {
+    for limit in [1_000, 5] {
         let directory = shukuzo_test_utils::directory::scratch();
-        let node = start(directory.path(), genesis(), flags, None);
+        let document = document(genesis());
+        let (mut config, command) =
+            node::configuration(&document, directory.path(), &["--sync=full"], 32);
+        if limit == 5 {
+            config.rpc.max_connections = 5;
+            for endpoint in config.rpc.addr.iter_mut().flatten() {
+                endpoint.max_connections = 5;
+            }
+        }
+        let node = configured(config, command, &document);
         let mut held = Vec::new();
         for number in 1..=limit {
             match session(&node).await {
                 Ok(session) => held.push(session),
-                Err(error) => panic!("{flags:?}: session {number}: {error}"),
+                Err(error) => panic!("limit {limit}: session {number}: {error}"),
             }
         }
         if limit == 5 {
-            assert!(session(&node).await.is_err(), "{flags:?}: session 6 accepted");
+            assert!(session(&node).await.is_err(), "limit {limit}: session 6 accepted");
         }
         drop(held);
         node.shutdown().await;
@@ -1965,7 +1962,7 @@ async fn collect_diff_events(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn storage_diff_answers_as_the_sdk() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let flags = ["--sync=full", "--state-pruning=all"];
+    let flags = ["--sync=full", "--state-pruning=archive-canonical"];
     let registry = Registry::new();
     let node = start(directory.path(), genesis(), &flags, Some(registry.clone()));
     let sdk = node.sdk(&flags, DenyUnsafe::No);
@@ -2590,7 +2587,7 @@ async fn storage_diff_workers_end_with_their_subscriptions() {
     let node = start(
         directory.path(),
         genesis(),
-        &["--sync=full", "--state-pruning=all"],
+        &["--sync=full", "--state-pruning=archive-canonical"],
         Some(registry.clone()),
     );
     let mut state = genesis_state();
@@ -2758,7 +2755,7 @@ fn install_warp_target(path: &Path, flags: &[&str], head: &Header) -> Arc<Store>
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn genesis_block_is_served_below_the_warp_body_window() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let flags = ["--sync=full", "--state-pruning=all", "--blocks-pruning=1"];
+    let flags = ["--sync=full", "--state-pruning=archive-canonical", "--blocks-pruning=1"];
     let genesis_header = generated::genesis();
     let parent = history::child(&genesis_header, genesis_header.state_root);
     let target = history::child(&parent, parent.state_root);
@@ -2777,8 +2774,12 @@ async fn genesis_block_is_served_below_the_warp_body_window() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_methods_stay_mounted_with_a_history_gap() {
     let source_directory = shukuzo_test_utils::directory::scratch();
-    let source =
-        start(source_directory.path(), genesis(), &["--sync=full", "--state-pruning=all"], None);
+    let source = start(
+        source_directory.path(),
+        genesis(),
+        &["--sync=full", "--state-pruning=archive-canonical"],
+        None,
+    );
     let mut state = genesis_state();
     let mut head = generated::genesis();
     for _ in 0..3 {
@@ -2787,7 +2788,7 @@ async fn archive_methods_stay_mounted_with_a_history_gap() {
     source.shutdown().await;
 
     let directory = shukuzo_test_utils::directory::scratch();
-    let flags = ["--sync=full", "--state-pruning=all"];
+    let flags = ["--sync=full", "--state-pruning=archive-canonical"];
     let store = install_warp_target(directory.path(), &flags, &head);
     assert_eq!(store.lowest_block().unwrap().unwrap().number, 3);
     assert_eq!(store.window().start, 0);
@@ -2836,7 +2837,7 @@ async fn archive_methods(node: &Node) -> BTreeSet<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_methods_answer_after_history_completes_without_restart() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let flags = ["--sync=warp", "--state-pruning=all"];
+    let flags = ["--sync=warp", "--state-pruning=archive-canonical"];
     let node = start(directory.path(), genesis(), &flags, None);
     assert!(!shukuzo_store::testing::archive_history_complete(&node.store).unwrap());
     let address = node.address();
@@ -2900,7 +2901,7 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
     use sp_runtime::OpaqueExtrinsic;
 
     let directory = shukuzo_test_utils::directory::scratch();
-    let flags = ["--sync=full", "--state-pruning=all"];
+    let flags = ["--sync=full", "--state-pruning=archive-canonical"];
     let document = document(genesis());
     let (config, command) = node::configuration(&document, directory.path(), &flags, 32);
     let path = service::store_directory(&config.data_path).join("store.redb");

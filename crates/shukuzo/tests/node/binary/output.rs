@@ -9,7 +9,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::error::ArrowError;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-use shukuzo_node::cli::{self, Cli, output};
+use shukuzo_node::cli::{self, output};
 use shukuzo_sql::export;
 use shukuzo_test_utils::wait;
 use std::fs;
@@ -85,7 +85,7 @@ fn node_starts_and_stops() {
             "first" => node_with(
                 &chain,
                 Some(&base),
-                &["--prometheus-port", "0", "--log", "prometheus=info", "--sync=full"],
+                &["--prometheus-port", "0", "--log", "prometheus=info"],
                 32,
             ),
             _ => node(&chain, &base),
@@ -135,7 +135,8 @@ fn node_starts_and_stops() {
             // reason: after restart, listeners can announce before this call compiles the runtime.
             wait::START,
         );
-        let bytes = hex::decode(result.as_str().unwrap().strip_prefix("0x").unwrap()).unwrap();
+        let encoded = result.as_str().unwrap_or_else(|| panic!("{result}"));
+        let bytes = hex::decode(encoded.strip_prefix("0x").unwrap()).unwrap();
         let version: sp_version::RuntimeVersion =
             parity_scale_codec::DecodeAll::decode_all(&mut &bytes[..]).unwrap();
         assert_eq!(version.spec_version, 447);
@@ -163,25 +164,17 @@ fn node_starts_and_stops() {
             serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
             serde_json::json!([{"spec": 447}])
         );
+        // reason: the guide's first line asks the node at the default Flight SQL address; this
+        // node listens on an ephemeral port.
         let example = document
             .split("\n## Connect\n")
             .nth(1)
             .unwrap()
             .lines()
-            .find(|line| line.starts_with("shukuzo query "))
+            .find(|line| line.starts_with("shukuzo query \""))
             .unwrap();
-        let (arguments, sql) = example.split_once('"').unwrap();
-        let sql = sql.strip_suffix('"').unwrap();
-        let mut arguments: Vec<_> = arguments
-            .split_whitespace()
-            .skip(1)
-            .map(|argument| match argument {
-                "http://127.0.0.1:8815" => flight.as_str(),
-                argument => argument,
-            })
-            .collect();
-        arguments.extend(["--format", "json", sql]);
-        let output = run(&arguments);
+        let sql = example.strip_prefix("shukuzo query \"").unwrap().strip_suffix('"').unwrap();
+        let output = run(&["query", "--connect", flight.as_str(), "--format", "json", sql]);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
             serde_json::json!([{"blocks": 1}])
@@ -282,7 +275,7 @@ fn status(rpc: &str, prometheus: &str) {
     const EXPOSITION_BYTES: usize = 1 << 20;
     let status = || {
         let output = collected(
-            &mut command(&["status", "--uri", &format!("http://{rpc}")]),
+            &mut command(&["status", "--connect", &format!("http://{rpc}")]),
             None,
             wait::START,
         );
@@ -420,18 +413,18 @@ fn status(rpc: &str, prometheus: &str) {
         &["--prometheus-uri", "http://127.0.0.1:9615/metrics"][..],
     ] {
         let output = collected(
-            command(&["status", "--uri", &format!("http://{rpc}")]).args(former),
+            command(&["status", "--connect", &format!("http://{rpc}")]).args(former),
             None,
             wait::START,
         );
         assert_eq!(output.status.code(), Some(2));
         let error = String::from_utf8(output.stderr).unwrap();
-        assert!(error.contains("status --uri"), "{error}");
-        assert_eq!(error.lines().count(), 1, "{error}");
+        let first = format!("error: unexpected argument '{}' found", former[0]);
+        assert_eq!(error.lines().next(), Some(first.as_str()), "{error}");
     }
     let absent = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let uri = format!("http://{absent}");
-    let output = collected(&mut command(&["status", "--uri", &uri]), None, wait::START);
+    let output = collected(&mut command(&["status", "--connect", &uri]), None, wait::START);
     assert_eq!(output.status.code(), Some(1));
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains(&uri), "{error}");
@@ -512,28 +505,20 @@ async fn prometheus_wait_bounds_the_whole_response() {
 /// lines.
 #[test]
 fn stop_during_start_is_named() {
-    use clap::CommandFactory as _;
-    use sc_cli::SubstrateCli as _;
-
     const BANNER: Duration = Duration::from_secs(60);
     const STOP: Duration = Duration::from_secs(20);
     const _: () = assert!(STOP.as_secs() < BANNER.as_secs());
     let (_directory, chain, base) = chain();
-    let extra = ["--no-prometheus", "--sync=full"];
-    let matches = Cli::setup_command(Cli::command())
-        .try_get_matches_from(
-            ["shukuzo", "--chain", chain.to_str().unwrap()].into_iter().chain(extra),
-        )
-        .unwrap();
-    let warnings = cli::compat::resolve(&matches).unwrap();
+    let extra = ["--no-prometheus", "--rpc-max-connections", "5", "--name", "node", "--name", "x"];
     let (running, lines) = node_with(&chain, Some(&base), &extra, 32);
     let deadline = wait::Deadline::new(BANNER);
-    let mut seen = Vec::new();
-    for expected in warnings {
-        let warning = crate::binary::line(&lines, &deadline, "compatibility notice", &seen);
-        assert_eq!(warning, expected);
-        seen.push(warning);
-    }
+    // reason: the logger writes the first byte: no-effect options are its first event, once.
+    let decided = crate::binary::line(&lines, &deadline, "the no-effect options", &[]);
+    assert!(
+        decided.ends_with(" INFO  Options no_effect=\"--rpc-max-connections, --name\""),
+        "{decided}"
+    );
+    let seen = vec![decided];
     let banner = crate::binary::line(&lines, &deadline, "banner", &seen);
     assert!(banner.contains(" INFO  Shukuzo version="), "{banner}");
     signal(&running, &["-INT"]);
@@ -549,37 +534,11 @@ fn stop_during_start_is_named() {
     );
 }
 
-/// Compatibility refusals name a remedy on one line before anything is created.
-#[test]
-fn refused_sdk_flags_name_the_remedy_before_writing() {
-    let (_directory, chain, base) = chain();
-    for (flag, why) in [
-        ("--enable-log-reloading", "set --log or RUST_LOG at start"),
-        ("--detailed-log-output", "omit --detailed-log-output"),
-        ("--ipfs-server", "use node-subtensor to serve IPFS requests"),
-        ("--dev", "use node-subtensor --dev, or --chain SPEC to follow one"),
-    ] {
-        let output = collected(
-            command(&["--blocks-per-file=32", "--chain", chain.to_str().unwrap(), "--base-path"])
-                .arg(&base)
-                .arg(flag),
-            None,
-            wait::START,
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "{stderr}");
-        assert!(stderr.starts_with(&format!("error: {flag}: refused; ")), "{stderr}");
-        assert!(stderr.contains(why), "{stderr}");
-        assert_eq!(stderr.lines().count(), 1, "{stderr}");
-        assert!(!base.exists());
-    }
-}
-
 #[test]
 fn operator_field_filters_keep_server_and_store_announcements() {
     let (_directory, chain, base) = chain();
     for new in [true, false] {
-        let mut process = command(&["--blocks-per-file=32"]);
+        let mut process = command(&[]);
         let _ = process.env_remove("RUST_LOG");
         let (running, lines) = crate::binary::started(
             process,
@@ -954,29 +913,27 @@ async fn empty_exports_and_persistence_refusals_keep_their_contract() {
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
 }
 
-/// `--flight-external` warns once, beside the Flight SQL announcement, that Flight SQL serves
-/// every interface without authentication or encryption; without it no warning is written.
+/// `--rpc-external` warns once, after the listeners are announced, that JSON-RPC and Flight SQL
+/// serve every interface without authentication or encryption; without it no warning is written.
 #[test]
-fn flight_external_warns_once() {
+fn public_listeners_warn_once() {
     const STOP: Duration = Duration::from_secs(20);
     let (_directory, chain, base) = chain();
-    for (extra, warned) in [
-        (&["--no-prometheus", "--sync=full", "--flight-external"][..], 1),
-        (&["--no-prometheus", "--sync=full"][..], 0),
-    ] {
+    for (extra, warned) in
+        [(&["--no-prometheus", "--rpc-external"][..], 1), (&["--no-prometheus"][..], 0)]
+    {
         let (running, lines) = node_with(&chain, Some(&base), extra, 32);
-        let [external] = announcements(&lines, [" INFO  Flight SQL addresses="]);
+        let [rpc, flight] =
+            announcements(&lines, [" INFO  RPC addresses=", " INFO  Flight SQL addresses="]);
         signal(&running, &["-INT"]);
         let (status, last) = ended(running, &lines, STOP);
         assert!(status.success(), "{status}: {last:#?}");
-        let warnings: Vec<_> =
-            last.iter().filter(|line| line.contains(" WARN  Flight SQL ")).collect();
+        let warnings: Vec<_> = last.iter().filter(|line| line.contains(" WARN  Public ")).collect();
         assert_eq!(warnings.len(), warned, "{last:#?}");
         if warned == 1 {
-            assert!(
-                warnings[0].contains(&format!(" WARN  Flight SQL addresses={external}")),
-                "{last:#?}"
-            );
+            assert!(warnings[0].contains(&format!("JSON-RPC {rpc}")), "{last:#?}");
+            assert!(warnings[0].contains(&format!("Flight SQL {flight}")), "{last:#?}");
+            assert!(warnings[0].contains("proxy=required"), "{last:#?}");
         }
     }
 }

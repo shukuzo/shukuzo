@@ -5,13 +5,11 @@ use std::time::Instant;
 use jsonrpsee::RpcModule;
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::ErrorObjectOwned;
-use sc_cli::SubstrateCli as _;
 use serde::{Deserialize, Serialize};
 use shukuzo_store::execution::Trust;
 use sp_core::H256;
 use tokio::sync::watch;
 
-use crate::cli::Cli;
 use crate::cli::logging::{counted, duration, grouped, size};
 use crate::informant::{Status, WarpStep, warping};
 use crate::warp::Warping;
@@ -104,8 +102,8 @@ impl Response {
         let syncing = status.sync.state.is_major_syncing() || target.is_some();
         let warp = status.warp.as_ref().and_then(warp_progress);
         Self {
-            name: Cli::impl_name(),
-            version: Cli::impl_version(),
+            name: String::from(crate::cli::NAME),
+            version: String::from(crate::cli::version()),
             uptime_ms: u64::try_from(
                 status.at.instant.saturating_duration_since(status.started.instant).as_millis(),
             )
@@ -241,7 +239,6 @@ pub(crate) fn module(
 
 #[cfg(test)]
 mod tests {
-    use sc_cli::SubstrateCli as _;
     use sc_network::service::traits::NetworkStatus;
     use sc_network_sync::{SyncState, SyncStatus, WarpSyncPhase};
     use shukuzo_store::chain::Request;
@@ -249,7 +246,6 @@ mod tests {
     use shukuzo_test_support::{history, spec};
     use sp_core::H256;
 
-    use crate::cli::Cli;
     use crate::informant::rpc::{Execution, Finality, Phase, RESULT_BYTES, Response, Warp, module};
     use crate::informant::{Status, WarpStep};
     use crate::warp::Warping;
@@ -485,8 +481,8 @@ mod tests {
     #[test]
     fn largest_status_result_is_891_bytes() {
         let response = Response {
-            name: Cli::impl_name(),
-            version: Cli::impl_version(),
+            name: String::from(crate::cli::NAME),
+            version: String::from(crate::cli::version()),
             uptime_ms: u64::MAX,
             age_ms: u64::MAX,
             best: u32::MAX,

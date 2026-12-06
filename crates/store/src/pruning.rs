@@ -126,11 +126,11 @@ impl fmt::Display for Pruning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.states {
             Some(states) => write!(f, "--state-pruning {states}")?,
-            None => f.write_str("--state-pruning all")?,
+            None => f.write_str("--state-pruning archive-canonical")?,
         }
         match self.blocks {
             Some(blocks) => write!(f, " --blocks-pruning {blocks}"),
-            None => f.write_str(" --blocks-pruning all"),
+            None => f.write_str(" --blocks-pruning archive-canonical"),
         }
     }
 }

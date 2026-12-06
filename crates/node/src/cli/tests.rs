@@ -1,44 +1,38 @@
 use core::assert_matches;
+use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::OsString;
 use std::io::Write as _;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 
-use clap::CommandFactory as _;
-use clap::builder::TypedValueParser;
-use clap::parser::ValueSource;
 use futures::FutureExt as _;
-use sc_cli::{CliConfiguration as _, SubstrateCli as _, SyncMode};
+use sc_network::config::SyncMode;
 use sc_service::ChainSpec;
 use scale_info::Path;
 use shukuzo_core::merkle::Entry;
 use shukuzo_sql::sqlparser::dialect::{DatabricksDialect, GenericDialect};
 use shukuzo_sql::sqlparser::parser::Parser;
 use shukuzo_sql::sqlparser::tokenizer::TokenizerError;
-use shukuzo_test_support::generated;
 use sp_crypto_hashing::twox_128;
 use sp_runtime::generic::BlockId;
 
 use crate::cli;
 use crate::cli::shell;
 
-const _: () = {
-    trait ParserAmbiguity<A> {
-        fn some_item() {}
-    }
-    impl<T: ?Sized> ParserAmbiguity<()> for T {}
-    impl<T: clap::Parser> ParserAmbiguity<u8> for T {}
-    const _: fn() = || <cli::Cli as ParserAmbiguity<_>>::some_item();
-};
+/// The command line `arguments` state, the program name first.
+fn parsed(arguments: &[&str]) -> cli::Cli {
+    let line = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+    cli::options::parse(&line).unwrap_or_else(|error| panic!("{arguments:?}: {error}"))
+}
 
-const _: () = {
-    trait MatchesAmbiguity<A> {
-        fn some_item() {}
+/// The status command for the node at `uri`.
+fn status_of(uri: &str) -> cli::status::Status {
+    match parsed(&["shukuzo", "status", "--connect", uri]).command {
+        cli::Command::Status(status) => status,
+        other => panic!("the status command, not {other:?}"),
     }
-    impl<T: ?Sized> MatchesAmbiguity<()> for T {}
-    impl<T: clap::FromArgMatches> MatchesAmbiguity<u8> for T {}
-    const _: fn() = || <cli::Cli as MatchesAmbiguity<_>>::some_item();
-};
+}
 
 async fn status_responder(responders: &mut tokio::task::JoinSet<()>) {
     shukuzo_test_utils::wait::completed(
@@ -97,11 +91,7 @@ async fn status_at_validated_height(validated: Option<u32>, expected: &str) {
     let _ = responders.spawn(async move {
         finished.stopped().await;
     });
-    let matches = cli::Cli::setup_command(cli::Cli::command())
-        .try_get_matches_from(["shukuzo", "status", "--uri", &uri])
-        .unwrap();
-    let (parsed, _) = cli::parse(&matches).unwrap();
-    let cli::Subcommand::Status(status) = parsed.command else { panic!("status subcommand") };
+    let status = status_of(&uri);
     let directory = shukuzo_test_utils::directory::scratch();
     let absent = directory.path().join("absent-store");
     let stopped = server.clone();
@@ -170,8 +160,7 @@ async fn status_rejects_a_success_reply_missing_the_jsonrpc_version() {
             .await
             .unwrap();
     });
-    let cli = cli::Cli::try_from_iter(["shukuzo", "status", "--uri", &uri]).unwrap();
-    let cli::Subcommand::Status(status) = cli.command else { panic!("status subcommand") };
+    let status = status_of(&uri);
     let error = status.run().await.unwrap_err();
     status_responder(&mut responders).await;
     let report = shukuzo_core::error::report(&error);
@@ -191,10 +180,10 @@ fn published_guides_have_parsed_commands_and_sql() {
         assert!(!statements.unwrap().is_empty(), "empty SQL example");
     };
     let guides = [
-        ("README.md", include_str!("../../../../README.md"), (11, 0)),
+        ("README.md", include_str!("../../../../README.md"), (8, 0)),
         ("docs/CRATES.md", include_str!("../../../../docs/CRATES.md"), (10, 0)),
         ("docs/QUERYING.md", include_str!("../../../../docs/QUERYING.md"), (24, 16)),
-        ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md"), (28, 3)),
+        ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md"), (26, 3)),
     ];
     for (path, source, expected) in guides {
         let parts = source.split("```").collect::<Vec<_>>();
@@ -249,10 +238,11 @@ fn published_guides_have_parsed_commands_and_sql() {
                                 assert_eq!(quoted.next(), Some(""));
                                 assert_eq!(quoted.next(), None);
                             }
-                            let cli = cli::Cli::try_from_iter(arguments).unwrap();
-                            if let cli::Subcommand::Query(query) = cli.command {
+                            if let cli::Command::Query(query) = parsed(&arguments).command
+                                && let Some(sql) = &query.sql
+                            {
                                 published.1 += 1;
-                                parse_sql(&query.sql);
+                                parse_sql(sql);
                                 consumed.1 += 1;
                             }
                         }
@@ -292,7 +282,7 @@ fn published_guides_have_parsed_commands_and_sql() {
                     let command =
                         unit.lines().find_map(|line| line.strip_prefix("ExecStart=")).unwrap();
                     published.0 += 1;
-                    let _ = cli::Cli::try_from_iter(command.split_whitespace()).unwrap();
+                    let _ = parsed(&command.split_whitespace().collect::<Vec<_>>());
                     consumed.0 += 1;
                 }
                 language => panic!("{path} has an unconsumed {language} example"),
@@ -316,50 +306,11 @@ fn published_guides_have_parsed_commands_and_sql() {
     }
 }
 
-#[test]
-fn status_refuses_separate_local_and_prometheus_sources() {
-    assert!(matches!(
-        cli::Cli::try_from_iter(["shukuzo", "status"]).unwrap().command,
-        cli::Subcommand::Status(_)
-    ));
-    for former in [
-        &["--chain", "test"][..],
-        &["--base-path", "absent-store"][..],
-        &["--prometheus-uri", "http://127.0.0.1:9615/metrics"][..],
-    ] {
-        let error = cli::Cli::try_from_iter(
-            ["shukuzo", "status", "--uri", "http://127.0.0.1:9944"]
-                .into_iter()
-                .chain(former.iter().copied()),
-        )
-        .expect_err("status has only its JSON-RPC source")
-        .to_string();
-        assert!(error.contains("status --uri"), "{error}");
-        assert_eq!(error.lines().count(), 1, "{error}");
-        let validated = cli::Cli::try_from_iter(
-            ["shukuzo", "status"].into_iter().chain(former.iter().copied()),
-        )
-        .unwrap_err()
-        .to_string();
-        assert_eq!(validated, error);
-    }
-    for uri in ["ws://127.0.0.1:9944", "http://user:private-value@127.0.0.1:9944"] {
-        let error =
-            cli::Cli::try_from_iter(["shukuzo", "status", "--uri", uri]).unwrap_err().to_string();
-        assert!(error.contains("HTTP JSON-RPC URI without user information"), "{error}");
-        assert!(!error.contains("private-value"), "{error}");
-    }
-}
-
 #[tokio::test]
 async fn status_names_an_unreachable_uri_without_claiming_a_stopped_node() {
     let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let uri = format!("http://{address}");
-    let matches = cli::Cli::setup_command(cli::Cli::command())
-        .try_get_matches_from(["shukuzo", "status", "--uri", &uri])
-        .unwrap();
-    let (cli, _) = cli::parse(&matches).unwrap();
-    let cli::Subcommand::Status(status) = cli.command else { panic!("status subcommand") };
+    let status = status_of(&uri);
     let error = status.run().await.unwrap_err();
     let error = shukuzo_core::error::report(&error);
     assert!(error.contains(&uri), "{error}");
@@ -378,11 +329,7 @@ async fn status_bounds_the_remote_response() {
     let server = jsonrpsee::server::ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}", server.local_addr().unwrap());
     let server = server.start(rpc);
-    let matches = cli::Cli::setup_command(cli::Cli::command())
-        .try_get_matches_from(["shukuzo", "status", "--uri", &uri])
-        .unwrap();
-    let (cli, _) = cli::parse(&matches).unwrap();
-    let cli::Subcommand::Status(status) = cli.command else { panic!("status subcommand") };
+    let status = status_of(&uri);
     let error = status.run().await.unwrap_err();
     server.stop().unwrap();
     server.stopped().await;
@@ -495,63 +442,13 @@ fn cli_entry_names_frame_storage_prefix() {
 }
 
 #[test]
-fn check_store_command_requires_chain() {
-    let _ = cli::Cli::try_from_iter(["shukuzo", "check-store", "--chain", "chain.json"]).unwrap();
-    assert_eq!(
-        cli::Cli::try_from_iter(["shukuzo", "check-store"]).unwrap_err().kind(),
-        clap::error::ErrorKind::MissingRequiredArgument
-    );
-}
-
-#[test]
-fn explicit_rpc_endpoints_refuse_ineffective_global_settings() {
-    for (global, local) in [
-        ("--rpc-methods=safe", "methods="),
-        ("--rpc-max-connections=3", "max-connections="),
-        ("--rpc-max-batch-request-len=2", "max-batch-request-len="),
-    ] {
-        let error = cli::Cli::try_from_iter([
-            "shukuzo",
-            "--chain",
-            "chain.json",
-            global,
-            "--experimental-rpc-endpoint",
-            "listen-addr=127.0.0.1:0",
-        ])
-        .unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
-        assert_eq!(error.exit_code(), 2);
-        let message = error.to_string();
-        assert!(
-            message.contains(&format!("Use {local} on --experimental-rpc-endpoint")),
-            "{message}"
-        );
-    }
-}
-
-#[test]
-fn explicit_rpc_endpoints_apply_local_settings() {
-    let cli = cli::Cli::try_from_iter([
-        "shukuzo",
-        "--chain",
-        "chain.json",
-        "--experimental-rpc-endpoint",
-        "listen-addr=127.0.0.1:0,methods=unsafe,max-connections=3,max-batch-request-len=2",
-    ])
-    .unwrap();
-    let cli::Subcommand::Run(run) = cli.command else { panic!("run command") };
-    let endpoints = run.rpc_addr(9944).unwrap().unwrap();
-    let [endpoint] = endpoints.as_slice() else { panic!("one endpoint") };
-    assert!(matches!(endpoint.rpc_methods, sc_cli::RpcMethods::Unsafe));
-    assert_eq!(endpoint.max_connections, 3);
-    assert!(matches!(endpoint.batch_config, sc_service::config::RpcBatchRequestConfig::Limit(2)));
-}
-
-#[test]
 fn operating_status_example_parses() {
     let document = include_str!("../../../../docs/OPERATING.md");
-    let example = document.lines().find(|text| text.starts_with("shukuzo status ")).unwrap();
-    let _ = cli::Cli::try_from_iter(example.split_whitespace()).unwrap();
+    let example = document.lines().find(|text| text.starts_with("shukuzo status")).unwrap();
+    let cli::Command::Status(_) = parsed(&example.split_whitespace().collect::<Vec<_>>()).command
+    else {
+        panic!("{example}")
+    };
 }
 
 #[test]
@@ -559,14 +456,19 @@ fn operating_running_store_remedy_parses() {
     let document = include_str!("../../../../docs/OPERATING.md");
     let row = document
         .lines()
-        .find(|line| line.starts_with("| `query` or `shell` while the node runs"))
+        .find(|line| line.starts_with("| `query --base-path` while the node runs"))
         .unwrap();
     let remedy = row.split('|').nth(3).unwrap();
     assert!(remedy.contains("(QUERYING.md#connect)"));
     let document = include_str!("../../../../docs/QUERYING.md");
     let example =
-        document.lines().find(|text| text.starts_with("shukuzo shell --connect ")).unwrap();
-    let _ = cli::Cli::try_from_iter(example.split_whitespace()).unwrap();
+        document.lines().find(|text| text.starts_with("shukuzo query --connect ")).unwrap();
+    let cli::Command::Query(query) =
+        parsed(&example.split_whitespace().collect::<Vec<_>>()).command
+    else {
+        panic!("{example}")
+    };
+    assert!(matches!(query.source, cli::query::Source::Node(_)), "{example}");
 }
 
 #[test]
@@ -585,175 +487,6 @@ fn documented_metagraph_selects_the_current_finalized_head() {
     assert_eq!(shell::Command::parse(&pin).unwrap(), shell::Command::At(BlockId::Number(1)));
 }
 
-/// `--max-blocks-per-request` resolves once at start: absent, the head's sync and backfill ask
-/// for the SDK block request handler's 128 blocks (`MAX_BLOCKS_IN_RESPONSE`,
-/// `block_request_handler.rs:61`) rather than sc-cli's 64; a value given, including 64, is kept;
-/// 0 and any value above 128 are refused as clap refuses a value out of range.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blocks_per_request_resolve_once_at_start() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let chain_path = directory.path().join("chain.json");
-    std::fs::write(&chain_path, generated::document(&[(generated::genesis().hash(), 0)])).unwrap();
-    let resolved = |flag: Option<&str>| -> Result<u32, clap::error::ErrorKind> {
-        let mut arguments = vec![
-            "shukuzo".to_owned(),
-            "--chain".to_owned(),
-            chain_path.to_str().unwrap().to_owned(),
-            "--base-path".to_owned(),
-            directory.path().to_str().unwrap().to_owned(),
-            "--no-prometheus".to_owned(),
-        ];
-        arguments.extend(flag.map(|value| format!("--max-blocks-per-request={value}")));
-        let matches = cli::Cli::setup_command(cli::Cli::command())
-            .try_get_matches_from(arguments)
-            .map_err(|error| error.kind())?;
-        let (parsed, _) = cli::parse(&matches).map_err(|error| error.kind())?;
-        Ok(cli::configuration(&parsed, tokio::runtime::Handle::current())
-            .unwrap()
-            .network
-            .max_blocks_per_request)
-    };
-    assert_eq!(resolved(None), Ok(cli::MAX_BLOCKS_PER_REQUEST));
-    assert_eq!(cli::MAX_BLOCKS_PER_REQUEST, 128);
-    for given in [1, 64, 128] {
-        assert_eq!(resolved(Some(&given.to_string())), Ok(given));
-    }
-    for refused in ["0", "129"] {
-        assert_eq!(resolved(Some(refused)), Err(clap::error::ErrorKind::ValueValidation));
-    }
-}
-
-/// A subscribing connection's message channel holds at least one message: a capacity of 0, by
-/// the flag or by an endpoint of `--experimental-rpc-endpoint`, is refused at start, and 1 is kept.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn zero_message_buffer_capacity_is_refused_at_start() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let chain_path = directory.path().join("chain.json");
-    std::fs::write(&chain_path, generated::document(&[(generated::genesis().hash(), 0)])).unwrap();
-    let configured = |flag: &str| -> Result<Result<u32, String>, clap::error::ErrorKind> {
-        let arguments = [
-            "shukuzo",
-            "--chain",
-            chain_path.to_str().unwrap(),
-            "--base-path",
-            directory.path().to_str().unwrap(),
-            "--no-prometheus",
-            flag,
-        ];
-        let matches = cli::Cli::setup_command(cli::Cli::command())
-            .try_get_matches_from(arguments)
-            .map_err(|error| error.kind())?;
-        let (parsed, _) = cli::parse(&matches).map_err(|error| error.kind())?;
-        Ok(cli::configuration(&parsed, tokio::runtime::Handle::current())
-            .map(|configuration| configuration.rpc.message_buffer_capacity)
-            .map_err(|error| error.to_string()))
-    };
-    assert_eq!(
-        configured("--rpc-message-buffer-capacity-per-connection=0"),
-        Err(clap::error::ErrorKind::ValueValidation)
-    );
-    assert_eq!(configured("--rpc-message-buffer-capacity-per-connection=1"), Ok(Ok(1)));
-    let refused = configured(
-        "--experimental-rpc-endpoint=listen-addr=127.0.0.1:0,max-buffer-capacity-per-connection=0",
-    )
-    .unwrap()
-    .unwrap_err();
-    assert!(refused.contains("max-buffer-capacity-per-connection must be at least 1"), "{refused}");
-}
-
-/// The long help of the service command and of every subcommand.
-fn helps() -> Vec<(String, String)> {
-    let mut command = cli::Cli::setup_command(cli::Cli::command());
-    command.build();
-    let mut helps = vec![("shukuzo".to_owned(), command.render_long_help().to_string())];
-    for subcommand in command.get_subcommands_mut() {
-        helps.push((subcommand.get_name().to_owned(), subcommand.render_long_help().to_string()));
-    }
-    helps
-}
-
-/// The defaults the help shows are the values applied: `--state-pruning` states that absence gives
-/// a new store the SDK's window, the one a new store records, and shows no sc-cli default, and the
-/// JSON-RPC limits show the current native defaults, as the compatibility page states.
-#[test]
-fn help_defaults_are_applied() {
-    let (_, help) = helps().swap_remove(0);
-    let window =
-        format!("a new store keeps the SDK's window of {} blocks", cli::pruning::sdk_window());
-    // reason: clap may wrap the long help at any space.
-    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(words.contains(&window), "{help}");
-    assert_eq!(cli::pruning::sdk_window().get(), 256);
-    for shown in
-        ["[default: 256]", "[default: archive-canonical]", "[default: 1024]", "NUMBER can change"]
-    {
-        assert!(!help.contains(shown), "{shown}\n{help}");
-    }
-    let limits = help
-        .split("--rpc-max-")
-        .filter(|flag| {
-            flag.starts_with("connections") || flag.starts_with("subscriptions-per-connection")
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(limits.len(), 2, "{help}");
-    for limit in limits {
-        assert!(limit.contains("[default: 10000]"), "{limit}");
-    }
-}
-
-/// `--log`'s help states the filter the binary installs, not sc-cli's "all targets log `info`".
-#[test]
-fn log_help_states_the_default_filter() {
-    // reason: clap's own `help` subcommand takes no logger flags.
-    for (command, help) in helps().into_iter().filter(|(command, _)| command != "help") {
-        // reason: clap may wrap the long help at any space.
-        let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            words.contains("absent, Shukuzo's events at info and the SDK's warnings and errors"),
-            "{command}: {help}"
-        );
-        assert!(!words.contains("all targets log"), "{command}: {help}");
-    }
-}
-
-/// Absent `--sync`, the node warp-syncs, so no node starts executing from genesis unasked; `--sync
-/// full` selects full sync, whose help says it executes every block from genesis.
-#[test]
-fn default_sync_is_warp() {
-    let mode = |flag: Option<&str>| {
-        let mut arguments = vec!["shukuzo", "--chain", "chain.json"];
-        arguments.extend(flag);
-        let (parsed, _) = cli::parse(
-            &cli::Cli::setup_command(<cli::Cli as clap::CommandFactory>::command())
-                .try_get_matches_from(arguments)
-                .unwrap(),
-        )
-        .unwrap();
-        service(parsed).network_params.sync
-    };
-    assert_eq!(mode(None), SyncMode::Warp);
-    assert_eq!(mode(Some("--sync=full")), SyncMode::Full);
-    let (_, help) = helps().swap_remove(0);
-    assert!(help.contains("[default: warp]"), "{help}");
-    assert!(help.contains("every block from genesis"), "{help}");
-}
-
-/// `--chain` with a name that is no file, such as Subtensor's `finney`, says what to pass.
-#[test]
-fn chain_name_that_is_no_file_says_what_to_pass() {
-    let parsed = cli::Cli::try_from_iter(["shukuzo", "--chain", "finney"]).unwrap();
-    let Err(refusal) = parsed.load_spec("finney") else {
-        panic!("a chain name loaded as a file");
-    };
-    assert!(refusal.starts_with("Error opening spec file `finney`"), "{refusal}");
-    assert!(
-        refusal.ends_with(
-            "--chain takes a raw chain spec file, such as Subtensor's chainspecs/raw_spec_finney.json"
-        ),
-        "{refusal}"
-    );
-}
-
 /// The loaded spec answers every field the service reads as the SDK's spec over Finney's raw spec,
 /// and builds no genesis storage itself.
 #[test]
@@ -761,8 +494,7 @@ fn loaded_spec_answers_as_the_sdk_spec() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vectors/chain/finney/source.json");
     let sdk = sc_service::GenericChainSpec::<sc_service::NoExtension>::from_json_file(path.into())
         .unwrap();
-    let parsed = cli::Cli::try_from_iter(["shukuzo", "--chain", path]).unwrap();
-    let mut loaded = parsed.load_spec(path).unwrap();
+    let mut loaded = cli::chain_spec(&std::fs::read(path).unwrap()).unwrap();
     for spec in [&*loaded, &*loaded.cloned_box()] {
         assert_eq!(spec.name(), sdk.name());
         assert_eq!(spec.id(), sdk.id());
@@ -785,309 +517,227 @@ fn loaded_spec_answers_as_the_sdk_spec() {
     assert_eq!(loaded.boot_nodes(), [added.clone(), added]);
 }
 
-/// No command line states a development seed: sc-cli's keyring flags and `--dev` are refused,
-/// and the configuration carries none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_command_line_states_a_development_seed() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let chain_path = directory.path().join("chain.json");
-    std::fs::write(&chain_path, generated::document(&[(generated::genesis().hash(), 0)])).unwrap();
-    let arguments = [
-        "shukuzo",
-        "--chain",
-        chain_path.to_str().unwrap(),
-        "--base-path",
-        directory.path().to_str().unwrap(),
-        "--no-prometheus",
-    ];
-    for seeded in
-        ["--dev", "--alice", "--bob", "--charlie", "--dave", "--eve", "--ferdie", "--one", "--two"]
-    {
-        let refused =
-            cli::Cli::try_from_iter(arguments.iter().copied().chain([seeded])).unwrap_err();
-        assert_eq!(refused.kind(), clap::error::ErrorKind::ValueValidation);
-        let message = refused.to_string();
-        assert_eq!(message.lines().count(), 1, "{message}");
-        assert!(message.starts_with(&format!("error: {seeded}: refused; ")), "{message}");
-        assert!(message.contains(&format!("node-subtensor {seeded}")), "{message}");
-    }
-    let matches =
-        cli::Cli::setup_command(cli::Cli::command()).try_get_matches_from(arguments).unwrap();
-    let (parsed, _) = cli::parse(&matches).unwrap();
-    let config = cli::configuration(&parsed, tokio::runtime::Handle::current()).unwrap();
-    assert_eq!(config.dev_key_seed, None);
-}
-
 /// `check-store` exits 0 for intact databases and `REPAIRED` for repaired ones, a status apart
 /// from a failure's 1 and a usage error's 2, so a script tells the three apart.
 #[test]
 fn check_store_tells_a_repair_from_a_clean_pass() {
-    assert_eq!(cli::CheckStore::report(cli::Integrity::Passed), ("ok", ExitCode::SUCCESS));
-    assert_eq!(
-        cli::CheckStore::report(cli::Integrity::Repaired),
-        ("repaired", ExitCode::from(cli::REPAIRED))
-    );
+    assert_eq!(cli::Integrity::Passed.report(), ("ok", ExitCode::SUCCESS));
+    assert_eq!(cli::Integrity::Repaired.report(), ("repaired", ExitCode::from(cli::REPAIRED)));
+    assert_ne!(cli::REPAIRED, cli::USAGE);
 }
 
-/// Absent `--history-executions`, one execution runs the whole window from its first block, and
-/// the executor keeps sc-cli's two runtimes beside those executions hold; zero refuses the flag.
+/// The built-in Finney spec is the file its provenance records, byte for byte.
 #[test]
-fn execution_slots_default_to_one() {
-    let run = service(cli::Cli::try_from_iter(["shukuzo", "--chain=chain.json"]).unwrap());
-    assert_eq!(run.history_executions.get(), 1);
-    assert_eq!(run.runtime_cache_size().unwrap(), 2);
-    let error =
-        cli::Cli::try_from_iter(["shukuzo", "--chain=chain.json", "--history-executions=0"])
-            .unwrap_err()
-            .to_string();
-    assert!(error.contains("--history-executions <N>"), "{error}");
-    let run = service(
-        cli::Cli::try_from_iter(["shukuzo", "--chain=chain.json", "--history-executions=4"])
-            .unwrap(),
-    );
-    assert_eq!(run.runtime_cache_size().unwrap(), 2);
-    assert_eq!(run.max_runtime_instances().unwrap(), Some(68));
-    let (_, help) = helps().swap_remove(0);
-    let flag = help.split("--history-executions <N>").nth(1).unwrap();
-    assert!(flag.contains("[default: 1]"), "{help}");
-    assert!(flag.contains("one more starting state"), "{help}");
-}
-
-/// Absent `--base-path`, the base directory is `shukuzo` whatever the binary's file is called,
-/// here a test binary's, so a renamed or versioned binary opens the same store.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn default_base_path_does_not_follow_the_file_name() {
-    let file = std::env::current_exe().unwrap();
-    assert_ne!(file.file_name().unwrap(), "shukuzo");
-    assert_eq!(cli::Cli::executable_name(), "shukuzo");
-    let directory = shukuzo_test_utils::directory::scratch();
-    let chain_path = directory.path().join("chain.json");
-    std::fs::write(&chain_path, generated::document(&[(generated::genesis().hash(), 0)])).unwrap();
-    let parsed =
-        cli::Cli::try_from_iter(["shukuzo-0.1.1", "--chain", chain_path.to_str().unwrap()])
+fn the_built_in_finney_spec_is_the_recorded_file() {
+    let provenance: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../vectors/chain/finney/provenance.json"))
             .unwrap();
-    let config = cli::configuration(&parsed, tokio::runtime::Handle::current()).unwrap();
-    assert_eq!(config.base_path.path().file_name().unwrap(), "shukuzo");
+    assert_eq!(provenance["bytes"], cli::FINNEY.len());
+    assert_eq!(provenance["blake2_256"], hex::encode(sp_crypto_hashing::blake2_256(cli::FINNEY)));
+    let spec = cli::chain_spec(&cli::Chain::Finney.document().unwrap()).unwrap();
+    assert_eq!(spec.id(), "bittensor");
 }
 
-/// `verify` reads the proof and the chain spec, never a store, so it takes no base path.
+/// A chain that is no file says that Finney is built in and any other chain is a raw spec file.
 #[test]
-fn verify_takes_no_base_path() {
-    for flag in ["--base-path", "-d"] {
-        let refused = cli::Cli::try_from_iter([
-            "shukuzo",
-            "verify",
-            "--chain",
-            "chain.json",
-            flag,
-            "base",
-            "proof",
-        ])
-        .unwrap_err();
-        assert_eq!(refused.kind(), clap::error::ErrorKind::ValueValidation, "{flag}");
+fn a_chain_that_is_no_file_names_both_answers() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let absent = directory.path().join("local");
+    let refusal = cli::Chain::File(absent.clone()).document().unwrap_err().to_string();
+    assert_eq!(
+        refusal,
+        format!(
+            "--chain {}: no such file; finney is built in, and any other chain is its raw chain spec file",
+            absent.display()
+        )
+    );
+}
+
+/// The configuration of a bare command line: what the node derives rather than reads.
+///
+/// Warp sync is asked for and `service::new_full` takes it only over a store without finalized
+/// state, so the sync mode follows the store; the node's name is set from its peer ID at start;
+/// the executor's instances and runtimes follow the execution slots of the cores; the JSON-RPC
+/// limits are the node's own, with the rate limiter off; no development seed, offchain worker or
+/// mDNS runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_command_line_configures_the_derived_values() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let base = directory.path().to_str().unwrap();
+    for parallelism in [1, 2, 16, 1024] {
+        let parallelism = NonZeroUsize::new(parallelism).unwrap();
+        let cli::Command::Run(run) = parsed(&["shukuzo", "-d", base]).command else {
+            panic!("the service command")
+        };
+        let spec = cli::chain_spec(cli::FINNEY).unwrap();
+        let config =
+            cli::configuration(&run, spec, parallelism, tokio::runtime::Handle::current()).unwrap();
+        assert_eq!(config.network.sync_mode, SyncMode::Warp);
+        assert_eq!(config.network.node_name, "");
+        assert_eq!(config.network.max_blocks_per_request, cli::MAX_BLOCKS_PER_REQUEST);
+        assert!(matches!(
+            config.network.transport,
+            sc_network::config::TransportConfig::Normal {
+                enable_mdns: false,
+                allow_private_ip: false
+            }
+        ));
+        assert!(!config.network.allow_non_globals_in_dht);
+        assert_eq!(config.executor.max_runtime_instances, crate::execution::instances(parallelism));
+        assert_eq!(config.executor.runtime_cache_size, 2);
+        assert_eq!(config.rpc.max_connections, cli::RPC_MAX_CONNECTIONS);
+        assert_eq!(config.rpc.max_subs_per_conn, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION);
+        assert_eq!(
+            (cli::RPC_MAX_CONNECTIONS, cli::RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION),
+            (10_000, 10_000)
+        );
+        assert_eq!(config.rpc.max_request_size, cli::RPC_MAX_REQUEST_MEGABYTES);
+        assert!(config.rpc.rate_limit.is_none());
+        assert!(matches!(config.rpc.methods, sc_service::config::RpcMethods::Auto));
+        assert_eq!(config.dev_key_seed, None);
+        assert!(!config.offchain_worker.enabled);
+        assert!(config.wasm_runtime_overrides.is_none());
+        assert_eq!(config.base_path.path(), directory.path());
     }
 }
 
-/// Every flag a command's help names is one the command takes: no text describes a flag by
-/// another the binary refuses.
+/// Each execution slot keeps one instance beside the head's 64, and the slots that run at once
+/// leave half the free disk free of their seeds.
 #[test]
-fn help_names_only_flags_the_binary_takes() {
-    let mut root = cli::Cli::setup_command(cli::Cli::command());
-    root.build();
-    let mut commands = vec![root.clone()];
-    commands.extend(root.get_subcommands().cloned());
-    for mut command in commands {
-        let help = command.render_long_help().to_string();
-        if command.get_name() != "help" {
-            let chain = command.get_arguments().find(|arg| arg.get_id() == "chain").unwrap();
-            assert!(chain.get_help().unwrap().to_string().contains("required"), "{help}");
-        }
-        for id in ["source", "sql", "output", "proof", "at", "from", "to", "keys", "entries"] {
-            if let Some(arg) = command.get_arguments().find(|arg| arg.get_id() == id) {
-                assert!(
-                    arg.get_help().unwrap().to_string().contains("required"),
-                    "{}: {id}\n{help}",
-                    command.get_name()
+fn execution_widths_follow_the_cores_within_the_free_disk() {
+    assert_eq!(crate::execution::instances(NonZeroUsize::MIN), 65);
+    // reason: each seed reaches twice the head state, and half the free space stays free.
+    let fitting = |slots, free, state| {
+        crate::execution::width(NonZeroUsize::new(slots).unwrap(), free, state).get()
+    };
+    let gigabyte = 1 << 30;
+    assert_eq!(fitting(32, 100 * gigabyte, 2 * gigabyte), 12);
+    assert_eq!(fitting(8, 100 * gigabyte, 2 * gigabyte), 8);
+    assert_eq!(fitting(8, 7 * gigabyte, 2 * gigabyte), 1);
+    assert_eq!(fitting(8, 0, 2 * gigabyte), 1);
+    assert_eq!(fitting(8, u64::MAX, 0), 8);
+}
+
+/// The largest JSON-RPC answer the node serves holds everything a 15 MiB request limit allows and
+/// Finney's largest answers, `getAllMechagraphs` at 22.4 MB among them.
+#[test]
+fn the_answer_limit_holds_finneys_largest_answers() {
+    const FINNEY_LARGEST_BYTES: u64 = 22_400_000;
+    let megabytes = crate::rpc::server::answer_megabytes(cli::RPC_MAX_REQUEST_MEGABYTES);
+    assert!(megabytes >= cli::RPC_MAX_REQUEST_MEGABYTES, "{megabytes}");
+    assert!(u64::from(megabytes) << 20 > FINNEY_LARGEST_BYTES, "{megabytes}");
+}
+
+/// `--rpc-external` serves JSON-RPC on every interface for any origin with the safe methods;
+/// localhost keeps the SDK's local origins; metrics follow `--prometheus-external` and stop with
+/// `--no-prometheus`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listeners_follow_the_line() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let base = directory.path().to_str().unwrap();
+    let configured = |arguments: &[&str]| {
+        let line = [&["shukuzo", "-d", base][..], arguments].concat();
+        let cli::Command::Run(run) = parsed(&line).command else { panic!("the service command") };
+        let spec = cli::chain_spec(cli::FINNEY).unwrap();
+        cli::configuration(&run, spec, NonZeroUsize::MIN, tokio::runtime::Handle::current())
+            .unwrap()
+    };
+    let local = configured(&[]);
+    let listening = |config: &sc_service::Configuration| {
+        config
+            .rpc
+            .addr
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|endpoint| endpoint.listen_addr)
+            .collect::<Vec<_>>()
+    };
+    assert!(listening(&local).iter().all(|address| address.ip().is_loopback()));
+    assert!(local.rpc.cors.as_ref().unwrap().iter().any(|origin| origin == "http://localhost:*"));
+    assert!(local.prometheus_config.as_ref().unwrap().port.ip().is_loopback());
+    let external = configured(&["--rpc-external", "--prometheus-external", "--rpc-port=9955"]);
+    assert!(listening(&external).iter().all(|address| address.ip().is_unspecified()));
+    assert!(listening(&external).iter().all(|address| address.port() == 9955));
+    assert_eq!(external.rpc.cors, None);
+    assert!(external.prometheus_config.as_ref().unwrap().port.ip().is_unspecified());
+    assert!(configured(&["--no-prometheus"]).prometheus_config.is_none());
+}
+
+/// Absent `-d`, the base directory is `shukuzo` whatever the binary's file is called, here a
+/// test binary's, so a renamed or versioned binary opens the same store.
+#[test]
+fn default_base_path_does_not_follow_the_file_name() {
+    let file = std::env::current_exe().unwrap();
+    assert_ne!(file.file_name().unwrap(), "shukuzo");
+    assert_eq!(cli::base_path(None).path().file_name().unwrap(), "shukuzo");
+}
+
+/// The usage text of the service command and of each subcommand, as `--help` prints it.
+fn usages() -> Vec<(&'static str, &'static str)> {
+    ["", "import", "query", "prove", "verify", "status", "check-store"]
+        .into_iter()
+        .map(|command| {
+            let line = ["shukuzo", command, "--help"].into_iter().filter(|word| !word.is_empty());
+            let cli::Command::Help(usage) = parsed(&line.collect::<Vec<_>>()).command else {
+                panic!("{command} help")
+            };
+            (command, usage)
+        })
+        .collect()
+}
+
+/// Every option a usage text names is one its command reads: no text describes an option the
+/// command would call unknown.
+#[test]
+fn usage_names_only_options_the_command_reads() {
+    for (command, usage) in usages() {
+        for word in usage.split(|symbol: char| !(symbol.is_ascii_alphanumeric() || symbol == '-')) {
+            let Some(name) = word.strip_prefix("--").filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let option = format!("--{name}");
+            let line = ["shukuzo", command, option.as_str()]
+                .into_iter()
+                .filter(|word| !word.is_empty())
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            if let Err(error) = cli::options::parse(&line) {
+                assert_ne!(
+                    *error.misuse,
+                    cli::options::Misuse::Unexpected(OsString::from(&option)),
+                    "{command}: {usage}"
                 );
             }
         }
-        let taken: std::collections::BTreeSet<&str> = command
-            .get_arguments()
-            .flat_map(|arg| arg.get_long_and_visible_aliases().into_iter().flatten())
-            .collect();
-        for word in help.split(|symbol: char| !(symbol.is_ascii_alphanumeric() || symbol == '-')) {
-            if let Some(flag) = word.strip_prefix("--")
-                && !flag.is_empty()
-            {
-                assert!(taken.contains(flag), "{}: --{flag}\n{help}", command.get_name());
-            }
-        }
     }
 }
 
+/// A usage error names what is wrong in one line, then the command's usage and where help is.
 #[test]
-fn missing_native_arguments_keep_claps_error_text_and_status() {
-    for (flags, required) in [
-        (&[][..], "--chain <CHAIN_SPEC>"),
-        (&["import", "--chain", "chain.json"], "--source <PATH>"),
-        (&["query", "--chain", "chain.json"], "<SQL>"),
+fn a_usage_error_names_the_misuse_then_the_usage() {
+    for (line, first, usage) in [
         (
-            &["query", "--connect", "http://127.0.0.1:8815", "SELECT 1", "--format", "parquet"],
-            "--output <PATH>",
+            &["shukuzo", "--sealing"][..],
+            "error: unexpected argument '--sealing' found",
+            "Usage: shukuzo [OPTIONS]",
         ),
-        (&["prove", "--chain", "chain.json"], "<--at <BLOCK>|--from <BLOCK>>"),
-        (&["prove", "--chain", "chain.json", "--at", "0"], "--key <KEY>"),
-        (&["prove", "--chain", "chain.json", "--from", "0"], "--to <BLOCK>"),
-        (&["prove", "--chain", "chain.json", "--from", "0", "--to", "1"], "--entry <ENTRY>"),
-        (&["prove", "--chain", "chain.json", "--at", "0", "--key", "0x"], "--output <PATH>"),
-        (&["verify", "--chain", "chain.json"], "<PROOF>"),
-        (&["check-store"], "--chain <CHAIN_SPEC>"),
+        (&["shukuzo", "import"], "error: --source is required", "Usage: shukuzo import"),
+        (
+            &["shukuzo", "query", "--format", "xml"],
+            "error: invalid value 'xml' for --format",
+            "Usage: shukuzo query",
+        ),
+        (
+            &["shukuzo", "--dev"],
+            "error: --dev: Shukuzo authors no development chain",
+            "Usage: shukuzo [OPTIONS]",
+        ),
     ] {
-        let error =
-            cli::Cli::try_from_iter(core::iter::once("shukuzo").chain(flags.iter().copied()))
-                .unwrap_err();
-        assert_eq!(
-            error.kind(),
-            clap::error::ErrorKind::MissingRequiredArgument,
-            "{flags:?}: {error}"
-        );
-        assert_eq!(error.exit_code(), 2);
-        let message = error.to_string();
-        assert!(
-            message.starts_with("error: the following required arguments were not provided:\n"),
-            "{flags:?}: {message}"
-        );
-        assert!(message.contains(&format!("  {required}\n")), "{flags:?}: {message}");
-        assert!(message.contains("For more information, try '--help'."), "{flags:?}: {message}");
+        let arguments = line.iter().map(OsString::from).collect::<Vec<_>>();
+        let error = cli::options::parse(&arguments).unwrap_err().to_string();
+        assert!(error.lines().next().unwrap().starts_with(first), "{error}");
+        assert!(error.contains(usage), "{error}");
+        assert!(error.ends_with("For more information, try '--help'."), "{error}");
     }
-}
-
-#[test]
-fn command_conversion_decodes_each_supplied_value_once() {
-    #[derive(Clone)]
-    struct Count<P> {
-        parser: P,
-        count: Arc<AtomicUsize>,
-    }
-
-    impl<P: TypedValueParser> TypedValueParser for Count<P> {
-        type Value = P::Value;
-
-        fn parse_ref(
-            &self,
-            cmd: &clap::Command,
-            arg: Option<&clap::Arg>,
-            value: &std::ffi::OsStr,
-        ) -> Result<Self::Value, clap::Error> {
-            // claim(trailing-underscore): clap declares `parse_ref_` and this type implements it.
-            self.parse_ref_(cmd, arg, value, ValueSource::CommandLine)
-        }
-
-        // claim(trailing-underscore): clap declares `parse_ref_` and this type implements it.
-        fn parse_ref_(
-            &self,
-            cmd: &clap::Command,
-            arg: Option<&clap::Arg>,
-            value: &std::ffi::OsStr,
-            source: ValueSource,
-        ) -> Result<Self::Value, clap::Error> {
-            if source == ValueSource::CommandLine {
-                let _ = self.count.fetch_add(1, Ordering::Relaxed);
-            }
-            // claim(trailing-underscore): clap declares `parse_ref_` and this parser's type implements it.
-            self.parser.parse_ref_(cmd, arg, value, source)
-        }
-    }
-
-    let instrument = |command: clap::Command, count: &Arc<AtomicUsize>| {
-        command.mut_args(|arg| match arg.get_id().as_str() {
-            "chain" | "sql" => arg.value_parser(Count {
-                parser: clap::builder::StringValueParser::new(),
-                count: Arc::clone(count),
-            }),
-            "source" | "output" | "proof" => arg.value_parser(Count {
-                parser: clap::builder::PathBufValueParser::new(),
-                count: Arc::clone(count),
-            }),
-            "state_pruning" => {
-                arg.value_parser(Count { parser: cli::pruning::mode, count: Arc::clone(count) })
-            }
-            "format" => arg.value_parser(Count {
-                parser: clap::builder::EnumValueParser::<cli::Format>::new(),
-                count: Arc::clone(count),
-            }),
-            "network_backend" => arg.value_parser(Count {
-                parser: clap::builder::EnumValueParser::<sc_cli::NetworkBackendType>::new(),
-                count: Arc::clone(count),
-            }),
-            "connect" => arg.value_parser(Count {
-                parser: |value: &str| value.parse::<url::Url>(),
-                count: Arc::clone(count),
-            }),
-            "at" => arg.value_parser(Count { parser: cli::block, count: Arc::clone(count) }),
-            "keys" => arg.value_parser(Count { parser: cli::proof::key, count: Arc::clone(count) }),
-            _ => arg,
-        })
-    };
-    for (flags, values, accepted) in [
-        (&["--chain", "chain.json"][..], 1, true),
-        (&["--chain", "chain.json", "--state-pruning", "0"], 2, false),
-        (&["--chain", "chain.json", "--state-pruning", "all"], 2, true),
-        (
-            &[
-                "query",
-                "--connect",
-                "http://127.0.0.1:8815",
-                "SELECT 1",
-                "--format",
-                "parquet",
-                "--output",
-                "rows.parquet",
-            ],
-            4,
-            true,
-        ),
-        (&["import", "--chain", "chain.json", "--source", "archive"], 2, true),
-        (
-            &["prove", "--chain", "chain.json", "--at", "0", "--key", "0x", "--output", "proof"],
-            4,
-            true,
-        ),
-        (&["verify", "--chain", "chain.json", "proof"], 2, true),
-    ] {
-        let count = Arc::new(AtomicUsize::new(0));
-        let command = instrument(cli::Cli::setup_command(cli::Cli::command()), &count)
-            .mut_subcommands(|command| instrument(command, &count));
-        let matches =
-            cli::matches(command, core::iter::once("shukuzo").chain(flags.iter().copied()))
-                .unwrap();
-        assert_eq!(count.load(Ordering::Relaxed), values, "{flags:?}");
-        let converted = cli::parse(&matches);
-        assert_eq!(converted.is_ok(), accepted, "{flags:?}: {converted:?}");
-        assert_eq!(count.load(Ordering::Relaxed), values, "{flags:?}");
-    }
-    // reason: an invocation clap rejects for a missing argument is read once more, so that a
-    // refused option among its arguments is reported first.
-    let count = Arc::new(AtomicUsize::new(0));
-    let command = instrument(cli::Cli::setup_command(cli::Cli::command()), &count)
-        .mut_subcommands(|command| instrument(command, &count));
-    let incomplete = ["shukuzo", "query", "--chain", "chain.json", "SELECT 1", "--format=parquet"];
-    let error = cli::matches(command, incomplete).unwrap_err();
-    assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
-    assert_eq!(count.load(Ordering::Relaxed), 6);
-    // reason: neither names a chain; a value clap reads is read again to report its refusal.
-    for (value, reads) in [("libp2p", 2), ("banana", 1)] {
-        let count = Arc::new(AtomicUsize::new(0));
-        let command = instrument(cli::Cli::command(), &count);
-        let argument = format!("--network-backend={value}");
-        let result = cli::matches(command, ["shukuzo", argument.as_str()])
-            .and_then(|matches| cli::parse(&matches));
-        assert_eq!(result.unwrap_err().kind(), clap::error::ErrorKind::ValueValidation, "{value}");
-        assert_eq!(count.load(Ordering::Relaxed), reads, "{value}");
-    }
-}
-
-fn service(cli: cli::Cli) -> cli::Run {
-    let cli::Subcommand::Run(run) = cli.command else { panic!("service command") };
-    run
 }

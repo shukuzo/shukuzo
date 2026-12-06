@@ -54,7 +54,7 @@ impl Node {
             registry,
         });
         let (store, genesis) = crate::node::store(&config, &command, &document, 1).unwrap();
-        let partial = service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
+        let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
         let client = Arc::clone(&partial.parts.client);
         let pool = Arc::clone(&partial.parts.transaction_pool);
         let import = partial.parts.consensus.clone();
@@ -497,7 +497,7 @@ fn pool_notifications_exist_before_import_and_finality_tasks_run() {
     let (config, command) =
         crate::node::configuration(&document, directory.path(), &["--sync=full"], 32);
     let (store, genesis) = crate::node::store(&config, &command, &document, 1).unwrap();
-    let partial = service::new_partial(&config, Arc::clone(&store), genesis, None).unwrap();
+    let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     let registered = (
         partial.parts.client.import_notification_sinks().lock().len(),
         partial.parts.client.finality_notification_sinks().lock().len(),

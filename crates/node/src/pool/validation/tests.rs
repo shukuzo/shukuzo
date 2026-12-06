@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use clap::CommandFactory as _;
 use parity_scale_codec::Encode as _;
-use sc_cli::SubstrateCli as _;
 use sc_client_api::HeaderBackend as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_service::Role;
@@ -23,7 +21,6 @@ use sp_transaction_pool::runtime_api::TaggedTransactionQueue as _;
 use substrate_prometheus_endpoint::Registry;
 use tokio::sync::oneshot;
 
-use crate::cli::{Cli, configuration};
 use crate::pool::Limits;
 use crate::pool::tests::transaction;
 use crate::pool::validation::{At, COMPLETION_BYTES, Completed, JOBS, Queue, WORKERS};
@@ -125,26 +122,21 @@ impl Node {
         let document = development::document();
         let path = directory.path().join("chain.json");
         std::fs::write(&path, &document).unwrap();
-        let line = [
-            "shukuzo",
+        let mut line = vec![
             "--chain",
             path.to_str().unwrap(),
             "--base-path",
             directory.path().to_str().unwrap(),
-            "--no-prometheus",
-            "--sync=full",
         ];
-        let matches = Cli::setup_command(Cli::command())
-            .try_get_matches_from(line.iter().chain(args))
-            .unwrap();
-        let (cli, _) = crate::cli::parse(&matches).unwrap();
-        let mut config = configuration(&cli, tokio::runtime::Handle::current()).unwrap();
+        line.push("--no-prometheus");
+        line.extend(args.iter().copied());
+        let (_, mut config) = crate::tests::configured(&document, &line);
+        config.network.sync_mode = sc_network::config::SyncMode::Full;
         config.role = role;
         config.prometheus_config = registry.map(|registry| sc_service::config::PrometheusConfig {
             port: "127.0.0.1:0".parse().unwrap(),
             registry,
         });
-        let crate::cli::Subcommand::Run(run) = &cli.command else { panic!("the service command") };
         let (chain, genesis) = service::chain(
             &config,
             &document,
@@ -160,8 +152,7 @@ impl Node {
             &crate::tests::RANDOMNESS,
         )
         .unwrap();
-        let partial =
-            service::new_partial(&config, store, genesis, Some(&run.pool_config)).unwrap();
+        let partial = service::new_partial(&config, store, genesis).unwrap();
         Self { partial, directory, role }
     }
 
@@ -330,14 +321,27 @@ impl Node {
         &self,
         spawn: Arc<dyn SpawnNamed>,
     ) -> Result<(service::TransactionPool, Worker), crate::pool::PoolError> {
+        self.pool_within(spawn, Limits::sdk())
+    }
+
+    /// A pool within `limits` whose validations `spawn` runs, beside the service's own.
+    pub(crate) fn pool_within(
+        &self,
+        spawn: Arc<dyn SpawnNamed>,
+        limits: Limits,
+    ) -> Result<(service::TransactionPool, Worker), crate::pool::PoolError> {
         service::TransactionPool::new(
             Arc::clone(&self.partial.parts.client),
             Arc::clone(&self.partial.parts.backend),
             spawn,
             None,
-            Limits::new(None)?,
+            limits,
             self.role,
         )
+    }
+
+    pub(crate) fn spawn(&self) -> Arc<dyn SpawnNamed> {
+        Arc::new(self.partial.task_manager.spawn_handle())
     }
 
     pub(crate) fn child(&self, parent: H256) -> H256 {

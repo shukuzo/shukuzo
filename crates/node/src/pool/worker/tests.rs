@@ -1239,18 +1239,26 @@ async fn ready_transactions_are_announced_and_a_slow_watcher_loses_its_watch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_limits_of_the_command_line_are_the_ones_the_pool_enforces() {
-    let node = Node::with(&["--pool-limit", "2", "--pool-kbytes", "1", "--tx-ban-seconds", "0"]);
+async fn the_pool_enforces_its_limits_as_the_sdk_pool_does() {
+    let node = Node::new();
     let base = node.runtime_table(&[
         (37, sdk::validity(10, &[], &[10])),
         (38, sdk::validity(5, &[], &[20])),
         (39, sdk::validity(1, &[], &[30])),
         (40, sdk::validity(20, &[], &[40])),
     ]);
-    let own = node.pool();
+    let queue = PoolLimit { count: 2, total_bytes: 1024 };
+    let queued = PoolLimit { count: 0, total_bytes: 102 };
+    let limits = crate::pool::Limits {
+        ready: queue.clone(),
+        future: queued.clone(),
+        ban_time: Duration::ZERO,
+    };
+    let (own, worker) = node.pool_within(node.spawn(), limits).unwrap();
+    let worker = tokio::spawn(worker.run());
     let theirs = node.sdk(sc_transaction_pool::Options {
-        ready: PoolLimit { count: 2, total_bytes: 1024 },
-        future: PoolLimit { count: 0, total_bytes: 102 },
+        ready: queue,
+        future: queued,
         reject_future_transactions: false,
         ban_time: Duration::ZERO,
     });
@@ -1303,5 +1311,6 @@ async fn the_limits_of_the_command_line_are_the_ones_the_pool_enforces() {
         Err(Error::InvalidTransaction(InvalidTransaction::Call))
     ));
     drop((own, theirs));
+    within(worker).await.unwrap();
     node.shutdown().await;
 }

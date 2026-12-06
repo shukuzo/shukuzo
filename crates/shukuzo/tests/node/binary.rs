@@ -53,18 +53,12 @@ fn limited(
         "-c",
         &format!("ulimit -n {limit}; exec \"$0\" \"$@\""),
         env!("CARGO_BIN_EXE_shukuzo"),
-        "--blocks-per-file=32",
         // reason: an accept failure is a debug line, as sc-rpc-server's is
         // (`rpc-servers/src/lib.rs:201`), and a descriptor-limited run watches for it.
         "--log",
         "shukuzo_node::listener=debug",
     ]);
-    started(
-        shell,
-        chain,
-        Some(base),
-        &["--no-prometheus", "--sync", "warp", "--rpc-max-connections", &limit.to_string()],
-    )
+    started(shell, chain, Some(base), &["--no-prometheus"])
 }
 
 /// The first address after an announcement's `prefix`.
@@ -87,7 +81,7 @@ fn endings(text: &str) -> Vec<&str> {
 }
 
 fn shell(args: &[&str], input: &str) -> Output {
-    let output = collected(command(&["shell"]).args(args), Some(input.as_bytes()), wait::START);
+    let output = collected(command(&["query"]).args(args), Some(input.as_bytes()), wait::START);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     output
 }
@@ -99,37 +93,6 @@ fn binary_commands() {
     let chain = directory.path().join("chain.json");
     fs::write(&chain, &document).unwrap();
     let base = directory.path().join("store");
-    let empty_base = directory.path().join("empty");
-    let empty = collected(
-        &mut command(&[
-            "--chain",
-            chain.to_str().unwrap(),
-            "--base-path",
-            empty_base.to_str().unwrap(),
-            "--flight-port",
-            "0",
-            "--port",
-            "0",
-            "--rpc-port",
-            "0",
-            "--no-prometheus",
-            "--sync=full",
-        ]),
-        None,
-        wait::START,
-    );
-    assert!(!empty.status.success());
-    let refusal = String::from_utf8_lossy(&empty.stderr);
-    // reason: the operator's Error line carries the refusal as itself, with no error-type prefix.
-    let line = format!(
-        " ERROR Failed error=\"--sync full follows GRANDPA from genesis, but the chain's first hard fork is block 29 {:?} and the store holds no state from it; start with --sync warp\" status=1",
-        headers[0].hash()
-    );
-    assert!(refusal.lines().any(|written| written.ends_with(&line)), "{refusal}");
-    assert!(
-        !store_directory(&empty_base, &document).try_exists().unwrap(),
-        "the refused start created its store"
-    );
     let (store, _) = setup::native(&base, 29, 31, |base, document| {
         setup::store(&store_directory(base, document), document, 32)
     });
@@ -216,8 +179,7 @@ fn binary_commands() {
     assert!(values(&text) == ["20", "30"], "{text}");
     assert_eq!(endings(&text), ["Incomplete.", "Success.", "Success."], "{text}");
     assert!(errors.contains("table 'datafusion.Public.Item' not found"), "{errors}");
-    let (process, lines) =
-        node_with(&chain, Some(&base), &["--no-prometheus", "--sync", "warp"], 32);
+    let (process, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
     let [_, flight] = announced(&lines);
     let output = run(&[
         "query",
@@ -360,6 +322,7 @@ fn binary_import_recovers_closing() {
             assert_eq!(store.boundary().unwrap(), Some(blocks));
             drop(source);
         }
+        declare(&chain_path, 32);
         let args = [
             "import",
             "--chain",
@@ -368,7 +331,6 @@ fn binary_import_recovers_closing() {
             base.to_str().unwrap(),
             "--source",
             source_path.to_str().unwrap(),
-            "--blocks-per-file=32",
         ];
         let failed = collected(&mut command(&args), None, wait::START);
         assert!(!failed.status.success());
@@ -400,12 +362,12 @@ fn binary_import_requires_finality() {
     let chain = directory.path().join("chain.json");
     fs::write(&chain, &document).unwrap();
     let base = directory.path().join("store");
+    declare(&chain, 32);
     let imported = collected(
         &mut command(&[
             "import",
             "--state-pruning",
             "256",
-            "--blocks-per-file=32",
             "--chain",
             chain.to_str().unwrap(),
             "--base-path",
@@ -434,7 +396,7 @@ fn binary_import_stops_between_blocks() {
     let chain = directory.path().join("chain.json");
     fs::write(&chain, &document).unwrap();
     let base = directory.path().join("store");
-    let file_blocks = FILE_BLOCKS.to_string();
+    declare(&chain, FILE_BLOCKS);
     let args = [
         "import",
         "--state-pruning",
@@ -445,8 +407,6 @@ fn binary_import_stops_between_blocks() {
         base.to_str().unwrap(),
         "--source",
         source.to_str().unwrap(),
-        "--blocks-per-file",
-        &file_blocks,
     ];
     let child = command(&args)
         .stdin(Stdio::null())
@@ -608,7 +568,7 @@ fn read_only_commands_create_nothing() {
     let output = output.to_str().unwrap();
     for args in [
         vec!["query", "--chain", chain, "--base-path", base_path, "SELECT 1"],
-        vec!["shell", "--chain", chain, "--base-path", base_path],
+        vec!["query", "--chain", chain, "--base-path", base_path],
         vec![
             "prove",
             "--chain",
@@ -628,7 +588,11 @@ fn read_only_commands_create_nothing() {
         let result = collected(command(args.as_slice()).stdin(Stdio::null()), None, wait::START);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success(), "{args:?}");
-        let refusal = if args[0] == "status" { "status --uri" } else { "no store is at the path" };
+        let refusal = if args[0] == "status" {
+            "unexpected argument '--chain' found"
+        } else {
+            "no store is at the path"
+        };
         assert!(stderr.contains(refusal), "{args:?}: {stderr}");
         assert!(!base.exists(), "{args:?} created {}", base.display());
         assert!(!Path::new(output).exists(), "{args:?}");
@@ -660,7 +624,7 @@ fn an_import_from_an_unusable_source_makes_nothing() {
                 "--base-path",
                 base.to_str().unwrap(),
                 "--state-pruning",
-                "all",
+                "archive-canonical",
                 "--source",
                 source.to_str().unwrap(),
             ]),
@@ -694,7 +658,7 @@ fn a_refused_pruning_change_writes_no_executor_cache() {
             "--base-path",
             base.to_str().unwrap(),
             "--state-pruning",
-            "all",
+            "archive-canonical",
             "--no-prometheus",
             "--listen-addr=/ip4/127.0.0.1/tcp/0",
             "--reserved-only",
@@ -785,7 +749,7 @@ fn version_names_the_package() {
     let version = run(&["--version"]);
     assert_eq!(
         String::from_utf8(version.stdout).unwrap(),
-        format!("shukuzo {}\n\n", env!("CARGO_PKG_VERSION"))
+        format!("shukuzo {}\n", env!("CARGO_PKG_VERSION"))
     );
 }
 
@@ -942,7 +906,7 @@ impl Running {
 /// The service command over `chain` and the base path `base`, executing from genesis with every
 /// listener on a free local port, and its standard error's lines.
 fn node(chain: &Path, base: &Path) -> (Running, mpsc::Receiver<std::io::Result<String>>) {
-    node_with(chain, Some(base), &["--no-prometheus", "--sync=full"], 32)
+    node_with(chain, Some(base), &["--no-prometheus"], 32)
 }
 
 /// The service command as `node` runs it, with `extra` arguments in place of `--no-prometheus`.
@@ -950,10 +914,20 @@ pub(crate) fn node_with(
     chain: &Path,
     base: Option<&Path>,
     extra: &[&str],
-
     blocks_per_file: u32,
 ) -> (Running, mpsc::Receiver<std::io::Result<String>>) {
-    started(command(&["--blocks-per-file", &blocks_per_file.to_string()]), chain, base, extra)
+    declare(chain, blocks_per_file);
+    started(command(&[]), chain, base, extra)
+}
+
+/// Declares in the chain file `chain` that a new store keeps files of `blocks_per_file` blocks and
+/// that the chain is local, so a new store syncs in full from genesis: a test's network holds one
+/// or two peers, fewer than warp sync waits for.
+fn declare(chain: &Path, blocks_per_file: u32) {
+    let document = spec::declaring_blocks_per_file(&fs::read(chain).unwrap(), blocks_per_file);
+    let mut document: serde_json::Value = serde_json::from_slice(&document).unwrap();
+    document["chainType"] = serde_json::json!("Local");
+    fs::write(chain, serde_json::to_vec(&document).unwrap()).unwrap();
 }
 
 /// The service command `program` runs as `node_with` runs it. Its peers listen on an ephemeral
@@ -1141,10 +1115,8 @@ fn rpc(
         .clone()
 }
 /// A listener whose address is in use, Flight SQL, JSON-RPC or Prometheus, stops the service
-/// command before it opens the store, naming the listener and its address, on IPv4 and IPv6 alike.
-/// `--rpc-port`'s endpoints do not retry on a random port as sc-cli's would
-/// (`rpc_params.rs:264,280`), and an `--experimental-rpc-endpoint` without `retry-random-port`
-/// does not retry (`rpc_params.rs:547`).
+/// command before it opens the store, naming the listener and its address, on IPv4 and IPv6 alike;
+/// no listener retries on another port.
 #[test]
 fn bind_errors_name_the_listener() {
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1167,7 +1139,6 @@ fn bind_errors_name_the_listener() {
         )]),
     )
     .unwrap();
-    let endpoint = format!("listen-addr=127.0.0.1:{port}");
     let named = |name: &str| format!("bind the {name} listener at 127.0.0.1:{port}");
     let named6 = |name: &str| format!("bind the {name} listener at [::1]:{port6}");
     let (p2p, p2p6) = (format!("/ip4/127.0.0.1/tcp/{port}"), format!("/ip6/::1/tcp/{port6}"));
@@ -1176,18 +1147,14 @@ fn bind_errors_name_the_listener() {
         ("--flight-port", port6.as_str(), named6("Flight SQL")),
         ("--rpc-port", port.as_str(), named("JSON-RPC")),
         ("--rpc-port", port6.as_str(), named6("JSON-RPC")),
-        ("--experimental-rpc-endpoint", endpoint.as_str(), named("JSON-RPC")),
         ("--prometheus-port", port.as_str(), named("Prometheus")),
         ("--listen-addr", p2p.as_str(), named("P2P")),
         ("--listen-addr", p2p6.as_str(), named6("P2P")),
     ] {
-        // reason: clap refuses `--port` beside `--listen-addr`.
+        // reason: `--listen-addr` takes the place of `--port`.
         let mut ports = if flag == "--listen-addr" { Vec::new() } else { vec!["--port", "0"] };
-        // reason: clap refuses `--rpc-port` beside `--experimental-rpc-endpoint`.
-        for (other, replaced) in
-            [("--flight-port", "--flight-port"), ("--rpc-port", "--experimental-rpc-endpoint")]
-        {
-            if flag != other && flag != replaced {
+        for other in ["--flight-port", "--rpc-port"] {
+            if flag != other {
                 ports.extend([other, "0"]);
             }
         }
@@ -1228,7 +1195,7 @@ fn a_second_node_on_a_listening_p2p_port_is_refused() {
     let (first, lines) = node_with(
         &chain,
         Some(&directory.path().join("first")),
-        &["--no-prometheus", "--sync=full", "--listen-addr", &p2p],
+        &["--no-prometheus", "--listen-addr", &p2p],
         32,
     );
     let _ = announcements(&lines, [" INFO  P2P addresses="]);
@@ -1258,7 +1225,7 @@ fn a_restart_within_a_second_binds_its_p2p_port() {
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = generated_chain(directory.path());
     let base = directory.path().join("base");
-    let arguments = ["--no-prometheus", "--sync=full", "--listen-addr", p2p.as_str()];
+    let arguments = ["--no-prometheus", "--listen-addr", p2p.as_str()];
     let (first, lines) = node_with(&chain, Some(&base), &arguments, 32);
     let _ = announcements(&lines, [" INFO  P2P addresses="]);
     let accepted = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -1323,143 +1290,44 @@ fn refused_start_writes_nothing() {
     assert!(!output.status.success(), "{stderr}");
     assert!(
         stderr.contains(
-            "error: --state-pruning: refused; Use --state-pruning all to keep every finalized block, or a positive number for the window the store keeps."
+            "error: invalid value '0' for --state-pruning: expected archive-canonical, archive or a positive number"
         ),
         "{stderr}"
     );
     assert!(!base.exists(), "a refused start wrote {}", base.display());
 }
 
+/// A refused option ends the command with its usage error before anything is made, and its value
+/// is never repeated.
 #[test]
-fn full_sync_refusal_creates_neither_a_store_nor_a_network_key() {
+fn a_refusal_precedes_effects_and_repeats_no_value() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let genesis = shukuzo_test_support::generated::genesis();
-    let first = shukuzo_test_support::history::header(1, genesis.hash(), genesis.state_root);
-    let document = shukuzo_test_support::generated::document(&[(first.hash(), 1)]);
-    let chain = directory.path().join("chain.json");
-    fs::write(&chain, &document).unwrap();
-    let outcomes = [false, true].map(|empty_directory| {
-        let base = directory.path().join(if empty_directory { "empty" } else { "fresh" });
-        let store = store_directory(&base, &document);
-        if empty_directory {
-            fs::create_dir_all(&store).unwrap();
-        }
-        let output = command(&[
-            "--chain",
-            chain.to_str().unwrap(),
-            "--base-path",
-            base.to_str().unwrap(),
-            "--sync",
-            "full",
-            "--no-prometheus",
-            "--port",
-            "0",
-            "--rpc-port",
-            "0",
-            "--flight-port",
-            "0",
-        ])
-        .output()
-        .unwrap();
-        (empty_directory, base, store, output)
-    });
-    for (empty_directory, base, store, output) in outcomes {
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert_eq!(output.status.code(), Some(1), "{stderr}");
-        assert!(stderr.contains("--sync full follows GRANDPA from genesis"), "{stderr}");
-        let admission =
-            shukuzo_store::Store::admit_directory(&store, shukuzo_node::service::CACHE_BYTES)
+    let base = directory.path().join("base");
+    for (option, action) in [
+        ("--wasm-runtime-overrides", "Shukuzo runs the chain's own code"),
+        ("--experimental-rpc-endpoint", "Shukuzo serves JSON-RPC at --rpc-port"),
+        ("--dev", "give the chain to follow with --chain"),
+    ] {
+        for log in [&[][..], &["--log", "off"]] {
+            let argument = if option == "--dev" {
+                String::from(option)
+            } else {
+                format!("{option}=private-value")
+            };
+            let output = command(&["--base-path", base.to_str().unwrap(), "--no-prometheus"])
+                .args(log)
+                .arg(&argument)
+                .output()
                 .unwrap();
-        assert!(!admission.exists(), "{}: {stderr}", store.display());
-        assert!(!base.join("chains/generated/network").exists(), "{}: {stderr}", base.display());
-        if empty_directory {
-            assert_eq!(fs::read_dir(&store).unwrap().count(), 0, "{stderr}");
-        } else {
-            assert!(!base.exists(), "{}: {stderr}", base.display());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(2), "{stderr}");
+            let first = stderr.lines().next().unwrap();
+            assert!(first.starts_with(&format!("error: {option}: ")), "{stderr}");
+            assert!(first.contains(action), "{stderr}");
+            assert!(!stderr.contains("private-value"), "{stderr}");
+            assert!(output.stdout.is_empty(), "{stderr}");
+            assert!(!base.exists());
         }
-    }
-}
-
-#[test]
-fn compatibility_refusal_precedes_effects_and_warnings() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let base = directory.path().join("base");
-    let output = command(&[
-        "--chain",
-        "absent-chain.json",
-        "--base-path",
-        base.to_str().unwrap(),
-        "--unsafe-force-node-key-generation",
-        "--node-key",
-        "private-value",
-    ])
-    .output()
-    .unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert_eq!(stderr.lines().count(), 1, "{stderr}");
-    assert!(stderr.starts_with("error: --node-key: refused; "), "{stderr}");
-    assert!(!stderr.contains("private-value"));
-    assert!(!stderr.contains("warning:"));
-    assert_eq!(output.stdout, b"");
-    assert!(!base.exists());
-}
-
-#[test]
-fn malformed_refused_values_name_the_remedy_before_effects() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let base = directory.path().join("base");
-    for (scope, option, remedy) in [
-        ("", "--network-backend", "omit --network-backend"),
-        ("", "--keep-blocks", "Use --blocks-pruning"),
-        ("import", "--keep-blocks", "Use --blocks-pruning"),
-        ("query", "--tracing-receiver", "use --log or RUST_LOG"),
-    ] {
-        let argument = format!("{option}=private-value");
-        let mut child = command(&[]);
-        if !scope.is_empty() {
-            let _ = child.arg(scope);
-        }
-        let _ = child.args(["--base-path", base.to_str().unwrap(), argument.as_str()]);
-        let output = collected(&mut child, None, wait::START);
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert_eq!(output.status.code(), Some(2), "{stderr}");
-        assert_eq!(stderr.lines().count(), 1, "{stderr}");
-        assert!(stderr.starts_with(&format!("error: {option}: refused; ")), "{stderr}");
-        assert!(stderr.contains(remedy), "{stderr}");
-        assert!(!stderr.contains("private-value"), "{stderr}");
-        assert!(output.stdout.is_empty(), "{stderr}");
-        assert!(!base.exists());
-    }
-}
-
-#[test]
-fn compatibility_refusals_survive_disabled_logging() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let base = directory.path().join("base");
-    for (flags, option) in [
-        (&["--unsafe-force-node-key-generation"][..], "--unsafe-force-node-key-generation"),
-        (&["--sync", "fast"][..], "--sync"),
-        (&["--sync", "fast-unsafe"][..], "--sync"),
-    ] {
-        let output = command(&[
-            "--chain",
-            "absent-chain.json",
-            "--base-path",
-            base.to_str().unwrap(),
-            "--log",
-            "off",
-        ])
-        .args(flags)
-        .output()
-        .unwrap();
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert_eq!(output.status.code(), Some(2), "{stderr}");
-        assert_eq!(stderr.lines().count(), 1, "{stderr}");
-        assert!(stderr.starts_with(&format!("error: {option}: refused; ")), "{stderr}");
-        assert!(!stderr.contains("warning:"), "{stderr}");
-        assert!(output.stdout.is_empty(), "{stderr}");
-        assert!(!base.exists());
     }
 }
 
@@ -1628,11 +1496,9 @@ fn execution_format_refusal(artifact: ForeignExecution, check: bool) {
     let _ = cli.args(["--chain", chain.to_str().unwrap(), "--base-path", base.to_str().unwrap()]);
     if !check {
         let _ = cli.args([
-            "--blocks-per-file=32",
-            "--sync=full",
             "--no-prometheus",
             "--reserved-only",
-            "--state-pruning=all",
+            "--state-pruning=archive-canonical",
             "--listen-addr=/ip4/127.0.0.1/tcp/0",
             "--rpc-port=0",
             "--flight-port=0",
@@ -1834,7 +1700,7 @@ fn query_of_a_held_store_names_its_connection() {
     let stderr = String::from_utf8_lossy(&held.stderr);
     assert!(
         stderr.contains(
-            "another Shukuzo process has this store open; to query it, connect to its Flight SQL endpoint with --connect"
+            "another Shukuzo process has this store open; to query it, omit -d and --chain, or name its Flight SQL URI with --connect"
         ),
         "{stderr}"
     );
@@ -1862,15 +1728,13 @@ fn documented_backup_check_preserves_the_backup_and_restores_reads() {
     shukuzo_test_utils::directory::copy(&backup, &working);
     let document = include_str!("../../../../docs/OPERATING.md");
     let example = document.lines().find(|text| text.starts_with("shukuzo check-store ")).unwrap();
-    let args: Vec<_> = example
+    // reason: the guide's line checks a Finney store; this store's chain is the generated one.
+    let mut args: Vec<_> = example
         .split_whitespace()
         .skip(1)
-        .map(|arg| match arg {
-            "SPEC" => chain.to_str().unwrap(),
-            "WORKING_BASE" => working.to_str().unwrap(),
-            arg => arg,
-        })
+        .map(|arg| if arg == "WORKING_BASE" { working.to_str().unwrap() } else { arg })
         .collect();
+    args.extend(["--chain", chain.to_str().unwrap()]);
     assert_eq!(run(&args).stdout, b"Store integrity: ok\n");
     let restored =
         setup::store(&store_directory(&working, &generated.document), &generated.document, 32);

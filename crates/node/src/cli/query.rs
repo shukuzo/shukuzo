@@ -1,18 +1,31 @@
-use crate::cli::{Connection, Format, output};
+use crate::cli::{Format, Location, output};
 use std::path::PathBuf;
 
-#[derive(Debug, clap::Args)]
+/// SQL against the running node or a stopped store; without SQL, a prompt.
+#[derive(Debug)]
 pub struct Query {
-    #[command(flatten)]
-    pub connection: Connection,
-    /// The SQL statement, such as "SELECT number, hash FROM blocks LIMIT 10" (required).
-    pub sql: String,
+    pub source: Source,
+    /// The statement, such as "SELECT number, hash FROM blocks LIMIT 10"; absent, the prompt.
+    pub sql: Option<String>,
     /// A table on standard output, or the rows as JSON, CSV or Parquet.
-    #[arg(long, value_enum, default_value = "table")]
     pub format: Format,
-    /// The file the rows are written to (required for Parquet); standard output otherwise.
-    #[arg(long, value_name = "PATH", required_if_eq("format", "parquet"))]
+    /// The file the rows are written to; standard output otherwise.
     pub output: Option<PathBuf>,
+}
+
+/// What a query reads.
+#[derive(Debug, Clone)]
+pub enum Source {
+    /// A running node's Flight SQL server.
+    Node(url::Url),
+    /// A stopped store.
+    Store(Location),
+}
+
+/// The local node's Flight SQL URI, at its default port.
+pub fn default_uri() -> url::Url {
+    url::Url::parse(&format!("http://127.0.0.1:{}", crate::cli::FLIGHT_PORT))
+        .expect("the default Flight SQL URI parses")
 }
 
 impl Query {

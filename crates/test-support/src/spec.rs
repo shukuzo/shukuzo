@@ -112,3 +112,11 @@ pub fn extension(document: &mut Value, forks: &[AuthoritySetHardFork<Block>]) {
         "timestamp": null, "indexAliases": []
     });
 }
+
+/// The raw chain spec `document` declaring that a new store keeps files of `blocks_per_file`
+/// blocks, as a test chain shortens the file range to cross it with few blocks.
+pub fn declaring_blocks_per_file(document: &[u8], blocks_per_file: u32) -> Vec<u8> {
+    let mut document: Value = serde_json::from_slice(document).unwrap();
+    document["shukuzo"]["blocksPerFile"] = json!(blocks_per_file);
+    serde_json::to_vec(&document).unwrap()
+}

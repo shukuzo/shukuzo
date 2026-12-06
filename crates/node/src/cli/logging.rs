@@ -1,16 +1,14 @@
 //! The process's one event stream.
 //!
 //! It carries Shukuzo's events and every `tracing` event and `log` record of
-//! the SDK, filtered by sc-cli's `--log` directives and `RUST_LOG` as sc-tracing filters them, and
+//! the SDK, filtered by the `--log` directives and `RUST_LOG` as sc-tracing filters them, and
 //! written to standard error by one of three renderers: a terminal, logfmt, or JSON.
 
 use chrono::{DateTime, Local, SecondsFormat, Utc};
-use clap::ValueEnum;
 use core::fmt::Write as _;
 use core::time::Duration;
 use core::{error, fmt};
 use parking_lot::Mutex;
-use sc_cli::SharedParams;
 use serde_json::{Map, Value};
 use std::ffi::OsStr;
 use std::io::{IsTerminal as _, Write};
@@ -66,7 +64,7 @@ const HEARTBEAT: Duration = Duration::from_secs(60);
 const TEXT_COLUMN: usize = 8 + 2 + 10 + 2;
 
 /// The one renderer `--log-format` selects; the terminal and logfmt are chosen by standard error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogFormat {
     /// One JSON object per line.
     Json,
@@ -144,11 +142,11 @@ impl error::Error for LoggingError {
 ///
 /// This is sc-cli's `CliConfiguration::init` (`config.rs:636-688`) with Shukuzo's renderers. sc-tracing's `LoggerBuilder` builds only its
 /// own format, so the subscriber is assembled here from its parts: an `EnvFilter` of its directives
-/// and `tracing-log`'s `LogTracer` for the SDK's `log` records. sc-cli's log reloading, detailed
-/// output and profiling flags configure that format only, so the command line refuses them
-/// (`cli::compat`).
+/// and `tracing-log`'s `LogTracer` for the SDK's `log` records. The SDK's log reloading, detailed
+/// output and profiling options configure that format only, so the node decides them
+/// (`cli::options::DECIDED`).
 pub fn init(
-    shared: &SharedParams,
+    log: &[String],
     format: Option<LogFormat>,
     rust_log: Option<&OsStr>,
     no_color: Option<&OsStr>,
@@ -164,7 +162,7 @@ pub fn init(
     let directives = DIRECTIVES
         .into_iter()
         .chain(rust_log.and_then(OsStr::to_str).into_iter().flat_map(|value| value.split(',')))
-        .chain(shared.log_filters().iter().flat_map(|value| value.split(',')))
+        .chain(log.iter().flat_map(|value| value.split(',')))
         .filter(|directive| !directive.is_empty());
     for directive in directives {
         filter = filter.add_directive(directive.parse().map_err(|source| {
@@ -238,9 +236,18 @@ fn width() -> usize {
 /// Whether standard error is the journal stream systemd names in `JOURNAL_STREAM`, its device and
 /// inode (`systemd.exec(5)`), and not a redirection the variable was inherited across.
 fn journal(stream: Option<&OsStr>) -> Result<bool, LoggingError> {
+    use std::os::fd::AsFd as _;
     use std::os::unix::fs::MetadataExt as _;
     let Some(stream) = stream else { return Ok(false) };
-    let stderr = std::fs::metadata("/dev/stderr").map_err(LoggingError::ReadMetadata)?;
+    // The descriptor itself: `/dev/stderr` is absent without `/dev`, and macOS reports the device
+    // node rather than the file it names.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the journal check reads the descriptor the global subscriber writes to"
+    )]
+    let descriptor =
+        std::io::stderr().as_fd().try_clone_to_owned().map_err(LoggingError::ReadMetadata)?;
+    let stderr = std::fs::File::from(descriptor).metadata().map_err(LoggingError::ReadMetadata)?;
     Ok(stream.to_str() == Some(format!("{}:{}", stderr.dev(), stderr.ino()).as_str()))
 }
 

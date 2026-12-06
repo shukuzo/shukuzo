@@ -293,8 +293,10 @@ fn empty_index_files_still_require_complete_common_availability() {
     );
 }
 
-/// The Index derived over each of two stores holding the slice's kept history, between `first` and
-/// `head`, answers the same and holds the same files: derivation reads only the kept history.
+/// The Index derived over each of two stores holding the slice's kept history answers the same
+/// between `first` and `head`, and holds the same files over the ranges closing has closed:
+/// derivation reads only the kept history. The open blocks at the head answer from memory, so no
+/// file holds them.
 pub(crate) async fn index_derives_alike(
     stores: [(Arc<shukuzo_store::Store>, &std::path::Path); 2],
     first: u32,
@@ -331,6 +333,14 @@ pub(crate) async fn index_derives_alike(
         "the account insertion from the recorded slice was absent"
     );
     assert_eq!(answers[0], answers[1]);
+    let closed = stores.each_ref().map(|(store, _)| {
+        assert_eq!(store.unclosed().unwrap(), None, "a complete range awaits closing");
+        let finalized = store.finalized(None).unwrap().unwrap();
+        let requested = shukuzo_store::import::Requested { entries: None, blocks: first..=head };
+        let history = store.history(&finalized, &[requested], None).unwrap();
+        history.open_blocks().map_or(head, |open| *open.start() - 1)
+    });
+    assert_eq!(closed[0], closed[1], "the stores closed different ranges");
     let chain = Arc::clone(stores[0].0.chain());
     // reason: the files table is read from each store's database, which its open Store holds.
     let directories = stores.map(|(store, directory)| {
@@ -349,7 +359,7 @@ pub(crate) async fn index_derives_alike(
         Indexed { path: source, files: &index_files(source, &index) },
         Indexed { path: target, files: &index_files(target, &index) },
         &chain,
-        first..=head,
+        first..=closed[0],
     )
     .unwrap();
 }

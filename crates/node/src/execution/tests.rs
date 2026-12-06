@@ -94,16 +94,12 @@ fn finish(mut run: Run, elapsed: Duration) {
     }
 }
 
-/// Each slot adds a call to the head's 64, refusing an overflow instead of reducing the head's
-/// share.
+/// Each slot adds a call to the head's 64; the executor refuses a count beyond `u32`.
 #[test]
 fn execution_instance_limits() {
-    assert_eq!(instances(4).unwrap(), 68);
-    assert_eq!(instances(0).unwrap(), 64);
-    assert_matches!(instances(usize::MAX), Err(ExecutionError::Instances));
-    let limit = usize::try_from(u32::MAX).unwrap();
-    assert_eq!(instances(limit - 64).unwrap(), limit);
-    assert_matches!(instances(limit - 63), Err(ExecutionError::Instances));
+    assert_eq!(instances(NonZeroUsize::new(4).unwrap()), 68);
+    assert_eq!(instances(NonZeroUsize::MIN), 65);
+    assert_eq!(instances(NonZeroUsize::MAX), usize::MAX);
 }
 
 /// File geometry is fixed by the store, including the last u32 file boundary.

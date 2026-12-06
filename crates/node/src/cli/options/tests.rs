@@ -1,0 +1,353 @@
+use crate::cli::options::{DECIDED, Decided, Misuse, Takes, UsageError, parse};
+use crate::cli::pruning::{Existence, Mode, Retention};
+use crate::cli::query::Source;
+use crate::cli::{Chain, Cli, Command, Directory, Interfaces, Metrics, NodeKey, Peers, Run};
+use shukuzo_store::pruning::Count;
+use std::ffi::OsString;
+
+fn parsed(arguments: &[&str]) -> Result<Cli, UsageError> {
+    let mut line = vec![OsString::from("shukuzo")];
+    line.extend(arguments.iter().map(OsString::from));
+    parse(&line)
+}
+
+fn run(arguments: &[&str]) -> Run {
+    match parsed(arguments).unwrap().command {
+        Command::Run(run) => run,
+        other => panic!("the service command, not {other:?}"),
+    }
+}
+
+fn misuse(arguments: &[&str]) -> Misuse {
+    *parsed(arguments).unwrap_err().misuse
+}
+
+#[test]
+fn a_bare_command_follows_finney_with_the_node_defaults() {
+    let cli = parsed(&[]).unwrap();
+    assert_eq!(cli.decided, Vec::<&str>::new());
+    let Command::Run(run) = cli.command else { panic!("the service command") };
+    let defaults = Run::default();
+    assert_eq!(run.chain, Chain::Finney);
+    assert_eq!(run.base, Directory::Default);
+    assert_eq!(run.pruning, Retention::default());
+    assert_eq!((run.rpc, run.prometheus), (Interfaces::Localhost, Interfaces::Localhost));
+    assert_eq!(run.metrics, Metrics::Served);
+    assert_eq!(run.ports, defaults.ports);
+    assert_eq!((run.ports.p2p, run.ports.rpc, run.ports.prometheus), (30333, 9944, 9615));
+    assert_eq!(run.ports.flight, 8815);
+    assert_eq!(run.peers, Peers::Any);
+    assert_eq!(run.node_key, NodeKey::Default);
+}
+
+#[test]
+fn every_fact_option_is_read_in_each_spelling() {
+    let run = run(&[
+        "--chain=raw.json",
+        "-d",
+        "/data",
+        "--pruning",
+        "archive-canonical",
+        "--keep-blocks=1000",
+        "--unsafe-rpc-external",
+        "--prometheus-external",
+        "--port",
+        "1",
+        "--rpc-port=2",
+        "--flight-port",
+        "3",
+        "--prometheus-port",
+        "4",
+        "--listen-addr",
+        "/ip4/0.0.0.0/tcp/5",
+        "/ip6/::/tcp/5",
+        "--public-addr",
+        "/dns/node.example/tcp/5",
+        "--bootnodes",
+        "/ip4/1.2.3.4/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp",
+        "--reserved-nodes=/ip4/1.2.3.5/tcp/30333/p2p/12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp",
+        "--reserved-only",
+        "--node-key-file",
+        "/data/key",
+    ]);
+    assert_eq!(run.chain, Chain::File("raw.json".into()));
+    assert_eq!(run.base, Directory::Path("/data".into()));
+    assert_eq!(
+        run.pruning,
+        Retention {
+            states: Some(Mode::ArchiveCanonical),
+            blocks: Some(Mode::Last(1000.try_into().unwrap()))
+        }
+    );
+    assert_eq!((run.rpc, run.prometheus), (Interfaces::All, Interfaces::All));
+    assert_eq!(
+        (run.ports.p2p, run.ports.rpc, run.ports.flight, run.ports.prometheus),
+        (1, 2, 3, 4)
+    );
+    assert_eq!(run.listen.len(), 2);
+    assert_eq!(run.public.len(), 1);
+    assert_eq!((run.bootnodes.len(), run.reserved.len()), (1, 1));
+    assert_eq!(run.peers, Peers::Reserved);
+    assert_eq!(run.node_key, NodeKey::File("/data/key".into()));
+    assert_eq!(self::run(&["--tmp", "--no-prometheus"]).base, Directory::Temporary);
+    assert_eq!(self::run(&["--no-prometheus"]).metrics, Metrics::Off);
+    assert_eq!(self::run(&["--node-key", "0x01"]).node_key, NodeKey::Secret(String::from("0x01")));
+    assert_eq!(self::run(&["--chain", "finney"]).chain, Chain::Finney);
+}
+
+#[test]
+fn a_decided_option_is_accepted_with_its_values_and_named_once() {
+    let cli = parsed(&[
+        "--name",
+        "my-node",
+        "--sync=full",
+        "--rpc-cors",
+        "all",
+        "--name=again",
+        "--rpc-methods",
+        "unsafe",
+        "--port",
+        "30334",
+    ])
+    .unwrap();
+    assert_eq!(cli.decided, ["name", "sync", "rpc-cors", "rpc-methods"]);
+    let Command::Run(run) = cli.command else { panic!("the service command") };
+    assert_eq!(run.ports.p2p, 30334);
+}
+
+#[test]
+fn a_decided_option_reads_exactly_its_values() {
+    let cli = parsed(&[
+        "--rpc-rate-limit-whitelisted-ips",
+        "10.0.0.0/8",
+        "192.168.0.0/16",
+        "--port",
+        "1",
+        "--warm-up-trie-cache",
+        "--rpc-port",
+        "2",
+        "--warm-up-trie-cache=blocking",
+        "--execution",
+        "native",
+        "--allow-private-ipv4",
+    ])
+    .unwrap();
+    assert_eq!(
+        cli.decided,
+        ["rpc-rate-limit-whitelisted-ips", "warm-up-trie-cache", "execution", "allow-private-ipv4"]
+    );
+    let Command::Run(run) = cli.command else { panic!("the service command") };
+    assert_eq!((run.ports.p2p, run.ports.rpc), (1, 2));
+    assert_eq!(misuse(&["--execution"]), Misuse::MissingValue(String::from("--execution")));
+    assert_eq!(misuse(&["--no-mdns=yes"]), Misuse::UnexpectedValue(String::from("--no-mdns")));
+}
+
+#[test]
+fn a_refused_option_names_the_one_action_on_shukuzo() {
+    for option in ["--validator", "--alice", "--force-authoring"] {
+        let error = parsed(&[option]).unwrap_err();
+        assert_eq!(
+            *error.misuse,
+            Misuse::Refused {
+                option: String::from(option),
+                answer: "Shukuzo authors no blocks; remove it"
+            }
+        );
+        let text = error.to_string();
+        assert!(text.starts_with(&format!("error: {option}: Shukuzo authors no blocks")), "{text}");
+        assert!(text.contains("Usage: shukuzo [OPTIONS]"), "{text}");
+    }
+    assert!(matches!(misuse(&["--dev"]), Misuse::Refused { option: _, answer: _ }));
+    assert!(matches!(
+        misuse(&["--wasm-runtime-overrides", "/overrides"]),
+        Misuse::Refused { option: _, answer: _ }
+    ));
+    assert!(matches!(
+        misuse(&["--experimental-rpc-endpoint", "listen-addr=127.0.0.1:9944"]),
+        Misuse::Refused { option: _, answer: _ }
+    ));
+}
+
+#[test]
+fn no_text_names_another_node() {
+    for &Decided { name, takes: _, refusal } in DECIDED {
+        let Some(refusal) = refusal else { continue };
+        let lower = refusal.to_lowercase();
+        assert!(!lower.contains("subtensor") && !lower.contains("stock"), "{name}: {refusal}");
+    }
+}
+
+#[test]
+fn a_misspelled_or_foreign_option_is_unknown() {
+    for option in ["--state-prunning", "--sealing", "--blocks-per-file", "--history-executions"] {
+        assert_eq!(misuse(&[option, "1"]), Misuse::Unexpected(OsString::from(option)));
+    }
+    assert_eq!(misuse(&["-x"]), Misuse::Unexpected(OsString::from("-x")));
+}
+
+#[test]
+fn archive_is_read_as_archive_canonical_and_said_so() {
+    let run = run(&["--state-pruning", "archive", "--blocks-pruning", "archive-canonical"]);
+    assert!(run.pruning.archive());
+    let request = crate::cli::pruning::parse(run.pruning, Existence::New);
+    assert_eq!((request.states, request.blocks), (Count::All, Count::All));
+    assert!(!run_pruning(&["--state-pruning=archive-canonical"]).archive());
+    assert!(matches!(misuse(&["--state-pruning", "all"]), Misuse::InvalidValue(_)));
+    assert!(matches!(misuse(&["--blocks-pruning", "0"]), Misuse::InvalidValue(_)));
+}
+
+fn run_pruning(arguments: &[&str]) -> Retention {
+    run(arguments).pruning
+}
+
+#[test]
+fn an_option_given_twice_is_refused_where_it_states_one_fact() {
+    assert_eq!(misuse(&["--port", "1", "--port", "2"]), Misuse::Duplicate(String::from("--port")));
+    assert_eq!(
+        misuse(&["--state-pruning", "1", "--pruning", "2"]),
+        Misuse::Duplicate(String::from("--pruning"))
+    );
+    assert_eq!(
+        misuse(&["-d", "/a", "--tmp"]),
+        Misuse::Conflict { first: "--base-path", second: "--tmp" }
+    );
+    assert_eq!(
+        misuse(&["--node-key-file", "/k", "--node-key", "01"]),
+        Misuse::Conflict { first: "--node-key-file", second: "--node-key" }
+    );
+}
+
+#[test]
+fn a_subcommand_comes_first() {
+    assert_eq!(misuse(&["--port", "1", "query"]), Misuse::Unexpected(OsString::from("query")));
+    assert_eq!(misuse(&["--name", "x", "status"]), Misuse::Unexpected(OsString::from("status")));
+    assert_eq!(misuse(&["serve"]), Misuse::Unexpected(OsString::from("serve")));
+    assert_eq!(misuse(&["status", "--port", "1"]), Misuse::Unexpected(OsString::from("--port")));
+}
+
+#[test]
+fn help_and_version_are_answered_by_every_command() {
+    assert!(
+        matches!(parsed(&["--help"]).unwrap().command, Command::Help(usage) if usage.contains("Usage: shukuzo [OPTIONS]"))
+    );
+    assert!(matches!(parsed(&["-h"]).unwrap().command, Command::Help(_)));
+    assert!(matches!(parsed(&["-V"]).unwrap().command, Command::Version));
+    for subcommand in ["import", "query", "prove", "verify", "status", "check-store"] {
+        let Command::Help(usage) = parsed(&[subcommand, "--help"]).unwrap().command else {
+            panic!("{subcommand} help")
+        };
+        assert!(usage.contains(&format!("Usage: shukuzo {subcommand}")), "{usage}");
+    }
+}
+
+#[test]
+fn log_options_are_read_by_every_command() {
+    let cli = parsed(&["-l", "sync=debug", "rpc=trace", "--log-format=json"]).unwrap();
+    assert_eq!(cli.log.directives, ["sync=debug", "rpc=trace"]);
+    assert_eq!(cli.log.format, Some(crate::cli::logging::LogFormat::Json));
+    let cli = parsed(&["status", "--log", "info"]).unwrap();
+    assert_eq!(cli.log.directives, ["info"]);
+    assert!(matches!(misuse(&["--log-format", "yaml"]), Misuse::InvalidValue(_)));
+}
+
+#[test]
+fn query_reads_the_running_node_unless_a_store_is_named() {
+    let query = |arguments: &[&str]| match parsed(arguments).unwrap().command {
+        Command::Query(query) => query,
+        other => panic!("query, not {other:?}"),
+    };
+    let prompt = query(&["query"]);
+    assert!(prompt.sql.is_none());
+    assert!(
+        matches!(&prompt.source, Source::Node(uri) if uri == &crate::cli::query::default_uri())
+    );
+    let once = query(&["query", "SELECT 1", "--format", "csv"]);
+    assert_eq!(once.sql.as_deref(), Some("SELECT 1"));
+    let stopped = query(&["query", "-d", "/data", "SELECT 1"]);
+    assert!(matches!(
+        &stopped.source,
+        Source::Store(location) if location.base.as_deref() == Some("/data".as_ref())
+            && location.chain == Chain::Finney
+    ));
+    assert_eq!(
+        misuse(&["query", "--connect", "http://127.0.0.1:8815", "-d", "/data", "SELECT 1"]),
+        Misuse::Conflict { first: "--connect", second: "-d and --chain" }
+    );
+    assert_eq!(
+        misuse(&["query", "SELECT 1", "--format", "parquet"]),
+        Misuse::Requires { option: "--format parquet", required: "--output" }
+    );
+    assert_eq!(
+        misuse(&["query", "--format", "json"]),
+        Misuse::Requires { option: "--format and --output", required: "SQL" }
+    );
+}
+
+#[test]
+fn status_connects_to_an_http_uri_without_user_information() {
+    let Command::Status(status) = parsed(&["status"]).unwrap().command else { panic!("status") };
+    assert_eq!(status.uri.as_str(), "http://127.0.0.1:9944/");
+    let Command::Status(status) =
+        parsed(&["status", "--connect", "http://node:9944"]).unwrap().command
+    else {
+        panic!("status")
+    };
+    assert_eq!(status.uri.as_str(), "http://node:9944/");
+    for refused in ["ws://node:9944", "http://user:secret@node:9944"] {
+        let refusal = parsed(&["status", "--connect", refused]).unwrap_err().to_string();
+        assert!(refusal.contains("HTTP JSON-RPC URI without user information"), "{refusal}");
+        assert!(!refusal.contains("secret"), "{refusal}");
+    }
+    for former in [&["--chain", "test"][..], &["-d", "store"], &["--prometheus-uri", "http://x"]] {
+        let line = [&["status"][..], former].concat();
+        assert!(matches!(misuse(&line), Misuse::Unexpected(_)), "{former:?}");
+    }
+    assert_eq!(
+        misuse(&["status", "--uri", "http://node"]),
+        Misuse::Unexpected(OsString::from("--uri"))
+    );
+}
+
+#[test]
+fn import_requires_its_source() {
+    assert_eq!(misuse(&["import"]), Misuse::Missing("--source"));
+    let Command::Import(import) =
+        parsed(&["import", "--source", "/old/db/full", "-d", "/data", "--pruning", "256"])
+            .unwrap()
+            .command
+    else {
+        panic!("import")
+    };
+    assert_eq!(import.source, std::path::Path::new("/old/db/full"));
+    assert_eq!(import.location.base.as_deref(), Some("/data".as_ref()));
+    assert_eq!(import.pruning.states, Some(Mode::Last(256.try_into().unwrap())));
+}
+
+#[test]
+fn verify_takes_its_proof_and_a_chain_alone() {
+    let Command::Verify(verify) = parsed(&["verify", "proof.bin"]).unwrap().command else {
+        panic!("verify")
+    };
+    assert_eq!((verify.chain, verify.proof), (Chain::Finney, "proof.bin".into()));
+    assert_eq!(misuse(&["verify"]), Misuse::Missing("<PROOF>"));
+    assert_eq!(misuse(&["verify", "-d", "/data", "p"]), Misuse::Unexpected(OsString::from("-d")));
+}
+
+#[test]
+fn the_decided_list_is_sorted_once_and_holds_no_fact() {
+    let names = DECIDED.iter().map(|decided| decided.name).collect::<Vec<_>>();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(names, sorted);
+    for name in names {
+        let fact = parsed(&[&format!("--{name}")]);
+        if let Err(error) = &fact {
+            assert!(!matches!(*error.misuse, Misuse::Unexpected(_)), "--{name}");
+        }
+        if let Ok(cli) = fact {
+            assert_eq!(cli.decided, [name], "--{name} is read as a fact");
+        }
+    }
+    assert!(DECIDED.iter().any(|decided| decided.takes == Takes::OptionalValue));
+}

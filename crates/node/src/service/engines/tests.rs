@@ -2,7 +2,6 @@ use core::sync::atomic::{AtomicBool, AtomicUsize};
 use core::time::Duration;
 use std::sync::Arc;
 
-use sc_cli::SubstrateCli as _;
 use sc_client_api::HeaderBackend as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_test_support::{generated, history, justification};
@@ -18,21 +17,17 @@ async fn historical_worker_records_its_terminal_partial_range() {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let path = directory.path().join("chain.json");
     std::fs::write(&path, &document).unwrap();
-    let cli = crate::cli::Cli::try_from_iter([
-        "shukuzo",
-        "--chain",
-        path.to_str().unwrap(),
-        "--base-path",
-        directory.path().to_str().unwrap(),
-        "--no-prometheus",
-    ])
-    .unwrap();
-    let crate::cli::Subcommand::Run(run) = &cli.command else {
-        panic!("service command");
-    };
-    let config = cli.create_configuration(run, tokio::runtime::Handle::current()).unwrap();
-    let (chain, storage) =
-        crate::service::chain(&config, &document, None, run.store_params.blocks_per_file).unwrap();
+    let (_, config) = crate::tests::configured(
+        &document,
+        &[
+            "--chain",
+            path.to_str().unwrap(),
+            "--base-path",
+            directory.path().to_str().unwrap(),
+            "--no-prometheus",
+        ],
+    );
+    let (chain, storage) = crate::service::chain(&config, &document, None, None).unwrap();
     std::fs::create_dir_all(
         std::path::Path::new(&crate::service::store_directory(&config.data_path)).parent().unwrap(),
     )
@@ -85,8 +80,7 @@ async fn historical_worker_records_its_terminal_partial_range() {
     .unwrap();
     let tasks = {
         let partial =
-            crate::service::new_partial(&config, Arc::clone(&store), storage.clone(), None)
-                .unwrap();
+            crate::service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
         let before = partial.parts.client.info();
         let code = storage.top[sp_storage::well_known_keys::CODE].clone();
         let network = shukuzo_test_support::network::peer(&store.chain().genesis_hash());

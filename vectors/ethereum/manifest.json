@@ -2,7 +2,7 @@
   "format_version": 1,
   "repository": "https://github.com/RaoFoundation/subtensor",
   "commit": "d1718c99c34cf96abbf2bf09c0e9e48b945c76f5",
-  "comment": "These contracts use the recorded Finney node-subtensor reference. The served flag identifies registered methods. The source for an individual fact may name a newer revision when it supplies additional runtime behavior. The reference assembles the Ethereum modules at https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/node/src/ethereum.rs#L407.",
+  "comment": "These contracts state what the node answers for each Ethereum JSON-RPC method Subtensor declares at the recorded commit. The served flag identifies registered methods. The source for an individual fact may name a newer revision when it supplies additional runtime behavior. Subtensor assembles the Ethereum modules at https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/node/src/ethereum.rs#L407.",
   "shapes": {
     "Quantity": {
       "json": "0x-prefixed minimal hexadecimal unsigned integer, zero is 0x0; quantities retain their declared U256 or U64 width.",
@@ -406,8 +406,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "No wire change. Retain numeric 1 as a documented legacy constant because this node uses native Subtensor networking; inventing an Ethereum peer version would be false.",
-      "comment": "protocol_version returns numeric 1. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/client.rs#L41"
+      "intended_differences": "No wire change. Retain numeric 1 as a documented legacy constant because this node uses native Subtensor networking; inventing an Ethereum peer version would be false."
     },
     {
       "method": "eth_syncing",
@@ -423,8 +422,7 @@
         "Native major-sync oracle and best-seen synchronization height."
       ],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "No extra Ethereum readiness condition is added to syncing. With no asynchronous mapping head, exact projection/source gaps remain request errors; false keeps its native major-sync meaning.",
-      "comment": "syncing tests is_major_syncing and returns false or native current/highest heights. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/client.rs#L45"
+      "intended_differences": "No extra Ethereum readiness condition is added to syncing. With no asynchronous mapping head, exact projection/source gaps remain request errors; false keeps its native major-sync meaning."
     },
     {
       "method": "eth_coinbase",
@@ -443,8 +441,7 @@
         "The beneficiary is read from the stored Ethereum.CurrentBlock header at the native best hash, without executing the runtime."
       ],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "No changed beneficiary meaning. Propagate unavailable source/decoding failures through native availability errors because a missing block cannot identify a beneficiary.",
-      "comment": "author reads current_block(best_hash).header.beneficiary. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/client.rs#L71"
+      "intended_differences": "No changed beneficiary meaning. Propagate unavailable source/decoding failures through native availability errors because a missing block cannot identify a beneficiary."
     },
     {
       "method": "eth_accounts",
@@ -456,8 +453,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "Always [] and no development signer, including when a reference node enables its optional known-account signer; a history node must not hold signing accounts.",
-      "comment": "accounts enumerates configured signers; node/src/ethereum.rs:213 makes the development signer optional. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/client.rs#L80"
+      "intended_differences": "Always [] and no development signer: a history node holds no signing accounts."
     },
     {
       "method": "eth_blockNumber",
@@ -471,8 +467,7 @@
       ],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "No wire difference. Keep native best_number as the only head because a derived index cannot select a second chain.",
-      "comment": "block_number returns native best_number. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/client.rs#L88"
+      "intended_differences": "No wire difference. Keep native best_number as the only head because a derived index cannot select a second chain."
     },
     {
       "method": "eth_chainId",
@@ -489,8 +484,7 @@
       ],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "No successful-answer difference. Runtime failure remains an error, and a captured state supplies the one chain identity; no Frontier or network-name chain ID is stored.",
-      "comment": "chain_id calls the runtime at best_hash and returns Some(U64). https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/client.rs#L94"
+      "intended_differences": "No successful-answer difference. Runtime failure remains an error, and a captured state supplies the one chain identity; no Frontier or network-name chain ID is stored."
     },
     {
       "method": "eth_getBlockByHash",
@@ -521,8 +515,7 @@
       ],
       "service_facts": [],
       "below_window": "Below the window answer only if a retained PostLog::Block plus any required status/fee sources supplies every requested field. A PreLog::Block supplies transactions but not the committed header; that requires runtime output. A digest with only hashes cannot supply a formatted block. Missing sources return historical-data-unavailable; null requires conclusive absence, not a search restricted to the window.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D4. A mined block reports the parent quote as baseFeePerGas. Stock reports the block's post-state quote, which applies to the next block. A successful quote supplies this field in every supported Ethereum API version, including v1, as in stock. D2. Mined type-2 gasPrice matches the receipt price actually charged. Stock uses the next block quote and a nominal tip, which can both differ from the charge. D3. Mined type-4 gasPrice matches the receipt price actually charged. Stock reports the fee cap. The charging rule has test coverage for type 4 and the sampled Finney history contains no mined type-4 vector. Missing quotes or runtime versions raise an availability error.",
-      "comment": "Block handlers select CurrentBlock and statuses; eth/mod.rs:546 formats full/hash-only transactions and timestamp seconds. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/block.rs#L51"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D4. A mined block reports the parent quote as baseFeePerGas. A successful quote supplies this field in every supported Ethereum API version, including v1. D2. Mined type-2 gasPrice matches the receipt price actually charged. D3. Mined type-4 gasPrice matches the receipt price actually charged. The charging rule has test coverage for type 4 and the sampled Finney history contains no mined type-4 vector. Missing quotes or runtime versions raise an availability error."
     },
     {
       "method": "eth_getBlockByNumber",
@@ -557,8 +550,7 @@
         "The pending fee is read from the overlay after pending_block. A failed read omits baseFeePerGas and uses zero as the base for type-2 pricing."
       ],
       "below_window": "Below the window answer only if a retained PostLog::Block plus any required status/fee sources supplies every requested field. A PreLog::Block supplies transactions but not the committed header; that requires runtime output. A digest with only hashes cannot supply a formatted block. Missing sources return historical-data-unavailable; null requires conclusive absence, not a search restricted to the window.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D4. A mined block reports the parent quote as baseFeePerGas. Stock reports the block's post-state quote, which applies to the next block. A successful quote supplies this field in every supported Ethereum API version, including v1, as in stock. D2. Mined type-2 gasPrice matches the receipt price actually charged. Stock uses the next block quote and a nominal tip, which can both differ from the charge. D3. Mined type-4 gasPrice matches the receipt price actually charged. Stock reports the fee cap. The charging rule has test coverage for type 4 and the sampled Finney history contains no mined type-4 vector. A missing mined quote or runtime version raises an availability error. Full pending replies require a status count, hashes and indexes consistent with the runtime block.",
-      "comment": "Block handlers select CurrentBlock and statuses; eth/mod.rs:546 formats full/hash-only transactions and timestamp seconds. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/block.rs#L51"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D4. A mined block reports the parent quote as baseFeePerGas. A successful quote supplies this field in every supported Ethereum API version, including v1. D2. Mined type-2 gasPrice matches the receipt price actually charged. D3. Mined type-4 gasPrice matches the receipt price actually charged. The charging rule has test coverage for type 4 and the sampled Finney history contains no mined type-4 vector. A missing mined quote or runtime version raises an availability error. Full pending replies require a status count, hashes and indexes consistent with the runtime block."
     },
     {
       "method": "eth_getBlockTransactionCountByHash",
@@ -582,8 +574,7 @@
       ],
       "service_facts": [],
       "below_window": "Below the window a retained complete transaction-hash vector or full block digest answers the count without receipts, statuses or state. If the digest has only a block hash and no kept block payload, return unavailable. Null requires conclusive absence.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. No unrelated receipt/status/fee read is required.",
-      "comment": "Count handlers return block transaction length; the pending branch instead counts native ready extrinsics at line 195. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/block.rs#L183"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. No unrelated receipt/status/fee read is required."
     },
     {
       "method": "eth_getBlockTransactionCountByNumber",
@@ -609,8 +600,7 @@
         "Header counts use connection admission; Ethereum values are read from pallet storage without executing the runtime."
       ],
       "below_window": "Below the window a retained complete transaction-hash vector or full block digest answers the count without receipts, statuses or state. If the digest has only a block hash and no kept block payload, return unavailable. Null requires conclusive absence.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. No unrelated receipt/status/fee read is required.",
-      "comment": "Count handlers return block transaction length; the pending branch instead counts native ready extrinsics at line 195. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/block.rs#L183"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. No unrelated receipt/status/fee read is required."
     },
     {
       "method": "eth_getBlockReceipts",
@@ -641,8 +631,7 @@
         "For v0 receipts, status is the stored root low byte and root is omitted, as in stock."
       ],
       "below_window": "Below the window missing receipt, status, state or parent fee sources return historical-data-unavailable. Never change prices or omit receipts. A range crossing any unavailable source fails completely.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D1. Receipts report the amount actually charged per gas. With spec 373 onward, stock can overstate this amount by including a tip that the runtime discards or by reporting the signed legacy/type-1 bid. Missing quotes or runtime versions raise an availability error. One pass replaces repeated whole-block cloning and prefix scans, preserving gas/log positions without quadratic work.",
-      "comment": "block_transaction_receipts calls individual receipt formatting for every status; transaction.rs:221 interprets gas formats. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/block.rs#L207"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D1. Receipts report the amount actually charged per gas. From spec 373 onward this excludes a tip the runtime discards and is not the signed legacy/type-1 bid. Missing quotes or runtime versions raise an availability error. One pass replaces repeated whole-block cloning and prefix scans, preserving gas/log positions without quadratic work."
     },
     {
       "method": "eth_getUncleCountByBlockHash",
@@ -660,8 +649,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "None. Keep selector-independent zero, because this chain constructs no ommers; unavailable historical state does not affect the constant.",
-      "comment": "Uncle counts ignore their arguments and return zero. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/block.rs#L230"
+      "intended_differences": "None. Keep selector-independent zero, because this chain constructs no ommers; unavailable historical state does not affect the constant."
     },
     {
       "method": "eth_getUncleCountByBlockNumber",
@@ -679,8 +667,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "None. Keep selector-independent zero, because this chain constructs no ommers; unavailable historical state does not affect the constant.",
-      "comment": "Uncle counts ignore their arguments and return zero. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/block.rs#L230"
+      "intended_differences": "None. Keep selector-independent zero, because this chain constructs no ommers; unavailable historical state does not affect the constant."
     },
     {
       "method": "eth_getUncleByBlockHashAndIndex",
@@ -703,8 +690,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "None. Keep selector-independent null, because this chain constructs no ommers; no new lookup or selector-validation error is introduced.",
-      "comment": "Uncle object handlers ignore their arguments and return None. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/block.rs#L238"
+      "intended_differences": "None. Keep selector-independent null, because this chain constructs no ommers; no new lookup or selector-validation error is introduced."
     },
     {
       "method": "eth_getUncleByBlockNumberAndIndex",
@@ -727,8 +713,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "None. Keep selector-independent null, because this chain constructs no ommers; no new lookup or selector-validation error is introduced.",
-      "comment": "Uncle object handlers ignore their arguments and return None. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/block.rs#L238"
+      "intended_differences": "None. Keep selector-independent null, because this chain constructs no ommers; no new lookup or selector-validation error is introduced."
     },
     {
       "method": "eth_getTransactionByHash",
@@ -757,8 +742,7 @@
         "Complete coherent ready-plus-queued fork-aware pool inventory."
       ],
       "below_window": "Below the window answer only where retained sources supply the complete requested transaction fields and any required execution price. A locator hit with discarded payload returns historical-data-unavailable; a miss returns null only with complete relevant coverage.",
-      "intended_differences": "Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D2. Mined type-2 gasPrice matches the receipt price actually charged. Stock uses the next block quote and a nominal tip, which can both differ from the charge. D3. Mined type-4 gasPrice matches the receipt price actually charged. Stock reports the fee cap. The charging rule has test coverage for type 4 and the sampled Finney history contains no mined type-4 vector. Missing quotes or runtime versions raise an availability error. Bounded complete pool translation uses one captured inventory rather than repeatedly collecting unrelated pool snapshots; incomplete pool inventory is not a successful miss.",
-      "comment": "transaction_by_hash first reads indexed inclusion, then translates ready/future extrinsics and returns a matching Ethereum transaction. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/transaction.rs#L49"
+      "intended_differences": "Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D2. Mined type-2 gasPrice matches the receipt price actually charged. D3. Mined type-4 gasPrice matches the receipt price actually charged. The charging rule has test coverage for type 4 and the sampled Finney history contains no mined type-4 vector. Missing quotes or runtime versions raise an availability error. Bounded complete pool translation uses one captured inventory rather than repeatedly collecting unrelated pool snapshots; incomplete pool inventory is not a successful miss."
     },
     {
       "method": "eth_getTransactionByBlockHashAndIndex",
@@ -789,8 +773,7 @@
       ],
       "service_facts": [],
       "below_window": "Below the window answer only where retained sources supply the complete requested transaction fields and any required execution price. A locator hit with discarded payload returns historical-data-unavailable; a miss returns null only with complete relevant coverage.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D2. Mined type-2 gasPrice matches the receipt price actually charged. Stock uses the next block quote and a nominal tip, which can both differ from the charge. D3. Mined type-4 gasPrice matches the receipt price actually charged. Stock reports the fee cap. The charging rule has test coverage for type 4 and the sampled Finney history contains no mined type-4 vector. Missing quotes or runtime versions raise an availability error. An out-of-range Ethereum position returns null rather than an internal error; it is ordinary absence, not a server failure.",
-      "comment": "Transaction-by-position handlers index Ethereum transactions and statuses and currently error on out-of-bounds positions. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/transaction.rs#L139"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D2. Mined type-2 gasPrice matches the receipt price actually charged. D3. Mined type-4 gasPrice matches the receipt price actually charged. The charging rule has test coverage for type 4 and the sampled Finney history contains no mined type-4 vector. Missing quotes or runtime versions raise an availability error. An out-of-range Ethereum position returns null rather than an internal error; it is ordinary absence, not a server failure."
     },
     {
       "method": "eth_getTransactionByBlockNumberAndIndex",
@@ -824,8 +807,7 @@
         "Block reads use connection admission; Ethereum values are read from pallet storage without executing the runtime. Status identity and position must match the selected transaction."
       ],
       "below_window": "Below the window answer only where retained sources supply the complete requested transaction fields and any required execution price. A locator hit with discarded payload returns historical-data-unavailable; a miss returns null only with complete relevant coverage.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D2. Mined type-2 gasPrice matches the receipt price actually charged. Stock uses the next block quote and a nominal tip, which can both differ from the charge. D3. Mined type-4 gasPrice matches the receipt price actually charged. Stock reports the fee cap. The charging rule has test coverage for type 4 and the sampled Finney history contains no mined type-4 vector. Missing quotes or runtime versions raise an availability error. An out-of-range Ethereum position returns null rather than an internal error; it is ordinary absence, not a server failure.",
-      "comment": "Transaction-by-position handlers index Ethereum transactions and statuses and error on out-of-bounds positions. Pending has no block ID and returns null. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/transaction.rs#L139"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D2. Mined type-2 gasPrice matches the receipt price actually charged. D3. Mined type-4 gasPrice matches the receipt price actually charged. The charging rule has test coverage for type 4 and the sampled Finney history contains no mined type-4 vector. Missing quotes or runtime versions raise an availability error. An out-of-range Ethereum position returns null rather than an internal error; it is ordinary absence, not a server failure."
     },
     {
       "method": "eth_getTransactionReceipt",
@@ -854,8 +836,7 @@
         "For v0 receipts, status is the stored root low byte and root is omitted, as in stock."
       ],
       "below_window": "Below the window missing receipt, status, state or parent fee sources return historical-data-unavailable. Never change prices or omit receipts. A range crossing any unavailable source fails completely.",
-      "intended_differences": "Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D1. Receipts report the amount actually charged per gas. With spec 373 onward, stock can overstate this amount by including a tip that the runtime discards or by reporting the signed legacy/type-1 bid. Missing quotes or runtime versions raise an availability error. Historical cumulative/per-transaction gas semantics and log offsets use full-width arithmetic, avoiding narrowed legacy gas sums.",
-      "comment": "transaction_receipt joins block, receipt and status and calculates gas/log prefixes; line 305 defaults a failed parent fee call to zero. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/transaction.rs#L203"
+      "intended_differences": "Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. D1. Receipts report the amount actually charged per gas. From spec 373 onward this excludes a tip the runtime discards and is not the signed legacy/type-1 bid. Missing quotes or runtime versions raise an availability error. Historical cumulative/per-transaction gas semantics and log offsets use full-width arithmetic, avoiding narrowed legacy gas sums."
     },
     {
       "method": "eth_getBalance",
@@ -886,8 +867,7 @@
         "Owned ready candidates and inherent context only for pending."
       ],
       "below_window": "Below the public state window return historical-data-unavailable with requested identity and captured readable bounds. Authenticated absence within an available state alone yields zero/empty code. An internally kept execution predecessor grants no public state access.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Runtime account mapping, decimal conversion and retained nonce ownership determine the answer; no identity-mapped System account is assumed. Pending uses the predicted slot start when it is valid, while stock uses wall-clock milliseconds. Pending preparation returns runtime call errors and rolls back and skips invalid inherents or transactions. Pending uses the ready transactions at the captured parent. Pending applies only inherents when the runtime requires it. Pending state is reused while the parent, ready transactions and slot are the same. Ethereum hash selectors use the retained occurrence and its state. An incomplete lookup returns an availability error.",
-      "comment": "Stock state readers use the account runtime APIs and can substitute zero or empty bytes for some absent or failed reads. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/state.rs#L46"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Runtime account mapping, decimal conversion and retained nonce ownership determine the answer; no identity-mapped System account is assumed. Pending uses the predicted slot start when it is valid, never the wall clock. Pending preparation returns runtime call errors and rolls back and skips invalid inherents or transactions. Pending uses the ready transactions at the captured parent. Pending applies only inherents when the runtime requires it. Pending state is reused while the parent, ready transactions and slot are the same. Ethereum hash selectors use the retained occurrence and its state. An incomplete lookup returns an availability error."
     },
     {
       "method": "eth_getTransactionCount",
@@ -917,8 +897,7 @@
         "Current ready transactions in pool order."
       ],
       "below_window": "Below the public state window return historical-data-unavailable with requested identity and captured readable bounds. Authenticated absence within an available state alone yields zero/empty code. An internally kept execution predecessor grants no public state access.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Runtime account mapping, decimal conversion and retained nonce ownership determine the answer; no identity-mapped System account is assumed. Ethereum hash selectors use the retained occurrence and its state. An incomplete lookup returns an availability error.",
-      "comment": "Stock state readers use the account runtime APIs and can substitute zero or empty bytes for some absent or failed reads. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/state.rs#L117"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Runtime account mapping, decimal conversion and retained nonce ownership determine the answer; no identity-mapped System account is assumed. Ethereum hash selectors use the retained occurrence and its state. An incomplete lookup returns an availability error."
     },
     {
       "method": "eth_getCode",
@@ -949,8 +928,7 @@
         "Owned ready candidates and inherent context only for pending."
       ],
       "below_window": "Below the public state window return historical-data-unavailable with requested identity and captured readable bounds. Authenticated absence within an available state alone yields zero/empty code. An internally kept execution predecessor grants no public state access.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Runtime account mapping, decimal conversion and retained nonce ownership determine the answer; no identity-mapped System account is assumed. Pending uses the predicted slot start when it is valid, while stock uses wall-clock milliseconds. Pending preparation returns runtime call errors and rolls back and skips invalid inherents or transactions. Pending uses the ready transactions at the captured parent. Pending applies only inherents when the runtime requires it. Pending state is reused while the parent, ready transactions and slot are the same. Ethereum hash selectors use the retained occurrence and its state. An incomplete lookup returns an availability error.",
-      "comment": "Stock state readers use the account runtime APIs and can substitute zero or empty bytes for some absent or failed reads. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/state.rs#L170"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Runtime account mapping, decimal conversion and retained nonce ownership determine the answer; no identity-mapped System account is assumed. Pending uses the predicted slot start when it is valid, never the wall clock. Pending preparation returns runtime call errors and rolls back and skips invalid inherents or transactions. Pending uses the ready transactions at the captured parent. Pending applies only inherents when the runtime requires it. Pending state is reused while the parent, ready transactions and slot are the same. Ethereum hash selectors use the retained occurrence and its state. An incomplete lookup returns an availability error."
     },
     {
       "method": "eth_getStorageAt",
@@ -986,8 +964,7 @@
         "Owned ready candidates and inherent context only for pending."
       ],
       "below_window": "Below the public state window return historical-data-unavailable with requested identity and captured readable bounds. Authenticated absence within an available state alone yields zero/empty code. An internally kept execution predecessor grants no public state access.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Runtime account mapping, decimal conversion and retained nonce ownership determine the answer; no identity-mapped System account is assumed. Pending uses the predicted slot start when it is valid, while stock uses wall-clock milliseconds. Pending preparation returns runtime call errors and rolls back and skips invalid inherents or transactions. Pending uses the ready transactions at the captured parent. Pending applies only inherents when the runtime requires it. Pending state is reused while the parent, ready transactions and slot are the same. Ethereum hash selectors use the retained occurrence and its state. An incomplete lookup returns an availability error.",
-      "comment": "Stock state readers use the account runtime APIs and can substitute zero or empty bytes for some absent or failed reads. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/state.rs#L84"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Runtime account mapping, decimal conversion and retained nonce ownership determine the answer; no identity-mapped System account is assumed. Pending uses the predicted slot start when it is valid, never the wall clock. Pending preparation returns runtime call errors and rolls back and skips invalid inherents or transactions. Pending uses the ready transactions at the captured parent. Pending applies only inherents when the runtime requires it. Pending state is reused while the parent, ready transactions and slot are the same. Ethereum hash selectors use the retained occurrence and its state. An incomplete lookup returns an availability error."
     },
     {
       "method": "eth_call",
@@ -1024,8 +1001,7 @@
         "For pending, read the gas allowance from pending state. Creation and destination calls through version 3 run on pending state. A destination call on versions 4 to 6 runs at the best block with the requested overrides."
       ],
       "below_window": "Below the public state window return historical-data-unavailable with requested identity and captured readable bounds. Authenticated absence within an available state alone yields zero/empty code. An internally kept execution predecessor grants no public state access.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Unknown hashes never become pending. Overrides also apply to creation and to destination calls through API version 3. State replaces slots before stateDiff patches them, and a failed enumeration or clear aborts the request. A full state replacement is refused before a slot exceeds the shared RPC input allowance, so retained deletions cannot grow without bound. With the full default 512 MiB input allowance available, an isolated empty replacement of a single account admits 458,074 existing slots on x86-64, including the end-of-scan credit. At the matched Finney block 8,867,846 the three largest accounts were 0xda71c1786a80596d20ca1f2529d51040eb91eb1c (118,543 slots), 0x61eea4770d7e15e7036f8632f4bcb33af1af1e25 (34,709) and 0x2cc611c0c47c30f6e291487ee55996b2ae726522 (20,480). The pinned reference scans without that admission limit. Any other call whose overrides would hold more than the shared RPC input allowance is refused too, where the pinned reference has no such bound. Balance and nonce overrides use the runtime's account mapping. A code override clears the cached size and hash so runtime reads see the replacement. Unavailable account mapping or denomination details produce an explicit error. Pending uses the predicted slot start when it is valid, while stock uses wall-clock milliseconds. Pending preparation returns runtime call errors and rolls back and skips invalid inherents or transactions. Pending uses the ready transactions at the captured parent. Pending applies only inherents when the runtime requires it. Pending state is reused while the parent, ready transactions and slot are the same. The execution multiplier is fixed at stock's default of 10, and startup refuses --execute-gas-limit-multiplier. API version 6 uses signed authorization items in the format the runtime accepts. Only a well-formed Solidity Error(string) adds a reason, and the original revert data is returned.",
-      "comment": "Stock resolves a runtime API, treats an unresolved hash as pending and applies state before stateDiff. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/execute.rs#L79, https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/execute.rs#L1245."
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Unknown hashes never become pending. Overrides also apply to creation and to destination calls through API version 3. State replaces slots before stateDiff patches them, and a failed enumeration or clear aborts the request. A full state replacement is refused before a slot exceeds the shared RPC input allowance, so retained deletions cannot grow without bound. With the full default 512 MiB input allowance available, an isolated empty replacement of a single account admits 458,074 existing slots on x86-64, including the end-of-scan credit. At the matched Finney block 8,867,846 the three largest accounts were 0xda71c1786a80596d20ca1f2529d51040eb91eb1c (118,543 slots), 0x61eea4770d7e15e7036f8632f4bcb33af1af1e25 (34,709) and 0x2cc611c0c47c30f6e291487ee55996b2ae726522 (20,480). Any other call whose overrides would hold more than the shared RPC input allowance is refused too. Balance and nonce overrides use the runtime's account mapping. A code override clears the cached size and hash so runtime reads see the replacement. Unavailable account mapping or denomination details produce an explicit error. Pending uses the predicted slot start when it is valid, never the wall clock. Pending preparation returns runtime call errors and rolls back and skips invalid inherents or transactions. Pending uses the ready transactions at the captured parent. Pending applies only inherents when the runtime requires it. Pending state is reused while the parent, ready transactions and slot are the same. The execution multiplier is fixed at 10 and is not an option. API version 6 uses signed authorization items in the format the runtime accepts. Only a well-formed Solidity Error(string) adds a reason, and the original revert data is returned."
     },
     {
       "method": "eth_estimateGas",
@@ -1057,8 +1033,7 @@
         "For pending, check multiplier support and the sender's available balance in pending state. Read the block gas limit at the best block and run each attempt independently at that block."
       ],
       "below_window": "Below the public state window return historical-data-unavailable with requested identity and captured readable bounds. Authenticated absence within an available state alone yields zero/empty code. An internally kept execution predecessor grants no public state access.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Unknown hashes never become pending. Bound the entire probe sequence, retain permits until synchronous execution completes, and verify the returned bound in ordinary mode; a per-probe gas cap or dropped request does not bound total work or interrupt Wasm. The quantity from a bounded search is sufficient and can differ from stock's binary search. A missing runtime API or block can change which availability error is returned, and a failed gas multiplier query returns its error. The estimate validates the request and runs a precompile even when stock's empty-input shortcut returns 21,000 before checking gas, fees or funds. On the matched Finney block 8,867,449 the empty-input ECRECOVER request estimates 24,000 gas here and 21,000 on stock. Pending uses the predicted slot start when it is valid, while stock uses wall-clock milliseconds. Pending preparation returns runtime call errors and rolls back and skips invalid inherents or transactions. Pending uses the ready transactions at the captured parent. Pending applies only inherents when the runtime requires it. Pending state is reused while the parent, ready transactions and slot are the same. The execution multiplier is fixed at stock's default of 10, and startup refuses --execute-gas-limit-multiplier. API version 6 uses signed authorization items in the format the runtime accepts. Only a well-formed Solidity Error(string) adds a reason, and the original revert data is returned.",
-      "comment": "estimate_gas resolves state and pending separately, uses runtime-sensitive simulation and runs several gas probes. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/execute.rs#L535"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Unknown hashes never become pending. Bound the entire probe sequence, retain permits until synchronous execution completes, and verify the returned bound in ordinary mode; a per-probe gas cap or dropped request does not bound total work or interrupt Wasm. The quantity from a bounded search is sufficient and need not be the least that succeeds. A missing runtime API or block can change which availability error is returned, and a failed gas multiplier query returns its error. The estimate validates the request and runs a precompile also for empty input, never answering 21,000 before checking gas, fees or funds. On Finney block 8,867,449 the empty-input ECRECOVER request estimates 24,000 gas. Pending uses the predicted slot start when it is valid, never the wall clock. Pending preparation returns runtime call errors and rolls back and skips invalid inherents or transactions. Pending uses the ready transactions at the captured parent. Pending applies only inherents when the runtime requires it. Pending state is reused while the parent, ready transactions and slot are the same. The execution multiplier is fixed at 10 and is not an option. API version 6 uses signed authorization items in the format the runtime accepts. Only a well-formed Solidity Error(string) adds a reason, and the original revert data is returned."
     },
     {
       "method": "eth_pendingTransactions",
@@ -1077,8 +1052,7 @@
         "Complete coherent fork-aware ready/queued pool inventory."
       ],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "Capture complete ready and queued membership once and bound translation; separate ready/futures reads cannot promise a coherent inventory. Shukuzo reads both sets from the same published native pool view.",
-      "comment": "pending_transactions concatenates ready and future pool extrinsics before runtime filtering. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/submit.rs#L180"
+      "intended_differences": "Capture complete ready and queued membership once and bound translation; separate ready/futures reads cannot promise a coherent inventory. Shukuzo reads both sets from the same published native pool view."
     },
     {
       "method": "eth_gasPrice",
@@ -1095,8 +1069,7 @@
       ],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "No successful-answer difference. Preserve the selected runtime quote and propagate failures; it is never reused as a universal historical execution price.",
-      "comment": "gas_price invokes the runtime at best_hash. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/fee.rs#L43"
+      "intended_differences": "No successful-answer difference. Preserve the selected runtime quote and propagate failures; it is never reused as a universal historical execution price."
     },
     {
       "method": "eth_feeHistory",
@@ -1119,7 +1092,7 @@
         }
       ],
       "result": "FeeHistory",
-      "answer": "At most 1024 canonical included blocks ending at the selected block, shortening only at genesis, never at a pruning gap. Use execution-entry base fees, header gas ratios and exact gas-weighted percentiles of actual rewards; trailing fee is the newest post-state runtime next-block quote. Pending has no included fee interval and errors. For zero count preserve the reference single-selected-block result from its saturating lower-bound calculation; no pruning gap is clipped.",
+      "answer": "At most 1024 canonical included blocks ending at the selected block, shortening only at genesis, never at a pruning gap. Use execution-entry base fees, header gas ratios and exact gas-weighted percentiles of actual rewards; trailing fee is the newest post-state runtime next-block quote. Pending has no included fee interval and errors. A zero count answers the single selected block; no pruning gap is clipped.",
       "selectors": "block",
       "native_facts": [
         "Info",
@@ -1135,8 +1108,7 @@
         "Startup refuses --fee-history-limit because the interval is reconstructed from retained history."
       ],
       "below_window": "A required unavailable parent fee source, block or receipt fails the request. Tip-free blocks need no receipt reads for rewards.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. D5. Fee history shifts stock's base-fee rows to the parent quotes and ends with the exact newest post-state quote. Stock projects this last value from floating-point gas fullness. D6. Reward percentiles weight the actual price above the base fee by gas used. Stock reports nominal tips, including tips discarded from spec 373 onward. Missing quotes or runtime versions raise an availability error. Rebuild from retained history immediately after restart with no cache horizon, stale height-keyed fork rows or skipped samples. Preserve U256 prices, validate finite ordered percentiles instead of clamping, compute exact weighted quantiles instead of rounded cache buckets, and include empty-block rows. Reject block_count over 1024 before narrowing instead of silently clamping/truncating.",
-      "comment": "fee_history clamps the count, skips missing cache rows, clamps/rounds percentiles and predicts a trailing fee from gas fullness. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/fee.rs#L52"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. D5. Fee history reports each block's parent quote as its base fee and ends with the exact newest post-state quote, never one projected from gas fullness. D6. Reward percentiles weight the actual price above the base fee by gas used. Tips the runtime discards from spec 373 onward count as no reward. Missing quotes or runtime versions raise an availability error. Rebuild from retained history immediately after restart with no cache horizon, stale height-keyed fork rows or skipped samples. Preserve U256 prices, validate finite ordered percentiles instead of clamping, compute exact weighted quantiles instead of rounded cache buckets, and include empty-block rows. Reject block_count over 1024 before narrowing instead of silently clamping/truncating."
     },
     {
       "method": "eth_maxPriorityFeePerGas",
@@ -1157,8 +1129,7 @@
       ],
       "service_facts": [],
       "below_window": "A required unavailable parent fee source, block or receipt fails the request. Tip-free blocks need no receipt reads for rewards.",
-      "intended_differences": "D7. The recent-20/60th-percentile minimum uses the actual rewards from D6. A known zero minimum determines the answer immediately. Stock's nominal tips can give a positive value when no priority fee was paid. Missing quotes or runtime versions raise an availability error. Calculate required rows from retained canonical sources after restart.",
-      "comment": "max_priority_fee_per_gas takes the minimum of available cache 60th-percentile rows over twenty heights, defaulting no samples to zero. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/fee.rs#L173"
+      "intended_differences": "D7. The recent-20/60th-percentile minimum uses the actual rewards from D6. A known zero minimum determines the answer immediately. Missing quotes or runtime versions raise an availability error. Calculate required rows from retained canonical sources after restart."
     },
     {
       "method": "eth_mining",
@@ -1170,8 +1141,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "Non-authoring answer is always false; a reference authority may return true. The product has no mining/authoring role.",
-      "comment": "is_mining returns the configured is_authority value. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/mining.rs#L32"
+      "intended_differences": "Always false: the node has no mining or authoring role."
     },
     {
       "method": "eth_hashrate",
@@ -1183,8 +1153,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "None. Preserve the defined non-authoring compatibility answer because it requires no historical source.",
-      "comment": "hashrate returns zero. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/mining.rs#L36"
+      "intended_differences": "None. Preserve the defined non-authoring compatibility answer because it requires no historical source."
     },
     {
       "method": "eth_getWork",
@@ -1196,8 +1165,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "No wire change. Keep the three zero hashes because this bounded stateless compatibility result needs neither mining work nor an unsupported-method error.",
-      "comment": "work returns Work::default; rpc-core/src/types/work.rs:49 serializes its three hashes without a number. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/mining.rs#L40"
+      "intended_differences": "No wire change. Keep the three zero hashes because this bounded stateless compatibility result needs neither mining work nor an unsupported-method error."
     },
     {
       "method": "eth_submitHashrate",
@@ -1220,8 +1188,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "None. Preserve the defined non-authoring compatibility answer because it requires no historical source.",
-      "comment": "submit_hashrate returns false. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/mining.rs#L44"
+      "intended_differences": "None. Preserve the defined non-authoring compatibility answer because it requires no historical source."
     },
     {
       "method": "eth_submitWork",
@@ -1249,8 +1216,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "None. Preserve the defined non-authoring compatibility answer because it requires no historical source.",
-      "comment": "submit_work returns false. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/mining.rs#L48"
+      "intended_differences": "None. Preserve the defined non-authoring compatibility answer because it requires no historical source."
     },
     {
       "method": "eth_sendTransaction",
@@ -1268,8 +1234,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "After parameter decoding Shukuzo reports no signer available before inspecting any request field. With no signer and a mismatched chain ID, stock reports chain id is mismatch. The recorded request and replies are in vectors/finney/ethereum-signing-disabled.json.",
-      "comment": "send_transaction ultimately returns internal_err(\"no signer available\") when no signer owns the requested account. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/submit.rs#L51"
+      "intended_differences": "After parameter decoding Shukuzo reports no signer available before inspecting any request field. The recorded request and replies are in vectors/finney/ethereum-signing-disabled.json."
     },
     {
       "method": "eth_sendRawTransaction",
@@ -1294,8 +1259,7 @@
         "SDK transaction pool submission and its established validation/error formatting."
       ],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "No successful-answer difference. Keep runtime conversion and pool validation; bound envelope decoding and native admission without introducing a signer, native-extrinsic hash result or submission-mirroring pool.",
-      "comment": "send_raw_transaction decodes the envelope, converts at best_hash, submits it and returns transaction.hash; line 237 dispatches conversion API versions. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/submit.rs#L157"
+      "intended_differences": "No successful-answer difference. Keep runtime conversion and pool validation; bound envelope decoding and native admission without introducing a signer, native-extrinsic hash result or submission-mirroring pool."
     },
     {
       "method": "eth_newFilter",
@@ -1318,8 +1282,7 @@
         "Client admission, filter predicate/cursor, idle clock and lease registry."
       ],
       "below_window": "Creation does not claim historical availability. A later query needing discarded history errors under the log-range contract; no range is silently clipped.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. The filter ID alone authorizes reads, idle renewal and removal. Only creation is charged to the creating connection's quota. Stock issues sequential IDs and Shukuzo issues unpredictable IDs. Successful use renews the volatile lease. IDs do not repeat during the endpoint's lifetime, and restart drops all leases. Return complete results or an error, propagate query failures, and apply one incremental work/byte/result bound to hash and range queries. Match positional alternatives directly without Cartesian expansion or dropping null wildcards; safe/finalized use native finality. Derive logs and original indices in one ordered receipt pass; missing sources cannot become no-match blocks. Reject contradictory hash/range selectors instead of silently ignoring a supplied range; one request must select one log domain.",
-      "comment": "new_filter stores a log predicate; create_filter initializes last_poll at best height. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/filter.rs#L149"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. The filter ID alone authorizes reads, idle renewal and removal. Only creation is charged to the creating connection's quota. IDs are unpredictable, never sequential. Successful use renews the volatile lease. IDs do not repeat during the endpoint's lifetime, and restart drops all leases. Return complete results or an error, propagate query failures, and apply one incremental work/byte/result bound to hash and range queries. Match positional alternatives directly without Cartesian expansion or dropping null wildcards; safe/finalized use native finality. Derive logs and original indices in one ordered receipt pass; missing sources cannot become no-match blocks. Reject contradictory hash/range selectors instead of silently ignoring a supplied range; one request must select one log domain."
     },
     {
       "method": "eth_newBlockFilter",
@@ -1336,8 +1299,7 @@
         "Client admission, branch cursor, idle clock and lease registry."
       ],
       "below_window": "No historical range is requested. Later cursor/source gaps return an explicit gap error without consuming undelivered changes.",
-      "intended_differences": "The filter ID alone authorizes reads, idle renewal and removal. Only creation is charged to the creating connection's quota. Stock issues sequential IDs and Shukuzo issues unpredictable IDs. Successful use renews the volatile lease. IDs do not repeat during the endpoint's lifetime, and restart drops all leases. Preserve creation-height inclusion; later progress follows native routes so same-height replacement is visible rather than lost to a height-only cursor.",
-      "comment": "new_block_filter stores Block; first block changes iterate last_poll through best inclusive at line 320. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/filter.rs#L153"
+      "intended_differences": "The filter ID alone authorizes reads, idle renewal and removal. Only creation is charged to the creating connection's quota. IDs are unpredictable, never sequential. Successful use renews the volatile lease. IDs do not repeat during the endpoint's lifetime, and restart drops all leases. Preserve creation-height inclusion; later progress follows native routes so same-height replacement is visible rather than lost to a height-only cursor."
     },
     {
       "method": "eth_newPendingTransactionFilter",
@@ -1356,8 +1318,7 @@
         "Client admission, filter lease and a complete bounded fork-aware pool event boundary with owned transaction payloads."
       ],
       "below_window": "No historical range is requested. An expired/overflowed event cursor returns an explicit gap error.",
-      "intended_differences": "The filter ID alone authorizes reads, idle renewal and removal. Only creation is charged to the creating connection's quota. Stock issues sequential IDs and Shukuzo issues unpredictable IDs. Successful use renews the volatile lease. IDs do not repeat during the endpoint's lifetime, and restart drops all leases. Use complete readiness/promotion events instead of differences between ready snapshots, so a transaction entering and leaving between polls is observable. Registration waits for a public loss-detecting fork-aware event interface; a downstream queue cannot repair silently dropped SDK notifications.",
-      "comment": "new_pending_transaction_filter records ready hashes as a baseline; changes computes snapshot set differences at line 249. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/filter.rs#L157"
+      "intended_differences": "The filter ID alone authorizes reads, idle renewal and removal. Only creation is charged to the creating connection's quota. IDs are unpredictable, never sequential. Successful use renews the volatile lease. IDs do not repeat during the endpoint's lifetime, and restart drops all leases. Use complete readiness/promotion events instead of differences between ready snapshots, so a transaction entering and leaving between polls is observable. Registration waits for a public loss-detecting fork-aware event interface; a downstream queue cannot repair silently dropped SDK notifications."
     },
     {
       "method": "eth_getFilterChanges",
@@ -1385,8 +1346,7 @@
         "Filter lease, owned native retracted/enacted routes and source leases, complete pool events for pending filters."
       ],
       "below_window": "Never clip to the window or skip a missing middle source. Missing receipts or incomplete coverage fail the whole query; [] means a complete successful evaluation. A cursor overtaken by pruning fails explicitly without advancing.",
-      "intended_differences": "The filter ID alone authorizes reads, idle renewal and removal. Only creation is charged to the creating connection's quota. Stock issues sequential IDs and Shukuzo issues unpredictable IDs. Successful use renews the volatile lease. IDs do not repeat during the endpoint's lifetime, and restart drops all leases. Return complete results or an error, propagate query failures, and apply one incremental work/byte/result bound to hash and range queries. Match positional alternatives directly without Cartesian expansion or dropping null wildcards; safe/finalized use native finality. Derive logs and original indices in one ordered receipt pass; missing sources cannot become no-match blocks. Advance only after complete successful encoding, so failed/concurrent polls cannot consume undelivered results. Use branch routes to emit removed logs and replacement blocks. Complete pending events replace snapshot differences; do no runtime/source work under a global filter lock. Reject contradictory hash/range selectors instead of silently ignoring a supplied range; one request must select one log domain. For log results the 10,000-log bound is fixed at stock's default and cannot be configured.",
-      "comment": "filter_changes advances numeric cursors before fallible reads, computes pending set differences under the shared lock and emits only removed:false logs. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/filter.rs#L161"
+      "intended_differences": "The filter ID alone authorizes reads, idle renewal and removal. Only creation is charged to the creating connection's quota. IDs are unpredictable, never sequential. Successful use renews the volatile lease. IDs do not repeat during the endpoint's lifetime, and restart drops all leases. Return complete results or an error, propagate query failures, and apply one incremental work/byte/result bound to hash and range queries. Match positional alternatives directly without Cartesian expansion or dropping null wildcards; safe/finalized use native finality. Derive logs and original indices in one ordered receipt pass; missing sources cannot become no-match blocks. Advance only after complete successful encoding, so failed/concurrent polls cannot consume undelivered results. Use branch routes to emit removed logs and replacement blocks. Complete pending events replace snapshot differences; do no runtime/source work under a global filter lock. Reject contradictory hash/range selectors instead of silently ignoring a supplied range; one request must select one log domain. For log results the 10,000-log bound is fixed and is not an option."
     },
     {
       "method": "eth_getFilterLogs",
@@ -1413,8 +1373,7 @@
         "Filter lease registry."
       ],
       "below_window": "Never clip to the window or skip a missing middle source. Missing receipts or incomplete coverage fail the whole query; [] means a complete successful evaluation. A cursor overtaken by pruning fails explicitly without advancing.",
-      "intended_differences": "The filter ID alone authorizes reads, idle renewal and removal. Only creation is charged to the creating connection's quota. Stock issues sequential IDs and Shukuzo issues unpredictable IDs. Successful use renews the volatile lease. IDs do not repeat during the endpoint's lifetime, and restart drops all leases. Return complete results or an error, propagate query failures, and apply one incremental work/byte/result bound to hash and range queries. Match positional alternatives directly without Cartesian expansion or dropping null wildcards; safe/finalized use native finality. Derive logs and original indices in one ordered receipt pass; missing sources cannot become no-match blocks. Reject contradictory hash/range selectors instead of silently ignoring a supplied range; one request must select one log domain. For log results the 10,000-log bound is fixed at stock's default and cannot be configured.",
-      "comment": "filter_logs evaluates the stored log filter with the range reader and does not update last_poll. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/filter.rs#L370"
+      "intended_differences": "The filter ID alone authorizes reads, idle renewal and removal. Only creation is charged to the creating connection's quota. IDs are unpredictable, never sequential. Successful use renews the volatile lease. IDs do not repeat during the endpoint's lifetime, and restart drops all leases. Return complete results or an error, propagate query failures, and apply one incremental work/byte/result bound to hash and range queries. Match positional alternatives directly without Cartesian expansion or dropping null wildcards; safe/finalized use native finality. Derive logs and original indices in one ordered receipt pass; missing sources cannot become no-match blocks. Reject contradictory hash/range selectors instead of silently ignoring a supplied range; one request must select one log domain. For log results the 10,000-log bound is fixed and is not an option."
     },
     {
       "method": "eth_uninstallFilter",
@@ -1427,15 +1386,14 @@
         }
       ],
       "result": "Bool",
-      "answer": "Remove an existing lease and return true. Missing/expired/restarted ID returns the reference -32603 Filter id ... does not exist. error, not false.",
+      "answer": "Remove an existing lease and return true. Missing/expired/restarted ID returns the -32603 Filter id ... does not exist. error, not false.",
       "selectors": "none",
       "native_facts": [],
       "service_facts": [
         "Filter lease registry and owned resources."
       ],
       "below_window": "No historical selector; this answer is independent of discarded history.",
-      "intended_differences": "The filter ID alone authorizes reads, idle renewal and removal. Only creation is charged to the creating connection's quota. Stock issues sequential IDs and Shukuzo issues unpredictable IDs. No unknown-ID wire change. Preserve the missing-filter error because no correctness or resource defect justifies replacing it with false; removal drops all owned charges/registrations and IDs cannot address later leases.",
-      "comment": "uninstall_filter returns true after removal and internal_err for a missing ID. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/filter.rs#L446"
+      "intended_differences": "The filter ID alone authorizes reads, idle renewal and removal. Only creation is charged to the creating connection's quota. IDs are unpredictable, never sequential. No unknown-ID wire change. Preserve the missing-filter error because no correctness or resource defect justifies replacing it with false; removal drops all owned charges/registrations and IDs cannot address later leases."
     },
     {
       "method": "eth_getLogs",
@@ -1460,8 +1418,7 @@
       ],
       "service_facts": [],
       "below_window": "Never clip to the window or skip a missing middle source. Missing receipts or incomplete coverage fail the whole query; [] means a complete successful evaluation. A cursor overtaken by pruning fails explicitly without advancing.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Return complete results or an error, propagate query failures, and apply one incremental work/byte/result bound to hash and range queries. Match positional alternatives directly without Cartesian expansion or dropping null wildcards; safe/finalized use native finality. Derive logs and original indices in one ordered receipt pass; missing sources cannot become no-match blocks. Reject contradictory hash/range selectors instead of silently ignoring a supplied range; one request must select one log domain. For log results the 10,000-log bound is fixed at stock's default and cannot be configured.",
-      "comment": "logs branches into hash/range reads; indexed failures are swallowed at line 585 and missing direct sources skipped at line 717. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth/filter.rs#L463"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Return complete results or an error, propagate query failures, and apply one incremental work/byte/result bound to hash and range queries. Match positional alternatives directly without Cartesian expansion or dropping null wildcards; safe/finalized use native finality. Derive logs and original indices in one ordered receipt pass; missing sources cannot become no-match blocks. Reject contradictory hash/range selectors instead of silently ignoring a supplied range; one request must select one log domain. For log results the 10,000-log bound is fixed and is not an option."
     },
     {
       "method": "eth_subscribe",
@@ -1493,8 +1450,7 @@
         "Connection registration, bounded owned route/source queues, native sync transitions and complete loss-detecting fork-aware pool events."
       ],
       "below_window": "No historical backfill is implied. Missing sources or irrecoverable route/pruning/pool gaps terminate detectably; close the WebSocket when a compatible terminal error cannot express the gap. Never continue with a successful incomplete stream.",
-      "intended_differences": "Return complete results or an error, propagate query failures, and apply one incremental work/byte/result bound to hash and range queries. Match positional alternatives directly without Cartesian expansion or dropping null wildcards; safe/finalized use native finality. Derive logs and original indices in one ordered receipt pass; missing sources cannot become no-match blocks. Deliver removed logs and intermediate enacted heads, use timestamp seconds consistently with ordinary blocks, and preserve subscriptions through major-sync transitions or terminate explicitly. Own bounded queues/registrations and release them on disconnect; overflow is an explicit gap, never silent loss. Complete pending events require a public SDK boundary before registration. Log subscriptions reject contradictory hash and range selectors. The other subscription kinds accept and ignore a well-typed filter.",
-      "comment": "subscribe registers four kinds; notifications use new-best additions, raw timestamp milliseconds and an unbounded input channel. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/eth_pubsub.rs#L230"
+      "intended_differences": "Return complete results or an error, propagate query failures, and apply one incremental work/byte/result bound to hash and range queries. Match positional alternatives directly without Cartesian expansion or dropping null wildcards; safe/finalized use native finality. Derive logs and original indices in one ordered receipt pass; missing sources cannot become no-match blocks. Deliver removed logs and intermediate enacted heads, use timestamp seconds consistently with ordinary blocks, and preserve subscriptions through major-sync transitions or terminate explicitly. Own bounded queues/registrations and release them on disconnect; overflow is an explicit gap, never silent loss. Complete pending events require a public SDK boundary before registration. Log subscriptions reject contradictory hash and range selectors. The other subscription kinds accept and ignore a well-typed filter."
     },
     {
       "method": "eth_unsubscribe",
@@ -1514,8 +1470,7 @@
         "Connection-owned subscription registration."
       ],
       "below_window": "No historical selector; cleanup is independent of discarded history.",
-      "intended_differences": "No boolean-result change. Drop owned queues, registrations and source leases with the connection/subscription so disconnected subscribers do not remain in notification sink lists.",
-      "comment": "The subscription declaration generates eth_unsubscribe through jsonrpsee. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc-core/src/eth_pubsub.rs#L31"
+      "intended_differences": "No boolean-result change. Drop owned queues, registrations and source leases with the connection/subscription so disconnected subscribers do not remain in notification sink lists."
     },
     {
       "method": "net_version",
@@ -1534,8 +1489,7 @@
         "A runtime chain-id failure returns -32603 with fetch runtime chain id failed and no data, as in stock."
       ],
       "below_window": "No historical selector; best state availability is required.",
-      "intended_differences": "No successful-answer difference. Preserve runtime-derived chain ID and propagate failures, because the network name cannot determine signing identity.",
-      "comment": "version calls runtime chain_id at best_hash and formats decimal text. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/net.rs#L58"
+      "intended_differences": "No successful-answer difference. Preserve runtime-derived chain ID and propagate failures, because the network name cannot determine signing identity."
     },
     {
       "method": "net_peerCount",
@@ -1549,8 +1503,7 @@
         "Native network sync_num_connected."
       ],
       "below_window": "No historical selector; the value describes current native peers.",
-      "intended_differences": "No wire change. Preserve the configured hexadecimal native sync-peer count; it makes no claim to Ethereum peer-protocol support.",
-      "comment": "Net is constructed with peer_count_as_hex true; vendor/frontier/client/rpc/src/net.rs:68 reads sync_num_connected. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/node/src/ethereum.rs#L327"
+      "intended_differences": "No wire change. Preserve the configured hexadecimal native sync-peer count; it makes no claim to Ethereum peer-protocol support."
     },
     {
       "method": "net_listening",
@@ -1564,8 +1517,7 @@
         "Native network listening-address events/current owned address set."
       ],
       "below_window": "No historical selector; the value describes current native listeners.",
-      "intended_differences": "Return actual native listener status instead of unconditional true, because a node with no listening address is not listening.",
-      "comment": "is_listening returns constant true without consulting its network. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/net.rs#L76"
+      "intended_differences": "Return actual native listener status instead of unconditional true, because a node with no listening address is not listening."
     },
     {
       "method": "web3_clientVersion",
@@ -1579,8 +1531,7 @@
         "Node build identity."
       ],
       "below_window": "No historical selector; runtime or history availability is irrelevant.",
-      "intended_differences": "Identify the node build instead of the runtime and fc-rpc package, because clients/operators need to distinguish node releases running the same runtime.",
-      "comment": "client_version constructs runtime spec/version and RPC package text. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/web3.rs#L56"
+      "intended_differences": "Identify the node build instead of the runtime and fc-rpc package, because clients/operators need to distinguish node releases running the same runtime."
     },
     {
       "method": "web3_sha3",
@@ -1598,8 +1549,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "No historical selector; this is a pure bounded byte operation.",
-      "intended_differences": "No digest difference. Retain Keccak-256 under ordinary request byte/work admission because the name sha3 must not select a different hash.",
-      "comment": "sha3 returns keccak_256 of the supplied bytes. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/web3.rs#L73"
+      "intended_differences": "No digest difference. Retain Keccak-256 under ordinary request byte/work admission because the name sha3 must not select a different hash."
     },
     {
       "method": "debug_getRawHeader",
@@ -1624,8 +1574,7 @@
         "Retained header reads use connection admission; Ethereum values are read from pallet storage without executing the runtime."
       ],
       "below_window": "A retained PostLog::Block can supply the raw header/block below the window without fee/status supplements. A PreLog::Block supplies transactions but not the committed header; that requires runtime output. A hash-only digest cannot. Missing source returns unavailable; null requires conclusive absence.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Preserve original encodings and committed roots; raw output adds no tracing or alternate Ethereum proof trie.",
-      "comment": "The raw handler obtains the included block and serializes its header/block with RLP. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/debug.rs#L164"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Preserve original encodings and committed roots; raw output adds no tracing or alternate Ethereum proof trie."
     },
     {
       "method": "debug_getRawBlock",
@@ -1650,8 +1599,7 @@
         "Retained block reads use connection admission; Ethereum values are read from pallet storage without executing the runtime."
       ],
       "below_window": "A retained PostLog::Block can supply the raw header/block below the window without fee/status supplements. A PreLog::Block supplies transactions but not the committed header; that requires runtime output. A hash-only digest cannot. Missing source returns unavailable; null requires conclusive absence.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Preserve original encodings and committed roots; raw output adds no tracing or alternate Ethereum proof trie.",
-      "comment": "The raw handler obtains the included block and serializes its header/block with RLP. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/debug.rs#L169"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Preserve original encodings and committed roots; raw output adds no tracing or alternate Ethereum proof trie."
     },
     {
       "method": "debug_getRawTransaction",
@@ -1675,8 +1623,7 @@
       ],
       "service_facts": [],
       "below_window": "A retained PreLog::Block or PostLog::Block supplies the original signed envelope. A retained transaction hash vector supplies the occurrence. Rendering its envelope requires the selected state. An uncovered lookup returns an availability error.",
-      "intended_differences": "Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Return original signed envelope bytes without formatting or fee reconstruction. No pending-pool search is added, preserving the included-only contract.",
-      "comment": "raw_transaction resolves an included canonical transaction then uses EnvelopedEncodable. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/debug.rs#L174"
+      "intended_differences": "Source/decoding/index failures are explicit availability errors rather than null, zero or empty successes; locator misses prove absence only with complete relevant coverage. Return original signed envelope bytes without formatting or fee reconstruction. No pending-pool search is added, preserving the included-only contract."
     },
     {
       "method": "debug_getRawReceipts",
@@ -1702,8 +1649,7 @@
         "Block resolution uses connection admission; Ethereum values are read from pallet storage without executing the runtime."
       ],
       "below_window": "Below the window discarded receipts return unavailable; never [] merely because they were pruned or decoding failed. A known empty set is []; an unknown explicit block is an error.",
-      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Missing receipt sources and unknown explicit blocks error instead of becoming []; only authenticated empty receipts or pending (no included set) return an empty array. Encode the same legacy conversion and typed receipts as stock. No fee projection or replay is needed.",
-      "comment": "raw_receipts encodes receipts but defaults an unavailable set to an empty vector. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/debug.rs#L179"
+      "intended_differences": "Resolve latest from native best, honor requireCanonical and retained forks, and reject out-of-range u32 heights instead of saturating; this prevents index-selected heads, ignored canonicality and numeric aliases. Missing receipt sources and unknown explicit blocks error instead of becoming []; only authenticated empty receipts or pending (no included set) return an empty array. Legacy receipts are converted and typed receipts encoded as the runtime's Ethereum types define them. No fee projection or replay is needed."
     },
     {
       "method": "debug_getBadBlocks",
@@ -1721,8 +1667,7 @@
       "native_facts": [],
       "service_facts": [],
       "below_window": "Always []; no historical source is read.",
-      "intended_differences": "None. Preserve the reference empty array because this raw-data method does not expose a separate Ethereum consensus bad-block inventory.",
-      "comment": "bad_blocks ignores the selector and returns an empty vector. https://github.com/RaoFoundation/subtensor/blob/d1718c99c34cf96abbf2bf09c0e9e48b945c76f5/vendor/frontier/client/rpc/src/debug.rs#L187"
+      "intended_differences": "Always []: this raw-data method has no separate Ethereum consensus bad-block inventory."
     }
   ]
 }

@@ -2256,8 +2256,7 @@ fn incomplete_imported_history_returns_no_light_proofs() {
         let _ =
             shukuzo_store::testing::record_ancestry(&store, vec![(ancestor.clone(), Vec::new())])
                 .unwrap();
-        let partial =
-            shukuzo_node::service::new_partial(&config, store, genesis_storage, None).unwrap();
+        let partial = shukuzo_node::service::new_partial(&config, store, genesis_storage).unwrap();
         assert_eq!(partial.parts.client.info().finalized_hash, checkpoint.hash());
         let mut pair =
             Pair::connect(config, partial, requesting.path(), &input, &flags, None).await;

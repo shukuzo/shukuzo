@@ -4,7 +4,6 @@ use std::sync::{Arc, mpsc};
 
 use futures::FutureExt as _;
 use parity_scale_codec::Encode as _;
-use sc_cli::SubstrateCli as _;
 use sc_client_api::AuxStore as _;
 use sc_consensus::{
     BlockImport as _, BlockImportParams, ForkChoiceStrategy, ImportResult, StateAction,
@@ -55,23 +54,18 @@ async fn crossed_consensus_has_zero_sdk_writers() {
         .unwrap();
         let path = directory.path().join("chain.json");
         std::fs::write(&path, &document).unwrap();
-        let cli = crate::cli::Cli::try_from_iter([
-            "shukuzo",
-            "--chain",
-            path.to_str().unwrap(),
-            "--base-path",
-            directory.path().to_str().unwrap(),
-            "--no-prometheus",
-            "--sync=full",
-        ])
-        .unwrap();
-        let crate::cli::Subcommand::Run(run) = &cli.command else {
-            panic!("service command");
-        };
-        let config = cli.create_configuration(run, tokio::runtime::Handle::current()).unwrap();
-        let (chain, storage) =
-            crate::service::chain(&config, &document, None, run.store_params.blocks_per_file)
-                .unwrap();
+        let (_, mut config) = crate::tests::configured(
+            &document,
+            &[
+                "--chain",
+                path.to_str().unwrap(),
+                "--base-path",
+                directory.path().to_str().unwrap(),
+                "--no-prometheus",
+            ],
+        );
+        config.network.sync_mode = sc_network::config::SyncMode::Full;
+        let (chain, storage) = crate::service::chain(&config, &document, None, None).unwrap();
         std::fs::create_dir_all(
             std::path::Path::new(&crate::service::store_directory(&config.data_path))
                 .parent()
@@ -92,8 +86,7 @@ async fn crossed_consensus_has_zero_sdk_writers() {
             &crate::tests::RANDOMNESS,
         )
         .unwrap();
-        let partial =
-            crate::service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+        let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
         let (link, serving, imports, registration) = (
             partial.parts.link,
             partial.parts.serving,
@@ -399,22 +392,18 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let path = directory.path().join("chain.json");
     std::fs::write(&path, &document).unwrap();
-    let cli = crate::cli::Cli::try_from_iter([
-        "shukuzo",
-        "--chain",
-        path.to_str().unwrap(),
-        "--base-path",
-        directory.path().to_str().unwrap(),
-        "--no-prometheus",
-        "--sync=full",
-    ])
-    .unwrap();
-    let crate::cli::Subcommand::Run(run) = &cli.command else {
-        panic!("service command");
-    };
-    let config = cli.create_configuration(run, tokio::runtime::Handle::current()).unwrap();
-    let (chain, storage) =
-        crate::service::chain(&config, &document, None, run.store_params.blocks_per_file).unwrap();
+    let (_, mut config) = crate::tests::configured(
+        &document,
+        &[
+            "--chain",
+            path.to_str().unwrap(),
+            "--base-path",
+            directory.path().to_str().unwrap(),
+            "--no-prometheus",
+        ],
+    );
+    config.network.sync_mode = sc_network::config::SyncMode::Full;
+    let (chain, storage) = crate::service::chain(&config, &document, None, None).unwrap();
     std::fs::create_dir_all(
         std::path::Path::new(&crate::service::store_directory(&config.data_path)).parent().unwrap(),
     )
@@ -433,7 +422,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         &crate::tests::RANDOMNESS,
     )
     .unwrap();
-    let partial = crate::service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+    let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let rpc = babe_rpc::module(&partial, &store);
     let engines = &partial.parts.consensus;
     let absent = babe_rpc::unchanged(&rpc, engines).await;
@@ -575,8 +564,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     shukuzo_test_support::service::shutdown(partial.task_manager).await;
     shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
 
-    let (chain, storage) =
-        crate::service::chain(&config, &document, None, run.store_params.blocks_per_file).unwrap();
+    let (chain, storage) = crate::service::chain(&config, &document, None, None).unwrap();
     let store = shukuzo_store::Store::open(
         &crate::service::store_directory(&config.data_path),
         chain,
@@ -591,7 +579,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         &crate::tests::RANDOMNESS,
     )
     .unwrap();
-    let partial = crate::service::new_partial(&config, Arc::clone(&store), storage, None).unwrap();
+    let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let rpc = babe_rpc::module(&partial, &store);
     assert_eq!(babe_rpc::unchanged(&rpc, &partial.parts.consensus).await, before_import);
     let publication = partial.parts.consensus.state();

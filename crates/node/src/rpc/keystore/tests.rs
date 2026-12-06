@@ -43,16 +43,12 @@ async fn a_generational_keystore_is_refused() {
     std::fs::create_dir(&path).unwrap();
     std::fs::write(path.join("HEAD"), [1, 0, 0, 0, 1, 0, 0, 0]).unwrap();
     let chain = directory.path().join("chain.json");
-    std::fs::write(&chain, shukuzo_test_support::generated::document(&[])).unwrap();
-    let cli = crate::cli::Cli::try_from_iter([
-        "shukuzo",
-        "--chain",
-        chain.to_str().unwrap(),
-        "--base-path",
-        directory.path().to_str().unwrap(),
-    ])
-    .unwrap();
-    let mut config = crate::cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap();
+    let document = shukuzo_test_support::generated::document(&[]);
+    std::fs::write(&chain, &document).unwrap();
+    let (_, mut config) = crate::tests::configured(
+        &document,
+        &["--chain", chain.to_str().unwrap(), "--base-path", directory.path().to_str().unwrap()],
+    );
     config.keystore = KeystoreConfig::Path { path: path.clone(), password: None };
     let refusal = super::prepare(&config).map(drop).unwrap_err().to_string();
     assert!(refusal.contains(&format!("keystore {}", path.display())), "{refusal}");

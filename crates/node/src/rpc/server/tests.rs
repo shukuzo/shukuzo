@@ -921,10 +921,11 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
     assert!(bind(&config, &tokio::runtime::Handle::current()).is_err());
     let mut available = endpoint;
     available.listen_addr.set_port(0);
-    available.cors = None;
-    available.rate_limit = NonZeroU32::new(1);
-    available.rate_limit_trust_proxy_headers = true;
-    available.rate_limit_whitelisted_ips = vec!["192.0.2.0/24".parse().unwrap()];
+    // reason: every endpoint serves with the configuration's own limits.
+    config.cors = None;
+    config.rate_limit = NonZeroU32::new(1);
+    config.rate_limit_trust_proxy_headers = true;
+    config.rate_limit_whitelisted_ips = vec!["192.0.2.0/24".parse().unwrap()];
     config.addr = Some(vec![optional, available]);
     let (server, _methods) = start(
         &Weak::new(),

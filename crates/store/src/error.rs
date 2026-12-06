@@ -1116,7 +1116,7 @@ impl fmt::Display for StoreError {
             Self::BlocksPerFileMismatch { stored } => {
                 write!(
                     f,
-                    "store keeps files of {stored} blocks; omit --blocks-per-file or give --blocks-per-file {stored}"
+                    "store keeps files of {stored} blocks; declare blocksPerFile {stored} in the chain spec's shukuzo section, or omit it"
                 )
             }
             Self::BuildBatch(_) => f.write_str("Arrow batch does not build"),
@@ -1350,7 +1350,7 @@ impl fmt::Display for StoreError {
             Self::ProgressClosed(_) => f.write_str("the store's progress ended by its own failure"),
             Self::ProofRangeMismatch => f.write_str("proof does not cover its block range"),
             Self::PruningMismatch { stored: None } => f.write_str(
-                "store keeps every state; omit --state-pruning or give --state-pruning all",
+                "store keeps every state; omit --state-pruning or give --state-pruning archive-canonical",
             ),
             Self::PruningMismatch { stored: Some(stored) } => write!(
                 f,

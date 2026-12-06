@@ -1,5 +1,13 @@
-pub mod compat;
+//! The command line: the node's options, the Substrate node options the node decides itself, and
+//! the commands that read a store or a running node.
+//!
+//! A bare `shukuzo` follows Finney from its built-in chain spec. An option exists only for what
+//! the node cannot know: the chain, where data lives, how much history to keep, who may connect,
+//! ports, peers, the peer key and what to log. Every other Substrate node option is accepted with
+//! its values, which are never read, and named once at start (`options::DECIDED`).
+
 pub mod logging;
+pub mod options;
 pub mod output;
 pub mod proof;
 pub mod pruning;
@@ -8,199 +16,316 @@ pub mod shell;
 pub mod status;
 pub mod stop;
 
-use crate::cli::query::Query;
-use clap::builder::{PossibleValue, StyledStr};
-use clap::error::{ContextKind, ContextValue, ErrorKind};
-use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, ValueEnum};
-use core::num::{NonZeroU32, NonZeroUsize};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::num::NonZeroUsize;
+use core::{error, fmt};
 use frame_decode::storage::encode_storage_key_prefix;
 use sc_chain_spec::GetExtension;
-use sc_cli::{
-    CliConfiguration, Database, NetworkParams, PrometheusParams, PruningParams, RpcEndpoint,
-    RpcParams, RunCmd, SharedParams, SubstrateCli, TransactionPoolParams,
+use sc_network::config::{
+    MultiaddrWithPeerId, NetworkBackendType, NetworkConfiguration, NodeKeyConfig,
+    NonReservedPeerMode, Secret, SetConfig, SyncMode, TransportConfig,
 };
-use sc_network::config::MultiaddrWithPeerId;
+use sc_network::multiaddr::Protocol;
 use sc_service::config::TelemetryEndpoints;
 use sc_service::config::{
-    DatabaseSource, IpNetwork, PrometheusConfig, RpcBatchRequestConfig, RpcMethods,
-    TransactionPoolOptions, TransportConfig,
+    BasePath, DatabaseSource, ExecutorConfiguration, KeystoreConfig, Multiaddr,
+    OffchainWorkerConfig, PrometheusConfig, RpcBatchRequestConfig, RpcConfiguration, RpcEndpoint,
+    RpcMethods, WasmExecutionMethod, WasmtimeInstantiationStrategy,
 };
-use sc_service::{ChainSpec, ChainType, Configuration, GenericChainSpec, NoExtension, Properties};
+use sc_service::{
+    BlocksPruning, ChainSpec, ChainType, Configuration, GenericChainSpec, NoExtension, Properties,
+    Role, TracingReceiver, TransactionPoolOptions,
+};
 use shukuzo_core::block::Block;
 use shukuzo_core::merkle::Entry;
 use sp_core::storage::Storage;
 use sp_runtime::BuildStorage;
 use sp_runtime::generic::BlockId;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::PathBuf;
 
-/// One complete command, after compatibility refusals.
-#[derive(Debug)]
-pub struct Cli {
-    pub command: Subcommand,
-    pub log_format: Option<logging::LogFormat>,
-}
-
-/// The command line as clap reads it: the service command's arguments sit at its root.
-#[derive(Debug, Parser)]
-#[command(mut_args(|arg| argument("", arg)), mut_subcommands(subcommand))]
-struct Arguments {
-    #[command(subcommand)]
-    command: Option<Subcommand>,
-    #[command(flatten)]
-    run: Run,
-    /// Write logs as one JSON object per line; a terminal or logfmt otherwise, by standard error.
-    #[arg(long, value_name = "FORMAT", value_enum, global = true)]
-    log_format: Option<logging::LogFormat>,
-}
-
-#[derive(Debug, clap::Subcommand)]
+/// Finney's raw chain spec, Subtensor's `chainspecs/raw_spec_finney.json`, which the node follows
+/// where `--chain` is absent.
 #[expect(
-    clippy::large_enum_variant,
-    reason = "the service command keeps the SDK parameter sets inline and is constructed once at startup"
+    clippy::large_include_file,
+    reason = "Finney is the chain a bare command follows, and its raw spec holds its genesis state"
 )]
-pub enum Subcommand {
-    #[command(skip)]
-    Run(Run),
-    /// Import finalized history from an SDK archive, then exit.
-    Import(Import),
-    /// Run one SQL query against an existing store or a Flight SQL node.
-    Query(Query),
-    /// Run an interactive SQL shell against an existing store or a node.
-    Shell(Connection),
-    /// Write a state proof for selected keys or entries.
-    Prove(proof::Prove),
-    /// Verify a state proof against the chain specification.
-    Verify(proof::Verify),
-    /// Print a running node's chain and its store, through its JSON-RPC.
-    Status(status::Status),
-    /// Check the store database offline, holding it exclusively; exit status 0 when intact, 3
-    /// when redb repaired it.
-    CheckStore(CheckStore),
-}
+pub static FINNEY: &[u8] = include_bytes!("../../../vectors/chain/finney/source.json");
 
-#[derive(Debug, Args)]
-pub struct CheckStore {
-    #[command(flatten)]
-    pub shared_params: SharedParams,
-}
+/// The largest chain spec file read, in bytes.
+pub const MAX_CHAIN_BYTES: usize = 256 << 20;
 
-impl CliConfiguration for CheckStore {
-    fn shared_params(&self) -> &SharedParams {
-        &self.shared_params
-    }
-}
-
-impl clap::CommandFactory for Cli {
-    fn command() -> clap::Command {
-        compat::command(Self::setup_command(Arguments::command()), "")
-    }
-
-    fn command_for_update() -> clap::Command {
-        Self::command()
-    }
-}
-
-impl Cli {
-    /// Parses one complete invocation.
-    #[expect(
-        clippy::same_name_method,
-        reason = "`Cli` is no clap `Parser`, so `SubstrateCli::try_from_iter` is unavailable and this is its entry point under the same name"
-    )]
-    pub fn try_from_iter<I: IntoIterator>(iter: I) -> clap::error::Result<Self>
-    where
-        std::ffi::OsString: From<I::Item>,
-    {
-        let matches = matches(Self::command(), iter)?;
-        parse(&matches).map(|(cli, _)| cli)
-    }
-}
-
-/// Global settings that explicit RPC endpoints supply locally.
-const ENDPOINT_SETTINGS: [(&str, &str, &str); 3] = [
-    ("rpc_methods", "--rpc-methods", "methods"),
-    ("rpc_max_connections", "--rpc-max-connections", "max-connections"),
-    ("rpc_max_batch_request_len", "--rpc-max-batch-request-len", "max-batch-request-len"),
-];
-
-/// Parses command-line values once through clap and applies the catalogue to its errors: a
-/// refused option is reported before a value it refuses to read and before a required argument
-/// that is missing.
-pub fn matches<I: IntoIterator>(
-    mut command: clap::Command,
-    iter: I,
-) -> clap::error::Result<clap::ArgMatches>
-where
-    std::ffi::OsString: From<I::Item>,
-{
-    let arguments: Vec<std::ffi::OsString> =
-        iter.into_iter().map(std::ffi::OsString::from).collect();
-    match command.try_get_matches_from_mut(&arguments) {
-        Ok(matches) => Ok(matches),
-        Err(error) if error.kind() == ErrorKind::MissingRequiredArgument => {
-            Err(refusal_or(command, &arguments, error))
-        }
-        Err(error) if error.kind() == ErrorKind::ArgumentConflict => Err(endpoint_conflict(error)),
-        Err(error) => Err(compat::value_error(&mut command, error)),
-    }
-}
-
-/// Adds the endpoint-local remedy to clap's ordinary conflict error.
-fn endpoint_conflict(mut error: clap::Error) -> clap::Error {
-    let Some(ContextValue::String(invalid)) = error.get(ContextKind::InvalidArg) else {
-        return error;
-    };
-    let prior = match error.get(ContextKind::PriorArg) {
-        Some(ContextValue::String(argument)) => core::slice::from_ref(argument),
-        Some(ContextValue::Strings(arguments)) => arguments.as_slice(),
-        _ => return error,
-    };
-    let names = core::iter::once(invalid)
-        .chain(prior)
-        .filter_map(|argument| argument.split_ascii_whitespace().next());
-    if !names.clone().any(|name| name == "--experimental-rpc-endpoint") {
-        return error;
-    }
-    let tips: Vec<_> = ENDPOINT_SETTINGS
-        .iter()
-        .filter(|(_, global, _)| names.clone().any(|name| name == *global))
-        .map(|(_, _, local)| {
-            StyledStr::from(format!("Use {local}= on --experimental-rpc-endpoint"))
-        })
-        .collect();
-    if !tips.is_empty() {
-        let _ = error.insert(ContextKind::Suggested, ContextValue::StyledStrs(tips));
-    }
-    error
-}
-
-/// The refusal of an option `arguments` give, which precedes the required argument `missing`
-/// they lack; a lenient second parse reads what they give.
-fn refusal_or(
-    command: clap::Command,
-    arguments: &[std::ffi::OsString],
-    missing: clap::Error,
-) -> clap::Error {
-    let lenient = command.ignore_errors(true).mut_subcommands(|child| child.ignore_errors(true));
-    match lenient.try_get_matches_from(arguments) {
-        Ok(given) => compat::resolve(&given).err().unwrap_or(missing),
-        Err(_) => missing,
-    }
-}
-
-/// Applies the catalogue to the parsed arguments, then constructs the command.
-pub fn parse(matches: &clap::ArgMatches) -> clap::error::Result<(Cli, Vec<String>)> {
-    let warnings = compat::resolve(matches)?;
-    let parsed = Arguments::from_arg_matches(matches)?;
-    let command = parsed.command.unwrap_or(Subcommand::Run(parsed.run));
-    Ok((Cli { command, log_format: parsed.log_format }, warnings))
-}
+/// The exit status of a command line the node does not take, as the SDK's parser exits.
+pub const USAGE: u8 = 2;
 
 /// `check-store`'s exit status where redb found damage and repaired it: apart from a clean pass's
 /// 0, a failure's 1, a usage error's 2 and an interrupted command's 130.
 pub const REPAIRED: u8 = 3;
 
-/// What redb's integrity check found in the databases of a store.
+/// The JSON-RPC connections each listener holds, with eviction at the limit.
+pub const RPC_MAX_CONNECTIONS: u32 = 10_000;
+
+/// The subscriptions each JSON-RPC connection holds.
+pub const RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION: u32 = 10_000;
+
+/// The largest JSON-RPC request, in MiB: the SDK's default (sc-cli `RPC_DEFAULT_MAX_REQUEST_SIZE_MB`).
+pub const RPC_MAX_REQUEST_MEGABYTES: u32 = 15;
+
+/// The messages each JSON-RPC connection buffers: the SDK's default (sc-cli
+/// `RPC_DEFAULT_MESSAGE_CAPACITY_PER_CONN`).
+const RPC_MESSAGE_BUFFER: u32 = 64;
+
+/// The blocks a block request asks for, and the most it may ask.
+///
+/// It is the SDK block request handler's crate-private `MAX_BLOCKS_IN_RESPONSE`
+/// (`block_request_handler.rs:61`), which it applies to any request asking for more.
+pub const MAX_BLOCKS_PER_REQUEST: u32 = 128;
+
+/// The default ports: the SDK's peer-to-peer, JSON-RPC and Prometheus ports, and Flight SQL's.
+const P2P_PORT: u16 = 30333;
+const RPC_PORT: u16 = 9944;
+const PROMETHEUS_PORT: u16 = 9615;
+pub const FLIGHT_PORT: u16 = 8815;
+
+/// The SDK's peer slots (`network_params.rs:97-120`): outgoing, incoming full and incoming light
+/// peers, and the peers asked for an announced block.
+const OUT_PEERS: u32 = 8;
+const IN_PEERS: u32 = 32;
+const IN_PEERS_LIGHT: u32 = 100;
+const PARALLEL_DOWNLOADS: u32 = 5;
+
+/// The SDK's Kademlia replication factor (`network_params.rs:146`).
+const KADEMLIA_REPLICATION: NonZeroUsize = NonZeroUsize::new(20).unwrap();
+
+/// The SDK's database cache, in MiB, which the configuration states and the store does not read.
+const SDK_DATABASE_CACHE: usize = 1024;
+
+/// The runtimes the executor keeps, sc-cli's default (`DEFAULT_RUNTIME_CACHE_SIZE`): each importer
+/// runs the runtime it ran last again without the cache, so slots add none.
+const RUNTIME_CACHE: u8 = 2;
+
+/// The data directory's names for the peer key and the keystore, as the SDK's node names them.
+const NETWORK_DIRECTORY: &str = "network";
+const NODE_KEY_FILE: &str = "secret_ed25519";
+const KEYSTORE_DIRECTORY: &str = "keystore";
+
+/// The browser origins a localhost listener allows: the SDK's defaults (`rpc_params.rs:200-215`).
+const LOCAL_ORIGINS: [&str; 5] = [
+    "http://localhost:*",
+    "http://127.0.0.1:*",
+    "https://localhost:*",
+    "https://127.0.0.1:*",
+    "https://polkadot.js.org",
+];
+
+/// One parsed command line.
+#[derive(Debug)]
+pub struct Cli {
+    pub command: Command,
+    pub log: Log,
+    /// The Substrate node options given whose answer the node decides itself, once each, in the
+    /// order given.
+    pub decided: Vec<&'static str>,
+}
+
+/// What a command line asks for.
+#[derive(Debug)]
+pub enum Command {
+    /// Follow the chain and serve it.
+    Run(Run),
+    /// Import an SDK archive database into the store.
+    Import(Import),
+    /// Run SQL against the running node or a stopped store.
+    Query(query::Query),
+    /// Write a state proof.
+    Prove(proof::Prove),
+    /// Verify a state proof.
+    Verify(proof::Verify),
+    /// Print the running node's chain and store.
+    Status(status::Status),
+    /// Check a stopped store's databases.
+    CheckStore(Location),
+    /// Print this usage text.
+    Help(&'static str),
+    /// Print the version.
+    Version,
+}
+
+/// What the node logs: `--log` directives and `--log-format`, which every command takes.
+#[derive(Debug, Default)]
+pub struct Log {
+    pub directives: Vec<String>,
+    pub format: Option<logging::LogFormat>,
+}
+
+/// The chain a command follows or reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Chain {
+    /// Finney, from the spec built into the binary.
+    Finney,
+    /// The raw chain spec in this file.
+    File(PathBuf),
+}
+
+/// Where a node keeps its data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Directory {
+    /// The platform's data directory for `shukuzo`.
+    Default,
+    /// This directory.
+    Path(PathBuf),
+    /// A new temporary directory, removed when the node stops.
+    Temporary,
+}
+
+/// A stopped store: its chain and base path.
+#[derive(Debug, Clone)]
+pub struct Location {
+    pub chain: Chain,
+    pub base: Option<PathBuf>,
+}
+
+/// The interfaces a server listens on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interfaces {
+    /// Localhost alone.
+    Localhost,
+    /// Every interface.
+    All,
+}
+
+/// Which peers the node connects to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Peers {
+    /// Any peer it finds.
+    Any,
+    /// Its reserved peers alone.
+    Reserved,
+}
+
+/// Whether the node serves Prometheus metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Metrics {
+    Served,
+    Off,
+}
+
+/// The node's peer key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeKey {
+    /// The key file in the chain's `network` directory, created when absent.
+    Default,
+    /// This key file, created when absent.
+    File(PathBuf),
+    /// This hex-encoded ed25519 secret.
+    Secret(String),
+}
+
+/// The ports the node binds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ports {
+    pub p2p: u16,
+    pub rpc: u16,
+    pub flight: u16,
+    pub prometheus: u16,
+}
+
+/// The service command: what the node cannot know about where and how it follows the chain.
+#[derive(Debug, Clone)]
+pub struct Run {
+    pub chain: Chain,
+    pub base: Directory,
+    pub pruning: pruning::Retention,
+    /// Who may read the chain from this node: JSON-RPC and Flight SQL.
+    pub rpc: Interfaces,
+    /// Who may read the node's metrics.
+    pub prometheus: Interfaces,
+    pub metrics: Metrics,
+    pub ports: Ports,
+    /// Peer-to-peer listen addresses in place of `ports.p2p`'s.
+    pub listen: Vec<Multiaddr>,
+    pub public: Vec<Multiaddr>,
+    pub bootnodes: Vec<MultiaddrWithPeerId>,
+    pub reserved: Vec<MultiaddrWithPeerId>,
+    pub peers: Peers,
+    pub node_key: NodeKey,
+}
+
+impl Run {
+    /// A bare command's: Finney, the default data directory and ports, the SDK's retention.
+    pub const DEFAULT: Self = Self {
+        chain: Chain::Finney,
+        base: Directory::Default,
+        pruning: pruning::Retention { states: None, blocks: None },
+        rpc: Interfaces::Localhost,
+        prometheus: Interfaces::Localhost,
+        metrics: Metrics::Served,
+        ports: Ports {
+            p2p: P2P_PORT,
+            rpc: RPC_PORT,
+            flight: FLIGHT_PORT,
+            prometheus: PROMETHEUS_PORT,
+        },
+        listen: Vec::new(),
+        public: Vec::new(),
+        bootnodes: Vec::new(),
+        reserved: Vec::new(),
+        peers: Peers::Any,
+        node_key: NodeKey::Default,
+    };
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl Location {
+    /// The service command over this store, serving nothing: the configuration a command that
+    /// reads or fills a stopped store opens it with.
+    pub fn run(&self) -> Run {
+        Run {
+            chain: self.chain.clone(),
+            base: match &self.base {
+                Some(path) => Directory::Path(path.clone()),
+                None => Directory::Default,
+            },
+            metrics: Metrics::Off,
+            ..Run::default()
+        }
+    }
+}
+
+/// The process's Tokio runtime, counting its threads in the SDK's thread metrics, as sc-cli builds
+/// it (`runner.rs:28-39`).
+///
+/// # Errors
+///
+/// The operating system's refusal of a thread or the I/O driver.
+pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .on_thread_start(|| {
+            sc_utils::metrics::TOKIO_THREADS_ALIVE.inc();
+            sc_utils::metrics::TOKIO_THREADS_TOTAL.inc();
+        })
+        .on_thread_stop(|| sc_utils::metrics::TOKIO_THREADS_ALIVE.dec())
+        .enable_all()
+        .build()
+}
+
+/// The import command: the store to fill, the SDK archive database it reads and the history the
+/// store keeps.
+#[derive(Debug, Clone)]
+pub struct Import {
+    pub location: Location,
+    pub source: PathBuf,
+    pub pruning: pruning::Retention,
+}
+
+/// `check-store`'s word and exit status for what redb's integrity check found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Integrity {
     /// The check passed.
@@ -209,14 +334,106 @@ pub enum Integrity {
     Repaired,
 }
 
-impl CheckStore {
-    /// The word and exit status of a check with the given `integrity`.
-    pub fn report(integrity: Integrity) -> (&'static str, std::process::ExitCode) {
-        match integrity {
-            Integrity::Passed => ("ok", std::process::ExitCode::SUCCESS),
-            Integrity::Repaired => ("repaired", std::process::ExitCode::from(REPAIRED)),
+impl Integrity {
+    /// The word and exit status of a check with this result.
+    pub fn report(self) -> (&'static str, std::process::ExitCode) {
+        match self {
+            Self::Passed => ("ok", std::process::ExitCode::SUCCESS),
+            Self::Repaired => ("repaired", std::process::ExitCode::from(REPAIRED)),
         }
     }
+}
+
+/// The name the node reports itself by.
+pub const NAME: &str = "Shukuzo";
+
+/// The version the binary reports.
+pub fn version() -> &'static str {
+    #[expect(
+        clippy::disallowed_macros,
+        reason = "the version the binary reports is the package version, which only the manifest states"
+    )]
+    let version = env!("CARGO_PKG_VERSION");
+    version
+}
+
+/// Why a chain or a node's configuration was not made.
+#[derive(Debug)]
+pub enum ConfigurationError {
+    /// The chain spec file is longer than `MAX_CHAIN_BYTES`.
+    ChainTooLong {
+        /// The chain file.
+        path: PathBuf,
+    },
+    /// The chain spec does not parse.
+    ChainSpec(String),
+    /// `--node-key` is not a 32-byte hex ed25519 secret.
+    NodeKey(String),
+    /// The chain spec file was not read.
+    ReadChain {
+        /// The chain file.
+        path: PathBuf,
+        /// What the operating system returned.
+        source: std::io::Error,
+    },
+    /// The temporary base path was not made.
+    Temporary(std::io::Error),
+}
+
+impl fmt::Display for ConfigurationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ChainTooLong { path } => {
+                write!(f, "chain {} is longer than {MAX_CHAIN_BYTES} bytes", path.display())
+            }
+            Self::ChainSpec(reason) => write!(f, "chain spec: {reason}"),
+            Self::NodeKey(reason) => write!(f, "--node-key: {reason}"),
+            Self::ReadChain { path, source } if source.kind() == std::io::ErrorKind::NotFound => {
+                write!(
+                    f,
+                    "--chain {}: no such file; finney is built in, and any other chain is its raw chain spec file",
+                    path.display()
+                )
+            }
+            Self::ReadChain { path, source: _ } => write!(f, "read chain {}", path.display()),
+            Self::Temporary(_) => f.write_str("create the temporary base path"),
+        }
+    }
+}
+
+impl error::Error for ConfigurationError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::ReadChain { path: _, source } | Self::Temporary(source) => Some(source),
+            Self::ChainTooLong { path: _ } | Self::ChainSpec(_) | Self::NodeKey(_) => None,
+        }
+    }
+}
+
+impl Chain {
+    /// The chain's raw spec: Finney's, built in, or the file's, read once within `MAX_CHAIN_BYTES`.
+    pub fn document(&self) -> Result<Cow<'static, [u8]>, ConfigurationError> {
+        let path = match self {
+            Self::Finney => return Ok(Cow::Borrowed(FINNEY)),
+            Self::File(path) => path,
+        };
+        let mut bytes = Vec::new();
+        let limit = u64::try_from(MAX_CHAIN_BYTES).expect("the chain bound fits in u64") + 1;
+        let _ = std::fs::File::open(path)
+            .and_then(|file| file.take(limit).read_to_end(&mut bytes))
+            .map_err(|source| ConfigurationError::ReadChain { path: path.clone(), source })?;
+        if bytes.len() > MAX_CHAIN_BYTES {
+            return Err(ConfigurationError::ChainTooLong { path: path.clone() });
+        }
+        Ok(Cow::Owned(bytes))
+    }
+}
+
+/// The SDK chain spec of a raw spec `document`.
+pub fn chain_spec(document: &[u8]) -> Result<Box<dyn ChainSpec>, ConfigurationError> {
+    GenericChainSpec::<NoExtension>::from_json_bytes(Vec::from(document))
+        .map(|spec| -> Box<dyn ChainSpec> { Box::new(RawSpec(spec)) })
+        .map_err(ConfigurationError::ChainSpec)
 }
 
 /// The chain spec the service reads names, network settings and properties from. The store builds
@@ -299,448 +516,236 @@ impl BuildStorage for RawSpec {
     }
 }
 
-impl SubstrateCli for Cli {
-    fn impl_name() -> String {
-        String::from("Shukuzo")
-    }
-
-    #[expect(
-        clippy::disallowed_macros,
-        reason = "the version the binary reports is the package version, which only the manifest states"
-    )]
-    fn impl_version() -> String {
-        String::from(env!("CARGO_PKG_VERSION"))
-    }
-
-    /// `shukuzo` whatever the binary's file is called: sc-cli names the default base path and
-    /// the usage line by it (`config.rs:495`), so a renamed or versioned binary would otherwise
-    /// start an empty store in another directory.
-    fn executable_name() -> String {
-        String::from("shukuzo")
-    }
-
-    fn description() -> String {
-        String::from("Import, store and serve finalized Bittensor history")
-    }
-
-    fn author() -> String {
-        String::new()
-    }
-
-    // reason: sc-cli's panic handler names it; Shukuzo names none.
-    fn support_url() -> String {
-        String::new()
-    }
-
-    fn copyright_start_year() -> i32 {
-        2026
-    }
-
-    /// `--chain` names a raw chain spec file, such as Subtensor's `raw_spec_finney.json`; a name
-    /// Subtensor's own `load_spec` resolves, such as `finney`, is no file here, so a refusal says
-    /// what to pass.
-    // claim(erased-error): `SubstrateCli::load_spec` fixes the error type as `String`.
-    fn load_spec(&self, id: &str) -> Result<Box<dyn ChainSpec>, String> {
-        Ok(Box::new(RawSpec(GenericChainSpec::from_json_file(PathBuf::from(id)).map_err(
-            |error| {
-                format!(
-                    "{error}; --chain takes a raw chain spec file, such as Subtensor's \
-                     chainspecs/raw_spec_finney.json"
-                )
-            },
-        )?)))
-    }
-
-    /// sc-cli's command setup (`lib.rs:241-257`) without its `Support:` line, as Shukuzo names no
-    /// support URL.
-    fn setup_command(cmd: clap::Command) -> clap::Command {
-        let cmd = cmd
-            .name(Self::executable_name())
-            .version(format!("{}\n", Self::impl_version()))
-            .about(Self::description());
-        cmd.propagate_version(true)
-            .args_conflicts_with_subcommands(true)
-            .subcommand_negates_reqs(true)
+/// The base path `base` names: the platform's data directory for `shukuzo` where it names none,
+/// whatever the binary's file is called, so a renamed binary opens the same store.
+pub fn base_path(base: Option<&PathBuf>) -> BasePath {
+    match base {
+        Some(path) => BasePath::new(path.clone()),
+        None => BasePath::from_project("", "", "shukuzo"),
     }
 }
 
-/// The current native JSON-RPC connection default, published by the compatibility catalogue.
-pub const RPC_MAX_CONNECTIONS: u32 = 10_000;
-
-/// The current native subscriptions-per-connection default, published by the compatibility catalogue.
-pub const RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION: u32 = 10_000;
-
-/// The blocks a request asks for where `--max-blocks-per-request` is absent, and the most it may ask.
+/// The node's configuration of `run` over the chain `spec` on a machine of `parallelism`.
 ///
-/// It is the SDK block request handler's crate-private `MAX_BLOCKS_IN_RESPONSE`
-/// (`block_request_handler.rs:61`), which it applies to any request asking for more.
-pub const MAX_BLOCKS_PER_REQUEST: u32 = 128;
-
-/// The service command.
-///
-/// It holds sc-cli's network, JSON-RPC, transaction-pool and Prometheus parameters, flattened as
-/// sc-cli's `RunCmd` flattens them for Subtensor's node, the store's pruning and Shukuzo's own
-/// listeners. Runtime controls are refused: the executor runs as many calls at once
-/// as `execution::instances` gives it and keeps sc-cli's runtimes beside those importers hold.
-#[derive(Debug, Args)]
-pub struct Run {
-    /// How many historical blocks execute at once. One execution runs the whole window from its
-    /// first block; each further one starts from one more starting state received from peers and
-    /// keeps one more runtime's memory.
-    #[arg(long, value_name = "N", default_value = "1")]
-    pub history_executions: NonZeroUsize,
-    #[command(flatten)]
-    pub shared_params: SharedParams,
-    #[command(flatten)]
-    pub network_params: NetworkParams,
-    #[command(flatten)]
-    pub rpc_params: RpcParams,
-    #[command(flatten)]
-    pub pool_config: TransactionPoolParams,
-    #[command(flatten)]
-    pub prometheus_params: PrometheusParams,
-    #[command(flatten)]
-    pub store_params: StoreParams,
-    /// The human-readable name for this node.
-    ///
-    /// It's used as network node name.
-    #[arg(long, value_name = "NAME")]
-    pub name: Option<String>,
-    /// The Flight SQL port.
-    #[arg(long, value_name = "PORT", default_value_t = 8815)]
-    pub flight_port: u16,
-    /// Listen for Flight SQL on all interfaces instead of localhost, as --rpc-external listens.
-    #[arg(long)]
-    pub flight_external: bool,
-}
-
-/// Native help alongside the SDK's grammar; compatibility policy belongs to `compat`.
-fn subcommand(command: clap::Command) -> clap::Command {
-    let name = String::from(command.get_name());
-    compat::command(command.mut_args(|arg| argument(&name, arg)), &name)
-}
-
-/// `--chain` of the command at `command`: required but for `query` and `shell` given --connect,
-/// and for `status`, which refuses it.
-fn chain(command: &str, arg: clap::Arg) -> clap::Arg {
-    if matches!(command, "query" | "shell") {
-        return arg
-            .required_unless_present("connect")
-            .help("A raw chain spec file (required unless --connect is given)")
-            .long_help(None);
-    }
-    let arg = arg
-        .help(
-            "A raw chain spec file (required), such as Subtensor's chainspecs/raw_spec_finney.json",
-        )
-        .long_help(None);
-    if command == "status" { arg } else { arg.required(true) }
-}
-
-fn argument(command: &str, arg: clap::Arg) -> clap::Arg {
-    let arg = match arg.get_id().as_str() {
-        "chain" => chain(command, arg),
-        "log" => arg.help(
-            "Log filter directives, comma-separated <target>=<level> as RUST_LOG takes them; \
-             absent, Shukuzo's events at info and the SDK's warnings and errors, and a bare \
-             level sets every target Shukuzo's default does not name",
-        ).long_help(None),
-        "listen_addr" => arg.help(
-            "Listen on this multiaddress; absent, /ip4/0.0.0.0/tcp/<port>/ws and \
-             /ip6/[::]/tcp/<port>/ws",
-        ).long_help(None),
-        "experimental_rpc_endpoint" => {
-            arg.conflicts_with_all(ENDPOINT_SETTINGS.map(|(id, _, _)| id))
-        }
-        "rpc_external" => arg.help(
-            "Listen for JSON-RPC on all interfaces instead of localhost; put a proxy that filters \
-             unsafe methods in front",
-        ).long_help(None),
-        "node_key_file" => arg.help(
-            "The file holding the node's ed25519 network key, 32 bytes raw or as hex; created \
-             with a new key where it does not exist",
-        ).long_help(None),
-        "rpc_cors" => arg.help(
-            "Allowed browser origins as a comma-separated list of complete origins, null, or all; \
-             give the scheme, host and port used by the browser",
-        ).long_help(None),
-        "sync" => arg.help("How the node reaches the head").long_help(
-            "Full sync imports and executes every block from genesis before following the head. \
-             Warp proves finality to the head, imports its state and follows it while fetching \
-             and executing the kept history. Use full or warp; fast and fast-unsafe are refused.",
-        ),
-        "state_pruning" => {
-            let omitted = if command == "import" {
-                String::from("A new import requires this option. An existing store keeps its own when omitted.")
-            } else {
-                format!(
-                    "Absent, a new store keeps the SDK's window of {} blocks and an existing store keeps its own.",
-                    pruning::sdk_window()
-                )
-            };
-            arg.help(
-                "The last NUMBER finalized blocks whose states the store keeps, or every block with all",
-            ).long_help(format!(
-                "The last NUMBER finalized blocks whose states the store keeps, or every block from \
-                 genesis with all. {omitted} A window store takes another number, which becomes its \
-                 window from no lower than its first kept block; all and a number refuse each other.",
-            )).value_parser(pruning::mode)
-        }
-        "blocks_pruning" => arg.help(
-            "The last NUMBER finalized blocks whose bodies the store keeps, or every block with all",
-        ).long_help(
-            "The last NUMBER finalized blocks whose bodies the store keeps, or every block from \
-             genesis with all. Absent, a new store keeps every body, which a default SDK node \
-             asks its peers for, and an existing store keeps its own count. A store takes \
-             another value at any start. A running node requests missing bodies within the new count.",
-        ).value_parser(pruning::bodies).hide_default_value(true),
-        _ => arg,
+/// Every value the command line does not state is the node's own: the SDK's peer slots and
+/// transport without mDNS, warp sync for a live chain and full sync for a local or development
+/// one (`service::new_full` follows in full over a store holding finalized state), the JSON-RPC limits of `RPC_MAX_CONNECTIONS` with the
+/// largest answer the shared answer allowance holds on any machine, the executor's instances for
+/// `parallelism` slots, and the SDK's runtime cache.
+pub fn configuration(
+    run: &Run,
+    spec: Box<dyn ChainSpec>,
+    parallelism: NonZeroUsize,
+    handle: tokio::runtime::Handle,
+) -> Result<Configuration, ConfigurationError> {
+    let base_path = match &run.base {
+        Directory::Default => base_path(None),
+        Directory::Path(path) => BasePath::new(path.clone()),
+        Directory::Temporary => BasePath::new_temp_dir().map_err(ConfigurationError::Temporary)?,
     };
-    compat::argument(command, arg)
+    let data_path = base_path.config_dir(spec.id());
+    let network = network(run, &*spec, &data_path)?;
+    let rpc = rpc(run.rpc, run.ports.rpc);
+    let prometheus_config = match run.metrics {
+        Metrics::Off => None,
+        Metrics::Served => Some(PrometheusConfig::new_with_default_registry(
+            SocketAddr::new(IpAddr::from(address(run.prometheus).0), run.ports.prometheus),
+            String::from(spec.id()),
+        )),
+    };
+    Ok(Configuration {
+        impl_name: String::from(NAME),
+        impl_version: String::from(version()),
+        role: Role::Full,
+        tokio_handle: handle,
+        transaction_pool: TransactionPoolOptions::default(),
+        network,
+        keystore: KeystoreConfig::Path { path: data_path.join(KEYSTORE_DIRECTORY), password: None },
+        database: DatabaseSource::Auto {
+            paritydb_path: crate::service::store_directory(&data_path),
+            rocksdb_path: crate::service::store_directory(&data_path),
+            cache_size: SDK_DATABASE_CACHE,
+        },
+        trie_cache_maximum_size: None,
+        warm_up_trie_cache: None,
+        state_pruning: None,
+        blocks_pruning: BlocksPruning::KeepFinalized,
+        chain_spec: spec,
+        executor: ExecutorConfiguration {
+            wasm_method: WasmExecutionMethod::Compiled {
+                instantiation_strategy: WasmtimeInstantiationStrategy::PoolingCopyOnWrite,
+            },
+            default_heap_pages: None,
+            max_runtime_instances: crate::execution::instances(parallelism),
+            runtime_cache_size: RUNTIME_CACHE,
+        },
+        wasm_runtime_overrides: None,
+        rpc,
+        prometheus_config,
+        telemetry_endpoints: None,
+        offchain_worker: OffchainWorkerConfig { enabled: false, indexing_enabled: false },
+        force_authoring: false,
+        disable_grandpa: false,
+        dev_key_seed: None,
+        tracing_targets: None,
+        tracing_receiver: TracingReceiver::Log,
+        announce_block: true,
+        data_path,
+        base_path,
+    })
 }
 
-/// What a new store is created with.
-///
-/// It holds the file range length, sc-cli's `PruningParams`, flattened as sc-cli's `ImportParams`
-/// flattens them for `RunCmd`, and Shukuzo's selection of storage items, which no SDK flag states.
-/// Only the commands that may create a store take them.
-#[derive(Debug, Clone, Args)]
-pub struct StoreParams {
-    /// Blocks per history file range at creation; an existing store keeps its own and refuses a
-    /// different value.
-    #[arg(long, value_name = "BLOCKS")]
-    pub blocks_per_file: Option<NonZeroU32>,
-    #[command(flatten)]
-    pub pruning_params: PruningParams,
-}
-
-/// sc-cli's `RunCmd` configuration (`substrate/client/cli/src/commands/run_cmd.rs`) for the
-/// parameter sets `Run` flattens, for a node that is never an authority.
-impl CliConfiguration for Run {
-    fn shared_params(&self) -> &SharedParams {
-        &self.shared_params
-    }
-
-    fn network_params(&self) -> Option<&NetworkParams> {
-        Some(&self.network_params)
-    }
-
-    /// sc-cli's network configuration with mDNS never started: the SDK's transport states it as
-    /// a bool beside the private-address choice, and litep2p builds no mDNS discovery where it is
-    /// false (`sc-network` `litep2p/mod.rs:500-528`). Bittensor's peers are public, found through
-    /// the chain spec's boot nodes and the DHT.
-    fn network_config(
-        &self,
-        chain_spec: &Box<dyn ChainSpec>,
-        is_dev: bool,
-        is_validator: bool,
-        net_config_dir: PathBuf,
-        client_id: &str,
-        node_name: &str,
-        node_key: sc_service::config::NodeKeyConfig,
-        default_listen_port: u16,
-    ) -> sc_cli::Result<sc_service::config::NetworkConfiguration> {
-        let mut config = self.network_params.network_config(
-            chain_spec,
-            is_dev,
-            is_validator,
-            Some(net_config_dir),
-            client_id,
-            node_name,
-            node_key,
-            default_listen_port,
-        );
-        config.transport = match config.transport {
-            TransportConfig::Normal { allow_private_ip, enable_mdns: _ } => {
-                TransportConfig::Normal { enable_mdns: false, allow_private_ip }
-            }
-            TransportConfig::MemoryOnly => TransportConfig::MemoryOnly,
-        };
-        Ok(config)
-    }
-
-    fn pruning_params(&self) -> Option<&PruningParams> {
-        Some(&self.store_params.pruning_params)
-    }
-
-    /// `--name`, or a random one; a node that is never an authority has no keyring name.
-    fn node_name(&self) -> sc_cli::Result<String> {
-        match &self.name {
-            // reason: sc-cli validates a node name only in `RunCmd::node_name`, whose validator
-            // its private `run_cmd` module holds, so the name is given to a `RunCmd` to name.
-            Some(name) => {
-                RunCmd::try_parse_from(["shukuzo", &format!("--name={name}")])?.node_name()
-            }
-            None => Ok(sc_cli::generate_node_name()),
-        }
-    }
-
-    /// The store at `service::store_directory` of the configuration directory, which sc-cli's banner states
-    /// as the node's database. No `DatabaseSource` variant names the store's own engine, and
-    /// `Auto`, which selects by what the directory holds, is the one that names none of the SDK's.
-    fn database_config(
-        &self,
-        base_path: &PathBuf,
-        cache_size: usize,
-        _: Database,
-    ) -> sc_cli::Result<DatabaseSource> {
-        let path = crate::service::store_directory(base_path);
-        Ok(DatabaseSource::Auto { paritydb_path: path.clone(), rocksdb_path: path, cache_size })
-    }
-
-    fn prometheus_config(
-        &self,
-        default_listen_port: u16,
-        chain_spec: &Box<dyn ChainSpec>,
-    ) -> sc_cli::Result<Option<PrometheusConfig>> {
-        Ok(self
-            .prometheus_params
-            .prometheus_config(default_listen_port, String::from(chain_spec.id())))
-    }
-
-    fn rpc_max_connections(&self) -> sc_cli::Result<u32> {
-        Ok(self.rpc_params.rpc_max_connections)
-    }
-
-    fn rpc_cors(&self, is_dev: bool) -> sc_cli::Result<Option<Vec<String>>> {
-        self.rpc_params.rpc_cors(is_dev)
-    }
-
-    /// sc-cli's endpoints, except that `--rpc-port`'s pair does not retry on a random port where
-    /// sc-cli's would (`rpc_params.rs:264,280`): a port in use is refused before the store opens,
-    /// as every other listener's is, and IPv4 and IPv6 serve one port. An
-    /// `--experimental-rpc-endpoint` keeps the `retry-random-port` it states.
-    fn rpc_addr(&self, default_listen_port: u16) -> sc_cli::Result<Option<Vec<RpcEndpoint>>> {
-        let mut endpoints = self.rpc_params.rpc_addr(self.is_dev()?, false, default_listen_port)?;
-        if let Some(endpoint) = endpoints
-            .iter()
-            .flatten()
-            .find(|endpoint| endpoint.max_buffer_capacity_per_connection == 0)
-        {
-            return Err(sc_cli::Error::Input(format!(
-                "--experimental-rpc-endpoint {}: max-buffer-capacity-per-connection must be at least 1",
-                endpoint.listen_addr
-            )));
-        }
-        if self.rpc_params.experimental_rpc_endpoint.is_empty() {
-            for endpoint in endpoints.iter_mut().flatten() {
-                endpoint.retry_random_port = false;
-            }
-        }
-        Ok(endpoints)
-    }
-
-    fn rpc_methods(&self) -> sc_cli::Result<RpcMethods> {
-        Ok(match self.rpc_params.rpc_methods {
-            sc_cli::RpcMethods::Auto => RpcMethods::Auto,
-            sc_cli::RpcMethods::Safe => RpcMethods::Safe,
-            sc_cli::RpcMethods::Unsafe => RpcMethods::Unsafe,
-        })
-    }
-
-    fn rpc_max_request_size(&self) -> sc_cli::Result<u32> {
-        Ok(self.rpc_params.rpc_max_request_size)
-    }
-
-    fn rpc_max_response_size(&self) -> sc_cli::Result<u32> {
-        Ok(self.rpc_params.rpc_max_response_size)
-    }
-
-    fn rpc_max_subscriptions_per_connection(&self) -> sc_cli::Result<u32> {
-        Ok(self.rpc_params.rpc_max_subscriptions_per_connection)
-    }
-
-    fn rpc_buffer_capacity_per_connection(&self) -> sc_cli::Result<u32> {
-        Ok(self.rpc_params.rpc_message_buffer_capacity_per_connection)
-    }
-
-    fn rpc_batch_config(&self) -> sc_cli::Result<RpcBatchRequestConfig> {
-        self.rpc_params.rpc_batch_config()
-    }
-
-    fn rpc_rate_limit(&self) -> sc_cli::Result<Option<NonZeroU32>> {
-        Ok(self.rpc_params.rpc_rate_limit)
-    }
-
-    fn rpc_rate_limit_whitelisted_ips(&self) -> sc_cli::Result<Vec<IpNetwork>> {
-        Ok(self.rpc_params.rpc_rate_limit_whitelisted_ips.clone())
-    }
-
-    fn rpc_rate_limit_trust_proxy_headers(&self) -> sc_cli::Result<bool> {
-        Ok(self.rpc_params.rpc_rate_limit_trust_proxy_headers)
-    }
-
-    fn transaction_pool(&self, is_dev: bool) -> sc_cli::Result<TransactionPoolOptions> {
-        Ok(self.pool_config.transaction_pool(is_dev))
-    }
-
-    fn max_runtime_instances(&self) -> sc_cli::Result<Option<usize>> {
-        crate::execution::instances(self.history_executions.get())
-            .map(Some)
-            .map_err(|error| sc_cli::Error::Input(format!("{error}")))
+/// The IPv4 and IPv6 addresses `interfaces` names.
+pub fn address(interfaces: Interfaces) -> (Ipv4Addr, Ipv6Addr) {
+    match interfaces {
+        Interfaces::Localhost => (Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST),
+        Interfaces::All => (Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED),
     }
 }
 
-#[derive(Debug, Args)]
-pub struct Import {
-    #[command(flatten)]
-    pub shared_params: SharedParams,
-    /// An SDK archive database path (required).
-    #[arg(long, value_name = "PATH")]
-    pub source: PathBuf,
-    #[command(flatten)]
-    pub store_params: StoreParams,
+/// The SDK's network configuration of a node that is never an authority (`network_params.rs:192-283`),
+/// with mDNS never started: Bittensor's peers are public, found through the chain spec's boot
+/// nodes and the DHT, and litep2p builds no mDNS discovery where it is off
+/// (`litep2p/mod.rs:500-528`). Private addresses and non-global DHT entries are allowed on a
+/// local or development chain, as the SDK allows them.
+fn network(
+    run: &Run,
+    spec: &dyn ChainSpec,
+    data_path: &std::path::Path,
+) -> Result<NetworkConfiguration, ConfigurationError> {
+    let directory = data_path.join(NETWORK_DIRECTORY);
+    let node_key = match &run.node_key {
+        NodeKey::Default => NodeKeyConfig::Ed25519(Secret::File(directory.join(NODE_KEY_FILE))),
+        NodeKey::File(path) => NodeKeyConfig::Ed25519(Secret::File(path.clone())),
+        NodeKey::Secret(hex) => NodeKeyConfig::Ed25519(Secret::Input(secret(hex)?)),
+    };
+    let listen_addresses = if run.listen.is_empty() {
+        [Protocol::Ip6(Ipv6Addr::UNSPECIFIED), Protocol::Ip4(Ipv4Addr::UNSPECIFIED)]
+            .into_iter()
+            .map(|ip| {
+                Multiaddr::empty()
+                    .with(ip)
+                    .with(Protocol::Tcp(run.ports.p2p))
+                    .with(Protocol::Ws(Cow::Borrowed("/")))
+            })
+            .collect()
+    } else {
+        run.listen.clone()
+    };
+    let local = matches!(spec.chain_type(), ChainType::Local | ChainType::Development);
+    let mut boot_nodes = Vec::from(spec.boot_nodes());
+    boot_nodes.extend(run.bootnodes.iter().cloned());
+    Ok(NetworkConfiguration {
+        boot_nodes,
+        net_config_path: Some(directory),
+        default_peers_set: SetConfig {
+            in_peers: IN_PEERS + IN_PEERS_LIGHT,
+            out_peers: OUT_PEERS,
+            reserved_nodes: run.reserved.clone(),
+            non_reserved_mode: match run.peers {
+                Peers::Any => NonReservedPeerMode::Accept,
+                Peers::Reserved => NonReservedPeerMode::Deny,
+            },
+        },
+        default_peers_set_num_full: IN_PEERS + OUT_PEERS,
+        listen_addresses,
+        public_addresses: run.public.clone(),
+        node_key,
+        node_name: String::new(),
+        client_version: format!("{NAME}/v{}", version()),
+        transport: TransportConfig::Normal { enable_mdns: false, allow_private_ip: local },
+        max_parallel_downloads: PARALLEL_DOWNLOADS,
+        max_blocks_per_request: MAX_BLOCKS_PER_REQUEST,
+        min_peers_to_start_warp_sync: None,
+        enable_dht_random_walk: run.peers == Peers::Any,
+        allow_non_globals_in_dht: local,
+        kademlia_disjoint_query_paths: false,
+        kademlia_replication_factor: KADEMLIA_REPLICATION,
+        ipfs_server: false,
+        sync_mode: if local { SyncMode::Full } else { SyncMode::Warp },
+        network_backend: NetworkBackendType::Litep2p,
+    })
 }
 
-impl CliConfiguration for Import {
-    fn shared_params(&self) -> &SharedParams {
-        &self.shared_params
+/// The ed25519 secret of `--node-key`, 32 bytes as hex with or without `0x`, as the SDK reads it.
+fn secret(hex: &str) -> Result<sc_network::config::ed25519::SecretKey, ConfigurationError> {
+    let mut bytes = [0_u8; SECRET_BYTES];
+    hex::decode_to_slice(hex.strip_prefix("0x").unwrap_or(hex), &mut bytes)
+        .map_err(|error| ConfigurationError::NodeKey(format!("{error}")))?;
+    let key = sc_network::config::ed25519::SecretKey::try_from_bytes(&mut bytes)
+        .map_err(|error| ConfigurationError::NodeKey(format!("{error}")));
+    bytes.fill(0);
+    key
+}
+
+/// The bytes of an ed25519 secret key.
+const SECRET_BYTES: usize = 32;
+
+/// JSON-RPC on `port` at localhost, or every interface: a localhost listener runs unsafe methods
+/// and allows the SDK's local browser origins, an external one runs the safe set for any origin,
+/// as a public endpoint already serves any page.
+fn rpc(interfaces: Interfaces, port: u16) -> RpcConfiguration {
+    let cors = match interfaces {
+        Interfaces::Localhost => Some(Vec::from(LOCAL_ORIGINS.map(String::from))),
+        Interfaces::All => None,
+    };
+    let (ipv4, ipv6) = address(interfaces);
+    let max_response_size = crate::rpc::server::answer_megabytes(RPC_MAX_REQUEST_MEGABYTES);
+    let first = RpcEndpoint {
+        listen_addr: SocketAddr::new(IpAddr::from(ipv4), port),
+        batch_config: RpcBatchRequestConfig::Unlimited,
+        max_connections: RPC_MAX_CONNECTIONS,
+        max_payload_in_mb: RPC_MAX_REQUEST_MEGABYTES,
+        max_payload_out_mb: max_response_size,
+        max_subscriptions_per_connection: RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION,
+        max_buffer_capacity_per_connection: RPC_MESSAGE_BUFFER,
+        rpc_methods: RpcMethods::Auto,
+        rate_limit: None,
+        rate_limit_trust_proxy_headers: false,
+        rate_limit_whitelisted_ips: Vec::new(),
+        cors: cors.clone(),
+        retry_random_port: false,
+        is_optional: false,
+    };
+    // The IPv6 listener is optional: where its address cannot be bound, IPv4 serves alone.
+    let mut second = first.clone();
+    second.listen_addr = SocketAddr::new(IpAddr::from(ipv6), port);
+    second.is_optional = true;
+    RpcConfiguration {
+        addr: Some(vec![first, second]),
+        methods: RpcMethods::Auto,
+        max_connections: RPC_MAX_CONNECTIONS,
+        cors,
+        max_request_size: RPC_MAX_REQUEST_MEGABYTES,
+        max_response_size,
+        id_provider: None,
+        max_subs_per_conn: RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION,
+        port,
+        message_buffer_capacity: RPC_MESSAGE_BUFFER,
+        batch_config: RpcBatchRequestConfig::Unlimited,
+        rate_limit: None,
+        rate_limit_whitelisted_ips: Vec::new(),
+        rate_limit_trust_proxy_headers: false,
     }
-
-    fn pruning_params(&self) -> Option<&PruningParams> {
-        Some(&self.store_params.pruning_params)
-    }
 }
 
-/// What `query` and `shell` read: the local store of `--chain`, or the node at `--connect`.
-#[derive(Debug, Clone, Args)]
-pub struct Connection {
-    #[command(flatten)]
-    pub shared_params: SharedParams,
-    /// A running node's Flight SQL URI, in place of the required --chain.
-    #[arg(long, value_name = "URI", conflicts_with_all = ["chain", "base_path"])]
-    pub connect: Option<url::Url>,
-}
-
-impl CliConfiguration for Connection {
-    fn shared_params(&self) -> &SharedParams {
-        &self.shared_params
-    }
-}
-
+/// The output of `query`: a table on standard output, or rows in a file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Table,
     File(shukuzo_sql::export::Format),
 }
 
-impl ValueEnum for Format {
-    fn value_variants<'variants>() -> &'variants [Self] {
-        &[
-            Self::Table,
-            Self::File(shukuzo_sql::export::Format::Json),
-            Self::File(shukuzo_sql::export::Format::Csv),
-            Self::File(shukuzo_sql::export::Format::Parquet),
-        ]
-    }
-
-    fn to_possible_value(&self) -> Option<PossibleValue> {
-        Some(PossibleValue::new(match self {
-            Self::Table => "table",
-            Self::File(shukuzo_sql::export::Format::Json) => "json",
-            Self::File(shukuzo_sql::export::Format::Csv) => "csv",
-            Self::File(shukuzo_sql::export::Format::Parquet) => "parquet",
-        }))
+impl Format {
+    /// The format `text` names.
+    pub fn named(text: &str) -> Option<Self> {
+        Some(match text {
+            "table" => Self::Table,
+            "json" => Self::File(shukuzo_sql::export::Format::Json),
+            "csv" => Self::File(shukuzo_sql::export::Format::Csv),
+            "parquet" => Self::File(shukuzo_sql::export::Format::Parquet),
+            _ => return None,
+        })
     }
 }
 
@@ -761,11 +766,11 @@ pub enum ArgumentError {
     Command,
 }
 
-impl core::fmt::Display for ArgumentError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for ArgumentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Prefix => f.write_str("bytes require a 0x prefix"),
-            Self::Hex(source) => core::fmt::Display::fmt(source, f),
+            Self::Hex(source) => fmt::Display::fmt(source, f),
             Self::Item => f.write_str("expected Pallet.Entry"),
             Self::Entry => f.write_str(
                 "expected Pallet.Entry, a 0x-prefixed child key or a complete type path",
@@ -776,8 +781,8 @@ impl core::fmt::Display for ArgumentError {
     }
 }
 
-impl core::error::Error for ArgumentError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl error::Error for ArgumentError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Hex(source) => Some(source),
             Self::Prefix | Self::Item | Self::Entry | Self::Block | Self::Command => None,
@@ -813,14 +818,3 @@ pub(crate) fn block(input: &str) -> Result<BlockId<Block>, ArgumentError> {
 
 #[cfg(test)]
 mod tests;
-
-/// Configures the service command through the SDK and the product's chain settings.
-pub fn configuration(
-    cli: &Cli,
-    handle: tokio::runtime::Handle,
-) -> Result<Configuration, Box<sc_cli::Error>> {
-    let Subcommand::Run(run) = &cli.command else {
-        return Err(Box::new(sc_cli::Error::Input(String::from("expected the service command"))));
-    };
-    cli.create_configuration(run, handle).map_err(Box::new)
-}

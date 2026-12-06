@@ -54,8 +54,6 @@ pub enum ExecutionError {
     Blockchain(Box<sp_blockchain::Error>),
     /// The runtime executor failed.
     Executor(Arc<shukuzo_executor::Failure>),
-    /// `--history-executions` plus the head's 64 instances exceeds the executor's `u32` count.
-    Instances,
     /// The execution `(parent, end]` conflicts with work at `at` through `through`.
     Overlap {
         /// The execution's starting state.
@@ -98,9 +96,6 @@ impl fmt::Display for ExecutionError {
         match self {
             Self::Blockchain(source) => fmt::Display::fmt(source, f),
             Self::Executor(_) => f.write_str("historical runtime executor failed"),
-            Self::Instances => f.write_str(
-                "--history-executions plus the head's 64 instances exceeds the executor's u32 instances",
-            ),
             Self::Overlap { parent, end, at, through } => write!(
                 f,
                 "execution ({parent}, {end}] conflicts with work at #{at} through #{through}"
@@ -130,8 +125,7 @@ impl error::Error for ExecutionError {
             Self::Refused(source) => error::Error::source(source),
             Self::Store(source) => error::Error::source(source),
             Self::Task(source) => Some(source),
-            Self::Instances
-            | Self::Overlap { parent: _, end: _, at: _, through: _ }
+            Self::Overlap { parent: _, end: _, at: _, through: _ }
             | Self::Span { parent: _, end: _ }
             | Self::Stopped
             | Self::Unsupported(_) => None,
@@ -306,6 +300,24 @@ pub struct Pending {
 
 pub struct Complete(Run);
 
+/// A historical execution's seed at its largest, in head states: a Finney window seed reached twice
+/// the head's state database while its execution ran.
+const SEED_STATES: u64 = 2;
+
+/// The historical executions that run at once over a head state of `state` bytes, on a file system
+/// with `free` bytes available.
+///
+/// They are `slots`, and no more than leave half the free space free while each holds a seed of
+/// `SEED_STATES` head states, so seeds never fill the disk the head writes to.
+pub fn width(slots: NonZeroUsize, free: u64, state: u64) -> NonZeroUsize {
+    let seed = state.saturating_mul(SEED_STATES).max(1);
+    let fits = usize::try_from(free / 2 / seed).unwrap_or(usize::MAX);
+    match NonZeroUsize::new(fits) {
+        Some(fits) => slots.min(fits),
+        None => NonZeroUsize::MIN,
+    }
+}
+
 /// The calls the SDK executor runs at once of one runtime before a further call waits
 /// (`sc-executor-wasmtime` `runtime.rs:46,124`).
 pub const HEAD_INSTANCES: usize = 64;
@@ -317,12 +329,9 @@ pub const HEAD_INSTANCES: usize = 64;
 /// at a time and keep the SDK's `HEAD_INSTANCES`, so they wait exactly where the SDK's node waits.
 /// Each execution slot holds an instance for each whole block it executes, on a runtime the head
 /// may no longer run, so it has one beside them: 4 slots give 68, where the SDK's node reserves 64
-/// for each of its `runtimes` runtimes.
-pub fn instances(slots: usize) -> Result<usize, ExecutionError> {
-    HEAD_INSTANCES
-        .checked_add(slots)
-        .filter(|instances| u32::try_from(*instances).is_ok())
-        .ok_or(ExecutionError::Instances)
+/// for each runtime it keeps. The executor refuses a count beyond `u32` (`service::executor`).
+pub fn instances(slots: NonZeroUsize) -> usize {
+    HEAD_INSTANCES.saturating_add(slots.get())
 }
 
 impl Scheduler {

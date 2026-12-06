@@ -7,7 +7,7 @@ use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockSt
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 use shukuzo_node::cli::proof::{ProofError, Verify};
-use shukuzo_node::cli::{Cli, Subcommand};
+use shukuzo_node::cli::{self, Cli, Command};
 use shukuzo_store::proof::kind::{Kind, Merkle};
 use shukuzo_store::proof::{Proof, VERIFY_BYTES};
 use shukuzo_store::{ErrorKind, Store, Unfinalized};
@@ -18,18 +18,23 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_storage::{ChildInfo, ChildType, PrefixedStorageKey, StateVersion, Storage, StorageChild};
 use sp_trie::{StorageProof, TrieConfiguration as _};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::sync::Arc;
+
+/// The command line `arguments` state, the program name first.
+fn parsed(arguments: impl IntoIterator<Item = impl Into<OsString>>) -> Cli {
+    cli::options::parse(&arguments.into_iter().map(Into::into).collect::<Vec<_>>()).unwrap()
+}
 
 /// The `verify` command of the proof at `proof` against the chain spec at `chain`.
 fn verify(chain: &std::path::Path, proof: &std::path::Path) -> Verify {
-    let Subcommand::Verify(verify) = Cli::try_from_iter([
+    let Command::Verify(verify) = parsed([
         "shukuzo".as_ref(),
         "verify".as_ref(),
         "--chain".as_ref(),
         chain.as_os_str(),
         proof.as_os_str(),
     ])
-    .unwrap()
     .command
     else {
         panic!("verify");
@@ -81,7 +86,7 @@ fn documented_proof_commands_parse() {
         .replace("BLOCK", "1");
     assert_eq!(commands.lines().count(), 4);
     for command in commands.lines() {
-        let _ = Cli::try_from_iter(command.split_whitespace()).unwrap();
+        let _ = parsed(command.split_whitespace());
     }
 }
 
@@ -255,7 +260,7 @@ async fn proof_export_selects_kept_files() {
         for key in keys {
             args.extend(["--key".into(), format!("0x{}", hex::encode(key))]);
         }
-        let Subcommand::Prove(prove) = Cli::try_from_iter(args).unwrap().command else {
+        let Command::Prove(prove) = parsed(args).command else {
             panic!("prove");
         };
         prove
@@ -467,7 +472,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
             path.to_str().unwrap().into(),
         ];
         args.extend(scope.iter().map(|arg| (*arg).to_owned()));
-        let Subcommand::Prove(prove) = Cli::try_from_iter(args).unwrap().command else {
+        let Command::Prove(prove) = parsed(args).command else {
             panic!("prove");
         };
         prove

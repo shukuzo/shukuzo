@@ -15,7 +15,6 @@
 use crate::slice;
 
 use bytes::Bytes;
-use clap::CommandFactory as _;
 use core::num::NonZeroU32;
 use http_body_util::{BodyExt as _, Full};
 use hyper::client::conn::http1::SendRequest;
@@ -23,10 +22,8 @@ use hyper_util::rt::TokioIo;
 use jsonrpsee::core::client::{ClientT as _, SubscriptionClientT as _};
 use jsonrpsee::core::params::ArrayParams;
 use jsonrpsee::rpc_params;
-use sc_cli::SubstrateCli as _;
 use serde_json::{Value, json};
-use shukuzo_node::cli::Cli;
-use shukuzo_node::{cli, service};
+use shukuzo_node::service;
 use shukuzo_store::chain::Request;
 use shukuzo_store::runtime::HostFunctions;
 use shukuzo_test_utils::bench::bench;
@@ -50,28 +47,10 @@ pub(crate) fn run() {
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let chain = directory.path().join("chain.json");
-    std::fs::write(&chain, &document).unwrap();
-    let matches = Cli::setup_command(Cli::command())
-        .try_get_matches_from([
-            "shukuzo",
-            "--sync=full",
-            "--blocks-per-file",
-            &BLOCKS_PER_FILE.to_string(),
-            "--chain",
-            chain.to_str().unwrap(),
-            "--base-path",
-            directory.path().to_str().unwrap(),
-            "--listen-addr=/ip4/127.0.0.1/tcp/0",
-            "--rpc-port=0",
-            "--no-prometheus",
-        ])
-        .unwrap();
-    let mut config =
-        cli::configuration(&cli::parse(&matches).unwrap().0, runtime.handle().clone()).unwrap();
-    // reason: sc-cli adds the chain spec's bootnodes, which would connect to Finney.
+    let mut config = crate::network::configuration(&document, directory.path(), &runtime);
+    // reason: the chain spec's bootnodes would connect to Finney.
     config.network.boot_nodes = Vec::new();
-    let partial = service::new_partial(&config, Arc::clone(&built.store), genesis, None).unwrap();
+    let partial = service::new_partial(&config, Arc::clone(&built.store), genesis).unwrap();
     let service::Started { task_manager: tasks, network: _network, rpc, shutdown: _shutdown } =
         service::start(crate::rpc_listeners(&config), config, partial, None)
             .map_err(|failure| failure.error)

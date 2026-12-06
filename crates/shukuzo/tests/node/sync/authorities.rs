@@ -145,7 +145,7 @@ async fn import_archive(
     );
     shukuzo_node::import::run(Arc::clone(&store), db, storage.clone()).await.unwrap();
     assert_eq!(store.head(), Some((last.number, last.hash())));
-    service::new_partial(&config, store, storage, None).unwrap()
+    service::new_partial(&config, store, storage).unwrap()
 }
 
 #[derive(Default)]

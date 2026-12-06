@@ -56,7 +56,6 @@ sc-network.workspace = true
 sc-network-common.workspace = true
 sc-network-sync.workspace = true
 schnellru.workspace = true
-sc-cli.workspace = true
 substrate-frame-rpc-system.workspace = true
 sc-rpc.workspace = true
 sc-rpc-server.workspace = true
@@ -76,7 +75,6 @@ rand = { workspace = true, features = ["thread_rng"] }
 rayon.workspace = true
 sp-state-machine = { workspace = true }
 sp-storage = { workspace = true }
-clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context", "string"] }
 url.workspace = true
 hex.workspace = true
 serde_json = { workspace = true, features = ["std", "preserve_order", "raw_value"] }

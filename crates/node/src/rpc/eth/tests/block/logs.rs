@@ -156,7 +156,7 @@ fn transaction_pool(
         Arc::clone(&node.store),
         Arc::new(tasks.spawn_handle()),
         None,
-        crate::pool::Limits::new(None).unwrap(),
+        crate::pool::Limits::sdk(),
         sc_service::Role::Full,
     )
     .unwrap();

@@ -16,7 +16,7 @@ use sp_storage::{ChildInfo, StateVersion, well_known_keys::CODE};
 use std::collections::HashMap;
 
 /// The Subtensor single-authority genesis patch, applied by the supplied runtime.
-const DEVELOPMENT: &str = include_str!("../../../../vectors/node-subtensor/development.json");
+const DEVELOPMENT: &str = include_str!("../../../../vectors/development/development.json");
 
 /// A raw local Bittensor chain document whose storage the runtime builds from `patch`.
 fn build(runtime: &[u8], patch: serde_json::Value) -> Result<String, String> {
@@ -176,7 +176,7 @@ fn development() -> &'static (GenericChainSpec, sp_storage::Storage) {
     static DEVELOPMENT: std::sync::LazyLock<(GenericChainSpec, sp_storage::Storage)> =
         std::sync::LazyLock::new(|| {
             let bytes = zstd::stream::decode_all(
-                &include_bytes!("../../../../vectors/node-subtensor/dev-raw.json.zst")[..],
+                &include_bytes!("../../../../vectors/development/dev-raw.json.zst")[..],
             )
             .unwrap();
             assert_eq!(bytes.len(), 5_282_781);

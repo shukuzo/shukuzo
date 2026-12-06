@@ -10,15 +10,14 @@ use arrow::error::ArrowError;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::sql::client::FlightSqlServiceClient;
-use clap::CommandFactory as _;
-use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::net::SocketAddr;
+use core::num::NonZeroUsize;
 use core::time::Duration;
 use core::{error, fmt};
 use either::Either;
-use futures::{FutureExt as _, StreamExt as _};
+use futures::StreamExt as _;
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
-use sc_cli::{CliConfiguration, Signals, SubstrateCli as _};
 use sc_client_api::{ExecutorProvider as _, HeaderBackend as _};
 use sc_service::{Configuration, RpcHandlers, TaskManager};
 use shukuzo_core::block::Block;
@@ -27,12 +26,13 @@ use shukuzo_node::cli::logging::{LoggingError, event};
 use shukuzo_node::cli::output::OutputError;
 use shukuzo_node::cli::proof::ProofError;
 use shukuzo_node::cli::pruning::Existence;
-use shukuzo_node::cli::query::Query;
+use shukuzo_node::cli::query::{self, Query};
 use shukuzo_node::cli::status::StatusError;
 use shukuzo_node::cli::stop::INTERRUPTED;
-use shukuzo_node::cli::{Cli, Format, Subcommand, shell, stop};
+use shukuzo_node::cli::{Command, ConfigurationError, Format, Interfaces, shell, stop};
 use shukuzo_node::import::ImportError;
 use shukuzo_node::listener::Presence;
+use shukuzo_node::service::OpenError;
 use shukuzo_node::{blocking, cli, listener, service};
 use shukuzo_sql::flight::{MAX_TICKETS, Server};
 use shukuzo_sql::session::Head;
@@ -41,10 +41,9 @@ use shukuzo_sql::{DataFusionError, ParamValues};
 use shukuzo_store::{Randomness, SeedableRandomState, Store, StoreError};
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::Storage;
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::{self, Read as _, Stderr, Stdout, Write as _};
+use std::io::{self, Stderr, Stdout, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -69,24 +68,19 @@ const PREPARED_BYTES: usize = FLIGHT_BYTES / shukuzo_sql::flight::MAX_CONNECTION
 // reason: an unused ticket holds its planned query's pool, so the process's tickets alone never
 // take a session permit they could not hold.
 const _: () = assert!(MAX_TICKETS <= FLIGHT_BYTES / QUERY_BYTES);
-/// The largest chain input accepted, in bytes.
-const MAX_CHAIN_BYTES: usize = 256 << 20;
 const IMPORT_PROGRESS: Duration = Duration::from_secs(60);
 const CONNECTION_AGE: Duration = Duration::from_secs(3600);
 type Connection = Either<Head, Channel>;
 
-/// Reasons a command fails, beside those sc-cli's runner reports.
+/// Reasons a command fails.
 #[derive(Debug)]
 enum CommandError {
     /// The SDK archive refused to open or read.
     Archive(ReadError),
-    /// The chain file is longer than `MAX_CHAIN_BYTES`.
-    ChainTooLong {
-        /// The chain file.
-        path: String,
-    },
-    /// sc-cli refused the configuration.
-    Cli(Box<sc_cli::Error>),
+    /// The store's close failed after the import ended.
+    Closed(Arc<dyn error::Error + Send + Sync>),
+    /// The chain or the node's configuration was not made.
+    Configuration(ConfigurationError),
     /// The Flight SQL server was not reached.
     Connect(tonic::transport::Error),
     /// The shell's line editor failed.
@@ -121,17 +115,12 @@ enum CommandError {
     MissingImportPruning,
     /// A Flight endpoint carries no ticket.
     MissingTicket,
+    /// The service's store or its peer key was not opened.
+    Open(OpenError),
     /// The output was not written.
     Output(OutputError),
     /// The proof was not written or not verified.
     Proof(ProofError),
-    /// The chain file was not read.
-    ReadChain {
-        /// The chain file.
-        path: String,
-        /// What the operating system returned.
-        source: io::Error,
-    },
     /// The Flight SQL metrics were not registered.
     Register(PrometheusError),
     /// Flight SQL serving failed.
@@ -154,10 +143,8 @@ impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Archive(source) => fmt::Display::fmt(source, f),
-            Self::ChainTooLong { path } => {
-                write!(f, "chain {path} is longer than {MAX_CHAIN_BYTES} bytes")
-            }
-            Self::Cli(source) => fmt::Display::fmt(source, f),
+            Self::Closed(source) => fmt::Display::fmt(source, f),
+            Self::Configuration(source) => fmt::Display::fmt(source, f),
             Self::Connect(source) => fmt::Display::fmt(source, f),
             Self::Edit(source) => fmt::Display::fmt(source, f),
             Self::Execute(source) => fmt::Display::fmt(source, f),
@@ -173,13 +160,13 @@ impl fmt::Display for CommandError {
             Self::MalformedStatus(source) => fmt::Display::fmt(source, f),
             Self::MissingHead => f.write_str("store has no committed head"),
             Self::MissingImportedHead => f.write_str("import produced no committed head"),
-            Self::MissingImportPruning => {
-                f.write_str("new import requires --state-pruning all or a positive number")
-            }
+            Self::MissingImportPruning => f.write_str(
+                "new import requires --state-pruning archive-canonical or a positive number",
+            ),
             Self::MissingTicket => f.write_str("Flight endpoint has no ticket"),
+            Self::Open(source) => fmt::Display::fmt(source, f),
             Self::Output(source) => fmt::Display::fmt(source, f),
             Self::Proof(source) => fmt::Display::fmt(source, f),
-            Self::ReadChain { path, source: _ } => write!(f, "read chain {path}"),
             Self::Register(source) => fmt::Display::fmt(source, f),
             Self::ServeFlight(_) => f.write_str("Flight SQL serving"),
             Self::Service(source) => fmt::Display::fmt(source, f),
@@ -187,7 +174,7 @@ impl fmt::Display for CommandError {
             Self::Status(source) => fmt::Display::fmt(source, f),
             Self::Store(source) => fmt::Display::fmt(source, f),
             Self::StoreHeld => f.write_str(
-                "another Shukuzo process has this store open; to query it, connect to its Flight SQL endpoint with --connect",
+                "another Shukuzo process has this store open; to query it, omit -d and --chain, or name its Flight SQL URI with --connect",
             ),
             Self::UnsupportedRedirect => f.write_str("Flight endpoint redirects are not supported"),
         }
@@ -198,28 +185,29 @@ impl error::Error for CommandError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Archive(source) => Some(source),
-            Self::Cli(source) => Some(&**source),
+            Self::Closed(source) => source.source(),
+            Self::Configuration(source) => source.source(),
             Self::Connect(source) | Self::ServeFlight(source) => Some(source),
             Self::Edit(source) => Some(source),
             Self::Execute(source) => Some(&**source),
             Self::Flight(source) => Some(source),
             Self::Import(source) => Some(source),
             Self::InvalidUri(source) => Some(source),
-            Self::Io(source) | Self::ReadChain { path: _, source } => Some(source),
+            Self::Io(source) => Some(source),
             Self::Join(source) => Some(source),
             Self::Listen(source) => Some(&**source),
             Self::Logging(source) => Some(source),
             Self::MalformedStatement(source) => Some(source),
             Self::MalformedSchema(source) => Some(source),
             Self::MalformedStatus(source) => Some(source),
+            Self::Open(source) => source.source(),
             Self::Output(source) => Some(source),
             Self::Proof(source) => Some(source),
             Self::Register(source) => Some(source),
             Self::Service(source) => Some(&**source),
             Self::Status(source) => Some(source),
             Self::Store(source) => Some(&**source),
-            Self::ChainTooLong { path: _ }
-            | Self::MissingHead
+            Self::MissingHead
             | Self::MissingImportedHead
             | Self::MissingImportPruning
             | Self::MissingTicket
@@ -236,9 +224,15 @@ impl From<ReadError> for CommandError {
     }
 }
 
-impl From<sc_cli::Error> for CommandError {
-    fn from(source: sc_cli::Error) -> Self {
-        Self::Cli(Box::new(source))
+impl From<ConfigurationError> for CommandError {
+    fn from(source: ConfigurationError) -> Self {
+        Self::Configuration(source)
+    }
+}
+
+impl From<OpenError> for CommandError {
+    fn from(source: OpenError) -> Self {
+        Self::Open(source)
     }
 }
 
@@ -380,7 +374,6 @@ fn main() -> ExitCode {
         || sc_network::config::ed25519::SecretKey::generate().to_bytes(),
     ) {
         Ok(code) => return code,
-        Err(sc_cli::Error::Application(error)) => shukuzo_core::error::report(&*error),
         Err(error) => shukuzo_core::error::report(&error),
     };
     // reason: an error before the logger is installed, such as its own refused directive, has no
@@ -429,20 +422,6 @@ fn store_randomness(entropy: &[u8; ENTROPY_BYTES]) -> Randomness {
     Randomness { identity: BlakeTwo256::hash(entropy).0 }
 }
 
-/// The shared parameters of `subcommand`, which configure its logging.
-fn shared_params(subcommand: &Subcommand) -> &sc_cli::SharedParams {
-    match subcommand {
-        Subcommand::Run(run) => run.shared_params(),
-        Subcommand::Import(command) => command.shared_params(),
-        Subcommand::Query(query) => query.connection.shared_params(),
-        Subcommand::Shell(shell) => shell.shared_params(),
-        Subcommand::Prove(prove) => prove.shared_params(),
-        Subcommand::Verify(verify) => verify.shared_params(),
-        Subcommand::Status(status) => status.shared_params(),
-        Subcommand::CheckStore(check) => check.shared_params(),
-    }
-}
-
 /// The environment variables that configure logging, read once by `main`.
 #[derive(Clone, Copy)]
 struct Environment<'value> {
@@ -454,14 +433,11 @@ struct Environment<'value> {
     journal_stream: Option<&'value OsStr>,
 }
 
-/// Runs the command line as Subtensor's `command::run` does: the service command and `import`
-/// under sc-cli's runner, which stops them at SIGINT or SIGTERM as Substrate's node stops, and
-/// the output commands on sc-cli's runtime, signals and logger, where a stop signal ends the
-/// command with the shell's interrupted status, because its output is incomplete.
-#[expect(
-    clippy::result_large_err,
-    reason = "sc-cli's own `sc_cli::Error`, which its runner returns"
-)]
+/// Runs the command line: the service command and `import` on the process's runtime, which stop
+/// them at SIGINT or SIGTERM as Substrate's node stops, and the output commands, where a stop
+/// signal ends the command with the shell's interrupted status, because its output is incomplete.
+/// A command line the node does not take prints its usage error and exits with `cli::USAGE`
+/// before the logger is installed; everything after it is an event.
 fn run(
     started: Instant,
     rpc_clock: fn() -> Instant,
@@ -470,125 +446,197 @@ fn run(
     stdout: &mut Stdout,
     stderr: &mut Stderr,
     draw_entropy: impl FnOnce() -> [u8; ENTROPY_BYTES],
-) -> sc_cli::Result<ExitCode> {
+) -> Result<ExitCode, CommandError> {
     let Environment { rust_log, no_color, journal_stream } = *environment;
-    let (parsed, warnings) =
-        match cli::matches(Cli::command(), arguments).and_then(|matches| cli::parse(&matches)) {
-            Ok(parsed) => parsed,
-            Err(error) => error.exit(),
-        };
-    let cli = &parsed;
-    for warning in warnings {
-        // reason: standard error is the last channel; a failed write has nowhere to be reported.
-        writeln!(stderr, "{warning}").unwrap_or(());
+    let cli = match command_line(arguments, stdout, stderr)? {
+        Ok(cli) => cli,
+        Err(status) => return Ok(status),
+    };
+    let filter = cli::logging::init(
+        &cli.log.directives,
+        cli.log.format,
+        rust_log,
+        no_color,
+        journal_stream,
+    )?;
+    if !cli.decided.is_empty() {
+        let named: Vec<String> = cli.decided.iter().map(|name| format!("--{name}")).collect();
+        event::Opening::Decided { options: &named.join(", ") }.emit();
     }
-    let shared = shared_params(&cli.command);
-    let filter = cli::logging::init(shared, cli.log_format, rust_log, no_color, journal_stream)
-        .map_err(application)?;
     service::global_pool()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "main reads the process's parallelism once and passes it down"
+    )]
+    let parallelism = std::thread::available_parallelism()?;
     Ok(match &cli.command {
-        Subcommand::Run(run) => {
-            service(cli, run, started, &filter, &Startup::new(rpc_clock, &draw_entropy()))?
+        Command::Run(run) => {
+            if run.pruning.archive() {
+                event::Opening::Archive.emit();
+            }
+            service(run, started, &filter, &Startup::new(rpc_clock, &draw_entropy()), parallelism)?
         }
-        Subcommand::Import(command) => {
+        Command::Import(command) => {
+            if command.pruning.archive() {
+                event::Opening::Archive.emit();
+            }
             let entropy = draw_entropy();
-            import(cli, command, &store_randomness(&entropy), hasher(&entropy))?
+            import(command, parallelism, &store_randomness(&entropy), hasher(&entropy))?
         }
-        Subcommand::Query(query) => output(async |handle| {
-            let mut connection = connect(cli, &query.connection, handle, draw_entropy).await?;
-            Box::pin(query_run(query, &mut connection, None, stdout)).await
+        Command::Query(query) => output(async |handle| {
+            let mut connection = connect(&query.source, parallelism, handle, draw_entropy).await?;
+            match &query.sql {
+                Some(sql) => Box::pin(query_run(query, sql, &mut connection, None, stdout)).await,
+                None => Box::pin(shell_run(query, connection, stdout, stderr)).await,
+            }
         })?,
-        Subcommand::Shell(shell) => output(async |handle| {
-            let connection = connect(cli, shell, handle, draw_entropy).await?;
-            Box::pin(shell_run(shell, connection, stdout, stderr)).await
+        Command::Prove(prove) => output(async |handle| {
+            let (config, document) = located(&prove.location, parallelism, handle)?;
+            let store = open_existing(&config, &document, hasher(&draw_entropy())).await?;
+            Ok(prove.run(store, shukuzo_store::proof::VERIFY_BYTES).await?)
         })?,
-        Subcommand::Prove(prove) => output(async |handle| {
-            let config = cli.create_configuration(prove, handle)?;
-            Ok(prove
-                .run(
-                    open_existing(&config, prove, hasher(&draw_entropy())).await?,
-                    shukuzo_store::proof::VERIFY_BYTES,
-                )
-                .await?)
+        Command::Verify(verify) => output(async |handle| {
+            let location = cli::Location { chain: verify.chain.clone(), base: None };
+            let (config, document) = located(&location, parallelism, handle)?;
+            let (chain, _) = service::chain(&config, &document, None, None)?;
+            Ok(verify.run(&chain, stdout)?)
         })?,
-        Subcommand::Verify(verify) => output(async |handle| {
-            let config = cli.create_configuration(verify, handle)?;
-            Ok(verify
-                .run(&chain(&config, &verify.chain_id(verify.is_dev()?)?, None, None)?.0, stdout)?)
-        })?,
-        Subcommand::CheckStore(check) => output(async |handle| {
-            let config = cli.create_configuration(check, handle)?;
-            let path = service::store_directory(&config.data_path);
-            let intact = blocking::run(move || {
-                Store::check(&path, service::CACHE_BYTES, shukuzo_store::sync::issue)
-            })
-            .await??;
-            let integrity = if intact { cli::Integrity::Passed } else { cli::Integrity::Repaired };
-            let (word, status) = cli::CheckStore::report(integrity);
-            writeln!(stdout, "Store integrity: {word}")?;
-            Ok(status)
-        })?,
-        Subcommand::Status(status) => output(async |_| {
+        Command::CheckStore(location) => {
+            output(async |handle| check_store(location, parallelism, handle, stdout).await)?
+        }
+        Command::Status(status) => output(async |_| {
             let text = status.run().await?;
             stdout.write_all(text.as_bytes())?;
             Ok(())
         })?,
+        Command::Help(_) | Command::Version => unreachable!("help and version returned above"),
     })
 }
 
-/// The import command under sc-cli's runner.
-#[expect(
-    clippy::result_large_err,
-    reason = "sc-cli's own `sc_cli::Error`, which its runner returns"
-)]
+/// The command line `arguments` state, or where they are a usage error, help or the version, the
+/// exit status once it is printed. A usage error prints before the logger is installed.
+fn command_line(
+    arguments: &[OsString],
+    stdout: &mut Stdout,
+    stderr: &mut Stderr,
+) -> Result<Result<cli::Cli, ExitCode>, CommandError> {
+    let cli = match cli::options::parse(arguments) {
+        Ok(cli) => cli,
+        Err(error) => {
+            // reason: standard error is the last channel; a failed write has nowhere to be reported.
+            writeln!(stderr, "{error}").unwrap_or(());
+            return Ok(Err(ExitCode::from(cli::USAGE)));
+        }
+    };
+    if let Command::Help(usage) = cli.command {
+        writeln!(stdout, "{usage}")?;
+        return Ok(Err(ExitCode::SUCCESS));
+    }
+    if matches!(cli.command, Command::Version) {
+        writeln!(stdout, "shukuzo {}", cli::version())?;
+        return Ok(Err(ExitCode::SUCCESS));
+    }
+    Ok(Ok(cli))
+}
+
+/// `check-store` over the stopped store at `location`: its integrity line, and the exit status
+/// that says whether redb repaired it.
+async fn check_store(
+    location: &cli::Location,
+    parallelism: NonZeroUsize,
+    handle: tokio::runtime::Handle,
+    stdout: &mut Stdout,
+) -> Result<ExitCode, CommandError> {
+    let (config, _) = located(location, parallelism, handle)?;
+    let path = service::store_directory(&config.data_path);
+    let intact = blocking::run(move || {
+        Store::check(&path, service::CACHE_BYTES, shukuzo_store::sync::issue)
+    })
+    .await??;
+    let integrity = if intact { cli::Integrity::Passed } else { cli::Integrity::Repaired };
+    let (word, status) = integrity.report();
+    writeln!(stdout, "Store integrity: {word}")?;
+    Ok(status)
+}
+
+/// The configuration of a command over the stopped store at `location`, and its chain's raw spec.
+fn located(
+    location: &cli::Location,
+    parallelism: NonZeroUsize,
+    handle: tokio::runtime::Handle,
+) -> Result<(Configuration, Cow<'static, [u8]>), CommandError> {
+    let run = location.run();
+    let document = run.chain.document()?;
+    let config = cli::configuration(&run, cli::chain_spec(&document)?, parallelism, handle)?;
+    Ok((config, document))
+}
+
+/// The import command on the process's runtime, which a stop signal ends as it ends the service
+/// command.
 fn import(
-    cli: &Cli,
     command: &cli::Import,
+    parallelism: NonZeroUsize,
     randomness: &Randomness,
     hasher: SeedableRandomState,
-) -> sc_cli::Result<ExitCode> {
+) -> Result<ExitCode, CommandError> {
+    let runtime = cli::runtime()?;
+    let signals = runtime.block_on(async { stop::Signals::capture() })?;
+    let (config, document) = located(&command.location, parallelism, runtime.handle().clone())?;
     let (mut secondary, mut closed) = (None, None);
-    let imported = node(cli.create_runner(command)?, |config| {
-        import_run(config, command, &mut secondary, &mut closed, randomness, hasher)
+    let imported = runtime.block_on(async {
+        let importing = import_run(
+            &config,
+            &document,
+            command,
+            &mut secondary,
+            &mut closed,
+            randomness,
+            hasher,
+        );
+        tokio::select! {
+            biased;
+            signal = signals.next() => signal.map(drop).map_err(CommandError::from),
+            imported = importing => imported,
+        }
     });
-    // reason: the archive's secondary directory outlives the runtime, which joins the import's
-    // blocking work that reads it.
+    // reason: the runtime joins the import's blocking work, which reads the archive through its
+    // secondary directory, so both drop after it.
+    drop(runtime);
     drop(secondary);
     // reason: a close failing after a stop cancelled the import is the store's own end,
     // which no task returns.
     match closed.as_ref().and_then(shukuzo_store::Closed::end) {
         Some(shukuzo_store::End::Failed(error)) if imported.is_ok() => {
-            Err(sc_cli::Error::Application(Box::new(error)))
+            Err(CommandError::Closed(error))
         }
-        _ => imported,
+        _ => imported.map(|()| ExitCode::SUCCESS),
     }
 }
 
-/// The service command on sc-cli's runtime, as sc-cli's `Runner::run_node_until_exit` runs it.
+/// The service command on the process's runtime, as sc-cli's `Runner::run_node_until_exit` runs it.
 /// A failed start and an essential failure report their cause at once and take the same bounded
 /// teardown (`stop::failed`). A running node's stop gives its tasks, the voter acknowledgement
 /// and the runtime's blocking join `stop::SHUTDOWN` from the stop (`stop::stop`). Every teardown
 /// of an opened store then waits for its database close, naming what may hold it past the bound.
 /// An interrupted start instead shuts the runtime down in the background, so store opening cannot
 /// delay the exit.
-#[expect(
-    clippy::result_large_err,
-    reason = "sc-cli's own `sc_cli::Error`, which its runner returns"
-)]
 fn service(
-    cli: &Cli,
     run: &cli::Run,
     started: Instant,
     filter: &cli::logging::Filter,
     startup: &Startup,
-) -> sc_cli::Result<ExitCode> {
+    parallelism: NonZeroUsize,
+) -> Result<ExitCode, CommandError> {
     // reason: a stop hands the runtime to `stop::teardown`; task owners declared below drop
-    // before the SDK removes its temporary base path.
-    let runtime = sc_cli::build_runtime()?;
+    // before the temporary base path is removed.
+    let runtime = cli::runtime()?;
     let signals = runtime.block_on(async { stop::Signals::capture() })?;
-    let config = cli.create_configuration(run, runtime.handle().clone())?;
+    let document = run.chain.document()?;
+    let spec = cli::chain_spec(&document)?;
+    let config = cli::configuration(run, spec, parallelism, runtime.handle().clone())?;
     let (mut opened, mut tasks) = (None, None);
-    let mut start = Box::pin(serve(config, run, &mut opened, &mut tasks, startup));
+    let mut start =
+        Box::pin(serve(config, run, &document, parallelism, &mut opened, &mut tasks, startup));
     let served = runtime.block_on(async {
         tokio::select! {
             biased;
@@ -631,7 +679,7 @@ fn service(
         stop::Ended::Signal(signal) => stopping(signal, filter)?,
         stop::Ended::Crossed { set, block } => {
             event::Ending::Crossed { set, block }.emit();
-            cli::logging::stopping(filter).map_err(application)?;
+            cli::logging::stopping(filter)?;
         }
         stop::Ended::Failed(error) => {
             drop(shutdown);
@@ -662,13 +710,12 @@ fn deadline() -> Instant {
 }
 
 /// The first stop signal's line, then the filter of a stop.
-#[expect(
-    clippy::result_large_err,
-    reason = "sc-cli's own `sc_cli::Error`, which its runner returns"
-)]
-fn stopping(cause: shukuzo_store::Cause, filter: &cli::logging::Filter) -> sc_cli::Result<()> {
+fn stopping(
+    cause: shukuzo_store::Cause,
+    filter: &cli::logging::Filter,
+) -> Result<(), CommandError> {
     event::Ending::Stopping { signal: cause.name() }.emit();
-    cli::logging::stopping(filter).map_err(application)
+    Ok(cli::logging::stopping(filter)?)
 }
 
 /// The last line of a stop: the store's consistent head, the process's uptime and the tasks still
@@ -685,46 +732,25 @@ fn stopped(block: Option<u32>, started: Instant, running: &[&'static str]) {
     .emit();
 }
 
-/// An error of the binary's own operations, as sc-cli carries an application's.
-fn application<E>(error: E) -> sc_cli::Error
-where
-    CommandError: From<E>,
-{
-    sc_cli::Error::Application(Box::new(CommandError::from(error)))
-}
-
-/// A node command under sc-cli's runner, which ends it at a stop signal.
-#[expect(
-    clippy::result_large_err,
-    reason = "sc-cli's own `sc_cli::Error`, which its runner returns"
-)]
-fn node<F: Future<Output = Result<(), CommandError>>>(
-    runner: sc_cli::Runner<Cli>,
-    command: impl FnOnce(Configuration) -> F,
-) -> sc_cli::Result<ExitCode> {
-    runner.async_run(|config| {
-        let task_manager =
-            TaskManager::new(config.tokio_handle.clone(), config.prometheus_registry())
-                .map_err(sc_service::Error::from)?;
-        Ok((command(config).map(|result| result.map_err(application)), task_manager))
-    })?;
-    Ok(ExitCode::SUCCESS)
-}
-
-/// An output command on sc-cli's runtime and signals.
-#[expect(
-    clippy::result_large_err,
-    reason = "sc-cli's own `sc_cli::Error`, which its runner returns"
-)]
+/// An output command on the process's runtime, which a stop signal ends with the shell's
+/// interrupted status.
 fn output<T: std::process::Termination>(
     operation: impl AsyncFnOnce(tokio::runtime::Handle) -> Result<T, CommandError>,
-) -> sc_cli::Result<ExitCode> {
-    let runtime = sc_cli::build_runtime()?;
-    let signals = runtime.block_on(async { Signals::capture() })?;
+) -> Result<ExitCode, CommandError> {
+    let runtime = cli::runtime()?;
+    let signals = runtime.block_on(async { stop::Signals::capture() })?;
     let operation = operation(runtime.handle().clone());
-    match runtime.block_on(signals.try_until_signal(operation.fuse())) {
-        Ok(result) => result.map(std::process::Termination::report).map_err(application),
-        Err(()) => {
+    let ended = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            signal = signals.next() => Err(signal),
+            result = operation => Ok(result),
+        }
+    });
+    match ended {
+        Ok(result) => result.map(std::process::Termination::report),
+        Err(signal) => {
+            let _ = signal?;
             // reason: dropping the runtime would wait for the interrupted command's blocking store
             // work, and the store recovers an abandoned operation as it recovers a killed process.
             runtime.shutdown_background();
@@ -764,24 +790,25 @@ struct Opened {
 /// so its end stops the node. The store opens on Tokio's blocking pool, so a stop signal ends the
 /// command while its integrity check runs. Its start lines name the release and
 /// chain, the genesis block only where the store is created from it, the store it opened, how it
-/// syncs and each address it serves.
+/// syncs and each address it serves. History executes on at most `slots` at once, as many as the
+/// free disk holds seeds for.
 async fn serve(
     mut config: Configuration,
     run: &cli::Run,
+    document: &[u8],
+    slots: NonZeroUsize,
     opened: &mut Option<Arc<Store>>,
     tasks: &mut Option<TaskManager>,
     startup: &Startup,
 ) -> Result<(TaskManager, Arc<Store>, service::Shutdown), CommandError> {
-    event::Opening::Shukuzo { version: &Cli::impl_version(), chain: config.chain_spec.name() }
-        .emit();
+    event::Opening::Shukuzo { version: cli::version(), chain: config.chain_spec.name() }.emit();
     // reason: an address in use fails before the long open; peers connecting during it wait in
     // the backlog.
-    let interfaces = if run.flight_external { Interfaces::All } else { Interfaces::Localhost };
-    let flight = listen("Flight SQL", interfaces, run.flight_port)?;
+    let flight = listen("Flight SQL", run.rpc, run.ports.flight)?;
     let listeners = service::listen(&config, startup.rpc_clock, startup.filter_seed)
         .map_err(CommandError::Listen)?;
-    let path = run.chain_id(run.is_dev()?)?;
-    let (params, pool) = (run.store_params.clone(), run.pool_config.clone());
+    let retention = run.pruning;
+    let document = Vec::from(document);
     let show_data = tracing::event_enabled!(target: "shukuzo::store", tracing::Level::INFO, message, path, bytes, best, finalized, __operator);
     let store_randomness = startup.randomness;
     let hasher = startup.hasher;
@@ -791,7 +818,7 @@ async fn serve(
         let admission = Store::admit_to_create(&directory, service::CACHE_BYTES)?;
         let existence = if admission.exists() { Existence::Existing } else { Existence::New };
         let new = matches!(existence, Existence::New);
-        let pruning = cli::pruning::parse(&params, existence);
+        let pruning = cli::pruning::parse(retention, existence);
         // reason: typing the chain fills the executor cache, so a key or a pruning mode the open
         // would refuse is checked before it.
         admission.check_pruning(pruning)?;
@@ -799,7 +826,7 @@ async fn serve(
         // reason: an absent store directory has no lock until open creates it and admits it again.
         let cache = config.data_path.join("executor");
         let cache_path = if new { None } else { Some(cache.as_path()) };
-        let (chain, genesis) = chain(&config, &path, cache_path, params.blocks_per_file)?;
+        let (chain, genesis) = service::chain(&config, &document, cache_path, None)?;
         event::Opening::Genesis { hash: &format!("{:#x}", chain.genesis().hash()) }.emit();
         let (store, key) = service::open_admitted(
             &config,
@@ -809,29 +836,33 @@ async fn serve(
             service::resources(service::pools()?, hasher),
             &store_randomness,
         )?;
-        config.network.node_key = key;
         let prepared = (|| -> Result<_, CommandError> {
-            let partial = service::new_partial(&config, Arc::clone(&store), genesis, Some(&pool))?;
+            service::identify(&mut config.network, key)?;
+            let width = service::execution_width(&store, &directory, slots)?;
+            let partial = service::new_partial(&config, Arc::clone(&store), genesis)?;
             let bytes = (if !new && show_data { Some(store.bytes()) } else { None }).transpose()?;
-            Ok((partial, bytes))
+            Ok((partial, bytes, width))
         })();
         Ok((
             store,
-            prepared.map(|(partial, bytes)| Opened { config, partial, directory, new, bytes }),
+            prepared.map(|(partial, bytes, width)| {
+                (Opened { config, partial, directory, new, bytes }, width)
+            }),
         ))
     })
     .await??;
     // reason: a failed start's report precedes the teardown that closes this store, so the start
     // holds it until it has started.
     *opened = Some(Arc::clone(&store));
-    let prepared = prepared?;
+    let (prepared, width) = prepared?;
     announce_open(&store, &prepared)?;
     let Opened { config: configured, partial, directory: _, new: _, bytes: _ } = prepared;
     let server = flight_server(&configured, &store, &partial)?;
     let listen_addresses = configured.network.listen_addresses.clone();
+    let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
     let listening = addresses(&flight)?;
     let service::Started { task_manager, network, rpc, shutdown } =
-        match service::start(listeners, configured, partial, Some(run.history_executions)) {
+        match service::start(listeners, configured, partial, Some(width)) {
             Ok(started) => started,
             Err(service::StartFailure { error, task_manager }) => {
                 // reason: a failed start's report precedes the end of the tasks it started.
@@ -839,7 +870,8 @@ async fn serve(
                 return Err(CommandError::from(error));
             }
         };
-    announce_serving(run, listen_addresses.as_slice(), &network.local_peer_id(), &rpc, &listening);
+    let peer = network.local_peer_id();
+    announce_serving(run, &listen_addresses, &peer, &rpc, &listening, metrics.as_ref());
     spawn_flight(&task_manager, &store, flight, server, hasher);
     // reason: the started node's stop owns the store.
     *opened = None;
@@ -905,13 +937,15 @@ fn announce_open(store: &Store, opened: &Opened) -> Result<(), CommandError> {
 }
 
 /// The start's lines for the addresses the node serves: its peer-to-peer ones, JSON-RPC's and
-/// Flight SQL's.
+/// Flight SQL's, then, where any listens on every interface, one line naming each such listener
+/// with its addresses.
 fn announce_serving(
     run: &cli::Run,
     listen_addresses: &[sc_network::Multiaddr],
     peer_id: &sc_network::PeerId,
     rpc: &RpcHandlers,
     listening: &str,
+    metrics: Option<&SocketAddr>,
 ) {
     event::Serving::P2P {
         addresses: &(listen_addresses
@@ -922,18 +956,24 @@ fn announce_serving(
         peer_id: &format!("{peer_id}"),
     }
     .emit();
-    if !rpc.listen_addresses().is_empty() {
-        event::Serving::Rpc {
-            addresses: &(rpc.listen_addresses().iter().map(socket).collect::<Vec<_>>().join(",")),
-        }
-        .emit();
+    let rpc_addresses = rpc.listen_addresses().iter().map(socket).collect::<Vec<_>>().join(",");
+    if !rpc_addresses.is_empty() {
+        event::Serving::Rpc { addresses: &rpc_addresses }.emit();
     }
     if tracing::event_enabled!(target: "shukuzo::serve", tracing::Level::INFO, message, addresses, __operator)
     {
         event::Serving::FlightSql { addresses: listening }.emit();
     }
-    if run.flight_external {
-        event::Serving::FlightSqlExternal { addresses: listening }.emit();
+    let mut public = Vec::new();
+    if run.rpc == Interfaces::All {
+        public.push(format!("JSON-RPC {rpc_addresses}"));
+        public.push(format!("Flight SQL {listening}"));
+    }
+    if let Some(address) = metrics.filter(|_| run.prometheus == Interfaces::All) {
+        public.push(format!("metrics {address}"));
+    }
+    if !public.is_empty() {
+        event::Serving::Public { addresses: &public.join("  ") }.emit();
     }
 }
 
@@ -954,46 +994,45 @@ fn socket(address: &sc_network::Multiaddr) -> String {
 
 /// Refuses a new import without an explicit state retention choice.
 fn import_pruning(
-    params: &cli::StoreParams,
+    retention: cli::pruning::Retention,
     existence: Existence,
 ) -> Result<shukuzo_store::pruning::Request, CommandError> {
-    if matches!(existence, Existence::New) && params.pruning_params.state_pruning.is_none() {
+    if matches!(existence, Existence::New) && retention.states.is_none() {
         return Err(CommandError::MissingImportPruning);
     }
-    Ok(cli::pruning::parse(params, existence))
+    Ok(cli::pruning::parse(retention, existence))
 }
 
 /// Imports history from the SDK archive `--source` names, reading it through the directory kept
 /// in `secondary`.
 async fn import_run(
-    config: Configuration,
+    config: &Configuration,
+    document: &[u8],
     command: &cli::Import,
     secondary: &mut Option<tempfile::TempDir>,
     closed: &mut Option<shukuzo_store::Closed>,
     randomness: &Randomness,
     hasher: SeedableRandomState,
 ) -> Result<(), CommandError> {
-    let chain_id = command.chain_id(command.is_dev()?)?;
-    let (chain, genesis) = chain(&config, &chain_id, None, command.store_params.blocks_per_file)?;
+    let (chain, genesis) = service::chain(config, document, None, None)?;
     let path = service::store_directory(&config.data_path);
-    let params = command.store_params.clone();
+    let retention = command.pruning;
     let (source, pools) = (command.source.clone(), service::pools()?);
     let registry = config.prometheus_registry().cloned();
-    let overrides = service::overrides(config.wasm_runtime_overrides.as_deref())?;
     let store_randomness = *randomness;
     let (base, data) = (config.base_path.path().to_path_buf(), config.data_path.clone());
     let (store, db, directory) = blocking::run(move || -> Result<_, CommandError> {
         service::data_path(&base, &data)?;
         let admission = Store::admit_to_create(&path, service::CACHE_BYTES)?;
         let existence = if admission.exists() { Existence::Existing } else { Existence::New };
-        let pruning = import_pruning(&params, existence)?;
+        let pruning = import_pruning(retention, existence)?;
         // reason: the store refuses its own directory first; a source that does not resolve or
         // holds no database it recognizes is refused before anything is made.
         let source = Source::resolve(&source)?;
         let resources = service::resources(pools, hasher);
         let accepted = admission.accept(
             chain,
-            overrides,
+            Vec::new(),
             pruning,
             resources,
             registry.as_ref(),
@@ -1038,44 +1077,11 @@ async fn import_run(
     Ok(())
 }
 
-/// The chain input `--chain` names, typed by the process's one executor, and its genesis storage.
-fn chain(
-    config: &Configuration,
-    path: &str,
-    cache_path: Option<&std::path::Path>,
-    blocks_per_file: Option<core::num::NonZeroU32>,
-) -> Result<(shukuzo_store::chain::Request, Storage), CommandError> {
-    let mut bytes = Vec::new();
-    let _ = fs::File::open(path)
-        .and_then(|file| {
-            file.take(u64::try_from(MAX_CHAIN_BYTES).expect("the chain bound fits in u64") + 1)
-                .read_to_end(&mut bytes)
-        })
-        .map_err(|source| CommandError::ReadChain { path: String::from(path), source })?;
-    if bytes.len() > MAX_CHAIN_BYTES {
-        return Err(CommandError::ChainTooLong { path: String::from(path) });
-    }
-    Ok(service::chain(config, &bytes, cache_path, blocks_per_file)?)
-}
-
-/// The interfaces a server listens on.
-#[derive(Clone, Copy)]
-enum Interfaces {
-    /// Every interface.
-    All,
-    /// Localhost alone.
-    Localhost,
-}
-
-/// The `name` listeners at `port` on every interface when `interfaces` is `All`, otherwise on
-/// localhost, as sc-cli's `--rpc-external` binds JSON-RPC (`rpc_params.rs:240-285,315-326`): IPv4, and IPv6
-/// unless the host has no IPv6 interface, as sc-cli's IPv6 endpoint is optional. Either address
-/// in use refuses the start, naming it.
+/// The `name` listeners at `port` on `interfaces`, as sc-cli's `--rpc-external` binds JSON-RPC
+/// (`rpc_params.rs:240-285,315-326`): IPv4, and IPv6 unless the host has no IPv6 interface, as
+/// sc-cli's IPv6 endpoint is optional. Either address in use refuses the start, naming it.
 fn listen(name: &str, interfaces: Interfaces, port: u16) -> Result<Vec<TcpListener>, CommandError> {
-    let (ipv4, ipv6) = match interfaces {
-        Interfaces::All => (Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED),
-        Interfaces::Localhost => (Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST),
-    };
+    let (ipv4, ipv6) = cli::address(interfaces);
     Ok([
         listener::listen(name, &SocketAddr::from((ipv4, port)), Presence::Required)?,
         listener::listen(name, &SocketAddr::from((ipv6, port)), Presence::Optional)?,
@@ -1098,17 +1104,14 @@ fn addresses(listeners: &[TcpListener]) -> Result<String, CommandError> {
 /// recorded, and never create one.
 async fn open_existing(
     config: &Configuration,
-    command: &impl CliConfiguration,
+    document: &[u8],
     hasher: SeedableRandomState,
 ) -> Result<Arc<Store>, CommandError> {
-    let (path, chain, pools) = (
-        service::store_directory(&config.data_path),
-        chain(config, &command.chain_id(command.is_dev()?)?, None, None)?.0,
-        service::pools()?,
-    );
-    let overrides = service::overrides(config.wasm_runtime_overrides.as_deref())?;
+    let path = service::store_directory(&config.data_path);
+    let (chain, _) = service::chain(config, document, None, None)?;
+    let pools = service::pools()?;
     Ok(blocking::run(move || {
-        Store::open_existing(&path, chain, overrides, service::resources(pools, hasher))
+        Store::open_existing(&path, chain, Vec::new(), service::resources(pools, hasher))
     })
     .await??)
 }
@@ -1120,20 +1123,21 @@ fn held(error: CommandError) -> CommandError {
     if busy { CommandError::StoreHeld } else { error }
 }
 
+/// The connection a query reads: the running node's Flight SQL server, or a stopped store.
 async fn connect(
-    cli: &Cli,
-    connection: &cli::Connection,
+    source: &query::Source,
+    parallelism: NonZeroUsize,
     handle: tokio::runtime::Handle,
     draw_entropy: impl FnOnce() -> [u8; ENTROPY_BYTES],
 ) -> Result<Connection, CommandError> {
-    match &connection.connect {
-        None => {
-            let config = cli.create_configuration(connection, handle)?;
+    match source {
+        query::Source::Store(location) => {
+            let (config, document) = located(location, parallelism, handle)?;
             let store =
-                open_existing(&config, connection, hasher(&draw_entropy())).await.map_err(held)?;
+                open_existing(&config, &document, hasher(&draw_entropy())).await.map_err(held)?;
             Ok(Either::Left(Head::new(store).with_planning_worker(service::planning_worker()?)))
         }
-        Some(uri) => Ok(Either::Right(
+        query::Source::Node(uri) => Ok(Either::Right(
             Channel::from_shared(String::from(uri.as_str()))?
                 .connect()
                 .await
@@ -1199,6 +1203,7 @@ async fn read(
 
 async fn query_run(
     query: &Query,
+    sql: &str,
     connection: &mut Connection,
     at: Option<&BlockId<Block>>,
     stdout: &mut Stdout,
@@ -1208,7 +1213,7 @@ async fn query_run(
         reason = "the binary owns the clock: a table's footer states the query's time"
     )]
     let started = Instant::now();
-    let batches = Box::pin(read(connection, &query.sql, at)).await?;
+    let batches = Box::pin(read(connection, sql, at)).await?;
     #[expect(
         clippy::disallowed_methods,
         reason = "`Query::write` hands its writer to a render task that owns it, which a borrowed handle cannot be"
@@ -1235,7 +1240,7 @@ async fn query_run(
 async fn shell_statement(
     line: &str,
     at: &mut Option<BlockId<Block>>,
-    query: &mut Query,
+    query: &Query,
     connection: &mut Connection,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
@@ -1275,8 +1280,7 @@ async fn shell_statement(
     } else {
         String::from(line)
     };
-    query.sql = sql;
-    match Box::pin(query_run(query, connection, at.as_ref(), stdout)).await {
+    match Box::pin(query_run(query, &sql, connection, at.as_ref(), stdout)).await {
         Ok(()) => {
             // reason: stdout has no further destination if the completion line cannot be written.
             writeln!(stdout, "Success.").unwrap_or(());
@@ -1291,20 +1295,17 @@ async fn shell_statement(
     false
 }
 
+/// The prompt of a query without SQL: each statement runs as a query of its own, as a table.
 async fn shell_run(
-    arguments: &cli::Connection,
+    arguments: &Query,
     mut connection: Connection,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
 ) -> Result<(), CommandError> {
     let mut input = DefaultEditor::new()?;
     let mut at = None;
-    let mut query = Query {
-        connection: arguments.clone(),
-        sql: String::new(),
-        format: Format::Table,
-        output: None,
-    };
+    let query =
+        Query { source: arguments.source.clone(), sql: None, format: Format::Table, output: None };
     let mut pending = String::new();
     loop {
         let prompt = if pending.is_empty() { "shukuzo> " } else { "     ...> " };
@@ -1343,7 +1344,7 @@ async fn shell_run(
             let ended = Box::pin(shell_statement(
                 text.trim_ascii(),
                 &mut at,
-                &mut query,
+                &query,
                 &mut connection,
                 &mut *stdout,
                 &mut *stderr,
@@ -1362,15 +1363,57 @@ async fn shell_run(
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroUsize;
     use core::time::Duration;
     use redb::{ReadableDatabase as _, ReadableTable as _};
-    use shukuzo_node::{cli, cli::Cli, service};
+    use shukuzo_node::{cli, service};
     use shukuzo_test_support::generated;
+    use std::ffi::OsString;
     use std::fs;
 
     const ANSWER: Duration = Duration::from_secs(30);
     const RANDOMNESS: shukuzo_store::Randomness =
         shukuzo_store::Randomness { identity: [0xD3; 32] };
+    const PARALLELISM: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+
+    /// The command line `arguments`, after the program name, as the node parses it.
+    fn parsed(arguments: &[&std::ffi::OsStr]) -> cli::Command {
+        let mut line = vec![OsString::from("shukuzo")];
+        line.extend(arguments.iter().map(|argument| argument.to_os_string()));
+        cli::options::parse(&line).unwrap().command
+    }
+
+    /// The service command and its configuration of `arguments`.
+    fn service_of(arguments: &[&std::ffi::OsStr]) -> (cli::Run, sc_service::Configuration) {
+        let cli::Command::Run(run) = parsed(arguments) else { panic!("the service command") };
+        let document = run.chain.document().unwrap();
+        // reason: the JSON-RPC server admits calls by the process's parallelism, which the answer
+        // limit of the configuration must match, as `main` passes it.
+        let config = cli::configuration(
+            &run,
+            cli::chain_spec(&document).unwrap(),
+            std::thread::available_parallelism().unwrap(),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        (run, config)
+    }
+
+    /// Starts the service of `run` over `config` with the chain `document`.
+    async fn serve(
+        config: sc_service::Configuration,
+        run: &cli::Run,
+        document: &[u8],
+        opened: &mut Option<std::sync::Arc<shukuzo_store::Store>>,
+        tasks: &mut Option<sc_service::TaskManager>,
+        startup: &super::Startup,
+    ) -> Result<
+        (sc_service::TaskManager, std::sync::Arc<shukuzo_store::Store>, service::Shutdown),
+        super::CommandError,
+    > {
+        crate::serve(config, run, document, PARALLELISM, opened, tasks, startup).await
+    }
+
     fn startup() -> super::Startup {
         super::Startup {
             randomness: RANDOMNESS,
@@ -1385,23 +1428,17 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let chain = directory.path().join("chain.json");
         fs::write(&chain, generated::document(&[(generated::genesis().hash(), 0)])).unwrap();
-        let cli = Cli::try_from_iter([
-            "shukuzo",
-            "--chain",
-            chain.to_str().unwrap(),
-            "--base-path",
-            directory.path().to_str().unwrap(),
-            "--sync=full",
-            "--no-prometheus",
-            "--listen-addr=/ip4/127.0.0.1/tcp/0",
-            "--rpc-port=0",
-            "--flight-port=0",
-        ])
-        .unwrap();
-        let mut config = cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap();
-        let cli::Subcommand::Run(run) = &cli.command else {
-            panic!("the invocation starts the service");
-        };
+        let document = fs::read(&chain).unwrap();
+        let (run, mut config) = service_of(&[
+            "--chain".as_ref(),
+            chain.as_os_str(),
+            "--base-path".as_ref(),
+            directory.path().as_os_str(),
+            "--no-prometheus".as_ref(),
+            "--listen-addr=/ip4/127.0.0.1/tcp/0".as_ref(),
+            "--rpc-port=0".as_ref(),
+            "--flight-port=0".as_ref(),
+        ]);
         // reason: a keystore path the start can check is refused before the store opens; an Aura
         // key whose file does not decode fails only once preparation copies it to BABE.
         let keys = directory.path().join("keys");
@@ -1412,7 +1449,7 @@ mod tests {
         let (mut opened, mut tasks) = (None, None);
         let error = tokio::time::timeout(
             ANSWER,
-            crate::serve(config, run, &mut opened, &mut tasks, &startup()),
+            serve(config, &run, &document, &mut opened, &mut tasks, &startup()),
         )
         .await
         .expect("the actual failed preparation returns its store before teardown")
@@ -1459,22 +1496,23 @@ mod tests {
         }
     }
 
-    fn startup_cli(chain: &std::path::Path, base: &std::path::Path, key: &std::path::Path) -> Cli {
-        Cli::try_from_iter([
-            "shukuzo",
-            "--chain",
-            chain.to_str().unwrap(),
-            "--base-path",
-            base.to_str().unwrap(),
-            "--node-key-file",
-            key.to_str().unwrap(),
-            "--sync=full",
-            "--no-prometheus",
-            "--listen-addr=/ip4/127.0.0.1/tcp/0",
-            "--rpc-port=0",
-            "--flight-port=0",
+    fn startup_service(
+        chain: &std::path::Path,
+        base: &std::path::Path,
+        key: &std::path::Path,
+    ) -> (cli::Run, sc_service::Configuration) {
+        service_of(&[
+            "--chain".as_ref(),
+            chain.as_os_str(),
+            "--base-path".as_ref(),
+            base.as_os_str(),
+            "--node-key-file".as_ref(),
+            key.as_os_str(),
+            "--no-prometheus".as_ref(),
+            "--listen-addr=/ip4/127.0.0.1/tcp/0".as_ref(),
+            "--rpc-port=0".as_ref(),
+            "--flight-port=0".as_ref(),
         ])
-        .unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1484,11 +1522,8 @@ mod tests {
         let document = generated::document(&[(generated::genesis().hash(), 0)]);
         fs::write(&chain_path, &document).unwrap();
         let external_key = directory.path().join("node-key");
-        let cli = startup_cli(&chain_path, directory.path(), &external_key);
-        let config = cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap();
-        let cli::Subcommand::Run(run) = &cli.command else { panic!("service command") };
-        let (chain, _) =
-            service::chain(&config, &document, None, run.store_params.blocks_per_file).unwrap();
+        let (run, config) = startup_service(&chain_path, directory.path(), &external_key);
+        let (chain, _) = service::chain(&config, &document, None, None).unwrap();
         let data = config.data_path.clone();
         let path = service::store_directory(&data);
         fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
@@ -1496,7 +1531,7 @@ mod tests {
             &path,
             chain,
             Vec::new(),
-            cli::pruning::parse(&run.store_params, cli::pruning::Existence::New),
+            cli::pruning::parse(run.pruning, cli::pruning::Existence::New),
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
                 pools: service::pools().unwrap(),
@@ -1517,16 +1552,14 @@ mod tests {
         drop(db);
         let before = data_image(&data);
         for key in [external_key, path.join("node-key")] {
-            let cli = startup_cli(&chain_path, directory.path(), &key);
-            let config = cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap();
-            let cli::Subcommand::Run(run) = &cli.command else { panic!("service command") };
+            let (run, config) = startup_service(&chain_path, directory.path(), &key);
             assert!(!key.exists());
             assert!(!data.join("executor").exists());
             assert!(!data.join("offchain").exists());
             let (mut opened, mut tasks) = (None, None);
             let error = tokio::time::timeout(
                 ANSWER,
-                crate::serve(config, run, &mut opened, &mut tasks, &startup()),
+                serve(config, &run, &document, &mut opened, &mut tasks, &startup()),
             )
             .await
             .unwrap()
@@ -1544,22 +1577,20 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn compatible_first_service_start_creates_its_key_and_cache() {
+    async fn first_service_start_creates_its_key_and_cache() {
         let directory = tempfile::tempdir().unwrap();
         let chain_path = directory.path().join("chain.json");
         let document = generated::document(&[(generated::genesis().hash(), 0)]);
         fs::write(&chain_path, &document).unwrap();
         let key = directory.path().join("node-key");
-        let cli = startup_cli(&chain_path, directory.path(), &key);
-        let config = cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap();
-        let cli::Subcommand::Run(run) = &cli.command else { panic!("service command") };
+        let (run, config) = startup_service(&chain_path, directory.path(), &key);
         let data = config.data_path.clone();
         assert!(!key.exists());
         assert!(!data.join("executor").exists());
         let (mut opened, mut tasks) = (None, None);
         let (manager, store, shutdown) = tokio::time::timeout(
             ANSWER,
-            crate::serve(config, run, &mut opened, &mut tasks, &startup()),
+            serve(config, &run, &document, &mut opened, &mut tasks, &startup()),
         )
         .await
         .unwrap()
@@ -1572,17 +1603,18 @@ mod tests {
         assert_eq!(key_bytes.len(), 32);
         assert!(created);
         assert!(!first_cached);
-        let directory = service::store_directory(&data);
-        assert_eq!(store_identity(&directory), [0xD3; 32]);
+        let store_directory = service::store_directory(&data);
+        assert_eq!(store_identity(&store_directory), [0xD3; 32]);
 
-        let config = cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap();
+        let (_, config) = startup_service(&chain_path, directory.path(), &key);
         let mut randomness = RANDOMNESS;
         randomness.identity[0] = !randomness.identity[0];
         let (manager, store, shutdown) = tokio::time::timeout(
             ANSWER,
-            crate::serve(
+            serve(
                 config,
-                run,
+                &run,
+                &document,
                 &mut opened,
                 &mut tasks,
                 &super::Startup { randomness, ..startup() },
@@ -1595,7 +1627,7 @@ mod tests {
         stop_service(manager, store, shutdown).await;
         assert_eq!(fs::read(&key).unwrap(), key_bytes);
         assert!(cached);
-        assert_eq!(store_identity(&directory), [0xD3; 32]);
+        assert_eq!(store_identity(&store_directory), [0xD3; 32]);
     }
 
     fn store_identity(directory: &std::path::Path) -> [u8; 32] {
@@ -1620,7 +1652,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn write_capable_commands_refuse_incompatible_consensus_before_changing_the_directory() {
-        use sc_cli::SubstrateCli as _;
         let work = tempfile::tempdir().unwrap();
         let chain_path = work.path().join("chain.json");
         let document = generated::document(&[(generated::genesis().hash(), 0)]);
@@ -1638,17 +1669,13 @@ mod tests {
             ] {
                 let fixture = tempfile::tempdir_in(work.path()).unwrap();
                 let key = fixture.path().join("network-key");
-                let cli = startup_cli(&chain_path, fixture.path(), &key);
-                let config = cli::configuration(&cli, tokio::runtime::Handle::current()).unwrap();
-                let cli::Subcommand::Run(run) = &cli.command else { panic!("service command") };
-                let (chain, _) =
-                    service::chain(&config, &document, None, run.store_params.blocks_per_file)
-                        .unwrap();
+                let (run, config) = startup_service(&chain_path, fixture.path(), &key);
+                let (chain, _) = service::chain(&config, &document, None, None).unwrap();
                 let data = config.data_path.clone();
                 let path = service::store_directory(&data);
                 let pools = service::pools().unwrap();
                 let budgets = shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES };
-                let new = cli::pruning::parse(&run.store_params, cli::pruning::Existence::New);
+                let new = cli::pruning::parse(run.pruning, cli::pruning::Existence::New);
                 fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
                 let store = shukuzo_store::Store::open_requesting(
                     &path,
@@ -1682,8 +1709,7 @@ mod tests {
                     Some(other) => panic!("unexpected fixture {other:?}"),
                 };
 
-                let kept =
-                    cli::pruning::parse(&run.store_params, cli::pruning::Existence::Existing);
+                let kept = cli::pruning::parse(run.pruning, cli::pruning::Existence::Existing);
                 let reopen = shukuzo_store::Store::open_requesting(
                     &path,
                     chain,
@@ -1702,8 +1728,7 @@ mod tests {
                 assert_image(&data, &before);
 
                 let missing_source = fixture.path().join("source");
-                let archive = Cli::try_from_iter([
-                    "shukuzo".as_ref(),
+                let cli::Command::Import(import) = parsed(&[
                     "import".as_ref(),
                     "--chain".as_ref(),
                     chain_path.as_os_str(),
@@ -1711,18 +1736,20 @@ mod tests {
                     fixture.path().as_os_str(),
                     "--source".as_ref(),
                     missing_source.as_os_str(),
-                ])
-                .unwrap();
-                let cli::Subcommand::Import(import) = &archive.command else {
+                ]) else {
                     panic!("archive import command");
                 };
-                let archive_config = archive
-                    .create_configuration(import, tokio::runtime::Handle::current())
-                    .unwrap();
+                let (archive_config, _) = crate::located(
+                    &import.location,
+                    PARALLELISM,
+                    tokio::runtime::Handle::current(),
+                )
+                .unwrap();
                 let (mut secondary, mut closed) = (None, None);
                 let error = crate::import_run(
-                    archive_config,
-                    import,
+                    &archive_config,
+                    &document,
+                    &import,
                     &mut secondary,
                     &mut closed,
                     &RANDOMNESS,
@@ -1735,10 +1762,11 @@ mod tests {
                 assert_image(&data, &before);
 
                 let (mut opened, mut tasks) = (None, None);
-                let serve_error = crate::serve(config, run, &mut opened, &mut tasks, &startup())
-                    .await
-                    .err()
-                    .expect("the service refuses the incompatible authority state");
+                let serve_error =
+                    serve(config, &run, &document, &mut opened, &mut tasks, &startup())
+                        .await
+                        .err()
+                        .expect("the service refuses the incompatible authority state");
                 assert_eq!(shukuzo_core::error::report(&serve_error), expected);
                 assert!(opened.is_none() && tasks.is_none());
                 assert!(!key.exists());

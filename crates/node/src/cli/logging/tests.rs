@@ -2,7 +2,6 @@ use crate::cli::logging::{Mode, Output, event};
 use chrono::{DateTime, Local};
 use core::time::Duration;
 use parking_lot::Mutex;
-use sc_cli::CliConfiguration as _;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -622,13 +621,13 @@ fn typed_events_keep_native_target_and_level_filtering() {
     assert_eq!(objects[1]["level"], "ERROR");
 }
 
-/// The `--flight-external` warning states in every machine format, not only on a terminal, that
-/// Flight SQL has no authentication and no encryption and that a proxy must provide both.
+/// The public listeners' warning states in every machine format, not only on a terminal, that
+/// they have no authentication and no encryption and that a proxy must provide both.
 #[test]
-fn flight_external_warning_names_the_proxy_in_every_format() {
+fn public_listeners_warning_names_the_proxy_in_every_format() {
     for mode in [Mode::Logfmt, Mode::Journal, Mode::Json] {
         let written = capture(mode, || {
-            event::Serving::FlightSqlExternal { addresses: "0.0.0.0:8815" }.emit();
+            event::Serving::Public { addresses: "0.0.0.0:8815" }.emit();
         });
         if matches!(mode, Mode::Json) {
             let object: serde_json::Value = serde_json::from_str(written.trim()).unwrap();
@@ -639,7 +638,7 @@ fn flight_external_warning_names_the_proxy_in_every_format() {
         } else {
             assert!(
                 written.trim_end().ends_with(
-                    "Flight SQL addresses=0.0.0.0:8815 authentication=none encryption=none \
+                    "Public addresses=0.0.0.0:8815 authentication=none encryption=none \
                      proxy=required"
                 ),
                 "{written}"
@@ -648,20 +647,10 @@ fn flight_external_warning_names_the_proxy_in_every_format() {
     }
 }
 
-/// Refusing `--detailed-log-output` leaves SDK targets in logfmt and every event's target in JSON.
+/// Logfmt names the target of an SDK line alone, and JSON every event's target, as no detailed
+/// output is chosen.
 #[test]
-fn native_formats_keep_targets_when_detailed_output_is_refused() {
-    let refused = crate::cli::Cli::try_from_iter([
-        "shukuzo",
-        "--chain",
-        "chain.json",
-        "--detailed-log-output",
-    ])
-    .unwrap_err()
-    .to_string();
-    assert_eq!(refused.lines().count(), 1, "{refused}");
-    assert!(refused.starts_with("error: --detailed-log-output: refused; "), "{refused}");
-    assert!(refused.contains("omit --detailed-log-output."), "{refused}");
+fn native_formats_keep_sdk_targets() {
     let emit = || {
         event::Ending::Query { status: "ready" }.emit();
         tracing::warn!(target: "sc_network", "Dropped");
@@ -699,13 +688,12 @@ fn logger_initialization_uses_directives_and_the_actual_journal_stream() {
             } else if case == "json" {
                 arguments.extend(["--log-format", "json"]);
             }
-            let cli = crate::cli::Cli::try_from_iter(arguments).unwrap();
-            let crate::cli::Subcommand::Run(run) = &cli.command else {
-                panic!("run");
-            };
+            let arguments: Vec<std::ffi::OsString> =
+                arguments.into_iter().map(Into::into).collect();
+            let cli = crate::cli::options::parse(&arguments).unwrap();
             let initialized = crate::cli::logging::init(
-                run.shared_params(),
-                cli.log_format,
+                &cli.log.directives,
+                cli.log.format,
                 std::env::var_os("RUST_LOG").as_deref(),
                 std::env::var_os("NO_COLOR").as_deref(),
                 std::env::var_os("JOURNAL_STREAM").as_deref(),
@@ -809,19 +797,15 @@ fn logger_initialization_uses_directives_and_the_actual_journal_stream() {
 )]
 fn terminal_initialization_honours_absent_empty_and_nonempty_no_color() {
     use nix::errno::Errno;
-    use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
     use std::io::{IsTerminal as _, Read as _};
 
     shukuzo_test_utils::process::alone(|| {
         const CASE: &str = "SHUKUZO_LOGGING_TERMINAL";
         if std::env::var_os(CASE).is_some() {
             assert!(std::io::stderr().is_terminal());
-            let cli = crate::cli::Cli::try_from_iter(["shukuzo", "--chain=chain.json"]).unwrap();
-            let crate::cli::Subcommand::Run(run) = &cli.command else {
-                panic!("run");
-            };
             let _filter = crate::cli::logging::init(
-                run.shared_params(),
+                &[],
                 None,
                 std::env::var_os("RUST_LOG").as_deref(),
                 std::env::var_os("NO_COLOR").as_deref(),
@@ -839,7 +823,6 @@ fn terminal_initialization_honours_absent_empty_and_nonempty_no_color() {
             for descriptor in [&terminal.master, &terminal.slave] {
                 let _ = fcntl(descriptor, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
             }
-            let _ = fcntl(&terminal.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
             let mut process = Command::new(std::env::current_exe().unwrap());
             let _ = process
                 .args(["--exact", name, "--nocapture", "--test-threads", "1"])
@@ -856,15 +839,26 @@ fn terminal_initialization_honours_absent_empty_and_nonempty_no_color() {
             }
             let mut child = process.spawn().unwrap();
             drop(process);
-            let status =
-                shukuzo_test_utils::wait::exit(&mut child, shukuzo_test_utils::wait::ANSWER);
-            let mut written = String::new();
-            let read = std::fs::File::from(terminal.master).read_to_string(&mut written);
-            match read {
-                Ok(_) => {}
-                // reason: Linux returns EIO on a pseudo-terminal master after its last slave closes.
-                Err(error) => assert_eq!(error.raw_os_error(), Some(Errno::EIO as i32)),
-            }
+            let master = std::fs::File::from(terminal.master);
+            // The master is read while the child writes: macOS discards what is unread when the
+            // last slave closes, where Linux keeps it.
+            let (status, written) = std::thread::scope(|scope| {
+                let reader = std::thread::Builder::new()
+                    .spawn_scoped(scope, || {
+                        let mut written = Vec::new();
+                        match (&master).read_to_end(&mut written) {
+                            Ok(_) => {}
+                            // reason: Linux returns EIO on a pseudo-terminal master after its last
+                            // slave closes.
+                            Err(error) => assert_eq!(error.raw_os_error(), Some(Errno::EIO as i32)),
+                        }
+                        written
+                    })
+                    .unwrap();
+                let status =
+                    shukuzo_test_utils::wait::exit(&mut child, shukuzo_test_utils::wait::ANSWER);
+                (status, String::from_utf8(reader.join().unwrap()).unwrap())
+            });
             assert!(status.success(), "{no_color:?}: {status}: {written}");
             let line = written.lines().find(|line| line.contains("terminal_colour")).unwrap();
             let colour = no_color.is_none_or(str::is_empty);

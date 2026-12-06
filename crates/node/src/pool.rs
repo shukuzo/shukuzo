@@ -17,7 +17,6 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use futures::channel::mpsc::{Receiver, Sender, channel};
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
-use sc_cli::TransactionPoolParams;
 use sc_service::Role;
 use sc_transaction_pool::PoolLimit;
 use sc_transaction_pool_api::error::Error;
@@ -422,27 +421,16 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
-    /// The limits `--pool-limit`, `--pool-kbytes` and `--tx-ban-seconds` state, as the SDK's
+    /// The SDK's default limits (`transaction_pool_params.rs:46-61`), as its
     /// `TransactionPoolOptions::new_with_params` derives them: the future queue holds a tenth of
-    /// the ready queue. `None` is a command line that names none of them. The SDK's zero ban
-    /// time under `--dev` has no place here, since the node refuses `--dev`.
-    pub(crate) fn new(params: Option<&TransactionPoolParams>) -> Result<Self, PoolError> {
-        let (count, kbytes, ban_seconds) = match params {
-            Some(given) => (given.pool_limit, given.pool_kbytes, given.tx_ban_seconds),
-            None => (DEFAULT_POOL_COUNT, POOL_KBYTES, None),
-        };
-        let Some(total_bytes) = kbytes.checked_mul(1024) else {
-            return Err(PoolError::LimitOverflow);
-        };
-        let seconds = match ban_seconds {
-            Some(seconds) => seconds,
-            None => BAN_SECONDS,
-        };
-        Ok(Self {
-            ready: PoolLimit { count, total_bytes },
-            future: PoolLimit { count: count / 10, total_bytes: total_bytes / 10 },
-            ban_time: Duration::from_secs(seconds),
-        })
+    /// the ready queue.
+    pub(crate) const fn sdk() -> Self {
+        let total_bytes = POOL_KBYTES * 1024;
+        Self {
+            ready: PoolLimit { count: DEFAULT_POOL_COUNT, total_bytes },
+            future: PoolLimit { count: DEFAULT_POOL_COUNT / 10, total_bytes: total_bytes / 10 },
+            ban_time: Duration::from_secs(BAN_SECONDS),
+        }
     }
 }
 
