@@ -686,6 +686,43 @@ async fn stalled_http_output_releases_its_connection() {
     drop(client);
 }
 
+/// A client that reads its output slower than `KEEPALIVE_TIMEOUT` allows for the whole, but never
+/// stops, receives all of it.
+#[tokio::test]
+async fn slow_http_output_is_written_whole() {
+    let listener = TcpSocket::new_v4().unwrap();
+    listener.set_send_buffer_size(1024).unwrap();
+    let send = listener.send_buffer_size().unwrap() as usize;
+    listener.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let listener = listener.listen(1).unwrap();
+    let client = TcpSocket::new_v4().unwrap();
+    client.set_recv_buffer_size(1024).unwrap();
+    let receive = client.recv_buffer_size().unwrap() as usize;
+    let mut client = client.connect(listener.local_addr().unwrap()).await.unwrap();
+    let (stream, peer) = listener.accept().await.unwrap();
+    let (mut connection, _stop) = connection(stream, peer, FIRST_REQUEST);
+    let total = 6 * (send + receive);
+    connection.out.push(Chunk::Bytes(vec![7; total]));
+    connection.socket.requested();
+    let started = tokio::time::Instant::now();
+    let reading = async {
+        let mut received = Vec::new();
+        let mut buffer = vec![0; send + receive];
+        while received.len() < total {
+            if started.elapsed() <= KEEPALIVE_TIMEOUT {
+                tokio::time::sleep(KEEPALIVE_TIMEOUT / 4).await;
+            }
+            let read = client.read(&mut buffer).await.unwrap();
+            received.extend_from_slice(buffer.get(..read).unwrap());
+        }
+        received
+    };
+    let (written, received) = tokio::join!(connection.flushed(), reading);
+    assert!(written);
+    assert_eq!(received, vec![7; total]);
+    assert!(started.elapsed() > KEEPALIVE_TIMEOUT);
+}
+
 #[tokio::test]
 async fn completed_http_output_keeps_every_response_byte() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

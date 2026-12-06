@@ -17,10 +17,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Maximum wait for a complete request, starting again after each HTTP response's output.
 pub const FIRST_REQUEST: Duration = Duration::from_secs(10);
-/// A Flight connection or a WebSocket session is pinged at this interval and closed when a ping
-/// is unanswered for `KEEPALIVE_TIMEOUT`, so a vanished client releases its socket's places.
+/// A Flight connection or a WebSocket session is pinged at this interval, so a vanished client
+/// releases its socket's places: Flight's when a ping is unanswered for `KEEPALIVE_TIMEOUT`, a
+/// WebSocket's under the SDK's inactivity rule.
 pub(crate) const KEEPALIVE: Duration = Duration::from_secs(30);
-/// Maximum wait for a keepalive pong or an HTTP output flush.
+/// Maximum wait for a keepalive pong, or for pending output to drain a byte.
 pub(crate) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One listener's sockets: at most `limit` open, at most `share` of them from one address, with

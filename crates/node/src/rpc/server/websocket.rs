@@ -48,6 +48,11 @@ const NORMAL: u16 = 1000;
 const TRY_AGAIN_LATER: u16 = 1013;
 /// RFC 6455's close code of a message too big to process.
 const MESSAGE_TOO_BIG: u16 = 1009;
+/// The SDK's keepalive (sc-rpc-server `lib.rs:175-178`, jsonrpsee-server `transport/ws.rs:277-330`):
+/// at each ping a session that received nothing for this long has missed one, and its
+/// `MISSED`th miss closes it 1000.
+pub(crate) const INACTIVE: core::time::Duration = core::time::Duration::from_secs(60);
+pub(crate) const MISSED: usize = 3;
 
 const CONTINUE: u8 = 0x0;
 const TEXT: u8 = 0x1;
@@ -134,16 +139,14 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
             () = &mut stopped => break End::Close(NORMAL),
             // reason: the timers come before the socket and the calls, which a busy client keeps
             // ready, so its pings and their deadlines are never starved.
-            () = core::future::poll_fn(|context| match &mut pacing.unanswered {
-                Some(deadline) => deadline.as_mut().poll(context),
-                None => Poll::Pending,
-            }), if !pacing.paused.get() => break End::Close(NORMAL),
             () = core::future::poll_fn(|context| {
                 if pacing.paused.get() { pacing.was_paused = true; }
                 if let Some(started) = pacing.data.get() { connection.socket.waiting_since(started); }
                 connection.socket.poll_expired(context)
             }) => break End::Close(NORMAL),
-            _ = pacing.ping.tick(), if !pacing.paused.get() => pacing.ping(&mut connection.out, &mut session),
+            _ = pacing.ping.tick(), if !pacing.paused.get() => {
+                if let Err(end) = pacing.ping(&mut connection.out) { break end; }
+            }
             Some((answer, length)) = next_answer(&mut running), if running.as_ref().is_some_and(|running| !running.is_empty()) && !full => {
                 session.waiting -= length;
                 queue(&mut connection.out, answer);
@@ -157,6 +160,7 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
             }
             received = session.receive(&mut connection.read, &connection.stream, &connection.shared.input,
                 endpoint.input_limit(), &pacing.paused, &pacing.data) => {
+                pacing.heard = tokio::time::Instant::now();
                 if let Some(end) = answered(received, &mut connection.out, &mut session) { break end; }
             }
         }
@@ -191,10 +195,10 @@ async fn stopped(mut stop: tokio::sync::watch::Receiver<bool>) {
 /// Waits for a write or the deadline of the queued output.
 fn writable(
     stream: &tokio::net::TcpStream,
-    window: &mut Option<(usize, Pin<Box<tokio::time::Sleep>>)>,
+    stalled: &mut Option<Pin<Box<tokio::time::Sleep>>>,
 ) -> impl Future<Output = Result<(), End>> {
     core::future::poll_fn(move |context| {
-        if let Some((_, deadline)) = window
+        if let Some(deadline) = stalled
             && deadline.as_mut().poll(context).is_ready()
         {
             return Poll::Ready(Err(End::Close(NORMAL)));
@@ -241,7 +245,7 @@ fn answered(
     match opcode {
         PING if out.full() => session.pong = Some(Vec::from(payload)),
         PING => frame(out, PONG, Chunk::from(Vec::from(payload))),
-        PONG => session.answered = true,
+        PONG => {}
         CLOSE => return Some(closing(out, payload)),
         _ => unreachable!("a validated control frame"),
     }
@@ -258,10 +262,14 @@ struct Pacing {
     data: Observed,
     was_paused: bool,
     ping: tokio::time::Interval,
-    /// Bytes still owed from the start of the current output window, and their deadline.
-    output: Option<(usize, Pin<Box<tokio::time::Sleep>>)>,
-    // reason: the latest ping's deadline for its pong, none once answered.
-    unanswered: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// When pending output closes the session unless the socket takes a byte of it, none
+    /// while nothing is pending.
+    output: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// When the session last received input.
+    heard: tokio::time::Instant,
+    /// The pings at which the session had received nothing for `INACTIVE`, never reset, as
+    /// jsonrpsee counts them.
+    missed: usize,
 }
 
 impl Pacing {
@@ -270,7 +278,6 @@ impl Pacing {
         // period later.
         frame(out, PING, Chunk::from(Vec::new()));
         let mut ping = tokio::time::interval(crate::sockets::KEEPALIVE);
-        let unanswered = Some(Box::pin(tokio::time::sleep(crate::sockets::KEEPALIVE_TIMEOUT)));
         // reason: ticks a stalled thread missed are not periods the client was idle; they are
         // skipped, so a data message read late is never followed by inactivity it did not have.
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -286,16 +293,20 @@ impl Pacing {
             was_paused: false,
             ping,
             output: None,
-            unanswered,
+            heard: tokio::time::Instant::now(),
+            missed: 0,
         }
     }
 
-    fn ping(&mut self, out: &mut super::connection::Output, session: &mut Session) {
-        frame(out, PING, Chunk::from(Vec::new()));
-        session.answered = false;
-        if self.unanswered.is_none() {
-            self.unanswered = Some(Box::pin(tokio::time::sleep(crate::sockets::KEEPALIVE_TIMEOUT)));
+    fn ping(&mut self, out: &mut super::connection::Output) -> Result<(), End> {
+        if self.heard.elapsed() >= INACTIVE {
+            self.missed += 1;
+            if self.missed == MISSED {
+                return Err(End::Close(NORMAL));
+            }
         }
+        frame(out, PING, Chunk::from(Vec::new()));
+        Ok(())
     }
 
     fn write(
@@ -303,7 +314,7 @@ impl Pacing {
         out: &mut super::connection::Output,
         stream: &tokio::net::TcpStream,
     ) -> Result<usize, End> {
-        if let Some((_, deadline)) = &self.output {
+        if let Some(deadline) = &self.output {
             let deadline = deadline.deadline();
             return self.write_window(out, stream, deadline);
         }
@@ -315,7 +326,7 @@ impl Pacing {
     }
 
     // reason: counting progress before and after a write costs instructions on every
-    // immediately writable session; only an outstanding prefix needs that calculation.
+    // immediately writable session; only a session with pending output needs that calculation.
     #[cold]
     fn write_window(
         &mut self,
@@ -332,16 +343,15 @@ impl Pacing {
         Ok(pending)
     }
 
+    /// Settles the output deadline after a write: restarted by any byte written, so a slow
+    /// reader is served at any rate and only a stalled one is closed.
     fn written(&mut self, written: usize, pending: usize) {
-        if pending == 0 {
-            self.output = None;
-        } else if let Some((remaining, _)) = &mut self.output
-            && *remaining > written
-        {
-            *remaining -= written;
-        } else {
-            self.output =
-                Some((pending, Box::pin(tokio::time::sleep(crate::sockets::KEEPALIVE_TIMEOUT))));
+        let deadline = tokio::time::Instant::now() + crate::sockets::KEEPALIVE_TIMEOUT;
+        match &mut self.output {
+            _ if pending == 0 => self.output = None,
+            Some(stalled) if written > 0 => stalled.as_mut().reset(deadline),
+            Some(_) => {}
+            None => self.output = Some(Box::pin(tokio::time::sleep_until(deadline))),
         }
     }
 }
@@ -364,11 +374,8 @@ fn prepare<'calls>(
     if pacing.paused.get() {
         pacing.was_paused = true;
     } else if pacing.was_paused {
-        // The peer could not answer a ping while the server paused reading. Start a fresh
-        // ping exchange, rather than treating that pause as an unanswered keepalive.
-        pacing.unanswered = None;
-        session.answered = true;
-        pacing.ping.reset_immediately();
+        // reason: the peer could not be heard while the server paused reading.
+        pacing.heard = tokio::time::Instant::now();
         pacing.was_paused = false;
     }
     let between_frames =
@@ -380,9 +387,6 @@ fn prepare<'calls>(
         connection.socket.waiting_since(started);
     } else if !pacing.paused.get() {
         connection.socket.requested();
-    }
-    if session.answered {
-        pacing.unanswered = None;
     }
     // reason: an idle connection holds no read buffer, as an idle HTTP connection holds none.
     if connection.read.bytes().is_empty() && session.fragmented.is_none() {
@@ -409,14 +413,8 @@ async fn finish(connection: &mut Connection, end: End, opened: Option<std::time:
         frame(&mut connection.out, CLOSE, Chunk::from(Vec::from(code.to_be_bytes())));
     }
     if !matches!(end, End::Gone) {
-        // reason: a client that takes no more output within a ping's answer time has gone.
-        Box::pin(tokio::time::timeout(
-            crate::sockets::KEEPALIVE_TIMEOUT,
-            connection.out.flush(&connection.stream),
-        ))
-        .await
-        .unwrap_or(Ok(()))
-        .unwrap_or(());
+        // reason: a client that stalls the close's output has gone (`Output::flush`).
+        Box::pin(connection.out.flush(&connection.stream)).await.unwrap_or(());
     }
     if let (Some(metrics), Some(opened)) = (&connection.shared.metrics, opened) {
         metrics.closed(opened);
@@ -436,9 +434,6 @@ pub(crate) struct Session {
     /// The payload of the latest ping not yet answered, held while output is full: RFC 6455
     /// 5.5.3 lets a pong answer only the most recent ping.
     pong: Option<Vec<u8>>,
-    /// A pong arrived since the latest ping; messages do not answer it, as on Flight only the
-    /// ping's acknowledgement does.
-    answered: bool,
     probed: usize,
     input: Control,
     received: usize,
@@ -463,7 +458,6 @@ impl Session {
             discard: 0,
             waiting: 0,
             pong: None,
-            answered: false,
             probed: 0,
             input: Control { bytes: Box::new([0; CONTROL_INPUT_BYTES]), _credit: credit },
             received: 0,
@@ -649,7 +643,7 @@ pub(crate) fn frames<'calls>(
         match (header.fin, header.opcode, session.fragmented) {
             (_, PING, _) if out.full() => session.pong = Some(Vec::from(&*payload)),
             (_, PING, _) => frame(out, PONG, Chunk::from(Vec::from(&*payload))),
-            (_, PONG, _) => session.answered = true,
+            (_, PONG, _) => {}
             (_, CLOSE, _) => return Err(closing(out, payload)),
             (fin, CONTINUE, Some(_)) | (fin, TEXT | BINARY, None) => {
                 // Compact frame headers in place. A fragmented message has one allocation,
@@ -1012,8 +1006,10 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpSocket, TcpStream};
 
+    /// Pending output's deadline holds while the socket takes nothing and restarts at any byte
+    /// it takes, however much is still pending.
     #[tokio::test(start_paused = true)]
-    async fn queued_output_keeps_its_original_write_deadline() {
+    async fn pending_output_closes_only_when_nothing_drains() {
         use crate::sockets::KEEPALIVE_TIMEOUT;
         use tokio::time::{Instant, advance};
 
@@ -1022,16 +1018,12 @@ mod tests {
         let opened = Instant::now();
         pacing.written(0, 100);
         advance(KEEPALIVE_TIMEOUT / 2).await;
-        pacing.written(60, 70);
-        let (remaining, deadline) = pacing.output.as_ref().unwrap();
-        assert_eq!(*remaining, 40);
-        assert_eq!(deadline.deadline(), opened + KEEPALIVE_TIMEOUT);
-        pacing.written(40, 30);
-        let (remaining, deadline) = pacing.output.as_ref().unwrap();
-        assert_eq!(*remaining, 30);
-        assert_eq!(deadline.deadline(), Instant::now() + KEEPALIVE_TIMEOUT);
+        pacing.written(0, 100);
+        assert_eq!(pacing.output.as_ref().unwrap().deadline(), opened + KEEPALIVE_TIMEOUT);
+        pacing.written(1, 99 + 1000);
+        assert_eq!(pacing.output.as_ref().unwrap().deadline(), Instant::now() + KEEPALIVE_TIMEOUT);
         advance(KEEPALIVE_TIMEOUT / 2).await;
-        pacing.written(30, 0);
+        pacing.written(1099, 0);
         assert!(pacing.output.is_none());
     }
 
@@ -1043,7 +1035,6 @@ mod tests {
         let mut output = Output::default();
         let mut pacing = super::Pacing::new(&mut output);
         pacing.written(0, output.pending());
-        pacing.unanswered = None;
         pacing.paused.set(true);
         tokio::time::advance(crate::sockets::KEEPALIVE_TIMEOUT).await;
         assert!(matches!(

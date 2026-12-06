@@ -195,7 +195,7 @@ sp-crypto-hashing = { git = "https://github.com/RaoFoundation/polkadot-sdk.git",
 debug = false
 opt-level = 3
 
-# Two workspace crates build at opt-level 1 in development, where unoptimized frames would not fit
+# Core and sql build at opt-level 1 in development, where unoptimized frames would not fit
 # the stacks their recursion is bounded for: the decoder and the schema walk recurse to the
 # runtime's call depth on the native stack, and SQL planning recurses through DataFusion's generic
 # tree walks, instantiated here, as deep as the statement token bound lets a tree go.
@@ -205,9 +205,17 @@ opt-level = 1
 [profile.dev.package.shukuzo-sql]
 opt-level = 1
 
-# The store's tests take three times as long with the store unoptimized: the redb tables they run
-# are generic code instantiated in the store, which builds at the store's opt level.
+# The store's tests take three times as long with the store unoptimized: code compiled in the store,
+# its own and the generic code it instantiates, is nearly half of their time at opt-level 0.
 [profile.dev.package.shukuzo-store]
+opt-level = 1
+
+# The test crates' code runs inside every test, the counting allocator in test-utils on every
+# allocation; unoptimized, it is a third of the store's test time.
+[profile.dev.package.shukuzo-test-support]
+opt-level = 1
+
+[profile.dev.package.shukuzo-test-utils]
 opt-level = 1
 
 # The executor runs every host call of every executed block and monomorphizes the SDK's allocator and
@@ -245,10 +253,10 @@ opt-level = 0
 opt-level = 0
 
 [profile.release-test.package.shukuzo-test-support]
-opt-level = 0
+opt-level = 1
 
 [profile.release-test.package.shukuzo-test-utils]
-opt-level = 0
+opt-level = 1
 
 # The SDK and Subtensor ship their node under this profile.
 [profile.production]

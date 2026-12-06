@@ -210,11 +210,20 @@ impl Output {
             self.chunks.iter().map(|chunk| chunk.as_slice().len()).sum::<usize>() - self.written;
     }
 
-    /// Writes everything queued.
+    /// Writes everything queued at whatever rate the client reads; fails once the socket takes
+    /// no byte for `KEEPALIVE_TIMEOUT`, so only a stalled client is released.
     pub(crate) async fn flush(&mut self, stream: &TcpStream) -> std::io::Result<()> {
+        let mut deadline = tokio::time::Instant::now() + crate::sockets::KEEPALIVE_TIMEOUT;
         while !self.is_empty() {
-            stream.writable().await?;
+            let Ok(ready) = tokio::time::timeout_at(deadline, stream.writable()).await else {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            };
+            ready?;
+            let before = self.pending();
             self.write(stream)?;
+            if self.pending() < before {
+                deadline = tokio::time::Instant::now() + crate::sockets::KEEPALIVE_TIMEOUT;
+            }
         }
         Ok(())
     }
@@ -386,15 +395,12 @@ impl Connection {
         let _ = self.flushed().await;
     }
 
-    /// Writes queued output within the socket's output timeout: whether it was written.
+    /// Writes queued output unless it stalls (`Output::flush`): whether it was written.
     pub(crate) async fn flushed(&mut self) -> bool {
         let written = tokio::select! {
             biased;
             _ = self.stop.wait_for(|stopped| *stopped) => false,
-            written = tokio::time::timeout(
-                crate::sockets::KEEPALIVE_TIMEOUT,
-                self.out.flush(&self.stream),
-            ) => matches!(written, Ok(Ok(()))),
+            written = self.out.flush(&self.stream) => written.is_ok(),
         };
         if !written {
             self.out = Output::default();
@@ -963,7 +969,7 @@ async fn in_flight<F: Future>(
         *queued = Buffer::default();
     }
     let mut writing = !output.is_empty();
-    let written = tokio::time::timeout(crate::sockets::KEEPALIVE_TIMEOUT, output.flush(stream));
+    let written = output.flush(stream);
     tokio::pin!(call, written);
     let mut disconnected = std::pin::pin!(input::closed(stream));
     let paused = core::cell::Cell::new(false);
@@ -980,7 +986,7 @@ async fn in_flight<F: Future>(
             answer = &mut call => return Some(answer),
             _ = stop.wait_for(|stopped| *stopped) => return None,
             result = &mut written, if writing => {
-                if !matches!(result, Ok(Ok(()))) { return None; }
+                if result.is_err() { return None; }
                 writing = false;
             }
             _ = &mut disconnected => return None,

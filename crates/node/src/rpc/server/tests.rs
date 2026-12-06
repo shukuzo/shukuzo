@@ -2,10 +2,11 @@ mod prometheus;
 mod splitting;
 mod wire;
 
+use super::websocket::{INACTIVE, MISSED};
 use super::*;
 use crate::rpc::answer::tests::{native_module, sdk_module};
 use crate::rpc::server::connection::{Connection, Open, Output};
-use crate::sockets::{KEEPALIVE, KEEPALIVE_TIMEOUT};
+use crate::sockets::KEEPALIVE;
 use bytes::Bytes;
 use core::future::Future as _;
 use core::task::{Context, Poll, Waker};
@@ -1772,11 +1773,12 @@ async fn head_answers_carry_no_body() {
     drop(server);
 }
 
-/// A WebSocket session is pinged at the handshake and every `KEEPALIVE`: a client that answers
-/// with pongs stays, and one that leaves a ping without a pong for `KEEPALIVE_TIMEOUT`, even
-/// while it sends messages, is closed 1000, as a Flight connection is.
+/// A WebSocket session is pinged at the handshake and every `KEEPALIVE`, as the SDK's is: a client
+/// that sends any frame within `INACTIVE` stays, a pong or a message alike, and one that sends
+/// nothing misses a ping at each `KEEPALIVE` from `INACTIVE` on and is closed 1000 at its
+/// `MISSED`th.
 #[tokio::test(start_paused = true)]
-async fn websocket_sessions_close_on_an_unanswered_ping() {
+async fn websocket_sessions_close_after_the_sdk_inactivity() {
     const PING: [u8; 2] = [0x89, 0];
     // reason: a client's frames are masked; a zero key leaves the empty payload as it is.
     const PONG: [u8; 6] = [0x8A, 0x80, 0, 0, 0, 0];
@@ -1822,11 +1824,6 @@ async fn websocket_sessions_close_on_an_unanswered_ping() {
     let (_stop, stopping) = watch::channel(false);
     for answer in [None, Some(TEXT), Some(PONG)] {
         let mut client = TcpStream::connect(address).await.unwrap();
-        // reason: a frame already waiting is read before the paused clock can reach the
-        // handshake ping's deadline, which a frame in flight on a loaded host may miss.
-        if let Some(frame) = answer {
-            client.write_all(&frame).await.unwrap();
-        }
         let opened = tokio::time::Instant::now();
         let (stream, peer) = listener.accept().await.unwrap();
         // This test starts below HTTP's upgrade, which normally supplies the input
@@ -1861,35 +1858,35 @@ async fn websocket_sessions_close_on_an_unanswered_ping() {
         ));
         local
             .run_until(async move {
-                match answer {
-                    Some(PONG) => {
-                        // reason: the pong answers the handshake ping, so the session outlives
-                        // its deadline until the next period's ping.
-                        tokio::select! {
-                            _ = served => panic!("an answering session ended"),
-                            () = tokio::time::sleep(KEEPALIVE - KEEPALIVE_TIMEOUT / 10) => {}
-                        }
-                        drop(client);
-                    }
-                    Some(_) => {
-                        // reason: the message answers nothing, so the session ends at the
-                        // handshake ping's deadline, before the next period.
-                        tokio::time::timeout(KEEPALIVE, served).await.unwrap().unwrap();
-                        let closed = opened.elapsed();
-                        assert!((KEEPALIVE_TIMEOUT..KEEPALIVE).contains(&closed), "{closed:?}");
-                    }
-                    None => {
-                        let mut received = Vec::new();
-                        // reason: a session whose deadline never fires fails here, not hangs.
-                        let _ = tokio::time::timeout(KEEPALIVE, client.read_to_end(&mut received))
+                let Some(frame) = answer else {
+                    let close = INACTIVE + (u32::try_from(MISSED).unwrap() - 1) * KEEPALIVE;
+                    let mut received = Vec::new();
+                    // reason: a session that is never closed fails here, not hangs.
+                    let _ =
+                        tokio::time::timeout(close + KEEPALIVE, client.read_to_end(&mut received))
                             .await
                             .unwrap()
                             .unwrap();
-                        // reason: the ping at the handshake, then the close of code 1000 once
-                        // it went unanswered for its timeout, before the next period.
-                        assert_eq!(received, [&PING[..], &CLOSE[..]].concat());
-                        served.await.unwrap();
+                    // reason: the pings at the handshake and at each period before the last miss,
+                    // then the close at that miss, as jsonrpsee's inactivity check closes.
+                    let pings = PING
+                        .repeat(usize::try_from(close.as_secs() / KEEPALIVE.as_secs()).unwrap());
+                    assert_eq!(received, [&pings[..], &CLOSE[..]].concat());
+                    assert_eq!(opened.elapsed(), close);
+                    served.await.unwrap();
+                    return;
+                };
+                let lively = async {
+                    // reason: a frame within each `INACTIVE` keeps the session, through many
+                    // periods past the silent client's close.
+                    for _ in 0..8 {
+                        client.write_all(&frame).await.unwrap();
+                        tokio::time::sleep(INACTIVE - KEEPALIVE / 2).await;
                     }
+                };
+                tokio::select! {
+                    _ = served => panic!("a session that sends frames ended"),
+                    () = lively => {}
                 }
             })
             .await;
