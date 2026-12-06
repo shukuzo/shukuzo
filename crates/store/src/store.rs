@@ -3210,6 +3210,7 @@ impl<'open> Accepted<'open> {
             writes: &writes,
         };
         let fresh = matches!(&source, admission::Source::Fresh(_));
+        let importing = randomness.is_some();
         let (lock, opened) =
             open_source(&directory, source, randomness, &databases, request, requested)?;
         let Opened { db, state, chain, pruning, generations } = opened;
@@ -3231,7 +3232,7 @@ impl<'open> Accepted<'open> {
         if pending.try_exists().map_err(StoreError::Inspect)? {
             fs::remove_dir_all(pending).map_err(StoreError::Remove)?;
         }
-        Store::load(
+        let store = Store::load(
             CoreParts {
                 hasher,
                 interpretation,
@@ -3249,8 +3250,12 @@ impl<'open> Accepted<'open> {
             pools,
             registry,
             &generations,
-        )?
-        .finishing(registry)
+        )?;
+        // reason: only the importer runs the head's code; a reader's open compiles nothing.
+        if importing {
+            store.prepare_head()?;
+        }
+        store.finishing(registry)
     }
 }
 
@@ -3494,7 +3499,6 @@ impl Store {
         let published = store.catalogued(&read)?;
         descriptor_limit(store.core.pins.lock().len())?;
         store.recover(published, read, generations)?;
-        store.prepare_head()?;
         drop(recovery);
         Ok(store)
     }

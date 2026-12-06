@@ -172,7 +172,6 @@ pub struct KeyRows<'file> {
     to_key: Bound<Vec<u8>>,
     latest: bool,
     exact: bool,
-    windows: Option<Vec<RangeInclusive<u32>>>,
     keyed: Keyed,
 }
 
@@ -270,22 +269,6 @@ fn scan_bytes(pages: &Pages<'_>) -> Result<usize, StoreError> {
     Ok(total)
 }
 
-/// Whether `run` has a version in `blocks` inside one of `windows`.
-fn changed_in(
-    run: &Loaded,
-    pages: &mut Pages<'_>,
-    blocks: &RangeInclusive<u32>,
-    windows: &[RangeInclusive<u32>],
-) -> Result<bool, StoreError> {
-    for window in windows {
-        let within = (*window.start()).max(*blocks.start())..=(*window.end()).min(*blocks.end());
-        if run.changed(pages, &within)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 impl Pages<'_> {
     /// Bounds one owned row, a key-order page and the chronological cursor, from the
     /// descriptor.
@@ -325,13 +308,8 @@ impl<'file> KeyRows<'file> {
             to_key: Bound::Unbounded,
             latest: false,
             exact: false,
-            windows: None,
             keyed: Keyed::default(),
         }
-    }
-
-    pub(crate) const fn reads_mut(&mut self) -> &mut Reads {
-        self.pages.reads_mut()
     }
 
     fn reset_keyed(&mut self) {
@@ -414,14 +392,6 @@ impl<'file> KeyRows<'file> {
         }
     }
 
-    fn inside(&self, block: u32) -> bool {
-        self.blocks.contains(&block)
-            && self
-                .windows
-                .as_ref()
-                .is_none_or(|windows| windows.iter().any(|window| window.contains(&block)))
-    }
-
     fn select(&self, run: &Loaded) -> Option<Next> {
         let domain = self.pages.descriptor().domain;
         let first = domain.first;
@@ -431,7 +401,11 @@ impl<'file> KeyRows<'file> {
             let index = run.from(u64::from(span) + 1, domain).checked_sub(1)?;
             let (offset, len) = run.version(index, domain);
             let block = first + offset;
-            return if self.inside(block) { Some(Next { index, block, len }) } else { None };
+            return if self.blocks.contains(&block) {
+                Some(Next { index, block, len })
+            } else {
+                None
+            };
         }
         let from = self.keyed.index.max(run.from(u64::from(start.saturating_sub(first)), domain));
         for index in from..run.count() {
@@ -440,7 +414,7 @@ impl<'file> KeyRows<'file> {
             if block > end {
                 break;
             }
-            if self.inside(block) {
+            if self.blocks.contains(&block) {
                 return Some(Next { index, block, len });
             }
         }
@@ -473,11 +447,7 @@ impl<'file> KeyRows<'file> {
             }
             // reason: the run walk just positioned this run within the key bounds.
             let run = self.keyed.run.as_ref().expect("the run walk positioned a run");
-            let changed = match &self.windows {
-                None => run.changed(&mut self.pages, &self.blocks)?,
-                Some(windows) => changed_in(run, &mut self.pages, &self.blocks, windows)?,
-            };
-            if changed {
+            if run.changed(&mut self.pages, &self.blocks)? {
                 let key = Vec::from(run.key());
                 self.skip_run();
                 return Ok(ControlFlow::Continue(Some(key)));
@@ -612,30 +582,14 @@ impl<'file> KeyRows<'file> {
         self.pages.row_required()
     }
 
-    fn use_windows(&mut self, windows: &[RangeInclusive<u32>]) {
-        if self.windows.as_deref() != Some(windows) {
-            self.windows = Some(Vec::from(windows));
-            self.keyed.next = None;
-        }
-    }
-
-    pub(crate) fn required_in(
-        &mut self,
-        windows: &[RangeInclusive<u32>],
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<usize>, StoreError> {
-        self.use_windows(windows);
-        self.required_with(Some(cancelled))
-    }
-
+    /// The next key at or after `from` with a version in the cursor's blocks, its copy charged
+    /// first.
     pub(crate) fn key_in(
         &mut self,
-        windows: &[RangeInclusive<u32>],
         from: &Bound<&[u8]>,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        self.use_windows(windows);
         loop {
             if cancelled() || self.next_key()?.is_none() {
                 return Ok(None);
@@ -1202,6 +1156,10 @@ mod tests {
             &self.pages.reads
         }
 
+        pub(crate) const fn reads_mut(&mut self) -> &mut super::Reads {
+            self.pages.reads_mut()
+        }
+
         pub(crate) fn decoded_bytes(&self) -> usize {
             self.pages.decoder.iter().map(zstd::zstd_safe::DCtx::sizeof).sum::<usize>()
                 + self.pages.dictionary.iter().map(|dictionary| dictionary.sizeof()).sum::<usize>()
@@ -1275,15 +1233,6 @@ mod tests {
             assert_eq!(actual, expected, "blocks {blocks:?}");
             assert_eq!(rows.reads().unit_decodes, decoded, "blocks {blocks:?}");
         }
-        let mut rows = KeyRows::new(open(&file, &descriptor), 32..=63, None);
-        rows.use_windows(&[40..=40, 41..=41]);
-        let mut actual = Vec::new();
-        while let core::ops::ControlFlow::Continue(Some(key)) = rows.changed_key(&|| false).unwrap()
-        {
-            actual.push(key);
-        }
-        assert_eq!(actual, [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
-        assert_eq!(rows.reads().unit_decodes, 3);
     }
 
     #[test]
@@ -1349,16 +1298,12 @@ mod tests {
         let mut rows = KeyRows::new(pages, 40..=40, None);
         rows.seek_key(core::ops::Bound::Included(key(3)));
         let mut actual = Vec::new();
-        let window = 40..=40;
         loop {
             let from = match actual.last() {
                 Some(key) => core::ops::Bound::Excluded(Vec::as_slice(key)),
                 None => core::ops::Bound::Unbounded,
             };
-            let Some(key) = rows
-                .key_in(core::slice::from_ref(&window), &from, &mut |_| Ok(()), &|| false)
-                .unwrap()
-            else {
+            let Some(key) = rows.key_in(&from, &mut |_| Ok(()), &|| false).unwrap() else {
                 break;
             };
             actual.push(key);

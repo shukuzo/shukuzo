@@ -258,8 +258,8 @@ struct Keys<'file> {
     bounds: Option<(u32, bool)>,
     /// The cursor's lower bound, until the walk passes it within its first page.
     from: Bound<Vec<u8>>,
-    /// The first block whose versions this source serves; earlier ones are the snapshot's.
-    lower: u32,
+    /// The blocks whose versions this source serves; earlier ones are the snapshot's.
+    window: file::raw::paged::Window,
     /// The least run at or after the cursor with a version this source serves.
     head: Option<file::raw::paged::Walked>,
     capacity: usize,
@@ -271,7 +271,7 @@ struct Keys<'file> {
 struct Fenced {
     /// The file's hold, its region and the reads finding it, which its opening takes.
     opening: Option<(crate::pin::Pin<'static>, Arc<crate::pin::CheckedRegion>, file::raw::Reads)>,
-    lower: u32,
+    window: file::raw::paged::Window,
 }
 
 /// An unapplied file range's kept segments as one source: each key's latest version at or before
@@ -570,6 +570,30 @@ struct Frame<'frame> {
     active: Option<&'frame dyn Fn() -> bool>,
 }
 
+impl Frame<'_> {
+    /// What the batch's sources walk.
+    const fn scope(&self) -> Scope<'_> {
+        Scope { entry: self.entry, prefix: self.prefix, to: self.to, active: self.active }
+    }
+}
+
+/// What a source walks in key order: the entry, the prefix every key starts with, the upper bound
+/// and the reader's liveness.
+#[derive(Clone, Copy)]
+struct Scope<'scope> {
+    entry: &'scope Entry,
+    prefix: &'scope [u8],
+    to: Bound<&'scope [u8]>,
+    active: Option<&'scope dyn Fn() -> bool>,
+}
+
+impl Scope<'_> {
+    /// Whether `key` belongs to the entry read.
+    fn wanted(&self, key: &[u8]) -> bool {
+        !matches!(self.entry, Entry::Main(wanted) if *wanted != Entry::of(key))
+    }
+}
+
 /// The sources a batch's first read opens besides the entry's changes files: its snapshot file
 /// and whether the flat rows are a source.
 struct Opened<'catalogue> {
@@ -826,8 +850,7 @@ fn open_files<'frame>(
     seen: &mut Option<&mut (dyn FnMut(crate::File) -> Result<(), StoreError> + Send)>,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    let (entry, block, prefix) = (frame.entry, frame.block, frame.prefix);
-    let (from, to) = (frame.from, frame.to);
+    let (entry, block, from) = (frame.entry, frame.block, frame.from);
     let (chain, blocks_per_file) = (frame.chain, frame.blocks_per_file);
     let (published, boundary, active) = (frame.published, frame.boundary, frame.active);
     files(
@@ -861,45 +884,64 @@ fn open_files<'frame>(
                 Some((kept, None)) => kept.find(&chain)?,
                 None => held.region()?,
             };
-            let from_key = match from {
-                Bound::Unbounded => prefix,
-                Bound::Included(key) | Bound::Excluded(key) => key.as_slice(),
-            };
-            // reason: the kept fences tell, with no reader, whether the region holds a key in
-            // the cursor's bounds and whether its first key is after the cursor's bound.
-            let fenced = match region.index().get().map(file::raw::paged::PageIndex::fences) {
-                None => false,
-                Some(None) => return Ok(()),
-                Some(Some((first_key, last))) => {
-                    let past = match from {
-                        Bound::Excluded(_) => from_key >= last,
-                        Bound::Included(_) | Bound::Unbounded => from_key > last,
-                    };
-                    let beyond = match to {
-                        Bound::Included(to) => first_key > to,
-                        Bound::Excluded(to) => first_key >= to,
-                        Bound::Unbounded => false,
-                    } || (first_key > prefix && !first_key.starts_with(prefix));
-                    if past || beyond {
-                        return Ok(());
-                    }
-                    from_key < first_key
-                }
-            };
-            let source = if fenced {
-                Source::Fenced(Fenced { opening: Some((held, region, opening)), lower })
-            } else {
-                reserve(from_bytes.max(prefix.len()))?;
-                let start = match from {
-                    Bound::Unbounded => Bound::Included(Vec::from(prefix)),
-                    bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound.clone(),
-                };
-                Source::Keys(Keys::open(held, &region, opening, start, lower, &mut *reserve)?)
-            };
-            inputs.push(Input { source, ended: false });
+            let window = file::raw::paged::Window { lower, block };
+            let opened = (held, region, opening);
+            let source = file_source(opened, from, &frame.scope(), window, from_bytes, reserve)?;
+            if let Some(source) = source {
+                inputs.push(Input { source, ended: false });
+            }
             Ok(())
         },
     )
+}
+
+/// The source of a file opened as `opened`, its hold, region and the reads finding it, walked
+/// from `from` within `scope` over the versions in `window`: fenced while the region's kept
+/// fences place its first key after `from`, none when they hold no key within the bounds.
+fn file_source(
+    opened: (crate::pin::Pin<'static>, Arc<crate::pin::CheckedRegion>, file::raw::Reads),
+    from: &Bound<Vec<u8>>,
+    scope: &Scope<'_>,
+    window: file::raw::paged::Window,
+    from_bytes: usize,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+) -> Result<Option<Source<'static>>, StoreError> {
+    let Scope { entry: _, prefix, to, active: _ } = *scope;
+    let from_key = match from {
+        Bound::Unbounded => prefix,
+        Bound::Included(key) | Bound::Excluded(key) => key.as_slice(),
+    };
+    // reason: the kept fences tell, with no reader, whether the region holds a key in the
+    // cursor's bounds and whether its first key is after the cursor's bound.
+    let fenced = match opened.1.index().get().map(file::raw::paged::PageIndex::fences) {
+        None => false,
+        Some(None) => return Ok(None),
+        Some(Some((first_key, last))) => {
+            let past = match from {
+                Bound::Excluded(_) => from_key >= last,
+                Bound::Included(_) | Bound::Unbounded => from_key > last,
+            };
+            let beyond = match to {
+                Bound::Included(to) => first_key > to,
+                Bound::Excluded(to) => first_key >= to,
+                Bound::Unbounded => false,
+            } || (first_key > prefix && !first_key.starts_with(prefix));
+            if past || beyond {
+                return Ok(None);
+            }
+            from_key < first_key
+        }
+    };
+    if fenced {
+        return Ok(Some(Source::Fenced(Fenced { opening: Some(opened), window })));
+    }
+    reserve(from_bytes.max(prefix.len()))?;
+    let start = match from {
+        Bound::Unbounded => Bound::Included(Vec::from(prefix)),
+        bound @ (Bound::Included(_) | Bound::Excluded(_)) => bound.clone(),
+    };
+    let (held, region, opening) = opened;
+    Ok(Some(Source::Keys(Keys::open(held, &region, opening, start, window, reserve)?)))
 }
 
 /// Opens the held part as a source, unless it wrote nothing in the entry's trie.
@@ -1113,13 +1155,13 @@ fn files<'published>(
 
 impl Keys<'_> {
     /// A Keys source over `region` of `pin`'s file, found with the reads `opening`, its walk
-    /// starting at `from` and serving the versions from block `lower`.
+    /// starting at `from` and serving the versions in `window`.
     fn open(
         pin: crate::pin::Pin<'static>,
         region: &crate::pin::CheckedRegion,
         opening: file::raw::Reads,
         from: Bound<Vec<u8>>,
-        lower: u32,
+        window: file::raw::paged::Window,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<Keys<'static>, StoreError> {
         let workspace = pin.region_bytes(region)?;
@@ -1135,17 +1177,16 @@ impl Keys<'_> {
             next,
             bounds: None,
             from,
-            lower,
+            window,
             head: None,
             capacity: 0,
         })
     }
 
     /// Walks to the next run with a version this source serves.
-    fn advance(&mut self, frame: &Frame<'_>) -> Result<(), StoreError> {
-        let (entry, block) = (frame.entry, frame.block);
-        let (prefix, to) = (frame.prefix, frame.to);
-        let lower = self.lower;
+    fn advance(&mut self, scope: &Scope<'_>) -> Result<(), StoreError> {
+        let Scope { entry: _, prefix, to, active } = *scope;
+        let window = self.window;
         self.head = loop {
             let Some(at) = self.next else { break None };
             // reason: a run with no version this source serves is passed without loading it,
@@ -1153,10 +1194,10 @@ impl Keys<'_> {
             // every key after one past the bounds is past them too.
             let Some(walked) = self.pages.pass(
                 at,
-                file::raw::paged::Window { lower, block },
+                window,
                 |key: &[u8]| past_bounds(key, prefix, &to),
                 &mut self.bounds,
-                frame.active,
+                active,
             )?
             else {
                 self.next = None;
@@ -1178,10 +1219,10 @@ impl Keys<'_> {
                 self.next = None;
                 break None;
             }
-            if matches!(entry, Entry::Main(wanted) if *wanted != Entry::of(key)) {
+            if !scope.wanted(key) {
                 continue;
             }
-            if walked.chosen().is_some_and(|(version, _)| version >= lower) {
+            if walked.chosen().is_some_and(|(version, _)| version >= window.lower) {
                 break Some(walked);
             }
         };
@@ -1246,7 +1287,7 @@ impl Fenced {
     ) -> Result<Keys<'static>, StoreError> {
         // reason: a fenced source holds its opening until it opens, once.
         let (held, region, reads) = self.opening.take().expect("a fenced source's opening");
-        Keys::open(held, &region, reads, Bound::Unbounded, self.lower, reserve)
+        Keys::open(held, &region, reads, Bound::Unbounded, self.window, reserve)
     }
 }
 
@@ -1339,17 +1380,20 @@ fn projection_bytes(key: usize, row: usize) -> Result<usize, StoreError> {
 }
 
 impl Held {
-    /// Steps to the first key from the cursor on whose newest write this source serves.
-    fn advance(&mut self, frame: &Frame<'_>) -> Result<(), StoreError> {
+    /// Steps to the first key from the cursor whose writes `serves` accepts, given the branch
+    /// and the key's newest write.
+    fn advance(
+        &mut self,
+        scope: &Scope<'_>,
+        mut serves: impl FnMut(&Branch, Place) -> Result<bool, StoreError>,
+    ) -> Result<(), StoreError> {
         self.stands = loop {
-            crate::import::require_active(frame.active)?;
+            crate::import::require_active(scope.active)?;
             let Some((key, place)) = self.cursor.write() else { break false };
-            if past_bounds(key, frame.prefix, &frame.to) {
+            if past_bounds(key, scope.prefix, &scope.to) {
                 break false;
             }
-            if frame.boundary.is_none_or(|at| place.number() > at)
-                && !matches!(frame.entry, Entry::Main(wanted) if *wanted != Entry::of(key))
-            {
+            if scope.wanted(key) && serves(&self.branch, place)? {
                 break true;
             }
             self.cursor.advance();
@@ -1402,20 +1446,34 @@ impl Held {
     ) -> Result<R, StoreError> {
         // reason: the merge takes only a source that has a head.
         let (key, place) = self.served().expect("a merge source holds a row");
-        let value = crate::generation::value(self.branch.changes(place), place.item());
-        let required = key
-            .len()
-            .checked_mul(3)
-            .and_then(|bytes| bytes.checked_add(R::payload_bytes(value)))
-            .ok_or(StoreError::SizeOverflow)?;
         let mut capacity = self.capacity;
-        grow(&mut capacity, required, reserve)?;
-        valued();
-        let row = R::storage(key, place.number(), value, required)?;
+        let row = held_row(&self.branch, key, place, &mut capacity, reserve)?;
         self.capacity = capacity;
         self.release();
         Ok(row)
     }
+}
+
+/// The row of `key`'s write at `place` in `branch`, admitted beyond `capacity`.
+fn held_row<R: StorageRow>(
+    branch: &Branch,
+    key: &[u8],
+    place: Place,
+    capacity: &mut usize,
+    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+) -> Result<R, StoreError> {
+    let value = crate::generation::value(branch.changes(place), place.item());
+    let required = key
+        .len()
+        .checked_mul(3)
+        .and_then(|bytes| bytes.checked_add(R::payload_bytes(value)))
+        .ok_or(StoreError::SizeOverflow)?;
+    let mut grown = *capacity;
+    grow(&mut grown, required, reserve)?;
+    valued();
+    let row = R::storage(key, place.number(), value, required)?;
+    *capacity = grown;
+    Ok(row)
 }
 
 impl Indexed {
@@ -1577,11 +1635,16 @@ impl Input<'_> {
                 frame.provenance,
                 frame.published.published.view.applied,
             )?,
-            Source::Held(held) => held.advance(frame)?,
-            Source::Keys(keys) => keys.advance(frame)?,
+            Source::Held(held) => {
+                let boundary = frame.boundary;
+                held.advance(&frame.scope(), |_, newest| {
+                    Ok(boundary.is_none_or(|at| newest.number() > at))
+                })?;
+            }
+            Source::Keys(keys) => keys.advance(&frame.scope())?,
             Source::Fenced(fenced) => {
                 let mut keys = fenced.open(reserve)?;
-                keys.advance(frame)?;
+                keys.advance(&frame.scope())?;
                 self.source = Source::Keys(keys);
             }
             Source::Indexed(indexed) => indexed.advance(frame, reserve)?,
@@ -2903,7 +2966,10 @@ pub(crate) fn read(
 }
 
 /// Moves each source's read counters since the last batch into `output`, one row per file.
-fn measured(inputs: &mut [Input<'_>], output: &mut Reads) {
+fn measured<'input>(
+    inputs: impl IntoIterator<Item = &'input mut Input<'static>>,
+    output: &mut Reads,
+) {
     for input in inputs {
         match &mut input.source {
             Source::Indexed(indexed) => {
@@ -3068,7 +3134,7 @@ pub(crate) mod tests {
                 next: Some(file::raw::paged::At { page: 0, run: 0 }),
                 bounds: None,
                 from: Bound::Unbounded,
-                lower: 105,
+                window: file::raw::paged::Window { lower: 105, block: 105 },
                 head: None,
                 capacity: 0,
             }),

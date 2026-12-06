@@ -2954,6 +2954,83 @@ impl<'file> Pages<'file> {
         result.map_err(|error| self.error(error))
     }
 
+    /// Resolves the arrays of `loaded`: its versions, inline and in arrays, in block order.
+    fn versions_of(&mut self, loaded: &mut Loaded) -> Result<usize, StoreError> {
+        match self.resolve(loaded) {
+            Ok(()) => Ok(loaded.count()),
+            Err(error) => Err(self.error(error)),
+        }
+    }
+
+    /// Version `version` of `loaded`'s resolved versions: its block and whether it is a deletion.
+    fn version_block(&self, loaded: &Loaded, version: usize) -> (u32, bool) {
+        let domain = self.descriptor.domain;
+        let at = loaded.at(version);
+        (domain.first + loaded.offset(at, domain), loaded.len(at) == 0)
+    }
+
+    /// Version `version`'s native payload length of `loaded`'s resolved versions.
+    fn version_payload(&self, loaded: &Loaded, version: usize) -> Result<usize, StoreError> {
+        size(native_len(self.descriptor.kind, loaded.len(loaded.at(version))))
+    }
+
+    /// Version `version`'s row of `loaded`'s resolved versions within `allowance`, its native
+    /// payload written once into the row's own buffer.
+    fn version_row<R: crate::file::raw::StorageRow>(
+        &mut self,
+        loaded: &Loaded,
+        version: usize,
+        allowance: usize,
+    ) -> Result<R, StoreError> {
+        let (block, _) = self.version_block(loaded, version);
+        let payload = self.version_payload(loaded, version)?;
+        let at = loaded.at(version);
+        let row = R::filled(loaded.key(), block, payload, allowance, |out| {
+            self.native_into(loaded, at, out)
+        })?;
+        self.reads.logical_decodes += 1;
+        Ok(row)
+    }
+
+    /// Resolves the arrays of the run `walked` reached: its versions, inline and in arrays, in
+    /// block order.
+    pub(crate) fn walked_versions(&mut self, walked: &mut Walked) -> Result<usize, StoreError> {
+        self.versions_of(&mut walked.loaded)
+    }
+
+    /// The first of the resolved versions of the run `walked` reached written at or after
+    /// `block`.
+    pub(crate) fn walked_from(&self, walked: &Walked, block: u32) -> usize {
+        let domain = self.descriptor.domain;
+        walked.loaded.from(u64::from(block.saturating_sub(domain.first)), domain)
+    }
+
+    /// The block of version `version` of the resolved versions of the run `walked` reached.
+    pub(crate) fn walked_block(&self, walked: &Walked, version: usize) -> u32 {
+        self.version_block(&walked.loaded, version).0
+    }
+
+    /// The native payload length of version `version` of the resolved versions of the run
+    /// `walked` reached.
+    pub(crate) fn walked_payload(
+        &self,
+        walked: &Walked,
+        version: usize,
+    ) -> Result<usize, StoreError> {
+        self.version_payload(&walked.loaded, version)
+    }
+
+    /// Version `version`'s row of the resolved versions of the run `walked` reached, within
+    /// `allowance`.
+    pub(crate) fn walked_version<R: crate::file::raw::StorageRow>(
+        &mut self,
+        walked: &Walked,
+        version: usize,
+        allowance: usize,
+    ) -> Result<R, StoreError> {
+        self.version_row(&walked.loaded, version, allowance)
+    }
+
     /// The row of the run `walked` reached, its chosen version's native payload written once
     /// into the row's own buffer within `allowance`.
     pub(crate) fn walked_row<R: crate::file::raw::StorageRow>(
@@ -3667,10 +3744,7 @@ impl Run<'_, '_> {
     /// The entry's versions, inline and in arrays. Key work reads a run without its arrays, so
     /// this first resolves them, decoding their pages.
     pub(crate) fn versions(&mut self) -> Result<usize, StoreError> {
-        match self.pages.resolve(&mut self.loaded) {
-            Ok(()) => Ok(self.loaded.count()),
-            Err(error) => Err(self.pages.error(error)),
-        }
+        self.pages.versions_of(&mut self.loaded)
     }
 
     /// The entry's arrays in segment order and the first and last block of its inline run, from
@@ -3693,29 +3767,19 @@ impl Run<'_, '_> {
         version: usize,
         allowance: usize,
     ) -> Result<R, StoreError> {
-        let (block, _) = self.block(version);
-        let at = self.loaded.at(version);
-        let payload = size(native_len(self.pages.descriptor.kind, self.loaded.len(at)))?;
-        let key = self.loaded.key();
-        let row = R::filled(key, block, payload, allowance, |out| {
-            self.pages.native_into(&self.loaded, at, out)
-        })?;
-        self.pages.reads.logical_decodes += 1;
-        Ok(row)
+        self.pages.version_row(&self.loaded, version, allowance)
     }
 
     /// Version `version`'s native payload length, once [`Run::versions`] resolved the entry's
     /// arrays.
     pub(crate) fn payload(&self, version: usize) -> Result<usize, StoreError> {
-        size(native_len(self.pages.descriptor.kind, self.loaded.len(self.loaded.at(version))))
+        self.pages.version_payload(&self.loaded, version)
     }
 
     /// Version `version`'s absolute block and whether it is a deletion, once
     /// [`Run::versions`] resolved the entry's arrays.
     pub(crate) fn block(&self, version: usize) -> (u32, bool) {
-        let domain = self.pages.descriptor.domain;
-        let at = self.loaded.at(version);
-        (domain.first + self.loaded.offset(at, domain), self.loaded.len(at) == 0)
+        self.pages.version_block(&self.loaded, version)
     }
 
     /// Where this run is in the region's walk, which a key index place names.

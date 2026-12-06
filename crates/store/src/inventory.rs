@@ -233,10 +233,8 @@ pub(crate) fn base_depth(
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<usize>, StoreError> {
-    let window = first..=first;
     let mut keys = pin.scan_keys(workspace, first..=first, None)?;
-    let ControlFlow::Continue(before) = preceding(&mut keys, &window, key, reserve, cancelled)?
-    else {
+    let ControlFlow::Continue(before) = preceding(&mut keys, key, reserve, cancelled)? else {
         return Ok(None);
     };
     if cancelled() {
@@ -244,8 +242,7 @@ pub(crate) fn base_depth(
     }
     reserve(key.len())?;
     keys.seek_key(Bound::Excluded(Vec::from(key)));
-    let after =
-        keys.key_in(core::slice::from_ref(&window), &Bound::Unbounded, reserve, &|| false)?;
+    let after = keys.key_in(&Bound::Unbounded, reserve, &|| false)?;
     let neighbours = [before.as_deref(), Some(key), after.as_deref()];
     reserve(4 * size_of::<usize>())?;
     let depths = merkle::descendant_depths(neighbours.into_iter().flatten());
@@ -255,7 +252,6 @@ pub(crate) fn base_depth(
 /// Finds a smaller key with the longest shared nibble prefix at the source's base block.
 fn preceding(
     keys: &mut file::raw::paged::rows::KeyRows<'_>,
-    window: &RangeInclusive<u32>,
     key: &[u8],
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     cancelled: &dyn Fn() -> bool,
@@ -275,8 +271,7 @@ fn preceding(
             *last &= 0xF0;
         }
         keys.seek_key(Bound::Included(from));
-        let found =
-            keys.key_in(core::slice::from_ref(window), &Bound::Unbounded, reserve, &|| false)?;
+        let found = keys.key_in(&Bound::Unbounded, reserve, &|| false)?;
         if let Some(found) = found.filter(|found| found.as_slice() < key) {
             // The lexicographic interval from this lower prefix through the key shares the prefix.
             before = Some(found);
@@ -711,7 +706,7 @@ pub(crate) mod tests {
         let pin = held.held(&store.chain().genesis_hash(), &kind);
         let mut keys = file::raw::paged::rows::KeyRows::new(pin.sized().unwrap(), 1..=1, None);
         assert_eq!(
-            preceding(&mut keys, &(1..=1), &[0x40, 0x19], &mut unreserved, &|| false)
+            preceding(&mut keys, &[0x40, 0x19], &mut unreserved, &|| false)
                 .unwrap()
                 .continue_value()
                 .unwrap()
@@ -719,7 +714,7 @@ pub(crate) mod tests {
             Some([0x40, 0x17].as_slice()),
         );
         assert_eq!(
-            preceding(&mut keys, &(1..=1), &[0x12], &mut unreserved, &|| false).unwrap(),
+            preceding(&mut keys, &[0x12], &mut unreserved, &|| false).unwrap(),
             ControlFlow::Continue(None),
         );
     }

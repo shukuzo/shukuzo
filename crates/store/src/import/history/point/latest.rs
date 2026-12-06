@@ -2,14 +2,15 @@ use core::ops::{Bound, RangeInclusive};
 use core::{fmt, mem};
 use std::sync::Arc;
 
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::merkle::Entry;
 use sp_core::H256;
 
 use crate::StoreError;
 use crate::file::{self, Kind, Storage};
 use crate::import::cursor;
+use crate::import::history::merge::{self, Head, Heap};
 use crate::import::history::point::{
-    self, KeyAt, Limit, files, flat_rows, require_boundary, source_boundary, storage,
+    self, KeyAt, Limit, Scope, Source, files, flat_rows, require_boundary, source_boundary, storage,
 };
 use crate::state::held::{Branch, Cursor, Place, Trie};
 use crate::store::view::View;
@@ -41,12 +42,12 @@ struct Domain {
 }
 
 /// Streams the latest rows of one prefix, reading the recipes' physical versions in order.
+/// Streams the latest rows of one prefix, reading the recipes' physical versions in order.
 pub struct LatestRows<C> {
     core: Arc<Core>,
     chain: H256,
     entry: Entry,
     prefix: Vec<u8>,
-    from: Bound<Vec<u8>>,
     limit: Limit,
     admit: shukuzo_core::memory::Charge,
     cancelled: C,
@@ -54,8 +55,8 @@ pub struct LatestRows<C> {
     domains: Vec<Domain>,
     sources: Sources,
     recipe_bytes: usize,
-    /// The bytes opening the sources admitted beyond what each source counts as it grows.
-    opened: usize,
+    /// The bytes the open sources, the seeds and the merged key hold between batches.
+    carried: usize,
     output: Versions,
     reserved: usize,
     ended: bool,
@@ -85,7 +86,7 @@ struct Descriptor {
 enum Sources {
     Unbound,
     Captured { resolved: Vec<Resolved>, flat: Option<Arc<View>> },
-    Open(Vec<Input>),
+    Open(Box<Merge>),
 }
 
 type ResolvedSource = either::Either<crate::pin::Pin<'static>, StateSource>;
@@ -101,44 +102,34 @@ struct Resolved {
     descriptors: Vec<Descriptor>,
 }
 
+/// The merge of a reader's open sources, kept between batches: the heap of the sources whose head
+/// is past the merged key, the sources holding that key and the key.
+struct Merge {
+    inputs: Vec<Input>,
+    heap: Heap,
+    at: Vec<usize>,
+    key: Vec<u8>,
+    key_capacity: usize,
+}
+
+/// A source of the merge: point's walk of it in key order, the windows it serves and how far the
+/// selection has taken its head key.
 struct Input {
-    native: Native,
-    /// The source's current row, read ahead of the merge.
-    row: Option<file::Row>,
+    source: point::Input<'static>,
     descriptors: Vec<Descriptor>,
-    head: Option<Vec<u8>>,
-    head_bytes: usize,
-}
-
-/// A source of a latest read: the flat rows, the held part or a file's scan.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the input buffer already owns each source slot; boxing the flat reader allocates on every latest batch"
-)]
-enum Native {
-    Flat(point::Flat),
-    Held(Held),
-    File(Box<File>),
-}
-
-/// The held writes of one trie in key order, each key's oldest first.
-struct Held {
-    branch: Arc<Branch>,
-    cursor: Cursor,
-    /// The writes still to hand out of the last key read, newest first.
+    /// A Keys head's versions still to consider.
+    versions: core::ops::Range<usize>,
+    /// A held head key's writes the windows select, newest first.
     places: Vec<Place>,
-    capacity: usize,
 }
 
-/// A file's scan in key order and the logical windows its versions serve.
-struct File {
-    identity: crate::File,
-    windows: Vec<RangeInclusive<u32>>,
-    rows: file::raw::paged::rows::KeyRows<'static>,
-    page: std::vec::IntoIter<file::Row>,
-    page_capacity: usize,
-    pending: Option<file::Row>,
-    capacity: usize,
+/// One batch's rows, their bytes, the row that opens the next batch and the bytes it hands out.
+struct Batch<'reader> {
+    rows: Vec<file::Row>,
+    bytes: usize,
+    limit: Limit,
+    pending: &'reader mut Option<file::Row>,
+    handed: usize,
 }
 
 #[derive(Default)]
@@ -248,7 +239,6 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
             chain: *chain,
             entry,
             prefix,
-            from: Bound::Unbounded,
             limit,
             admit,
             cancelled,
@@ -256,7 +246,7 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
             domains,
             sources: Sources::Unbound,
             recipe_bytes: bytes,
-            opened: 0,
+            carried: 0,
             output: versions,
             reserved: bytes,
             ended: false,
@@ -264,32 +254,6 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
             reads: Vec::new(),
             hold: Some(hold),
         })
-    }
-
-    /// The bytes the reader holds between batches: its recipes, sources, seeds, position and
-    /// read counters.
-    fn used(&self) -> Result<usize, StoreError> {
-        let mut used =
-            self.recipe_bytes.checked_add(self.opened).ok_or(StoreError::SizeOverflow)?;
-        if let Sources::Open(inputs) = &self.sources {
-            for input in inputs {
-                used = used.checked_add(input.bytes()?).ok_or(StoreError::SizeOverflow)?;
-            }
-        }
-        for slot in &self.output.slots {
-            used = used.checked_add(slot.capacity).ok_or(StoreError::SizeOverflow)?;
-        }
-        let from = match &self.from {
-            Bound::Included(key) | Bound::Excluded(key) => key.capacity(),
-            Bound::Unbounded => 0,
-        };
-        let reads = self
-            .reads
-            .capacity()
-            .checked_mul(size_of::<crate::File>() + 3 * size_of::<u64>())
-            .ok_or(StoreError::SizeOverflow)?;
-        used = used.checked_add(from).ok_or(StoreError::SizeOverflow)?;
-        used.checked_add(reads).ok_or(StoreError::SizeOverflow)
     }
 
     fn capture(&mut self) -> Result<(), StoreError> {
@@ -331,6 +295,14 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
     }
 
     fn read(&mut self) -> Result<Option<Vec<file::Row>>, StoreError> {
+        match self.batch() {
+            // reason: a source refuses a walk once the read is cancelled, which ends it quietly.
+            Err(StoreError::QueryClosed) if (self.cancelled)() => Ok(None),
+            result => result,
+        }
+    }
+
+    fn batch(&mut self) -> Result<Option<Vec<file::Row>>, StoreError> {
         self.reads.clear();
         if (self.cancelled)() {
             return Ok(None);
@@ -339,241 +311,213 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
             self.capture()?;
         }
         if let Some(row) = self.pending.take() {
+            self.carried = self.carried.saturating_sub(row_bytes(&row));
             return Ok(Some(vec![row]));
         }
-        let mut used = self.used()?;
+        let counters = self.reads.capacity() * point::READ_ROW_BYTES;
+        let mut used = self.recipe_bytes;
         let mut reserve =
             |bytes| point::batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit);
-        if let Sources::Captured { resolved, flat } = &mut self.sources {
-            let (resolved, flat) = (mem::take(resolved), flat.take());
-            let scope = Scope { entry: &self.entry, prefix: &self.prefix };
-            let mut opening = 0_usize;
-            let mut counted = |bytes: usize| {
-                opening = opening.checked_add(bytes).ok_or(StoreError::SizeOverflow)?;
-                reserve(bytes)
-            };
-            let inputs = open(resolved, flat.as_ref(), &scope, &mut counted, &self.cancelled)?;
-            // reason: a source counts what it holds as it grows; the rest of its opening, its
-            // reader's workspace and its bounds, is the reader's for its life.
-            let mut held = 0_usize;
-            for input in &inputs {
-                held = held.checked_add(input.bytes()?).ok_or(StoreError::SizeOverflow)?;
-            }
-            self.opened = opening.saturating_sub(held);
-            self.sources = Sources::Open(inputs);
-        }
-        let Sources::Open(inputs) = &mut self.sources else {
-            unreachable!("the first read opened the captured sources");
-        };
-        let mut output = Vec::new();
-        let mut output_bytes = 0;
-        let mut merge = Merge {
+        reserve(counters.checked_add(self.carried).ok_or(StoreError::SizeOverflow)?)?;
+        let cancelled = &self.cancelled;
+        let active = || !cancelled();
+        let scope = Scope {
             entry: &self.entry,
             prefix: &self.prefix,
-            from: &mut self.from,
-            limit: self.limit,
-            cancelled: &self.cancelled,
-            domains: &self.domains,
-            mode: &mut self.output,
-            pending: &mut self.pending,
-            batch: &mut output,
-            batch_bytes: &mut output_bytes,
+            to: Bound::Unbounded,
+            active: Some(&active),
         };
-        let result = merge.keys(inputs, &mut reserve);
-        settle(inputs, &mut self.reads, &mut reserve)?;
-        result.map(|done| if done && !output.is_empty() { Some(output) } else { None })
+        if let Sources::Captured { resolved, flat } = &mut self.sources {
+            let (resolved, flat) = (mem::take(resolved), flat.take());
+            self.sources = Sources::Open(open(resolved, flat.as_ref(), &scope, &mut reserve)?);
+        }
+        let Sources::Open(merge) = &mut self.sources else {
+            unreachable!("the first read opened the captured sources");
+        };
+        let limit = self.limit;
+        let mut batch =
+            Batch { rows: Vec::new(), bytes: 0, limit, pending: &mut self.pending, handed: 0 };
+        let result = merge.keys(
+            &scope,
+            &self.domains,
+            &mut self.output,
+            &mut batch,
+            &mut reserve,
+            cancelled,
+        );
+        point::measured(merge.inputs.iter_mut().map(|input| &mut input.source), &mut self.reads);
+        let Batch { rows, handed, bytes: _, limit: _, pending: _ } = batch;
+        self.carried = used - self.recipe_bytes - counters - handed;
+        result.map(|done| if done && !rows.is_empty() { Some(rows) } else { None })
     }
 }
 
-/// The reader fields one merge pass reads and updates while the reservation holds the rest.
-struct Merge<'reader> {
-    entry: &'reader Entry,
-    prefix: &'reader [u8],
-    from: &'reader mut Bound<Vec<u8>>,
-    limit: Limit,
-    cancelled: &'reader dyn Fn() -> bool,
-    domains: &'reader [Domain],
-    mode: &'reader mut Versions,
-    pending: &'reader mut Option<file::Row>,
-    batch: &'reader mut Vec<file::Row>,
-    batch_bytes: &'reader mut usize,
-}
-
-/// Opens the resolved sources from the entry's first key.
+/// Opens the resolved sources from the entry's first key and pushes those holding a key.
 fn open(
     resolved: Vec<Resolved>,
     flat: Option<&Arc<View>>,
     scope: &Scope<'_>,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Vec<Input>, StoreError> {
-    let Scope { entry, prefix } = *scope;
-    let mut inputs = Vec::new();
-    reserve(resolved.len().checked_mul(size_of::<Input>()).ok_or(StoreError::SizeOverflow)?)?;
-    let Ok(()) = inputs.try_reserve_exact(resolved.len()) else {
+) -> Result<Box<Merge>, StoreError> {
+    let (entry, prefix) = (scope.entry, scope.prefix);
+    let sources = resolved.len();
+    let slots = size_of::<Input>() + 2 * size_of::<usize>();
+    let bytes = sources.checked_mul(slots).and_then(|bytes| bytes.checked_add(size_of::<Merge>()));
+    reserve(bytes.ok_or(StoreError::SizeOverflow)?)?;
+    let (mut inputs, mut at) = (Vec::new(), Vec::new());
+    let (Ok(()), Ok(())) = (inputs.try_reserve_exact(sources), at.try_reserve_exact(sources))
+    else {
         return Err(StoreError::OutOfMemory);
     };
+    let mut heap = Heap::with_capacity(sources)?;
     for Resolved { source, descriptors } in resolved {
-        let native = match source {
+        let source = match source {
             either::Either::Right(StateSource::Flat) => {
                 let view = flat.expect("a flat source has a captured view");
-                Native::Flat(flat_rows(
-                    view,
-                    entry,
-                    prefix,
-                    &Bound::Unbounded,
-                    &Bound::Unbounded,
-                    reserve,
-                )?)
+                let (from, to) = (Bound::Unbounded, Bound::Unbounded);
+                Source::Flat(flat_rows(view, entry, prefix, &from, &to, reserve)?)
             }
             either::Either::Right(StateSource::Held(branch)) => {
                 reserve(Cursor::BYTES)?;
                 let (child, _) = storage(entry, &[]);
                 let cursor = branch.cursor(Trie::of(child), &Bound::Included(prefix));
-                Native::Held(Held { branch, cursor, places: Vec::new(), capacity: 0 })
+                Source::Held(point::Held { branch, cursor, stands: false, capacity: 0 })
             }
             either::Either::Left(pin) => {
-                let windows = file_windows(&descriptors, reserve)?;
-                let lower = *windows.first().expect("physical source has a descriptor").start();
-                let upper = *windows
-                    .iter()
-                    .map(RangeInclusive::end)
-                    .max()
-                    .expect("physical source has a descriptor");
-                reserve(prefix.len())?;
-                let identity = pin.file();
-                let workspace = pin.read_bytes()?;
-                reserve(workspace)?;
-                let rows = pin.into_scan_keys(workspace, lower..=upper, Some(Vec::from(prefix)))?;
-                let capacity = rows.key_scan_bytes()?;
-                reserve(capacity.checked_mul(2).ok_or(StoreError::SizeOverflow)?)?;
-                let page = Vec::new().into_iter();
-                let (page_capacity, pending) = (0, None);
-                let file = File { identity, windows, rows, page, page_capacity, pending, capacity };
-                Native::File(Box::new(file))
+                let blocks = descriptors.iter().map(|descriptor| &descriptor.blocks);
+                let lower = blocks.clone().map(|blocks| *blocks.start()).min();
+                let upper = blocks.map(|blocks| *blocks.end()).max();
+                let (Some(lower), Some(block)) = (lower, upper) else {
+                    unreachable!("a resolved source has a descriptor")
+                };
+                let (region, opening) = pin.region()?;
+                let window = file::raw::paged::Window { lower, block };
+                let from = Bound::Unbounded;
+                let opened = (pin, region, opening);
+                let Some(file) = point::file_source(opened, &from, scope, window, 0, reserve)?
+                else {
+                    continue;
+                };
+                file
             }
         };
-        let mut input = Input { native, row: None, descriptors, head: None, head_bytes: 0 };
-        input.locate(entry, prefix, &Bound::Unbounded, reserve, cancelled)?;
+        let source = point::Input { source, ended: false };
+        let mut input = Input { source, descriptors, versions: 0..0, places: Vec::new() };
+        input.advance(scope, reserve)?;
+        let holds = input.head().is_some();
         inputs.push(input);
-    }
-    Ok(inputs)
-}
-
-/// Adds the bytes and pages each file read since the last batch to that batch's counters.
-fn settle(
-    inputs: &mut [Input],
-    reads: &mut Vec<cursor::FileReads>,
-    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    for input in inputs {
-        let Native::File(file) = &mut input.native else { continue };
-        let read = mem::take(file.rows.reads_mut());
-        if read.requested_bytes == 0 && read.unit_decodes == 0 {
-            continue;
+        if holds {
+            heap.push(&inputs, inputs.len() - 1);
         }
-        let index = match reads.iter().position(|previous| previous.file == file.identity) {
-            Some(index) => index,
-            None => {
-                file::raw::room(reads, &mut *reserve)?;
-                reads.push(cursor::FileReads {
-                    file: file.identity,
-                    bytes: 0,
-                    payloads: 0,
-                    metadata: 0,
-                    cached: 0,
-                });
-                reads.len() - 1
-            }
-        };
-        let previous = reads.get_mut(index).expect("the index was just found or pushed");
-        previous.bytes += read.requested_bytes;
-        previous.payloads += read.unit_decodes;
     }
-    Ok(())
+    Ok(Box::new(Merge { inputs, heap, at, key: Vec::new(), key_capacity: 0 }))
 }
 
-impl Merge<'_> {
+impl Merge {
+    /// Hands the versions of the merged keys into `batch` until it fills or the sources end:
+    /// `false` once the read is cancelled.
     fn keys(
         &mut self,
-        inputs: &mut [Input],
+        scope: &Scope<'_>,
+        domains: &[Domain],
+        versions: &mut Versions,
+        batch: &mut Batch<'_>,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, StoreError> {
-        let mut position_capacity = 0;
-        reserve(size_of::<file::Row>() + 4 * size_of::<usize>())?;
-        while let Some(key) = match &*self.from {
-            Bound::Included(key) => Some(key.as_slice()),
-            Bound::Excluded(_) | Bound::Unbounded => {
-                inputs.iter().filter_map(|input| input.head.as_deref()).min()
+        loop {
+            if self.at.is_empty() && !self.gather(scope, reserve)? {
+                return Ok(true);
             }
-        } {
-            if (self.cancelled)() {
+            while let Some(row) =
+                versions.next(self, domains, reserve, &mut batch.handed, cancelled)?
+            {
+                if !batch.append(row, reserve)? {
+                    return Ok(true);
+                }
+            }
+            // reason: a cancelled walk stops inside its key, which it has not finished.
+            if cancelled() {
                 return Ok(false);
             }
-            let bytes = key.len().checked_mul(3).ok_or(StoreError::SizeOverflow)?;
-            reserve(bytes.saturating_sub(position_capacity))?;
-            position_capacity = position_capacity.max(bytes);
-            let key = Vec::from(key);
-            if let Some(done) = self.walk(key, inputs, reserve)? {
-                return Ok(done);
+            versions.position = Position::Before;
+            forget(&mut versions.slots);
+            while let Some(index) = self.at.pop() {
+                let input = self.inputs.get_mut(index).expect("a merged source is an input");
+                input.advance(scope, reserve)?;
+                if input.head().is_some() {
+                    self.heap.push(&self.inputs, index);
+                }
             }
         }
-        Ok(true)
     }
 
-    fn walk(
+    /// Takes the sources holding the least key off the heap, opening a fenced source that comes
+    /// first; `false` once no source holds a key.
+    fn gather(
         &mut self,
-        key: Vec<u8>,
-        inputs: &mut [Input],
+        scope: &Scope<'_>,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-    ) -> Result<Option<bool>, StoreError> {
-        let versions = &mut *self.mode;
-        loop {
-            let row = versions.next(
-                &key,
-                inputs,
-                self.domains,
-                self.entry,
-                self.prefix,
-                reserve,
-                self.cancelled,
-            )?;
-            let Some(row) = row else {
-                // reason: a cancelled walk stops inside its key, which it has not finished.
-                if (self.cancelled)() {
-                    return Ok(Some(false));
-                }
-                *self.from = Bound::Excluded(key);
-                versions.position = Position::Before;
-                forget(&mut versions.slots);
-                return Ok(None);
-            };
-            *self.from = Bound::Included(key.clone());
-            if !append(row, self.batch, self.batch_bytes, self.pending, self.limit, reserve)? {
-                return Ok(Some(true));
+    ) -> Result<bool, StoreError> {
+        while let Some(first) = self.heap.first() {
+            let input = self.inputs.get_mut(first).expect("a heap entry indexes an input");
+            if input.fenced() {
+                input.advance(scope, reserve)?;
+                self.heap.replace(&self.inputs);
+                continue;
             }
+            let (key, _) = merge::head(&self.inputs, first);
+            if self.at.is_empty() {
+                point::grow(&mut self.key_capacity, key.len(), reserve)?;
+                self.key.clear();
+                let Ok(()) = self.key.try_reserve_exact(key.len()) else {
+                    return Err(StoreError::OutOfMemory);
+                };
+                self.key.extend_from_slice(key);
+            } else if key != self.key.as_slice() {
+                break;
+            }
+            self.at.push(first);
+            self.heap.pop(&self.inputs);
         }
+        // reason: at one key and block the source resolved first wins.
+        self.at.sort_unstable();
+        for &index in &self.at {
+            self.inputs.get_mut(index).expect("a merged source is an input").arrive()?;
+        }
+        Ok(!self.at.is_empty())
     }
 }
 
-fn file_windows(
-    descriptors: &[Descriptor],
-    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-) -> Result<Vec<RangeInclusive<u32>>, StoreError> {
-    let mut windows = Vec::new();
-    reserve(
-        descriptors
-            .len()
-            .checked_mul(3 * size_of::<RangeInclusive<u32>>())
-            .ok_or(StoreError::SizeOverflow)?,
-    )?;
-    let Ok(()) = windows.try_reserve_exact(descriptors.len()) else {
-        return Err(StoreError::OutOfMemory);
-    };
-    windows.extend(descriptors.iter().map(|descriptor| descriptor.blocks.clone()));
-    windows.sort_unstable_by_key(|range| (*range.start(), *range.end()));
-    windows.dedup();
-    Ok(windows)
+/// The bytes a row holds while a batch or the reader keeps it.
+fn row_bytes(row: &file::Row) -> usize {
+    3 * size_of::<file::Row>() + row.capacity()
+}
+
+fn serves(descriptors: &[Descriptor], block: u32) -> bool {
+    descriptors.iter().any(|descriptor| descriptor.blocks.contains(&block))
+}
+
+impl Batch<'_> {
+    /// Adds `row`, or keeps it to open the next batch when it would pass the byte limit; `false`
+    /// once the batch is full.
+    fn append(
+        &mut self,
+        row: file::Row,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        let bytes = row_bytes(&row);
+        reserve(bytes)?;
+        let length = row.bytes();
+        if !self.rows.is_empty() && self.bytes.saturating_add(length) > self.limit.bytes {
+            *self.pending = Some(row);
+            return Ok(false);
+        }
+        self.handed += bytes;
+        self.bytes = self.bytes.checked_add(length).ok_or(StoreError::SizeOverflow)?;
+        self.rows.push(row);
+        Ok(self.rows.len() < self.limit.rows && self.bytes < self.limit.bytes)
+    }
 }
 
 fn forget(slots: &mut [Slot]) {
@@ -582,56 +526,9 @@ fn forget(slots: &mut [Slot]) {
     }
 }
 
-fn kept(row_key: &[u8], from: &Bound<&[u8]>) -> bool {
-    match *from {
-        Bound::Unbounded => true,
-        Bound::Included(key) => row_key >= key,
-        Bound::Excluded(key) => row_key > key,
-    }
-}
-
 fn reads_directly(descriptor: &Descriptor, domains: &[Domain], block: u32) -> bool {
     let domain = domains.get(descriptor.domain).expect("a descriptor names a domain");
     domain.point.is_none() && descriptor.blocks.contains(&block) && domain.window.contains(&block)
-}
-
-/// Grows the key memory a head holds, `head_bytes`, to four times a key of `bytes`, reserving the
-/// growth.
-fn key_memory(
-    bytes: usize,
-    head_bytes: &mut usize,
-    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    let bytes = bytes.checked_mul(4).ok_or(StoreError::SizeOverflow)?;
-    if bytes > *head_bytes {
-        reserve(bytes - *head_bytes)?;
-        *head_bytes = bytes;
-    }
-    Ok(())
-}
-
-fn serves(native: &Native, block: u32) -> bool {
-    let Native::File(file) = native else { return true };
-    file.windows.iter().any(|window| window.contains(&block))
-}
-
-fn append(
-    row: file::Row,
-    output: &mut Vec<file::Row>,
-    bytes: &mut usize,
-    pending: &mut Option<file::Row>,
-    limit: Limit,
-    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-) -> Result<bool, StoreError> {
-    reserve(3 * size_of::<file::Row>() + row.capacity())?;
-    let length = row.bytes();
-    if !output.is_empty() && bytes.saturating_add(length) > limit.bytes {
-        *pending = Some(row);
-        return Ok(false);
-    }
-    *bytes = bytes.checked_add(length).ok_or(StoreError::SizeOverflow)?;
-    output.push(row);
-    Ok(output.len() < limit.rows && *bytes < limit.bytes)
 }
 
 impl Versions {
@@ -659,32 +556,23 @@ impl Versions {
         Ok((Self { absent, slots, position: Position::Before }, bytes))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "version heads borrow the same admission, cancellation and logical domains as latest selection"
-    )]
+    /// The next version of the merged key the selection hands, none once the key ends or the read
+    /// is cancelled.
     fn next(
         &mut self,
-        key: &[u8],
-        inputs: &mut [Input],
+        merge: &mut Merge,
         domains: &[Domain],
-        entry: &Entry,
-        prefix: &[u8],
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+        handed: &mut usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<file::Row>, StoreError> {
         loop {
             if cancelled() {
                 return Ok(None);
             }
-            let scope = Scope { entry, prefix };
-            read_heads(inputs, key, &scope, reserve, cancelled)?;
-            let physical = inputs
-                .iter()
-                .filter_map(|input| input.row.as_ref())
-                .filter(|row| row.key() == key)
-                .map(|row| row.block)
-                .min();
+            let inputs = &mut merge.inputs;
+            let physical =
+                merge.at.iter().filter_map(|&index| inputs.get_mut(index)?.version()).min();
             let snapshot = domains
                 .iter()
                 .filter_map(|domain| domain.point)
@@ -697,40 +585,35 @@ impl Versions {
             let Some(block) = physical.into_iter().chain(snapshot).chain(absent).min() else {
                 return Ok(None);
             };
-            let output = self.take_block(
-                inputs,
-                &KeyAt { key, block },
-                domains,
-                &scope,
-                reserve,
-                cancelled,
-            )?;
+            let output = self.take_block(merge, block, domains, reserve, handed)?;
             if !self.position.before(block) {
                 continue;
             }
-            let output = self.present(key, domains, block, absent, output, reserve)?;
+            let at = KeyAt { key: &merge.key, block };
+            let output = self.present(&at, domains, absent, output, reserve, handed)?;
             if output.is_some() {
                 return Ok(output);
             }
         }
     }
 
+    /// Takes each merged source's version at `block`, in source order: the first a window reads
+    /// directly is the output, and every version a snapshot window holds is its seed candidate.
     fn take_block(
         &mut self,
-        inputs: &mut [Input],
-        at: &KeyAt<'_>,
+        merge: &mut Merge,
+        block: u32,
         domains: &[Domain],
-        scope: &Scope<'_>,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-        cancelled: &dyn Fn() -> bool,
+        handed: &mut usize,
     ) -> Result<Option<file::Row>, StoreError> {
-        let KeyAt { key, block } = *at;
-        let Scope { entry, prefix } = *scope;
         let mut output = None;
-        for input in inputs.iter_mut() {
-            let Some(row) = input.row.take_if(|row| row.key() == key && row.block == block) else {
+        for &index in &merge.at {
+            let input = merge.inputs.get_mut(index).expect("a merged source is an input");
+            if input.version() != Some(block) {
                 continue;
-            };
+            }
+            let row = input.take(reserve)?;
             let direct = self.position.before(block)
                 && output.is_none()
                 && input
@@ -746,7 +629,9 @@ impl Versions {
             });
             let has_snapshots = snapshots.clone().next().is_some();
             if has_snapshots && direct {
-                reserve(size_of::<file::Row>() + row.key().len() + row.payload().len())?;
+                let bytes = size_of::<file::Row>() + row.key().len() + row.payload().len();
+                reserve(bytes)?;
+                *handed += bytes;
                 output = Some(row.clone());
             }
             if has_snapshots {
@@ -754,24 +639,20 @@ impl Versions {
             } else if direct {
                 output = Some(row);
             }
-            if matches!(input.native, Native::File(_)) {
-                continue;
-            }
-            input.advance(entry, prefix, reserve, cancelled)?;
-            input.locate(entry, prefix, &Bound::Included(key), reserve, cancelled)?;
         }
         Ok(output)
     }
 
     fn present(
         &mut self,
-        key: &[u8],
+        at: &KeyAt<'_>,
         domains: &[Domain],
-        block: u32,
         absent: Option<u32>,
         mut output: Option<file::Row>,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+        handed: &mut usize,
     ) -> Result<Option<file::Row>, StoreError> {
+        let KeyAt { key, block } = *at;
         // reason: `slots` holds one slot for each of `domains`.
         for (slot, domain) in
             self.slots.iter_mut().zip(domains).filter(|(_, domain)| domain.point == Some(block))
@@ -781,9 +662,10 @@ impl Versions {
                 && file::storage(candidate.payload())?.is_some()
                 && output.is_none()
             {
-                reserve(
-                    size_of::<file::Row>() + candidate.key().len() + candidate.payload().len(),
-                )?;
+                let bytes =
+                    size_of::<file::Row>() + candidate.key().len() + candidate.payload().len();
+                reserve(bytes)?;
+                *handed += bytes;
                 let mut row = (*candidate).clone();
                 row.block = block;
                 output = Some(row);
@@ -794,6 +676,7 @@ impl Versions {
             && matches!(self.position, Position::Present(_))
         {
             reserve(size_of::<file::Row>() + key.len() + 1)?;
+            *handed += size_of::<file::Row>() + key.len() + 1;
             output = Some(file::raw::storage(key, block, None, key.len() + 1)?);
         }
         let present = match output.as_ref() {
@@ -805,72 +688,32 @@ impl Versions {
     }
 }
 
-/// What a walk of a key's versions reads.
-#[derive(Clone, Copy)]
-struct Scope<'scope> {
-    /// The entry read.
-    entry: &'scope Entry,
-    /// The prefix every key read starts with.
-    prefix: &'scope [u8],
-}
-
-fn read_heads(
-    inputs: &mut [Input],
-    key: &[u8],
-    scope: &Scope<'_>,
-    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<(), StoreError> {
-    let Scope { entry, prefix } = *scope;
-    for input in inputs.iter_mut().filter(|input| input.head.as_deref() == Some(key)) {
-        if !matches!(input.native, Native::File(_)) {
-            continue;
-        }
-        if let Some(row) = input.take_key(key, entry, reserve, cancelled)? {
-            input.row = Some(row);
-        } else {
-            input.locate(entry, prefix, &Bound::Excluded(key), reserve, cancelled)?;
-        }
-    }
-    Ok(())
-}
-
 fn consider<'descriptors>(
     row: file::Row,
-    descriptors: impl Iterator<Item = &'descriptors Descriptor> + Clone,
+    descriptors: impl Iterator<Item = &'descriptors Descriptor>,
     slots: &mut [Slot],
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    // reason: each slot a row replaces admits its capacity before the row is shared; no page or
-    // key map is kept.
-    let replaces = |slot: &Slot| slot.candidate.as_ref().is_none_or(|seed| seed.block <= row.block);
-    let mut selected = false;
-    for descriptor in
-        descriptors.clone().filter(|descriptor| descriptor.blocks.contains(&row.block))
-    {
+    let block = row.block;
+    let capacity = row
+        .capacity()
+        .checked_add(size_of::<file::Row>() + 4 * size_of::<usize>())
+        .ok_or(StoreError::SizeOverflow)?;
+    let (mut row, mut shared) = (Some(row), None);
+    for descriptor in descriptors.filter(|descriptor| descriptor.blocks.contains(&block)) {
         let slot = slots.get_mut(descriptor.domain).expect("a descriptor names a slot");
-        if !replaces(slot) {
+        if slot.candidate.as_ref().is_some_and(|seed| seed.block > block) {
             continue;
         }
-        let capacity = row
-            .capacity()
-            .checked_add(size_of::<file::Row>() + 4 * size_of::<usize>())
-            .ok_or(StoreError::SizeOverflow)?;
+        // reason: each slot a row replaces admits its capacity before the row is shared; no page
+        // or key map is kept.
         if capacity > slot.capacity {
             reserve(capacity - slot.capacity)?;
             slot.capacity = capacity;
         }
-        selected = true;
-    }
-    if selected {
-        let shared = Arc::new(row);
-        for descriptor in descriptors.filter(|descriptor| descriptor.blocks.contains(&shared.block))
-        {
-            let slot = slots.get_mut(descriptor.domain).expect("a descriptor names a slot");
-            if slot.candidate.as_ref().is_none_or(|seed| seed.block <= shared.block) {
-                slot.candidate = Some(Arc::clone(&shared));
-            }
-        }
+        let shared =
+            shared.get_or_insert_with(|| Arc::new(row.take().expect("the row is shared once")));
+        slot.candidate = Some(Arc::clone(shared));
     }
     Ok(())
 }
@@ -1047,239 +890,125 @@ fn add_snapshot(
     Ok(())
 }
 
-impl Input {
-    /// The bytes this source holds as it grows: its head key, its rows and its buffers.
-    fn bytes(&self) -> Result<usize, StoreError> {
-        let mut bytes = self.head_bytes;
-        let rows = match &self.native {
-            Native::Flat(flat) => {
-                bytes = bytes.checked_add(flat.capacity).ok_or(StoreError::SizeOverflow)?;
-                None
-            }
-            Native::Held(held) => {
-                let places = held.places.capacity().checked_mul(size_of::<Place>());
-                let held = places.and_then(|places| places.checked_add(held.capacity));
-                let held = held.ok_or(StoreError::SizeOverflow)?;
-                bytes = bytes.checked_add(held).ok_or(StoreError::SizeOverflow)?;
-                None
-            }
-            Native::File(file) => {
-                let buffers = file.capacity.checked_mul(2).and_then(|capacity| {
-                    capacity.checked_add(file.page_capacity.checked_mul(size_of::<file::Row>())?)
-                });
-                let buffers = buffers.ok_or(StoreError::SizeOverflow)?;
-                bytes = bytes.checked_add(buffers).ok_or(StoreError::SizeOverflow)?;
-                Some(file.page.as_slice().iter().chain(file.pending.iter()))
-            }
-        };
-        for row in rows.into_iter().flatten().chain(self.row.iter()) {
-            bytes = bytes.checked_add(row.capacity()).ok_or(StoreError::SizeOverflow)?;
-        }
-        Ok(bytes)
+impl Head for Input {
+    fn head(&self) -> Option<(&[u8], u32)> {
+        self.source.head()
     }
 
-    fn buffered(&mut self, from: &Bound<&[u8]>) {
-        let Native::File(file) = &mut self.native else { return };
-        loop {
-            if let Some(row) = self.row.as_ref() {
-                if kept(row.key(), from) {
-                    return;
-                }
-                self.row = None;
-            }
-            self.row = file.pending.take().or_else(|| file.page.next());
-            if self.row.is_none() {
-                return;
-            }
-        }
-    }
-
-    fn locate(
-        &mut self,
-        entry: &Entry,
-        prefix: &[u8],
-        from: &Bound<&[u8]>,
-        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), StoreError> {
-        if !matches!(self.native, Native::File(_)) {
-            if self.row.is_none() {
-                self.advance(entry, prefix, reserve, cancelled)?;
-            }
-        } else {
-            self.buffered(from);
-        }
-        let active = self.row.as_ref().filter(|row| serves(&self.native, row.block));
-        if let Some(row) = active {
-            key_memory(row.key().len(), &mut self.head_bytes, reserve)?;
-            self.head = Some(Vec::from(row.key()));
-            return Ok(());
-        }
-        let Native::File(file) = &mut self.native else {
-            self.head = None;
-            return Ok(());
-        };
-        self.head = file.rows.key_in(
-            &file.windows,
-            from,
-            &mut |bytes| key_memory(bytes, &mut self.head_bytes, reserve),
-            cancelled,
-        )?;
-        if matches!((entry, self.head.as_ref()),
-            (Entry::Main(wanted), Some(key)) if *wanted != Entry::of(key))
-        {
-            self.head = None;
-        }
-        Ok(())
-    }
-
-    fn take_key(
-        &mut self,
-        key: &[u8],
-        entry: &Entry,
-        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<file::Row>, StoreError> {
-        loop {
-            if cancelled() {
-                return Ok(None);
-            }
-            self.buffered(&Bound::Included(key));
-            if let Some(row) = self.row.as_ref() {
-                if row.key() > key {
-                    return Ok(None);
-                }
-                let active = serves(&self.native, row.block);
-                let taken = self.row.take().expect("the buffered row was just observed");
-                if active {
-                    return Ok(Some(taken));
-                }
-                continue;
-            }
-            let Native::File(file) = &mut self.native else { return Ok(None) };
-            let next = file.rows.key_in(
-                &file.windows,
-                &Bound::Included(key),
-                &mut |bytes| key_memory(bytes, &mut self.head_bytes, reserve),
-                cancelled,
-            )?;
-            let Some(next) = next else { return Ok(None) };
-            if next != key {
-                return Ok(None);
-            }
-            let Some(required) = file.rows.required_in(&file.windows, cancelled)? else {
-                return Ok(None);
-            };
-            if required > file.capacity {
-                reserve(
-                    (required - file.capacity).checked_mul(2).ok_or(StoreError::SizeOverflow)?,
-                )?;
-                file.capacity = required;
-            }
-            file.page = Vec::new().into_iter();
-            file.page_capacity = 0;
-            let Some(mut decoded) = file.rows.read(required)? else {
-                return Err(StoreError::MalformedPage);
-            };
-            if let Entry::Main(wanted) = entry {
-                decoded.retain(|row| *wanted == Entry::of(row.key()));
-            }
-            file.page_capacity = decoded.capacity();
-            file.page = decoded.into_iter();
-        }
-    }
-
-    fn advance(
-        &mut self,
-        entry: &Entry,
-        prefix: &[u8],
-        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<(), StoreError> {
-        match &mut self.native {
-            // reason: a file's rows are buffered by key, never advanced one by one.
-            Native::File(_) => {
-                unreachable!("file payloads follow a globally selected metadata key")
-            }
-            Native::Held(held) => {
-                self.row = held.next(entry, prefix, &self.descriptors, reserve, cancelled)?;
-                Ok(())
-            }
-            Native::Flat(flat) => {
-                flat.advance::<file::Row>(entry, prefix, point::Provenance::Reported, 0)?;
-                // reason: this cursor hands out every flat row it walks; only the point merge
-                // leaves a losing row's value unread.
-                if flat.head().is_some() {
-                    self.row = Some(flat.take(reserve)?);
-                }
-                Ok(())
-            }
-        }
+    fn fenced(&self) -> bool {
+        self.source.fenced()
     }
 }
 
-impl Held {
-    /// Takes the writes of the cursor's key from `newest` back to block `first` that a window
-    /// selects, and moves the cursor past the key.
-    fn read_key(
+impl Input {
+    /// Walks this source past its head key to the next key with a version its windows hold.
+    fn advance(
         &mut self,
-        newest: Place,
-        first: u32,
-        descriptors: &[Descriptor],
+        scope: &Scope<'_>,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        for place in self.branch.history(newest, first) {
-            if descriptors.iter().any(|descriptor| descriptor.blocks.contains(&place.number())) {
-                file::raw::room(&mut self.places, &mut *reserve)?;
-                self.places.push(place);
+        self.source.release();
+        self.places.clear();
+        match &mut self.source.source {
+            Source::Flat(flat) => {
+                flat.advance::<file::Row>(
+                    scope.entry,
+                    scope.prefix,
+                    point::Provenance::Reported,
+                    0,
+                )?;
             }
+            Source::Held(held) => {
+                let (descriptors, places) = (&self.descriptors, &mut self.places);
+                let first = descriptors.iter().map(|descriptor| *descriptor.blocks.start()).min();
+                let first = first.expect("a resolved source has a descriptor");
+                held.advance(scope, |branch, newest| {
+                    for place in branch.history(newest, first) {
+                        if serves(descriptors, place.number()) {
+                            file::raw::room(places, &mut *reserve)?;
+                            places.push(place);
+                        }
+                    }
+                    Ok(!places.is_empty())
+                })?;
+            }
+            Source::Keys(keys) => keys.advance(scope)?,
+            Source::Fenced(fenced) => {
+                let mut keys = fenced.open(reserve)?;
+                keys.advance(scope)?;
+                self.source.source = Source::Keys(keys);
+            }
+            // reason: history reads an unapplied range's segments as files.
+            Source::Indexed(_) => unreachable!("a history source is flat, held or a file"),
         }
-        self.cursor.advance();
         Ok(())
     }
 
-    /// The next write of the entry that a window selects, or none past the entry's last or once
-    /// the read is cancelled.
-    fn next(
-        &mut self,
-        entry: &Entry,
-        prefix: &[u8],
-        descriptors: &[Descriptor],
-        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<file::Row>, StoreError> {
-        let first = descriptors.iter().map(|descriptor| *descriptor.blocks.start()).min();
-        let first = first.expect("a resolved source has a descriptor");
-        loop {
-            if cancelled() {
-                return Ok(None);
+    /// Readies the head key's versions: a Keys run's arrays are resolved and its versions start
+    /// at the first its windows can hold.
+    fn arrive(&mut self) -> Result<(), StoreError> {
+        let Source::Keys(keys) = &mut self.source.source else { return Ok(()) };
+        let Some(walked) = keys.head.as_mut() else { return Ok(()) };
+        let count = keys.pages.walked_versions(walked)?;
+        self.versions = keys.pages.walked_from(walked, keys.window.lower)..count;
+        Ok(())
+    }
+
+    /// The block of the head key's next version this source hands that its windows hold.
+    fn version(&mut self) -> Option<u32> {
+        match &self.source.source {
+            Source::Flat(flat) => flat
+                .head()
+                .map(|(_, block)| block)
+                .filter(|&block| serves(&self.descriptors, block)),
+            Source::Held(_) => self.places.last().map(|place| place.number()),
+            Source::Keys(keys) => {
+                let walked = keys.head.as_ref()?;
+                while self.versions.start < self.versions.end {
+                    let block = keys.pages.walked_block(walked, self.versions.start);
+                    if block > keys.window.block {
+                        self.versions.start = self.versions.end;
+                    } else if serves(&self.descriptors, block) {
+                        return Some(block);
+                    } else {
+                        self.versions.start += 1;
+                    }
+                }
+                None
             }
-            if let Some(place) = self.places.pop() {
-                let changes = self.branch.changes(place);
-                let key = changes.storage_key(place.item());
-                let value = crate::generation::value(changes, place.item());
-                let payload = match &value {
-                    Some(StorageBytes { hashed: _, bytes }) => 5 + bytes.len(),
-                    None => 1,
-                };
-                let required = key
+            Source::Fenced(_) | Source::Indexed(_) => None,
+        }
+    }
+
+    /// The row of the version [`Input::version`] found, its value read now.
+    fn take(
+        &mut self,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<file::Row, StoreError> {
+        match &mut self.source.source {
+            Source::Flat(flat) => flat.take::<file::Row>(reserve),
+            Source::Held(held) => {
+                let place = self.places.pop().expect("a held version is a selected write");
+                let (key, _) = held.cursor.write().expect("a standing held source is at a write");
+                point::held_row(&held.branch, key, place, &mut held.capacity, reserve)
+            }
+            Source::Keys(keys) => {
+                let walked = keys.head.as_ref().expect("a Keys version is its head's");
+                let version = self.versions.start;
+                self.versions.start += 1;
+                let payload = keys.pages.walked_payload(walked, version)?;
+                let required = walked
+                    .key()
                     .len()
                     .checked_mul(3)
                     .and_then(|bytes| bytes.checked_add(payload))
                     .ok_or(StoreError::SizeOverflow)?;
-                if required > self.capacity {
-                    reserve(required - self.capacity)?;
-                    self.capacity = required;
-                }
-                return file::raw::storage(key, place.number(), value, required).map(Some);
+                point::grow(&mut keys.capacity, required, reserve)?;
+                keys.pages.walked_version(walked, version, required)
             }
-            let Some((key, newest)) = self.cursor.write() else { return Ok(None) };
-            if !key.starts_with(prefix)
-                || matches!(entry, Entry::Main(main) if *main != Entry::of(key))
-            {
-                return Ok(None);
+            Source::Fenced(_) | Source::Indexed(_) => {
+                unreachable!("a source hands a version only once open")
             }
-            self.read_key(newest, first, descriptors, reserve)?;
         }
     }
 }
