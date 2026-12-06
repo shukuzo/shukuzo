@@ -34,6 +34,16 @@ pub(crate) struct Missing {
     snapshot: bool,
 }
 
+const _: () = assert!(
+    size_of::<Missing>() <= size_of::<Entry>() + 16,
+    "a missing file is its entry, its blocks and two flags",
+);
+
+/// Whether `blocks` meet the blocks validation has not reached.
+fn unreached(unvalidated: Option<&RangeInclusive<u32>>, blocks: &RangeInclusive<u32>) -> bool {
+    unvalidated.is_some_and(|gap| gap.start() <= blocks.end() && blocks.start() <= gap.end())
+}
+
 /// Writes the next missing index file, returning whether closing should call again.
 pub(crate) fn next(store: &Arc<Store>, fill: &mut Fill) -> Result<bool, StoreError> {
     let unvalidated = store.core().published.load().published.unvalidated.clone();
@@ -91,9 +101,6 @@ fn discover(
     let waiting = unvalidated
         .map(|gap| (*gap.start()).max(*span.start())..=(*gap.end()).min(*span.end()))
         .filter(|waiting| !waiting.is_empty());
-    let unreached = |blocks: &RangeInclusive<u32>| {
-        unvalidated.is_some_and(|gap| gap.start() <= blocks.end() && blocks.start() <= gap.end())
-    };
     let (first, closed) = (history.max(*span.start()), (origin.changes() - 1).min(*span.end()));
     if closed < first {
         return Ok(Some(Pending { indices: Indices::new(), missing: VecDeque::new(), waiting }));
@@ -107,7 +114,11 @@ fn discover(
     let floor = published.published.first_kept;
     let mut wanted = Vec::new();
     for occurrence in Occurrence::ALL {
-        let from = if occurrence == Occurrence::Keys { first.max(history + 1) } else { first };
+        let from = if occurrence == Occurrence::Keys {
+            first.max(crate::import::keys_after(history))
+        } else {
+            first
+        };
         for (index, sources) in &indices {
             crate::close::wanted_ranges(
                 &mut wanted,
@@ -121,7 +132,7 @@ fn discover(
         }
     }
     let mut missing = VecDeque::new();
-    if first == 0 && !unreached(&(0..=0)) {
+    if first == 0 && !unreached(unvalidated, &(0..=0)) {
         genesis_snapshots(&indices, interpretation, catalogue, &mut missing)?;
     }
     let blocks_per_file = store.chain().blocks_per_file();
@@ -132,7 +143,7 @@ fn discover(
         while let Some(from) = next.filter(|from| request.blocks().contains(from)) {
             let through =
                 if from == 0 { 0 } else { gap_end(from, *request.blocks().end(), blocks_per_file) };
-            if through >= floor && !unreached(&(from..=through)) {
+            if through >= floor && !unreached(unvalidated, &(from..=through)) {
                 missing.push_back(Missing {
                     index: request.index().clone(),
                     occurrence,
@@ -217,7 +228,7 @@ fn write(store: &Arc<Store>, indices: &Indices, one: &Missing) -> Result<(), Sto
         )?
     };
     let _ = store.core().fault(crate::store::Site::Written);
-    let _published = super::publish(store, state, vec![record], &mut [staged])?;
+    let _ = super::publish(store, state, vec![record], &mut [staged])?;
     Ok(())
 }
 

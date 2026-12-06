@@ -1,10 +1,11 @@
 //! The node's JSON-RPC: the SDK's `spawn_tasks` (`substrate/client/service/src/builder.rs:467-659`)
 //! serving the module `gen_rpc_module` builds over the store, with `state_queryStorage` and
-//! `state_queryStorageAt` answered by `QueryStorage`, the point reads by `PointReads`,
-//! `archive_v1_storageDiff` by `StorageDiff` and `state_getMetadata` by `RuntimeCalls` under the
-//! same names. The pinned `spawn_tasks` generates and serves its module itself, taking only extra
-//! methods, and `RpcModule::merge` refuses a method the module holds, so the module is generated
-//! and its methods replaced here. Public jsonrpsee serving carries native session close into
+//! `state_queryStorageAt` answered by `QueryStorage`, `archive_v1_storageDiff` by `StorageDiff`
+//! and `state_getMetadata` by `RuntimeCalls` under the same names. The pinned `spawn_tasks`
+//! generates and serves its module itself, taking only extra methods, and `RpcModule::merge`
+//! refuses a method the module holds, so the module is generated and its methods replaced here.
+//! The point reads and key enumerations are the server's entries (`point`, `keys`), withdrawn
+//! from the module. Public jsonrpsee serving carries native session close into
 //! ordinary range workers under the SDK endpoint policy.
 
 pub(crate) mod answer;
@@ -25,14 +26,12 @@ use core::ops::ControlFlow;
 use futures::FutureExt as _;
 use jsonrpsee::core::server::{DisconnectError, MethodCallback};
 use jsonrpsee::core::{BoxError, RegisterMethodError};
-use jsonrpsee::types::{ErrorCode, ErrorObject, ErrorObjectOwned, Params, ParamsSequence};
+use jsonrpsee::types::{ErrorCode, ErrorObjectOwned, Params, ParamsSequence};
 use jsonrpsee::{Extensions, PendingSubscriptionSink, RpcModule, SubscriptionCloseResponse};
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, HeaderBackend as _};
 use sc_network::multiaddr::Protocol;
 use sc_rpc::utils::Subscription;
-use sc_rpc_api::DenyUnsafe;
-use sc_rpc_api::chain::{self, ChainApiServer};
-use sc_rpc_api::state::{Error, StateApiServer};
+use sc_rpc_api::{DenyUnsafe, chain, state::Error};
 use sc_rpc_spec_v2::archive;
 use sc_service::config::{Multiaddr, PrometheusConfig};
 use sc_service::{RpcHandlers, SpawnTaskHandle, SpawnTasksParams};
@@ -48,8 +47,6 @@ use sp_blockchain::{CachedHeaderMetadata, HeaderMetadata as _};
 use sp_core::H256;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
 use sp_core::traits::{CallContext, RuntimeCode, SpawnNamed, WrappedRuntimeCode};
-use sp_rpc::list::ListOrValue;
-use sp_rpc::number::NumberOrHex;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, IterArgs, OverlayedChanges, StateMachine};
 use sp_storage::ChildInfo;
@@ -474,13 +471,18 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     replace(&mut module, ethereum).map_err(application)?;
     module.merge(local).map_err(application)?;
     module.merge(babe).map_err(application)?;
-    discovery(&mut module, consensus.clone()).map_err(application)?;
     let spawner: sc_rpc::SubscriptionTaskExecutor = Arc::new(task_manager.spawn_handle());
-    let entries = point::entries(
+    let mut entries = point::entries(
         Arc::new(sc_rpc::chain::new_full(Arc::clone(&client), spawner)),
         Arc::clone(&client),
         Arc::clone(&backend),
     );
+    entries.extend(keys::Keys::new(Arc::clone(&client)).entries());
+    for (name, _) in &entries {
+        let _ = module.remove_method(name);
+    }
+    discovery(&mut module, entries.iter().map(|(name, _)| *name), consensus.clone())
+        .map_err(application)?;
     let (server, methods) = server::start(
         &Arc::downgrade(&backend),
         listeners.rpc,
@@ -499,7 +501,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     // reason: the in-memory module shares the served one's method table; only its unsafe
     // policy differs.
     let mut in_memory = module;
-    let _ = in_memory.extensions_mut().remove::<answer::Registrations>();
+    let _ = in_memory.extensions_mut().remove::<answer::Memoized>();
     let _ = in_memory.extensions_mut().insert(internal_filters);
     let _ = in_memory.extensions_mut().insert(DenyUnsafe::No);
     let handlers = RpcHandlers::new(Arc::new(in_memory), listen_addresses);
@@ -521,11 +523,13 @@ fn application<Cause: core::error::Error + Send + Sync + 'static>(
     sc_service::Error::Application(Box::new(cause))
 }
 
+/// `rpc_methods`, listing the module's methods and the server's `entries`.
 fn discovery(
     module: &mut RpcModule<()>,
+    entries: impl Iterator<Item = &'static str>,
     consensus: tokio::sync::watch::Receiver<Arc<crate::service::ConsensusMode>>,
 ) -> Result<(), RegisterMethodError> {
-    let mut names: Vec<_> = module.method_names().collect();
+    let mut names: Vec<_> = module.method_names().chain(entries).collect();
     names.push("rpc_methods");
     names.sort_unstable();
     let _ = module.register_method("rpc_methods", move |_, _, _| {
@@ -539,9 +543,7 @@ fn discovery(
 }
 
 /// The SDK's `module` with `state_queryStorage` and `state_queryStorageAt` answered by
-/// `QueryStorage` over `client`, `chain_getHeader`, `chain_getBlockHash` and `state_getStorage`
-/// by `PointReads`, `state_getMetadata` and `state_call` by `RuntimeCalls`, the key-enumeration
-/// methods of `state` and `childstate` by `Keys`.
+/// `QueryStorage` over `client`, `state_getMetadata` and `state_call` by `RuntimeCalls`.
 /// The SDK's `archive_v1` methods stay mounted, their `archive_v1_storageDiff` answered by
 /// `StorageDiff`, whose subscriptions `executor` runs. Each operation reads the history the
 /// store holds. Each replaced method takes its SDK aliases with it (`replace`).
@@ -556,18 +558,11 @@ fn replaced(
     executor: SpawnTaskHandle,
     memo: Arc<memo::Memo>,
 ) -> Result<RpcModule<()>, sc_service::Error> {
-    let spawner: sc_rpc::SubscriptionTaskExecutor = Arc::new(executor.clone());
     let bodies = BlockReads { client: Arc::clone(client), store: Arc::clone(store) };
     let calls = RuntimeCalls { client: Arc::clone(client), memo, store: Arc::clone(store) };
     let replacements = [
         query_storage_module(QueryStorage { client: Arc::clone(client), store: Arc::clone(store) })
             .map_err(application)?,
-        point_read_module(PointReads {
-            chain: Arc::new(sc_rpc::chain::new_full(Arc::clone(client), Arc::clone(&spawner))),
-            state: sc_rpc::state::new_full(Arc::clone(client), spawner).0,
-        })
-        .map_err(application)?,
-        keys::Keys::new(Arc::clone(client)).into_rpc(),
         kept_block_module(bodies.clone()).map_err(application)?,
         answer::memo(state_metadata_module(calls.clone()).map_err(application)?, &["state_call"]),
         answer::memo(
@@ -606,31 +601,32 @@ pub(crate) fn replace(
     mut replacement: RpcModule<()>,
 ) -> Result<(), RegisterMethodError> {
     let names: Vec<_> = replacement.method_names().collect();
+    let mut memoized = match replacement.extensions_mut().remove::<answer::Memoized>() {
+        Some(memoized) => memoized,
+        None => answer::Memoized::default(),
+    };
     for name in names {
         let Some(replaced) = module.method(name).map(handler) else { continue };
-        if let Some(registrations) = module.extensions_mut().get_mut::<answer::Registrations>() {
-            registrations.0.retain(|registered| handler(&registered.sdk) != replaced);
-        }
         let aliases: Vec<_> = module
             .method_names()
             .filter(|alias| module.method(alias).map(handler) == Some(replaced))
             .collect();
         for alias in aliases {
             let _ = module.remove_method(alias);
-            if replacement.method(alias).is_none() {
-                replacement.register_alias(alias, name)?;
+            if let Some(kept) = module.extensions_mut().get_mut::<answer::Memoized>() {
+                let _ = kept.0.remove(alias);
+            }
+            if replacement.method(alias).is_some() {
+                continue;
+            }
+            replacement.register_alias(alias, name)?;
+            if memoized.0.contains(name) {
+                let _ = memoized.0.insert(alias);
             }
         }
     }
-    let registrations = replacement.extensions_mut().remove::<answer::Registrations>();
     module.merge(replacement)?;
-    if let Some(registrations) = registrations {
-        module
-            .extensions_mut()
-            .get_or_insert_default::<answer::Registrations>()
-            .0
-            .extend(registrations.0);
-    }
+    module.extensions_mut().get_or_insert_default::<answer::Memoized>().0.extend(memoized.0);
     Ok(())
 }
 
@@ -658,88 +654,9 @@ fn parameters<'params, Named: Deserialize<'params>>(
     positional(&mut params.sequence())
 }
 
-/// The SDK's chain and state methods over the client.
-struct PointReads {
-    chain: Arc<sc_rpc::chain::Chain<Block, Client>>,
-    state: sc_rpc::state::State<Block, Client>,
-}
-
 #[derive(Deserialize)]
 struct HashParams {
     hash: Option<H256>,
-}
-
-#[derive(Deserialize)]
-struct BlockHashParams {
-    hash: Option<ListOrValue<NumberOrHex>>,
-}
-
-#[derive(Deserialize)]
-struct StorageParams {
-    key: StorageKey,
-    hash: Option<H256>,
-}
-
-/// `ChainApi::header`, `ChainApi::block_hash` and `StateApi::storage`
-/// (`substrate/client/rpc-api/src/chain/mod.rs:29-44`, `state/mod.rs:70-72`), answered by the
-/// SDK's own implementations, but registered without `blocking`: a point read answers on the
-/// worker that receives the call, where the SDK's registration moves it to a `spawn_blocking`
-/// thread and back. A list of numbers, one lookup per element and bounded only by the request
-/// size, runs on the blocking pool as the SDK's registration runs it.
-fn point_read_module(context: PointReads) -> Result<RpcModule<()>, RegisterMethodError> {
-    let mut module = RpcModule::new(context);
-    let _ = module.register_method("chain_getHeader", |params, reads, _| {
-        let hash = parameters(&params, |sequence| {
-            Ok(HashParams { hash: sequence.optional_next().map_err(Box::new)? })
-        })?
-        .hash;
-        ChainApiServer::header(&*reads.chain, hash).map_err(RpcError::Chain)
-    })?;
-    let _ = module.register_async_method("chain_getBlockHash", async |params, reads, ext| {
-        let hash = parameters(&params, |sequence| {
-            Ok(BlockHashParams { hash: sequence.optional_next().map_err(Box::new)? })
-        })?
-        .hash;
-        reads.block_hash(&ext, hash).await
-    })?;
-    let _ = module.register_method("state_getStorage", |params, reads, _| {
-        let named = parameters(&params, |sequence| {
-            Ok(StorageParams {
-                key: sequence.next().map_err(Box::new)?,
-                hash: sequence.optional_next().map_err(Box::new)?,
-            })
-        })?;
-        StateApiServer::storage(&reads.state, named.key, named.hash).map_err(state_error)
-    })?;
-    module.register_alias("chain_getHead", "chain_getBlockHash")?;
-    module.register_alias("state_getStorageAt", "state_getStorage")?;
-    Ok(module.remove_context())
-}
-
-impl PointReads {
-    async fn block_hash(
-        &self,
-        ext: &Extensions,
-        hash: Option<ListOrValue<NumberOrHex>>,
-    ) -> Result<ListOrValue<Option<H256>>, RpcError> {
-        let Some(ListOrValue::List(list)) = hash else {
-            return ChainApiServer::block_hash(&*self.chain, hash).map_err(RpcError::Chain);
-        };
-        let chain = Arc::clone(&self.chain);
-        // reason: the blocking work holds the call's permits to its end, as the SDK's blocking
-        // registration moves the call's extensions into its closure, whoever drops the call.
-        let permits = ext.get::<concurrency::Permits>().cloned();
-        // reason: the SDK's blocking registration answers a failed join with an internal error.
-        let joined = tokio::task::spawn_blocking(move || {
-            let _permits_guard = permits;
-            ChainApiServer::block_hash(&*chain, Some(ListOrValue::List(list)))
-        })
-        .await;
-        let Ok(answer) = joined else {
-            return Err(RpcError::Refuse(Box::new(ErrorObject::from(ErrorCode::InternalError))));
-        };
-        answer.map_err(RpcError::Chain)
-    }
 }
 
 /// A block as `sp_runtime::generic::SignedBlock` serializes it, its extrinsics written as hex of
@@ -1173,14 +1090,6 @@ fn state_metadata_module(context: RuntimeCalls) -> Result<RpcModule<()>, Registe
         .hash;
         calls.metadata(hash.as_ref())
     })?;
-    let _ = module.register_method("state_getRuntimeVersion", |params, calls, _| {
-        let hash = parameters(&params, |sequence| {
-            Ok(HashParams { hash: sequence.optional_next().map_err(Box::new)? })
-        })?
-        .hash;
-        point::code(&calls.client, hash.as_ref())
-            .map(|selection| selection.code().version().clone())
-    })?;
     let _ = module.register_async_method("state_call", async |params, calls, ext| {
         let named = parameters(&params, |sequence| {
             Ok(CallParams {
@@ -1201,7 +1110,6 @@ fn state_metadata_module(context: RuntimeCalls) -> Result<RpcModule<()>, Registe
             .await
             .map_err(RpcError::Call)
     })?;
-    module.register_alias("chain_getRuntimeVersion", "state_getRuntimeVersion")?;
     Ok(module.remove_context())
 }
 

@@ -4,7 +4,7 @@ use jsonrpsee::Extensions;
 use jsonrpsee::core::server::MethodCallback;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, TryAcquireError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
 pub const TARGET: Duration = Duration::from_secs(1);
@@ -59,11 +59,22 @@ impl Connection {
         Arc::new((Some(call), work))
     }
 
+    /// The pool weight a batch's point read holds while it answers in place. It is taken at
+    /// once where the pool has room: a waiting acquisition spends the task's cooperative budget,
+    /// once per element of the batch.
+    pub(crate) async fn weight(&self) -> SemaphorePermit<'_> {
+        match self.pool.try_acquire() {
+            Ok(work) => work,
+            Err(_) => permit(&self.pool).await,
+        }
+    }
+
     /// The permits a call of `callback` holds while it runs. Unsubscriptions and the memo's
     /// methods are admitted without permits: an unsubscription cancels existing work, so
     /// queueing it behind that work would prevent release, and the memo producer acquires its own.
     /// Every waiting callback holds a connection slot. A `Sync` callback answered immediately
-    /// holds pool weight only (`admit_now`); a point entry uses neither (`Calls::point`).
+    /// holds pool weight only (`admit_now`), as a batch's point read does (`weight`); a single
+    /// point read answered in place uses neither (`Calls::point`).
     pub(crate) async fn admit(
         &self,
         callback: &MethodCallback,
@@ -96,12 +107,6 @@ impl Connection {
             Ok(work) => Immediate::Weight(work),
             Err(_) => Immediate::Deferred,
         }
-    }
-
-    /// The pool weight a batch's point entry holds while it answers in place; refused where
-    /// admission waits.
-    pub(crate) fn batched(&self) -> Result<SemaphorePermit<'_>, TryAcquireError> {
-        self.pool.try_acquire()
     }
 }
 
@@ -426,15 +431,19 @@ mod tests {
         assert_eq!(pool.available_permits(), 4);
     }
 
-    /// A method the memo answers is admitted without permits under its name and its alias, by
-    /// the handler they share, while the pool and the connection's calls are all held.
+    /// A method the memo answers is admitted without permits under its name and the alias it
+    /// takes over from the table it replaces, while the pool and the connection's calls are all
+    /// held.
     #[tokio::test]
     async fn memo_methods_take_no_permits_under_any_name() {
-        let mut module = crate::rpc::answer::memo(module(), &["work"]);
-        let registrations =
-            module.extensions_mut().remove::<crate::rpc::answer::Registrations>().unwrap();
+        let mut module = module();
+        let mut replacement = RpcModule::new(());
+        let _ = replacement.register_async_method("work", async |_, _, _| "memo").unwrap();
+        crate::rpc::replace(&mut module, crate::rpc::answer::memo(replacement, &["work"])).unwrap();
+        let memoized = module.extensions_mut().remove::<crate::rpc::answer::Memoized>().unwrap().0;
+        let admission =
+            |name| if memoized.contains(name) { Admission::Memo } else { Admission::Pool };
         let methods = Methods::from(module);
-        let registrations = registrations.by_name(&methods);
         let (work, again, read) = (
             methods.method("work").unwrap(),
             methods.method("again").unwrap(),
@@ -457,7 +466,7 @@ mod tests {
         assert!(
             shukuzo_test_utils::wait::completed(
                 "the RPC call is admitted",
-                connection.admit(work, registrations.get("work").unwrap().admission)
+                connection.admit(work, admission("work"))
             )
             .await
             .is_none()
@@ -465,16 +474,13 @@ mod tests {
         assert!(
             shukuzo_test_utils::wait::completed(
                 "the RPC call is admitted",
-                connection.admit(again, registrations.get("again").unwrap().admission)
+                connection.admit(again, admission("again"))
             )
             .await
             .is_none()
         );
-        assert!(matches!(
-            connection.admit_now(again, registrations.get("again").unwrap().admission),
-            Immediate::Exempt
-        ));
-        assert!(matches!(connection.admit_now(read, Admission::Pool), Immediate::Deferred));
+        assert!(matches!(connection.admit_now(again, admission("again")), Immediate::Exempt));
+        assert!(matches!(connection.admit_now(read, admission("read")), Immediate::Deferred));
         drop((held, calls));
     }
 

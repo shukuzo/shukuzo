@@ -7,12 +7,13 @@
 //! (`substrate/client/api/src/backend.rs:369`, `:391-394`), so its handlers answer the keys read
 //! before the failure as the complete list.
 
-use crate::rpc::answer::{Blocking, Writer};
+use crate::rpc::answer::{Producer, Writer};
+use crate::rpc::server::{Entries, Entry};
 use crate::rpc::{RpcError, state_error};
 use crate::service::Client;
+use jsonrpsee::Extensions;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::types::{ErrorObjectOwned, Params};
-use jsonrpsee::{Extensions, RpcModule};
 use sc_client_api::HeaderBackend as _;
 use sc_rpc_api::state::Error;
 use serde::Deserialize;
@@ -229,33 +230,24 @@ impl Keys {
         Self { client }
     }
 
-    pub(crate) fn into_rpc(self) -> RpcModule<()> {
+    /// The key methods, each alias under its own name.
+    pub(crate) fn entries(self) -> Entries {
         let keys = Arc::new(self);
-        let mut module = RpcModule::new(());
-        for (name, alias, method) in [
-            ("state_getKeys", None, Method::Keys),
-            ("state_getPairs", None, Method::Pairs),
-            ("state_getKeysPaged", Some("state_getKeysPagedAt"), Method::KeysPaged),
-            ("childstate_getKeys", None, Method::ChildKeys),
-            ("childstate_getKeysPaged", Some("childstate_getKeysPagedAt"), Method::ChildKeysPaged),
+        let mut entries = Vec::new();
+        for (names, method) in [
+            (&["state_getKeys"][..], Method::Keys),
+            (&["state_getPairs"], Method::Pairs),
+            (&["state_getKeysPaged", "state_getKeysPagedAt"], Method::KeysPaged),
+            (&["childstate_getKeys"], Method::ChildKeys),
+            (&["childstate_getKeysPaged", "childstate_getKeysPagedAt"], Method::ChildKeysPaged),
         ] {
             let keys = Arc::clone(&keys);
-            let mut registered = RpcModule::try_from(Blocking {
-                name,
-                producer: Arc::new(move |params, extensions, writer| {
-                    keys.write(method, params, extensions, writer)
-                }),
-            })
-            .expect("the key method names are distinct");
-            if let Some(alias) = alias {
-                registered
-                    .register_alias(alias, name)
-                    .expect("the key method aliases are distinct");
-            }
-            crate::rpc::replace(&mut module, registered)
-                .expect("the key method names are distinct");
+            let producer: Arc<Producer> = Arc::new(move |params, extensions, writer| {
+                keys.write(method, params, extensions, writer)
+            });
+            entries.extend(names.iter().map(|name| (*name, Entry::Native(Arc::clone(&producer)))));
         }
-        module
+        entries
     }
 
     fn state(&self, hash: Option<&H256>) -> Result<BlockTrie<FlatStorage>, RpcError> {

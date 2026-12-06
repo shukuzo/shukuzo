@@ -13,7 +13,7 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::import::{History, Index, Occurrence};
+use shukuzo_store::import::{History, Index, Occurrence, keys_after};
 use shukuzo_store::{Store, StoreError, file};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -77,13 +77,14 @@ impl Prepared {
         let mut prefixes = Vec::new();
         charge.reserve(&mut prefixes, 2 * seeks.len()).map_err(memory)?;
         prefixes.extend(seeks.iter().flat_map(Seek::queries).map(|(_, prefix)| prefix));
+        let keys_from = history.first().map(keys_after);
         let index = statement
             .tables
             .store
             .prepare_lookup(history, entry, occurrence, blocks, &prefixes, &query, &|| {
                 statement.control.authority().check().is_ok()
             })
-            .map_err(external("lookup"))?;
+            .map_err(|error| refused(error, occurrence, keys_from))?;
         Ok(Self { index, occurrence, seeks, charge })
     }
 
@@ -237,6 +238,21 @@ fn keep(
     }
     seeks.push(Seek { blocks, prefixes });
     Ok(())
+}
+
+/// The store's refusal of a lookup; Keys below the first block whose parent state the store types
+/// name the block a lookup can start at.
+fn refused(error: StoreError, occurrence: Occurrence, keys_from: Option<u32>) -> DataFusionError {
+    match (&error, keys_from) {
+        (StoreError::MissingParentState { block }, Some(start))
+            if occurrence == Occurrence::Keys && *block < start =>
+        {
+            DataFusionError::Plan(format!(
+                "keys at block {block} have no typed parent state; lookup can start at block {start}"
+            ))
+        }
+        _ => external("lookup")(error),
+    }
 }
 
 fn unindexed(statement: &Statement, entry: &Entry, block: u32) -> Result<DataFusionError> {

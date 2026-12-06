@@ -333,7 +333,7 @@ impl Connection {
             connection,
             answers: Arc::clone(&self.shared.answers),
             answer_slots: Arc::clone(&self.shared.answer_slots),
-            registrations: Arc::clone(&self.shared.registrations),
+            memoized: Arc::clone(&self.shared.memoized),
             id,
             max_response: self.endpoint.max_response,
             batch: self.endpoint.batch,

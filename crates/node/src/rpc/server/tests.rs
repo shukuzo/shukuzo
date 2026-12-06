@@ -4,7 +4,7 @@ mod wire;
 
 use super::websocket::{INACTIVE, MISSED};
 use super::*;
-use crate::rpc::answer::tests::{native_module, sdk_module};
+use crate::rpc::answer::tests::{native_entries, sdk_module};
 use crate::rpc::server::connection::{Connection, Open, Output};
 use crate::sockets::KEEPALIVE;
 use bytes::Bytes;
@@ -211,14 +211,14 @@ async fn native_http_and_websocket_answers_match_sdk_bytes() {
         usize::MAX,
     )
     .into_result();
-    for module in [sdk_module(), native_module(false)] {
+    for (module, entries) in [(sdk_module(), Vec::new()), (RpcModule::new(()), native_entries())] {
         let (server, methods) = start(
             &Weak::new(),
             bind(&config, &runtime).unwrap(),
             None,
             &runtime,
             module,
-            Vec::new(),
+            entries,
             None,
             Arc::new(Semaphore::new(4)),
             2,
@@ -761,7 +761,7 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
             )
             .unwrap();
         let (_published, consensus) = watch::channel(Arc::new(crate::service::ConsensusMode::Aura));
-        crate::rpc::discovery(&mut module, consensus).unwrap();
+        crate::rpc::discovery(&mut module, core::iter::empty(), consensus).unwrap();
         module
     };
     // reason: the default endpoints refuse an occupied port as every listener does.
@@ -1220,8 +1220,9 @@ async fn blocking_permit_survives_http_disconnect() {
 }
 
 /// With every permit held by executions, point reads from other connections are all
-/// answered and none is refused, while a call that needs a permit waits until an execution
-/// ends; once every call ends, the pool holds every permit again.
+/// answered and none is refused, while a call that needs a permit, a batch's point read
+/// included, waits until an execution ends; every point read runs the one entry, and once every
+/// call ends, the pool holds every permit again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executions_holding_every_permit_delay_no_point_read() {
     const PARALLELISM: usize = 2;
@@ -1261,17 +1262,13 @@ async fn executions_holding_every_permit_delay_no_point_read() {
             "ran"
         })
         .unwrap();
-    let counted = Arc::clone(&ran);
-    let _ = module
-        .register_method("point", move |_, _, _| {
-            let _ = counted.fetch_add(1, Ordering::Relaxed);
-            "point"
-        })
-        .unwrap();
-    let point: Entry = Box::new(|_, out: &mut Vec<u8>| {
+    let points = Arc::new(AtomicUsize::new(0));
+    let read = Arc::clone(&points);
+    let point = Entry::Point(Arc::new(move |_, out: &mut Vec<u8>| {
+        let _ = read.fetch_add(1, Ordering::Relaxed);
         out.extend_from_slice(br#""point""#);
         Ok(())
-    });
+    }));
     let pool = Arc::new(Semaphore::new(PARALLELISM));
     let registry = Registry::new();
     let (server, _methods) = start(
@@ -1313,6 +1310,7 @@ async fn executions_holding_every_permit_delay_no_point_read() {
         answered += 1;
     }
     assert_eq!(answered, CHEAP);
+    assert_eq!(points.load(Ordering::Relaxed), CHEAP);
     let mut batch = Box::pin(ask(br#"[{"jsonrpc":"2.0","id":3,"method":"point"}]"#));
     let mut waiting = Box::pin(ask(br#"{"jsonrpc":"2.0","id":4,"method":"other"}"#));
     tokio::time::timeout(
@@ -1338,6 +1336,7 @@ async fn executions_holding_every_permit_delay_no_point_read() {
     .await
     .unwrap();
     assert_eq!(ran.load(Ordering::Relaxed), 0, "work waits for serving capacity");
+    assert_eq!(points.load(Ordering::Relaxed), CHEAP, "a batch's point read waits for capacity");
     for _ in 0..PARALLELISM {
         release.send(()).unwrap();
     }
@@ -1349,7 +1348,8 @@ async fn executions_holding_every_permit_delay_no_point_read() {
     assert_eq!(batch[0]["result"], "point", "{batch}");
     let answer: Value = serde_json::from_slice(answer.body()).unwrap();
     assert_eq!(answer["result"], "ran", "{answer}");
-    assert_eq!(ran.load(Ordering::Relaxed), 2);
+    assert_eq!(ran.load(Ordering::Relaxed), 1);
+    assert_eq!(points.load(Ordering::Relaxed), CHEAP + 1);
     let every = wait::completed(
         "every execution returns its RPC permit",
         Arc::clone(&pool).acquire_many_owned(PARALLELISM as u32),
@@ -1842,7 +1842,7 @@ async fn websocket_sessions_close_after_the_sdk_inactivity() {
         input: input().unwrap(),
         answers: answers().unwrap(),
         answer_slots: Arc::new(Semaphore::new(8)),
-        registrations: Arc::new(crate::rpc::answer::RegisteredMethods::default()),
+        memoized: Arc::default(),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
         connections: AtomicUsize::new(0),
@@ -1959,7 +1959,7 @@ async fn websocket_session_future_stays_small() {
         input: input().unwrap(),
         answers: answers().unwrap(),
         answer_slots: Arc::new(Semaphore::new(8)),
-        registrations: Arc::new(crate::rpc::answer::RegisteredMethods::default()),
+        memoized: Arc::default(),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
         connections: AtomicUsize::new(0),

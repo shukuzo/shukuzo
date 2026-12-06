@@ -35,7 +35,9 @@ pub(crate) mod history;
 pub(crate) mod index;
 pub use crate::import::history::point::Rows;
 pub use crate::import::history::point::latest::{LatestRows, LatestSource};
-pub use crate::import::history::{History, LookupMetadata, LookupRuns, LookupSource, Requested};
+pub use crate::import::history::{
+    History, LookupMetadata, LookupRuns, LookupSource, Requested, keys_after,
+};
 pub use crate::import::index::LookupEncoding;
 pub use crate::import::index::identity::Occurrence;
 pub use crate::import::index::prepare::{Candidates, Files, Index};

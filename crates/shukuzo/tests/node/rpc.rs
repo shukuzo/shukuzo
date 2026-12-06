@@ -245,12 +245,17 @@ impl Node {
 
     /// The node's answer to calling `method` with `params`.
     async fn call(&self, method: &str, params: Value) -> Value {
+        serde_json::from_slice(&self.served(method, params).await).unwrap()
+    }
+
+    /// The bytes of the node's served answer to calling `method` with `params`.
+    async fn served(&self, method: &str, params: Value) -> Vec<u8> {
         self.wait(&format!("the HTTP answer to {method}"), async {
             let mut stream = self.send(method, params).await;
             let mut response = Vec::new();
             let _ = stream.read_to_end(&mut response).await.unwrap();
             let end = response.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap();
-            serde_json::from_slice(&response[end + 4..]).unwrap()
+            response.split_off(end + 4)
         })
         .await
     }
@@ -1259,40 +1264,6 @@ async fn query_storage_at_matches_the_sdk() {
     node.shutdown().await;
 }
 
-/// The SDK's point reads `chain_getHeader` and `state_getStorage` with their aliases answer on the
-/// worker that receives the call: the module registers them as synchronous methods, which jsonrpsee
-/// runs in place, where the SDK registers them as blocking methods it runs through
-/// `spawn_blocking`. `chain_getBlockHash` and its alias are asynchronous methods, which answer a
-/// number or no parameter in place, on the first poll, and move a list to the blocking pool. The
-/// served module is built by the same function.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn point_reads_answer_on_the_calling_worker() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let node = start(directory.path(), genesis(), &["--sync=full"], None);
-    let module = node.rpc.handle();
-    for name in ["chain_getHeader", "state_getStorage", "state_getStorageAt"] {
-        assert!(
-            matches!(module.method(name), Some(jsonrpsee::core::server::MethodCallback::Sync(_))),
-            "{name} is not answered in place"
-        );
-    }
-    for name in ["chain_getBlockHash", "chain_getHead"] {
-        assert!(
-            matches!(module.method(name), Some(jsonrpsee::core::server::MethodCallback::Async(_))),
-            "{name} is not an asynchronous method"
-        );
-        for params in [json!([]), json!([0])] {
-            let call = json!({"jsonrpc": "2.0", "id": 1, "method": name, "params": params});
-            assert!(
-                module.raw_json_request(&call.to_string(), 1).now_or_never().is_some(),
-                "{name} {params} is not answered in place"
-            );
-        }
-    }
-    drop(module);
-    node.shutdown().await;
-}
-
 /// `storage_diff(a, b)` is the difference of the SDK client's states at blocks `a` and `b` over the
 /// same store, main and child tries: added, modified and deleted keys, an equal write, a child
 /// trie emptied and recreated, a second child trie created, each block's transition, wider pairs
@@ -1421,8 +1392,8 @@ async fn storage_diff_is_the_sdk_states_difference() {
     node.shutdown().await;
 }
 
-/// The point reads answer every call byte for byte as the SDK's own module answers it over the same
-/// store: `chain_getHeader` and `state_getStorage` at the best block above the finalized one, where
+/// The served point reads answer every call byte for byte as the SDK's own module answers it over
+/// the same store: `chain_getHeader` and `state_getStorage` at the best block above the finalized one, where
 /// the hash is omitted or `null`, at the finalized head, its parent, a block whose state is pruned
 /// and genesis, and with named parameters; `chain_getBlockHash` of a number, a hex number, a list,
 /// an empty list, a list with an element above `u32`, a number above the best and one above `u32`; an unknown block, a malformed hash and key, a
@@ -1493,13 +1464,12 @@ async fn point_reads_answer_as_the_sdk() {
     for (method, params) in calls {
         let request =
             json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
-        let (answer, _) =
-            node.wait("the node JSON-RPC response", node.rpc.rpc_query(&request)).await.unwrap();
+        let answer = node.served(method, params.clone()).await;
         let (expected, _) = node
             .wait("the SDK JSON-RPC response", sdk.raw_json_request(&request, 1))
             .await
             .unwrap();
-        assert_eq!(answer, expected, "{method} {params}");
+        assert_eq!(answer, expected.as_bytes(), "{method} {params}");
     }
     drop(sdk);
     node.shutdown().await;
@@ -2898,7 +2868,6 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
     use shukuzo_core::merkle::Entry;
     const BLOCKS_PER_FILE: u32 = 32;
     use shukuzo_store::file::{self, Kind};
-    use sp_runtime::OpaqueExtrinsic;
 
     let directory = shukuzo_test_utils::directory::scratch();
     let flags = ["--sync=full", "--state-pruning=archive-canonical"];
@@ -2918,7 +2887,7 @@ async fn gap_bodies_close_without_state_peers_and_serve_rpc() {
             })
             .collect::<BTreeMap<_, _>>()
     };
-    let body = vec![OpaqueExtrinsic::from_bytes(&vec![7_u8; 64].encode()).unwrap()];
+    let body = vec![sp_runtime::OpaqueExtrinsic::from_bytes(&vec![7_u8; 64].encode()).unwrap()];
     let root =
         BlakeTwo256::ordered_trie_root(body.iter().map(Encode::encode).collect(), StateVersion::V0);
     let mut headers = vec![generated::genesis()];

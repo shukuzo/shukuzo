@@ -199,6 +199,24 @@ fn endpoint(rpc: &sc_service::config::RpcConfiguration) -> RpcEndpoint {
     }
 }
 
+/// The methods the node serves below its method table, each alias under its own name.
+const WITHDRAWN: [&str; 14] = [
+    "chain_getHeader",
+    "chain_getBlockHash",
+    "chain_getHead",
+    "state_getStorage",
+    "state_getStorageAt",
+    "state_getRuntimeVersion",
+    "chain_getRuntimeVersion",
+    "state_getKeys",
+    "state_getPairs",
+    "state_getKeysPaged",
+    "state_getKeysPagedAt",
+    "childstate_getKeys",
+    "childstate_getKeysPaged",
+    "childstate_getKeysPagedAt",
+];
+
 /// The SDK's own server on `endpoint` over `node`'s method handlers.
 async fn sdk(node: &Node, endpoint: RpcEndpoint) -> sc_rpc_server::Server {
     let mut rpc_api = (*node.rpc.handle()).clone();
@@ -210,6 +228,17 @@ async fn sdk(node: &Node, endpoint: RpcEndpoint) -> sc_rpc_server::Server {
     ) {
         assert!(rpc_api.remove_method("babe_epochAuthorship").is_some());
     }
+    // reason: the node answers its point reads and key enumerations below its method table; the
+    // SDK server answers them by the SDK's own handlers over the same client.
+    let mut withdrawn = node.sdk(&[], sc_rpc_api::DenyUnsafe::No);
+    let names: Vec<_> = withdrawn.method_names().collect();
+    for name in names {
+        if !WITHDRAWN.contains(&name) {
+            let _ = withdrawn.remove_method(name);
+        }
+    }
+    assert_eq!(withdrawn.method_names().count(), WITHDRAWN.len());
+    rpc_api.merge(withdrawn).unwrap();
     sc_rpc_server::start_server(sc_rpc_server::Config {
         endpoints: vec![endpoint],
         metrics: None,

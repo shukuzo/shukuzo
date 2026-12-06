@@ -1114,11 +1114,11 @@ impl History {
         let start = *blocks.start();
         if occurrence == Occurrence::Keys
             && start != 0
-            && self.first.is_none_or(|first| start <= first)
+            && self.first.map(keys_after).is_none_or(|from| start < from)
         {
             return Err(StoreError::MissingParentState { block: start });
         }
-        let _typed = crate::code::history::metadata(
+        let _ = crate::code::history::metadata(
             store,
             self.lookup_publication(start),
             blocks.clone(),
@@ -1837,6 +1837,14 @@ fn first_held(
         }
     }
     earliest
+}
+
+/// The first block above genesis whose Keys a store with first history point `history` types.
+///
+/// The state before the first history point is the bootstrap state, kept raw: the code that
+/// wrote it is not held, so the first typed parent state is the first history point's own.
+pub const fn keys_after(history: u32) -> u32 {
+    history.saturating_add(1)
 }
 
 #[cfg(test)]

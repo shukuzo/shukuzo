@@ -992,7 +992,6 @@ impl Header {
 
 #[cfg(test)]
 mod tests {
-    use crate::rpc::answer::Registrations;
     use crate::rpc::server::call::{Reply, Shape, Subscriptions};
     use crate::rpc::server::connection::{Chunk, Output};
     use crate::rpc::server::metrics::Transport;
@@ -1054,7 +1053,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut calls = crate::rpc::server::call::tests::calls(module, 4 << 20);
+        let mut calls = crate::rpc::server::call::tests::calls(module, Vec::new(), 4 << 20);
         calls.transport = Transport::Ws;
         calls.subscriptions = Some(Subscriptions::new(
             BoundedSubscriptions::new(1),
@@ -1169,7 +1168,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut calls = crate::rpc::server::call::tests::calls(module, 4096);
+        let mut calls = crate::rpc::server::call::tests::calls(module, Vec::new(), 4096);
         calls.subscriptions = Some(Subscriptions::new(
             BoundedSubscriptions::new(32),
             Arc::new(sc_rpc_server::RandomStringIdProvider::new(16)),
@@ -1257,12 +1256,14 @@ mod tests {
 
     #[tokio::test]
     async fn native_websocket_output_keeps_its_charge() {
-        let mut module = crate::rpc::answer::tests::native_module(false);
-        let registered = module.extensions_mut().remove::<Registrations>().unwrap();
-        let callback = registered.0[0].method.callback.as_ref().unwrap();
+        let entries = crate::rpc::answer::tests::native_entries();
+        let crate::rpc::server::Entry::Native(producer) = &entries[0].1 else {
+            panic!("a native entry")
+        };
         let response = crate::rpc::answer::tests::response(4096, &Id::Number(1));
         let budget = Arc::clone(response.budget());
-        let answer = callback(
+        let answer = crate::rpc::answer::native(
+            producer,
             Id::Number(1),
             Params::new(Some(r#"[{"Ok":null}]"#)),
             response,

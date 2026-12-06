@@ -1,17 +1,19 @@
 //! The point entries: `chain_getHeader`, `chain_getBlockHash`/`chain_getHead`,
-//! `state_getStorage`/`state_getStorageAt` and `state_getRuntimeVersion`/`chain_getRuntimeVersion`
-//! answered below jsonrpsee's method wrapper. Each parses its positional params with the `Params` calls the
-//! SDK's generated code makes (`jsonrpsee-proc-macros` 0.24.11 `render_server.rs:374-395`), reads
-//! through the SDK's own chain implementation or, for storage, the store's value read, and writes
-//! its JSON result in place, as the SDK's serde prints it.
+//! `state_getStorage`/`state_getStorageAt` and `state_getRuntimeVersion`/`chain_getRuntimeVersion`,
+//! the one implementation of each, answered below jsonrpsee's method wrapper. Each parses its
+//! params as the SDK's generated code does (`jsonrpsee-proc-macros` 0.24.11
+//! `render_server.rs:374-395`), positional or named, reads through the SDK's own chain
+//! implementation or, for storage, the store's value read, and writes its JSON result in place, as
+//! the SDK's serde prints it.
 
-use crate::rpc::server::{Entries, Entry};
-use crate::rpc::{RpcError, client_error, state_error};
+use crate::rpc::server::{Entries, Entry, Point};
+use crate::rpc::{HashParams, RpcError, client_error, parameters, state_error};
 use crate::service::Client;
 use jsonrpsee::types::Params;
 use parity_scale_codec::{Encode as _, Output};
 use sc_rpc_api::chain::ChainApiServer;
 use sc_rpc_api::state::Error;
+use serde::Deserialize;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::Store;
 use shukuzo_store::code::Selection;
@@ -30,21 +32,23 @@ pub(crate) fn entries(
     client: Arc<Client>,
     store: Arc<Store>,
 ) -> Entries {
+    let block_hash = block_hash(Arc::clone(&chain));
+    let storage = storage(Arc::clone(&client), store);
+    let runtime_version = runtime_version(client);
     vec![
-        ("chain_getHeader", header(Arc::clone(&chain))),
-        ("chain_getBlockHash", block_hash(Arc::clone(&chain))),
-        ("chain_getHead", block_hash(chain)),
-        ("state_getStorage", storage(Arc::clone(&client), Arc::clone(&store))),
-        ("state_getStorageAt", storage(Arc::clone(&client), store)),
-        ("state_getRuntimeVersion", runtime_version(Arc::clone(&client))),
-        ("chain_getRuntimeVersion", runtime_version(client)),
+        ("chain_getHeader", Entry::Point(header(chain))),
+        ("chain_getBlockHash", Entry::Point(Arc::clone(&block_hash))),
+        ("chain_getHead", Entry::Point(block_hash)),
+        ("state_getStorage", Entry::Point(Arc::clone(&storage))),
+        ("state_getStorageAt", Entry::Point(storage)),
+        ("state_getRuntimeVersion", Entry::Point(Arc::clone(&runtime_version))),
+        ("chain_getRuntimeVersion", Entry::Point(runtime_version)),
     ]
 }
 
-fn runtime_version(client: Arc<Client>) -> Entry {
-    Box::new(move |params: Params<'_>, out: &mut Vec<u8>| -> Result<(), RpcError> {
-        let hash: Option<H256> = params.sequence().optional_next().map_err(Box::new)?;
-        let selection = code(&client, hash.as_ref())?;
+fn runtime_version(client: Arc<Client>) -> Point {
+    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>| -> Result<(), RpcError> {
+        let selection = code(&client, hash(&params)?.as_ref())?;
         serde_json::to_writer(&mut *out, selection.code().version()).map_err(|error| {
             client_error(sp_blockchain::Error::Backend(shukuzo_core::error::report(&error)))
         })?;
@@ -73,10 +77,9 @@ pub(crate) fn code(client: &Client, hash: Option<&H256>) -> Result<Selection, Rp
 }
 
 /// `chain_getHeader` over `chain`.
-fn header(chain: Arc<sc_rpc::chain::Chain<Block, Client>>) -> Entry {
-    Box::new(move |params: Params<'_>, out: &mut Vec<u8>| -> Result<(), RpcError> {
-        let hash: Option<H256> = params.sequence().optional_next().map_err(Box::new)?;
-        match ChainApiServer::header(&*chain, hash)? {
+fn header(chain: Arc<sc_rpc::chain::Chain<Block, Client>>) -> Point {
+    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>| -> Result<(), RpcError> {
+        match ChainApiServer::header(&*chain, hash(&params)?)? {
             Some(found) => header_json(out, &found),
             None => out.extend_from_slice(b"null"),
         }
@@ -84,11 +87,34 @@ fn header(chain: Arc<sc_rpc::chain::Chain<Block, Client>>) -> Entry {
     })
 }
 
-/// `chain_getBlockHash` over `chain`.
-fn block_hash(chain: Arc<sc_rpc::chain::Chain<Block, Client>>) -> Entry {
-    Box::new(move |params: Params<'_>, out: &mut Vec<u8>| -> Result<(), RpcError> {
-        let number: Option<ListOrValue<NumberOrHex>> =
-            params.sequence().optional_next().map_err(Box::new)?;
+/// The optional block hash a call names, as its only param.
+fn hash(params: &Params<'_>) -> Result<Option<H256>, RpcError> {
+    let named = parameters(params, |sequence| {
+        Ok(HashParams { hash: sequence.optional_next().map_err(Box::new)? })
+    })?;
+    Ok(named.hash)
+}
+
+#[derive(Deserialize)]
+struct BlockHashParams {
+    hash: Option<ListOrValue<NumberOrHex>>,
+}
+
+#[derive(Deserialize)]
+struct StorageParams {
+    key: StorageKey,
+    hash: Option<H256>,
+}
+
+/// `chain_getBlockHash` over `chain`. A list of numbers is one lookup per element, bounded only
+/// by the request size, so the server runs such a call on the blocking pool
+/// (`server::call::listed`), as the SDK's blocking registration runs every call.
+fn block_hash(chain: Arc<sc_rpc::chain::Chain<Block, Client>>) -> Point {
+    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>| -> Result<(), RpcError> {
+        let number = parameters(&params, |sequence| {
+            Ok(BlockHashParams { hash: sequence.optional_next().map_err(Box::new)? })
+        })?
+        .hash;
         match ChainApiServer::block_hash(&*chain, number)? {
             ListOrValue::Value(hash) => block(out, hash.as_ref()),
             ListOrValue::List(hashes) => block_list(out, hashes),
@@ -111,11 +137,14 @@ fn block_list(out: &mut Vec<u8>, hashes: Vec<Option<H256>>) {
 
 /// `state_getStorage` as sc-rpc's `FullState::storage` answers it (`state_full.rs:246-254`):
 /// the value at the block named, or at `client`'s best, read from `store`.
-fn storage(client: Arc<Client>, store: Arc<Store>) -> Entry {
-    Box::new(move |params: Params<'_>, out: &mut Vec<u8>| -> Result<(), RpcError> {
-        let mut sequence = params.sequence();
-        let key: StorageKey = sequence.next().map_err(Box::new)?;
-        let hash: Option<H256> = sequence.optional_next().map_err(Box::new)?;
+fn storage(client: Arc<Client>, store: Arc<Store>) -> Point {
+    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>| -> Result<(), RpcError> {
+        let StorageParams { key, hash } = parameters(&params, |sequence| {
+            Ok(StorageParams {
+                key: sequence.next().map_err(Box::new)?,
+                hash: sequence.optional_next().map_err(Box::new)?,
+            })
+        })?;
         let hash = match hash {
             Some(hash) => hash,
             None => client.info().best_hash,

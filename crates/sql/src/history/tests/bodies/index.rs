@@ -416,6 +416,36 @@ async fn needs_its_sources() {
     );
 }
 
+/// A key lookup at the first history point, whose parent is the raw bootstrap state, is refused
+/// with the block a lookup can start at, from which it answers.
+#[tokio::test]
+async fn keys_before_the_first_typed_parent_name_their_start() {
+    let (_directory, store, _document) = store();
+    let first = store.first_history_point().unwrap();
+    let start = shukuzo_store::import::keys_after(first);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let query = |from| {
+        format!(
+            "SELECT count(*) FROM index('sp_core::crypto::AccountId32', \
+             X'0303030303030303030303030303030303030303030303030303030303030303', {from}, 4095)"
+        )
+    };
+    let error = session
+        .prepare(&query(first), ParamValues::List(Vec::new()), false)
+        .await
+        .map(|(plan, _)| plan)
+        .unwrap_err();
+    let report = shukuzo_core::error::report(&error);
+    assert!(
+        report.contains(&format!(
+            "keys at block {first} have no typed parent state; lookup can start at block {start}"
+        )),
+        "{report}"
+    );
+    let rows = tests::rows(&mut session, &query(start)).await;
+    assert!(rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0) > 0);
+}
+
 #[tokio::test]
 async fn accepts_a_proven_empty_source_without_its_snapshot() {
     let (directory, original, document) = store();

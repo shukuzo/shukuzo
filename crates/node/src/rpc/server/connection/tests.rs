@@ -47,7 +47,7 @@ fn shared() -> Arc<Shared> {
         input: crate::rpc::server::input().unwrap(),
         answers: crate::rpc::server::answers().unwrap(),
         answer_slots: Arc::new(Semaphore::new(8)),
-        registrations: Arc::new(crate::rpc::answer::RegisteredMethods::default()),
+        memoized: Arc::default(),
         ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
         connections: AtomicUsize::new(0),
@@ -252,19 +252,16 @@ async fn http_keep_alive_answers_a_second_request_after_sixty_seconds() {
 
 #[tokio::test]
 async fn http_admission_drains_earlier_output() {
-    use crate::rpc::answer::{Blocking, Registrations, SMALL_BYTES};
+    use crate::rpc::answer::SMALL_BYTES;
     const MAXIMUM: usize = 64 << 10;
     let root = Arc::new(Budget::new(9 * MAXIMUM + 8 * SMALL_BYTES).unwrap());
     let held = root.charge(7 * MAXIMUM).unwrap();
     let payload = "x".repeat(20 << 10);
     let expected = json!({"jsonrpc":"2.0", "id":1, "result":payload});
-    let mut module = RpcModule::try_from(Blocking {
-        name: "page",
-        producer: Arc::new(move |_, _, writer| writer.value(&payload)),
-    })
-    .unwrap();
+    let page =
+        crate::rpc::server::Entry::Native(Arc::new(move |_, _, writer| writer.value(&payload)));
+    let mut module = RpcModule::new(());
     let _ = module.register_method("system_name", |_, _, _| "sdk").unwrap();
-    let registrations = module.extensions_mut().remove::<Registrations>().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
@@ -273,7 +270,7 @@ async fn http_admission_drains_earlier_output() {
     let shared = Arc::get_mut(&mut connection.shared).unwrap();
     shared.answers = Arc::clone(&root);
     connection.methods = Arc::new(Methods::from(module));
-    shared.registrations = Arc::new(registrations.by_name(&connection.methods));
+    shared.entries = Arc::new(vec![("page", page)]);
     let mut pipeline = Vec::new();
     for (id, method) in [(1, "page"), (2, "system_name"), (3, "page")] {
         let body = json!({"jsonrpc":"2.0", "id":id, "method":method}).to_string();

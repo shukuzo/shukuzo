@@ -1,16 +1,16 @@
 use crate::rpc::RpcError;
-use crate::rpc::concurrency::{Admission, Connection, Permits, TARGET, owned_permit};
+use crate::rpc::concurrency::{Connection, Permits, TARGET, owned_permit};
 use core::hash::BuildHasherDefault;
 use core::task::{Context, Poll, Waker};
 use futures::future::BoxFuture;
-use jsonrpsee::core::server::{self, MethodCallback, MethodResponse, Methods};
+use jsonrpsee::core::server::{self, MethodResponse};
 use jsonrpsee::types::{ErrorObjectOwned, Id, Params, ResponsePayload};
 use jsonrpsee::{Extensions, RpcModule};
 use parking_lot::Mutex;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::StoreError;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::hash::DefaultHasher;
 use std::io::{self, Write as _};
 use std::sync::Arc;
@@ -39,101 +39,40 @@ impl NativeId {
     }
 }
 
-type Producer = dyn Fn(Params<'_>, &Extensions, &mut Writer<&[Extensions]>) -> Result<(), RpcError>
-    + Send
-    + Sync;
-type Callback = dyn Fn(
-        Id<'static>,
-        Params<'static>,
-        Response,
-        Extensions,
-    ) -> BoxFuture<'static, Result<Answer, RpcError>>
+/// A native method: it parses its params and writes its JSON result through the answer's writer.
+pub(crate) type Producer = dyn Fn(Params<'_>, &Extensions, &mut Writer<&[Extensions]>) -> Result<(), RpcError>
     + Send
     + Sync;
 
-pub(crate) struct Blocking {
-    pub name: &'static str,
-    pub producer: Arc<Producer>,
-}
-
-#[derive(Clone)]
-pub(crate) struct Registration {
-    pub sdk: MethodCallback,
-    pub method: RegisteredMethod,
-}
-
-#[derive(Clone)]
-pub(crate) struct RegisteredMethod {
-    pub callback: Option<Arc<Callback>>,
-    pub admission: Admission,
-}
-
-/// Metadata for SDK method names that need native dispatch or memo admission.
-pub(crate) type RegisteredMethods =
-    HashMap<&'static str, RegisteredMethod, BuildHasherDefault<DefaultHasher>>;
-
+/// The names of a module whose calls read through the runtime-call memo, which admits its
+/// producers itself, so the calls take no serving permits.
 #[derive(Clone, Default)]
-pub(crate) struct Registrations(pub Vec<Registration>);
+pub(crate) struct Memoized(pub HashSet<&'static str, BuildHasherDefault<DefaultHasher>>);
 
-impl Registrations {
-    pub(crate) fn by_name(&self, methods: &Methods) -> RegisteredMethods {
-        let mut registered =
-            RegisteredMethods::with_capacity_and_hasher(self.0.len(), BuildHasherDefault::new());
-        for name in methods.method_names() {
-            let callback = methods.method(name).expect("the table lists its own methods");
-            let handler = crate::rpc::handler(callback);
-            if let Some(entry) =
-                self.0.iter().find(|entry| crate::rpc::handler(&entry.sdk) == handler)
-            {
-                let _ = registered.insert(name, entry.method.clone());
-            }
-        }
-        registered
-    }
-}
-
-pub(crate) fn memo(mut module: RpcModule<()>, names: &[&str]) -> RpcModule<()> {
+/// Marks `names`, methods of `module`, as answered through the memo.
+pub(crate) fn memo(mut module: RpcModule<()>, names: &[&'static str]) -> RpcModule<()> {
     for name in names {
-        let sdk = module
-            .method(name)
-            .expect("every memo name is a declared method of the module")
-            .clone();
-        let registrations = module.extensions_mut().get_or_insert_default::<Registrations>();
-        let handler = crate::rpc::handler(&sdk);
-        match registrations.0.iter_mut().find(|entry| crate::rpc::handler(&entry.sdk) == handler) {
-            Some(entry) => entry.method.admission = Admission::Memo,
-            None => registrations.0.push(Registration {
-                sdk,
-                method: RegisteredMethod { callback: None, admission: Admission::Memo },
-            }),
-        }
+        let _ = module.method(name).expect("every memo name is a declared method of the module");
     }
+    module.extensions_mut().get_or_insert_default::<Memoized>().0.extend(names);
     module
 }
 
-impl TryFrom<Blocking> for RpcModule<()> {
-    type Error = jsonrpsee::core::RegisterMethodError;
-
-    fn try_from(blocking: Blocking) -> Result<Self, Self::Error> {
-        let producer = blocking.producer;
-        let callback: Arc<Callback> = Arc::new(move |id, params, response, extensions| {
-            let producer = Arc::clone(&producer);
-            let id = NativeId { value: id, _input: extensions.get::<Arc<Charge>>().cloned() };
-            // reason: the future is built in its allocation, not copied into it.
-            Box::into_pin(Box::write(
-                Box::new_uninit(),
-                run_native(producer, id, params, response, extensions),
-            ))
-        });
-        let sdk = adapter(Arc::clone(&callback));
-        let mut module = Self::new(());
-        let _ = module.verify_and_insert(blocking.name, sdk.clone())?;
-        let _ = module.extensions_mut().insert(Registrations(vec![Registration {
-            sdk,
-            method: RegisteredMethod { callback: Some(callback), admission: Admission::Pool },
-        }]));
-        Ok(module)
-    }
+/// `producer`'s answer to one call: admitted to the answer budget, then written on the blocking
+/// pool while the call's permits are held.
+pub(crate) fn native(
+    producer: &Arc<Producer>,
+    id: Id<'static>,
+    params: Params<'static>,
+    response: Response,
+    extensions: Extensions,
+) -> BoxFuture<'static, Result<Answer, RpcError>> {
+    let id = NativeId { value: id, _input: extensions.get::<Arc<Charge>>().cloned() };
+    // reason: the future is built in its allocation, not copied into it.
+    Box::into_pin(Box::write(
+        Box::new_uninit(),
+        run_native(Arc::clone(producer), id, params, response, extensions),
+    ))
 }
 
 async fn run_native(
@@ -194,39 +133,6 @@ async fn run_native(
     failure(&failed_response, &failed_id.0.value, error, &[])
 }
 
-fn adapter(native: Arc<Callback>) -> MethodCallback {
-    MethodCallback::Async(Arc::new(move |id, params, _, maximum, extensions| {
-        let native = Arc::clone(&native);
-        let call = Box::write(Box::new_uninit(), async move {
-            let response = match extensions.get::<Response>() {
-                Some(response) => Ok(response.clone()),
-                None => Request::new(
-                    maximum,
-                    length(&id).expect("a request id always serializes to JSON"),
-                    Connection::new(Arc::new(tokio::sync::Semaphore::new(1)), 1),
-                )
-                .response(&id),
-            };
-            let response = match response {
-                Ok(response) => response,
-                Err(error) => {
-                    return MethodResponse::error(id, ErrorObjectOwned::from(error))
-                        .with_extensions(extensions);
-                }
-            };
-            let answer =
-                native(id.clone().into_owned(), params.into_owned(), response, extensions.clone())
-                    .await;
-            match answer {
-                Ok(answer) => answer.sdk(id, maximum).with_extensions(extensions),
-                Err(error) => MethodResponse::error(id, ErrorObjectOwned::from(error))
-                    .with_extensions(extensions),
-            }
-        });
-        Box::into_pin(call)
-    }))
-}
-
 pub(crate) struct Answer {
     bytes: bytes::Bytes,
     error: Option<i32>,
@@ -244,35 +150,6 @@ impl Answer {
 
     pub(crate) fn is_success(&self) -> bool {
         self.error.is_none()
-    }
-
-    fn sdk(&self, id: Id<'_>, maximum: usize) -> MethodResponse {
-        #[derive(serde::Deserialize)]
-        struct Success<'answer> {
-            #[serde(borrow)]
-            result: &'answer serde_json::value::RawValue,
-        }
-        #[derive(serde::Deserialize)]
-        struct Failure {
-            error: ErrorObjectOwned,
-        }
-        match self.error {
-            None => {
-                let encoded: Success<'_> = serde_json::from_slice(&self.bytes)
-                    .expect("a success answer holds a rendered result object");
-                MethodResponse::response(
-                    id,
-                    server::ResponsePayload::success(encoded.result),
-                    maximum,
-                )
-            }
-            Some(_) => {
-                let encoded: Failure = serde_json::from_slice(&self.bytes)
-                    .expect("an error answer holds a rendered error object");
-                let payload = server::ResponsePayload::<()>::error(encoded.error);
-                MethodResponse::response(id, payload, maximum)
-            }
-        }
     }
 }
 
@@ -635,11 +512,6 @@ impl Request {
         })
     }
 
-    // reason: in-process SDK adapters do not admit remote input or acquire serving resources.
-    fn new(maximum: usize, body: usize, connection: Connection) -> Self {
-        Self::with_credit(maximum, body, connection, Charge::default(), None, Rendering::Sdk)
-    }
-
     fn with_credit(
         maximum: usize,
         body: usize,
@@ -743,22 +615,27 @@ impl Request {
     pub(crate) fn returned(&self, answer: MethodResponse) -> Result<Answer, RpcError> {
         let error = answer.as_error_code();
         let (text, notify) = answer.into_parts();
-        let Ok(charge) = self.budget.returned(text.capacity() + Writer::metadata()) else {
-            drop(text);
+        self.kept(text.into_bytes(), error, notify)
+    }
+
+    /// A finished answer, `bytes`, charged to the request's budget.
+    pub(crate) fn kept(
+        &self,
+        bytes: Vec<u8>,
+        error: Option<i32>,
+        notify: Option<server::MethodResponseNotifyTx>,
+    ) -> Result<Answer, RpcError> {
+        let Ok(charge) = self.budget.returned(bytes.capacity() + Writer::metadata()) else {
+            drop(bytes);
             if let Some(notify) = notify {
                 notify.notify(false);
             }
             return Err(RpcError::Busy);
         };
-        let maximum = self.maximum.max(text.len());
+        let maximum = self.maximum.max(bytes.len());
         Ok(Answer {
-            bytes: Writer {
-                bytes: text.into_bytes(),
-                charge: Arc::new(Mutex::new(charge)),
-                maximum,
-                work: [],
-            }
-            .into_bytes(),
+            bytes: Writer { bytes, charge: Arc::new(Mutex::new(charge)), maximum, work: [] }
+                .into_bytes(),
             error,
             notify,
         })
@@ -1122,6 +999,12 @@ pub(crate) mod tests {
         }
     }
 
+    impl Request {
+        fn new(maximum: usize, body: usize, connection: Connection) -> Self {
+            Self::with_credit(maximum, body, connection, Charge::default(), None, Rendering::Sdk)
+        }
+    }
+
     impl Response {
         pub(crate) fn new(
             maximum: usize,
@@ -1154,14 +1037,14 @@ pub(crate) mod tests {
         Ok(argument.map_err(Box::new)?)
     }
 
-    pub(crate) fn native_module(memo: bool) -> RpcModule<()> {
-        let mut module = RpcModule::try_from(Blocking {
-            name: "native",
-            producer: Arc::new(|params, _, writer| writer.value(&argument(params)?)),
-        })
-        .unwrap();
-        module.register_alias("alias", "native").unwrap();
-        if memo { super::memo(module, &["native"]) } else { module }
+    /// A native method writing its one argument, under `native` and its alias `alias`.
+    pub(crate) fn native_entries() -> crate::rpc::server::Entries {
+        let producer: Arc<Producer> =
+            Arc::new(|params, _, writer| writer.value(&argument(params)?));
+        vec![
+            ("native", crate::rpc::server::Entry::Native(Arc::clone(&producer))),
+            ("alias", crate::rpc::server::Entry::Native(producer)),
+        ]
     }
 
     pub(crate) fn sdk_module() -> RpcModule<()> {
@@ -1202,9 +1085,6 @@ pub(crate) mod tests {
                     assert_eq!(actual.bytes.as_ref(), expected.as_result().as_bytes());
                     assert_eq!(actual.is_success(), expected.is_success());
                     assert_eq!(actual.error, expected.as_error_code());
-                    let adapted = actual.sdk(id.clone(), maximum);
-                    assert_eq!(adapted.as_result(), expected.as_result());
-                    assert_eq!(adapted.is_success(), expected.is_success());
                 }
                 for error in [
                     ErrorObjectOwned::owned(4003, "read\"\nfailed", None::<()>),
@@ -1224,9 +1104,6 @@ pub(crate) mod tests {
                     assert_eq!(actual.bytes.as_ref(), expected.as_result().as_bytes());
                     assert_eq!(actual.is_success(), expected.is_success());
                     assert_eq!(actual.error, expected.as_error_code());
-                    let adapted = actual.sdk(id.clone(), maximum);
-                    assert_eq!(adapted.as_result(), expected.as_result());
-                    assert_eq!(adapted.is_success(), expected.is_success());
                 }
             }
         }
@@ -1576,9 +1453,10 @@ pub(crate) mod tests {
     fn native_id_fallback_allocates_no_string_copy() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let mut module = native_module(false);
-            let registrations = module.extensions_mut().remove::<Registrations>().unwrap();
-            let callback = registrations.0[0].method.callback.as_ref().unwrap();
+            let entries = native_entries();
+            let crate::rpc::server::Entry::Native(producer) = &entries[0].1 else {
+                panic!("a native entry")
+            };
             for size in [0, 64 << 10, 256 << 10] {
                 let id = Id::Str("x".repeat(size).into());
                 let view = response(1 << 20, &id);
@@ -1587,7 +1465,8 @@ pub(crate) mod tests {
                     server::ResponsePayload::success("kept"),
                     1 << 20,
                 );
-                let mut future = callback(
+                let mut future = native(
+                    producer,
                     id,
                     Params::new(Some(r#"[{"Ok":"kept"}]"#)).into_owned(),
                     view,
@@ -1628,7 +1507,7 @@ pub(crate) mod tests {
         );
         for name in ["system_name", "alias", "state_call"] {
             let request = Request::new(4096, 0, response(4096, &Id::Null).connection);
-            let MethodCallback::Sync(callback) = module.method(name).unwrap() else {
+            let server::MethodCallback::Sync(callback) = module.method(name).unwrap() else {
                 panic!("the SDK callback is synchronous")
             };
             let expected = callback(Id::Null, Params::new(None), 4096, Extensions::new());

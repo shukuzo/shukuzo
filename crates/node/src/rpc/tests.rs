@@ -1637,7 +1637,11 @@ async fn runtime_version_answers_without_compiling() {
         Arc::clone(&store),
     );
     let entry = |method: &str, params: &str| {
-        let (_, entry) = entries.iter().find(|(name, _)| *name == method).unwrap();
+        let Some((_, crate::rpc::server::Entry::Point(entry))) =
+            entries.iter().find(|(name, _)| *name == method)
+        else {
+            panic!("{method} is a point entry")
+        };
         let mut out = Vec::new();
         entry(Params::new(Some(params)), &mut out).map(|()| String::from_utf8(out).unwrap())
     };
@@ -1766,7 +1770,11 @@ async fn runtime_version_answers_the_declared_version() {
         Arc::clone(&client),
         Arc::clone(&store),
     );
-    let (_, entry) = entries.iter().find(|(name, _)| *name == "state_getRuntimeVersion").unwrap();
+    let Some((_, crate::rpc::server::Entry::Point(entry))) =
+        entries.iter().find(|(name, _)| *name == "state_getRuntimeVersion")
+    else {
+        panic!("the runtime version is a point entry")
+    };
     let mut out = Vec::new();
     entry(Params::new(Some(&format!("[\"{:?}\"]", header.hash()))), &mut out).unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), serde_json::to_string(&declared).unwrap());
@@ -2089,7 +2097,7 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
         None,
         &runtime,
         served,
-        Vec::new(),
+        crate::rpc::keys::Keys::new(Arc::clone(&client)).entries(),
         None,
         Arc::clone(&pool),
         POOL as usize,
@@ -2178,38 +2186,30 @@ async fn queued_paged_read(cancelled: bool) {
     let starts = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&starts);
     let keys = crate::rpc::keys::Keys::new(client);
-    let module = RpcModule::try_from(crate::rpc::answer::Blocking {
-        name: "state_getKeysPaged",
-        producer: Arc::new(move |params, extensions, writer| {
+    let producer: Arc<crate::rpc::answer::Producer> =
+        Arc::new(move |params, extensions, writer| {
             let _ = counted.fetch_add(1, Ordering::Relaxed);
             keys.write(crate::rpc::keys::Method::KeysPaged, params, extensions, writer)
-        }),
-    })
-    .unwrap();
-    let callback = module.method("state_getKeysPaged").unwrap();
+        });
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
     let first = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
     let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
     let held = first.acquire().await;
     let read = async || {
-        let permits =
-            connection.admit(callback, crate::rpc::concurrency::Admission::Pool).await.unwrap();
+        let permits = connection.acquire().await;
+        let response = crate::rpc::answer::tests::response(1 << 20, &Id::Number(1));
         let mut extensions = jsonrpsee::Extensions::new();
         let _ = extensions.insert(permits);
-        let MethodCallback::Async(callback) = callback else {
-            panic!("a blocking method has an async callback")
-        };
-        Ok::<_, ErrorObjectOwned>(
-            callback(
-                Id::Number(1),
-                Params::new(Some(&params)).into_owned(),
-                ConnectionId(0),
-                1 << 20,
-                extensions,
-            )
-            .await
-            .into_result(),
+        let _ = extensions.insert(response.clone());
+        let answer = crate::rpc::answer::native(
+            &producer,
+            Id::Number(1),
+            Params::new(Some(&params)).into_owned(),
+            response,
+            extensions,
         )
+        .await?;
+        Ok::<_, ErrorObjectOwned>(String::from_utf8(answer.into_bytes().to_vec()).unwrap())
     };
     let mut waiting = Box::pin(read());
     assert!(futures::poll!(waiting.as_mut()).is_pending());
@@ -2263,7 +2263,7 @@ async fn key_methods_answer_as_the_sdk() {
     >(Arc::clone(&client), Arc::new(sp_core::testing::TaskExecutor::new()));
     let mut sdk = state.into_rpc().remove_context();
     sdk.merge(child.into_rpc().remove_context()).unwrap();
-    let mut ours = crate::rpc::keys::Keys::new(Arc::clone(&client)).into_rpc().remove_context();
+    let ours = crate::rpc::keys::Keys::new(Arc::clone(&client)).entries();
     let genesis = store.chain().genesis_hash();
     let hex = |bytes: &[u8]| format!("0x{}", hex::encode(bytes));
     let held: Vec<Vec<u8>> =
@@ -2344,7 +2344,6 @@ async fn key_methods_answer_as_the_sdk() {
     }
     for deny in [DenyUnsafe::No, DenyUnsafe::Yes] {
         let _ = sdk.extensions_mut().insert(deny);
-        let _ = ours.extensions_mut().insert(deny);
         for (method, params) in &requests {
             let request = serde_json::json!({
                 "jsonrpc": "2.0", "id": 1, "method": method, "params": params
@@ -2355,11 +2354,12 @@ async fn key_methods_answer_as_the_sdk() {
                     .await
                     .unwrap()
                     .0;
-            let actual =
-                wait::completed("the key request returns", ours.raw_json_request(&request, 1))
-                    .await
-                    .unwrap()
-                    .0;
+            let params = params.to_string();
+            let actual = wait::completed(
+                "the key request returns",
+                served_key(&ours, method, &params, Id::Number(1), usize::MAX, deny),
+            )
+            .await;
             assert_eq!(actual.as_bytes(), expected.as_bytes(), "{request}");
         }
         for (method, params) in [
@@ -2373,10 +2373,45 @@ async fn key_methods_answer_as_the_sdk() {
             let request =
                 format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
             let expected = sdk.raw_json_request(&request, 1).await.unwrap().0;
-            let actual = ours.raw_json_request(&request, 1).await.unwrap().0;
+            let actual = served_key(&ours, method, params, Id::Number(1), usize::MAX, deny).await;
             assert_eq!(actual.as_bytes(), expected.as_bytes(), "{request}");
         }
     }
+}
+
+/// `method`'s answer to `params` under `id`, written by its key entry through the native path
+/// the server runs it on, as the response bytes.
+async fn served_key(
+    entries: &crate::rpc::server::Entries,
+    method: &str,
+    params: &str,
+    id: Id<'static>,
+    maximum: usize,
+    deny: DenyUnsafe,
+) -> String {
+    let Some((_, crate::rpc::server::Entry::Native(producer))) =
+        entries.iter().find(|(name, _)| *name == method)
+    else {
+        panic!("{method} is a native key entry")
+    };
+    let response = crate::rpc::answer::tests::response(maximum, &id);
+    let mut extensions = jsonrpsee::Extensions::new();
+    let _ = extensions.insert(deny);
+    let _ = extensions.insert(response.clone());
+    let answer = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::rpc::answer::native(
+            producer,
+            id,
+            Params::new(Some(params)).into_owned(),
+            response,
+            extensions,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    String::from_utf8(answer.into_bytes().to_vec()).unwrap()
 }
 
 async fn bounded_enumeration(
@@ -2462,7 +2497,8 @@ fn enumeration_refuses_before_collecting(method: &'static str) {
                     );
                     let mut sdk = state.into_rpc().remove_context();
                     sdk.merge(child_state.into_rpc().remove_context()).unwrap();
-                    let ours = crate::rpc::keys::Keys::new(client).into_rpc().remove_context();
+                    let ours = crate::rpc::keys::Keys::new(client).entries();
+                    let id = || Id::Str("keys\"\n".into());
                     let params = |prefix: &str| {
                         let mut params = Vec::new();
                         if method.starts_with("childstate_") {
@@ -2480,8 +2516,9 @@ fn enumeration_refuses_before_collecting(method: &'static str) {
                     let one = params(&format!("0x{}", hex::encode(&rows[0].0)));
                     let expected = bounded_enumeration(&sdk, method, &one, MAXIMUM).await;
                     assert!(expected.is_success(), "{method}: {}", expected.as_result());
-                    let actual = bounded_enumeration(&ours, method, &one, MAXIMUM).await;
-                    assert_eq!(actual.as_result(), expected.as_result(), "{method}");
+                    let actual =
+                        served_key(&ours, method, &one, id(), MAXIMUM, DenyUnsafe::No).await;
+                    assert_eq!(actual, expected.as_result(), "{method}");
 
                     let all = params("0x81");
                     let expected = bounded_enumeration(&sdk, method, &all, MAXIMUM).await;
@@ -2492,9 +2529,10 @@ fn enumeration_refuses_before_collecting(method: &'static str) {
                         "{method}: {error}"
                     );
                     let before = allocations::process().unwrap();
-                    let actual = bounded_enumeration(&ours, method, &all, MAXIMUM).await;
+                    let actual =
+                        served_key(&ours, method, &all, id(), MAXIMUM, DenyUnsafe::No).await;
                     let allocated = allocations::process().unwrap().since(before).bytes;
-                    assert_eq!(actual.as_result(), expected.as_result(), "{method}");
+                    assert_eq!(actual, expected.as_result(), "{method}");
                     assert!(
                         allocated <= ALLOCATED,
                         "{method}: {count} rows allocated {allocated} bytes before refusal; maximum is {ALLOCATED}"
@@ -2552,8 +2590,7 @@ async fn key_methods_end_with_a_failed_read() {
     .into_rpc()
     .remove_context();
     let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
-    let mut ours = crate::rpc::keys::Keys::new(Arc::clone(&client)).into_rpc().remove_context();
-    let _ = ours.extensions_mut().insert(DenyUnsafe::No);
+    let ours = crate::rpc::keys::Keys::new(Arc::clone(&client)).entries();
     let genesis = store.chain().genesis_hash();
     for method in ["state_getKeys", "state_getPairs"] {
         let request = serde_json::json!({
@@ -2581,11 +2618,13 @@ async fn key_methods_end_with_a_failed_read() {
         assert_eq!(short["result"].as_array().unwrap().len(), 0, "{method}");
 
         shukuzo_store::testing::fail_state_iteration(&store);
+        let params = serde_json::json!(["0x", genesis]).to_string();
         let refused: serde_json::Value = serde_json::from_str(
-            &wait::completed("the key request returns", ours.raw_json_request(&request, 1))
-                .await
-                .unwrap()
-                .0,
+            &wait::completed(
+                "the key request returns",
+                served_key(&ours, method, &params, Id::Number(1), usize::MAX, DenyUnsafe::No),
+            )
+            .await,
         )
         .unwrap();
         assert!(refused["result"].is_null(), "{method}: {refused}");

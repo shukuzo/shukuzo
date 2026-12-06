@@ -98,7 +98,7 @@ pub(crate) struct Shared {
     input: Arc<Budget>,
     answers: Arc<Budget>,
     answer_slots: Arc<Semaphore>,
-    registrations: Arc<crate::rpc::answer::RegisteredMethods>,
+    memoized: Arc<crate::rpc::answer::Memoized>,
     ids: Arc<dyn IdProvider>,
     node: tokio::runtime::Handle,
     /// The next `ConnectionId`.
@@ -121,14 +121,25 @@ fn observe_subscription(calls: &call::Calls) {
     }
 }
 
-/// A point entry: a method answered below the method table, which parses its params and writes
-/// its JSON result to the output, or refuses the call with an error.
-pub(crate) type Entry = Box<
+/// A point read: it parses its params and writes its JSON result to the output, or refuses the
+/// call with an error.
+pub(crate) type Point = Arc<
     dyn Fn(jsonrpsee::types::Params<'_>, &mut Vec<u8>) -> Result<(), crate::rpc::RpcError>
         + Send
         + Sync,
 >;
-/// The point entries by method name, consulted before the method table.
+
+/// A method the node answers below the method table.
+pub(crate) enum Entry {
+    /// One lookup, answered where the call arrives; a list of block numbers runs on the blocking
+    /// pool.
+    Point(Point),
+    /// A key enumeration, written on the blocking pool through the answer budget.
+    Native(Arc<crate::rpc::answer::Producer>),
+}
+
+/// The node's entries by method name, an alias under its own name, consulted before the method
+/// table, which names none of them.
 pub(crate) type Entries = Vec<(&'static str, Entry)>;
 
 impl Endpoint {
@@ -418,14 +429,16 @@ pub(crate) fn start(
             )));
         }
     }
-    let registrations = module.extensions_mut().remove::<crate::rpc::answer::Registrations>();
-    let methods = Arc::new(Methods::from(module));
-    let registrations = match registrations {
-        Some(registered) => registered.by_name(&methods),
-        None => crate::rpc::answer::RegisteredMethods::default(),
+    let memoized = match module.extensions_mut().remove::<crate::rpc::answer::Memoized>() {
+        Some(memoized) => memoized,
+        None => crate::rpc::answer::Memoized::default(),
     };
+    let methods = Arc::new(Methods::from(module));
     let metrics = match registry {
-        Some(registry) => Some(Arc::new(metrics::Metrics::new(registry, methods.method_names())?)),
+        Some(registry) => Some(Arc::new(metrics::Metrics::new(
+            registry,
+            methods.method_names().chain(entries.iter().map(|(name, _)| *name)),
+        )?)),
         None => None,
     };
     let ids: Arc<dyn IdProvider> = match id_provider {
@@ -439,7 +452,7 @@ pub(crate) fn start(
         input,
         answers: answers()?,
         answer_slots: Arc::new(Semaphore::new(answer_slots(&endpoints))),
-        registrations: Arc::new(registrations),
+        memoized: Arc::new(memoized),
         ids,
         node: runtime.clone(),
         connections,

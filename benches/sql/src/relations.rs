@@ -12,7 +12,7 @@ use parity_scale_codec::{Decode as _, Encode as _};
 use shukuzo_sql::session::Head;
 use shukuzo_test_utils::bench::bench;
 use sp_runtime::generic::BlockId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The slice's file width: closed ranges and an open range above them.
@@ -26,14 +26,31 @@ pub(crate) fn run() {
     let first = slice.first.0.number;
     let last = head.header().number;
     let open = last - (last + 1) % BLOCKS_PER_FILE + 1;
+    // System.Account's prefix: an account's key follows it with its hash and the account.
+    let accounts =
+        hex::decode("26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9").unwrap();
     // The slice's first account by key: an account its first state holds.
     let account = slice.state[&None]
-        .range(
-            hex::decode("26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9")
-                .unwrap()..,
-        )
+        .range(accounts.clone()..)
         .next()
         .map(|(key, _)| hex::encode(&key[48..]))
+        .unwrap();
+    let keys = shukuzo_store::import::keys_after(store.first_history_point().unwrap());
+    // An account the slice creates from `keys` on: an index's keys are presence changes, so its
+    // lookup answers the creation.
+    let mut written = BTreeSet::new();
+    let created = slice
+        .blocks
+        .iter()
+        .zip(&slice.changes)
+        .flat_map(|(block, changes)| {
+            changes.get(&None).into_iter().flatten().map(|row| (block.header.number, row))
+        })
+        .filter(|(_, (key, value))| {
+            key.starts_with(&accounts) && value.is_some() && !slice.state[&None].contains_key(key)
+        })
+        .find(|(number, (key, _))| written.insert(key.as_slice()) && *number >= keys)
+        .map(|(_, (key, _))| hex::encode(&key[48..]))
         .unwrap();
     let mut signed = BTreeMap::<Vec<u8>, usize>::new();
     for extrinsic in slice.blocks.iter().flat_map(|block| &block.body) {
@@ -148,15 +165,22 @@ pub(crate) fn run() {
             ),
         ),
         (
-            "answer index of one signer",
+            "answer index of a created account",
             format!(
-                "SELECT * FROM index('sp_core::crypto::AccountId32', X'{signer}', {}, {last})",
-                first + 1
+                "SELECT * FROM index('sp_core::crypto::AccountId32', X'{created}', {keys}, {last})"
             ),
         ),
-        ("answer blocks", "SELECT * FROM blocks".to_owned()),
-        ("answer blocks newest 1", "SELECT * FROM blocks ORDER BY number DESC LIMIT 1".to_owned()),
-        ("count blocks", "SELECT count(*) FROM blocks".to_owned()),
+        ("answer blocks", format!("SELECT * FROM blocks WHERE number BETWEEN {start} AND {last}")),
+        (
+            "answer blocks newest 1",
+            format!(
+                "SELECT * FROM blocks WHERE number BETWEEN {start} AND {last} ORDER BY number DESC LIMIT 1"
+            ),
+        ),
+        (
+            "count blocks",
+            format!("SELECT count(*) FROM blocks WHERE number BETWEEN {start} AND {last}"),
+        ),
         (
             "count extrinsics",
             format!("SELECT count(*) FROM extrinsics WHERE block BETWEEN {start} AND {last}"),
