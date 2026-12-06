@@ -8,10 +8,13 @@ use shukuzo_core::merkle::Entry;
 
 use crate::file::Storage;
 use crate::import::index::identity::Occurrence;
-use crate::import::index::{RunBuilder, Runs};
+use crate::import::index::{RunBuilder, Runs, fill};
 use crate::import::{History, require_active};
 use crate::{Store, StoreError, availability, file};
 use shukuzo_core::memory::{Budget, Charge};
+
+/// How long a lookup waits for the closing slot before it checks its cancellation again.
+const CLOSING_POLL: core::time::Duration = core::time::Duration::from_millis(50);
 
 // The single-row batch's Vec reserves four slots for this row type.
 const ROW_SLOTS: usize = 4;
@@ -509,9 +512,6 @@ pub(crate) fn prepare(
         .open_blocks()
         .map(|open| (*open.start()).max(*blocks.start()))
         .filter(|open| open <= blocks.end());
-    let latest = store.core().published.load_full();
-    let public = latest.file_catalogue(crate::store::FileAccess::Public);
-    let catalogue = latest.published.catalogue.clone();
     let mut kinds = Vec::new();
     charge.reserve(&mut kinds, occurrences.len())?;
     for &occurrence in occurrences {
@@ -523,13 +523,21 @@ pub(crate) fn prepare(
         } else {
             None
         };
-        let mut coverage = Coverage {
+        let coverage = Coverage {
             occurrence,
             changes: file::Kind::Storage(Storage::Changes(physical)),
             genesis,
             open,
             tail: Vec::new(),
         };
+        ensure(store, &entry, &coverage, &blocks, active)?;
+        kinds.push(coverage);
+    }
+    let latest = store.core().published.load_full();
+    let public = latest.file_catalogue(crate::store::FileAccess::Public);
+    let catalogue = latest.published.catalogue.clone();
+    for coverage in &mut kinds {
+        let occurrence = coverage.occurrence;
         let mut next = Some(*blocks.start());
         while let Some(from) = next.filter(|from| blocks.contains(from) && coverage.filed(*from)) {
             require_active(Some(active))?;
@@ -546,10 +554,47 @@ pub(crate) fn prepare(
             coverage.tail =
                 tail(store, &history, &entry, occurrence, open, prefixes, budget, active)?;
         }
-        kinds.push(coverage);
     }
     require_active(Some(active))?;
     Ok(Index { history, entry, blocks, catalogue, kinds, charge })
+}
+
+/// Derives each file of a closed range of `blocks` that `coverage` lacks, one file per hold of
+/// the closing slot. A range closing does not want is left for the caller to refuse.
+fn ensure(
+    store: &Arc<Store>,
+    entry: &Entry,
+    coverage: &Coverage,
+    blocks: &RangeInclusive<u32>,
+    active: &dyn Fn() -> bool,
+) -> Result<(), StoreError> {
+    let mut next = Some(*blocks.start());
+    let mut derived = None;
+    while let Some(from) = next.filter(|from| blocks.contains(from) && coverage.filed(*from)) {
+        let latest = store.core().published.load_full();
+        if let Some((_, held)) = covered(&latest.published.catalogue, coverage.at(from), from) {
+            next = held.record().range.blocks().end().checked_add(1);
+        } else if derived.replace(from) == Some(from) {
+            return Ok(());
+        } else {
+            let _closing_guard = producer(store, active)?;
+            fill::derive(store, entry, coverage.occurrence, from)?;
+        }
+    }
+    Ok(())
+}
+
+/// The next publisher owns the same slot as closing and pruning.
+fn producer<'store>(
+    store: &'store Store,
+    active: &dyn Fn() -> bool,
+) -> Result<parking_lot::MutexGuard<'store, Option<(u32, sp_core::H256)>>, StoreError> {
+    loop {
+        require_active(Some(active))?;
+        if let Some(slot) = store.closing().try_lock_for(CLOSING_POLL) {
+            return Ok(slot);
+        }
+    }
 }
 
 pub(crate) fn covered<'catalogue>(

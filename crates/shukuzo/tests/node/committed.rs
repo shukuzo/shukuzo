@@ -638,9 +638,11 @@ async fn sql(built: &Built) {
         .await
         .err()
         .expect("key changes cannot be inferred from a bootstrap snapshot");
+    let start = shukuzo_store::import::keys_after(from);
     assert!(
-        shukuzo_core::error::report(&refused)
-            .contains(&format!("no state of block {from}'s parent is kept")),
+        shukuzo_core::error::report(&refused).contains(&format!(
+            "keys at block {from} have no typed parent state; lookup can start at block {start}"
+        )),
         "{refused}"
     );
     assert!(failed.is_empty(), "{failed:#?}");

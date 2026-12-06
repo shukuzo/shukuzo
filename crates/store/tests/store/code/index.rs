@@ -1870,7 +1870,7 @@ fn syncs(registry: &substrate_prometheus_endpoint::Registry) -> BTreeMap<String,
 #[test]
 fn index_publication_counts_its_directory_synchronization() {
     // reason: closing writes the index with the range; a store that lost the index file
-    // derives it again in its closing pass and publishes it alone.
+    // derives it again on the first lookup over the range and publishes it alone.
     let (directory, source) = withheld();
     source.close_all().unwrap();
     let chain = Arc::clone(source.chain());
@@ -1908,8 +1908,9 @@ fn index_publication_counts_its_directory_synchronization() {
         &crate::RANDOMNESS,
     )
     .unwrap();
+    let head = receiver.finalized(None).unwrap().unwrap();
     let before = syncs(&registry);
-    receiver.close_all().unwrap();
+    let _ = lookup_rows(&receiver, &head, 30..=31, &[]);
     let after = syncs(&registry);
     let delta = |file: &str| after[file] - before[file];
     assert!(delta("history") > 0, "{before:?} {after:?}");

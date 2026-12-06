@@ -1,9 +1,9 @@
 //! Index files of closed ranges no closing wrote: the genesis block's, and those of ranges closed
-//! before their index's derivation existed. Closing finds them from the catalogue once per
-//! process and writes one per pass.
+//! before their index's derivation existed. The first lookup over such a range derives its file
+//! and publishes it, so every later lookup reads it and the store never looks for absent files.
 
 use core::ops::RangeInclusive;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use shukuzo_core::merkle::Entry;
@@ -12,19 +12,7 @@ use crate::close::changes::Indices;
 use crate::file::{self, Kind};
 use crate::import::index::identity::{Interpretation, Occurrence};
 use crate::import::index::{Rows, RunBuilder};
-use crate::{ErrorKind, Store, StoreError};
-
-/// What closing knows of the index files the closed history lacks; `None` until it first looks in
-/// this process.
-pub(crate) type Fill = Option<Pending>;
-
-/// The files still to write, with the declarations of the indices they belong to, and the blocks
-/// validation had not reached, whose files are looked for once it passes their start.
-pub(crate) struct Pending {
-    indices: Indices,
-    missing: VecDeque<Missing>,
-    waiting: Option<RangeInclusive<u32>>,
-}
+use crate::{Store, StoreError};
 
 /// One index file to write.
 pub(crate) struct Missing {
@@ -44,52 +32,36 @@ fn unreached(unvalidated: Option<&RangeInclusive<u32>>, blocks: &RangeInclusive<
     unvalidated.is_some_and(|gap| gap.start() <= blocks.end() && blocks.start() <= gap.end())
 }
 
-/// Writes the next missing index file, returning whether closing should call again.
-pub(crate) fn next(store: &Arc<Store>, fill: &mut Fill) -> Result<bool, StoreError> {
+/// Writes the file of `index`'s `occurrence` holding block `from`, when closing wanted it and
+/// the catalogue still lacks it. The caller holds the closing slot.
+pub(crate) fn derive(
+    store: &Arc<Store>,
+    index: &Entry,
+    occurrence: Occurrence,
+    from: u32,
+) -> Result<(), StoreError> {
+    let blocks_per_file = store.chain().blocks_per_file();
+    let range = from / blocks_per_file * blocks_per_file;
+    let span = range..=range.saturating_add(blocks_per_file - 1);
     let unvalidated = store.core().published.load().published.unvalidated.clone();
-    let span = match fill {
-        None => Some(0..=u32::MAX),
-        Some(Pending { indices: _, missing, waiting: Some(waiting) })
-            if missing.is_empty()
-                && unvalidated.as_ref().is_none_or(|gap| gap.start() > waiting.start()) =>
-        {
-            Some(waiting.clone())
-        }
-        Some(Pending { indices: _, missing: _, waiting: _ }) => None,
+    let Some((indices, missing)) = discover(store, &span, unvalidated.as_ref())? else {
+        return Ok(());
     };
-    if let Some(span) = span {
-        let Some(found) = discover(store, &span, unvalidated.as_ref())? else { return Ok(false) };
-        *fill = Some(found);
-    }
-    let Some(Pending { indices, missing, waiting: _ }) = fill else { return Ok(false) };
-    let Some(one) = missing.pop_front() else { return Ok(false) };
-    match write(store, indices, &one) {
-        Ok(()) => Ok(true),
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::Source | ErrorKind::Request | ErrorKind::Unavailable
-            ) =>
-        {
-            log::debug!(
-                "index {:?} {:?} at blocks {:?} cannot be derived: {error}",
-                one.index,
-                one.occurrence,
-                one.blocks
-            );
-            Ok(true)
-        }
-        Err(error) => Err(error),
+    match missing.iter().find(|one| {
+        one.index == *index && one.occurrence == occurrence && one.blocks.contains(&from)
+    }) {
+        Some(one) => write(store, &indices, one),
+        None => Ok(()),
     }
 }
 
-/// The files the closed history lacks within `span`, leaving the blocks of `unvalidated` to wait,
-/// or `None` before the store has a history point.
+/// The files the closed history lacks within `span`, with the declarations of their indices,
+/// leaving out the blocks of `unvalidated`, or `None` before the store has a history point.
 fn discover(
     store: &Store,
     span: &RangeInclusive<u32>,
     unvalidated: Option<&RangeInclusive<u32>>,
-) -> Result<Option<Pending>, StoreError> {
+) -> Result<Option<(Indices, Vec<Missing>)>, StoreError> {
     let published = store.core().published.load_full();
     let Some(origin) = published.history_start(store.chain().blocks_per_file())? else {
         return Ok(None);
@@ -98,12 +70,9 @@ fn discover(
     else {
         return Ok(None);
     };
-    let waiting = unvalidated
-        .map(|gap| (*gap.start()).max(*span.start())..=(*gap.end()).min(*span.end()))
-        .filter(|waiting| !waiting.is_empty());
     let (first, closed) = (history.max(*span.start()), (origin.changes() - 1).min(*span.end()));
     if closed < first {
-        return Ok(Some(Pending { indices: Indices::new(), missing: VecDeque::new(), waiting }));
+        return Ok(Some((Indices::new(), Vec::new())));
     }
     let bodies = BTreeSet::from([Entry::Extrinsics]);
     let typing = crate::close::changes::Typing { entries: &bodies, indices: None };
@@ -131,7 +100,7 @@ fn discover(
             )?;
         }
     }
-    let mut missing = VecDeque::new();
+    let mut missing = Vec::new();
     if first == 0 && !unreached(unvalidated, &(0..=0)) {
         genesis_snapshots(&indices, interpretation, catalogue, &mut missing)?;
     }
@@ -143,8 +112,8 @@ fn discover(
         while let Some(from) = next.filter(|from| request.blocks().contains(from)) {
             let through =
                 if from == 0 { 0 } else { gap_end(from, *request.blocks().end(), blocks_per_file) };
-            if through >= floor && !unreached(unvalidated, &(from..=through)) {
-                missing.push_back(Missing {
+            if from >= floor && !unreached(unvalidated, &(from..=through)) {
+                missing.push(Missing {
                     index: request.index().clone(),
                     occurrence,
                     blocks: from..=through,
@@ -154,7 +123,7 @@ fn discover(
             next = through.checked_add(1);
         }
     }
-    Ok(Some(Pending { indices, missing, waiting }))
+    Ok(Some((indices, missing)))
 }
 
 /// Queues the genesis Keys snapshot of every index whose sources are declared at block 0 and
@@ -163,7 +132,7 @@ fn genesis_snapshots(
     indices: &Indices,
     interpretation: &Interpretation,
     catalogue: &crate::store::Catalogue,
-    missing: &mut VecDeque<Missing>,
+    missing: &mut Vec<Missing>,
 ) -> Result<(), StoreError> {
     for (index, sources) in indices {
         let physical = interpretation.entry(Occurrence::Keys, index)?;
@@ -171,7 +140,7 @@ fn genesis_snapshots(
         if super::ranges(sources).first().is_some_and(|range| range.contains(&0))
             && catalogue.get(&(genesis, 0)).is_none()
         {
-            missing.push_back(Missing {
+            missing.push(Missing {
                 index: index.clone(),
                 occurrence: Occurrence::Keys,
                 blocks: 0..=0,
@@ -184,6 +153,9 @@ fn genesis_snapshots(
 
 /// Derives `one` from the closed history, as a query captures it, and publishes it.
 fn write(store: &Arc<Store>, indices: &Indices, one: &Missing) -> Result<(), StoreError> {
+    if store.core().fault(crate::store::Site::Derive) {
+        return Err(StoreError::Read(std::io::Error::from(std::io::ErrorKind::Interrupted)));
+    }
     let Missing { index, occurrence, blocks, snapshot } = one;
     let start = *blocks.start();
     let physical = store.core().interpretation.entry(*occurrence, index)?;

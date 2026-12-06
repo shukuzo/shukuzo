@@ -1616,8 +1616,6 @@ pub struct Store {
     /// them. Commit never takes it, so import continues while a file range closes.
     /// The value is the last finalized head whose drain work was probed.
     closing: Mutex<Option<(u32, H256)>>,
-    /// Under closing. The index files closing still writes for ranges closed without them.
-    fill: Mutex<import::index::fill::Fill>,
     /// Leaf, under writing. The writer's generation builder; readers use Core.published.
     overlay: RwLock<GenerationQueue>,
     /// Leaf SDK header-metadata cache, as `sc-client-db` keeps it.
@@ -1699,6 +1697,9 @@ pub(crate) enum Site {
     Recorded,
     /// A state iteration's next row, which an armed fault fails as a failed read.
     Read,
+    /// A lookup's derive of an index file closing did not write, before it reads the closed
+    /// history, which an armed fault fails as a failed read.
+    Derive,
 }
 
 /// The store directory's exclusive lock, released when it drops. A child process spawned while
@@ -3608,7 +3609,6 @@ impl Store {
                 core,
                 import_lock: RwLock::new(()),
                 closing: Mutex::new(None),
-                fill: Mutex::default(),
                 overlay: RwLock::new(overlay),
                 header_metadata: HeaderMetadataCache::default(),
                 headers,
@@ -5733,8 +5733,7 @@ impl Store {
         close::gap::prune(self, start).map(|()| Some(start))
     }
 
-    /// Closes every committed snapshot and complete file range awaiting closing, then writes the
-    /// index files of earlier closed ranges that lack them, one per pass. Calls `begin`
+    /// Closes every committed snapshot and complete file range awaiting closing. Calls `begin`
     /// before each attempt and `closed` after a successful closing, before pruning. Closing takes
     /// no import lock, so commits and readers can continue through its file I/O.
     pub fn close_each<Begun, Begin: FnMut() -> Begun, Report: FnMut(Begun, RangeInclusive<u32>)>(
@@ -5744,23 +5743,10 @@ impl Store {
     ) -> Result<(), StoreError> {
         loop {
             let begun = begin();
-            if let Some(blocks) = self.close()? {
-                closed(begun, blocks);
-                let _ = self.prune()?;
-            } else if self.ended().is_some() || !self.fill()? {
-                return Ok(());
-            }
+            let Some(blocks) = self.close()? else { return Ok(()) };
+            closed(begun, blocks);
+            let _ = self.prune()?;
         }
-    }
-
-    /// Writes one index file of a range closed without it, returning whether more may remain.
-    fn fill(self: &Arc<Self>) -> Result<bool, StoreError> {
-        let _closing_guard = self.closing.lock();
-        let mut fill = self.fill.lock();
-        self.closing_pool
-            .install(|| import::index::fill::next(self, &mut fill))
-            // reason: a failure to read or write the store's own files ends it, as closing's does.
-            .map_err(|error| self.progress.fail(error))
     }
 }
 
