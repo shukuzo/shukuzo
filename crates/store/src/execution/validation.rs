@@ -224,14 +224,14 @@ impl Store {
         if candidate.through == candidate.previous {
             return Ok(());
         }
-        started();
+        crate::probe::count(crate::probe::Site::ValidationStarted, 1);
         let previous = candidate.previous;
         drop(candidate);
         // reason: the prefix joins one executed range per transaction, each moving the records
         // it reaches into the view.
         let _closing_guard = self.closing().lock();
         while crate::close::validate(self, None)? {
-            range_joined();
+            crate::probe::count(crate::probe::Site::ValidatedRangeJoined, 1);
         }
         let through = self.core().published.load().published.validated;
         // reason: the first complete block lowers when the
@@ -246,22 +246,6 @@ impl Store {
             crate::close::gap::derived(self, target)?;
         }
         Ok(())
-    }
-}
-
-/// Counts a refresh that validates, for the test that proves an unchanged limit repeats none.
-fn started() {
-    cfg_select! {
-        test => tests::CHECKS.set((tests::CHECKS.get().0 + 1, tests::CHECKS.get().1)),
-        _ => {}
-    }
-}
-
-/// Counts an executed range joined into the validated prefix.
-fn range_joined() {
-    cfg_select! {
-        test => tests::CHECKS.set((tests::CHECKS.get().0, tests::CHECKS.get().1 + 1)),
-        _ => {}
     }
 }
 

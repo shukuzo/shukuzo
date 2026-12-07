@@ -264,6 +264,8 @@ pub(crate) struct NonCanonicalOverlay {
         reason = "the spilling thread counts what the metrics thread reads"
     )]
     spills: [core::sync::atomic::AtomicU64; 2],
+    /// The index's pause points, which the tests hook.
+    counts: crate::Counted,
 }
 
 /// The points of a retirement and of the reads that race it, at which a test pauses one side.
@@ -271,7 +273,7 @@ pub(crate) struct NonCanonicalOverlay {
 pub(crate) enum OverlayEvent {
     /// The drain took the payload after publishing the new base.
     Taken,
-    /// The writer published a tree update that displaced a block.
+    /// The writer published a tree update that displaced a block with state.
     #[cfg(test)]
     Displaced,
     /// A captured State is about to look up a key or node through its selected sources.
@@ -282,17 +284,6 @@ pub(crate) enum OverlayEvent {
     Read,
     /// A spill took the oldest in-memory journal, before writing it.
     Spilling,
-}
-
-/// Calls the hook of the pause points, which only tests set.
-pub(crate) fn reach(rows: &NonCanonicalOverlay, point: OverlayEvent) {
-    cfg_select! {
-        test => tests::reached(rows, point),
-        _ => {
-            let _ = rows;
-            let _ = point;
-        }
-    }
 }
 
 impl NonCanonicalOverlay {
@@ -316,6 +307,17 @@ impl NonCanonicalOverlay {
             spilling: parking_lot::Mutex::default(),
             scratch,
             spills: Default::default(),
+            counts: crate::Counted::default(),
+        }
+    }
+
+    /// Runs the hook a test set for `site`, one of the index's pause points.
+    pub(crate) fn reach(&self, site: crate::probe::Site<'_>) {
+        cfg_select! {
+            test => self.counts.reach(site),
+            _ => {
+                let _ = (&self.counts, site);
+            }
         }
     }
 
@@ -367,7 +369,7 @@ impl NonCanonicalOverlay {
     /// its one read only, outside the index's lock.
     pub(crate) fn node(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let hash = self.hash(key);
-        reach(self, OverlayEvent::Candidates);
+        self.reach(crate::probe::Site::Overlay(OverlayEvent::Candidates));
         let mut skipped = 0;
         loop {
             let (kept, offset) = {
@@ -385,7 +387,7 @@ impl NonCanonicalOverlay {
                     .expect("an indexed entry's slot holds its journal");
                 (journal.load_full(), entry.offset)
             };
-            reach(self, OverlayEvent::Read);
+            self.reach(crate::probe::Site::Overlay(OverlayEvent::Read));
             if let Some(node) = kept.node(offset, key)? {
                 return Ok(Some(node));
             }
@@ -429,7 +431,7 @@ impl NonCanonicalOverlay {
                 let Some((created, (stored, _))) = memory.first_key_value() else { return Ok(()) };
                 (*created, Arc::clone(stored))
             };
-            reach(self, OverlayEvent::Spilling);
+            self.reach(crate::probe::Site::Overlay(OverlayEvent::Spilling));
             let kept = stored.load_full();
             // reason: only in-memory journals are in the map, and only a spill, which holds
             // `spilling`, swaps one out.
@@ -567,19 +569,13 @@ impl BlockOverlay {
         self.0.number
     }
 
-    /// The block's payload until the drain releases it.
-    #[cfg(test)]
-    pub(crate) fn payload(&self) -> Option<Arc<Changes>> {
-        self.0.changes.load_full()
-    }
-
     /// Relinquishes the writer's payload after installing the publication whose DRAINED covers
     /// it. Previously captured lineages keep their payloads.
     pub(crate) fn release(&self) {
         // reason: a block is drained once, while its generation still holds its payload.
         let changes =
             self.0.changes.swap(None).expect("a drained block keeps its payload until its release");
-        reach(&self.0.rows, OverlayEvent::Taken);
+        self.0.rows.reach(crate::probe::Site::Overlay(OverlayEvent::Taken));
         drop(changes);
     }
 
@@ -966,19 +962,11 @@ fn descend<'node>(
     }
 }
 
-/// Counts one merkle view, for the tests that assert how many a call computes.
-fn viewed() {
-    cfg_select! {
-        test => tests::MERKLE_VIEWS.with(|views| views.set(views.get() + 1)),
-        _ => {}
-    }
-}
-
 pub(crate) fn successor(
     previous: &MerkleValues,
     rows: MerkleDelta,
 ) -> Result<MerkleValues, StoreError> {
-    viewed();
+    crate::probe::count(crate::probe::Site::MerkleViewed, 1);
     Ok(previous.apply(rows, |key, _| key.len() * 2)?)
 }
 
@@ -1394,7 +1382,7 @@ impl FlatStorage {
         };
         let key = sp_trie::prefixed_key::<BlakeTwo256>(hash, *prefix);
         let rows = &self.core().held;
-        reach(rows, OverlayEvent::Classified);
+        rows.reach(crate::probe::Site::Overlay(OverlayEvent::Classified));
         if let Some(node) = rows.node(&key)? {
             self.cache.insert_copy(hash, &node);
             return Ok(Some(node));

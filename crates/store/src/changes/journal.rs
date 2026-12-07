@@ -3,37 +3,8 @@ use crate::StoreError;
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
 
-cfg_select! {
-    test => {
-        /// The guard that counts a record or cursor alive, and a record's bytes.
-        type Watched = crate::tests::journals::Owner;
-    }
-    _ => {
-        /// Nothing: production counts no records or cursors.
-        type Watched = ();
-    }
-}
-
-/// Starts to watch a record of `bytes` bytes, for the tests that bound the records alive.
-fn record_watched(bytes: usize) -> Watched {
-    cfg_select! {
-        test => crate::tests::journals::record(bytes),
-        _ => {
-            let _ = bytes;
-        }
-    }
-}
-
-/// Starts to watch a cursor, for the tests that bound the cursors alive.
-fn cursor_watched() -> Watched {
-    cfg_select! {
-        test => crate::tests::journals::cursor(),
-        _ => {}
-    }
-}
-
 pub(crate) struct JournalRecord {
-    _record: Watched,
+    _record: crate::Held,
     bytes: Vec<u8>,
     key: usize,
     node: bool,
@@ -169,7 +140,7 @@ impl Run {
         self.at = end;
         self.left -= 1;
         self.current = Some(JournalRecord {
-            _record: record_watched(bytes.len()),
+            _record: crate::probe::holding(crate::probe::Site::JournalRecord, bytes.len()),
             bytes,
             key,
             node: self.nodes,
@@ -186,7 +157,7 @@ pub(crate) struct JournalCursor<'journal> {
     input: Input<'journal>,
     nodes: Run,
     references: Run,
-    _cursor: Watched,
+    _cursor: crate::Held,
 }
 
 impl<'journal> JournalCursor<'journal> {
@@ -222,7 +193,12 @@ impl<'journal> JournalCursor<'journal> {
         };
         nodes.advance(input)?;
         references.advance(input)?;
-        Ok(Self { input, nodes, references, _cursor: cursor_watched() })
+        Ok(Self {
+            input,
+            nodes,
+            references,
+            _cursor: crate::probe::holding(crate::probe::Site::JournalCursor, 1),
+        })
     }
 
     fn node_first(&self) -> bool {

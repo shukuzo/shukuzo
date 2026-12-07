@@ -43,7 +43,7 @@ std::thread_local! {
         shukuzo_store::Pools {
             state: Arc::new(state.build().expect("a one thread pool builds")),
             closing: Arc::new(closing.build().expect("a current thread pool builds")),
-            sync: shukuzo_store::sync::issue,
+            effects: shukuzo_store::sync::issue,
         }
     };
 }

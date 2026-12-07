@@ -311,7 +311,7 @@ fn pools(threads: usize) -> crate::Pools {
                 .unwrap(),
         )
     };
-    crate::Pools { state: pool(), closing: pool(), sync: crate::sync::testing::observed }
+    crate::Pools { state: pool(), closing: pool(), effects: crate::sync::testing::observed }
 }
 
 fn open(recovery: &Recovery, directory: &Path, threads: usize) -> Result<Arc<Store>, StoreError> {

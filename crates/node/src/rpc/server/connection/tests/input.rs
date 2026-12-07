@@ -102,7 +102,7 @@ async fn half_closed_complete_request_waits_for_input_credit() {
                 tokio::task::yield_now().await;
             }
             assert!(!served.is_finished(), "write EOF discarded the complete unread request");
-            assert_eq!(root.remaining_shared(), 0);
+            assert_eq!(root.remaining(), 0);
             drop(held);
             let mut received = Vec::new();
             assert_eq!(
@@ -112,7 +112,7 @@ async fn half_closed_complete_request_waits_for_input_credit() {
             assert_eq!(received, b"");
             assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
             served.await.unwrap();
-            assert_eq!(root.remaining_shared(), INPUT_BYTES);
+            assert_eq!(root.remaining(), INPUT_BYTES);
             assert_eq!(root.waiting(), 0);
         }))
         .await;
@@ -230,7 +230,7 @@ async fn subscription_id_credit(escaping: Escaping) {
     // reason: the count is a statistic; no other memory is published through it.
     let retained = retained.load(Ordering::Relaxed);
     assert_eq!(
-        root.remaining_shared(),
+        root.remaining(),
         INPUT_BYTES - retained,
         "temporary decoding credit is returned before the response waits"
     );
@@ -240,14 +240,14 @@ async fn subscription_id_credit(escaping: Escaping) {
     drop(answering);
     drop(credit);
     assert_eq!(
-        root.remaining_shared(),
+        root.remaining(),
         INPUT_BYTES - retained,
         "the pending SDK sink still owns its ID credit after caller cancellation"
     );
     let ended = pending.lock().take();
     drop(ended);
     wait::completed("the SDK response returns its final ID receipt", async {
-        while root.remaining_shared() != INPUT_BYTES {
+        while root.remaining() != INPUT_BYTES {
             tokio::task::yield_now().await;
         }
     })
@@ -399,13 +399,13 @@ async fn cancelled_transport_keeps_receipt<T>(
     }
     assert!(pending.lock().is_some());
     assert_eq!(
-        root.remaining_shared(),
+        root.remaining(),
         LARGE_ROOT_BYTES - retained,
         "cancelled transport cannot refund the SDK worker's ID receipt"
     );
     let ended = pending.lock().take();
     drop(ended);
-    while root.remaining_shared() != LARGE_ROOT_BYTES {
+    while root.remaining() != LARGE_ROOT_BYTES {
         tokio::task::yield_now().await;
     }
     assert_eq!(root.waiting(), 0);
@@ -591,7 +591,7 @@ async fn queued_upgrade_preserves_large_websocket_messages_after_the_pending_ans
             );
             drop(client);
             served.await.unwrap();
-            while root.remaining_shared() != INPUT_BYTES {
+            while root.remaining() != INPUT_BYTES {
                 tokio::task::yield_now().await;
             }
         }))
@@ -628,21 +628,21 @@ async fn idle_websocket_keepalive_uses_its_charged_control_storage_when_input_is
             let _ = client.read_exact(&mut ping).await.unwrap();
             assert_eq!(ping, [0x89, 0]);
             acknowledge_and_probe(&mut client).await;
-            assert_eq!(root.remaining_shared(), INPUT_BYTES - 139);
-            let occupied = root.charge(root.remaining_shared()).unwrap();
+            assert_eq!(root.remaining(), INPUT_BYTES - 139);
+            let occupied = root.charge(root.remaining()).unwrap();
             tokio::time::pause();
             tokio::time::advance(crate::sockets::KEEPALIVE).await;
             tokio::time::resume();
             let _ = client.read_exact(&mut ping).await.unwrap();
             assert_eq!(ping, [0x89, 0]);
             acknowledge_and_probe(&mut client).await;
-            assert_eq!(root.remaining_shared(), 0);
+            assert_eq!(root.remaining(), 0);
             assert_eq!(root.waiting(), 0);
             drop(occupied);
             drop(client);
             served.await.unwrap();
             wait::completed("the closed WebSocket returns its control allocation", async {
-                while root.remaining_shared() != INPUT_BYTES {
+                while root.remaining() != INPUT_BYTES {
                     tokio::task::yield_now().await;
                 }
             })
@@ -771,7 +771,7 @@ fn admission_is_paused(
     } else {
         assert!(calls < CONNECTIONS, "input bytes bypassed their shared root");
         assert!(root.waiting() > 0, "unadmitted sockets must wait for bytes");
-        assert!(root.remaining_shared() < INPUT_BYTES);
+        assert!(root.remaining() < INPUT_BYTES);
     }
     assert!(
         observed.bytes() <= INPUT_BYTES,
@@ -812,7 +812,7 @@ async fn returns_every_request<T>(
         let _ = connection.await.unwrap();
     }
     wait::completed("closed sockets return their input and admission places", async {
-        while root.remaining_shared() != INPUT_BYTES
+        while root.remaining() != INPUT_BYTES
             || endpoints
                 .iter()
                 .any(|endpoint| endpoint.sockets.permits().available_permits() != SOCKETS)
@@ -824,7 +824,7 @@ async fn returns_every_request<T>(
     // reason: the count is a statistic; no other memory is published through it.
     assert_eq!(entered.load(Ordering::Relaxed), REQUESTS);
     assert_eq!(root.waiting(), 0);
-    assert_eq!(root.remaining_shared(), INPUT_BYTES);
+    assert_eq!(root.remaining(), INPUT_BYTES);
     assert!(
         observed.bytes() <= INPUT_BYTES,
         "transport input peak {} exceeds the {INPUT_BYTES}-byte root",
@@ -982,7 +982,7 @@ async fn partial_input_finishes(transport: Transport, finish: Finish) {
     local
         .run_until(wait::completed("partial input releases its allocation owner", async {
             wait::completed("partial input owns completion credit", async {
-                while root.remaining_shared() == INPUT_BYTES {
+                while root.remaining() == INPUT_BYTES {
                     tokio::task::yield_now().await;
                 }
             })
@@ -1018,7 +1018,7 @@ async fn partial_input_finishes(transport: Transport, finish: Finish) {
             }
             served.await.unwrap();
             wait::completed("the socket returns its input credit and admission place", async {
-                while root.remaining_shared() != INPUT_BYTES || sockets.available_permits() != 1 {
+                while root.remaining() != INPUT_BYTES || sockets.available_permits() != 1 {
                     tokio::task::yield_now().await;
                 }
             })
@@ -1048,13 +1048,13 @@ async fn stopping_input_admission_cancels_its_wait_without_consuming_credit() {
                 }
             })
             .await;
-            assert_eq!(root.remaining_shared(), 0);
+            assert_eq!(root.remaining(), 0);
             let _ = stop.send_replace(true);
             served.await.unwrap();
             assert_eq!(root.waiting(), 0);
-            assert_eq!(root.remaining_shared(), 0);
+            assert_eq!(root.remaining(), 0);
             drop(held);
-            assert_eq!(root.remaining_shared(), INPUT_BYTES);
+            assert_eq!(root.remaining(), INPUT_BYTES);
         }))
         .await;
 }
@@ -1117,13 +1117,13 @@ async fn cancelled_sdk_parameters_keep_their_input_credit_until_the_worker_ends(
             drop(client);
             served.await.unwrap();
             assert_eq!(
-                root.remaining_shared(),
+                root.remaining(),
                 INPUT_BYTES - (value_bytes + 4 + crate::rpc::server::input::OWNED_BYTES)
             );
             release.send(()).unwrap();
             ending.recv().await.unwrap();
             wait::completed("the ended worker returns its input credit", async {
-                while root.remaining_shared() != INPUT_BYTES {
+                while root.remaining() != INPUT_BYTES {
                     tokio::task::yield_now().await;
                 }
             })
@@ -1177,9 +1177,9 @@ async fn pipelined_disconnect_cancels_the_call_while_queued_input_waits_for_cred
                     }
                 })
                 .await;
-                let active = INPUT_BYTES - root.remaining_shared();
+                let active = INPUT_BYTES - root.remaining();
                 assert!(active < 8192, "a completed small body kept {active} input bytes");
-                let occupied = root.charge(root.remaining_shared()).unwrap();
+                let occupied = root.charge(root.remaining()).unwrap();
                 client.write_all(&super::request(2)).await.unwrap();
                 wait::completed("the queued request waits for input credit", async {
                     while root.waiting() == 0 {
@@ -1191,9 +1191,9 @@ async fn pipelined_disconnect_cancels_the_call_while_queued_input_waits_for_cred
                 served.await.unwrap();
                 assert_eq!(cancelled.load(Ordering::Relaxed), 1);
                 assert_eq!(root.waiting(), 0);
-                assert_eq!(root.remaining_shared(), active);
+                assert_eq!(root.remaining(), active);
                 drop(occupied);
-                assert_eq!(root.remaining_shared(), INPUT_BYTES);
+                assert_eq!(root.remaining(), INPUT_BYTES);
             },
         ))
         .await;

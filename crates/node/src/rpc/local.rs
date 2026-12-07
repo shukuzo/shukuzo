@@ -3,7 +3,7 @@ use jsonrpsee::types::{ErrorCode, ErrorObjectOwned};
 use jsonrpsee::{Extensions, RpcModule};
 use parking_lot::{Mutex, MutexGuard};
 use serde::Deserialize;
-use shukuzo_store::sync::Synchronize;
+use shukuzo_store::sync::Effects;
 use sp_core::Bytes;
 use sp_core::offchain::storage::InMemOffchainStorage;
 use sp_core::offchain::{OffchainStorage, STORAGE_PREFIX, StorageKind};
@@ -96,8 +96,8 @@ struct SetParams {
     value: Bytes,
 }
 
-pub(crate) fn module(data: &Path, sync: Synchronize) -> Result<RpcModule<()>, io::Error> {
-    let mut module = RpcModule::new(open(data, sync)?);
+pub(crate) fn module(data: &Path, effects: Effects) -> Result<RpcModule<()>, io::Error> {
+    let mut module = RpcModule::new(open(data, effects)?);
     let _ = module
         .register_blocking_method("offchain_localStorageGet", |params, local, ext| {
             let KeyParams { kind, key } = parameters(&params, |sequence| {
@@ -139,25 +139,25 @@ pub(crate) fn module(data: &Path, sync: Synchronize) -> Result<RpcModule<()>, io
 /// Concurrent calls are refused rather than waiting for disk I/O on additional workers.
 struct Local {
     directory: PathBuf,
-    /// How the storage file is made durable: the store's synchronization.
-    sync: Synchronize,
+    /// How the storage file is made durable: the store's effects.
+    effects: Effects,
     records: Mutex<InMemOffchainStorage>,
 }
 
-fn open(data: &Path, sync: Synchronize) -> Result<Arc<Local>, io::Error> {
+fn open(data: &Path, effects: Effects) -> Result<Arc<Local>, io::Error> {
     let directory = data.join("offchain");
     check_names(&directory)?;
     let path = directory.join("1");
     let storage = read(&path).map_err(|error| read_error(&path, &error))?;
     fs::create_dir_all(&directory)?;
     // reason: a preceding start may have died before making this directory's name durable.
-    shukuzo_store::sync::directory(sync, data);
+    shukuzo_store::sync::directory(effects, data);
     match fs::remove_file(directory.join("1.next")) {
-        Ok(()) => shukuzo_store::sync::directory(sync, &directory),
+        Ok(()) => shukuzo_store::sync::directory(effects, &directory),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    Ok(Arc::new(Local { directory, sync, records: Mutex::new(storage) }))
+    Ok(Arc::new(Local { directory, effects, records: Mutex::new(storage) }))
 }
 
 /// An alternate numeric name identifies another version even if the current file is absent.
@@ -310,9 +310,9 @@ impl Local {
             }
             output.flush()?;
         }
-        shukuzo_store::sync::file(self.sync, temporary.as_file(), temporary.path());
+        shukuzo_store::sync::file(self.effects, temporary.as_file(), temporary.path());
         let _ = temporary.persist(self.directory.join("1")).map_err(|error| error.error)?;
-        shukuzo_store::sync::directory(self.sync, &self.directory);
+        shukuzo_store::sync::directory(self.effects, &self.directory);
         Ok(())
     }
 }

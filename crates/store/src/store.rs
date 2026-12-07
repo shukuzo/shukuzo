@@ -15,7 +15,7 @@ pub(crate) mod counts;
 pub(crate) mod drain;
 pub(crate) mod view;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::{fmt, iter, slice};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions, TryLockError};
@@ -1077,17 +1077,9 @@ fn opened<T>(
     if let Some(table) = table.get() {
         return Ok(table);
     }
-    table_opened();
+    crate::probe::count(crate::probe::Site::TableOpened, 1);
     let opened = open()?;
     Ok(table.get_or_init(|| opened))
-}
-
-/// Counts one table open, for the tests that measure how many a read makes.
-fn table_opened() {
-    cfg_select! {
-        test => tests::TABLE_OPENS.set(tests::TABLE_OPENS.get() + 1),
-        _ => {}
-    }
 }
 
 /// Each generation of `published` with its undrained source, as its publication holds them.
@@ -1112,7 +1104,7 @@ fn head_code(
     identities: &impl ReadableTable<u32, Option<[u8; code::history::HASH_LEN]>>,
     number: u32,
 ) -> Result<HeadCode, StoreError> {
-    identity_read();
+    crate::probe::count(crate::probe::Site::CodeIdentityRead, 1);
     Ok(match code::history::before::<code::history::CodeHash>(identities, number)? {
         Some(identity) => HeadCode::Recorded(identity),
         None => HeadCode::Unrecorded,
@@ -1124,24 +1116,6 @@ fn head_code(
 fn written_code(write: &WriteTransaction, published: &Published) -> Result<HeadCode, StoreError> {
     let Some((number, _)) = published.finalized else { return Ok(HeadCode::Unrecorded) };
     head_code(&write.open_table(code::history::IDENTITIES)?, number)
-}
-
-/// Counts one read of the code history by a publication.
-fn identity_read() {
-    cfg_select! {
-        test => code::history::tests::IDENTITY_READS
-            .set(code::history::tests::IDENTITY_READS.get() + 1),
-        _ => {}
-    }
-}
-
-/// The length of a count that only the tests read: one counter in a test or test-helper build,
-/// none in production.
-pub(crate) const fn test_counters() -> usize {
-    cfg_select! {
-        any(test, feature = "testing") => 1,
-        _ => 0,
-    }
 }
 
 /// Store and Core field comments own the lock order. Acquire a named predecessor first only
@@ -1182,12 +1156,6 @@ pub(crate) struct Core {
     pub open_files: Gauge<U64>,
     /// The run files one scratch merge reads at once, from the merges' share of the descriptors.
     pub scratch_fan_in: usize,
-    /// The identity clones this store's holders made, which the tests read; none outside them.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "holders on any thread add to the count that the test reads"
-    )]
-    pub identity_clones: [Arc<AtomicUsize>; test_counters()],
     pub directory: PathBuf,
     /// After Store.closing and before Core.writing. Shared while capturing readers' facts and
     /// leases and while a drain mints its file's identity; exclusive while
@@ -1223,32 +1191,8 @@ pub(crate) struct Core {
     pub preparing: Mutex<()>,
     /// Leaf; a publication guard clears this before preparing is released.
     pub prepared: Mutex<Option<(H256, crate::prepare::Handoff)>>,
-    /// The checked results the store's importers hold, which the tests read; none outside them.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "preparation scopes on any thread add to the count that the test reads"
-    )]
-    pub prepared_root_results: [Arc<AtomicUsize>; test_counters()],
-    /// The store's active preparation scopes, which the tests read; none outside them.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "preparation scopes on any thread add to the count that the test reads"
-    )]
-    pub active_preparations: [Arc<AtomicUsize>; test_counters()],
-    /// The composite checked updates of the store, which the tests read; none outside them.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "root updates on any thread add to the count that the test reads"
-    )]
-    pub root_updates: [AtomicU64; test_counters()],
-    /// The lookups of `runtimes/2` this store made, which the tests read; none outside them.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "lookups on any thread add to the count that the test reads"
-    )]
-    pub runtime_lookups: [AtomicUsize; test_counters()],
-    /// The faults armed by `Store::inject`, each run once at its site; none outside the tests.
-    pub faults: [Mutex<Faults>; test_counters()],
+    /// The points of this store's work where its tests run their faults.
+    pub counts: crate::Counted,
     /// Leaf: content identities whose bytes or checksums this process admitted.
     pub checked: Arc<Mutex<pin::Checked>>,
     /// Leaf, after pins when nested. Pop releases this guard before an identity lookup or unlink.
@@ -1368,18 +1312,32 @@ impl Core {
         Ok(())
     }
 
-    /// Runs the fault armed at `site`, outside the faults guard, and answers whether one was.
-    // claim(recursion-budget): `fault` calls the closure it removes from the map, not itself.
-    pub(crate) fn fault(&self, site: Site) -> bool {
-        let mut armed = false;
-        for faults in &self.faults {
-            let fault = faults.lock().remove(&site);
-            if let Some(fault) = fault {
-                armed = true;
-                fault();
+    /// Runs the hook a test set for `site` in this store's table, for the tests that run a fault
+    /// at a named point.
+    pub(crate) fn reach(&self, site: crate::probe::Site<'_>) {
+        cfg_select! {
+            test => self.counts.reach(site),
+            _ => {
+                let _ = (&self.counts, site);
             }
         }
-        armed
+    }
+
+    /// The failure a test armed at `site` with [`Store::inject`], after its hook ran; production
+    /// arms none.
+    pub(crate) fn failure(&self, site: Site) -> Option<StoreError> {
+        cfg_select! {
+            test => self.counts.failure(crate::probe::Site::Fault(site)),
+            _ => {
+                let _ = (&self.counts, site);
+                None
+            }
+        }
+    }
+
+    /// Reports `event` of this store through the effects it was opened with.
+    pub(crate) fn report(&self, event: &crate::sync::Event) {
+        crate::sync::report(self.writes.effects, &self.directory, event);
     }
 
     /// The finalized position committed with the committed open rows.
@@ -1663,9 +1621,6 @@ pub struct Store {
     validation: arc_swap::ArcSwapOption<crate::execution::validation::Check>,
     /// The histograms of the registry the store opened with, none without one.
     metrics: Option<Metrics>,
-    /// Leaf: the SDK `state_at` calls each block's hash received, which tests compare with the
-    /// SDK's own count; none outside them.
-    states: [Mutex<BTreeMap<H256, usize>>; test_counters()],
 }
 
 impl fmt::Debug for Store {
@@ -1674,11 +1629,8 @@ impl fmt::Debug for Store {
     }
 }
 
-/// The faults a test armed, each with the site where it runs once.
-type Faults = BTreeMap<Site, Box<dyn FnOnce() + Send>>;
-
 /// A point in store work where a test runs its fault.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Site {
     /// Closing's attempt to take the closing slot, before it waits for the slot.
     Slot,
@@ -1695,8 +1647,6 @@ pub(crate) enum Site {
     /// A file range's close, after its record installs and before it deletes the range's node
     /// files.
     Recorded,
-    /// A state iteration's next row, which an armed fault fails as a failed read.
-    Read,
     /// A lookup's derive of an index file closing did not write, before it reads the closed
     /// history, which an armed fault fails as a failed read.
     Derive,
@@ -2038,7 +1988,7 @@ impl redb::StorageBackend for FileBackend {
     }
 
     fn sync_data(&self) -> std::io::Result<()> {
-        crate::sync::data(self.writes.sync, &self.file, &self.path);
+        crate::sync::data(self.writes.effects, &self.file, &self.path);
         self.writes.database_syncs.inc();
         Ok(())
     }
@@ -2164,7 +2114,7 @@ fn open_database(
     // reason: a creation that published its state is finished only once the pair and the request
     // are known good, and its state's name is durable before the main is named beside it.
     if staged {
-        crate::sync::directory(writes.sync, directory);
+        crate::sync::directory(writes.effects, directory);
         writes.directory_syncs.inc();
         fs::hard_link(self::database(&pending), self::database(directory))
             .map_err(StoreError::Create)?;
@@ -2175,7 +2125,7 @@ fn open_database(
     if admission::present(&pending.join(admission::CREATING))?
         || admission::present(&self::database(&pending))?
     {
-        crate::sync::directory(writes.sync, directory);
+        crate::sync::directory(writes.effects, directory);
         writes.directory_syncs.inc();
     }
     let db = existing(self::database(directory), database, writes.clone())?;
@@ -2289,7 +2239,7 @@ fn create_database(
     // earlier binary unlinked without synchronizing is durably absent before the staged main goes.
     let staged_main = pending.join("store.redb");
     if staged_main.try_exists().map_err(StoreError::Inspect)? {
-        crate::sync::directory(writes.sync, directory);
+        crate::sync::directory(writes.effects, directory);
         writes.directory_syncs.inc();
     }
     let mut staged = false;
@@ -2297,13 +2247,13 @@ fn create_database(
         staged |= discarded(&pending.join(name))?;
     }
     if staged {
-        crate::sync::directory(writes.sync, &pending);
+        crate::sync::directory(writes.effects, &pending);
         writes.directory_syncs.inc();
     }
     fs::create_dir_all(pending.join(admission::CREATING)).map_err(StoreError::Create)?;
     // reason: a staged database can only be discarded when its creation intent is durable.
     for path in [&pending, directory] {
-        crate::sync::directory(writes.sync, path);
+        crate::sync::directory(writes.effects, path);
         writes.directory_syncs.inc();
     }
     let creating = pending.join("store.redb");
@@ -2315,13 +2265,13 @@ fn create_database(
     let pruning = pruning.over(&Pruning::default());
     initialize(&db, &chain, &pruning, &randomness.identity, writes)?;
     // reason: the staged main name must be recoverable before the companion can be published.
-    crate::sync::directory(writes.sync, &pending);
+    crate::sync::directory(writes.effects, &pending);
     writes.directory_syncs.inc();
     let state = view::create(directory, &builder(state_cache), &randomness.identity, writes)?;
     // reason: keep the staged name until the published name is durable. The next open can
     // identify the synchronized companion even if the published main name was interrupted.
     fs::hard_link(&creating, &store_file).map_err(StoreError::Create)?;
-    crate::sync::directory(writes.sync, directory);
+    crate::sync::directory(writes.effects, directory);
     writes.directory_syncs.inc();
     Ok(Opened { db, state, chain, pruning, generations: BTreeSet::new() })
 }
@@ -2930,7 +2880,7 @@ pub struct Pools {
     pub closing: Arc<ThreadPool>,
     /// Makes the store's files durable: `sync::issue`, or a test's function that models stable
     /// storage.
-    pub sync: crate::sync::Synchronize,
+    pub effects: crate::sync::Effects,
 }
 
 /// The random values an open takes from its caller: the identity a store created by this open
@@ -3187,7 +3137,7 @@ impl<'open> Accepted<'open> {
         let nodes = directory.join(crate::nodes::file::DIRECTORY);
         if !nodes.try_exists().map_err(StoreError::Inspect)? {
             fs::create_dir_all(&nodes).map_err(StoreError::Create)?;
-            crate::sync::directory(writes.sync, &directory);
+            crate::sync::directory(writes.effects, &directory);
             writes.directory_syncs.inc();
         }
         // reason: scratch is derived data a crashed process may leave; it goes before load derives
@@ -3282,7 +3232,7 @@ impl Store {
     pub fn check(
         path: &Path,
         cache_bytes: u64,
-        sync: crate::sync::Synchronize,
+        effects: crate::sync::Effects,
     ) -> Result<bool, StoreError> {
         let (directory, source) =
             Admission::inspect(path, cache_bytes / 2, Roots::Verified)?.into_parts();
@@ -3296,7 +3246,7 @@ impl Store {
             let mut db = existing(
                 directory.join(name),
                 &builder(cache_bytes),
-                crate::metrics::Writes::build(sync)?,
+                crate::metrics::Writes::build(effects)?,
             )?;
             intact &= db.check_integrity()?;
         }
@@ -3423,7 +3373,7 @@ impl Store {
             return Err(StoreError::DuplicatePool);
         }
         let scratch_fan_in = scratch_fan_in(merge_descriptors, &pools)?;
-        let writes = crate::metrics::Writes::build(pools.sync)?;
+        let writes = crate::metrics::Writes::build(pools.effects)?;
         Ok(Accepted {
             admission,
             request,
@@ -3520,7 +3470,6 @@ impl Store {
             reconstructed: Mutex::new(None),
             open_files: crate::metrics::open_files()?,
             scratch_fan_in,
-            identity_clones: core::array::from_fn(|_| Arc::new(AtomicUsize::new(0))),
             directory,
             files: RwLock::new(()),
             published: ArcSwap::from_pointee(opened),
@@ -3532,11 +3481,7 @@ impl Store {
             pins: Arc::new(Mutex::new(BTreeMap::new())),
             preparing: Mutex::new(()),
             prepared: Mutex::new(None),
-            prepared_root_results: core::array::from_fn(|_| Arc::new(AtomicUsize::new(0))),
-            active_preparations: core::array::from_fn(|_| Arc::new(AtomicUsize::new(0))),
-            root_updates: core::array::from_fn(|_| AtomicU64::new(0)),
-            runtime_lookups: core::array::from_fn(|_| AtomicUsize::new(0)),
-            faults: core::array::from_fn(|_| Mutex::new(BTreeMap::new())),
+            counts: crate::Counted::default(),
             checked: Arc::new(Mutex::new(pin::Checked::default())),
             retired: Arc::new(Mutex::new(pin::Retired::default())),
             retired_nodes: Mutex::default(),
@@ -3589,7 +3534,6 @@ impl Store {
                 lowest_pin,
                 validation: arc_swap::ArcSwapOption::empty(),
                 metrics: histograms,
-                states: core::array::from_fn(|_| Mutex::new(BTreeMap::new())),
             }
         })
     }
@@ -4694,10 +4638,7 @@ impl Store {
             let _ = sender.send(after).unwrap_or(0);
         }
         drop(tree);
-        #[cfg(test)]
-        if left.iter().any(|block| block.state.is_some()) {
-            crate::state::reach(&self.core.held, crate::state::OverlayEvent::Displaced);
-        }
+        self.core.held.reach(crate::probe::Site::Displaced(crate::probe::Seen(&left)));
         drop(left);
         if let Some(head) = self.core.published.load().published.authorities.head() {
             self.holding.passed(head.header().number);
@@ -5147,8 +5088,8 @@ impl Store {
 
     /// How the store makes its files durable, as it was opened with; the node's own files
     /// beside it synchronize through it too.
-    pub fn sync(&self) -> crate::sync::Synchronize {
-        self.core.writes.sync
+    pub fn sync(&self) -> crate::sync::Effects {
+        self.core.writes.effects
     }
 
     /// The chain inputs the store was opened with.
@@ -5428,14 +5369,14 @@ impl Store {
     /// history range awaiting closing and records it. The caller takes the closing slot and the
     /// work runs on the closing pool, whose width bounds it and whose threads name it.
     pub fn close(&self) -> Result<Option<RangeInclusive<u32>>, StoreError> {
-        let _ = self.core.fault(Site::Slot);
+        self.core.reach(crate::probe::Site::Fault(Site::Slot));
         let mut closing = self.closing.lock();
         // reason: every other user of the closing pool takes the slot before it enters the pool,
         // so no pool thread waits for the slot held here while this work waits for a pool thread.
         let closed = self
             .closing_pool
             .install(|| -> Result<_, StoreError> {
-                let _ = self.core.fault(Site::Close);
+                self.core.reach(crate::probe::Site::Fault(Site::Close));
                 let head = self.core.published.load().published.finalized;
                 let bootstrap = matches!(
                     close::boundary(&self.core.db.begin_read()?, self.chain.blocks_per_file())?,

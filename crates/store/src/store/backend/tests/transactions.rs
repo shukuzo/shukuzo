@@ -6,7 +6,6 @@
 use crate::Store;
 use crate::state::{BlockTrie, FlatStorage};
 use crate::store::backend::{BlockImportOperation, Reset, Submission};
-use crate::store::tests::{READ_TRANSACTIONS, TABLE_OPENS};
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
 use sp_blockchain::HeaderBackend;
@@ -23,10 +22,16 @@ fn state_of(store: &Store, hash: &H256) -> BlockTrie<FlatStorage> {
 
 /// The redb read transactions `read` began and the tables it opened on this thread.
 fn counted<T>(read: impl FnOnce() -> T) -> (T, [usize; 2]) {
-    READ_TRANSACTIONS.set(0);
-    TABLE_OPENS.set(0);
+    crate::probe::tests::clear(crate::probe::Site::ReadBegun);
+    crate::probe::tests::clear(crate::probe::Site::TableOpened);
     let value = read();
-    (value, [READ_TRANSACTIONS.get(), TABLE_OPENS.get()])
+    (
+        value,
+        [
+            crate::probe::tests::counted(crate::probe::Site::ReadBegun),
+            crate::probe::tests::counted(crate::probe::Site::TableOpened),
+        ],
+    )
 }
 
 /// Each block and state read at `header`, twice: its transactions and table opens the first time

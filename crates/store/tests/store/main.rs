@@ -374,7 +374,7 @@ fn open_chain(path: &Path, chain: Request) -> Result<Arc<Store>, StoreError> {
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: shukuzo_store::sync::testing::observed,
+                effects: shukuzo_store::sync::testing::observed,
             },
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
@@ -686,7 +686,7 @@ pub(crate) fn pools() -> shukuzo_store::Pools {
     shukuzo_store::Pools {
         state: pool(),
         closing: pool(),
-        sync: shukuzo_store::sync::testing::observed,
+        effects: shukuzo_store::sync::testing::observed,
     }
 }
 

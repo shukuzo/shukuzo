@@ -1258,7 +1258,7 @@ mod tests {
             );
             drop(cursor);
 
-            assert_eq!(query.remaining_shared(), query.limit());
+            assert_eq!(query.remaining(), query.limit());
         }
     }
 
@@ -1372,7 +1372,7 @@ mod tests {
             }
             drop(cursor);
 
-            assert_eq!(query.remaining_shared(), query.limit());
+            assert_eq!(query.remaining(), query.limit());
         }
         // A point read decodes only the key's latest version at or below the block, so no
         // continuation through earlier versions remains to cancel inside.
@@ -1406,7 +1406,7 @@ mod tests {
                 "a point read at {block} decodes the run's header page and its value's page"
             );
             drop((page, reads, admit));
-            assert_eq!(query.remaining_shared(), query.limit());
+            assert_eq!(query.remaining(), query.limit());
         }
         let refusal = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap()).charge(0).unwrap();
         let cancelled = || false;
@@ -1553,7 +1553,7 @@ mod tests {
             );
             drop(versions);
 
-            assert_eq!(query.remaining_shared(), query.limit());
+            assert_eq!(query.remaining(), query.limit());
         }
     }
 

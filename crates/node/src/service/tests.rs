@@ -19,10 +19,6 @@ use sp_core::traits::{SpawnEssentialNamed as _, SpawnNamed as _};
 /// result without execution while the client still owns its import lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_import_skips_queued_without_import_existing() {
-    fn no_root(_: &'static str, _: bool) {
-        panic!("a queued import must not compute a state root");
-    }
-
     let directory = shukuzo_test_utils::directory::scratch();
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let path = directory.path().join("chain.json");
@@ -83,11 +79,7 @@ async fn prepared_import_skips_queued_without_import_existing() {
                 };
                 block.body = body.then(Vec::new);
                 block.fork_choice = Some(ForkChoiceStrategy::LongestChain);
-                let before = owned.root_updates();
-                shukuzo_store::Store::observe_roots(Some(no_root));
-                let _observing = sp_core::defer::DeferGuard::new(|| {
-                    shukuzo_store::Store::observe_roots(None);
-                });
+                let before = shukuzo_store::sync::testing::counts(&owned);
                 assert_eq!(
                     import
                         .import_block(block)
@@ -96,9 +88,14 @@ async fn prepared_import_skips_queued_without_import_existing() {
                         .unwrap(),
                     ImportResult::AlreadyInChain
                 );
-                assert_eq!(owned.root_updates(), before);
-                assert_eq!(owned.root_results_held(), 0);
-                assert_eq!(owned.active_preparations(), 0);
+                let after = shukuzo_store::sync::testing::counts(&owned);
+                assert_eq!(
+                    (after.root_requests, after.root_updates),
+                    (before.root_requests, before.root_updates),
+                    "a queued import must not request or compute a state root"
+                );
+                assert_eq!(after.root_results_held, 0);
+                assert_eq!(after.active_preparations, 0);
             }
         }
         seen.store(true, Ordering::SeqCst);
@@ -376,16 +373,17 @@ async fn sql_planning_uses_the_received_pool() {
 /// attributes closing's work to closing and the closing width bounds it.
 #[test]
 fn closing_runs_on_the_closing_pool() {
-    let pools = crate::service::pools().unwrap();
+    let mut pools = crate::service::pools().unwrap();
+    pools.effects = shukuzo_store::sync::testing::observed;
     let names = |pool: &rayon::ThreadPool| {
         pool.broadcast(|context| {
             (context.index(), std::thread::current().name().map(str::to_owned))
         })
     };
     let (state, closing) = (names(&pools.state), names(&pools.closing));
-    let (_directory, store, _) = crate::tests::closing_store_over(pools);
+    let (directory, store, _) = crate::tests::closing_store_over(pools);
     let (named, name) = mpsc::sync_channel(1);
-    shukuzo_store::testing::before_close(&store, move || {
+    let _closing = crate::tests::at_next_sync(directory.path(), move || {
         named.send(std::thread::current().name().map(str::to_owned)).unwrap();
     });
     assert!(store.close().unwrap().is_some());

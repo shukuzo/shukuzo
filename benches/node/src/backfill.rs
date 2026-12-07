@@ -64,7 +64,7 @@ pub(crate) fn run() {
     let pools = shukuzo_store::Pools {
         state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
         closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-        sync: shukuzo_store::sync::issue,
+        effects: shukuzo_store::sync::issue,
     };
     let executor = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
     let (chain, storage) = Request::new(

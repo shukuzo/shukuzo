@@ -301,7 +301,10 @@ pub(crate) fn rebuild(
             for (key, _) in rest {
                 drop(core::mem::take(key));
             }
-            processed(group.iter().map(|(key, _)| key.len()).sum());
+            crate::probe::count(
+                crate::probe::Site::ProcessedKeyBytes,
+                group.iter().map(|(key, _)| key.len()).sum(),
+            );
         }
         // reason: every gathered range has its index.
         let index = ranges.get_mut(&first).expect("a gathered range's index");
@@ -310,24 +313,10 @@ pub(crate) fn rebuild(
     Ok(ranges.into_iter().collect())
 }
 
-/// Counts the key bytes of one processed group, for the test that checks processed groups release their keys.
-fn processed(bytes: usize) {
-    cfg_select! {
-        test => tests::PROCESSED_KEY_BYTES.with(|total| total.set(total.get() + bytes)),
-        _ => {
-            let _ = bytes;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::state::index::{KeyLocation, latest, placed};
     use rpds::VectorSync;
-
-    thread_local! {
-        pub(crate) static PROCESSED_KEY_BYTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    }
 
     #[test]
     fn rebuilt_groups_release_processed_duplicate_keys() {
@@ -345,7 +334,7 @@ mod tests {
             }
         }
         let published = history.store.core().published.load_full();
-        PROCESSED_KEY_BYTES.set(0);
+        crate::probe::tests::clear(crate::probe::Site::ProcessedKeyBytes);
         let rebuilt = crate::state::index::rebuild(
             &published.published.catalogue,
             &history.store.chain().genesis_hash(),
@@ -354,7 +343,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rebuilt, published.published.indexes);
-        assert_eq!(PROCESSED_KEY_BYTES.get(), 0, "processed groups retain duplicate key bytes");
+        assert_eq!(
+            crate::probe::tests::counted(crate::probe::Site::ProcessedKeyBytes),
+            0,
+            "processed groups retain duplicate key bytes"
+        );
     }
 
     fn place(first: u32, last: u32) -> KeyLocation {

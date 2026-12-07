@@ -236,10 +236,10 @@ fn sql_capture_preserves_its_header_identity() {
     let (_, old) = block_file(&store, headers[0].number);
     let identity = store.core().pins.lock().get(&old.hash()).unwrap().clone();
     let owners = identity.strong_count();
-    let before_capture = store.identity_clones();
+    let before_capture = crate::probe::tests::counted(crate::probe::Site::IdentityShared);
     let captured = store.blocks(&head, range.clone(), None).unwrap();
     assert_eq!(identity.strong_count(), owners, "the capture shares the existing owner");
-    assert_eq!(store.identity_clones(), before_capture);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::IdentityShared), before_capture);
     let old_path = store.core().directory.join(old.name());
     store.append_justification(headers[0].hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
     assert_ne!(block_file(&store, headers[0].number).1, old);
@@ -249,7 +249,7 @@ fn sql_capture_preserves_its_header_identity() {
     let publications = || Arc::strong_count(&store.core().published.load_full());
     let unread = publications();
 
-    let clones = store.identity_clones();
+    let clones = crate::probe::tests::counted(crate::probe::Site::IdentityShared);
     let mut charge = shukuzo_core::memory::Charge::default();
     let mut reading = captured.headers(range, crate::import::Direction::Forward, &mut charge, None);
     let crate::finality::Row { header, proof: justification, .. } =
@@ -259,7 +259,11 @@ fn sql_capture_preserves_its_header_identity() {
     assert!(justification.is_none(), "the capture omits the proof added after it");
     assert_eq!(reading.next().unwrap().unwrap().header, headers[1]);
     assert!(reading.next().is_none());
-    assert_eq!(store.identity_clones(), clones, "reads clone no identity");
+    assert_eq!(
+        crate::probe::tests::counted(crate::probe::Site::IdentityShared),
+        clones,
+        "reads clone no identity"
+    );
     assert_eq!(identity.strong_count(), 1, "reads keep only the captured owner");
     kept(&store, &headers, Some(&captured), &proof);
     drop(captured);
@@ -601,7 +605,7 @@ pub(crate) fn warped_later_proof()
             pools: crate::Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -810,7 +814,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
     let response = |top: usize, bottom: usize| {
         (bottom..=top).rev().map(|number| (headers[number].clone(), Vec::new())).collect::<Vec<_>>()
     };
-    file::raw::tests::WRITTEN_LOGICAL_COUNTS.store(0, core::sync::atomic::Ordering::SeqCst);
+    let (_watch, written) = file::raw::tests::watch_written();
     let _ = crate::testing::record_ancestry(&store, response(LAST - 1, FORK)).unwrap();
     assert_eq!(
         store.settle_justifications(FORK as u32, &[]).unwrap(),
@@ -823,11 +827,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
     // reason: checked bodies below the window are discarded while their headers remain.
     let _ = crate::testing::record_ancestry(&store, response(START as usize - 1, 1)).unwrap();
     assert_eq!(store.lowest_block().unwrap().map(|lowest| lowest.number), Some(0));
-    assert_eq!(
-        file::raw::tests::WRITTEN_LOGICAL_COUNTS.load(core::sync::atomic::Ordering::SeqCst),
-        0,
-        "the gap writer counted a file it had just written"
-    );
+    assert_eq!(written.lock()[1], 0, "the gap writer counted a file it had just written");
     drop(store);
     let (store, _) = open();
     assert_eq!(store.window().start, START);
@@ -1248,7 +1248,7 @@ fn live_and_reopened_stores_serve_the_proof_appended_to_the_finalized_head() {
                     closing: Arc::new(
                         rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
                     ),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },

@@ -120,16 +120,6 @@ pub(crate) enum Frame {
 }
 
 impl Frame {
-    /// The decoded bytes and parsed facts the frame holds, without shared-allocation overhead.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Payload { bytes, runs } => bytes.len() + Self::runs_len(runs.as_ref()),
-            Self::ArrayIndex(arrays) => arrays.memory_usage(),
-            Self::Dictionary(dictionary) => size_of_val(&**dictionary) + dictionary.sizeof(),
-        }
-    }
-
     fn runs_len(runs: Option<&Arc<[crate::file::raw::paged::Header]>>) -> usize {
         match runs {
             Some(runs) => size_of_val::<[_]>(runs),
@@ -252,20 +242,6 @@ pub(crate) struct Cache {
     shards: Vec<Shard>,
 }
 
-/// Runs the hook a test set for this thread, after a cache miss and before its preparation slot.
-fn missed(preparing: &Mutex<()>) {
-    cfg_select! {
-        test => {
-            if let Some(hook) = tests::PREPARING.take() {
-                hook(preparing);
-            }
-        }
-        _ => {
-            let _ = preparing;
-        }
-    }
-}
-
 impl Cache {
     pub(crate) fn new(bytes: u64) -> Self {
         let fixed = wide(CACHE_SHARDS * size_of::<Shard>());
@@ -329,7 +305,7 @@ impl Cache {
         if let Some(value) = resident {
             return Ok(value);
         }
-        missed(&shard.preparing);
+        crate::probe::reach(crate::probe::Site::CacheMissed(crate::probe::Seen(&shard.preparing)));
         let _preparing_guard = shard.preparing.lock();
         let prepared = shard.frames.lock().get(&key).cloned();
         if let Some(value) = prepared {
@@ -857,21 +833,21 @@ fn apply_write(
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::cache::{
-        Arc, BLOCK_BYTES, BlakeTwo256, CACHE_SHARDS, Cache, EntryKey, KeyIdentity, Mutex,
+        Arc, BLOCK_BYTES, BlakeTwo256, CACHE_SHARDS, Cache, EntryKey, Frame, KeyIdentity,
         ReplaceMode, Role, Scope, Shares, StorageBytes, ValueShard, Values, decode, split,
     };
     use hash_db::{EMPTY_PREFIX, HashDB as _};
 
-    type Preparing = Box<dyn FnOnce(&Mutex<()>)>;
-
-    std::thread_local! {
-        /// Runs after a cache miss, before acquiring its preparation slot.
-        #[expect(
-            clippy::disallowed_types,
-            reason = "a test hook taken out of its thread-local slot by `take` and run once; the slot is per thread"
-        )]
-        pub(crate) static PREPARING: core::cell::Cell<Option<Preparing>> =
-            const { core::cell::Cell::new(None) };
+    impl Frame {
+        /// The decoded bytes and parsed facts the frame holds, without shared-allocation
+        /// overhead.
+        pub(crate) fn len(&self) -> usize {
+            match self {
+                Self::Payload { bytes, runs } => bytes.len() + Self::runs_len(runs.as_ref()),
+                Self::ArrayIndex(arrays) => arrays.memory_usage(),
+                Self::Dictionary(dictionary) => size_of_val(&**dictionary) + dictionary.sizeof(),
+            }
+        }
     }
 
     impl Cache {
@@ -899,7 +875,7 @@ pub(crate) mod tests {
             crc: u32,
             value: &[u8],
         ) {
-            let frame = super::Frame::Payload { bytes: Arc::from(value), runs: None };
+            let frame = Frame::Payload { bytes: Arc::from(value), runs: None };
             self.share(file, role, offset, bytes, crc, &frame);
         }
     }
@@ -944,7 +920,7 @@ pub(crate) mod tests {
             super::Bytes::new(u64::MAX),
             core::hash::BuildHasherDefault::<std::hash::DefaultHasher>::new(),
         );
-        assert!(probe.insert(key, super::Frame::Payload { bytes: Arc::from([1; 4]), runs: None }));
+        assert!(probe.insert(key, Frame::Payload { bytes: Arc::from([1; 4]), runs: None }));
         let capacity = 3 * probe.memory_usage() as u64 + 8 + (3 * size_of::<usize>() - 1) as u64;
         let cache = Cache::new(
             (CACHE_SHARDS * size_of::<super::Shard>()) as u64 + CACHE_SHARDS as u64 * capacity,

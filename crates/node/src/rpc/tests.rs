@@ -251,7 +251,7 @@ async fn runtime_call_memo_matches_sdk_state_call() {
 async fn state_call_repeated_at_a_block_executes_once() {
     let (_directory, store, client) = runtime_client();
     let calls = crate::rpc::RuntimeCalls { client, memo: memo(1 << 20), store: Arc::clone(&store) };
-    let executions = Arc::clone(calls.memo.executions());
+    let executions = calls.memo.counts();
     let served = crate::rpc::state_metadata_module(calls).unwrap();
     let request = serde_json::json!({
         "jsonrpc":"2.0", "id":1, "method":"state_call",
@@ -270,7 +270,7 @@ async fn state_call_repeated_at_a_block_executes_once() {
             .0;
     assert_eq!(first, second);
     assert!(first.contains("\"result\":\"0x"), "{first}");
-    assert_eq!(executions.load(Ordering::Relaxed), 1);
+    assert_eq!(executions.counted(crate::probe::Site::Executed), 1);
 }
 
 /// `count` bytes of records, each `random` bytes of a xorshift sequence seeded by `seed` then
@@ -318,7 +318,7 @@ async fn memo_keeps_nine_of_twelve_large_answers_within_its_bound() {
         .await
         .unwrap();
     }
-    assert_eq!(memo.executions().load(Ordering::Relaxed), 12);
+    assert_eq!(memo.executions(), 12);
     let held = wait::completed(
         "the query acquires its pool permit",
         Arc::clone(&pool).acquire_many_owned(4),
@@ -337,7 +337,7 @@ async fn memo_keeps_nine_of_twelve_large_answers_within_its_bound() {
         assert_eq!(&hit[..], &bytes[..]);
     }
     drop(held);
-    assert_eq!(memo.executions().load(Ordering::Relaxed), 12);
+    assert_eq!(memo.executions(), 12);
     for (block, method, bytes) in &answers[..3] {
         let source = bytes.clone();
         let answer = wait::completed(
@@ -348,7 +348,7 @@ async fn memo_keeps_nine_of_twelve_large_answers_within_its_bound() {
         .unwrap();
         assert_eq!(&answer[..], &bytes[..]);
     }
-    assert_eq!(memo.executions().load(Ordering::Relaxed), 15);
+    assert_eq!(memo.executions(), 15);
     assert!(memo.resident_bytes() <= crate::rpc::memo::CALL_MEMO_BYTES);
 }
 
@@ -397,7 +397,7 @@ async fn runtime_call_memo_refuses_below_the_kept_history() {
     };
     let _ = wait::completed("the runtime call returns", call(&below)).await.unwrap();
     let answer = wait::completed("the runtime call returns", call(&kept)).await.unwrap();
-    assert_eq!(calls.memo.executions().load(Ordering::Relaxed), 2);
+    assert_eq!(calls.memo.executions(), 2);
     store.record_first_kept_test(kept.number).unwrap();
     let refused = format!("no history is kept at block {}", below.number);
     let Err(fresh) = client.state_at(below.hash()) else {
@@ -414,7 +414,7 @@ async fn runtime_call_memo_refuses_below_the_kept_history() {
         rendered(&wait::completed("the runtime call returns", call(&kept)).await.unwrap()),
         rendered(&answer)
     );
-    assert_eq!(calls.memo.executions().load(Ordering::Relaxed), 2);
+    assert_eq!(calls.memo.executions(), 2);
 }
 
 /// An answer kept at a block that is then reverted is not answered again: the repeated call
@@ -466,7 +466,7 @@ async fn runtime_call_memo_refuses_a_reverted_block() {
             Err(unknown) => unknown.to_string(),
         }
     });
-    assert_eq!(calls.memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(calls.memo.executions(), 1);
 }
 
 /// Oversize answers execute successfully, while kept key, answer and map bytes stay bounded.
@@ -592,7 +592,7 @@ shukuzo_store::SeedableRandomState::fixed() ,
                     response["error"]["code"],
                     jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE
                 );
-                assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+                assert_eq!(memo.executions(), 1);
                 assert!(
                     allocated <= (4 * MAX_RESPONSE_BYTES) as u64,
                     "a refused hit allocated {allocated} bytes for an answer beyond {MAX_RESPONSE_BYTES}"
@@ -729,7 +729,7 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
         "a valid balance response was refused: {}",
         decoded["error"]
     );
-    assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(memo.executions(), 1);
 }
 
 /// One map can keep the largest measured wire answer without a per-shard capacity loss.
@@ -981,7 +981,7 @@ async fn memo_cross_rpc_single_flight() {
     let mut archive_miss = Box::pin(served.raw_json_request(&archive, 1));
     assert!(futures::poll!(state_miss.as_mut()).is_pending());
     assert!(futures::poll!(archive_miss.as_mut()).is_pending());
-    assert_eq!(memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(memo.executions(), 0);
     drop(held);
     let (state_result, archive_result) = wait::completed(
         "both runtime call requests return",
@@ -991,11 +991,7 @@ async fn memo_cross_rpc_single_flight() {
     let state: serde_json::Value = serde_json::from_str(&state_result.unwrap().0).unwrap();
     let archive: serde_json::Value = serde_json::from_str(&archive_result.unwrap().0).unwrap();
     assert_eq!(archive["result"]["value"], state["result"]);
-    assert_eq!(
-        memo.executions().load(Ordering::Relaxed),
-        1,
-        "concurrent cross-RPC misses must execute once"
-    );
+    assert_eq!(memo.executions(), 1, "concurrent cross-RPC misses must execute once");
     assert!(state.get("result").is_some(), "{state}");
     let held =
         wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
@@ -1488,7 +1484,7 @@ async fn memo_waiters_apply_their_own_response_allowances() {
         .await
         .unwrap();
     assert_eq!(rendered(&hit), rendered(&answer));
-    assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(memo.executions(), 1);
 }
 
 /// The archive envelope writes the memo's answer to the same call as `state_call` writes it.
@@ -1529,7 +1525,7 @@ async fn archive_call_writes_the_memo_answer() {
         serde_json::to_string(&result).unwrap(),
         format!("{{\"success\":true,\"value\":{}}}", rendered(&cached))
     );
-    assert_eq!(rpc.memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(rpc.memo.executions(), 1);
 }
 
 /// The files under `directory`, at any depth.
@@ -1936,7 +1932,7 @@ async fn replaced_methods_take_their_sdk_aliases() {
         assert_eq!(refused["error"]["code"], -32009, "{method}: {refused}");
     }
     drop(held);
-    assert_eq!(memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(memo.executions(), 0);
     let first = answer(
         wait::completed(
             "state_callAt returns",
@@ -1959,7 +1955,7 @@ async fn replaced_methods_take_their_sdk_aliases() {
         );
         assert_eq!(again["result"], first["result"]);
     }
-    assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(memo.executions(), 1);
     drop(served);
     drop(sdk);
     drop(tasks);
@@ -2034,7 +2030,7 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
             .unwrap();
     let cold = call("state_callAt").await;
     assert!(cold.get("result").is_some(), "{cold}");
-    assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(memo.executions(), 1);
     let every =
         wait::completed("the query acquires its pool permit", Arc::clone(&pool).acquire_owned())
             .await
@@ -2043,7 +2039,7 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
         let hit = call(method).await;
         assert_eq!(hit["result"], cold["result"], "{method}: {hit}");
     }
-    assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(memo.executions(), 1);
     drop((one, every));
     let stopped = server.handle().clone();
     drop(server);
@@ -2571,10 +2567,12 @@ fn enumeration_refuses_before_collecting_child_paged_keys_alias() {
     enumeration_refuses_before_collecting("childstate_getKeysPagedAt");
 }
 
-/// A read that fails while the keys are listed ends `state_getKeys` and `state_getPairs` with an
-/// error, where the SDK's handlers answer the keys read before it as the whole list.
+/// `state_getKeys` and `state_getPairs` answer the SDK's whole list. A read that fails partway
+/// ends the store's iteration with its error (the store's
+/// `a_failed_read_ends_key_and_pair_iteration_with_its_error`), which `Keys::write` returns as the
+/// answer's error.
 #[tokio::test]
-async fn key_methods_end_with_a_failed_read() {
+async fn key_methods_answer_the_sdks_whole_list() {
     let (_directory, store, client) = runtime_client();
     let mut sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
         Arc::clone(&client),
@@ -2598,22 +2596,9 @@ async fn key_methods_end_with_a_failed_read() {
                 .0,
         )
         .unwrap();
-        let whole = whole["result"].as_array().unwrap().len();
-        assert!(whole > 0, "{method}");
-
-        shukuzo_store::testing::fail_state_iteration(&store);
-        let short: serde_json::Value = serde_json::from_str(
-            &wait::completed("the key request returns", sdk.raw_json_request(&request, 1))
-                .await
-                .unwrap()
-                .0,
-        )
-        .unwrap();
-        assert_eq!(short["result"].as_array().unwrap().len(), 0, "{method}");
-
-        shukuzo_store::testing::fail_state_iteration(&store);
+        assert!(!whole["result"].as_array().unwrap().is_empty(), "{method}");
         let params = serde_json::json!(["0x", genesis]).to_string();
-        let refused: serde_json::Value = serde_json::from_str(
+        let answered: serde_json::Value = serde_json::from_str(
             &wait::completed(
                 "the key request returns",
                 served_key(&ours, method, &params, Id::Number(1), usize::MAX, DenyUnsafe::No),
@@ -2621,12 +2606,7 @@ async fn key_methods_end_with_a_failed_read() {
             .await,
         )
         .unwrap();
-        assert!(refused["result"].is_null(), "{method}: {refused}");
-        assert_eq!(refused["error"]["code"], 4003, "{method}: {refused}");
-        assert!(
-            refused["error"]["message"].as_str().unwrap().contains("state read failed"),
-            "{method}: {refused}"
-        );
+        assert_eq!(answered["result"], whole["result"], "{method}");
     }
 }
 

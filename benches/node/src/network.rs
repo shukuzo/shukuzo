@@ -83,7 +83,7 @@ pub(crate) fn pools() -> shukuzo_store::Pools {
             rayon::ThreadPoolBuilder::new().num_threads(1).use_current_thread().build().unwrap(),
         ),
         closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-        sync: shukuzo_store::sync::issue,
+        effects: shukuzo_store::sync::issue,
     }
 }
 

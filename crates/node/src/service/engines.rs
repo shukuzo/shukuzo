@@ -52,6 +52,8 @@ pub struct Engines {
     babe: Arc<Babes>,
     /// The completed reception one warp target import carries, bound to its header's hash.
     received: Option<Arc<shukuzo_store::execution::Completed>>,
+    /// The BABE engines these engines built and selected, which the tests count.
+    counts: crate::Counted,
 }
 
 struct Babe {
@@ -180,6 +182,26 @@ fn authoring(config: BabeConfiguration) -> Result<BabeConfiguration, EngineError
 }
 
 impl Engines {
+    /// Adds `amount` to the count of `site`, which the tests read through the consensus.
+    fn count(&self, site: crate::probe::Site, amount: usize) {
+        cfg_select! {
+            test => self.counts.count(site, amount),
+            _ => {
+                let _ = (&self.counts, site, amount);
+            }
+        }
+    }
+
+    /// The table the consensus reads these engines' counts from: theirs, under test.
+    pub(crate) fn shared_counts(&self) -> crate::Counted {
+        cfg_select! {
+            test => self.counts.clone(),
+            _ => {
+                let _ = (&self.counts,);
+            }
+        }
+    }
+
     /// Finalizes `hash` through the client without a justification of its own: the block is an
     /// ancestor of a block whose proof the store verified under the set in force.
     pub(crate) fn finalize(&self, hash: &H256) -> Result<(), sp_consensus::Error> {
@@ -251,6 +273,7 @@ impl Engines {
         )]
         let chain = OnceLock::from(babe);
         self.babe = Arc::new(Babes { chain, built: Mutex::new(Built::default()) });
+        self.count(crate::probe::Site::BabeChained, 1);
         Ok(selected)
     }
 
@@ -307,6 +330,7 @@ impl Engines {
             aura: Arc::clone(&self.aura),
             babe,
             received: Some(completed),
+            counts: crate::Counted::default(),
         }
     }
 
@@ -354,7 +378,15 @@ impl Engines {
         if block.with_state() {
             return Ok(babe);
         }
-        Ok(Arc::clone(self.babe.built.lock().entry(key).or_insert(babe)))
+        let mut built = self.babe.built.lock();
+        let kept = match built.entry(key) {
+            std::collections::hash_map::Entry::Occupied(kept) => kept.into_mut(),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                self.count(crate::probe::Site::BabeBuilt, 1);
+                vacant.insert(babe)
+            }
+        };
+        Ok(Arc::clone(kept))
     }
 
     fn babe_verifier(
@@ -492,7 +524,10 @@ impl BlockImport<Block> for Engines {
             let imported = babe.block_import.import_block(block).await?;
             if matches!(imported, ImportResult::Imported(_)) {
                 // reason: only an imported block selects an engine for subsequent live imports.
-                let _ = self.babe.chain.get_or_init(|| babe);
+                let _ = self.babe.chain.get_or_init(|| {
+                    self.count(crate::probe::Site::BabeChained, 1);
+                    babe
+                });
             }
             Ok(imported)
         } else {
@@ -520,6 +555,7 @@ pub(crate) fn live(
         aura: aura_verifier(client),
         babe,
         received: None,
+        counts: crate::Counted::default(),
     }
 }
 

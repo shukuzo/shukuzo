@@ -2,7 +2,6 @@
 //! use what the writer returned, and only the flat rows' join walks the Keys of a written
 //! changes file of executed history, at or below the history head.
 
-use core::cell::RefCell;
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -150,7 +149,7 @@ fn open(chain: &Signed, path: &std::path::Path, pools: &Pools) -> Arc<Store> {
             pools: crate::Pools {
                 state: Arc::clone(state),
                 closing: Arc::clone(closing),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -224,6 +223,7 @@ fn drained(store: &Store) -> BTreeSet<H256> {
 /// did not walk exactly once if they are a storage entry's changes at or below the history
 /// `head`, decoding Keys only there.
 fn read(
+    reads: &reads::Sink,
     written: &BTreeMap<(Kind, u32), file::Record>,
     inputs: &BTreeSet<H256>,
     head: Option<u32>,
@@ -243,7 +243,7 @@ fn read(
     }
     let mut refused = Vec::new();
     for (hash, walks) in expected {
-        let counts = reads::of(hash);
+        let counts = reads.of(hash);
         if counts.opens != 0
             || counts.payload_decodes != 0
             || counts.keys_decodes != 0
@@ -276,11 +276,11 @@ struct Closed {
 fn measured(
     store: &Store,
     caller: &str,
-    inputs: &RefCell<BTreeSet<H256>>,
+    inputs: &parking_lot::Mutex<BTreeSet<H256>>,
     close: impl FnOnce() -> Option<RangeInclusive<u32>>,
 ) -> Option<Closed> {
     let before = catalogue(store);
-    reads::reset([crate::store::tests::pool(store), store.closing_pool()], 1 << 12);
+    let reads = reads::reset([crate::store::tests::pool(store), store.closing_pool()], 1 << 12);
     let blocks = close()?;
     let written = written(store, &before);
     let head = store
@@ -293,7 +293,7 @@ fn measured(
         .get(crate::store::HISTORY_HEAD)
         .unwrap()
         .map(|head| head.value());
-    let read = read(&written, &inputs.borrow(), head, &format!("{caller} {blocks:?}"));
+    let read = read(&reads, &written, &inputs.lock(), head, &format!("{caller} {blocks:?}"));
     Some(Closed { blocks, before, written, read })
 }
 
@@ -531,7 +531,9 @@ fn head(pools: &Pools) -> Vec<String> {
                 .unwrap();
             held.clear();
             while let Some(closed) =
-                measured(&store, "close::close", &drained(&store).into(), || store.close().unwrap())
+                measured(&store, "close::close", &parking_lot::Mutex::new(drained(&store)), || {
+                    store.close().unwrap()
+                })
             {
                 closings.push(closed);
             }
@@ -654,14 +656,20 @@ fn execution(pools: &Pools) -> Vec<String> {
             // reason: the block that ends its file range records the range, its last segment
             // spilled as it does.
             if store.chain().is_file_range_end(number) {
-                let inputs = std::rc::Rc::new(RefCell::new(BTreeSet::new()));
-                let recorded = std::rc::Rc::clone(&inputs);
-                crate::close::execution::tests::BEFORE_RECORD.with_borrow_mut(|hook| {
-                    *hook = Some(Box::new(move |run: &Run| {
-                        *recorded.borrow_mut() =
+                let inputs = Arc::new(parking_lot::Mutex::new(BTreeSet::new()));
+                let recorded = Arc::clone(&inputs);
+                crate::probe::tests::once_at(
+                    "Recording",
+                    |site| matches!(site, crate::probe::Site::Recording(Some(_))),
+                    move |site| {
+                        let crate::probe::Site::Recording(Some(crate::probe::Seen(run))) = site
+                        else {
+                            return;
+                        };
+                        *recorded.lock() =
                             run.records.values().map(|record| record.file.hash()).collect();
-                    }));
-                });
+                    },
+                );
                 let hash = header.hash();
                 let closed = measured(&store, "execution", &inputs, || {
                     run.apply_raw(hash, changes, StateVersion::V1).unwrap();

@@ -973,7 +973,7 @@ fn a_close_failing_during_the_stop_is_its_end() {
     let signals = runtime.block_on(async { Signals::capture() }).unwrap();
     let (paused, pause) = std::sync::mpsc::sync_channel::<()>(0);
     let (resume, resumed) = std::sync::mpsc::sync_channel::<()>(0);
-    shukuzo_store::testing::before_close(&store, move || {
+    let _pausing = crate::tests::at_next_sync(directory.path(), move || {
         paused.send(()).unwrap();
         // reason: a dropped sender also resumes the close.
         let _resumed = resumed.recv();

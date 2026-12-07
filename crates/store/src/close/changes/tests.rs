@@ -17,10 +17,6 @@ use shukuzo_core::merkle::{Entry, StorageBytes};
 
 use std::sync::Arc;
 
-mod decodes;
-
-pub(crate) use decodes::DECODES;
-
 #[test]
 fn native_storage_batch_bound_keeps_whole_lists() {
     let mut registry = Registry::new();
@@ -100,9 +96,9 @@ fn native_storage_batch_bound_keeps_whole_lists() {
     );
     let column = larger[0].column_by_name("value").unwrap().slice(0, 1);
     drop(larger);
-    assert!(budget.remaining_shared() < limit);
+    assert!(budget.remaining() < limit);
     drop(column);
-    assert_eq!(budget.remaining_shared(), limit);
+    assert_eq!(budget.remaining(), limit);
 }
 
 #[test]
@@ -157,20 +153,20 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
     let maximum = peak.load(Ordering::Relaxed);
     assert!(retained > 0);
     assert_eq!(current.load(Ordering::Relaxed), retained);
-    assert_eq!(parent.remaining_shared(), parent.limit() - retained);
+    assert_eq!(parent.remaining(), parent.limit() - retained);
     drop((schemas, indices, charge));
     assert_eq!(current.load(Ordering::Relaxed), 0);
-    assert_eq!(parent.remaining_shared(), parent.limit());
+    assert_eq!(parent.remaining(), parent.limit());
     for maximum in [1, retained / 2, maximum - 1] {
         limit.store(maximum, Ordering::Relaxed);
         assert_eq!(capture().err().unwrap().kind(), crate::ErrorKind::Exhausted);
         assert_eq!(current.load(Ordering::Relaxed), 0);
-        assert_eq!(parent.remaining_shared(), parent.limit());
+        assert_eq!(parent.remaining(), parent.limit());
     }
     limit.store(usize::MAX, Ordering::Relaxed);
     drop(capture().unwrap());
     assert_eq!(current.load(Ordering::Relaxed), 0);
-    assert_eq!(parent.remaining_shared(), parent.limit());
+    assert_eq!(parent.remaining(), parent.limit());
 }
 #[derive(Encode, TypeInfo)]
 enum Choice {
@@ -522,7 +518,7 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
                 })
                 .collect::<Vec<_>>();
             let native_calls = crate::tests::calls();
-            DECODES.set(0);
+            crate::probe::tests::clear(crate::probe::Site::ChangesDecoded);
             let batches = storage
                 .decode_versions(
                     &crate::tests::versions(&rows),
@@ -535,7 +531,10 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            ((batches, DECODES.get()), native_calls)
+            (
+                (batches, crate::probe::tests::counted(crate::probe::Site::ChangesDecoded)),
+                native_calls,
+            )
         },
         |count, (batches, decodes)| {
             assert_eq!(*decodes, count);
@@ -695,7 +694,7 @@ fn native_body_projection(
     let versions = crate::tests::bodies(&rows);
     let refused = projection.versions(&versions, Empty::Exclude, budget.charge(0).unwrap());
     assert_eq!(refused.unwrap_err().kind(), crate::ErrorKind::Exhausted);
-    assert_eq!(budget.remaining_shared(), 1);
+    assert_eq!(budget.remaining(), 1);
 
     body.push(0);
     let malformed = Row::new(&1_u32.to_be_bytes(), 1, &body, usize::MAX).unwrap();

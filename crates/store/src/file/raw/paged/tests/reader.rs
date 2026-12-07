@@ -5,33 +5,6 @@ use crate::file::raw::{PayloadKind, size};
 use shukuzo_core::merkle::StorageBytes;
 use std::sync::Arc;
 
-std::thread_local! {
-    /// ArrayIndex parses this thread made.
-    #[expect(clippy::disallowed_types, reason = "a counter of one thread's test reads")]
-    pub(crate) static ARRAY_INDEX_PARSES: core::cell::Cell<usize> =
-        const { core::cell::Cell::new(0) };
-    /// Runs this thread loaded into an entry.
-    #[expect(clippy::disallowed_types, reason = "a counter of one thread's test reads")]
-    pub(crate) static LOADS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    /// Page inspections made while passing runs on this thread.
-    #[expect(clippy::disallowed_types, reason = "a counter of one thread's test reads")]
-    pub(crate) static PASS_PAGES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    /// Runs after an optimistic dictionary-cache miss, before initialization starts.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a hook the test thread sets and the read takes once, never borrowed"
-    )]
-    pub(crate) static DICTIONARY_MISS: core::cell::Cell<Option<Box<dyn FnOnce()>>> =
-        const { core::cell::Cell::new(None) };
-    /// Runs while a reader initializes its missed dictionary, before preparing its tables.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a hook the test thread sets and the read takes once, never borrowed"
-    )]
-    pub(crate) static DICTIONARY_INITIALIZING: core::cell::Cell<Option<Box<dyn FnOnce()>>> =
-        const { core::cell::Cell::new(None) };
-}
-
 /// One version's stored value: a tag (1 plain, 2 hashed) and bytes, or empty for a deletion or an
 /// available-empty body.
 #[derive(Debug, Clone)]
@@ -122,6 +95,11 @@ impl<'file> Pages<'file> {
     /// The identity of the reader's file, which the read counters tell readers apart by.
     pub(crate) fn hash(&self) -> Option<sp_core::H256> {
         self.hash
+    }
+
+    /// Whether the writer returned this reader over the region it just wrote.
+    pub(crate) fn writer_returned(&self) -> bool {
+        self.written
     }
 
     pub(crate) fn domain(&self) -> crate::file::Domain {

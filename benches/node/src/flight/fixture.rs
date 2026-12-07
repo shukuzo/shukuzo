@@ -65,7 +65,7 @@ pub(crate) fn complete(blocks_per_file: u32) -> (Scratch, Arc<Store>) {
             pools: shukuzo_store::Pools {
                 state: pool(),
                 closing: pool(),
-                sync: shukuzo_store::sync::issue,
+                effects: shukuzo_store::sync::issue,
             },
             budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
         },

@@ -1314,14 +1314,6 @@ pub(crate) mod tests {
         }
     }
 
-    thread_local! {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "a test counter that the thread measuring it reads and writes"
-        )]
-        pub(crate) static OLD_VALUE_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    }
-
     /// The `changes` row an earlier build wrote: the version, then the changes' whole SCALE encoding
     /// with their merkle rows, which reads still decode and reload ignores.
     pub(crate) fn earlier_row(version: StateVersion, changes: &Changes) -> Vec<u8> {

@@ -201,7 +201,7 @@ fn point_proof_reads_match_sdk_for_native_and_damaged_nodes() {
                     assert_eq!(proof.iter_nodes().count(), 1);
                     assert!(sdk.is_err(), "the root alone omits the referenced value");
                 }
-                let before = budget.remaining_shared();
+                let before = budget.remaining();
                 let actual = verify::read::read(&finalized, selected, &proof, &keys, &budget);
                 assert_eq!(
                     actual.is_ok(),
@@ -214,14 +214,14 @@ fn point_proof_reads_match_sdk_for_native_and_damaged_nodes() {
                             actual.values(),
                             &sdk.unwrap().into_iter().collect::<BTreeMap<_, _>>()
                         );
-                        assert!(budget.remaining_shared() < before);
+                        assert!(budget.remaining() < before);
                         drop(actual);
                     }
                     Err(error) => {
                         assert!(matches!(error, StoreError::InvalidProof), "{name}: {error:?}");
                     }
                 }
-                assert_eq!(budget.remaining_shared(), before);
+                assert_eq!(budget.remaining(), before);
             }
         }
     }
@@ -247,7 +247,7 @@ fn native_merkle_deltas_reposition_unchanged_boundaries() {
     }])
     .unwrap();
     let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
-    let before = budget.remaining_shared();
+    let before = budget.remaining();
     {
         let mut charge = budget.charge(0).unwrap();
         let next = verify::apply(
@@ -268,7 +268,7 @@ fn native_merkle_deltas_reposition_unchanged_boundaries() {
         assert_eq!(back.depth(0), 0);
         assert_eq!(back.elements()[0].value(), parent.elements()[0].value());
     }
-    assert_eq!(budget.remaining_shared(), before);
+    assert_eq!(budget.remaining(), before);
     let budget = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let error = verify::apply(
@@ -278,7 +278,7 @@ fn native_merkle_deltas_reposition_unchanged_boundaries() {
     )
     .unwrap_err();
     assert!(matches!(error.kind(), ErrorKind::Exhausted));
-    assert_eq!(budget.remaining_shared(), 1);
+    assert_eq!(budget.remaining(), 1);
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn native_merkle_deltas_share_large_unchanged_short_values() {
     .unwrap();
     let actual = verify::retained(parent.elements()).unwrap();
     retained.shrink(retained.bytes().checked_sub(actual).unwrap());
-    let remaining = budget.remaining_shared();
+    let remaining = budget.remaining();
     {
         let mut charge = budget.charge(0).unwrap();
         let next = verify::apply(
@@ -341,10 +341,10 @@ fn native_merkle_deltas_share_large_unchanged_short_values() {
                 if Arc::ptr_eq(old, new)
         ));
     }
-    assert_eq!(budget.remaining_shared(), remaining);
+    assert_eq!(budget.remaining(), remaining);
     drop(parent);
     drop(retained);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 /// Computed roots need no workspace, so only code identities grow the existing rows' charge.
@@ -419,8 +419,8 @@ fn proven_code_identities_are_charged_before_the_fold() {
             0,
             "code identities must not allocate before their refused admission"
         );
-        assert_eq!(admitted.remaining_shared(), admitted.limit());
-        assert_eq!(tight.remaining_shared(), tight.limit());
+        assert_eq!(admitted.remaining(), admitted.limit());
+        assert_eq!(tight.remaining(), tight.limit());
     }
 }
 
@@ -466,7 +466,7 @@ fn point_proof_admission_refusals_preserve_their_cause_and_release_charges() {
         let proven = verify::read::read(&finalized, selected, &proof, &keys, &budget).unwrap();
         assert_eq!(proven.values(), &entries);
         drop(proven);
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
         let root =
             proof.iter_nodes().find(|node| BlakeTwo256::hash(node) == header.state_root).unwrap();
         let index_bytes = 2 * (11 * size_of::<(H256, &[u8])>() + 16 * size_of::<usize>());
@@ -497,8 +497,8 @@ fn point_proof_admission_refusals_preserve_their_cause_and_release_charges() {
             if name == "second value" {
                 assert!(observed.earlier_value);
             }
-            assert_eq!(admitted.remaining_shared(), admitted.limit(), "{name}");
-            assert_eq!(budget.remaining_shared(), budget.limit(), "{name}");
+            assert_eq!(admitted.remaining(), admitted.limit(), "{name}");
+            assert_eq!(budget.remaining(), budget.limit(), "{name}");
         }
     }
 }

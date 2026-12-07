@@ -64,7 +64,7 @@ fn open(
             pools: shukuzo_store::Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: shukuzo_store::sync::testing::observed,
+                effects: shukuzo_store::sync::testing::observed,
             },
             budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
         },
@@ -390,7 +390,7 @@ fn forced_reset_below_the_trust_floor_has_no_derived_set() {
             pools: shukuzo_store::Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: shukuzo_store::sync::testing::observed,
+                effects: shukuzo_store::sync::testing::observed,
             },
             budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
         },
@@ -502,7 +502,7 @@ fn first_hard_fork_is_the_finality_trust_floor() {
                     closing: Arc::new(
                         rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
                     ),
-                    sync: shukuzo_store::sync::testing::observed,
+                    effects: shukuzo_store::sync::testing::observed,
                 },
                 budgets: shukuzo_store::Budgets { cache_bytes: 1 << 20 },
             },

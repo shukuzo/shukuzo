@@ -28,11 +28,11 @@ fn canonical_hash_matches_sdk_and_hashing_uses_its_admitted_exact_buffer() {
         assert_eq!(transaction.hash, expected);
         assert_eq!(allocated.allocations, 3);
         assert_eq!(allocated.bytes, u64::try_from(size + TRANSACTION_BYTES).unwrap());
-        assert_eq!(bytes.remaining_shared(), size);
-        assert_eq!(metadata.remaining_shared(), 0);
+        assert_eq!(bytes.remaining(), size);
+        assert_eq!(metadata.remaining(), 0);
         drop(transaction);
-        assert_eq!(bytes.remaining_shared(), bytes.limit());
-        assert_eq!(metadata.remaining_shared(), metadata.limit());
+        assert_eq!(bytes.remaining(), bytes.limit());
+        assert_eq!(metadata.remaining(), metadata.limit());
     }
 }
 
@@ -47,8 +47,8 @@ fn hash_workspace_refusal_allocates_no_buffer_sized_by_the_extrinsic() {
         let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
         assert!(matches!(result, Err(Error::ImmediatelyDropped)));
         assert!(allocated.bytes < 512, "refused hash workspace allocated {allocated:?}");
-        assert_eq!(bytes.remaining_shared(), bytes.limit());
-        assert_eq!(metadata.remaining_shared(), metadata.limit());
+        assert_eq!(bytes.remaining(), bytes.limit());
+        assert_eq!(metadata.remaining(), metadata.limit());
     }
 }
 

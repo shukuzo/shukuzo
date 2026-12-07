@@ -165,19 +165,11 @@ pub(crate) fn latest<'catalogue>(
     entry: &Entry,
     block: u32,
 ) -> Option<Catalogued<'catalogue>> {
-    counted();
+    crate::probe::count(crate::probe::Site::SnapshotLookup, 1);
     let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
     catalogue
         .nearest(&((kind.clone(), 0)..=(kind, block)), Direction::Reverse)
         .map(|(key, held)| Catalogued { key, held })
-}
-
-/// Counts one catalogue lookup, which the tests read to show a selection makes one.
-fn counted() {
-    cfg_select! {
-        test => super::tests::SNAPSHOT_LOOKUPS.set(super::tests::SNAPSHOT_LOOKUPS.get() + 1),
-        _ => {}
-    }
 }
 
 /// The sources [`source`] selects at `block` from `latest`, the entry's latest snapshot at or

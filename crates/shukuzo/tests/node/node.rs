@@ -138,7 +138,7 @@ pub(crate) fn store(
             shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(threads).build()?),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(threads).build()?),
-                sync: shukuzo_store::sync::testing::observed,
+                effects: shukuzo_store::sync::testing::observed,
             },
             shukuzo_store::SeedableRandomState::fixed(),
         ),

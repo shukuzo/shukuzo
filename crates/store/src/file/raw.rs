@@ -283,17 +283,6 @@ pub struct RowBounds {
     pub chronological: u64,
 }
 
-/// Counts the bytes one row moved within its own buffer, for the test that proves a read moves
-/// them once.
-fn moved(bytes: usize) {
-    cfg_select! {
-        test => tests::reads::MOVED.set(tests::reads::MOVED.get() + bytes),
-        _ => {
-            let _ = bytes;
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PayloadKind {
     Storage,
@@ -416,7 +405,7 @@ impl Row {
             return Ok(None);
         };
         let (start, length) = (self.bytes.len() - value.len(), value.len());
-        moved(length);
+        crate::probe::count(crate::probe::Site::RowBytesMoved, length);
         #[expect(
             clippy::disallowed_methods,
             reason = "start is the row's length less the length of a suffix of it"
@@ -871,27 +860,37 @@ pub(crate) mod tests {
         }
     }
 
-    /// Value pages decoded through a writer-returned reader, which closing must not read back.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "reader threads add to the count while the test reads it"
-    )]
-    pub(crate) static WRITTEN_PAYLOAD_DECODES: core::sync::atomic::AtomicUsize =
-        core::sync::atomic::AtomicUsize::new(0);
-
-    /// Logical-count walks of a writer-returned reader, whose writer already counted its rows.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "reader threads add to the count while the test reads it"
-    )]
-    pub(crate) static WRITTEN_LOGICAL_COUNTS: core::sync::atomic::AtomicUsize =
-        core::sync::atomic::AtomicUsize::new(0);
+    /// The pages decoded through a writer-returned reader, which no closing may read back, and
+    /// the logical-count walks of such a reader, whose writer already counted its rows: counted on
+    /// every thread while the returned watch lives.
+    pub(crate) fn watch_written()
+    -> (crate::probe::tests::Everywhere, Arc<parking_lot::Mutex<[usize; 2]>>) {
+        crate::probe::tests::Everywhere::watch(|counts: &mut [usize; 2], site, _| match site {
+            crate::probe::Site::PageDecoded {
+                pages: crate::probe::Seen(pages),
+                part: None | Some(paged::Part::Values),
+            } if pages.writer_returned() => {
+                counts[0] += 1;
+            }
+            crate::probe::Site::LogicalWalked(crate::probe::Seen(pages))
+                if pages.writer_returned() =>
+            {
+                counts[1] += 1;
+            }
+            _ => {}
+        })
+    }
 
     /// Reads of kept files by file hash, so closing tests can name every read of a file the same
-    /// closing wrote. A test's counts are its own `Sink`, which only the threads it names count
-    /// into; the table never grows while it counts, and threads without a sink allocate nothing.
+    /// closing wrote. A test's counts are its own `Sink`, which only the threads that count into
+    /// its table add to; the tally never grows while it counts.
     pub(crate) mod reads {
+        use parking_lot::Mutex;
         use sp_core::H256;
+
+        use crate::file::raw::paged::Part;
+        use crate::probe::tests::Table;
+        use crate::probe::{Seen, Site};
 
         #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
         #[expect(
@@ -917,153 +916,120 @@ pub(crate) mod tests {
             pub(crate) repeated_walks: usize,
         }
 
-        /// One test's counts, which every thread it counts on adds to.
-        pub(crate) struct Sink {
-            counts: parking_lot::Mutex<Vec<(H256, Counts)>>,
-            walked: parking_lot::Mutex<Vec<(H256, u64)>>,
+        /// The counts of each file, and the regions walked.
+        #[derive(Debug)]
+        struct Tally {
+            counts: Vec<(H256, Counts)>,
+            walked: Vec<(H256, u64)>,
         }
 
-        std::thread_local! {
-            /// PageIndex checks this thread made, one per region read from its file rather than
-            /// the store's cache.
-            #[expect(
-                clippy::disallowed_types,
-                reason = "a counter of one thread, which no other thread reads"
-            )]
-            pub(crate) static INDEX_CHECKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-            /// Bytes this thread's rows moved within their own buffers after a read filled them.
-            #[expect(
-                clippy::disallowed_types,
-                reason = "a counter of one thread, which no other thread reads"
-            )]
-            pub(crate) static MOVED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-            /// Keys dictionaries this thread prepared for decoding.
-            #[expect(
-                clippy::disallowed_types,
-                reason = "a counter of one thread, which no other thread reads"
-            )]
-            pub(crate) static DICTIONARY_PREPARES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-            #[expect(
-                clippy::disallowed_types,
-                reason = "a flag of one thread, which no other thread reads"
-            )]
-            static JOINING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-            /// The sink this thread's reads count into; a thread without one counts nothing.
-            static SINK: parking_lot::Mutex<Option<std::sync::Arc<Sink>>> =
-                const { parking_lot::Mutex::new(None) };
-        }
-
-        impl Sink {
-            /// Empty counts with room for `files`, so counting allocates nothing.
-            pub(crate) fn new(files: usize) -> std::sync::Arc<Self> {
-                std::sync::Arc::new(Self {
-                    counts: parking_lot::Mutex::new(Vec::with_capacity(files)),
-                    walked: parking_lot::Mutex::new(Vec::with_capacity(files)),
-                })
-            }
-
-            /// Makes the calling thread's reads count here.
-            pub(crate) fn count(self: &std::sync::Arc<Self>) {
-                SINK.with(|sink| *sink.lock() = Some(std::sync::Arc::clone(self)));
-            }
-
-            /// The counts of the file `hash`; a file no reader touched counted nothing.
-            pub(crate) fn of(&self, hash: H256) -> Counts {
-                match self.counts.lock().iter().find(|(held, _)| *held == hash) {
-                    Some((_, counts)) => *counts,
-                    None => Counts::default(),
-                }
-            }
-
-            fn add(&self, hash: H256, count: impl FnOnce(&mut Counts)) {
-                let mut counts = self.counts.lock();
-                match counts.iter_mut().find(|(held, _)| *held == hash) {
+        impl Tally {
+            fn add(&mut self, hash: Option<H256>, count: impl FnOnce(&mut Counts)) {
+                let Some(hash) = hash else { return };
+                match self.counts.iter_mut().find(|(held, _)| *held == hash) {
                     Some((_, counts)) => count(counts),
                     None => {
                         let mut counted = Counts::default();
                         count(&mut counted);
-                        counts.push((hash, counted));
+                        self.counts.push((hash, counted));
                     }
                 }
             }
 
-            fn walk(&self, hash: H256, region: u64) {
-                let repeated = {
-                    let mut walked = self.walked.lock();
-                    let repeated = walked.contains(&(hash, region));
-                    if !repeated {
-                        walked.push((hash, region));
-                    }
-                    repeated
-                };
-                self.add(hash, |counts| {
+            fn walk(&mut self, hash: Option<H256>, region: u64) {
+                let Some(hash) = hash else { return };
+                let repeated = self.walked.contains(&(hash, region));
+                if !repeated {
+                    self.walked.push((hash, region));
+                }
+                self.add(Some(hash), |counts| {
                     counts.walks += 1;
                     counts.repeated_walks += usize::from(repeated);
                 });
             }
         }
 
-        pub(crate) fn add(hash: Option<H256>, count: impl FnOnce(&mut Counts)) {
-            SINK.with(|sink| {
-                if let (Some(sink), Some(hash)) = (&*sink.lock(), hash) {
-                    sink.add(hash, count);
+        /// One test's counts, which every thread that counts into the table it was made in adds
+        /// to.
+        #[derive(Debug)]
+        #[clippy::has_significant_drop]
+        pub(crate) struct Sink {
+            table: Table,
+            number: u64,
+            tally: std::sync::Arc<Mutex<Tally>>,
+        }
+
+        impl Sink {
+            /// Empty counts with room for `files`, so counting allocates nothing, kept from the
+            /// sites of the calling thread's table.
+            pub(crate) fn new(files: usize) -> Self {
+                let tally = std::sync::Arc::new(Mutex::new(Tally {
+                    counts: Vec::with_capacity(files),
+                    walked: Vec::with_capacity(files),
+                }));
+                let kept = std::sync::Arc::clone(&tally);
+                let table = crate::probe::tests::here();
+                let number = table.on(move |site, _| {
+                    let mut tally = kept.lock();
+                    match site {
+                        Site::PagesOpened(Seen(pages)) => {
+                            tally.add(pages.hash(), |counts| counts.opens += 1)
+                        }
+                        Site::CacheHit(Seen(pages)) => {
+                            tally.add(pages.hash(), |counts| counts.cache_hits += 1)
+                        }
+                        Site::LongHeaderChecked(Seen(pages)) => {
+                            tally.add(pages.hash(), |counts| counts.long_header_checks += 1);
+                        }
+                        Site::PageDecoded {
+                            pages: Seen(pages),
+                            part: None | Some(Part::Values),
+                        } => {
+                            tally.add(pages.hash(), |counts| counts.payload_decodes += 1);
+                        }
+                        Site::PageDecoded { pages: Seen(pages), part: Some(_) } => {
+                            let joining = crate::probe::tests::here().live_here(Site::Joining) > 0;
+                            tally.add(pages.hash(), |counts| {
+                                if joining {
+                                    counts.joined_keys_decodes += 1;
+                                } else {
+                                    counts.keys_decodes += 1;
+                                }
+                            });
+                        }
+                        Site::Walked(Seen(keys)) => tally.walk(keys.hash(), keys.region()),
+                        _ => {}
+                    }
+                    crate::probe::tests::Hooked::Again
+                });
+                Self { table, number, tally }
+            }
+
+            /// Makes the calling thread's reads count here.
+            pub(crate) fn count(&self) {
+                crate::probe::tests::enter(&self.table);
+            }
+
+            /// The counts of the file `hash`; a file no reader touched counted nothing.
+            pub(crate) fn of(&self, hash: H256) -> Counts {
+                match self.tally.lock().counts.iter().find(|(held, _)| *held == hash) {
+                    Some((_, counts)) => *counts,
+                    None => Counts::default(),
                 }
-            });
+            }
+        }
+
+        impl Drop for Sink {
+            fn drop(&mut self) {
+                self.table.off(self.number);
+            }
         }
 
         /// Counts the reads of `pools`' threads and the calling thread into new counts with room
-        /// for `files`, which `of` then reads on the calling thread.
-        pub(crate) fn reset(pools: [&rayon::ThreadPool; 2], files: usize) {
-            let sink = Sink::new(files);
-            for pool in pools {
-                let _ = pool.broadcast(|_| sink.count());
-            }
-            sink.count();
-        }
-
-        /// The counts of the file `hash` since this thread's last `reset`.
-        pub(crate) fn of(hash: H256) -> Counts {
-            SINK.with(|sink| match &*sink.lock() {
-                Some(sink) => sink.of(hash),
-                None => panic!("reads counted without a reset on this thread"),
-            })
-        }
-
-        pub(crate) fn walk(hash: Option<H256>, region: u64) {
-            SINK.with(|sink| {
-                if let (Some(sink), Some(hash)) = (&*sink.lock(), hash) {
-                    sink.walk(hash, region);
-                }
-            });
-        }
-
-        pub(crate) fn keys(hash: Option<H256>) {
-            let joining = JOINING.get();
-            add(hash, |counts| {
-                if joining {
-                    counts.joined_keys_decodes += 1;
-                } else {
-                    counts.keys_decodes += 1;
-                }
-            });
-        }
-
-        /// Marks the calling thread as joining a file's keys to their flat rows until the guard
-        /// drops.
-        #[clippy::has_significant_drop]
-        pub(crate) struct Joining;
-
-        impl Joining {
-            pub(crate) fn enter() -> Self {
-                JOINING.set(true);
-                Self
-            }
-        }
-
-        impl Drop for Joining {
-            fn drop(&mut self) {
-                JOINING.set(false);
-            }
+        /// for `files`.
+        pub(crate) fn reset(pools: [&rayon::ThreadPool; 2], files: usize) -> Sink {
+            crate::probe::tests::share(&pools);
+            Sink::new(files)
         }
     }
 

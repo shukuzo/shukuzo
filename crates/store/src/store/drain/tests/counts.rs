@@ -27,54 +27,21 @@ struct Counts {
     call_peak: usize,
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "the counters are plain Copy data written by one test thread"
-)]
-use core::cell::Cell;
-
-thread_local! {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the counts are plain Copy data written by one test thread"
-    )]
-    static COUNTS: Cell<Counts> = const { Cell::new(Counts {
-        generations: 0,
-        blocks: 0,
-        journals: 0,
-        reloads: 0,
-        reload_bytes: 0,
-        outputs: 0,
-        preparation_peak: 0,
-        prepared_bytes: 0,
-        call_peak: 0,
-    }) };
-}
-
-pub(crate) fn selected(generations: usize) {
-    let mut counts = COUNTS.get();
-    counts.generations = counts.generations.max(generations);
-    COUNTS.set(counts);
-}
-
-pub(crate) fn loaded(journals: usize) {
-    let mut counts = COUNTS.get();
-    counts.journals = counts.journals.max(journals);
-    COUNTS.set(counts);
-}
-
-pub(crate) fn prepared(blocks: usize, outputs: usize) {
-    let mut counts = COUNTS.get();
-    counts.blocks = counts.blocks.max(blocks);
-    counts.outputs = counts.outputs.max(outputs);
-    COUNTS.set(counts);
-}
-
-pub(crate) fn preparing() {
-    let mut counts = COUNTS.get();
-    counts.preparation_peak = counts.preparation_peak.max(crate::tests::peak());
-    counts.prepared_bytes = counts.prepared_bytes.max(crate::tests::live().max(0).cast_unsigned());
-    COUNTS.set(counts);
+/// What the drains of this thread handle while the watch lives.
+fn watch() -> crate::probe::tests::Watch<Counts> {
+    use crate::probe::Site;
+    crate::probe::tests::Watch::new(|counts: &mut Counts, site, amount| match site {
+        Site::DrainSelected => counts.generations = counts.generations.max(amount),
+        Site::DrainLoaded => counts.journals = counts.journals.max(amount),
+        Site::DrainBlocks => counts.blocks = counts.blocks.max(amount),
+        Site::DrainOutputs => counts.outputs = counts.outputs.max(amount),
+        Site::DrainPreparing => {
+            counts.preparation_peak = counts.preparation_peak.max(crate::tests::peak());
+            counts.prepared_bytes =
+                counts.prepared_bytes.max(crate::tests::live().max(0).cast_unsigned());
+        }
+        _ => {}
+    })
 }
 
 struct Held {
@@ -197,7 +164,7 @@ fn workspace_measurement(entries: u32) -> Workspace {
         .collect::<std::collections::BTreeSet<_>>()
         .len();
     let sizes = [inventory_rows, inventory_rows + changes].map(|rows| rows * size_of::<Element>());
-    COUNTS.set(Counts::default());
+    let drained_counts = watch();
     let closing = held.store.closing.lock();
     let window = crate::tests::merkle::Window::new();
     let reading = crate::tests::journals::Reading::new();
@@ -208,7 +175,7 @@ fn workspace_measurement(entries: u32) -> Workspace {
     let (rows_live, rows_peak) = window.counts();
     drop(window);
     let live = crate::tests::live();
-    let prepared = COUNTS.get();
+    let prepared = drained_counts.get();
     writeln!(
         std::io::stdout().lock(),
         "merkle inventory_rows={inventory_rows} changed_blocks={SEGMENT_BLOCKS} changed_entries={changes} array_sizes={sizes:?} inventory_arrays={arrays:?} parent_rows_peak={rows_peak} preparation_peak={} prepared_bytes={} call_peak={peak} live_delta={live} reloads={} reload_bytes={} cursor_peak={} record_peak={} record_bytes_peak={} output_bytes={} writer_buffer_peak={} reader_buffer_peak={}",
@@ -298,7 +265,7 @@ fn measure(held: &Held, cache_bytes: u64) -> Vec<Counts> {
         let mut changed = store.changed().unwrap();
         let mut context = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut changed).poll(&mut context).is_pending());
-        COUNTS.set(Counts::default());
+        let drained_counts = watch();
         let reading = crate::tests::journals::Reading::new();
         let (drained, peak) = crate::tests::allocated(|| store.drain(&closing, None).unwrap());
         let reads = reading.counts();
@@ -306,7 +273,7 @@ fn measure(held: &Held, cache_bytes: u64) -> Vec<Counts> {
         assert_eq!(reads.live, 0, "{reads:?}");
         assert_eq!(reads.live_bytes, 0, "{reads:?}");
         assert!(drained);
-        let mut counts = COUNTS.get();
+        let mut counts = drained_counts.get();
         counts.reloads = reads.peak;
         counts.reload_bytes = reads.peak_bytes;
         counts.call_peak = peak;
@@ -391,7 +358,7 @@ fn drain_workspace_is_one_segment_after_finality() {
 fn journal_buffers_loaded_after_preparation_are_counted() {
     let held = held(256, 15, 4096, 0);
     let reading = crate::tests::journals::Reading::new();
-    preparing();
+    crate::probe::reach(crate::probe::Site::DrainPreparing);
     let handles: Vec<_> = held
         .store
         .overlay

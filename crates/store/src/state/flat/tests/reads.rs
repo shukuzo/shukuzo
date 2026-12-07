@@ -178,7 +178,7 @@ fn drained_writes(block: u32) -> Writes {
 /// cache.
 #[derive(Debug, PartialEq, Eq)]
 struct Cost {
-    rows: u64,
+    rows: usize,
     files: usize,
     pages: u64,
 }
@@ -203,9 +203,9 @@ fn point(
     // and the files' fences in memory: the row's leaf and each page the read decodes.
     store.core().cache.clear();
     store.core().values.clear();
-    crate::history::tests::POINT_GETS.set(0);
+    crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
     let (_, warm) = read_point(store, entry, key, block);
-    let cold = crate::history::tests::POINT_GETS.get()
+    let cold = u64::try_from(crate::probe::tests::counted(crate::probe::Site::FlatRowGot)).unwrap()
         + warm
             .iter()
             .map(
@@ -218,11 +218,11 @@ fn point(
                  }| decodes,
             )
             .sum::<u64>();
-    crate::history::tests::POINT_GETS.set(0);
+    crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
     let (row, reads) = read_point(store, entry, key, block);
     let row = row.unwrap().map(|row| stored(&row));
     let cost = Cost {
-        rows: crate::history::tests::POINT_GETS.get(),
+        rows: crate::probe::tests::counted(crate::probe::Site::FlatRowGot),
         files: reads.len(),
         pages: reads
             .iter()

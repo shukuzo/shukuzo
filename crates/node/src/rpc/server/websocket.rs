@@ -1083,7 +1083,7 @@ mod tests {
         };
         let mut output = Output::default();
         super::queue(&mut output, Some(reply));
-        let charged = root.limit() - root.remaining_shared();
+        let charged = root.limit() - root.remaining();
         assert!(
             charged >= expected.len(),
             "the SDK channel retains {} reply bytes but charges only {charged}",
@@ -1104,7 +1104,7 @@ mod tests {
         .unwrap()
         .unwrap();
         super::frame(&mut output, super::TEXT, Chunk::from(message));
-        let charged = root.limit() - root.remaining_shared();
+        let charged = root.limit() - root.remaining();
         assert!(charged >= expected.len());
         assert!(
             charged <= expected.len() + 4096,
@@ -1125,7 +1125,7 @@ mod tests {
         .unwrap();
         output.write(&socket).unwrap();
         assert!(!output.is_empty(), "the large reply must remain partly queued");
-        assert!(root.limit() - root.remaining_shared() >= expected.len());
+        assert!(root.limit() - root.remaining() >= expected.len());
         let (header, size) = super::header(super::TEXT, expected.len());
         let mut framed = Vec::from(&header[..size]);
         framed.extend_from_slice(&expected);
@@ -1142,7 +1142,7 @@ mod tests {
         .await
         .0
         .unwrap();
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
     }
 
     #[tokio::test]
@@ -1243,7 +1243,7 @@ mod tests {
         drop(output);
         drop(expected);
         assert!(
-            root.remaining_shared() < root.limit(),
+            root.remaining() < root.limit(),
             "the SDK's original copies still own their charges"
         );
         let mut output = Output::default();
@@ -1251,7 +1251,7 @@ mod tests {
             super::queue(&mut output, Some(reply));
         }
         assert!(output.is_empty());
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
     }
 
     #[tokio::test]

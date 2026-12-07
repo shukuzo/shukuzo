@@ -18,7 +18,6 @@ use rpds::RedBlackTreeMapSync;
 use sp_core::H256;
 
 use crate::changes::{Changes, StorageRows};
-use crate::state::kept::reads;
 use crate::state::widen;
 use crate::store::SEGMENT_BLOCKS;
 use crate::{block, generation};
@@ -458,12 +457,12 @@ impl Map {
     /// The newest write of `key` in `trie`, a deletion included, found by one descent.
     fn get(&self, trie: Trie<'_>, key: &[u8]) -> Option<&Write> {
         let mut node = self.root(trie)?;
-        reads::record(|counts| counts.held_probes += 1);
+        crate::probe::count(crate::probe::Site::HeldProbe, 1);
         loop {
             match node {
                 Node::Leaf(writes) => {
                     let at = writes.binary_search_by(|write| order(write, key)).ok()?;
-                    reads::record(|counts| counts.held_answers += 1);
+                    crate::probe::count(crate::probe::Site::HeldAnswer, 1);
                     return writes.get(at);
                 }
                 Node::Inner(slots) => {
@@ -483,7 +482,7 @@ impl Map {
         };
         let mut cursor = Cursor { path: Vec::new(), leaf: None };
         let Some(root) = self.root(trie) else { return cursor };
-        reads::record(|counts| counts.held_seeks += 1);
+        crate::probe::count(crate::probe::Site::HeldSeek, 1);
         cursor.path.reserve_exact(MAX_LEVELS);
         let mut node = root.clone();
         let writes = loop {
@@ -534,7 +533,7 @@ impl Cursor {
     /// Moves to the next key. Past the last key it stays there.
     pub(crate) fn advance(&mut self) {
         if let Some((writes, at)) = self.leaf.take() {
-            reads::record(|counts| counts.held_steps += 1);
+            crate::probe::count(crate::probe::Site::HeldStep, 1);
             self.enter(writes, at + 1);
         }
     }

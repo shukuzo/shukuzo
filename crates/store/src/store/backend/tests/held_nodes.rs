@@ -43,7 +43,8 @@ fn persisted_branches_read_no_flat_rows() {
             store.core.state_writes.database_reads.get() > flat_before,
             "uncached exact flat gets reach the database"
         );
-        crate::state::kept::tests::FLAT_PROBES.set((0, 0));
+        crate::probe::tests::clear(crate::probe::Site::ExactFlatGet);
+        crate::probe::tests::clear(crate::probe::Site::RangeFlatRead);
         let trie_before = store.core.state_writes.database_reads.get();
         let actual = sp_state_machine::TrieBackendStorage::get(
             state.as_trie_backend().backend_storage(),
@@ -53,7 +54,13 @@ fn persisted_branches_read_no_flat_rows() {
         .unwrap();
         let actual_bytes = store.core.state_writes.database_reads.get() - trie_before;
         assert_eq!(actual.as_deref(), Some(expected.as_slice()));
-        assert_eq!(crate::state::kept::tests::FLAT_PROBES.get(), (0, 0));
+        assert_eq!(
+            (
+                crate::probe::tests::counted(crate::probe::Site::ExactFlatGet),
+                crate::probe::tests::counted(crate::probe::Site::RangeFlatRead)
+            ),
+            (0, 0)
+        );
         assert_eq!(actual_bytes, branch_bytes, "only the branch is read");
     }
 }

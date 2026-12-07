@@ -14,7 +14,7 @@ use shukuzo_test_utils::wait;
 use sp_consensus_babe::digests::{PreDigest, SecondaryPlainPreDigest};
 use sp_core::Pair as _;
 
-use crate::service::consensus::{ConsensusRequest, Shutdown, Voter, Voting, spawn_voter};
+use crate::service::consensus::{Shutdown, Voter, Voting, spawn_voter};
 
 mod babe_rpc;
 
@@ -136,7 +136,7 @@ async fn crossed_consensus_has_zero_sdk_writers() {
         assert_eq!(voter.strong_count(), 0, "zero voter auxiliary writers");
         assert!(imports.requests.is_closed());
         assert!(imports.finality.is_closed());
-        let before = store.root_updates();
+        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
         let closed = imports.import_block(incoming(third.clone())).await.unwrap_err();
         assert!(
             matches!(&closed, sp_consensus::Error::ClientImport(message)
@@ -153,7 +153,7 @@ async fn crossed_consensus_has_zero_sdk_writers() {
             .await
             .is_err()
         );
-        assert_eq!(store.root_updates() - before, 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 0);
         assert_eq!(writes.load(Ordering::SeqCst), 1);
         assert_eq!(partial.parts.client.get_aux(b"crossing").unwrap(), Some(b"before".to_vec()));
         let bytes = partial
@@ -448,9 +448,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         let refused = sc_consensus::Verifier::verify(engines, block).await.err().unwrap();
         assert!(refused.contains("Bad signature"), "slot {slot}: {refused}");
     }
-    let (reply, result) = tokio::sync::oneshot::channel();
-    engines.requests.send(ConsensusRequest::Babe(reply)).await.unwrap();
-    assert_eq!(result.await.unwrap(), (1, false));
+    assert_eq!(babe_rpc::constructions(engines), (1, false));
 
     let publication = engines.state();
     let initial = Arc::clone(&*publication.borrow());
@@ -540,15 +538,13 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     assert_eq!(received.strong_count(), 0);
     assert!(Arc::ptr_eq(&selected, &*publication.borrow()));
     assert_eq!(babe_rpc::unchanged(&rpc, engines).await, before_import);
-    let before = store.root_updates();
+    let before = shukuzo_store::sync::testing::counts(&store).root_updates;
     for _ in 0..100 {
         let reader = engines.state();
         assert!(Arc::ptr_eq(&selected, &*reader.borrow()));
     }
-    let (reply, result) = tokio::sync::oneshot::channel();
-    engines.requests.send(ConsensusRequest::Babe(reply)).await.unwrap();
-    assert_eq!(result.await.unwrap(), (1, true));
-    assert_eq!(store.root_updates() - before, 0);
+    assert_eq!(babe_rpc::constructions(engines), (1, true));
+    assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 0);
 
     drop(rpc);
     let closed = store.closed();
@@ -585,14 +581,16 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     let publication = partial.parts.consensus.state();
     let selected = Arc::clone(&*publication.borrow());
     assert!(matches!(selected.as_ref(), crate::service::ConsensusMode::Babe(_)));
-    let before = store.root_updates();
+    let before = shukuzo_store::sync::testing::counts(&store).root_updates;
     for _ in 0..100 {
         assert!(Arc::ptr_eq(&selected, &*partial.parts.consensus.state().borrow()));
     }
-    let (reply, result) = tokio::sync::oneshot::channel();
-    partial.parts.consensus.requests.send(ConsensusRequest::Babe(reply)).await.unwrap();
-    assert_eq!(result.await.unwrap(), (0, true), "one startup construction, zero from reads");
-    assert_eq!(store.root_updates() - before, 0);
+    assert_eq!(
+        babe_rpc::constructions(&partial.parts.consensus),
+        (0, true),
+        "one startup construction, zero from reads"
+    );
+    assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 0);
     drop(rpc);
     drop(store);
     drop((

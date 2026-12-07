@@ -970,7 +970,7 @@ fn lookup_budget_refusal_publishes_nothing_and_the_derive_charges_no_query_memor
             )
             .unwrap(),
     );
-    let admitted = budget.remaining_shared();
+    let admitted = budget.remaining();
     decline.store(true, Ordering::Relaxed);
     let error =
         lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap_err();
@@ -981,7 +981,7 @@ fn lookup_budget_refusal_publishes_nothing_and_the_derive_charges_no_query_memor
     assert!(attempts.load(Ordering::Relaxed) > 1);
     assert_eq!(ready_chunks(&store, &index), []);
     assert_eq!(store.revision(), before);
-    assert_eq!(budget.remaining_shared(), admitted);
+    assert_eq!(budget.remaining(), admitted);
 
     decline.store(false, Ordering::Relaxed);
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
@@ -1007,7 +1007,7 @@ fn lookup_budget_refusal_publishes_nothing_and_the_derive_charges_no_query_memor
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), before + 1);
     drop((charge, pinned));
-    assert_eq!(budget.remaining_shared(), admitted);
+    assert_eq!(budget.remaining(), admitted);
     drop(history);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }

@@ -1,7 +1,7 @@
 use crate::rpc::eth::simulation::Simulation;
 use crate::rpc::eth::tests::read::{committing, import, import_storage};
 use crate::rpc::eth::tests::{Native, native, response, result};
-use core::{fmt::Write as _, sync::atomic::Ordering};
+use core::fmt::Write as _;
 use evm_core::{ExitError, ExitReason, ExitRevert, ExitSucceed};
 use parity_scale_codec::Encode as _;
 use sc_transaction_pool_api::{
@@ -81,7 +81,7 @@ async fn pending_nonce_advances_only_matching_first_ready_tags() {
         result(&rpc, "eth_getTransactionCount", json!([queued_account, "pending"])).await,
         "0x7",
     );
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(node.memo.executions(), 1);
 }
 
 fn exports(
@@ -699,5 +699,5 @@ async fn a_pending_transaction_poll_filters_the_waiting_extrinsics_of_a_block_in
     }
     let hashes: Vec<_> = found.iter().map(ethereum::TransactionV3::hash).collect();
     assert_eq!(result(&filters, "eth_getFilterChanges", json!([id])).await, json!(hashes));
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(node.memo.executions(), 1);
 }

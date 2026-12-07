@@ -524,7 +524,7 @@ fn applied_state(
         file::Range::Snapshot(_) | file::Range::Segment(_) => (Arc::clone(published), None),
     };
     if matches!(closing, file::Range::Changes(_)) {
-        let _ = store.core().fault(crate::store::Site::Applied);
+        store.core().reach(crate::probe::Site::Fault(crate::store::Site::Applied));
     }
     let view = Arc::clone(&viewed.published.view);
     let state = store.state_with_hash(
@@ -935,7 +935,7 @@ fn record_files(
     let (mut dropped, leaving) =
         leaving_entries(store, &latest.published, origin, end, segmented, &written)?;
     let (removed, generated) = replaced_identities(store, &written)?;
-    let _ = store.core().fault(crate::store::Site::Written);
+    store.core().reach(crate::probe::Site::Fault(crate::store::Site::Written));
     let files_guard = store.core().files.write();
     let writing_guard = store.core().writing.lock();
     let transaction = store.core().db.begin_write()?;
@@ -964,7 +964,7 @@ fn record_files(
     parking_lot::MutexGuard::unlock_fair(writing_guard);
     drop(files_guard);
     if matches!(closing, file::Range::Changes(_)) {
-        let _ = store.core().fault(crate::store::Site::Recorded);
+        store.core().reach(crate::probe::Site::Fault(crate::store::Site::Recorded));
     }
     if let Some(nodes) = &applied_nodes {
         store.core().retired_nodes.lock().queue(nodes);
@@ -1835,9 +1835,9 @@ fn record_file(
             }
             Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => None,
         };
-        let _joining_guard = joining();
+        let _joining_guard = crate::probe::held(crate::probe::Site::Joining, 1);
         let keys = points.keys();
-        walked(keys);
+        crate::probe::reach(crate::probe::Site::Walked(crate::probe::Seen(keys)));
         let mut runs = keys.runs(&Bound::Unbounded);
         while let Some(run) = runs.next()? {
             match &child {
@@ -1944,24 +1944,6 @@ impl Written {
             range: self.record.range.clone(),
             blocks: core::mem::take(&mut self.blocks),
             runs,
-        }
-    }
-}
-
-/// Marks the calling thread as joining a file's keys to their flat rows while the result lives.
-fn joining() -> impl Sized {
-    cfg_select! {
-        test => file::raw::tests::reads::Joining::enter(),
-        _ => {}
-    }
-}
-
-/// Records one walk of a file's keys region.
-fn walked(keys: &file::raw::paged::Pages<'_>) {
-    cfg_select! {
-        test => file::raw::tests::reads::walk(keys.hash(), keys.region()),
-        _ => {
-            let _ = keys;
         }
     }
 }
@@ -2365,7 +2347,7 @@ pub(crate) fn persist_at<T, U>(
             tempfile::NamedTempFile::new_in(&pending).map_err(StoreError::Create)?.into_parts();
         let Some((claim, written)) = write(&mut output)? else { return Ok(None) };
         if flush != Flush::Unflushed {
-            crate::sync::file(writes.sync, &output, &temporary);
+            crate::sync::file(writes.effects, &output, &temporary);
             writes.history_syncs.inc();
         }
         writes.history_bytes.inc_by(claim.file.bytes());
@@ -2384,7 +2366,7 @@ pub(crate) fn persist_at<T, U>(
 
 /// Synchronizes the names in `directory`, counting the sync in `writes`.
 pub(crate) fn synced(directory: &Path, writes: &crate::metrics::Writes) {
-    crate::sync::directory(writes.sync, directory);
+    crate::sync::directory(writes.effects, directory);
     writes.directory_syncs.inc();
 }
 

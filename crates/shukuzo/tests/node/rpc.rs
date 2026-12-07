@@ -1244,10 +1244,10 @@ async fn query_storage_at_matches_the_sdk() {
         assert_eq!(answer, expected, "{params}");
     }
     let request = request(json!([[key(first), key(first), key(&long), key(absent)], hash(4)]));
-    let before = node.store.states(&hash(4));
+    let before = shukuzo_store::sync::testing::counts(&node.store).states(&hash(4));
     let (answer, _) =
         node.wait("the node JSON-RPC response", node.rpc.rpc_query(&request)).await.unwrap();
-    let read = node.store.states(&hash(4));
+    let read = shukuzo_store::sync::testing::counts(&node.store).states(&hash(4));
     assert_eq!(
         serde_json::from_str::<Value>(&answer).unwrap()["result"],
         json!([{"block": hash(4), "changes": [
@@ -1259,7 +1259,11 @@ async fn query_storage_at_matches_the_sdk() {
     assert_eq!(read - before, 1, "the node reads every key from one state");
     let _ =
         node.wait("the SDK JSON-RPC response", sdk.raw_json_request(&request, 1)).await.unwrap();
-    assert_eq!(node.store.states(&hash(4)) - read, 4, "the SDK takes one state per key");
+    assert_eq!(
+        shukuzo_store::sync::testing::counts(&node.store).states(&hash(4)) - read,
+        4,
+        "the SDK takes one state per key"
+    );
     drop(sdk);
     node.shutdown().await;
 }
@@ -3021,27 +3025,35 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                 std::fs::create_dir(inputs.join("nested")).unwrap();
                 std::fs::write(inputs.join("nested/ignored.wasm"), [1]).unwrap();
                 let specifications = [
-                    ("generated", 1, Some(6000_u64.encode()), "Original"),
-                    ("substitute", 1, Some(9000_u64.encode()), "Substitute"),
-                    ("generated", 1, Some(12000_u64.encode()), "Override"),
-                    ("generated", 1, Some(18000_u64.encode()), "Replacement"),
-                    ("substitute", 1, Some(24000_u64.encode()), "WrongName"),
-                    ("generated", 2, Some(30000_u64.encode()), "WrongVersion"),
-                    ("generated", 1, None, "Missing"),
-                    ("generated", 1, Some(vec![1]), "Truncated"),
-                    ("generated", 1, Some(vec![0; 9]), "Trailing"),
+                    ("generated", 1, Some(6000_u64.encode()), "Original", "aura_node_matrix_Original"),
+                    ("substitute", 1, Some(9000_u64.encode()), "Substitute", "aura_node_matrix_Substitute"),
+                    ("generated", 1, Some(12000_u64.encode()), "Override", "aura_node_matrix_Override"),
+                    ("generated", 1, Some(18000_u64.encode()), "Replacement", "aura_node_matrix_Replacement"),
+                    ("substitute", 1, Some(24000_u64.encode()), "WrongName", "aura_node_matrix_WrongName"),
+                    ("generated", 2, Some(30000_u64.encode()), "WrongVersion", "aura_node_matrix_WrongVersion"),
+                    ("generated", 1, None, "Missing", "aura_node_matrix_Missing"),
+                    ("generated", 1, Some(vec![1]), "Truncated", "aura_node_matrix_Truncated"),
+                    ("generated", 1, Some(vec![0; 9]), "Trailing", "aura_node_matrix_Trailing"),
                 ];
                 let blobs = specifications
                     .each_ref()
-                    .map(|(name, version, answer, metadata)| {
+                    .map(|(name, version, answer, metadata, target)| {
                         generated::aura_facts(
                             (name, *version),
                             answer.clone(),
                             named_metadata(metadata),
-                            &format!("aura_node_matrix_{metadata}"),
+                            target,
                             None,
                         )
                     });
+                // The calls of `AuraApi_slot_duration` that entered the export, which each fixture
+                // logs under its own target; `Metadata_metadata` logs none.
+                let aura_calls = || {
+                    specifications
+                        .iter()
+                        .map(|(_, _, _, _, target)| shukuzo_test_support::levels::logged_calls(target))
+                        .sum::<usize>()
+                };
                 let hashes = blobs
                     .each_ref()
                     .map(|blob| sp_crypto_hashing::blake2_256(blob));
@@ -3067,10 +3079,7 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                 let mut prepared = BTreeSet::new();
                 let mut table = Vec::new();
                 for (phase, replacement, expected) in phases {
-                    let before = (
-                        crate::sync::runtime_calls("AuraApi_slot_duration"),
-                        crate::sync::runtime_calls("Metadata_metadata"),
-                    );
+                    let before = aura_calls();
                     let mut new_facts = 0;
                     let file = inputs.join("runtime.wasm");
                     match replacement {
@@ -3163,9 +3172,11 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                                 .unwrap();
                             let _ = selected.code().metadata().unwrap();
                             for attempt in 0..2 {
-                                let before = crate::sync::runtime_calls("AuraApi_slot_duration");
+                                let before = aura_calls();
                                 let result = selected.code().aura_slot_duration();
-                                let calls = crate::sync::runtime_calls("AuraApi_slot_duration") - before;
+                                let calls = aura_calls() - before;
+                                // reason: a runtime without the export answers before it enters one.
+                                let expected_calls = usize::from(answer.is_some());
                                 let (exact, report) = match result {
                                     Err(fault) => {
                                         let scale = |error: Option<&shukuzo_core::scale::ScaleError>| {
@@ -3199,7 +3210,7 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                                     _,
                                     _,
                                 >(&*node.client, blocks[0].hash());
-                                table.push(json!({"case":case,"attempt":attempt,"expected_new_calls":1,"observed_new_calls":calls,"store_error":report,"expected_sdk_refusal":case != "Trailing","sdk_refused":sdk.is_err(),"pass":exact && calls == 1 && sdk.is_err() == (case != "Trailing")}));
+                                table.push(json!({"case":case,"attempt":attempt,"expected_new_calls":expected_calls,"observed_new_calls":calls,"store_error":report,"expected_sdk_refusal":case != "Trailing","sdk_refused":sdk.is_err(),"pass":exact && calls == expected_calls && sdk.is_err() == (case != "Trailing")}));
                             }
                         }
                         _ => {
@@ -3323,14 +3334,11 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                                 })
                                 .collect::<Vec<_>>();
                             table.push(json!({"phase":phase,"sql_expected_hash":hex::encode(hashes[expected[3]]),"sql_observed_hashes":sql_hashes.iter().map(hex::encode).collect::<Vec<_>>(),"pass":sql_hashes == vec![hashes[expected[3]].to_vec()]}));
-                            let charged = (
-                                crate::sync::runtime_calls("AuraApi_slot_duration") - before.0,
-                                crate::sync::runtime_calls("Metadata_metadata") - before.1,
-                            );
-                            // The five SDK controls execute each API once; all other calls are cold Code facts,
-                            // including the original metadata prepared by the first genesis import.
+                            let charged = aura_calls() - before;
+                            // The five SDK controls execute the Aura API once each; all other calls are
+                            // cold Code facts.
                             let expected_calls = new_facts + expected.len();
-                            table.push(json!({"phase":phase,"new_executed_hashes":new_facts,"sdk_controls":expected.len(),"expected_calls":[expected_calls,expected_calls],"observed_calls":[charged.0,charged.1],"pass":charged == (expected_calls,expected_calls)}));
+                            table.push(json!({"phase":phase,"new_executed_hashes":new_facts,"sdk_controls":expected.len(),"expected_calls":expected_calls,"observed_calls":charged,"pass":charged == expected_calls}));
                         }
                     }
                     node.shutdown().await;

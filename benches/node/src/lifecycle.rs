@@ -58,7 +58,7 @@ pub(crate) fn run() {
     let pools = shukuzo_store::Pools {
         state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
         closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-        sync: shukuzo_store::sync::issue,
+        effects: shukuzo_store::sync::issue,
     };
     let genesis = generated::genesis();
     let document = generated::document(&[(genesis.hash(), 0)]);

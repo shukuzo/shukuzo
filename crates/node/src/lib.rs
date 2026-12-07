@@ -12,6 +12,7 @@ mod informant;
 pub mod listener;
 mod pool;
 mod prepared;
+mod probe;
 pub mod request;
 mod rpc;
 pub mod service;
@@ -20,3 +21,15 @@ pub mod warp;
 
 #[cfg(test)]
 mod tests;
+
+cfg_select! {
+    test => {
+        /// The counts and hooks of one value and the values it shares them with, which the tests
+        /// read and set.
+        type Counted = probe::tests::Table;
+    }
+    _ => {
+        /// Nothing: production counts nothing.
+        type Counted = ();
+    }
+}

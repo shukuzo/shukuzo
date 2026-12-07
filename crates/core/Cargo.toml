@@ -9,9 +9,6 @@ publish.workspace = true
 [lib]
 bench = false
 
-[features]
-testing = []
-
 [dependencies]
 ethereum = { workspace = true, features = ["with-scale"] }
 sp-runtime = { workspace = true }

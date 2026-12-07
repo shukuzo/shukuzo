@@ -1121,7 +1121,7 @@ fn walked_signer_preserves_its_decoder_reservation_error() {
         panic!("original signer decoder error: {error}")
     };
     assert_eq!(cause.downcast_ref::<io::Error>().unwrap().to_string(), "signer walk refused");
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 /// Finney block 9,495,815's extrinsic 9 is signed with a `MultiAddress::Raw` address: the account
@@ -1364,7 +1364,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
         .collect::<Vec<_>>();
     assert_eq!(from_files, expected);
     assert_eq!(held.charge().bytes(), held.held());
-    let before = budget.remaining_shared();
+    let before = budget.remaining();
     let checks = core::cell::Cell::new(0_usize);
     let active = || {
         let checked = checks.get();
@@ -1379,7 +1379,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     };
     assert_eq!(error.kind(), ErrorKind::Request);
     assert!(checks.get() >= 65);
-    assert_eq!(budget.remaining_shared(), before);
+    assert_eq!(budget.remaining(), before);
     let held_directory = held.directory().path().to_path_buf();
     let directory = snapshot.directory().path().to_path_buf();
     let kind = crate::file::Kind::Storage(Storage::Snapshot(index.clone()));
@@ -1421,7 +1421,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     drop(snapshot);
     assert!(!held_directory.exists());
     assert!(!directory.exists());
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
     assert_eq!(
         index::snapshot(&store, Some(&state), &index, &[], 10, Some(&budget), None)
             .err()
@@ -1429,7 +1429,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
             .kind(),
         ErrorKind::Unavailable
     );
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
     let small = Arc::new(Budget::new(1024).unwrap());
     assert_eq!(
         index::snapshot(&store, Some(&state), &index, &schemas, 10, Some(&small), None)
@@ -1438,7 +1438,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
             .kind(),
         ErrorKind::Exhausted
     );
-    assert_eq!(small.remaining_shared(), small.limit());
+    assert_eq!(small.remaining(), small.limit());
     let write = store.core().db.begin_write().unwrap();
     let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (20, [0; 32])).unwrap();
     store.commit_flushed(write, store.core().facts()).unwrap();
@@ -1447,7 +1447,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
         index::snapshot(&store, None, &index, &gap, 11, Some(&budget), None),
         Err(error) if error.kind() == ErrorKind::Unavailable
     ));
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 #[test]
@@ -1670,7 +1670,7 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
             closing.finish().unwrap();
         }
         let retained = if with_events { 1 << 20 } else { 128 << 10 };
-        assert!(budget.limit() - budget.remaining_shared() < retained);
+        assert!(budget.limit() - budget.remaining() < retained);
         preparation.prepared().bind(&builders).finish().unwrap();
         let actual = emitted(builders);
         let expected = if birth {
@@ -1698,7 +1698,7 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
         let mut expected = expected;
         sort(&mut expected);
         assert_eq!(actual, [expected]);
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 }
 
@@ -1743,7 +1743,7 @@ fn repeated_membership_transitions_release_temporary_workspace() {
         assert!(charge.bytes() >= live);
         drop(actual);
     }
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 #[test]
@@ -1792,7 +1792,7 @@ fn membership_output_capacity_and_scratch_share_bounded_admission() {
         assert_eq!(charge.bytes(), live);
         drop(actual);
     }
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 #[test]
@@ -2152,7 +2152,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
             pools: crate::Pools {
                 state: pool(),
                 closing: pool(),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -2412,7 +2412,7 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
         })
         .unwrap(),
     );
-    let before = budget.remaining_shared();
+    let before = budget.remaining();
     let mut scanner = occurrences(&budget);
     let (compiled, heap) =
         crate::tests::allocated(|| scanner.scanner(storage).map(|(program, _)| program.size()));
@@ -2431,7 +2431,7 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     assert!(retained > 0);
     assert!(peak > retained, "compilation workspace precedes the finished program");
     assert!(peak >= heap, "compiler allocated {heap} bytes with only {peak} reserved");
-    assert_eq!(budget.remaining_shared(), before - retained);
+    assert_eq!(budget.remaining(), before - retained);
 
     let mut rows = Vec::new();
     let _ = scanner
@@ -2450,9 +2450,9 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
         .unwrap();
     assert_eq!(rows, expected);
     assert_eq!(scanner.scanners.len(), 1);
-    assert_eq!(budget.remaining_shared(), before - retained);
+    assert_eq!(budget.remaining(), before - retained);
     drop(scanner);
-    assert_eq!(budget.remaining_shared(), before);
+    assert_eq!(budget.remaining(), before);
     writeln!(
         io::stderr(),
         "event scanner compilation: peak={peak} retained={retained} released={retained}"
@@ -2472,7 +2472,7 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
         assert_eq!(error.kind(), ErrorKind::Exhausted);
         assert_eq!(rows, []);
         assert!(scanner.scanners.is_empty());
-        assert_eq!(refused.remaining_shared(), limit);
+        assert_eq!(refused.remaining(), limit);
         scanner.compilation = crate::import::charge(Some(&budget), 0).unwrap();
         let _ = scanner
             .values(&[0], &source, 10, &value, &mut admit, &mut |at, row| {
@@ -2481,9 +2481,9 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
             })
             .unwrap();
         assert_eq!(rows, expected);
-        assert_eq!(budget.remaining_shared(), before - retained);
+        assert_eq!(budget.remaining(), before - retained);
         drop(scanner);
-        assert_eq!(budget.remaining_shared(), before);
+        assert_eq!(budget.remaining(), before);
     }
 }
 
@@ -2511,7 +2511,7 @@ fn event_scanner_checks_its_budget_before_allocating() {
     assert_eq!(peak, 0);
     assert_eq!(crate::tests::calls(), 0);
     assert!(occurrences.scanners.is_empty());
-    assert_eq!(budget.remaining_shared(), 1);
+    assert_eq!(budget.remaining(), 1);
 }
 
 #[test]
@@ -2575,7 +2575,7 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
         panic!("original scanner error: {error}")
     };
     assert_eq!(cause.downcast_ref::<io::Error>().unwrap().to_string(), "event walk refused");
-    assert_eq!(failing.remaining_shared(), failing.limit());
+    assert_eq!(failing.remaining(), failing.limit());
 
     let output_bytes = expected[0].1.bytes() + 3 * size_of::<Row>();
     for refused in 0..=1 {

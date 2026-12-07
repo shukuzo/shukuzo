@@ -19,6 +19,8 @@ use crate::nodes::update::{Key, TrieUpdate};
 pub struct ParentTrie {
     trie: TrieBackend<Nodes, BlakeTwo256>,
     computed: Option<Arc<crate::prepare::Results>>,
+    /// The store whose effects take the trie's root requests.
+    core: Arc<crate::store::Core>,
     _executing: Option<HistogramTimer>,
 }
 
@@ -28,13 +30,18 @@ impl core::fmt::Debug for ParentTrie {
     }
 }
 impl ParentTrie {
-    pub(crate) fn new(nodes: Nodes, computed: Option<Arc<crate::prepare::Results>>) -> Self {
+    pub(crate) fn new(
+        nodes: Nodes,
+        computed: Option<Arc<crate::prepare::Results>>,
+        core: Arc<crate::store::Core>,
+    ) -> Self {
         let root = nodes.0.root;
-        Self { trie: TrieBackendBuilder::new(nodes, root).build(), computed, _executing: None }
+        let trie = TrieBackendBuilder::new(nodes, root).build();
+        Self { trie, computed, core, _executing: None }
     }
 
     pub(crate) fn executing(self, executing: Option<HistogramTimer>) -> Self {
-        Self { trie: self.trie, computed: self.computed, _executing: executing }
+        Self { trie: self.trie, computed: self.computed, core: self.core, _executing: executing }
     }
     /// The state root of the parent trie.
     pub fn root(&self) -> &H256 {
@@ -216,7 +223,7 @@ impl Backend<BlakeTwo256> for ParentTrie {
         >,
         state_version: StateVersion,
     ) -> (H256, BackendTransaction<BlakeTwo256>) {
-        let _measure_guard = crate::nodes::update::Measure::new("full_storage_root");
+        self.core.report(&crate::sync::Event::RootRequested);
         let (main, child_deltas) = crate::nodes::update::normalized(
             delta.map(|(key, value)| (Vec::from(key), value.map(Vec::from))).collect(),
             child_deltas

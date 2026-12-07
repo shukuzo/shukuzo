@@ -1914,7 +1914,7 @@ fn gap_body_closing_preserves_pending_bootstrap_snapshot() {
             pools: crate::Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -2101,7 +2101,7 @@ fn head_closing_packs_entries_by_kind() {
             pools: crate::Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -2305,6 +2305,7 @@ fn closing_continues_after_a_refused_prune() {
         },
     );
     let mut closed = Vec::new();
+    let left = crate::prune::tests::change_revisions();
     let _ = close_behind_finality(
         &chain,
         &store,
@@ -2312,12 +2313,12 @@ fn closing_continues_after_a_refused_prune() {
         |_| Vec::new(),
         |_, blocks| {
             if closed.is_empty() {
-                crate::prune::tests::REVISION_CHANGES.set(2);
+                *left.lock() = 2;
             }
             closed.push(blocks);
         },
     );
-    assert_eq!(crate::prune::tests::REVISION_CHANGES.get(), 0);
+    assert_eq!(*left.lock(), 0);
     let per_file = store.chain().blocks_per_file();
     assert!(closed.contains(&(per_file..=2 * per_file - 1)), "{closed:?}");
     assert!(matches!(store.prune(), Ok(Some(_))));
@@ -3289,7 +3290,7 @@ fn closing_merge(sources: u32) -> (usize, u64) {
             pools: crate::Pools {
                 state: pool(),
                 closing: pool(),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 0 },
         },

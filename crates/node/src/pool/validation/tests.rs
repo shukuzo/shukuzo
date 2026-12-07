@@ -78,11 +78,11 @@ impl Completed {
 
 impl Queue {
     pub(crate) fn calls(&self) -> usize {
-        *self.probes[0].calls.lock()
+        self.counts.counted(crate::probe::Site::ValidationCall)
     }
 
     pub(crate) fn workspace_used(&self) -> usize {
-        self.workspace.limit() - self.workspace.remaining_shared()
+        self.workspace.limit() - self.workspace.remaining()
     }
 }
 
@@ -553,16 +553,16 @@ async fn retained_validation_shares_one_runtime_call_per_source_and_state() {
         || {
             format!(
                 "{} metadata bytes charged; expected {cache_bytes}",
-                queue.metadata.limit() - queue.metadata.remaining_shared()
+                queue.metadata.limit() - queue.metadata.remaining()
             )
         },
         node.died(),
-        async || queue.metadata.limit() - queue.metadata.remaining_shared() == cache_bytes,
+        async || queue.metadata.limit() - queue.metadata.remaining() == cache_bytes,
     )
     .await;
     let metadata = Arc::clone(&queue.metadata);
     drop(queue);
-    assert_eq!(metadata.remaining_shared(), metadata.limit());
+    assert_eq!(metadata.remaining(), metadata.limit());
     drop(metadata);
     node.shutdown().await;
 }
@@ -656,7 +656,9 @@ async fn dropping_the_waiter_keeps_running_validation_owned_until_completion() {
     let at = node.at(node.partial.parts.client.info().best_hash);
     let (entered, entering) = oneshot::channel();
     let (resume, resumed) = std::sync::mpsc::sync_channel(1);
-    *queue.probes[0].before.lock() = Some(Box::new(|| Before { entered, resume: resumed }.wait()));
+    queue
+        .counts
+        .once(crate::probe::Site::Validating, || Before { entered, resume: resumed }.wait());
     let validation =
         queue.validate(&transaction, TransactionSource::External, Arc::clone(&at)).unwrap();
     tokio::time::timeout(ANSWER, entering).await.unwrap().unwrap();
@@ -665,10 +667,10 @@ async fn dropping_the_waiter_keeps_running_validation_owned_until_completion() {
     drop((transaction, validation));
     assert!(held.upgrade().is_some());
     assert!(retained.upgrade().is_some());
-    assert!(bytes.remaining_shared() < bytes.limit());
+    assert!(bytes.remaining() < bytes.limit());
     assert_eq!(queue.jobs.available_permits(), JOBS - 1);
     assert_eq!(queue.work.available_permits(), WORKERS - 1);
-    assert!(queue.workspace.remaining_shared() < queue.workspace.limit());
+    assert!(queue.workspace.remaining() < queue.workspace.limit());
     resume.send(()).unwrap();
     eventually(
         "validation released its owners",
@@ -678,13 +680,13 @@ async fn dropping_the_waiter_keeps_running_validation_owned_until_completion() {
                 "jobs {}/{JOBS}; workers {}/{WORKERS}; workspace {}/{}; metadata {}/{}; {} validation references; {} transaction references; input bytes {}/{}",
                 queue.jobs.available_permits(),
                 queue.work.available_permits(),
-                queue.workspace.remaining_shared(),
+                queue.workspace.remaining(),
                 queue.workspace.limit(),
-                queue.metadata.remaining_shared(),
+                queue.metadata.remaining(),
                 queue.metadata.limit(),
                 held.strong_count(),
                 retained.strong_count(),
-                bytes.remaining_shared(),
+                bytes.remaining(),
                 bytes.limit(),
             )
         },
@@ -692,18 +694,18 @@ async fn dropping_the_waiter_keeps_running_validation_owned_until_completion() {
         async || {
             queue.jobs.available_permits() == JOBS
                 && queue.work.available_permits() == WORKERS
-                && queue.workspace.remaining_shared() == queue.workspace.limit()
-                && queue.metadata.remaining_shared() == queue.metadata.limit() - cache_bytes
+                && queue.workspace.remaining() == queue.workspace.limit()
+                && queue.metadata.remaining() == queue.metadata.limit() - cache_bytes
                 && held.upgrade().is_none()
                 && retained.upgrade().is_none()
-                && bytes.remaining_shared() == bytes.limit()
+                && bytes.remaining() == bytes.limit()
         },
     )
     .await;
     assert_eq!(queue.calls(), 1);
     assert_eq!(queue.work.available_permits(), WORKERS);
-    assert_eq!(queue.workspace.remaining_shared(), queue.workspace.limit());
-    assert_eq!(queue.metadata.remaining_shared(), queue.metadata.limit() - cache_bytes);
+    assert_eq!(queue.workspace.remaining(), queue.workspace.limit());
+    assert_eq!(queue.metadata.remaining(), queue.metadata.limit() - cache_bytes);
     drop((at, queue));
     node.shutdown().await;
 }
@@ -735,7 +737,7 @@ async fn large_validity_tags_are_accepted_and_charged_while_valid() {
         .map(|tag| size_of::<Vec<u8>>() + tag.len())
         .sum::<usize>();
     assert_eq!(
-        queue.metadata.limit() - queue.metadata.remaining_shared(),
+        queue.metadata.limit() - queue.metadata.remaining(),
         COMPLETION_BYTES + tags + queue.cache.lock().charge.bytes()
     );
     drop(result);
@@ -745,13 +747,12 @@ async fn large_validity_tags_are_accepted_and_charged_while_valid() {
         || {
             format!(
                 "{} metadata bytes charged",
-                queue.metadata.limit() - queue.metadata.remaining_shared()
+                queue.metadata.limit() - queue.metadata.remaining()
             )
         },
         node.died(),
         async || {
-            queue.metadata.remaining_shared()
-                == queue.metadata.limit() - queue.cache.lock().charge.bytes()
+            queue.metadata.remaining() == queue.metadata.limit() - queue.cache.lock().charge.bytes()
         },
     )
     .await;
@@ -768,10 +769,8 @@ async fn validity_beyond_the_metadata_budget_is_an_operational_failure_and_relea
     let mut expected = validity().unwrap();
     expected.provides = vec![vec![9; 128 << 10]];
     let at = node.at(node.runtime(Some(Ok(expected)), 3));
-    let held = queue
-        .metadata
-        .charge(queue.metadata.remaining_shared() - COMPLETION_BYTES - (64 << 10))
-        .unwrap();
+    let held =
+        queue.metadata.charge(queue.metadata.remaining() - COMPLETION_BYTES - (64 << 10)).unwrap();
     let result = tokio::time::timeout(
         ANSWER,
         crate::pool::validation::Validation::wait(
@@ -792,7 +791,7 @@ async fn validity_beyond_the_metadata_budget_is_an_operational_failure_and_relea
         "{error}"
     );
     assert_eq!(
-        queue.metadata.limit() - queue.metadata.remaining_shared(),
+        queue.metadata.limit() - queue.metadata.remaining(),
         held.bytes() + COMPLETION_BYTES + queue.cache.lock().charge.bytes()
     );
     drop((result, held));
@@ -802,16 +801,16 @@ async fn validity_beyond_the_metadata_budget_is_an_operational_failure_and_relea
         || {
             format!(
                 "{} of {} workspace bytes available",
-                queue.workspace.remaining_shared(),
+                queue.workspace.remaining(),
                 queue.workspace.limit()
             )
         },
         node.died(),
-        async || queue.workspace.remaining_shared() == queue.workspace.limit(),
+        async || queue.workspace.remaining() == queue.workspace.limit(),
     )
     .await;
     assert_eq!(
-        queue.metadata.remaining_shared(),
+        queue.metadata.remaining(),
         queue.metadata.limit() - queue.cache.lock().charge.bytes()
     );
     drop((transaction, at, queue));
@@ -831,8 +830,9 @@ async fn validation_capacity_and_queue_shutdown_preserve_running_owners() {
     for transaction in transactions.iter().take(WORKERS) {
         let (entered, entering) = oneshot::channel();
         let (resume, resumed) = std::sync::mpsc::sync_channel(1);
-        *queue.probes[0].before.lock() =
-            Some(Box::new(|| Before { entered, resume: resumed }.wait()));
+        queue
+            .counts
+            .once(crate::probe::Site::Validating, || Before { entered, resume: resumed }.wait());
         pending.push(
             queue.validate(transaction, TransactionSource::External, Arc::clone(&at)).unwrap(),
         );
@@ -857,7 +857,7 @@ async fn validation_capacity_and_queue_shutdown_preserve_running_owners() {
     assert_eq!(queue.work.available_permits(), 0);
     let (jobs, work) = (Arc::clone(&queue.jobs), Arc::clone(&queue.work));
     let (metadata, workspace) = (Arc::clone(&queue.metadata), Arc::clone(&queue.workspace));
-    let calls = Arc::clone(&queue.probes[0].calls);
+    let calls = queue.counts.clone();
     drop(queue);
     for validation in pending.drain(WORKERS..) {
         assert!(
@@ -874,18 +874,18 @@ async fn validation_capacity_and_queue_shutdown_preserve_running_owners() {
             format!(
                 "{} job permits available; {} metadata bytes charged",
                 jobs.available_permits(),
-                metadata.limit() - metadata.remaining_shared()
+                metadata.limit() - metadata.remaining()
             )
         },
         node.died(),
         async || {
             jobs.available_permits() == JOBS - WORKERS
-                && metadata.limit() - metadata.remaining_shared() == WORKERS * COMPLETION_BYTES
+                && metadata.limit() - metadata.remaining() == WORKERS * COMPLETION_BYTES
         },
     )
     .await;
     assert_eq!(work.available_permits(), 0);
-    assert!(workspace.remaining_shared() < workspace.limit());
+    assert!(workspace.remaining() < workspace.limit());
     for resume in resumes {
         resume.send(()).unwrap();
     }
@@ -912,22 +912,16 @@ async fn validation_capacity_and_queue_shutdown_preserve_running_owners() {
         async || jobs.available_permits() == JOBS && work.available_permits() == WORKERS,
     )
     .await;
-    assert_eq!(*calls.lock(), WORKERS);
+    assert_eq!(calls.counted(crate::probe::Site::ValidationCall), WORKERS);
     assert_eq!(work.available_permits(), WORKERS);
-    assert_eq!(workspace.remaining_shared(), workspace.limit());
+    assert_eq!(workspace.remaining(), workspace.limit());
     drop(results);
     eventually(
         "completed validation facts released",
         ANSWER,
-        || {
-            format!(
-                "{} of {} metadata bytes available",
-                metadata.remaining_shared(),
-                metadata.limit()
-            )
-        },
+        || format!("{} of {} metadata bytes available", metadata.remaining(), metadata.limit()),
         node.died(),
-        async || metadata.remaining_shared() == metadata.limit(),
+        async || metadata.remaining() == metadata.limit(),
     )
     .await;
     drop((transactions, at));
@@ -947,7 +941,7 @@ async fn configured_input_bytes_refuse_work_before_validation_admission() {
     ));
     assert_eq!(queue.jobs.available_permits(), JOBS);
     assert_eq!(queue.work.available_permits(), WORKERS);
-    assert_eq!(queue.metadata.remaining_shared(), queue.metadata.limit());
+    assert_eq!(queue.metadata.remaining(), queue.metadata.limit());
     assert_eq!(queue.calls(), 0);
     drop((at, transaction, queue));
     node.shutdown().await;

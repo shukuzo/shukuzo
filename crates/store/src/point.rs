@@ -143,13 +143,13 @@ mod tests {
         let reader = paged::tests::open(&output, &descriptor);
         let required = reader.row_required().unwrap();
         let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(8 << 20).unwrap());
-        let occupied = budget.charge(budget.remaining_shared() - required + 1).unwrap();
+        let occupied = budget.charge(budget.remaining() - required + 1).unwrap();
         let kind = file::Storage::Changes(Entry::Main(Entry::of(rows[0].key()).into_owned()));
         let error = derive(reader, &kind, 1, Some(&budget)).err().unwrap();
         assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
-        assert_eq!(budget.remaining_shared(), required - 1);
+        assert_eq!(budget.remaining(), required - 1);
         drop(occupied);
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
         let readers =
             (0..256).map(|_| paged::tests::open(&output, &descriptor)).collect::<Vec<_>>();
         let mut pending = Vec::with_capacity(readers.len());
@@ -162,7 +162,7 @@ mod tests {
             peak <= required,
             "prepared readers kept {peak} bytes beyond their one-file workspace {required}"
         );
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
         drop(pending);
         // A damaged page is refused before any flat row changes.
         // Pages start the region.
@@ -170,7 +170,7 @@ mod tests {
         let reader = paged::tests::open(&output, &descriptor);
         let error = derive(reader, &kind, 1, Some(&budget)).err().unwrap();
         assert_eq!(error.kind(), crate::ErrorKind::Source);
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 
     /// Deriving successors walks the runs and assembles no value, so a value spanning pages

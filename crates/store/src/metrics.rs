@@ -291,7 +291,7 @@ pub(crate) fn descriptors(registry: &Registry, open: &Gauge<U64>) -> Result<(), 
 #[derive(Debug, Clone)]
 pub(crate) struct Writes {
     /// How every file and directory of the store is synchronized, as the opener gave it.
-    pub sync: crate::sync::Synchronize,
+    pub effects: crate::sync::Effects,
     pub reads: CounterVec<U64>,
     pub bytes: CounterVec<U64>,
     pub syncs: CounterVec<U64>,
@@ -317,7 +317,7 @@ impl Writes {
         clippy::inconsistent_struct_constructor,
         reason = "the series are labelled from the families before the literal moves the families into their fields"
     )]
-    pub(crate) fn build(sync: crate::sync::Synchronize) -> Result<Self, PrometheusError> {
+    pub(crate) fn build(effects: crate::sync::Effects) -> Result<Self, PrometheusError> {
         let reads = CounterVec::new(
             Opts::new("shukuzo_read_bytes_total", "Bytes read from redb files, by file"),
             &["file"],
@@ -345,7 +345,7 @@ impl Writes {
             &["file"],
         )?;
         Ok(Self {
-            sync,
+            effects,
             flushed: commits.with_label_values(&["database", "true"]),
             unflushed: commits.with_label_values(&["database", "false"]),
             commits,
@@ -558,8 +558,8 @@ mod tests {
             directory.path(),
             crate::pruning::Pruning { states: None, blocks: None },
         );
-        crate::finality::tests::READS.set(0);
-        crate::file::tests::LENGTH_CHECKS.set(0);
+        crate::probe::tests::clear(crate::probe::Site::FinalityPointRead);
+        crate::probe::tests::clear(crate::probe::Site::LengthChecked);
 
         let loads = core::cell::Cell::new(0);
         let status = crate::metrics::Status::capture_with(&store, || loads.set(loads.get() + 1));
@@ -572,7 +572,10 @@ mod tests {
         assert_eq!(status.window.head, Some(status.info.finalized_number));
         assert_eq!(loads.get(), 1);
         assert_eq!(
-            (crate::finality::tests::READS.get(), crate::file::tests::LENGTH_CHECKS.get(),),
+            (
+                crate::probe::tests::counted(crate::probe::Site::FinalityPointRead),
+                crate::probe::tests::counted(crate::probe::Site::LengthChecked),
+            ),
             (0, 0)
         );
     }

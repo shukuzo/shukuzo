@@ -35,7 +35,7 @@
 //! let directory = shukuzo_test_utils::directory::scratch();
 //! let pool = || Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
 //! let pools =
-//!     shukuzo_store::Pools { state: pool(), closing: pool(), sync: shukuzo_store::sync::issue };
+//!     shukuzo_store::Pools { state: pool(), closing: pool(), effects: shukuzo_store::sync::issue };
 //! const RANDOMNESS: shukuzo_store::Randomness = shukuzo_store::Randomness { identity: [0x76; 32] };
 //! let budgets = shukuzo_store::Budgets { cache_bytes: 8 << 20 };
 //! let store = Store::open(
@@ -98,6 +98,7 @@ mod lookup;
 mod order;
 mod outcome;
 mod preparation;
+mod probe;
 mod relation;
 mod runtime;
 /// A query session at one finalized block.

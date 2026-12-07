@@ -1,7 +1,7 @@
-use crate::{CallError, Executor};
+use crate::{CallError, Executor, Site};
 #[expect(
     clippy::disallowed_types,
-    reason = "a per-thread count read by its own hot-path test"
+    reason = "the per-thread counts and records of the tests of one thread"
 )]
 use core::cell::Cell;
 use core::num::NonZeroU32;
@@ -17,14 +17,102 @@ use sp_state_machine::BasicExternalities;
 use sp_wasm_interface::FunctionContext as _;
 use std::alloc::System;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
 
 std::thread_local! {
+    /// The calls each method received on this test thread, by method name.
+    #[expect(clippy::disallowed_types, reason = "a per-thread count read by this thread's tests")]
+    static CALLS: Cell<BTreeMap<String, usize>> = const { Cell::new(BTreeMap::new()) };
+    /// The modules created on this test thread, by the BLAKE2-256 hash of their binary.
+    #[expect(clippy::disallowed_types, reason = "a per-thread count read by this thread's tests")]
+    static MODULES: Cell<BTreeMap<[u8; 32], usize>> = const { Cell::new(BTreeMap::new()) };
     /// Specialized host wrappers entered by runtime calls on this test thread.
     #[expect(clippy::disallowed_types, reason = "a per-thread count read by its own hot-path test")]
-    pub(super) static HOST_CALLS: Cell<u64> = const { Cell::new(0) };
+    static HOST_CALLS: Cell<usize> = const { Cell::new(0) };
+    /// The target and name of each span the host functions of this thread's runtime calls opened
+    /// while this thread records them, `None` while it does not.
+    #[expect(clippy::disallowed_types, reason = "a per-thread record of one thread, read only by its test")]
+    static SPANS: Cell<Option<Vec<(&'static str, &'static str)>>> = const { Cell::new(None) };
+}
+
+/// Adds `amount` to the count of `site` on this thread.
+pub(crate) fn count(site: &Site<'_>, amount: usize) {
+    match *site {
+        // reason: a method this thread counted before takes no allocation, which the allocation
+        // tests of a call would see.
+        Site::Called(method) => CALLS.with(|calls| {
+            let mut held = calls.take();
+            match held.get_mut(method) {
+                Some(count) => *count += amount,
+                None => {
+                    let _ = held.insert(method.to_owned(), amount);
+                }
+            }
+            calls.set(held);
+        }),
+        Site::Created(binary) => add(&MODULES, sp_crypto_hashing::blake2_256(binary), amount),
+        Site::HostCall => HOST_CALLS.set(HOST_CALLS.get() + amount),
+    }
+}
+
+/// Adds `amount` to the count of `key` in one of this thread's counts.
+fn add<K: Ord>(
+    counts: &'static std::thread::LocalKey<Cell<BTreeMap<K, usize>>>,
+    key: K,
+    amount: usize,
+) {
+    counts.with(|counts| {
+        let mut held = counts.take();
+        *held.entry(key).or_default() += amount;
+        counts.set(held);
+    });
+}
+
+/// The count of `key` in one of this thread's counts.
+fn count_of<K: Ord>(
+    counts: &'static std::thread::LocalKey<Cell<BTreeMap<K, usize>>>,
+    key: &K,
+) -> usize {
+    counts.with(|counts| {
+        let held = counts.take();
+        let count = held.get(key).copied().unwrap_or(0);
+        counts.set(held);
+        count
+    })
+}
+
+/// The calls `method` received on this thread so far.
+fn calls(method: &str) -> usize {
+    count_of(&CALLS, &method.to_owned())
+}
+
+/// The specialized host wrappers entered on this thread so far.
+fn host_calls() -> usize {
+    HOST_CALLS.get()
+}
+
+/// Records the target and name of the span `span` builds, which no subscriber sees, while this
+/// thread records spans.
+pub(crate) fn spanned(span: &dyn Fn() -> tracing::Span) {
+    SPANS.with(|spans| {
+        let Some(mut recorded) = spans.take() else { return };
+        let span =
+            tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), span);
+        let metadata = span.metadata().expect("a host function's span has its callsite's metadata");
+        recorded.push((metadata.target(), metadata.name()));
+        spans.set(Some(recorded));
+    });
+}
+
+/// Records the spans the host functions of this thread's runtime calls open during `calls`, and
+/// returns their targets and names in order.
+fn spans(calls: impl FnOnce()) -> Vec<(&'static str, &'static str)> {
+    SPANS.with(|spans| spans.set(Some(Vec::new())));
+    calls();
+    SPANS.with(Cell::take).expect("the spans of this thread are recorded until the calls return")
 }
 
 const MODULE: &str = r#"(module
@@ -166,9 +254,12 @@ fn tagged(tag: u32) -> Vec<u8> {
     wat::parse_str(module).expect("module")
 }
 
-/// The modules created so far from `wasm` for the test executor's heap.
+/// The modules created on this thread so far from `wasm` for the test executor's heap.
 fn made(wasm: &[u8]) -> usize {
-    crate::testing::made(wasm, 2)
+    let blob = sc_executor_common::runtime_blob::RuntimeBlob::uncompress_if_needed(wasm)
+        .expect("a runtime the executor prepares is a blob");
+    let binary = crate::sized(blob, 2).expect("a runtime the executor prepares is sized");
+    count_of(&MODULES, &sp_crypto_hashing::blake2_256(&binary))
 }
 
 /// An importer runs the runtime it ran last again without the cache: however many runtimes readers
@@ -212,6 +303,84 @@ fn readers_never_make_an_importer_prepare_its_runtime_again() {
     assert_eq!(made(&new), 1, "the upgrade prepared the new runtime once");
     run(&importer, &old);
     assert_eq!(made(&old), 3, "the importer let the old runtime go");
+}
+
+/// Each call through `CodeExecutor::call` counts once for its method: one that runs, one whose
+/// export the runtime lacks, and one refused before it enters Wasm, for an on-chain heap past Wasm's
+/// memory limit.
+#[test]
+fn every_call_counts_once_whether_it_runs_fails_or_is_refused() {
+    let executor = executor();
+    let wasm = wat::parse_str(MODULE).expect("module");
+    let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
+    for (method, heap_pages, runs) in
+        [("empty", None, true), ("absent", None, false), ("empty", Some(1_u64 << 20), false)]
+    {
+        let runtime = RuntimeCode {
+            code_fetcher: &fetcher,
+            hash: sp_core::hashing::blake2_256(&wasm).to_vec(),
+            heap_pages,
+        };
+        let before = calls(method);
+        let answer = executor
+            .call(&mut BasicExternalities::new_empty(), &runtime, method, &[], CallContext::Onchain)
+            .0;
+        assert_eq!(answer.is_ok(), runs, "{method} {heap_pages:?}: {answer:?}");
+        assert_eq!(calls(method) - before, 1, "{method} {heap_pages:?}");
+    }
+}
+
+/// The host functions open sp-io's spans, in the order the runtime calls them, as the SDK's
+/// generated host functions do, in every profile: the probe records each span's target and name
+/// where the host function builds it, whether or not a subscriber enables the trace level. The
+/// SDK's executor runs sp-io's own host functions, which open these spans where the trace level is
+/// on, and passes no probe.
+#[test]
+fn host_functions_open_the_sdk_spans() {
+    let sdk = sc_executor::WasmExecutor::<sp_io::SubstrateHostFunctions>::builder().build();
+    let ours = executor();
+    let wasm = wat::parse_str(
+        r#"(module
+            (import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))
+            (import "env" "ext_allocator_free_version_1" (func $free (param i32)))
+            (import "env" "ext_hashing_twox_128_version_1" (func $twox_128 (param i64) (result i32)))
+            (import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))
+            (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
+            (memory (export "memory") 1)
+            (global (export "__heap_base") i32 (i32.const 1024))
+            (func (export "spans") (param i32 i32) (result i64)
+                (call $free (call $malloc (i32.const 8)))
+                (drop (call $twox_128 (i64.const 0x400000000)))
+                (drop (call $get (i64.const 0)))
+                (call $set (i64.const 0) (i64.const 0))
+                (i64.const 0)))"#,
+    )
+    .expect("module");
+    let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
+    let code = code(&fetcher);
+    let sdk = spans(|| {
+        let answer = sdk
+            .call(&mut BasicExternalities::default(), &code, "spans", &[], CallContext::Onchain)
+            .0;
+        assert_eq!(format!("{answer:?}"), "Ok([])");
+    });
+    let ours = spans(|| {
+        let answer = ours
+            .call(&mut BasicExternalities::default(), &code, "spans", &[], CallContext::Onchain)
+            .0;
+        assert_eq!(format!("{answer:?}"), "Ok([])");
+    });
+    assert!(sdk.is_empty(), "{sdk:?}");
+    assert_eq!(
+        ours,
+        [
+            ("sp_io::allocator", "malloc_version_1"),
+            ("sp_io::allocator", "free_version_1"),
+            ("sp_io::hashing", "twox_128_version_1"),
+            ("sp_io::storage", "get_version_1"),
+            ("sp_io::storage", "set_version_1"),
+        ]
+    );
 }
 
 #[test]
@@ -329,11 +498,11 @@ fn hashing_host_calls_allocate_no_input_buffers() {
             let (_, empty) = counted(|| call(0));
             for count in [1, 16] {
                 {
-                    let before = HOST_CALLS.get();
+                    let before = host_calls();
                     drop(call(count));
                     assert_eq!(
-                        HOST_CALLS.get() - before,
-                        u64::from(count),
+                        host_calls() - before,
+                        usize::try_from(count).unwrap(),
                         "{name}: host invocations"
                     );
                 }
@@ -510,11 +679,11 @@ fn signature_host_calls_allocate_no_input_buffers() {
                 let (_, empty) = counted(|| call(0));
                 for count in [1_u32, 16] {
                     {
-                        let before = HOST_CALLS.get();
+                        let before = host_calls();
                         drop(call(count));
                         assert_eq!(
-                            HOST_CALLS.get() - before,
-                            u64::from(count),
+                            host_calls() - before,
+                            usize::try_from(count).unwrap(),
                             "{name}: host invocations"
                         );
                     }
@@ -743,9 +912,13 @@ fn recovery_allocations<const N: usize>(name: &str, recover: Recover<N>) {
         let (_, empty) = counted(|| call(0));
         for count in [1_u32, 16] {
             {
-                let before = HOST_CALLS.get();
+                let before = host_calls();
                 drop(call(count));
-                assert_eq!(HOST_CALLS.get() - before, u64::from(count), "{name}: host invocations");
+                assert_eq!(
+                    host_calls() - before,
+                    usize::try_from(count).unwrap(),
+                    "{name}: host invocations"
+                );
             }
             let (answer, host) = counted(|| call(count));
             assert_eq!(answer, expected, "{name}, {count} calls");

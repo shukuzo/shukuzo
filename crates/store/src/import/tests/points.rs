@@ -199,7 +199,7 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
         for block in [2, 3, 4, 5] {
             for (index, key) in keys.iter().enumerate() {
                 for _ in 0..2 {
-                    crate::history::tests::POINT_GETS.set(0);
+                    crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
 
                     let (row, reads) = crate::import::history::point::tests::exact(
                         receiver.core(),
@@ -247,8 +247,8 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
                     // key 4 has none. Key 4 is past the changes file's last key, so its kept
                     // fences pass it with no read once a reader has read them.
                     assert_eq!(
-                        crate::history::tests::POINT_GETS.get(),
-                        u64::from(matches!((index, block), (1, 2) | (4, 2 | 4 | 5)))
+                        crate::probe::tests::counted(crate::probe::Site::FlatRowGot),
+                        usize::from(matches!((index, block), (1, 2) | (4, 2 | 4 | 5)))
                     );
                     let expected = match (index, block) {
                         (_, 3) => vec![at_snapshot],
@@ -335,7 +335,7 @@ fn accepted_overlapping_changes_select_latest_native_point_once() {
     }
     // The recording derives successors from the fixture, so measure the point with cold pages.
     receiver.core().cache.clear();
-    crate::history::tests::POINT_GETS.set(0);
+    crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
 
     let (row, reads) = crate::import::history::point::tests::exact(
         receiver.core(),
@@ -365,7 +365,7 @@ fn accepted_overlapping_changes_select_latest_native_point_once() {
         "the losing source decodes the one page holding its run, whose versions it compares"
     );
     // reason: the block's range's files hold the version, which answers without the row.
-    assert_eq!(crate::history::tests::POINT_GETS.get(), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::FlatRowGot), 0);
 }
 
 #[test]
@@ -595,10 +595,21 @@ fn a_detached_catalogue_lives_only_for_its_call() {
         let (store, entry) = (&store, &entry);
         let reading = scope.spawn(move || {
             let detached = sent.clone();
-            crate::import::history::point::tests::DETACHED.set(Some(Box::new(move || {
-                detached.send(Read::Paused).unwrap();
-                resumed.recv().unwrap();
-            })));
+            crate::probe::tests::once_at(
+                "Detached",
+                |site| {
+                    matches!(
+                        site,
+                        crate::probe::Site::Detached(Some(crate::probe::Seen(
+                            crate::import::history::point::Selected::File { .. }
+                        )))
+                    )
+                },
+                move |_| {
+                    detached.send(Read::Paused).unwrap();
+                    resumed.recv().unwrap();
+                },
+            );
             let result = crate::import::history::point::tests::exact(
                 store.core(),
                 &store.chain().genesis_hash(),

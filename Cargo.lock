@@ -9372,7 +9372,6 @@ dependencies = [
  "sc-executor-common",
  "schnellru",
  "serde_json",
- "shukuzo-executor",
  "shukuzo-test-utils",
  "sp-core",
  "sp-crypto-ec-utils",

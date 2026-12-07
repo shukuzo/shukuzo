@@ -1,7 +1,6 @@
 //! Test access to store captures, counters and fixtures.
 
 use core::ops::{Bound, ControlFlow, RangeInclusive};
-use core::sync::atomic::Ordering;
 use core::{fmt, slice};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -11,15 +10,12 @@ use parking_lot::RwLock;
 use redb::{ReadOnlyTable, ReadableDatabase as _, ReadableTable as _};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::Entry;
-use sp_core::H256;
 use sp_core::traits::CallContext;
 
 use crate::file::{Kind, Record};
 use crate::finality::Finalized;
 pub use crate::pin::testing::Reader;
-use crate::store::{
-    Catalogue, Committed, Core, FILES, FIRST_KEPT, METADATA, Published, Site, Store,
-};
+use crate::store::{Catalogue, Committed, Core, FILES, FIRST_KEPT, METADATA, Published, Store};
 use crate::{StoreError, availability, close, code, file, finality, import, pin, runtime};
 
 /// A call's capture of the store, as `Store::capture` takes it.
@@ -104,16 +100,6 @@ impl Core {
     }
 }
 
-/// Runs `fault` once on the closing pool after the next pass takes the closing slot.
-pub fn before_close<Fault: FnOnce() + Send + 'static>(store: &Store, fault: Fault) {
-    store.inject(Site::Close, fault);
-}
-
-/// Fails the next state iteration's read.
-pub fn fail_state_iteration(store: &Store) {
-    store.inject(Site::Read, || {});
-}
-
 /// Records an ancestry response from the store's current lowest block.
 pub fn record_ancestry(
     store: &Arc<Store>,
@@ -188,43 +174,9 @@ pub fn archive_history_complete(store: &Store) -> Result<bool, StoreError> {
     reason = "the methods shared by tests live beside their support types"
 )]
 impl Store {
-    /// Observes root calls on this thread; production compiles no hook.
-    pub fn observe_roots(observer: Option<fn(&'static str, bool)>) {
-        crate::nodes::update::OBSERVER.set(observer);
-    }
-
     /// Whether the live preparation still owns the import lock, observed by overlap tests.
     pub fn preparation_locked(&self) -> bool {
         self.core.preparing.is_locked()
-    }
-
-    /// Active preparation scopes on this store, including a scope which has taken its output.
-    pub fn active_preparations(&self) -> usize {
-        // reason: the count is a statistic; no other memory is published through it.
-        self.core.active_preparations.iter().map(|count| count.load(Ordering::Relaxed)).sum()
-    }
-
-    /// Composite main/child checked SDK updates on this store.
-    pub fn root_updates(&self) -> u64 {
-        // reason: the count is a statistic; no other memory is published through it.
-        self.core.root_updates.iter().map(|count| count.load(Ordering::Relaxed)).sum()
-    }
-
-    /// The lookups of `runtimes/2` this store made.
-    pub fn runtime_lookups(&self) -> usize {
-        // reason: the count is a statistic; no other memory is published through it.
-        self.core.runtime_lookups.iter().map(|count| count.load(Ordering::Relaxed)).sum()
-    }
-
-    /// Checked results still owned by the importer, observed by failure and cancellation tests.
-    pub fn root_results_held(&self) -> usize {
-        // reason: the count is a statistic; no other memory is published through it.
-        self.core
-            .prepared_root_results
-            .iter()
-            .map(|count| count.load(Ordering::Relaxed))
-            .sum::<usize>()
-            + usize::from(self.core.prepared.lock().is_some())
     }
 
     /// The runtime of `:code` bytes `blob`, derived once per code hash.
@@ -271,13 +223,6 @@ impl Store {
         )
         .expect("the claimed bytes declare a native file");
         KeptFile { kind, from: *range.blocks().start(), file }
-    }
-
-    /// Arms `fault` to run once at the next pass through `site`, as a panic or a pause there.
-    pub(crate) fn inject<Fault: FnOnce() + Send + 'static>(&self, site: Site, fault: Fault) {
-        if let Some(faults) = self.core.faults.first() {
-            let _ = faults.lock().insert(site, Box::new(fault));
-        }
     }
 
     /// Closes every committed snapshot or complete file range awaiting closing, pruning after
@@ -338,17 +283,6 @@ impl Store {
     #[cfg(feature = "testing")]
     pub fn identities(&self) -> parking_lot::MutexGuard<'_, super::Pins> {
         self.core.pins.lock()
-    }
-
-    /// The SDK `state_at` calls this store has received for block `hash`.
-    pub fn states(&self, hash: &H256) -> usize {
-        self.states.iter().map(|states| states.lock().get(hash).copied().unwrap_or(0)).sum()
-    }
-
-    /// The identity clones this store's holders have made; a read borrows and makes none.
-    pub fn identity_clones(&self) -> usize {
-        // reason: the count is a statistic; no other memory is published through it.
-        self.core.identity_clones.iter().map(|count| count.load(Ordering::Relaxed)).sum()
     }
 
     /// The files lock, which a reader holds from its snapshot through counting its pins; tests

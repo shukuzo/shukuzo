@@ -41,7 +41,7 @@ fn open(
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },

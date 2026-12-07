@@ -497,9 +497,9 @@ fn transition_keys_release_their_client_lease_after_selection() {
     let ancestor = headers[0].number;
     let core = Arc::clone(&store.core);
     let (claimed, claims) = std::sync::mpsc::sync_channel(1);
-    crate::state::diff::tests::CHECKED.set(Some(Box::new(move || {
+    crate::probe::tests::once(crate::probe::Site::DiffChecked, move || {
         claimed.send(core.claim_below(ancestor + 1).is_some()).unwrap();
-    })));
+    });
     let ControlFlow::Continue(Some(_keys)) =
         state.transition_keys(&previous, ancestor, &|| false).unwrap()
     else {
@@ -614,12 +614,12 @@ fn a_state_serves_its_block_from_the_publication_it_holds() {
     let value_error = sp_blockchain::Error::from(store.value(&block.hash(), &key(0)).unwrap_err());
     assert!(format!("{value_error}").contains(&refused), "{value_error}");
     drain_through(&store, headers[3].number);
-    crate::state::kept::tests::ACQUIRED.set(None);
+    let acquired = crate::state::kept::tests::watch_acquired();
     assert_eq!(cached(&state), read);
     assert_eq!(values(&state), read);
     assert_eq!(cached(&state), read);
     assert_eq!(
-        crate::state::kept::tests::ACQUIRED.get(),
+        acquired.get(),
         Some((commit, commit)),
         "the captured State never adopts the newer pruning boundary"
     );
@@ -699,11 +699,11 @@ fn transition_keys_move_past_generations_a_drain_clears() {
     );
     let mut read = vec![next_key(&keys, None).unwrap()];
     let drained = Arc::clone(&store);
-    crate::state::diff::tests::LOADED.set(Some(Box::new(move || drain_through(&drained, top))));
+    crate::probe::tests::once(crate::probe::Site::DiffLoaded, move || drain_through(&drained, top));
     while let Some(key) = next_key(&keys, read.last().map(Vec::as_slice)) {
         read.push(key);
     }
-    assert!(crate::state::diff::tests::LOADED.take().is_none(), "the drain ran");
+    assert!(!crate::probe::tests::waiting(crate::probe::Site::DiffLoaded), "the drain ran");
     assert!(store.core.published.load().published.generations.is_empty());
     assert_eq!(read, undisturbed);
 }
@@ -830,7 +830,7 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
     };
     verify();
     check_pruned_tail_lookups(&store, &head, &index);
-    let retained = budget.limit() - budget.remaining_shared();
+    let retained = budget.limit() - budget.remaining();
     assert!(retained > 0);
     Backend::remove_leaf_block(&*store, fork.hash()).unwrap();
     drain_through(&store, top.number);
@@ -839,7 +839,7 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
     let writer = store.overlay.read().statuses();
     drop(history);
     let after_drop = live();
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
     assert_eq!(writer, (0, 0, 0));
     assert_eq!(after_drop, [false; 4]);
     assert_eq!(after_drain, [true, false, false, false]);

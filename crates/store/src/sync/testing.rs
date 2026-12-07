@@ -1,12 +1,15 @@
-//! The synchronization the tests pass to the stores and node files they build, and the
-//! observers they register.
+//! The effects the tests pass to the stores and node files they build: the observers of
+//! synchronizations they register, and the counts of each store's events.
 
 use core::panic::Location;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io};
 
-use super::Synchronization;
+use sp_core::H256;
+
+use super::{Effect, Event};
 
 /// A test observer, called at each synchronization under a directory a test registered.
 ///
@@ -21,13 +24,84 @@ pub type Observer = Arc<dyn Fn(&fs::File, &Path, &'static Location<'static>) + S
 static OBSERVERS: parking_lot::Mutex<Vec<(PathBuf, Observer)>> =
     parking_lot::Mutex::new(Vec::new());
 
-/// Synchronizes as the tests do: calls the observers registered for the path of
-/// `synchronization` in place of the system call, and issues the call when none is.
+/// The events of each store, by its directory, since the process started.
+static COUNTS: parking_lot::Mutex<Vec<(PathBuf, Counts)>> = parking_lot::Mutex::new(Vec::new());
+
+/// The events one store reported through [`observed`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Counts {
+    /// The root requests its states answered.
+    pub root_requests: u64,
+    /// The roots its states computed.
+    pub root_updates: u64,
+    /// Its preparation scopes still open.
+    pub active_preparations: usize,
+    /// The checked root results its preparations hold.
+    pub root_results_held: usize,
+    /// The prepared runtimes its reads looked up.
+    pub runtime_lookups: usize,
+    /// The SDK's state requests, by block hash.
+    states: BTreeMap<H256, usize>,
+}
+
+impl Counts {
+    /// The SDK's state requests for block `hash`.
+    #[must_use]
+    pub fn states(&self, hash: &H256) -> usize {
+        self.states.get(hash).copied().unwrap_or(0)
+    }
+
+    fn add(&mut self, event: Event) {
+        match event {
+            Event::RootRequested => self.root_requests += 1,
+            Event::RootUpdated => self.root_updates += 1,
+            Event::PreparationBegun => self.active_preparations += 1,
+            Event::PreparationEnded => self.active_preparations -= 1,
+            Event::ResultHeld => self.root_results_held += 1,
+            Event::ResultReleased => self.root_results_held -= 1,
+            Event::StateAt(hash) => *self.states.entry(hash).or_insert(0) += 1,
+            Event::RuntimeLookup => self.runtime_lookups += 1,
+        }
+    }
+}
+
+/// The events `store` reported so far, when it was opened with [`observed`] effects; none
+/// otherwise.
+#[must_use]
+pub fn counts(store: &crate::Store) -> Counts {
+    let directory = &store.core().directory;
+    COUNTS
+        .lock()
+        .iter()
+        .find(|(held, _)| held == directory)
+        .map(|(_, counts)| counts.clone())
+        .unwrap_or_default()
+}
+
+/// Meets the effects as the tests do: counts each store's events, and calls the observers
+/// registered for the path of a synchronization in place of the system call, issuing the call
+/// when none is.
 ///
 /// # Errors
 ///
 /// Returns the error of the system call, when no observer stands in for it.
-pub fn observed(synchronization: &Synchronization<'_>) -> io::Result<()> {
+pub fn observed(effect: &Effect<'_>) -> io::Result<()> {
+    let synchronization = match effect {
+        Effect::Synchronize(synchronization) => synchronization,
+        Effect::Event { directory, event } => {
+            let mut counts = COUNTS.lock();
+            match counts.iter_mut().find(|(held, _)| held == directory) {
+                Some((_, counts)) => counts.add(*event),
+                None => {
+                    let mut fresh = Counts::default();
+                    fresh.add(*event);
+                    counts.push((directory.to_path_buf(), fresh));
+                }
+            }
+            return Ok(());
+        }
+    };
     // reason: an observer may open a store, whose synchronizations observe again.
     let observers: Vec<Observer> = OBSERVERS
         .lock()
@@ -36,7 +110,7 @@ pub fn observed(synchronization: &Synchronization<'_>) -> io::Result<()> {
         .map(|(_, observer)| Arc::clone(observer))
         .collect();
     if observers.is_empty() {
-        return super::issue(synchronization);
+        return super::issue(effect);
     }
     for observer in &observers {
         observer(synchronization.file, synchronization.path, synchronization.site);

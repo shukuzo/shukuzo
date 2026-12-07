@@ -123,7 +123,7 @@ fn encoding_admits_exactly_its_encoded_size() {
     let mut charge = short.charge(0).unwrap();
     let error = encode(&mut charge, &records).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Exhausted, "{error}");
-    assert_eq!((charge.bytes(), short.remaining_shared()), (0, bytes - 1));
+    assert_eq!((charge.bytes(), short.remaining()), (0, bytes - 1));
 }
 
 #[test]

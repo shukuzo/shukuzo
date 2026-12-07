@@ -61,14 +61,6 @@ pub(crate) struct Generation {
     map: ArcSwapOption<Map>,
 }
 
-/// Counts one storage row a cursor visits, for the tests that count the rows it visits.
-fn visited() {
-    cfg_select! {
-        test => tests::TRANSITION_ROWS.set(tests::TRANSITION_ROWS.get() + 1),
-        _ => {}
-    }
-}
-
 impl Generation {
     pub(crate) fn new(released: Arc<Event>) -> Arc<Self> {
         Arc::new(Self {
@@ -285,7 +277,7 @@ impl Rows {
         if item >= end {
             return None;
         }
-        visited();
+        crate::probe::count(crate::probe::Site::TransitionRowVisited, 1);
         Some(Self { changes, item, end })
     }
 
@@ -298,7 +290,7 @@ impl Rows {
         if self.item == self.end {
             return None;
         }
-        visited();
+        crate::probe::count(crate::probe::Site::TransitionRowVisited, 1);
         Some(self)
     }
 }
@@ -572,15 +564,6 @@ pub(crate) mod tests {
     use sp_storage::StateVersion;
 
     use super::*;
-
-    std::thread_local! {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "a test counter that one thread reads and writes"
-        )]
-        pub(crate) static TRANSITION_ROWS: core::cell::Cell<usize> =
-            const { core::cell::Cell::new(0) };
-    }
 
     /// What a lookup in a generation finds.
     #[derive(Debug, PartialEq, Eq)]

@@ -137,7 +137,7 @@ pub(crate) fn at(
     published: &crate::store::Committed,
     block: u32,
 ) -> Result<Option<Option<H256>>, StoreError> {
-    counted_identity_read();
+    crate::probe::count(crate::probe::Site::CodeIdentityRead, 1);
     before::<CodeHash>(published.identities()?, block)
 }
 
@@ -837,37 +837,14 @@ pub(crate) fn heap_pages_changed(changes: &crate::changes::Changes) -> Option<Op
 
 /// The hash of `:code` value `bytes`, the identity its runtime is cached by.
 pub(crate) fn hash(bytes: &[u8]) -> H256 {
-    counted_hash(bytes.len());
+    crate::probe::count(crate::probe::Site::CodeHashedBytes, bytes.len());
     BlakeTwo256::hash(bytes)
-}
-
-fn counted_identity_read() {
-    cfg_select! {
-        test => tests::IDENTITY_READS.set(tests::IDENTITY_READS.get() + 1),
-        _ => {}
-    }
-}
-
-fn counted_hash(length: usize) {
-    cfg_select! {
-        test => tests::HASHED_BYTES.set(tests::HASHED_BYTES.get() + length),
-        _ => {
-            let _ = length;
-        }
-    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::code::history::Blob;
     use crate::import::tests::kept;
-
-    thread_local! {
-        #[expect(clippy::disallowed_types, reason = "a test counter read by the one thread running the test")]
-        pub(crate) static HASHED_BYTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-        #[expect(clippy::disallowed_types, reason = "a test counter read by the one thread running the test")]
-        pub(crate) static IDENTITY_READS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-    }
 
     /// The identities the current database transaction holds, read independently of publication.
     pub(crate) fn identities(
@@ -893,19 +870,19 @@ pub(crate) mod tests {
             Blob::new(&[7; 17], Some(&small)).err().map(|error| error.kind()),
             Some(crate::ErrorKind::Exhausted)
         );
-        assert_eq!(small.remaining_shared(), 16);
+        assert_eq!(small.remaining(), 16);
         let blob = Blob::new(&[7; 16], Some(&small)).unwrap();
-        assert_eq!((blob.charged(), small.remaining_shared()), (16, 0));
+        assert_eq!((blob.charged(), small.remaining()), (16, 0));
         drop(blob);
-        assert_eq!(small.remaining_shared(), 16);
+        assert_eq!(small.remaining(), 16);
         let mut bytes = Vec::with_capacity(16);
         bytes.extend([7; 8]);
         let address = bytes.as_ptr();
         let transferred = Blob::owned(bytes, Some(&small)).unwrap();
         assert_eq!(transferred.bytes().as_ptr(), address);
-        assert_eq!((transferred.charged(), small.remaining_shared()), (16, 0));
+        assert_eq!((transferred.charged(), small.remaining()), (16, 0));
         drop(transferred);
-        assert_eq!(small.remaining_shared(), 16);
+        assert_eq!(small.remaining(), 16);
     }
 
     /// Discovery takes each identity from code history without hashing returned bytes.
@@ -934,7 +911,7 @@ pub(crate) mod tests {
                         )
                         .unwrap(),
                 );
-                HASHED_BYTES.set(0);
+                crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
                 let blobs: Vec<_> = captured
                     .blobs(&budget)
                     .unwrap()
@@ -943,7 +920,11 @@ pub(crate) mod tests {
                         (*blob.hash(), Vec::from(blob.bytes()))
                     })
                     .collect();
-                assert_eq!(HASHED_BYTES.get(), 0, "a code read hashes no blob");
+                assert_eq!(
+                    crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes),
+                    0,
+                    "a code read hashes no blob"
+                );
                 assert_eq!(blobs, expected);
             }
         }

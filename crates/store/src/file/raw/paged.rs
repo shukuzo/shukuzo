@@ -105,157 +105,10 @@ pub(crate) fn prepared_bytes(dictionary: u64) -> u64 {
 /// The decoder dictionary prepared from a Keys dictionary's checked `bytes`; zstd refuses
 /// entropy tables it cannot load, which damage the file as a refused page does.
 fn prepare(bytes: &[u8]) -> Result<zstd::zstd_safe::DDict<'static>, StoreError> {
-    crate::state::kept::reads::record(|counts| counts.dictionary_prepares += 1);
-    preparing();
+    crate::probe::count(crate::probe::Site::DictionaryPrepared, 1);
     let tables = zstd::zstd_safe::DDict::try_create(bytes);
     let Some(prepared) = tables else { return Err(StoreError::MalformedPage) };
     Ok(prepared)
-}
-/// Counts one dictionary preparation and runs the test hook that interleaves a second reader.
-fn preparing() {
-    cfg_select! {
-        test => {
-            crate::file::raw::tests::reads::DICTIONARY_PREPARES
-                .set(crate::file::raw::tests::reads::DICTIONARY_PREPARES.get() + 1);
-            if let Some(initializing) = tests::reader::DICTIONARY_INITIALIZING.take() {
-                initializing();
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Counts one `PageIndex` check, for the tests that prove a region is checked once.
-fn index_checked() {
-    cfg_select! {
-        test => crate::file::raw::tests::reads::INDEX_CHECKS
-            .set(crate::file::raw::tests::reads::INDEX_CHECKS.get() + 1),
-        _ => {}
-    }
-}
-
-/// Counts one `ArrayIndex` parse.
-fn array_index_parsed() {
-    cfg_select! {
-        test => tests::reader::ARRAY_INDEX_PARSES.set(tests::reader::ARRAY_INDEX_PARSES.get() + 1),
-        _ => {}
-    }
-}
-
-/// Runs the test hook that interleaves a second reader with a dictionary-cache miss.
-fn dictionary_missed() {
-    cfg_select! {
-        test => {
-            if let Some(missed) = tests::reader::DICTIONARY_MISS.take() {
-                missed();
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Counts one check of a long run's header under the identity of the reader's file.
-fn long_header_checked(pages: &Pages<'_>) {
-    cfg_select! {
-        test => crate::file::raw::tests::reads::add(pages.hash, |counts| {
-            counts.long_header_checks += 1;
-        }),
-        _ => {
-            let _ = pages;
-        }
-    }
-}
-
-/// Counts one run loaded into an entry.
-fn run_loaded() {
-    cfg_select! {
-        test => tests::reader::LOADS.set(tests::reader::LOADS.get() + 1),
-        _ => {}
-    }
-}
-
-/// Counts one page inspected while passing runs.
-fn pass_page_inspected() {
-    cfg_select! {
-        test => tests::reader::PASS_PAGES.set(tests::reader::PASS_PAGES.get() + 1),
-        _ => {}
-    }
-}
-
-/// Counts the open of a reader under the identity of its file.
-fn opened_counted(pages: &Pages<'_>) {
-    cfg_select! {
-        test => crate::file::raw::tests::reads::add(pages.hash, |counts| counts.opens += 1),
-        _ => {
-            let _ = pages;
-        }
-    }
-}
-
-/// Counts a page taken from the store's cache under the identity of the reader's file.
-fn cache_hit(pages: &Pages<'_>) {
-    cfg_select! {
-        test => crate::file::raw::tests::reads::add(pages.hash, |counts| counts.cache_hits += 1),
-        _ => {
-            let _ = pages;
-        }
-    }
-}
-
-/// Counts one page decompression under the identity of the reader's file: a value or array page
-/// (`None` or `Part::Values`) a payload decode, and any other page a keys decode, since key work
-/// reads run pages and leaves values' pages undecoded. A reader the writer returned also counts
-/// its payload decodes apart.
-fn page_decoded(pages: &Pages<'_>, part: Option<Part>) {
-    match part {
-        None | Some(Part::Values) => payload_decoded(pages),
-        Some(Part::Runs | Part::Header | Part::More) => keys_decoded(pages),
-    }
-}
-
-/// Counts one payload decode, and the reader's own count when the writer returned it.
-fn payload_decoded(pages: &Pages<'_>) {
-    cfg_select! {
-        test => {
-            if pages.written {
-                // reason: one total order with the logical-count increments that the tests compare it against.
-                let _ = crate::file::raw::tests::WRITTEN_PAYLOAD_DECODES
-                    .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-            }
-            crate::file::raw::tests::reads::add(pages.hash, |counts| {
-                counts.payload_decodes += 1;
-            });
-        }
-        _ => {
-            let _ = pages;
-        }
-    }
-}
-
-/// Counts one keys decode.
-fn keys_decoded(pages: &Pages<'_>) {
-    cfg_select! {
-        test => crate::file::raw::tests::reads::keys(pages.hash),
-        _ => {
-            let _ = pages;
-        }
-    }
-}
-
-/// Counts one logical-count walk of a reader the writer returned.
-fn logical_walked(pages: &Pages<'_>) {
-    cfg_select! {
-        test => {
-            if pages.written {
-                // reason: one total order with the payload-decode increments that the tests compare it against.
-                let _ = crate::file::raw::tests::WRITTEN_LOGICAL_COUNTS
-                    .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        _ => {
-            let _ = pages;
-        }
-    }
 }
 
 /// Rows one key- or block-order read returns at most.
@@ -707,7 +560,7 @@ impl PageIndex {
 
     /// Checks the `PageIndex` bytes of the region `descriptor` declares.
     fn check(bytes: Arc<[u8]>, descriptor: &Descriptor) -> Result<Self, StoreError> {
-        index_checked();
+        crate::probe::count(crate::probe::Site::IndexChecked, 1);
         let index = Self::checked(bytes, descriptor)?;
         let count = index.count;
         let fences = index.bytes.len() - count * ROW;
@@ -1276,7 +1129,7 @@ impl Header {
     /// The first inline version at or after block offset `offset`.
     fn from(&self, bytes: &[u8], offset: u32) -> usize {
         partition(self.count(), |version| {
-            rows::count_version();
+            crate::probe::count(crate::probe::Site::KeyVersionWalked, 1);
             self.block(bytes, version) < offset
         })
     }
@@ -1445,12 +1298,6 @@ fn array_word(bytes: &[u8], page: usize, at: usize) -> u32 {
 }
 
 impl ArrayIndex {
-    /// The checked bytes and parsed offsets, without shared-allocation overhead.
-    #[cfg(test)]
-    pub(crate) fn memory_usage(&self) -> usize {
-        self.bytes.len() + size_of_val(&*self.offsets)
-    }
-
     /// Both shared allocations retained by a cached `ArrayIndex`.
     pub(crate) fn allocated(&self) -> usize {
         crate::cache::shared(self.bytes.len())
@@ -1500,7 +1347,7 @@ impl ArrayIndex {
     /// pages, a page above [`ARRAY_PAGE`], a segment past the region's and slots that do not start
     /// at 0 and increase in each segment.
     fn parse(bytes: Arc<[u8]>, descriptor: &Descriptor) -> Result<Self, StoreError> {
-        array_index_parsed();
+        crate::probe::count(crate::probe::Site::ArrayIndexParsed, 1);
         let count = size(descriptor.counts.array_pages)?;
         let mut offsets: Arc<[u64]> = core::iter::repeat_n(0, count).collect();
         // reason: the offsets were just allocated and have one owner.
@@ -1705,7 +1552,7 @@ fn read_dictionary(
     let frame = match held {
         Some(frame) => frame,
         None => {
-            dictionary_missed();
+            crate::probe::reach(crate::probe::Site::DictionaryMissed);
             match cached {
                 Some(cached) => cached.cache.or_insert(
                     &cached.file,
@@ -1978,7 +1825,7 @@ impl<'file> Pages<'file> {
                     written: false,
                     hash,
                 };
-                opened_counted(&pages);
+                crate::probe::reach(crate::probe::Site::PagesOpened(crate::probe::Seen(&pages)));
                 Ok(pages)
             }
             Err(error) => Err(match &cached {
@@ -2104,13 +1951,16 @@ impl<'file> Pages<'file> {
 
     /// Counts a page share taken from the store's cache.
     fn count_hit(&mut self) {
-        cache_hit(self);
+        crate::probe::reach(crate::probe::Site::CacheHit(crate::probe::Seen(self)));
         self.reads.cache_hits += 1;
     }
 
     /// Counts page `page`'s decompression; `None` names an array page.
     fn count_decoded(&mut self, page: Option<usize>) {
-        page_decoded(self, page.map(|page| self.index.part(page)));
+        crate::probe::reach(crate::probe::Site::PageDecoded {
+            pages: crate::probe::Seen(self),
+            part: page.map(|page| self.index.part(page)),
+        });
         if let Some(page) = page {
             self.reads.requested_bytes += u64::from(self.index.len_of(page));
         }
@@ -2499,7 +2349,7 @@ impl<'file> Pages<'file> {
         bytes: Arc<[u8]>,
         runs: &[Header],
     ) -> Option<Loaded> {
-        run_loaded();
+        crate::probe::count(crate::probe::Site::RunLoaded, 1);
         let header = *runs.get(run)?;
         let end = extent(&bytes, run, runs.len());
         let next = if run + 1 < runs.len() {
@@ -2540,7 +2390,7 @@ impl<'file> Pages<'file> {
     /// versions, the value pages it owns, its key under its fence and, on the region's last
     /// fenced page, its key the region's.
     fn check_long(&self, page: usize, bytes: &[u8]) -> Result<Header, StoreError> {
-        long_header_checked(self);
+        crate::probe::reach(crate::probe::Site::LongHeaderChecked(crate::probe::Seen(self)));
         if u64::from(self.index.ordinal(page)) + 1 != self.ordinal_after(page) {
             return Err(StoreError::MalformedPage);
         }
@@ -2573,7 +2423,7 @@ impl<'file> Pages<'file> {
 
     /// The long run whose header starts on the fenced page `page`, its arrays unresolved.
     fn load_long(&mut self, page: usize) -> Result<Loaded, StoreError> {
-        run_loaded();
+        crate::probe::count(crate::probe::Site::RunLoaded, 1);
         let (bytes, runs) = self.page(page)?.payload();
         // reason: the decode of a long header's pages kept its checked header.
         let runs = runs.expect("a long header's frame keeps it");
@@ -2855,7 +2705,7 @@ impl<'file> Pages<'file> {
             Some(_) | None => None,
         };
         if known.is_none() {
-            pass_page_inspected();
+            crate::probe::count(crate::probe::Site::PassPageInspected, 1);
             match self.skip(page, window, stop) {
                 Skip::To(next) => {
                     *at = At { page: narrow(next), run: 0 };
@@ -3179,7 +3029,7 @@ impl<'file> Pages<'file> {
         &mut self,
         mut add: impl FnMut(u32, u32) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        logical_walked(self);
+        crate::probe::reach(crate::probe::Site::LogicalWalked(crate::probe::Seen(self)));
         let mut runs = self.runs(&Bound::Unbounded);
         while let Some(mut run) = runs.next()? {
             for version in 0..run.versions()? {
@@ -3597,7 +3447,7 @@ impl Loaded {
     /// Version `version`'s block offset in the region over `domain` and value length, a
     /// deletion's zero.
     fn version(&self, version: usize, domain: Domain) -> (u32, u64) {
-        rows::count_version();
+        crate::probe::count(crate::probe::Site::KeyVersionWalked, 1);
         let at = self.at(version);
         (self.offset(at, domain), self.len(at))
     }
@@ -3605,7 +3455,7 @@ impl Loaded {
     /// The first version whose block offset is not below `offset`.
     fn from(&self, offset: u64, domain: Domain) -> usize {
         partition(self.count(), |version| {
-            rows::count_version();
+            crate::probe::count(crate::probe::Site::KeyVersionWalked, 1);
             u64::from(self.offset(self.at(version), domain)) < offset
         })
     }
@@ -3624,7 +3474,7 @@ impl Loaded {
         let bytes = self.held.bytes();
         let version = header.from(bytes, low - domain.first);
         let inline = if version < header.count() {
-            rows::count_version();
+            crate::probe::count(crate::probe::Site::KeyVersionWalked, 1);
             header.block(bytes, version) <= high - domain.first
         } else {
             false
@@ -3642,7 +3492,7 @@ impl Loaded {
             if first > high {
                 break;
             }
-            rows::count_version();
+            crate::probe::count(crate::probe::Site::KeyVersionWalked, 1);
             if place.full || low <= first || high >= last {
                 let checked = match pages.arrays.as_ref() {
                     Some(arrays) => arrays.page(place),

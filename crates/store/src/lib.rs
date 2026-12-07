@@ -46,7 +46,7 @@
 //!         pools: shukuzo_store::Pools {
 //!             state: pool(),
 //!             closing: pool(),
-//!             sync: shukuzo_store::sync::issue,
+//!             effects: shukuzo_store::sync::issue,
 //!         },
 //!         budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
 //!         hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -108,7 +108,6 @@ pub mod format;
 mod generation;
 /// Genesis state rows.
 pub mod genesis;
-mod history;
 /// Importing history, and the memory budgets reads charge.
 pub mod import;
 mod inventory;
@@ -117,6 +116,7 @@ mod nodes;
 pub(crate) mod pin;
 pub(crate) mod point;
 pub mod prepare;
+mod probe;
 /// Finality and storage proofs the store produces.
 pub mod proof;
 pub(crate) mod prune;
@@ -155,3 +155,25 @@ pub mod verify;
 
 #[cfg(test)]
 mod tests;
+
+cfg_select! {
+    test => {
+        /// The counts and hooks of one value, which the tests read and set.
+        type Counted = probe::tests::Table;
+    }
+    _ => {
+        /// Nothing: production counts nothing.
+        type Counted = ();
+    }
+}
+
+cfg_select! {
+    test => {
+        /// The guard that counts a site alive while the value that holds it lives.
+        type Held = probe::tests::Held;
+    }
+    _ => {
+        /// Nothing: production counts nothing alive.
+        type Held = ();
+    }
+}

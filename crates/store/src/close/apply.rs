@@ -310,7 +310,7 @@ mod tests {
                 Site::Applied | Site::Written => (N - 1, 2 * N - 1),
                 Site::Recorded => (2 * N - 1, 2 * N - 1),
                 // reason: the test arms only the close's steps.
-                Site::Slot | Site::Unlink | Site::Read | Site::Derive => {
+                Site::Slot | Site::Unlink | Site::Derive => {
                     unreachable!("only the close's steps are armed")
                 }
             };

@@ -319,7 +319,7 @@ fn history_from_headers(
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: shukuzo_store::sync::testing::observed,
+                effects: shukuzo_store::sync::testing::observed,
             },
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
@@ -537,7 +537,7 @@ fn open_over(
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: shukuzo_store::sync::testing::observed,
+                effects: shukuzo_store::sync::testing::observed,
             },
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
@@ -2735,7 +2735,7 @@ fn code_pruning_is_required() {
             pools: shukuzo_store::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: shukuzo_store::sync::testing::observed,
+                effects: shukuzo_store::sync::testing::observed,
             },
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
@@ -2811,15 +2811,51 @@ mod written;
 mod events;
 mod executing;
 
-/// The open prepares the code of the store's head once, and that runtime is the one the first
-/// block runs: a store opened again over an executor holding no runtime creates one module of the
-/// head's code under the state's heap pages, and the call the SDK's client makes from the head's
-/// state creates none.
+/// The compiled modules an executor whose compiled runtimes persist in `cache` keeps there:
+/// wasmtime-cache 8.0.1 writes one file for each module it compiled and the cache lacked
+/// (`lib.rs:153-182,203-226`), so after [`cleared`] the executor writes one for each module it
+/// creates.
+fn modules(cache: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(compilers) = std::fs::read_dir(cache.join("wasmtime/modules")) else {
+        return Vec::new();
+    };
+    compilers
+        .flat_map(|compiler| std::fs::read_dir(compiler.unwrap().path()).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|file| file.is_file() && file.extension().is_none())
+        .collect()
+}
+
+/// The modules compiled into `cache` since it was last cleared.
+fn compiled(cache: &Path) -> usize {
+    modules(cache).len()
+}
+
+/// Removes the compiled modules `cache` keeps, so the next creation of any module compiles it.
+fn cleared(cache: &Path) {
+    for file in modules(cache) {
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+/// An executor holding no runtime whose compiled runtimes persist in `cache`, empty at first.
+fn compiling(cache: &Path) -> shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions> {
+    shukuzo_executor::Executor::new(
+        sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
+        core::num::NonZeroU32::new(64).unwrap(),
+        core::num::NonZeroU32::MIN,
+        Some(cache),
+    )
+    .unwrap()
+}
+
+/// The open prepares the code of the store's head, and that runtime is the one the first block
+/// runs: a store opened again over an executor holding no runtime and an empty compile cache
+/// compiles its modules, and the call the SDK's client makes from the head's state then compiles
+/// none, though the cache no longer holds them.
 #[test]
 fn the_open_prepares_the_runtime_the_first_block_runs() {
     let genesis = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
-    // reason: code no other test runs, so the executor's count of the modules made from it is
-    // this test's.
     let head = runtime(2803, "opened_head");
     let pages = 2 * sc_executor::DEFAULT_HEAP_ALLOC_PAGES;
     let states = [
@@ -2832,11 +2868,12 @@ fn the_open_prepares_the_runtime_the_first_block_runs() {
     let (directory, store, headers, mut authority, document) = history(&states, 0, json!({}));
     advance_through(&store, &mut authority, &headers, &states);
     drop(store);
-    let made = || shukuzo_executor::testing::made(&head, pages);
-    let before = made();
-    let fresh = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let cache = shukuzo_test_utils::directory::scratch();
+    let fresh = compiling(cache.path());
+    cleared(cache.path());
     let store = open_over(directory.path(), &document, None, &fresh);
-    assert_eq!(made(), before + 1, "the open prepares the head's runtime");
+    assert_ne!(compiled(cache.path()), 0, "the open prepares the head's runtime");
+    cleared(cache.path());
     let state = store.state().unwrap();
     let selected = BackendRuntimeCode::<_, BlakeTwo256>::new(&state);
     let _ = sp_core::traits::CodeExecutor::call(
@@ -2849,17 +2886,16 @@ fn the_open_prepares_the_runtime_the_first_block_runs() {
     )
     .0
     .unwrap();
-    assert_eq!(made(), before + 1, "the first block runs the runtime the open prepared");
+    assert_eq!(compiled(cache.path()), 0, "the first block runs the runtime the open prepared");
 }
 
 /// Kept code hashes are read without compiling the code they name: a store opened again over an
-/// executor keeping no runtime of that code creates no module of it while the hashes are read or
-/// their runs prepared, where compiling the code on that executor creates one.
+/// executor keeping no runtime of that code compiles no module while the hashes are read or their
+/// runs prepared, though its compile cache holds none, where compiling the code on that executor
+/// compiles one.
 #[test]
 fn kept_code_hashes_do_not_execute_runtime() {
     let genesis = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
-    // reason: code no other test runs, so the executor's count of the modules made from it is
-    // this test's.
     let old = runtime(2801, "kept_hashes");
     let new = runtime(2802, "kept_hashes");
     let states = [
@@ -2871,16 +2907,12 @@ fn kept_code_hashes_do_not_execute_runtime() {
     advance_through(&store, &mut authority, &headers, &states);
     drop(store);
     // reason: an executor keeping one runtime, the last the open prepares, so a compilation of
-    // `old` on it creates a module.
-    let fresh = shukuzo_executor::Executor::new(
-        sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
-        core::num::NonZeroU32::new(64).unwrap(),
-        core::num::NonZeroU32::MIN,
-        Some(&shukuzo_test_support::runtime::executor_cache()),
-    )
-    .unwrap();
+    // `old` on it compiles a module.
+    let cache = shukuzo_test_utils::directory::scratch();
+    let fresh = compiling(cache.path());
     let store = open_over(directory.path(), &document, None, &fresh);
-    let made = || shukuzo_executor::testing::made(&old, sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    cleared(cache.path());
+    let made = || compiled(cache.path());
     let before = made();
     let head = authority.head().unwrap().clone();
     for context in [CallContext::Offchain, CallContext::Onchain] {
@@ -2898,7 +2930,6 @@ fn kept_code_hashes_do_not_execute_runtime() {
             .unwrap();
     assert_eq!(runs.len(), 2);
     assert_eq!(made(), before, "preparing the runs reads the facts the store keeps");
-    // reason: the count sees a compilation of the code on this executor.
     let _ = Code::new(&old, &fresh).unwrap();
     assert_eq!(made(), before + 1);
 }

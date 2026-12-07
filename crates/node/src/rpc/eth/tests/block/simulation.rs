@@ -140,7 +140,7 @@ async fn call_admits_code_and_storage_overrides_at_the_remaining_input_budget() 
     assert_eq!(result(&rpc, "eth_call", params.clone()).await, "0x2a");
     let required = peak.load(Ordering::Relaxed);
     assert!(required > params.to_string().len());
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 
     let hold = budget.charge(budget.limit() - required).unwrap();
     assert_eq!(result(&rpc, "eth_call", params.clone()).await, "0x2a");
@@ -152,11 +152,11 @@ async fn call_admits_code_and_storage_overrides_at_the_remaining_input_budget() 
         "Ethereum state override memory: memory budget refused the request"
     );
     assert!(refused.get("result").is_none());
-    assert_eq!(budget.remaining_shared(), required - 1);
+    assert_eq!(budget.remaining(), required - 1);
     drop(byte);
     assert_eq!(result(&rpc, "eth_call", params).await, "0x2a");
     drop(hold);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 #[tokio::test]
@@ -169,9 +169,9 @@ async fn a_full_replacement_at_the_tombstone_limit_releases_its_reservation() {
 
     assert_eq!(result(&rpc, "eth_call", params).await, "0x2a");
 
-    assert_eq!(budget.remaining_shared(), required);
+    assert_eq!(budget.remaining(), required);
     drop(hold);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 #[tokio::test]
@@ -198,14 +198,14 @@ async fn a_refused_replacement_releases_every_tombstone_and_retries_identically(
             "Ethereum state override memory: memory budget refused the request"
         );
         assert!(refused.get("result").is_none());
-        assert_eq!(budget.remaining_shared(), available);
+        assert_eq!(budget.remaining(), available);
         for slot in 0..3 {
             let value = node.store.value(&head, &slot_key(slot)).unwrap().unwrap();
             assert_eq!(value, vec![slot; H256::len_bytes()]);
         }
     }
     drop(hold);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 #[tokio::test]

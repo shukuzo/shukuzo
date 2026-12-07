@@ -7,12 +7,6 @@ use shukuzo_executor::Executor;
 use shukuzo_test_support::{generated, spec};
 use std::sync::LazyLock;
 
-thread_local! {
-    pub(crate) static WRITES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    pub(crate) static IDENTITIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    pub(crate) static ENCODINGS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-}
-
 /// The process's executor, which tests hand to `Request::new` and `Code::new`: its clones share
 /// its runtime cache, and its compiled runtimes persist in the SDK's on-disk cache.
 pub(crate) fn executor() -> Executor<HostFunctions> {

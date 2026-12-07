@@ -17,66 +17,6 @@ use crate::state::FlatStorage;
 use crate::store::Hold;
 use crate::{BlockTrie, StoreError, availability};
 
-fn checked() {
-    cfg_select! {
-        test => if let Some(hook) = tests::CHECKED.take() {
-            hook();
-        },
-        _ => {}
-    }
-}
-
-fn loaded() {
-    cfg_select! {
-        test => if let Some(hook) = tests::LOADED.take() {
-            hook();
-        },
-        _ => {}
-    }
-}
-
-fn opened_entry() {
-    cfg_select! {
-        test => tests::opened_entry(),
-        _ => {}
-    }
-}
-
-fn opened_file() {
-    cfg_select! {
-        test => tests::opened_file(),
-        _ => {}
-    }
-}
-
-fn moved_workspace() {
-    cfg_select! {
-        test => tests::moved_workspace(),
-        _ => {}
-    }
-}
-
-fn measuring() {
-    cfg_select! {
-        test => tests::BEFORE.set(crate::file::raw::paged::rows::KeyRows::key_counts()),
-        _ => {}
-    }
-}
-
-fn measured() {
-    cfg_select! {
-        test => tests::measured(),
-        _ => {}
-    }
-}
-
-fn walked_catalogue() {
-    cfg_select! {
-        test => tests::CATALOGUE_WALKS.set(tests::CATALOGUE_WALKS.get() + 1),
-        _ => {}
-    }
-}
-
 /// Ordered candidate keys from both states' complete transitions after one common ancestor.
 ///
 /// The coverage check and every batch use the same immutable file and lineage owners.
@@ -147,7 +87,7 @@ impl<'state> TransitionKeys<'state> {
                 ControlFlow::Continue(true) => {}
             }
         }
-        checked();
+        crate::probe::reach(crate::probe::Site::DiffChecked);
         Ok(ControlFlow::Continue(Some(TransitionKeys {
             state,
             previous,
@@ -183,7 +123,7 @@ impl TransitionKeys<'_> {
             return Ok(ControlFlow::Break(()));
         }
         let after = after.filter(|after| *after >= prefix);
-        loaded();
+        crate::probe::reach(crate::probe::Site::DiffLoaded);
         let flat = self.state.flat();
         let mut cursor =
             match self.cursor.take().filter(|cursor| cursor.matches(child, prefix, after)) {
@@ -341,14 +281,14 @@ impl DiffCursor {
             if cancelled() {
                 return Ok(ControlFlow::Break(()));
             }
-            opened_entry();
+            crate::probe::count(crate::probe::Site::DiffEntryOpened, 1);
             for (kind, kept) in
                 recorded_files(&published.catalogue, &entry, blocks, blocks_per_file)
             {
                 if cancelled() {
                     return Ok(ControlFlow::Break(()));
                 }
-                opened_file();
+                crate::probe::count(crate::probe::Site::DiffFileOpened, 1);
                 self.park_file();
                 let pin = kept.held(&chain, kind).owned();
                 let mut rows = crate::file::raw::paged::rows::KeyRows::new(
@@ -381,7 +321,7 @@ impl DiffCursor {
             // reason: a file stays open until its last advance parks it before dropping it.
             let rows = self.slot(file).as_mut().expect("an active file is open");
             self.decoder = rows.take_decoder();
-            moved_workspace();
+            crate::probe::count(crate::probe::Site::WorkspaceMoved, 1);
         }
     }
 
@@ -397,14 +337,14 @@ impl DiffCursor {
             let rows = self.slot(file).as_mut().expect("a selected file is open");
             rows.restore_decoder(decoder);
             self.active_file = Some(file);
-            moved_workspace();
+            crate::probe::count(crate::probe::Site::WorkspaceMoved, 1);
         }
         // reason: only a newly opened file or one whose key was popped reaches this call.
         let rows = self.slot(file).as_mut().expect("a selected file is open");
-        measuring();
-        let next = rows.changed_key(cancelled);
-        measured();
-        let next = next?;
+        let next = {
+            let _step_guard = crate::probe::held(crate::probe::Site::DiffFileStep, 1);
+            rows.changed_key(cancelled)
+        }?;
         match next {
             ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
             ControlFlow::Continue(Some(key)) => self.keys.push(Reverse((key, file))),
@@ -479,7 +419,7 @@ fn catalogue_entries(
     blocks_per_file: u32,
     cancelled: &dyn Fn() -> bool,
 ) -> ControlFlow<(), Vec<Entry>> {
-    walked_catalogue();
+    crate::probe::count(crate::probe::Site::CatalogueWalked, 1);
     let mut entries = Vec::new();
     let mut kind = published.catalogue.first().map(|((kind, _), _)| kind.clone());
     while let Some(held) = kind.take() {
@@ -555,62 +495,26 @@ pub(crate) mod tests {
         workspace_moves: usize,
     }
 
-    thread_local! {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "test counters and hooks are per thread, and each is only set and taken whole"
-        )]
-        pub(crate) static WORK: Cell<Work> = const { Cell::new(Work { entries: 0, files: 0, runs: 0, versions: 0, file_steps: 0, workspace_moves: 0 }) };
-        #[expect(
-            clippy::disallowed_types,
-            reason = "test counters and hooks are per thread, and each is only set and taken whole"
-        )]
-        pub(crate) static BEFORE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-        #[expect(
-            clippy::disallowed_types,
-            reason = "test counters and hooks are per thread, and each is only set and taken whole"
-        )]
-        pub(crate) static CATALOGUE_WALKS: Cell<usize> = const { Cell::new(0) };
-        /// Runs once transition keys have checked their transitions, before they are returned.
-        #[expect(
-            clippy::disallowed_types,
-            reason = "test counters and hooks are per thread, and each is only set and taken whole"
-        )]
-        pub(crate) static CHECKED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
-        /// Runs once a read of transition keys has loaded its publication, before it reads it.
-        #[expect(
-            clippy::disallowed_types,
-            reason = "test counters and hooks are per thread, and each is only set and taken whole"
-        )]
-        pub(crate) static LOADED: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
-    }
-
-    fn count(add: impl FnOnce(&mut Work)) {
-        let mut work = WORK.get();
-        add(&mut work);
-        WORK.set(work);
-    }
-
-    pub(crate) fn opened_entry() {
-        count(|work| work.entries += 1);
-    }
-
-    pub(crate) fn opened_file() {
-        count(|work| work.files += 1);
-    }
-
-    pub(crate) fn moved_workspace() {
-        count(|work| work.workspace_moves += 1);
-    }
-
-    pub(crate) fn measured() {
-        let before = BEFORE.get();
-        count(|work| {
-            let after = crate::file::raw::paged::rows::KeyRows::key_counts();
-            work.runs += after.0 - before.0;
-            work.versions += after.1 - before.1;
-            work.file_steps += 1;
-        });
+    /// The work of the diffs of this thread while the watch lives.
+    pub(crate) fn watch_work() -> crate::probe::tests::Watch<Work> {
+        use crate::probe::Site;
+        crate::probe::tests::Watch::new(|work: &mut Work, site, amount| match site {
+            Site::DiffEntryOpened => work.entries += amount,
+            Site::DiffFileOpened => work.files += amount,
+            Site::WorkspaceMoved => work.workspace_moves += amount,
+            Site::DiffFileStep => work.file_steps += amount,
+            Site::KeyRunDecoded
+                if crate::probe::tests::here().live_here(Site::DiffFileStep) > 0 =>
+            {
+                work.runs += amount;
+            }
+            Site::KeyVersionWalked
+                if crate::probe::tests::here().live_here(Site::DiffFileStep) > 0 =>
+            {
+                work.versions += amount;
+            }
+            _ => {}
+        })
     }
 
     use super::*;
@@ -731,7 +635,7 @@ pub(crate) mod tests {
             (b"segment end/absent".as_slice(), None, 0),
         ] {
             store.core().cache.clear();
-            crate::file::raw::tests::reads::reset(
+            let sink = crate::file::raw::tests::reads::reset(
                 [crate::store::tests::pool(&store), store.closing_pool()],
                 open.len(),
             );
@@ -745,7 +649,7 @@ pub(crate) mod tests {
             };
             assert_eq!(found, expected);
             for hash in &open {
-                let counts = crate::file::raw::tests::reads::of(*hash);
+                let counts = sink.of(*hash);
                 assert_eq!(
                     (counts.opens, counts.keys_decodes, counts.payload_decodes),
                     (reads, reads, 0),

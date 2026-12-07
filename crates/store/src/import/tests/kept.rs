@@ -261,7 +261,7 @@ pub(crate) fn history_with_child_values(
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -536,24 +536,24 @@ fn captured_entry_sets_keep_their_charges_until_drop() {
     // reason: initialize the shared captured source selection before measuring the
     // allocation charged to each returned entry set.
     drop(captured.entries(&blocks).unwrap());
-    let before = budget.remaining_shared();
+    let before = budget.remaining();
     let (first, first_charge) = captured.entries(&blocks).unwrap();
     assert!(!first.is_empty());
-    let after_first = budget.remaining_shared();
+    let after_first = budget.remaining();
     assert!(after_first < before, "the first set retains its charge");
     let second = captured.entries(&blocks).unwrap();
     assert!(first.iter().eq(second.0.iter()));
-    let after_second = budget.remaining_shared();
+    let after_second = budget.remaining();
     assert_eq!(before - after_first, after_first - after_second);
     let mut first = first.into_iter();
     assert_eq!(first.next().as_ref(), second.0.first());
-    assert_eq!(budget.remaining_shared(), after_second);
+    assert_eq!(budget.remaining(), after_second);
     drop((first, first_charge));
-    assert_eq!(budget.remaining_shared(), after_first);
+    assert_eq!(budget.remaining(), after_first);
     drop(captured);
-    assert!(budget.remaining_shared() < budget.limit(), "the second set lives");
+    assert!(budget.remaining() < budget.limit(), "the second set lives");
     drop(second);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 #[test]
@@ -949,6 +949,79 @@ fn captured_reads_take_no_files_lock() {
     unlocked(true);
 }
 
+/// A historical point read of closed history borrows its publication's identities and shares
+/// none; a diff, which scans the changes after a block and then reads the block's old values,
+/// shares each file it reads once: the changes cursor's retained opened-region pin, and the
+/// snapshot selection and the point-file reader of the old values. SQL's point reads and
+/// `storage_diff` read through these.
+#[test]
+fn point_reads_share_no_identity_and_value_reads_share_each_file_once() {
+    use core::ops::ControlFlow;
+
+    use crate::probe::Site;
+    use crate::probe::tests::counted;
+
+    let code = runtime(false);
+    let (_directory, store, _) = history(core::array::from_fn(|_| code.clone()));
+    {
+        let _closing = store.import_lock().upgradable_read();
+        let _ = store.close().unwrap();
+    }
+    let head = store.authority_set().head().unwrap().clone();
+    let blocks = 4092..=head.header().number;
+    let written = entry("Written");
+    let history = store
+        .history(
+            &head,
+            &[crate::import::Requested {
+                entries: Some(BTreeSet::from([written.clone()])),
+                blocks: blocks.clone(),
+            }],
+            None,
+        )
+        .unwrap();
+    let mut admit = shukuzo_core::memory::Charge::default();
+    let mut shared = Vec::new();
+    for account in [1, 2] {
+        let clones = counted(Site::IdentityShared);
+        let (value, _) = history.point_row(
+            &written,
+            4093,
+            &key("Written", account),
+            Provenance::Reported,
+            &mut admit,
+        );
+        let _ = value.unwrap();
+        shared.push(counted(Site::IdentityShared) - clones);
+    }
+    let mut requested = [(Box::<[u8]>::from(key("Written", 1)), None::<Option<Box<[u8]>>>)];
+    let clones = counted(Site::IdentityShared);
+    let mut changes =
+        history.scan(&Kind::Storage(Storage::Changes(written.clone())), 4094..=4094).unwrap();
+    while changes
+        .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
+        .unwrap()
+        .is_some()
+    {}
+    let visited = history
+        .values(
+            &written,
+            4093,
+            &mut requested,
+            Option::is_none,
+            |row, value| {
+                *row = Some(value.map(Box::from));
+                ControlFlow::<()>::Continue(())
+            },
+            &mut admit,
+        )
+        .unwrap();
+    shared.push(counted(Site::IdentityShared) - clones);
+    assert_eq!(visited, ControlFlow::Continue(()));
+    assert!(requested[0].1.is_some());
+    assert_eq!(shared, [0, 0, 3], "the identities each read shares");
+}
+
 #[test]
 fn open_row_count_decodes_nothing() {
     let code = runtime(false);
@@ -974,7 +1047,7 @@ fn open_row_count_decodes_nothing() {
     };
     let Entry::Main(key) = &written else { panic!("main storage entry") };
     let read = |prefix: &[u8], columns: Option<&[usize]>| {
-        crate::close::changes::tests::DECODES.set(0);
+        crate::probe::tests::clear(crate::probe::Site::ChangesDecoded);
         let mut reader =
             captured.scan(&Kind::Storage(Storage::Changes(written.clone())), 4093..=4095).unwrap();
         let mut count = 0;
@@ -1008,7 +1081,7 @@ fn open_row_count_decodes_nothing() {
                     .sum::<usize>();
             }
         }
-        (count, crate::close::changes::tests::DECODES.get())
+        (count, crate::probe::tests::counted(crate::probe::Site::ChangesDecoded))
     };
     // reason: each open block deletes the previous account's row and writes the next one.
     assert_eq!(read(&[], Some(&[])), (6, 0));

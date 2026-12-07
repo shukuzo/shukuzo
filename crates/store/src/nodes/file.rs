@@ -68,88 +68,8 @@ struct Records<R> {
     expected: u32,
     /// The current record's SDK prefixed key.
     key: Vec<u8>,
-    /// The capacity of the input's buffer, or zero when it is not tracked.
-    buffer: usize,
-}
-
-impl<R> Drop for Records<R> {
-    fn drop(&mut self) {
-        reader_released(self.buffer);
-    }
-}
-
-/// Registers the reader buffer of `bytes` with the test accounting.
-fn reader_registered(bytes: usize) {
-    cfg_select! {
-        test => tests::register_reader(bytes),
-        _ => {
-            let _ = bytes;
-        }
-    }
-}
-
-/// Releases the reader buffer of `bytes` from the test accounting.
-fn reader_released(bytes: usize) {
-    cfg_select! {
-        test => tests::release_reader(bytes),
-        _ => {
-            let _ = bytes;
-        }
-    }
-}
-
-/// Registers the writer buffer of `bytes` with the test accounting.
-fn writer_registered(bytes: usize) {
-    cfg_select! {
-        test => tests::register_writer(bytes),
-        _ => {
-            let _ = bytes;
-        }
-    }
-}
-
-/// Releases the writer buffer of `bytes` from the test accounting.
-fn writer_released(bytes: usize) {
-    cfg_select! {
-        test => tests::release_writer(bytes),
-        _ => {
-            let _ = bytes;
-        }
-    }
-}
-
-/// Reports the size of an encoded file to the test accounting.
-fn encoded(bytes: usize) {
-    cfg_select! {
-        test => crate::tests::journals::encoded(bytes),
-        _ => {
-            let _ = bytes;
-        }
-    }
-}
-
-/// Counts the payload bytes a read materializes.
-fn payload_read(bytes: usize) {
-    cfg_select! {
-        test => tests::PAYLOAD_BYTES.with(|count| count.set(count.get() + bytes)),
-        _ => {
-            let _ = bytes;
-        }
-    }
-}
-
-/// Lets a test observe the buffer size before it is allocated.
-fn before_allocation(bytes: u64) {
-    cfg_select! {
-        test => {
-            if let Some(observe) = tests::BEFORE_ALLOCATION.take() {
-                observe(bytes);
-            }
-        }
-        _ => {
-            let _ = bytes;
-        }
-    }
+    /// The input's buffer, counted alive for the tests that bound the buffers a read holds.
+    buffer: crate::Held,
 }
 
 /// One key's net record in one generation: where its node bytes start in the file, if it has
@@ -221,11 +141,11 @@ fn version(marker: [u8; FORMAT.len()]) -> Option<u32> {
 
 fn records(file: &File) -> Result<Records<BufReader<Input<'_>>>, StoreError> {
     let (body, trailer) = trailer(&file.input)?;
-    before_allocation(u64::try_from(BUFFER).expect("the buffer size fits a u64"));
+    crate::probe::reach(crate::probe::Site::Allocating(BUFFER));
     let input = BufReader::with_capacity(BUFFER, Input { file, at: 0 });
     let mut records = Records::new(input, u64::from(body), trailer)?;
-    records.buffer = records.input.capacity();
-    reader_registered(records.buffer);
+    records.buffer =
+        crate::probe::holding(crate::probe::Site::ReaderBuffer, records.input.capacity());
     Ok(records)
 }
 
@@ -244,7 +164,7 @@ impl<R: Read> Records<R> {
             left: u32::from_le_bytes(count),
             expected: u32::from_le_bytes([expected0, expected1, expected2, expected3]),
             key: Vec::new(),
-            buffer: 0,
+            buffer: crate::Held::default(),
         })
     }
 
@@ -307,7 +227,7 @@ impl<R: Read> Records<R> {
     fn next(&mut self, node: &mut Vec<u8>) -> Result<Option<NodeRecord>, StoreError> {
         let Some((record, length)) = self.record()? else { return Ok(None) };
         let Ok(length) = usize::try_from(length) else { return Err(StoreError::MalformedRecord) };
-        payload_read(length);
+        crate::probe::count(crate::probe::Site::NodePayloadBytes, length);
         node.resize(length, 0);
         self.take(node)?;
         Ok(Some(record))
@@ -744,7 +664,7 @@ impl<W: Write> NodeWriter<W> {
         self.output.write_all(&crc.to_le_bytes()).map_err(StoreError::Write)?;
         self.output.write_all(&FORMAT).map_err(StoreError::Write)?;
         let length = self.at + TRAILER_OFFSET;
-        encoded(at + TRAILER);
+        crate::probe::count(crate::probe::Site::NodeFileEncoded, at + TRAILER);
         Ok((self.output, length))
     }
 }
@@ -780,12 +700,13 @@ pub(crate) fn write<'journal>(
         .into_parts();
     let output = io::BufWriter::with_capacity(BUFFER, output);
     let capacity = output.capacity();
-    writer_registered(capacity);
-    let written = encode(journals, output);
-    writer_released(capacity);
+    let written = {
+        let _buffer_guard = crate::probe::held(crate::probe::Site::WriterBuffer, capacity);
+        encode(journals, output)
+    };
     let (buffered, length) = written?;
     let file = buffered.into_inner().map_err(|error| StoreError::Write(error.into_error()))?;
-    crate::sync::file(writes.sync, &file, &temporary);
+    crate::sync::file(writes.effects, &file, &temporary);
     writes.node_bytes.inc_by(u64::from(length));
     writes.node_syncs.inc();
     let named = path(directory, first);

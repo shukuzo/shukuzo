@@ -52,7 +52,7 @@ sc-tracing.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }
 bytes.workspace = true
 parking_lot.workspace = true
-shukuzo-executor = { workspace = true, features = ["testing"] }
+shukuzo-executor.workspace = true
 sc-executor-common.workspace = true
 sc-executor.workspace = true
 sc-chain-spec.workspace = true

@@ -17,27 +17,11 @@ use sp_trie::{LayoutV1, MerkleValue};
 
 use crate::StoreError;
 use crate::nodes::delta::Delta;
-use crate::state::{BlockTrie, FlatBacking, FlatStorage, OverlayEvent, reach};
+use crate::state::{BlockTrie, FlatBacking, FlatStorage, OverlayEvent};
 use crate::unfinalized::normalize;
 
 /// The length of a block hash in bytes.
 const BLOCK_HASH_LENGTH: usize = 32;
-
-fn counted_old_read() {
-    cfg_select! {
-        test => crate::changes::tests::OLD_VALUE_READS.with(|reads| reads.set(reads.get() + 1)),
-        _ => {}
-    }
-}
-
-fn counted_hash(length: usize) {
-    cfg_select! {
-        test => tests::STORAGE_HASHED_BYTES.set(tests::STORAGE_HASHED_BYTES.get() + length),
-        _ => {
-            let _ = length;
-        }
-    }
-}
 
 /// An iteration over one trie of a `BlockTrie`.
 ///
@@ -49,9 +33,6 @@ pub struct RawIter<S: TrieBackendStorage<BlakeTwo256>> {
     /// The trie's rows from the iteration's start; `None` once iteration has ended.
     rows: Option<crate::state::Rows>,
     complete: bool,
-    /// The store whose faults armed at `Site::Read` fail this iteration's reads; none outside the
-    /// tests.
-    core: [std::sync::Arc<crate::store::Core>; crate::store::test_counters()],
 }
 
 impl<S: TrieBackendStorage<BlakeTwo256>> fmt::Debug for RawIter<S> {
@@ -63,28 +44,11 @@ impl<S: TrieBackendStorage<BlakeTwo256>> fmt::Debug for RawIter<S> {
     }
 }
 
-impl<S: FlatBacking> RawIter<S> {
-    /// Ends the iteration with a failed read where a fault is armed at `Site::Read`.
-    fn fault(&mut self) -> Option<StoreError> {
-        let armed = self.rows.is_some()
-            && self.core.iter().any(|core| core.fault(crate::store::Site::Read));
-        if armed {
-            self.rows = None;
-            Some(StoreError::ReadState)
-        } else {
-            None
-        }
-    }
-}
-
 impl<S: FlatBacking> StorageIterator<BlakeTwo256> for RawIter<S> {
     type Backend = BlockTrie<S>;
     type Error = StoreError;
 
     fn next_key(&mut self, _: &BlockTrie<S>) -> Option<Result<StorageKey, StoreError>> {
-        if let Some(error) = self.fault() {
-            return Some(Err(error));
-        }
         match self.rows.as_mut()?.next_key() {
             Some(Ok(key)) if key.starts_with(&self.prefix) => Some(Ok(key)),
             Some(Err(error)) => {
@@ -103,9 +67,6 @@ impl<S: FlatBacking> StorageIterator<BlakeTwo256> for RawIter<S> {
         &mut self,
         _: &BlockTrie<S>,
     ) -> Option<Result<(StorageKey, StorageValue), StoreError>> {
-        if let Some(error) = self.fault() {
-            return Some(Err(error));
-        }
         match self.rows.as_mut()?.next() {
             Some(Ok((key, value))) if key.starts_with(&self.prefix) => Some(Ok((key, value.bytes))),
             Some(Err(error)) => {
@@ -194,10 +155,7 @@ impl<S: FlatBacking> BlockTrie<S> {
         children: sp_state_machine::ChildStorageCollection,
         version: StateVersion,
     ) -> Result<crate::nodes::update::TrieUpdate, StoreError> {
-        for updates in &self.flat().core().root_updates {
-            // reason: the count is read after the computing threads are joined, and no other memory depends on it.
-            let _ = updates.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
+        self.flat().core().report(&crate::sync::Event::RootUpdated);
         crate::nodes::update::TrieUpdate::compute(
             self.trie.root(),
             previous,
@@ -243,7 +201,7 @@ impl FlatStorage {
         key: &[u8],
         receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        counted_old_read();
+        crate::probe::count(crate::probe::Site::StateOldValueRead, 1);
         let _read_guard = self.reads.start();
         let Some(at) = self.hash() else { return receive(None) };
         if let Some(result) = self.with_position(child, key, receive) {
@@ -277,7 +235,7 @@ impl FlatStorage {
         child: Option<&ChildInfo>,
         key: &[u8],
     ) -> Result<bool, StoreError> {
-        counted_old_read();
+        crate::probe::count(crate::probe::Site::StateOldValueRead, 1);
         let _read_guard = self.reads.start();
         let Some(at) = self.hash() else { return Ok(false) };
         if let Some(result) = self.with_position(child, key, &mut |outcome| Ok(outcome.is_some())) {
@@ -306,7 +264,7 @@ impl FlatStorage {
         child: Option<&ChildInfo>,
         key: &[u8],
     ) -> Result<Option<H256>, StoreError> {
-        counted_old_read();
+        crate::probe::count(crate::probe::Site::StateOldValueRead, 1);
         let _read_guard = self.reads.start();
         let Some(at) = self.hash() else { return Ok(None) };
         if let Some(result) = self.with_position(child, key, &mut |outcome| {
@@ -369,7 +327,7 @@ impl ValueSource for FlatStorage {
         key: &[u8],
         receive: &mut R,
     ) -> Result<T, StoreError> {
-        reach(self.overlay(), OverlayEvent::Classified);
+        self.overlay().reach(crate::probe::Site::Overlay(OverlayEvent::Classified));
         self.layered(self.layers(self.branch()), self.held_merkle(), child, key, receive)
     }
 }
@@ -485,7 +443,7 @@ impl<S: FlatBacking> Backend<BlakeTwo256> for BlockTrie<S> {
         >,
         state_version: StateVersion,
     ) -> (H256, BackendTransaction<BlakeTwo256>) {
-        let _measure_guard = crate::nodes::update::Measure::new("full_storage_root");
+        self.flat().core().report(&crate::sync::Event::RootRequested);
         let (main, children) = crate::nodes::update::normalized(
             delta.map(|(key, value)| (Vec::from(key), value.map(Vec::from))).collect(),
             child_deltas
@@ -571,7 +529,6 @@ impl<S: FlatBacking> Backend<BlakeTwo256> for BlockTrie<S> {
             prefix,
             rows: Some(rows),
             complete: false,
-            core: core::array::from_fn(|_| std::sync::Arc::clone(self.flat().core())),
         })
     }
 
@@ -601,7 +558,7 @@ fn merkle_hash(merkle: &shukuzo_core::merkle::MerkleValues, key: &[u8]) -> Optio
 
 /// The hash of a stored value.
 fn hash_value(value: &[u8]) -> H256 {
-    counted_hash(value.len());
+    crate::probe::count(crate::probe::Site::StorageHashedBytes, value.len());
     BlakeTwo256::hash(value)
 }
 
@@ -612,7 +569,7 @@ fn digest_value(child: Option<&ChildInfo>, value: &[u8]) -> H256 {
 fn record_cached_hash(child: Option<&ChildInfo>, outcome: Option<&(usize, H256)>) -> Option<H256> {
     let &(length, digest) = outcome?;
     if child.is_none() {
-        counted_hash(length);
+        crate::probe::count(crate::probe::Site::StorageHashedBytes, length);
     }
     Some(digest)
 }
@@ -628,11 +585,6 @@ impl<S: FlatBacking> AsTrieBackend<BlakeTwo256> for BlockTrie<S> {
 #[cfg(test)]
 pub(crate) mod tests {
     const BLOCKS_PER_FILE: u32 = 32;
-
-    thread_local! {
-        #[expect(clippy::disallowed_types, reason = "a per-thread counter of bytes hashed in a test")]
-        pub(crate) static STORAGE_HASHED_BYTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    }
 
     use core::time::Duration;
     use std::collections::{BTreeMap, BTreeSet};
@@ -977,8 +929,8 @@ pub(crate) mod tests {
         let (store, keys) = map_store(directory.path());
         let state = store.state().unwrap();
         let prefix = [0x42; 32];
-        let merged = || crate::import::history::point::tests::MERGED.get();
-        crate::import::history::point::tests::MERGED.set(0);
+        let merged = || crate::probe::tests::counted(crate::probe::Site::MergedRows);
+        crate::probe::tests::clear(crate::probe::Site::MergedRows);
         let mut iter = state.raw_iter(args(None, Some(&prefix), None, false)).unwrap();
         assert_eq!(iter.next_key(&state).unwrap().unwrap(), keys[0]);
         assert_eq!(merged(), 1, "the first key merged {} rows", merged());
@@ -1083,12 +1035,12 @@ pub(crate) mod tests {
         for (key, value) in &values[1..6] {
             let next = state.next_storage_key(&at).unwrap().unwrap();
             assert_eq!(&next, key);
-            crate::state::kept::tests::NATIVE_READS.set((0, 0, 0, 0));
-            crate::state::kept::tests::VALUE_READS.set(0);
+            let native_reads = crate::state::kept::tests::watch_native_reads();
+            crate::probe::tests::clear(crate::probe::Site::ValueRead);
             assert_eq!(state.storage(&next).unwrap().as_ref(), value.as_ref());
             assert_eq!(state.storage(&next).unwrap().as_ref(), value.as_ref());
-            assert_eq!(crate::state::kept::tests::VALUE_READS.get(), 0);
-            assert_eq!(crate::state::kept::tests::NATIVE_READS.get(), (0, 0, 0, 0));
+            assert_eq!(crate::probe::tests::counted(crate::probe::Site::ValueRead), 0);
+            assert_eq!(native_reads.get(), (0, 0, 0, 0));
             at = next;
         }
     }
@@ -1099,13 +1051,13 @@ pub(crate) mod tests {
         let (store, hash, values) = kept_map(directory.path());
         let state = state_at(&store, hash);
         let prefix = [0x42; 32];
-        crate::state::kept::tests::NATIVE_READS.set((0, 0, 0, 0));
+        let native_reads = crate::state::kept::tests::watch_native_reads();
         let mut iter = state.raw_iter(args(None, Some(&prefix), None, false)).unwrap();
         for (key, _) in &values {
             assert_eq!(&iter.next_key(&state).unwrap().unwrap(), key);
         }
         assert!(iter.next_key(&state).is_none());
-        let (bytes, pages, _, _) = crate::state::kept::tests::NATIVE_READS.get();
+        let (bytes, pages, _, _) = native_reads.get();
         assert!(bytes > 0, "the keys come from kept files");
         // A paged region's keys share its one page here with their short values; a key cursor
         // decodes that page and nothing else.
@@ -1142,14 +1094,14 @@ pub(crate) mod tests {
         let state = state_at(&store, head);
         let prefix = [0x42; 32];
         let mut iter = state.raw_iter(args(None, Some(&prefix), None, false)).unwrap();
-        crate::import::history::point::tests::EXAMINED.set(0);
+        crate::probe::tests::clear(crate::probe::Site::MergeRowExamined);
         let mut count = 0;
         while let Some(pair) = iter.next_pair(&state) {
             let _ = pair.unwrap();
             count += 1;
         }
         assert_eq!(count, keys);
-        crate::import::history::point::tests::EXAMINED.get()
+        crate::probe::tests::counted(crate::probe::Site::MergeRowExamined)
     }
 
     /// A walk at the head examines the same rows per pair however many keys its entry has.
@@ -1163,7 +1115,7 @@ pub(crate) mod tests {
     fn pages_of_one_block_reconstruct_its_merkle_values_once() {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, hash, values) = kept_map(directory.path());
-        crate::state::kept::tests::RECONSTRUCTIONS.set(0);
+        crate::probe::tests::clear(crate::probe::Site::Reconstruction);
         let mut start = None;
         for page in values.chunks(100) {
             let state = state_at(&store, hash);
@@ -1180,7 +1132,7 @@ pub(crate) mod tests {
             }
             start = Some(key);
         }
-        let reconstructions = crate::state::kept::tests::RECONSTRUCTIONS.get();
+        let reconstructions = crate::probe::tests::counted(crate::probe::Site::Reconstruction);
         assert!(
             reconstructions <= 1,
             "three pages reconstructed the values {reconstructions} times"
@@ -1198,13 +1150,13 @@ pub(crate) mod tests {
         for expected in &keys[1..64] {
             let next = state.next_storage_key(&at).unwrap().unwrap();
             assert_eq!(&next, expected);
-            crate::state::kept::tests::VALUE_READS.set(0);
+            crate::probe::tests::clear(crate::probe::Site::ValueRead);
             let expected = Some(value(&next, b"map"));
             assert_eq!(state.storage(&next).unwrap(), expected);
             assert_eq!(state.storage(&next).unwrap(), expected);
             assert!(state.exists_storage(&next).unwrap());
             assert_eq!(
-                crate::state::kept::tests::VALUE_READS.get(),
+                crate::probe::tests::counted(crate::probe::Site::ValueRead),
                 0,
                 "reads of {next:?} went back to the reader"
             );
@@ -1224,9 +1176,9 @@ pub(crate) mod tests {
         let publication = Arc::downgrade(&state.flat().publication);
         let current_value = |index: usize| {
             let key = &keys[index];
-            crate::state::kept::tests::VALUE_READS.set(0);
+            crate::probe::tests::clear(crate::probe::Site::ValueRead);
             assert_eq!(state.storage(key).unwrap(), Some(value(key, b"map")));
-            assert_eq!(crate::state::kept::tests::VALUE_READS.get(), 0);
+            assert_eq!(crate::probe::tests::counted(crate::probe::Site::ValueRead), 0);
         };
         std::thread::scope(|scope| {
             let (reached, ready) = mpsc::sync_channel(0);
@@ -1319,7 +1271,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            crate::state::kept::tests::NATIVE_READS.set((0, 0, 0, 0));
+            let native_reads = crate::state::kept::tests::watch_native_reads();
             let mut rows =
                 state.flat().owned_rows(child, &(Bound::Unbounded, Bound::Unbounded)).unwrap();
             for (expected_key, expected_value) in expected {
@@ -1329,7 +1281,7 @@ pub(crate) mod tests {
                 assert_eq!(hashed, crate::state::hashed(StateVersion::V1, value.len()));
             }
             assert!(rows.next().is_none());
-            let reads = crate::state::kept::tests::NATIVE_READS.get();
+            let reads = native_reads.get();
             // reason: nothing read the closed file's regions before, so each page of the main
             // (8) and child (6) region is decoded once; the child trie's root, which a store
             // keeping every entry reads from its kept history, comes from the main region's page
@@ -1422,18 +1374,20 @@ pub(crate) mod tests {
         // reason: the row counter is per thread, so it is read on the calling thread and on
         // every thread of the store's pool.
         let visited = || {
-            crate::state::kept::tests::VISITED.get()
+            crate::probe::tests::counted(crate::probe::Site::RangeRowVisited)
                 + crate::store::tests::pool(&store)
-                    .broadcast(|_| crate::state::kept::tests::VISITED.get())
+                    .broadcast(|_| {
+                        crate::probe::tests::counted(crate::probe::Site::RangeRowVisited)
+                    })
                     .into_iter()
                     .sum::<usize>()
         };
         let update = |state: &BlockTrie<FlatStorage>| {
             let flat = state.flat();
             let _ = state.merkle().unwrap();
-            crate::state::kept::tests::VISITED.set(0);
+            crate::probe::tests::clear(crate::probe::Site::RangeRowVisited);
             let _ = crate::store::tests::pool(&store)
-                .broadcast(|_| crate::state::kept::tests::VISITED.set(0));
+                .broadcast(|_| crate::probe::tests::clear(crate::probe::Site::RangeRowVisited));
             let computed = state
                 .compute_root(
                     None,
@@ -2530,10 +2484,10 @@ pub(crate) mod tests {
         point_value(&held);
         point_value(&store.state().unwrap());
 
-        crate::state::kept::tests::VISITED.set(0);
+        crate::probe::tests::clear(crate::probe::Site::RangeRowVisited);
         let pairs = held.pairs(args(None, Some(&prefix), None, false)).unwrap();
         assert_eq!(pairs.map(Result::unwrap).count(), 500);
-        let visited = crate::state::kept::tests::VISITED.get();
+        let visited = crate::probe::tests::counted(crate::probe::Site::RangeRowVisited);
         assert!(visited <= 2000, "visited {visited} overlay keys");
 
         {
@@ -2569,7 +2523,7 @@ pub(crate) mod tests {
             .map(Result::unwrap)
             .collect::<Vec<_>>();
         store.core().cache.clear();
-        crate::state::kept::tests::NATIVE_READS.set((0, 0, 0, 0));
+        let native_reads = crate::state::kept::tests::watch_native_reads();
         let actual = below
             .pairs(args(None, Some(&prefix), None, false))
             .unwrap()
@@ -2578,11 +2532,11 @@ pub(crate) mod tests {
             .inspect(|_| store.core().cache.clear())
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
-        let reads = crate::state::kept::tests::NATIVE_READS.get();
+        let reads = native_reads.get();
         assert!(reads.1 > 0 && reads.1 <= 64, "native iteration reads {reads:?}");
         let pair_payloads = reads.1;
         store.core().cache.clear();
-        crate::state::kept::tests::NATIVE_READS.set((0, 0, 0, 0));
+        let native_reads = crate::state::kept::tests::watch_native_reads();
         let mut mixed = below.raw_iter(args(None, Some(&prefix), None, false)).unwrap();
         for (index, expected) in expected.iter().enumerate() {
             if index % 2 == 0 {
@@ -2595,7 +2549,7 @@ pub(crate) mod tests {
         assert!(mixed.next_key(&below).is_none());
         assert!(mixed.next_pair(&below).is_none());
         assert!(mixed.was_complete());
-        let mixed_payloads = crate::state::kept::tests::NATIVE_READS.get().1;
+        let mixed_payloads = native_reads.get().1;
         assert!(
             mixed_payloads > 0 && mixed_payloads <= 2 * pair_payloads + 1,
             "mixed iteration rebuilt admitted payload pages: pairs={pair_payloads} mixed={mixed_payloads}"
@@ -2603,7 +2557,7 @@ pub(crate) mod tests {
         drop(mixed);
 
         store.core().cache.clear();
-        crate::state::kept::tests::NATIVE_READS.set((0, 0, 0, 0));
+        let native_reads = crate::state::kept::tests::watch_native_reads();
         let mut after = prefix.to_vec();
         for (key, _) in &expected {
             assert_eq!(below.next_storage_key(&after).unwrap().as_ref(), Some(key));
@@ -2611,7 +2565,7 @@ pub(crate) mod tests {
             store.core().cache.clear();
         }
         assert_eq!(below.next_storage_key(&after).unwrap(), None);
-        let reads = crate::state::kept::tests::NATIVE_READS.get();
+        let reads = native_reads.get();
         assert!(reads.1 > 0 && reads.1 <= 64, "native key cursor reads {reads:?}");
         assert_eq!(below.next_storage_key(&[0xFF; 40]).unwrap(), None);
         assert_eq!(below.next_storage_key(&[]).unwrap(), reference.next_storage_key(&[]).unwrap());
@@ -2958,8 +2912,6 @@ pub(crate) mod tests {
 
     #[test]
     fn main_value_proof_reads_only_its_path_without_ranges() {
-        use crate::state::kept::tests::{FLAT_PROBES, NODE_READS};
-
         let prefix = vec![0x71; 32];
         let writes = vec![
             (prefix.clone(), Some(vec![1; 64])),
@@ -2971,11 +2923,15 @@ pub(crate) mod tests {
         let state = store.state().unwrap().uncached();
         let keys = [prefix];
         let expected = prove_read_on_trie_backend(&sdk, &keys).unwrap();
-        NODE_READS.set(0);
-        FLAT_PROBES.set((0, 0));
+        crate::probe::tests::clear(crate::probe::Site::NodeRead);
+        crate::probe::tests::clear(crate::probe::Site::ExactFlatGet);
+        crate::probe::tests::clear(crate::probe::Site::RangeFlatRead);
         let actual = prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap();
-        let reads = NODE_READS.get();
-        let probes = FLAT_PROBES.get();
+        let reads = crate::probe::tests::counted(crate::probe::Site::NodeRead);
+        let probes = (
+            crate::probe::tests::counted(crate::probe::Site::ExactFlatGet),
+            crate::probe::tests::counted(crate::probe::Site::RangeFlatRead),
+        );
         assert_eq!(actual.encode(), expected.encode());
         assert!(
             reads <= expected.iter_nodes().count(),
@@ -3605,7 +3561,7 @@ pub(crate) mod tests {
                     closing: Arc::new(
                         rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
                     ),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
@@ -4453,17 +4409,18 @@ pub(crate) mod tests {
                 assert_eq!(warmed.len(), 100);
             }
             store.core().cache.clear();
-            crate::history::tests::POINT_GETS.set(0);
-            crate::state::kept::tests::NATIVE_READS.set((0, 0, 0, 0));
+            crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
+            let native_reads = crate::state::kept::tests::watch_native_reads();
             let keys = state
                 .keys(args(None, Some(&prefix), after, true))
                 .unwrap()
                 .take(100)
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            let reads = crate::state::kept::tests::NATIVE_READS.get();
+            let reads = native_reads.get();
             let cost = Cost {
-                gets: crate::history::tests::POINT_GETS.get(),
+                gets: u64::try_from(crate::probe::tests::counted(crate::probe::Site::FlatRowGot))
+                    .unwrap(),
                 pages: reads.1,
                 metadata: reads.2,
             };
@@ -4985,6 +4942,9 @@ pub(crate) mod tests {
         let actual = with_concurrent_closing(
             &store,
             |captured| {
+                crate::probe::tests::once(crate::probe::Site::TablesCaptured, move || {
+                    captured.send(()).expect("the test awaits the capture");
+                });
                 let cursor = crate::import::history::point::Rows::<crate::file::Row>::new(
                     Arc::clone(store.core()),
                     &store.chain().genesis_hash(),
@@ -5002,8 +4962,7 @@ pub(crate) mod tests {
                     },
                     crate::store::Hold::Work(store.core().lease(begun)),
                     Arc::new(crate::state::kept::Publication::current(store.core())),
-                )
-                .with_capture(captured);
+                );
                 cursor
                     .flat_map(|(rows, _)| rows.unwrap())
                     .map(|row| {
@@ -5098,25 +5057,21 @@ pub(crate) mod tests {
                     })
                     .unwrap()
             };
-            crate::file::raw::tests::reads::reset(
+            let reads = crate::file::raw::tests::reads::reset(
                 [crate::store::tests::pool(&store), store.closing_pool()],
                 files.len(),
             );
-            crate::state::kept::tests::SNAPSHOT_LOOKUPS.set(0);
+            crate::probe::tests::clear(crate::probe::Site::SnapshotLookup);
             let (actual, bytes) = crate::tests::allocated_bytes(|| read(second));
             let allocations = crate::tests::calls();
             assert_eq!(actual, expected(*child, second));
             assert_eq!(
-                crate::state::kept::tests::SNAPSHOT_LOOKUPS.get(),
+                crate::probe::tests::counted(crate::probe::Site::SnapshotLookup),
                 0,
                 "{child:?} {second:?}: the entry's sources were already selected"
             );
             for file in &files {
-                assert_eq!(
-                    crate::file::raw::tests::reads::of(*file).opens,
-                    0,
-                    "{child:?} {second:?}: opened {file:?} again"
-                );
+                assert_eq!(reads.of(*file).opens, 0, "{child:?} {second:?}: opened {file:?} again");
             }
             assert_eq!(
                 allocations,
@@ -5129,6 +5084,71 @@ pub(crate) mod tests {
             };
             assert_eq!(bytes, capacity);
         }
+    }
+
+    /// A read that fails partway through a closed state's keys or pairs ends the iteration with
+    /// its error: the rows before it are a prefix of the state's, nothing follows the error, and
+    /// the iteration is not complete, so no caller takes a shortened answer for the whole one.
+    /// The fault is every kept file cut to nothing, which the next read finds shorter than its
+    /// record.
+    #[test]
+    fn a_failed_read_ends_key_and_pair_iteration_with_its_error() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (store, headers, states) = items_after_snapshot(directory.path());
+        {
+            let closing = store.closing().lock();
+            while store.drain(&closing, None).unwrap() {}
+        }
+        store.close_all().unwrap();
+        assert!(store.core().published.load().published.drained() > headers[4].number);
+        let expected = pairs(&states[4], args(None, None, None, false));
+        let state = state_at(&store, headers[4].hash());
+        let mut keys = state.raw_iter(args(None, None, None, false)).unwrap();
+        let mut pairs = state.raw_iter(args(None, None, None, false)).unwrap();
+        let mut named = vec![keys.next_key(&state).unwrap().unwrap()];
+        let mut yielded = vec![pairs.next_pair(&state).unwrap().unwrap()];
+        let files: Vec<_> = store
+            .core()
+            .published
+            .load()
+            .published
+            .catalogue
+            .iter()
+            .map(|(_, kept)| kept.record().file.name())
+            .collect();
+        for file in files {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(store.core().directory.join(file))
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+        }
+        store.core().cache.clear();
+        store.core().values.clear();
+        let key_error = loop {
+            match keys.next_key(&state).expect("a failed read ends the keys with its error") {
+                Ok(key) => named.push(key),
+                Err(error) => break error,
+            }
+        };
+        let pair_error = loop {
+            match pairs.next_pair(&state).expect("a failed read ends the pairs with its error") {
+                Ok(pair) => yielded.push(pair),
+                Err(error) => break error,
+            }
+        };
+        for error in [key_error, pair_error] {
+            assert!(matches!(error, StoreError::FileLengthMismatch { .. }), "{error:?}");
+        }
+        assert!(keys.next_key(&state).is_none());
+        assert!(pairs.next_pair(&state).is_none());
+        assert!(!keys.was_complete());
+        assert!(!pairs.was_complete());
+        assert!(yielded.len() < expected.len());
+        assert_eq!(yielded, expected[..yielded.len()]);
+        assert!(named.len() < expected.len());
+        assert!(named.iter().eq(expected[..named.len()].iter().map(|(key, _)| key)));
     }
 
     /// A scan above the drained block of an entry no snapshot holds reads the flat rows, never

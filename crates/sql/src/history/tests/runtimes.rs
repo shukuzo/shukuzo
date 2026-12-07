@@ -600,7 +600,7 @@ async fn runtime_code_inventory_streams_more_wasm_than_the_query_can_hold() {
         }
         drop(reader);
         drop(captured);
-        assert_eq!(budget.remaining_shared(), MAX_QUERY_BYTES, "capture and iterator pass {pass}");
+        assert_eq!(budget.remaining(), MAX_QUERY_BYTES, "capture and iterator pass {pass}");
     }
     let mut session = tests::session(&store, MAX_QUERY_BYTES).await;
     let config = session.state().config().clone().with_batch_size(1);
@@ -834,10 +834,10 @@ async fn take_one_store_call() {
             let _ = context
                 .register_table("runtimes", Arc::new(runtime::columns(&store, plan).unwrap()))
                 .unwrap();
-            let before = store.runtime_lookups();
+            let before = shukuzo_store::sync::testing::counts(&store).runtime_lookups;
             let _ = collect(&context, &format!("SELECT {column} FROM runtimes")).await;
             assert_eq!(
-                store.runtime_lookups() - before,
+                shukuzo_store::sync::testing::counts(&store).runtime_lookups - before,
                 1,
                 "{column} of {} code",
                 if kept { "prepared" } else { "unprepared" }

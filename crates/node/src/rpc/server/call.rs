@@ -1341,7 +1341,7 @@ pub(crate) mod tests {
         let length = answer.len();
         let mut output = Output::default();
         output.push(Chunk::Owned(answer.clone()));
-        let charged = root.limit() - root.remaining_shared();
+        let charged = root.limit() - root.remaining();
         assert!(
             charged >= length,
             "unknown method, inline={inline}: {length} queued bytes have only {charged} charged bytes"
@@ -1349,11 +1349,11 @@ pub(crate) mod tests {
         assert!(charged <= length + 4096, "unused error credit stayed charged: {charged}");
         drop(output);
         assert!(
-            root.limit() - root.remaining_shared() >= length,
+            root.limit() - root.remaining() >= length,
             "the last buffer owner keeps its charge"
         );
         drop(answer);
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
         eprintln!(
             "unknown method, inline={inline}: {length} bytes, charged {charged}, all returned"
         );
@@ -1398,15 +1398,15 @@ pub(crate) mod tests {
                 .into_bytes();
             let expected = MethodResponse::error(id.clone(), code);
             assert_eq!(answer.as_ref(), expected.as_result().as_bytes(), "method={method:?}");
-            let charged = root.limit() - root.remaining_shared() - held.bytes();
+            let charged = root.limit() - root.remaining() - held.bytes();
             assert!(charged >= answer.len(), "method={method:?}, charged={charged}");
             assert!(charged <= crate::rpc::answer::SMALL_BYTES);
             drop(answer);
             drop(answering);
-            assert_eq!(root.remaining_shared(), crate::rpc::answer::SMALL_BYTES);
+            assert_eq!(root.remaining(), crate::rpc::answer::SMALL_BYTES);
         }
         drop(held);
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
     }
 
     #[tokio::test]
@@ -1454,7 +1454,7 @@ pub(crate) mod tests {
             .unwrap()
                 };
                 assert_eq!(executed.load(Ordering::Relaxed), 1);
-                let charged = root.limit() - root.remaining_shared() - held.bytes();
+                let charged = root.limit() - root.remaining() - held.bytes();
                 let answer = reply.into_bytes();
                 let expected = if fits {
                     MethodResponse::response(
@@ -1476,9 +1476,9 @@ pub(crate) mod tests {
                 }
                 drop(answer);
                 drop(answering);
-                assert_eq!(root.remaining_shared(), crate::rpc::answer::SMALL_BYTES + spare);
+                assert_eq!(root.remaining(), crate::rpc::answer::SMALL_BYTES + spare);
                 drop(held);
-                assert_eq!(root.remaining_shared(), root.limit());
+                assert_eq!(root.remaining(), root.limit());
                 eprintln!(
                     "SDK return: inline={inline}, size={size}, fits={fits}, charged={charged}, initial credit={}",
                     crate::rpc::answer::SMALL_BYTES
@@ -1508,7 +1508,7 @@ pub(crate) mod tests {
             format!("[{},{}]", busy.as_result(), next.as_result()).as_bytes()
         );
         drop(reply);
-        assert_eq!(calls.answers.remaining_shared(), calls.answers.limit());
+        assert_eq!(calls.answers.remaining(), calls.answers.limit());
     }
 
     /// A point read that waited answers in place, unless its params hold a list of block
@@ -1538,7 +1538,7 @@ pub(crate) mod tests {
             assert_eq!(reply.into_bytes().as_ref(), br#"{"jsonrpc":"2.0","id":1,"result":1}"#);
             assert_eq!(received.try_recv().unwrap() != here, blocking, "{params}");
             assert_eq!(calls.connection.pool().available_permits(), 1);
-            assert_eq!(calls.answers.remaining_shared(), calls.answers.limit());
+            assert_eq!(calls.answers.remaining(), calls.answers.limit());
         }
     }
 
@@ -1582,14 +1582,14 @@ pub(crate) mod tests {
                 assert_eq!(answers[1]["id"], 2);
                 assert!([-32009, -32011].contains(&answers[1]["error"]["code"].as_i64().unwrap()));
             }
-            let charged = root.limit() - root.remaining_shared() - held.bytes();
+            let charged = root.limit() - root.remaining() - held.bytes();
             assert!(charged >= answer.len());
             assert!(charged <= AVAILABLE);
             drop(answer);
-            assert_eq!(root.remaining_shared(), AVAILABLE);
+            assert_eq!(root.remaining(), AVAILABLE);
         }
         drop(held);
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1658,7 +1658,7 @@ pub(crate) mod tests {
             }),
         )
         .await;
-        assert_eq!(root.remaining_shared(), 0);
+        assert_eq!(root.remaining(), 0);
 
         let started = tokio::time::Instant::now();
         let mut single_answer = None;
@@ -1683,7 +1683,7 @@ pub(crate) mod tests {
             format!("[{},{}]", first.as_result(), second.as_result()).as_bytes()
         );
         drop((single_reply, batch_reply));
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
         assert_eq!(pool.available_permits(), 1);
     }
 
@@ -1751,10 +1751,10 @@ pub(crate) mod tests {
         drop(reservations);
         drop(requests);
         drop(output);
-        assert!(calls.answers.remaining_shared() < calls.answers.limit());
+        assert!(calls.answers.remaining() < calls.answers.limit());
         assert_eq!(small.into_bytes().as_ref(), expected[0].as_bytes());
         assert_eq!(large.into_bytes().as_ref(), expected[1].as_bytes());
-        assert_eq!(calls.answers.remaining_shared(), calls.answers.limit());
+        assert_eq!(calls.answers.remaining(), calls.answers.limit());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1792,7 +1792,7 @@ pub(crate) mod tests {
         .unwrap()
         .into_bytes();
         assert_eq!(reply.as_ref(), expected.as_result().as_bytes());
-        let queued = root.limit() - root.remaining_shared();
+        let queued = root.limit() - root.remaining();
         assert!(queued >= reply.len(), "queued answer bytes bypassed shared admission: {queued}");
         let mut output = Output::default();
         output.push(Chunk::Owned(reply));
@@ -1805,7 +1805,7 @@ pub(crate) mod tests {
                     waiting.as_mut().poll(context).is_pending(),
                     "answers exceeding the shared account must wait"
                 );
-                let charged = root.limit() - root.remaining_shared();
+                let charged = root.limit() - root.remaining();
                 peak = peak.max(charged);
                 assert!(peak <= root.limit());
                 if charged > queued {
@@ -1822,7 +1822,7 @@ pub(crate) mod tests {
             shukuzo_test_utils::wait::completed(
                 "cancelling the answer returns its partial allocation",
                 core::future::poll_fn(|context| {
-                    if root.limit() - root.remaining_shared() == queued {
+                    if root.limit() - root.remaining() == queued {
                         Poll::Ready(())
                     } else {
                         context.waker().wake_by_ref();
@@ -1868,11 +1868,11 @@ pub(crate) mod tests {
             .unwrap()
             .into_bytes();
             assert_eq!(reply.as_ref(), expected.as_result().as_bytes());
-            peak = peak.max(root.limit() - root.remaining_shared());
+            peak = peak.max(root.limit() - root.remaining());
             assert!(peak <= root.limit());
             drop(reply);
         }
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
         eprintln!(
             "queued answer: charged {queued}; peak {peak} <= root {}; cancel={cancel}",
             root.limit()
@@ -1904,7 +1904,7 @@ pub(crate) mod tests {
                 futures::executor::block_on(released.clone());
                 writer.append(&[b'x'; 2048])?;
                 let _ = peak.fetch_max(
-                    observed_root.limit() - observed_root.remaining_shared(),
+                    observed_root.limit() - observed_root.remaining(),
                     Ordering::Relaxed,
                 );
                 writer.append(b"\"")
@@ -1932,10 +1932,7 @@ pub(crate) mod tests {
             }),
         )
         .await;
-        assert_eq!(
-            root.limit() - root.remaining_shared(),
-            REQUESTS * crate::rpc::answer::SMALL_BYTES
-        );
+        assert_eq!(root.limit() - root.remaining(), REQUESTS * crate::rpc::answer::SMALL_BYTES);
         release.send(()).unwrap();
         let expected = MethodResponse::response(
             Id::Number(1),
@@ -1956,7 +1953,7 @@ pub(crate) mod tests {
         }
         assert_eq!(completed, REQUESTS);
         assert!(peak.load(Ordering::Relaxed) <= root.limit());
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
         assert_eq!(slots.available_permits(), REQUESTS);
         eprintln!(
             "unfinished answers: {REQUESTS} completed; peak {} <= root {}",
@@ -1989,7 +1986,7 @@ pub(crate) mod tests {
             assert!(input.bytes() <= workspace);
             drop(answer);
             drop(input);
-            assert_eq!(root.remaining_shared(), root.limit());
+            assert_eq!(root.remaining(), root.limit());
         }
     }
 
@@ -2276,13 +2273,13 @@ pub(crate) mod tests {
         assert_ne!(charged, usize::MAX, "the SDK callback must run");
         let peak = peak.unwrap();
         assert_eq!(charged, 0, "the SDK builds its string before return-time admission");
-        let retained = calls.answers.limit() - calls.answers.remaining_shared();
+        let retained = calls.answers.limit() - calls.answers.remaining();
         assert!(retained >= bytes.len(), "SDK output is charged before copying or sending");
         eprintln!(
             "SDK serialization: W={MAX_RESPONSE_BYTES}, exceeded={exceeded}, longest_id={longest_id}, peak={peak}, returned={retained}"
         );
         drop(bytes);
-        assert_eq!(calls.answers.remaining_shared(), calls.answers.limit());
+        assert_eq!(calls.answers.remaining(), calls.answers.limit());
     }
 
     #[tokio::test]

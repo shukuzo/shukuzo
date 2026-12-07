@@ -191,11 +191,11 @@ fn spills_only_state_transitions(check_reads: bool) {
             .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
             .unwrap();
         store.commit_operation(operation).unwrap();
-        crate::execution::trie::tests::OLD_VALUE_READS.with(|reads| reads.set(0));
+        crate::probe::tests::clear(crate::probe::Site::ExecutionOldValueRead);
         let applied = run.apply(&header.hash(), prepared, StateVersion::V1);
         applied.unwrap();
         if check_reads {
-            assert_eq!(crate::execution::trie::tests::OLD_VALUE_READS.with(|reads| reads.get()), 0);
+            assert_eq!(crate::probe::tests::counted(crate::probe::Site::ExecutionOldValueRead), 0);
         }
         assert_eq!(
             run.live.get(&shukuzo_core::merkle::Entry::Main(
@@ -212,10 +212,10 @@ fn spills_only_state_transitions(check_reads: bool) {
         parent = header;
     }
     assert!(run.records.is_empty());
-    crate::execution::trie::tests::OLD_VALUE_READS.with(|reads| reads.set(0));
+    crate::probe::tests::clear(crate::probe::Site::ExecutionOldValueRead);
     run.spill().unwrap();
     if check_reads {
-        assert_eq!(crate::execution::trie::tests::OLD_VALUE_READS.with(|reads| reads.get()), 0);
+        assert_eq!(crate::probe::tests::counted(crate::probe::Site::ExecutionOldValueRead), 0);
     }
     let mut actual = BTreeMap::new();
     for ((kind, _), record) in &run.records {
@@ -777,7 +777,7 @@ fn closing_completes_at_width_one_beside_backfill_and_execution() {
                 pools: crate::Pools {
                     state: pool(),
                     closing: pool(),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
@@ -835,12 +835,17 @@ fn closing_completes_at_width_one_beside_backfill_and_execution() {
         let (record_release, record_released) = mpsc::sync_channel(1);
         let (recorded, recording) = mpsc::sync_channel(1);
         let recording_work = move || {
-            crate::close::execution::tests::BEFORE_RECORD.with_borrow_mut(|hook| {
-                *hook = Some(Box::new(move |run| {
+            crate::probe::tests::once_at(
+                "Recording",
+                |site| matches!(site, crate::probe::Site::Recording(Some(_))),
+                move |site| {
+                    let crate::probe::Site::Recording(Some(crate::probe::Seen(run))) = site else {
+                        return;
+                    };
                     record_entered.send(run.store.closing().try_lock().is_none()).unwrap();
                     record_released.recv_timeout(timeout).unwrap();
-                }));
-            });
+                },
+            );
             recorded.send(starting.record()).unwrap();
         };
         let closing_held = if execution_first {
@@ -2195,16 +2200,10 @@ fn execution_discards_zero_delta_node_bytes() {
 /// Execution and extraction share the update and its captured old Values.
 #[test]
 fn repeated_execution_root_requests_share_one_update() {
-    thread_local! { static UPDATES: core::cell::Cell<u32> = const { core::cell::Cell::new(0) }; }
-    fn observe(event: &'static str, start: bool) {
-        if event == "update" && start {
-            UPDATES.with(|count| count.set(count.get() + 1));
-        }
-    }
     let (_directory, _store, backend) = starting();
     let _scope = backend.scope();
     let state = backend.state_at_current();
-    Store::observe_roots(Some(observe));
+    crate::probe::tests::clear(crate::probe::Site::TrieUpdated);
     let request = || {
         state.full_storage_root(
             [(b"key".as_slice(), Some(b"value".as_slice()))].into_iter(),
@@ -2214,22 +2213,15 @@ fn repeated_execution_root_requests_share_one_update() {
     };
     let (first, mut first_records) = request();
     let (second, mut second_records) = request();
-    Store::observe_roots(None);
     assert_eq!(first, second);
     assert_eq!(first_records.drain(), second_records.drain());
-    assert_eq!(UPDATES.with(|count| count.get()), 1);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::TrieUpdated), 1);
 }
 
 /// A block's second root request over its parent continues the first request's update, and its
 /// root is the root the SDK computes over the parent's state with that delta.
 #[test]
 fn second_execution_root_continues_the_first() {
-    thread_local! { static CONTINUED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) }; }
-    fn observe(event: &'static str, start: bool) {
-        if event == "continued update" && start {
-            CONTINUED.with(|count| count.set(count.get() + 1));
-        }
-    }
     let (_directory, _store, backend) = starting();
     let _scope = backend.scope();
     let state = backend.state_at_current();
@@ -2249,11 +2241,14 @@ fn second_execution_root_continues_the_first() {
         (b"second", Some(b"three")),
         (sp_storage::well_known_keys::HEAP_PAGES, None),
     ];
-    Store::observe_roots(Some(observe));
+    crate::probe::tests::clear(crate::probe::Site::ContinuedUpdate);
     let _ = request(first);
     let root = request(second);
-    Store::observe_roots(None);
-    assert_eq!(CONTINUED.with(|count| count.get()), 1, "the second request continues the first");
+    assert_eq!(
+        crate::probe::tests::counted(crate::probe::Site::ContinuedUpdate),
+        1,
+        "the second request continues the first"
+    );
     let (_, genesis) = Request::new(
         &spec::small(&[spec::small_genesis()]),
         &crate::chain::tests::executor(),
@@ -2323,8 +2318,8 @@ fn preparation_scope_drops_results_on_finish_and_unwind() {
             core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
             StateVersion::V1,
         );
-        assert_eq!(store.root_results_held(), 1);
-        assert_eq!(store.active_preparations(), 1);
+        assert_eq!(crate::sync::testing::counts(&store).root_results_held, 1);
+        assert_eq!(crate::sync::testing::counts(&store).active_preparations, 1);
         match ending {
             End::Drop => drop(scope),
             End::Finished => drop(scope.finish().unwrap()),
@@ -2339,8 +2334,8 @@ fn preparation_scope_drops_results_on_finish_and_unwind() {
             }
         }
         // reason: a captured State must see the emptied scope before that State itself drops.
-        assert_eq!(store.root_results_held(), 0);
-        assert_eq!(store.active_preparations(), 0);
+        assert_eq!(crate::sync::testing::counts(&store).root_results_held, 0);
+        assert_eq!(crate::sync::testing::counts(&store).active_preparations, 0);
         drop(state);
     }
 }
@@ -2359,11 +2354,11 @@ fn unclaimed_prepared_result_drops_before_import_unlocks() {
         StateVersion::V1,
     );
     let prepared = scope.finish().unwrap();
-    assert_eq!(store.active_preparations(), 0);
+    assert_eq!(crate::sync::testing::counts(&store).active_preparations, 0);
     let publication = backend.publish(&sp_core::H256::repeat_byte(9), prepared);
-    assert_eq!(store.root_results_held(), 1);
+    assert_eq!(crate::sync::testing::counts(&store).root_results_held, 1);
     drop(publication);
-    assert_eq!(store.root_results_held(), 0);
+    assert_eq!(crate::sync::testing::counts(&store).root_results_held, 0);
     assert!(store.core().preparing.is_locked());
 }
 
@@ -3634,7 +3629,7 @@ fn a_lease_taken_during_a_pass_keeps_the_waiting_records_it_reads() {
     let (proceed, proceeding) = mpsc::sync_channel(1);
     let pruning = Arc::clone(store);
     let pruner = std::thread::spawn(move || {
-        crate::prune::tests::PUBLICATION_ENTRY.set(Some((entered, proceeding)));
+        crate::prune::tests::hold_publication(entered, proceeding);
         pruning.prune()
     });
     entering.recv().unwrap();
@@ -3718,10 +3713,10 @@ fn an_execution_whose_waiting_range_crosses_a_risen_window_keeps_every_waiting_r
 /// Installs a hook that stops the `joins`-th validation transaction after this one before it
 /// commits.
 fn stop_validation(joins: usize) {
-    crate::close::execution::tests::BEFORE_COMMIT.set(Some(Box::new(move || match joins {
+    crate::probe::tests::once(crate::probe::Site::Committing, move || match joins {
         0 => panic!("stopped before the join commits"),
         joins => stop_validation(joins - 1),
-    })));
+    });
 }
 
 /// A crash between two joins of a cascade leaves a shorter validated prefix whose records are in
@@ -3768,7 +3763,7 @@ fn a_crash_between_two_joins_leaves_a_shorter_prefix_and_open_resumes() {
         )
     }));
     assert!(stopped.is_err());
-    crate::close::execution::tests::BEFORE_COMMIT.set(None);
+    crate::probe::tests::forget(crate::probe::Site::Committing);
     drop(observing);
     assert_eq!(below.store.validated().unwrap(), Some(2 * BELOW_FILE - 1));
     assert_view_holds_the_validated_prefix(&below.store);

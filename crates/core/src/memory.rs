@@ -51,22 +51,6 @@ impl error::Error for MemoryError {
 
 type Resize = dyn Fn(usize) -> Result<(), MemoryError> + Send + Sync;
 
-#[cfg(feature = "testing")]
-type Waiters = Mutex<usize>;
-#[cfg(not(feature = "testing"))]
-struct Waiters;
-#[cfg(feature = "testing")]
-type WaitGuard<'counter> = Waiting<'counter>;
-#[cfg(not(feature = "testing"))]
-type WaitGuard<'counter> = core::marker::PhantomData<&'counter ()>;
-
-const fn waiters() -> Waiters {
-    cfg_select! {
-        feature = "testing" => Mutex::new(0),
-        _ => Waiters,
-    }
-}
-
 /// The byte limit of one operation and the memory its results retain.
 #[clippy::has_significant_drop]
 pub struct Budget {
@@ -75,7 +59,8 @@ pub struct Budget {
     parent: Option<Arc<Self>>,
     resize: Option<Box<Resize>>,
     released: Event,
-    waiting: Waiters,
+    /// Charges parked until released bytes admit them.
+    waiting: Mutex<usize>,
 }
 
 impl Budget {
@@ -90,7 +75,7 @@ impl Budget {
             parent: None,
             resize: None,
             released: Event::new(),
-            waiting: waiters(),
+            waiting: Mutex::new(0),
         })
     }
 
@@ -121,7 +106,7 @@ impl Budget {
             parent: Some(Arc::clone(self)),
             resize: Some(Box::new(resize)),
             released: Event::new(),
-            waiting: waiters(),
+            waiting: Mutex::new(0),
         })
     }
 
@@ -141,8 +126,8 @@ impl Budget {
 
     /// The remaining capacity within this budget and its parents. The resize hook may
     /// impose another limit when bytes are charged.
-    pub fn remaining(&mut self) -> usize {
-        let mut remaining = self.limit - *self.used.get_mut();
+    pub fn remaining(&self) -> usize {
+        let mut remaining = self.limit - *self.used.lock();
         let mut parent = self.parent.as_deref();
         while let Some(account) = parent {
             remaining = remaining.min(account.limit - *account.used.lock());
@@ -151,33 +136,14 @@ impl Budget {
         remaining
     }
 
-    /// Unspent bytes in this account and its parents, for ownership tests.
-    #[cfg(feature = "testing")]
-    pub fn remaining_shared(&self) -> usize {
-        let remaining = self.limit - *self.used.lock();
-        match &self.parent {
-            Some(parent) => remaining.min(parent.remaining_shared()),
-            None => remaining,
-        }
-    }
-
-    /// Admission listeners registered on the root, for wait and cancellation tests.
-    #[cfg(feature = "testing")]
+    /// The charges parked on this account until released bytes admit them.
     pub fn waiting(&self) -> usize {
         *self.waiting.lock()
     }
 
-    fn watch_wait(&self) -> WaitGuard<'_> {
-        cfg_select! {
-            feature = "testing" => {
-                *self.waiting.lock() += 1;
-                Waiting(&self.waiting)
-            }
-            _ => {
-                let _ = &self.waiting;
-                core::marker::PhantomData
-            }
-        }
+    fn watch_wait(&self) -> Waiting<'_> {
+        *self.waiting.lock() += 1;
+        Waiting(&self.waiting)
     }
 
     /// Admits bytes before allocating. The charge releases them when it drops.
@@ -270,11 +236,10 @@ impl Budget {
     }
 }
 
-#[cfg(feature = "testing")]
+/// One charge parked on an account, counted until it is admitted or dropped.
 #[clippy::has_significant_drop]
 struct Waiting<'counter>(&'counter Mutex<usize>);
 
-#[cfg(feature = "testing")]
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         *self.0.lock() -= 1;

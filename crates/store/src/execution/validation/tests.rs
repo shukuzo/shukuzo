@@ -14,11 +14,6 @@ use sp_storage::StateVersion;
 
 use crate::execution::validation::{Trust, joined, next, ranges};
 
-thread_local! {
-    #[expect(clippy::disallowed_types, reason = "a test counter that one thread reads and writes")]
-    pub(super) static CHECKS: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
-}
-
 impl crate::Store {
     pub(crate) fn history_trust(&self) -> Result<Trust, crate::StoreError> {
         Ok(self.check_validation()?.trust)
@@ -99,13 +94,17 @@ fn unchanged_validation_opens_no_write() {
         let captured = Arc::clone(&store);
         let (finished, completion) = std::sync::mpsc::sync_channel(1);
         pool.spawn(move || {
-            CHECKS.set((0, 0));
+            crate::probe::tests::clear(crate::probe::Site::ValidationStarted);
+            crate::probe::tests::clear(crate::probe::Site::ValidatedRangeJoined);
             let result = (|| {
                 for _ in 0..3 {
                     captured.refresh_validated()?;
                     let _ = captured.history_trust()?;
                 }
-                Ok::<_, crate::StoreError>(CHECKS.get())
+                Ok::<_, crate::StoreError>((
+                    crate::probe::tests::counted(crate::probe::Site::ValidationStarted),
+                    crate::probe::tests::counted(crate::probe::Site::ValidatedRangeJoined),
+                ))
             })();
             finished.send(result).unwrap();
         });
@@ -182,30 +181,23 @@ fn refresh_validated_orders_against_a_pin_change() {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let (captured, shared, hash) = (Arc::clone(&store), Arc::clone(&waiting), pinned.hash());
         let refreshing = Arc::clone(&store);
-        crate::close::execution::tests::BEFORE_COMMIT.with_borrow_mut(|hook| {
-            *hook = Some(Box::new(move || {
-                assert!(
-                    refreshing.core().writing.is_locked(),
-                    "the refresh orders pin changes by writing"
-                );
-                pool.spawn(move || {
-                    captured.unpin_block(hash);
-                    unpinned.send(()).unwrap();
-                });
-                assert!(
-                    shared
-                        .lock()
-                        .as_ref()
-                        .unwrap()
-                        .recv_timeout(Duration::from_millis(200))
-                        .is_err(),
-                    "an unpin waits for the refresh that derived its floor"
-                );
-            }));
+        crate::probe::tests::once(crate::probe::Site::Committing, move || {
+            assert!(
+                refreshing.core().writing.is_locked(),
+                "the refresh orders pin changes by writing"
+            );
+            pool.spawn(move || {
+                captured.unpin_block(hash);
+                unpinned.send(()).unwrap();
+            });
+            assert!(
+                shared.lock().as_ref().unwrap().recv_timeout(Duration::from_millis(200)).is_err(),
+                "an unpin waits for the refresh that derived its floor"
+            );
         });
         store.refresh_validated().unwrap();
         assert!(
-            crate::close::execution::tests::BEFORE_COMMIT.with_borrow(|hook| hook.is_none()),
+            !crate::probe::tests::waiting(crate::probe::Site::Committing),
             "the refresh recorded a derivation"
         );
         waiting.lock().take().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
@@ -389,11 +381,19 @@ fn a_range_the_fold_has_not_passed_waits_whole() {
             .unwrap()
     };
     assert_ne!(waiting(), 0);
-    CHECKS.set((0, 0));
+    crate::probe::tests::clear(crate::probe::Site::ValidationStarted);
+    crate::probe::tests::clear(crate::probe::Site::ValidatedRangeJoined);
     for _ in 0..3 {
         store.refresh_validated().unwrap();
     }
-    assert_eq!(CHECKS.get(), (0, 0), "an unchanged limit repeats no validation");
+    assert_eq!(
+        (
+            crate::probe::tests::counted(crate::probe::Site::ValidationStarted),
+            crate::probe::tests::counted(crate::probe::Site::ValidatedRangeJoined)
+        ),
+        (0, 0),
+        "an unchanged limit repeats no validation"
+    );
     let received = [ENACTED as usize, FORK + 10].map(|number| {
         (
             headers[number].hash(),
@@ -406,7 +406,14 @@ fn a_range_the_fold_has_not_passed_waits_whole() {
     let _ = store.settle_justifications(1, &received).unwrap();
     store.refresh_validated().unwrap();
     assert_eq!(store.validated().unwrap(), Some(second));
-    assert_eq!(CHECKS.get(), (1, 1), "the moved limit validates once and joins the range");
+    assert_eq!(
+        (
+            crate::probe::tests::counted(crate::probe::Site::ValidationStarted),
+            crate::probe::tests::counted(crate::probe::Site::ValidatedRangeJoined)
+        ),
+        (1, 1),
+        "the moved limit validates once and joins the range"
+    );
     assert_eq!(waiting(), 0);
     for number in [first + 1, ENACTED - 1, second] {
         assert!(answers(number), "block {number}");

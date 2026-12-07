@@ -263,7 +263,7 @@ fn entry_metadata(path: &Path) -> Result<Option<fs::Metadata>, StoreError> {
 /// Synchronizes the parent of the store directory `directory`, which names it.
 fn synced_parent(directory: &Path, writes: &crate::metrics::Writes) {
     if let Some(parent) = directory.parent() {
-        crate::sync::directory(writes.sync, parent);
+        crate::sync::directory(writes.effects, parent);
         writes.directory_syncs.inc();
     }
 }

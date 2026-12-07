@@ -220,7 +220,6 @@ pub(crate) fn spilled(
             checked: Arc::clone(&core.checked),
             input: std::sync::OnceLock::new(),
             open_files: core.open_files.clone(),
-            clones: core.identity_clones.clone(),
             location: Location::Spilled(Arc::clone(spill)),
         })),
         binding: Cow::Owned(Binding {
@@ -277,12 +276,6 @@ pub struct Identity {
     input: std::sync::OnceLock<fs::File>,
     /// The store's count of open history files, which this identity's descriptor is one of.
     open_files: Gauge<U64>,
-    /// The store's count of identity clones, which the tests read; none outside them.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "holders on any thread add to the count that the test reads"
-    )]
-    clones: [Arc<core::sync::atomic::AtomicUsize>; crate::store::test_counters()],
     location: Location,
 }
 
@@ -340,7 +333,7 @@ impl Identity {
             }
             Err(error) => return Err(error),
         };
-        length_checked();
+        crate::probe::count(crate::probe::Site::LengthChecked, 1);
         if metadata.len() != self.file.bytes() {
             self.checked.lock().damaged(&self.file.hash());
             return Err(StoreError::FileLengthMismatch { file: self.file });
@@ -355,10 +348,7 @@ impl Identity {
     /// Another owner of this identity, for a holder that outlives the publication owning it;
     /// reads borrow instead.
     fn share(self: &Arc<Self>) -> Arc<Self> {
-        for clones in &self.clones {
-            // reason: the count is a statistic; no other memory is published through it.
-            let _ = clones.fetch_add(1, Ordering::Relaxed);
-        }
+        crate::probe::count(crate::probe::Site::IdentityShared, 1);
         Arc::clone(self)
     }
 }
@@ -921,7 +911,6 @@ pub(crate) fn identity(
         checked: Arc::clone(&core.checked),
         input: std::sync::OnceLock::new(),
         open_files: core.open_files.clone(),
-        clones: core.identity_clones.clone(),
         location: Location::Kept {
             directory: core.directory.clone(),
             owner: Box::new(Some(owner.clone())),
@@ -963,14 +952,6 @@ pub(crate) fn remove(store: &Store, hash: &H256) -> Result<(), StoreError> {
         return Err(StoreError::Remove(error));
     }
     Ok(())
-}
-
-/// Counts one length check of an open, for the tests that prove how many an open makes.
-fn length_checked() {
-    cfg_select! {
-        test => crate::file::tests::LENGTH_CHECKS.set(crate::file::tests::LENGTH_CHECKS.get() + 1),
-        _ => {}
-    }
 }
 
 #[cfg(test)]
@@ -1042,7 +1023,7 @@ pub(crate) mod tests {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
         let _ = record(&store, b"repeatedly read file");
-        let checks = || crate::file::tests::LENGTH_CHECKS.get();
+        let checks = || crate::probe::tests::counted(crate::probe::Site::LengthChecked);
         let before = checks();
         let pin = store.pin(&Kind::Chain(crate::file::Chain::Block), 1).unwrap();
         let input = crate::file::Input::Identity(Cow::Borrowed(pin.identity()));
@@ -1579,7 +1560,7 @@ pub(crate) mod tests {
                         closing: Arc::new(
                             rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
                         ),
-                        sync: crate::sync::testing::observed,
+                        effects: crate::sync::testing::observed,
                     },
                     budgets: crate::Budgets { cache_bytes: 64 << 20 },
                     hasher: crate::SeedableRandomState::fixed(),
@@ -1880,7 +1861,6 @@ pub(crate) mod tests {
     /// and answer as the first reader did.
     #[test]
     fn readers_through_one_identity_parse_its_array_index_once() {
-        use crate::file::raw::paged::tests::reader::ARRAY_INDEX_PARSES;
         use crate::store::drain::tests::{History, drain_frozen};
         let first_block = 4 * crate::store::SEGMENT_BLOCKS;
         let hot = [[0x3A_u8; 32].as_slice(), b"hot"].concat();
@@ -1918,13 +1898,17 @@ pub(crate) mod tests {
                 "{block}"
             );
         };
-        let before = ARRAY_INDEX_PARSES.get();
+        let before = crate::probe::tests::counted(crate::probe::Site::ArrayIndexParsed);
         read(first_block);
-        let first = ARRAY_INDEX_PARSES.get();
+        let first = crate::probe::tests::counted(crate::probe::Site::ArrayIndexParsed);
         assert!(first - before <= 1, "the first reader parses it at most once");
         for block in first_block + 1..2 * first_block {
             read(block);
         }
-        assert_eq!(ARRAY_INDEX_PARSES.get(), first, "later readers parse none");
+        assert_eq!(
+            crate::probe::tests::counted(crate::probe::Site::ArrayIndexParsed),
+            first,
+            "later readers parse none"
+        );
     }
 }

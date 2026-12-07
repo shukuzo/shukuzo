@@ -1142,7 +1142,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
             pools: shukuzo_store::Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-                sync: shukuzo_store::sync::testing::observed,
+                effects: shukuzo_store::sync::testing::observed,
             },
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },

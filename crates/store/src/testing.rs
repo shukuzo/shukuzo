@@ -2,7 +2,7 @@
 
 pub use crate::store::testing::{
     KeptFile, Reader, RecordEntry, Snapshot, SnapshotRecords, archive_history_complete,
-    before_close, close_gap_blocks, fail_state_iteration, finality_validated, record_ancestry,
+    close_gap_blocks, finality_validated, record_ancestry,
 };
 
 /// The caller-drawn values of every store a test creates.

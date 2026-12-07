@@ -454,10 +454,10 @@ async fn a_drained_subscription_reply_releases_the_request_answer_account() {
     let (server, _methods) = subscription_server(&node, 1);
     let mut ws = socket(&server).await;
     let answers = connections.recv().await.unwrap().answers;
-    let before = answers.remaining_shared();
+    let before = answers.remaining();
     let id = subscribe(&mut ws, 1, "eth_subscribe", json!(["newHeads"])).await;
     shukuzo_test_utils::wait::completed("the idle subscription releases its answer", async {
-        while answers.remaining_shared() != before {
+        while answers.remaining() != before {
             tokio::task::yield_now().await;
         }
     })

@@ -1,5 +1,8 @@
-//! The owner of database commits and file synchronization: one transaction per finalization, a
-//! flushed prefix always recoverable, and a failed synchronization aborting the process.
+//! Database commits, file synchronization and the effects a store's caller injects.
+//!
+//! One transaction per finalization, a flushed prefix always recoverable, and a failed
+//! synchronization aborting the process; the injected effects synchronize the store's files and
+//! report its events.
 
 use core::panic::Location;
 use std::path::Path;
@@ -55,38 +58,90 @@ pub enum Extent {
     Data,
 }
 
-/// How a store and the node's files are made durable: `issue` where the node opens them; a test
-/// that models stable storage passes a function that records each synchronization instead.
-pub type Synchronize = fn(&Synchronization<'_>) -> io::Result<()>;
+/// What a store and the node's files ask of the system: a synchronization, or an event of a store
+/// that the system ignores and a test counts.
+#[derive(Debug, Clone, Copy)]
+pub enum Effect<'at> {
+    /// A synchronization a store or a node file asks for.
+    Synchronize(Synchronization<'at>),
+    /// An event of the store whose directory is `directory`.
+    Event {
+        /// The store's directory, which names the store.
+        directory: &'at Path,
+        /// What the store did.
+        event: Event,
+    },
+}
 
-/// Issues the system call that makes `synchronization` durable.
+/// What a store did, once per block, preparation, state request or runtime lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// A caller asked a state for its root over a delta.
+    RootRequested,
+    /// A state computed a root over a delta.
+    RootUpdated,
+    /// An import's preparation scope began.
+    PreparationBegun,
+    /// An import's preparation scope ended.
+    PreparationEnded,
+    /// A preparation came to hold a checked root result.
+    ResultHeld,
+    /// A preparation gave up a checked root result.
+    ResultReleased,
+    /// The SDK asked for the state of a block.
+    StateAt(sp_core::H256),
+    /// A read looked up a prepared runtime.
+    RuntimeLookup,
+}
+
+/// How a store and the node's files meet the system: `issue` where the node opens them; a test
+/// that models stable storage or counts a store's events passes its own function instead.
+pub type Effects = fn(&Effect<'_>) -> io::Result<()>;
+
+/// Issues the system call that makes a synchronization durable; an event asks nothing of the
+/// system.
 ///
 /// # Errors
 ///
 /// Returns the error of the system call.
-pub fn issue(synchronization: &Synchronization<'_>) -> io::Result<()> {
-    match synchronization.extent {
-        Extent::All => synchronization.file.sync_all(),
-        Extent::Data => synchronization.file.sync_data(),
+pub fn issue(effect: &Effect<'_>) -> io::Result<()> {
+    match effect {
+        Effect::Synchronize(Synchronization { file, extent: Extent::All, path: _, site: _ }) => {
+            file.sync_all()
+        }
+        Effect::Synchronize(Synchronization { file, extent: Extent::Data, path: _, site: _ }) => {
+            file.sync_data()
+        }
+        Effect::Event { directory: _, event: _ } => Ok(()),
     }
 }
 
-/// Synchronizes `file`, opened at `path`, to stable storage through `sync`.
+/// Reports `event` of the store whose directory is `directory` through `effects`; effects that
+/// fail an event end the process as a failed synchronization does.
+pub(crate) fn report(effects: Effects, directory: &Path, event: &Event) {
+    if let Err(error) = effects(&Effect::Event { directory, event: *event }) {
+        ended(format_args!("cannot report {event:?} of {}: {error}", directory.display()));
+    }
+}
+
+/// Synchronizes `file`, opened at `path`, to stable storage through `effects`.
 ///
 /// A failed synchronization ends the process: the kernel may already have discarded the unsynchronized pages, so no retry can prove
 /// them, and the next open restores the last flushed transaction as after any crash.
 #[track_caller]
-pub fn file(sync: Synchronize, file: &fs::File, path: &Path) {
+pub fn file(effects: Effects, file: &fs::File, path: &Path) {
     let site = Location::caller();
-    synchronized(sync(&Synchronization { file, path, extent: Extent::All, site }), path);
+    let synchronization = Synchronization { file, path, extent: Extent::All, site };
+    synchronized(effects(&Effect::Synchronize(synchronization)), path);
 }
 
 /// Synchronizes the data of `file`, opened at `path`, and the length that reads it back, as
 /// `file` does; for an appended file, whose other metadata no reader needs.
 #[track_caller]
-pub(crate) fn data(sync: Synchronize, file: &fs::File, path: &Path) {
+pub(crate) fn data(effects: Effects, file: &fs::File, path: &Path) {
     let site = Location::caller();
-    synchronized(sync(&Synchronization { file, path, extent: Extent::Data, site }), path);
+    let synchronization = Synchronization { file, path, extent: Extent::Data, site };
+    synchronized(effects(&Effect::Synchronize(synchronization)), path);
 }
 
 fn synchronized(result: io::Result<()>, path: &Path) {
@@ -110,9 +165,9 @@ fn ended(message: core::fmt::Arguments<'_>) -> ! {
 /// Synchronizes the names in `path`. A directory that cannot be opened cannot be synchronized,
 /// so its names are unproven as after a failed synchronization.
 #[track_caller]
-pub fn directory(sync: Synchronize, path: &Path) {
+pub fn directory(effects: Effects, path: &Path) {
     match fs::File::open(path) {
-        Ok(directory) => file(sync, &directory, path),
+        Ok(directory) => file(effects, &directory, path),
         Err(error) => {
             ended(format_args!("cannot open {} to synchronize it: {error}", path.display()))
         }

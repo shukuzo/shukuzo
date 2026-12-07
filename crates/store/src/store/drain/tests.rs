@@ -505,7 +505,7 @@ impl History {
                 pools: crate::Pools {
                     state: pool(),
                     closing: pool(),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
@@ -881,11 +881,11 @@ fn selected(
     key: &[u8],
     block: u32,
     absent: Option<u32>,
-) -> (Option<(Option<u32>, u32)>, u64) {
+) -> (Option<(Option<u32>, u32)>, usize) {
     let entry = Entry::Main(Entry::of(key).into_owned());
     let published = store.core.published.load_full();
     let mut reads = Vec::new();
-    crate::history::tests::POINT_GETS.set(0);
+    crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
     let selected = crate::import::history::point::select(
         &crate::import::history::point::Lookup {
             core: &store.core,
@@ -912,7 +912,7 @@ fn selected(
         Selected::Flat { row: _, written } => (None, written),
         Selected::Held { .. } => unreachable!("no selection is held"),
     });
-    (selected, crate::history::tests::POINT_GETS.get())
+    (selected, crate::probe::tests::counted(crate::probe::Site::FlatRowGot))
 }
 
 /// The walk down the unapplied ranges' key indexes passes a run of ranges holding none in one
@@ -933,7 +933,7 @@ fn index_walk_passes_a_gap_of_ranges_in_one_step() {
             .insert(0, Index::of(0, blocks_per_file))
             .insert(first, Index::of(first, blocks_per_file));
         let mut reads = Vec::new();
-        crate::import::history::point::tests::INDEX_STEPS.set(0);
+        crate::probe::tests::clear(crate::probe::Site::IndexStepped);
         let absent = crate::import::history::point::select(
             &crate::import::history::point::Lookup {
                 core: &store.core,
@@ -953,7 +953,7 @@ fn index_walk_passes_a_gap_of_ranges_in_one_step() {
         .unwrap()
         .is_none();
         assert!(absent, "no index holds the key above gap {gap}");
-        crate::import::history::point::tests::INDEX_STEPS.get()
+        crate::probe::tests::counted(crate::probe::Site::IndexStepped)
     };
     assert_eq!((steps(2), steps(1_000_000)), (3, 3));
 }
@@ -1026,7 +1026,7 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
     // Provenance: a key written in the open range takes its version and write block from the
     // index, for a point and for a scan.
     let entry = Entry::Main(Entry::of(&flat).into_owned());
-    crate::history::tests::POINT_GETS.set(0);
+    crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
     let (row, _) = exact(
         &store.core,
         &store.chain().genesis_hash(),
@@ -1056,7 +1056,7 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
     let rows = rows.unwrap().unwrap();
     assert_eq!(rows.iter().map(|row| row.block).collect::<Vec<_>>(), vec![first + 90]);
     assert_eq!(
-        crate::history::tests::POINT_GETS.get(),
+        crate::probe::tests::counted(crate::probe::Site::FlatRowGot),
         0,
         "the flat rows, at the applied range, answer neither"
     );
@@ -1220,7 +1220,7 @@ fn index_rebuilt_at_open_equals_the_drained_one() {
                 closing: std::sync::Arc::new(
                     rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
                 ),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
             hasher: crate::SeedableRandomState::fixed(),

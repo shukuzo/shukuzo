@@ -203,7 +203,7 @@ mod tests {
             assert!(read.values().keys().eq(rows.iter().map(|(key, _)| key)));
             assert!(read.values().values().all(Option::is_none));
             drop(read);
-            assert_eq!(budget.remaining_shared(), budget.limit());
+            assert_eq!(budget.remaining(), budget.limit());
         }
     }
 
@@ -300,7 +300,7 @@ mod tests {
             assert_eq!(values.root(), finalized.header().state_root);
         }
         drop(proven);
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 
     /// A forged, dropped, reordered or noncanonical change, a missing or surplus block and
@@ -314,7 +314,7 @@ mod tests {
             let error = Proof::from_bytes(&altered.encode())
                 .and_then(|decoded| decoded.verify(&chain, &budget).map(drop))
                 .unwrap_err();
-            assert_eq!(budget.remaining_shared(), budget.limit());
+            assert_eq!(budget.remaining(), budget.limit());
             error
         };
         let rows = |proof: &Proof, at: usize| -> Rows {

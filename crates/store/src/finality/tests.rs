@@ -48,12 +48,6 @@ pub(crate) fn authority_set_at(
     AuthoritySet::with_checkpoint(&forks, checkpoint.as_ref())
 }
 
-thread_local! {
-    pub(crate) static READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    pub(crate) static VERIFICATIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    pub(crate) static HEADER_READS: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
-}
-
 #[test]
 fn warp_finality_retains_verified_bytes_without_decoding_justifications() {
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
@@ -95,13 +89,13 @@ fn warp_finality_retains_verified_bytes_without_decoding_justifications() {
     assert_eq!(retained.justification(), Some(opaque.as_slice()));
     assert_eq!(retained.header(), &header);
     let mut wrong_set = authorities.clone();
-    VERIFICATIONS.set(0);
+    crate::probe::tests::clear(crate::probe::Site::ProofVerified);
     assert_eq!(wrong_set.advance_warp(&header, &proof, 1).unwrap_err().kind(), ErrorKind::Source);
     assert_eq!(wrong_set.head().unwrap().header(), &genesis);
     let retained = authorities.advance_warp(&header, &proof, 0).unwrap().unwrap();
     assert_eq!(retained.justification(), Some(proof.as_slice()));
     assert_eq!(retained.header(), &header);
-    assert_eq!(VERIFICATIONS.get(), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::ProofVerified), 0);
 }
 
 #[test]
@@ -282,7 +276,7 @@ pub(crate) fn open(
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -607,7 +601,7 @@ fn authority_set_persists_across_open() {
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
@@ -1113,7 +1107,7 @@ fn authority_resume_is_bound_to_its_header() {
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -1223,7 +1217,7 @@ fn backfill_restores_its_lowest_authenticated_row() {
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
@@ -1336,15 +1330,25 @@ fn finality_does_not_rewrite_or_hash_chain_inputs() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &forks);
     bootstrap(&store, &states, 0);
-    crate::chain::tests::WRITES.with(|count| count.set(0));
-    crate::chain::tests::IDENTITIES.with(|count| count.set(0));
-    crate::chain::tests::ENCODINGS.with(|count| count.set(0));
+    crate::probe::tests::clear(crate::probe::Site::ChainInputWritten);
+    crate::probe::tests::clear(crate::probe::Site::ChainInputHashed);
+    crate::probe::tests::clear(crate::probe::Site::ChainInputEncoded);
     append(&store, &states[1..]);
-    crate::chain::tests::WRITES.with(|count| assert_eq!(count.get(), 0, "finality chain inserts"));
-    crate::chain::tests::IDENTITIES
-        .with(|count| assert_eq!(count.get(), 0, "finality public identities"));
-    crate::chain::tests::ENCODINGS
-        .with(|count| assert_eq!(count.get(), 0, "finality configured input encodings"));
+    assert_eq!(
+        crate::probe::tests::counted(crate::probe::Site::ChainInputWritten),
+        0,
+        "finality chain inserts"
+    );
+    assert_eq!(
+        crate::probe::tests::counted(crate::probe::Site::ChainInputHashed),
+        0,
+        "finality public identities"
+    );
+    assert_eq!(
+        crate::probe::tests::counted(crate::probe::Site::ChainInputEncoded),
+        0,
+        "finality configured input encodings"
+    );
 }
 
 #[test]
@@ -1365,28 +1369,41 @@ fn configured_chain_inputs_are_written_only_when_changed() {
             .value()
             .encode()
     };
-    crate::chain::tests::WRITES.with(|count| count.set(0));
+    crate::probe::tests::clear(crate::probe::Site::ChainInputWritten);
     let store = open(directory.path(), &forks);
-    crate::chain::tests::WRITES.with(|count| assert_eq!(count.get(), 1, "creating chain insert"));
+    assert_eq!(
+        crate::probe::tests::counted(crate::probe::Site::ChainInputWritten),
+        1,
+        "creating chain insert"
+    );
     let configured = row(&store);
     drop(store);
-    crate::chain::tests::WRITES.with(|count| count.set(0));
+    crate::probe::tests::clear(crate::probe::Site::ChainInputWritten);
     let store = open(directory.path(), &forks);
-    crate::chain::tests::WRITES
-        .with(|count| assert_eq!(count.get(), 0, "unchanged open chain inserts"));
+    assert_eq!(
+        crate::probe::tests::counted(crate::probe::Site::ChainInputWritten),
+        0,
+        "unchanged open chain inserts"
+    );
     assert_eq!(row(&store), configured);
     drop(store);
     forks[1].set_id += 1;
-    crate::chain::tests::WRITES.with(|count| count.set(0));
+    crate::probe::tests::clear(crate::probe::Site::ChainInputWritten);
     let store = open(directory.path(), &forks);
-    crate::chain::tests::WRITES
-        .with(|count| assert_eq!(count.get(), 1, "accepted future input chain insert"));
+    assert_eq!(
+        crate::probe::tests::counted(crate::probe::Site::ChainInputWritten),
+        1,
+        "accepted future input chain insert"
+    );
     assert_ne!(row(&store), configured);
     drop(store);
-    crate::chain::tests::WRITES.with(|count| count.set(0));
+    crate::probe::tests::clear(crate::probe::Site::ChainInputWritten);
     let store = open(directory.path(), &forks);
-    crate::chain::tests::WRITES
-        .with(|count| assert_eq!(count.get(), 0, "accepted input remains unchanged"));
+    assert_eq!(
+        crate::probe::tests::counted(crate::probe::Site::ChainInputWritten),
+        0,
+        "accepted input remains unchanged"
+    );
     assert_ne!(row(&store), configured);
 }
 
@@ -1396,7 +1413,7 @@ fn publishing_finality_releases_the_proof_budget() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &forks);
     let budget = Arc::new(shukuzo_core::memory::Budget::new(512 << 20).unwrap());
-    let available = budget.remaining_shared();
+    let available = budget.remaining();
     let receive_budget = Arc::downgrade(&budget);
     let mut authorities = authority_set(&forks).unwrap();
     let proof = justification::justification(
@@ -1418,18 +1435,18 @@ fn publishing_finality_releases_the_proof_budget() {
     )
     .unwrap();
     assert_eq!(finalized.justification(), Some(proof.as_slice()));
-    let remaining = budget.remaining_shared();
+    let remaining = budget.remaining();
     assert!(remaining < available);
     let received = Arc::downgrade(&finalized.0);
     let cloned = finalized.clone();
     let cloned_set = authorities.clone();
-    assert_eq!(budget.remaining_shared(), remaining);
+    assert_eq!(budget.remaining(), remaining);
     bootstrap(&store, core::slice::from_ref(&finalized), 0);
     let published = store.authority_set();
     assert!(published.head().unwrap().0.charge.budget().is_none());
     drop((cloned, cloned_set, finalized, authorities));
     assert!(received.upgrade().is_none());
-    assert_eq!(budget.remaining_shared(), available);
+    assert_eq!(budget.remaining(), available);
     drop(budget);
     assert!(receive_budget.upgrade().is_none());
     assert_eq!(published.head().unwrap().header(), states[0].header());
@@ -1497,16 +1514,16 @@ fn header_bytes_have_one_owned_allocation() {
         crate::finality::decoded_header(&encoded, 0, None, &mut charge).unwrap_err().kind(),
         ErrorKind::Exhausted,
     );
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
     let budget = Arc::new(shukuzo_core::memory::Budget::new(encoded.len()).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let row = crate::finality::decoded_header(&encoded, 0, None, &mut charge).unwrap();
     assert_eq!(&row.header, header);
     assert_eq!(row.encoded, encoded);
-    assert_eq!(budget.remaining_shared(), 0);
+    assert_eq!(budget.remaining(), 0);
     drop(row);
     drop(charge);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 #[test]
@@ -1611,23 +1628,23 @@ fn parent_retains_only_owned_header_bytes() {
         ..header.clone()
     };
     let finalized = Finalized::retained(&child, &child.hash(), None, Some(&budget)).unwrap();
-    let remaining = budget.remaining_shared();
+    let remaining = budget.remaining();
     let expected = retained + size_of::<super::FinalizedHeader>() + 2 * size_of::<usize>();
     let peak = expected + header.encoded_size();
     let held = budget.charge(remaining - (peak - 1)).unwrap();
     let error = finalized.parent(header).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Exhausted);
-    assert_eq!(budget.remaining_shared(), peak - 1);
+    assert_eq!(budget.remaining(), peak - 1);
     drop(held);
-    assert_eq!(budget.remaining_shared(), remaining);
+    assert_eq!(budget.remaining(), remaining);
 
     let (header, _) = make_header();
     let parent = finalized.parent(header).unwrap();
-    assert_eq!(remaining - budget.remaining_shared(), expected);
+    assert_eq!(remaining - budget.remaining(), expected);
     drop(parent);
-    assert_eq!(budget.remaining_shared(), remaining);
+    assert_eq!(budget.remaining(), remaining);
     drop(finalized);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 fn closed_headers() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Vec<Finalized>) {
@@ -1696,7 +1713,7 @@ fn closed_header_workspace_is_released_between_reads() {
         .kind(),
         ErrorKind::Exhausted,
     );
-    assert_eq!(refused.remaining_shared(), refused.limit());
+    assert_eq!(refused.remaining(), refused.limit());
     assert_eq!(charge.bytes(), 0);
     charge.grow(512 * size_of::<super::Row>()).unwrap();
     let mut rows = Vec::with_capacity(512);
@@ -1722,7 +1739,7 @@ fn closed_header_workspace_is_released_between_reads() {
     assert!(charge.bytes() > 512 * (size_of::<super::Row>() + expected.header().encoded_size()));
     drop(rows);
     drop(charge);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
     assert_eq!(store.hash(expected.header().number).unwrap(), Some(expected.hash()));
     assert_eq!(store.header(expected.hash()).unwrap().as_ref(), Some(expected.header()));
 }
@@ -1883,14 +1900,14 @@ fn sparse_checkpoint_verifies_each_enactment_once() {
         last_finalized: None,
     });
     let mut fold = authority_set_at(&forks, Some(forks[1].block)).unwrap();
-    VERIFICATIONS.with(|count| count.set(0));
+    crate::probe::tests::clear(crate::probe::Site::ProofVerified);
     for (number, key, set) in [(1, 0, 0), (3, 0, 0), (5, 1, 1)] {
         let header = &headers[number - 1];
         let proof = justification::justification(header, core::slice::from_ref(&keys[key]), 1, set)
             .encode();
         assert!(fold.settle(header, Some(&proof)).unwrap());
     }
-    assert_eq!(VERIFICATIONS.with(core::cell::Cell::get), 2);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::ProofVerified), 2);
     assert_eq!(fold.set_id(), 2);
 }
 
@@ -1944,7 +1961,7 @@ fn warp_before_checkpoint_preserves_live_checkpoint_check() {
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 1 << 20 },
         },

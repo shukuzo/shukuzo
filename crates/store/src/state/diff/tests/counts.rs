@@ -8,10 +8,9 @@ use sp_storage::{ChildInfo, StateVersion};
 
 use crate::Store;
 use crate::file::raw::paged::Part;
-use crate::file::raw::paged::tests::reader::LOADS;
 use crate::file::raw::tests::reads;
 use crate::file::{Kind, Range, Storage};
-use crate::state::diff::tests::{WORK, Work};
+use crate::state::diff::tests::{Work, watch_work};
 use crate::state::diff::{DiffCursor, Scan};
 use crate::store::backend::tests::Signed;
 
@@ -545,11 +544,11 @@ fn counted(changes: &Changes, cache_mib: u64, blocks: RangeInclusive<u32>, block
     assert_eq!(scanned(&store, &published.published, block), expected);
     let sink = reads::Sink::new(files.len());
     sink.count();
-    WORK.set(Work::default());
-    LOADS.set(0);
+    let work = watch_work();
+    crate::probe::tests::clear(crate::probe::Site::RunLoaded);
     assert_eq!(scanned(&store, &published.published, block), expected);
-    counted.work = WORK.get();
-    counted.run_loads = LOADS.get();
+    counted.work = work.get();
+    counted.run_loads = crate::probe::tests::counted(crate::probe::Site::RunLoaded);
     for (_, kept) in files {
         let reads = sink.of(kept.record().file.hash());
         counted.reader_opens += reads.opens;

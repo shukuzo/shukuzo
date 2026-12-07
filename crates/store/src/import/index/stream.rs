@@ -97,65 +97,15 @@ impl Input {
         let _ = self.peek(active)?;
         let next = self.next.take_if(predicate);
         if next.is_some() {
-            taken(self.role);
+            crate::probe::count(crate::probe::Site::RowTaken(self.role), 1);
         }
         Ok(next)
     }
 }
 
-/// Counts one row taken from a source, by the role of that source, for the tests that count what
-/// the derivation reads.
-fn taken(role: Role) {
-    cfg_select! {
-        test => tests::READS.with(|reads| {
-            let mut counts = reads.get();
-            let [from_snapshot, from_changes, ..] = &mut counts;
-            *if role == Role::Base { from_snapshot } else { from_changes } += 1;
-            reads.set(counts);
-        }),
-        _ => {
-            let _ = role;
-        }
-    }
-}
-
-/// Counts one row of a merge by its role, for the tests that count what the derivation reads.
-fn replayed(role: Role) {
-    cfg_select! {
-        test => tests::READS.with(|reads| {
-            let mut counts = reads.get();
-            let [base, changes, ..] = &mut counts;
-            *if role == Role::Change { changes } else { base } += 1;
-            reads.set(counts);
-        }),
-        _ => {
-            let _ = role;
-        }
-    }
-}
-
-/// Adds the reads of a finished cursor to the tally the tests that count what the derivation
-/// reads look at.
-fn finished(cursor: &cursor::Rows) {
-    cfg_select! {
-        test => tests::READS.with(|reads| {
-            let mut counts = reads.get();
-            for read in cursor.reads() {
-                counts[2] += read.bytes;
-                counts[3] += read.payloads;
-                counts[5] += read.cached;
-            }
-            reads.set(counts);
-        }),
-        _ => {
-            let _ = cursor;
-        }
-    }
-}
-
 impl Drop for Input {
     fn drop(&mut self) {
-        finished(&self.cursor);
+        crate::probe::reach(crate::probe::Site::CursorFinished(crate::probe::Seen(&self.cursor)));
     }
 }
 
@@ -369,7 +319,7 @@ fn replay_changed(
     while let Some(row) = merge.next_role() {
         crate::import::require_active(active)?;
         let (row, role) = row?;
-        replayed(role);
+        crate::probe::count(crate::probe::Site::RowReplayed(role), 1);
         if fold.starts(row.key()) {
             let present = match parent {
                 Some(&Origin { publication, merkle, published: _ }) => crate::state::kept::value(
@@ -385,16 +335,16 @@ fn replay_changed(
             };
             let presence = if present { Presence::Present } else { Presence::Absent };
             if !fold.base(row.key(), presence, emit)? {
-                decoded(merge);
+                crate::probe::reach(crate::probe::Site::MergeDecoded(crate::probe::Seen(merge)));
                 return Ok(false);
             }
         }
         if !fold.change(&row, emit)? {
-            decoded(merge);
+            crate::probe::reach(crate::probe::Site::MergeDecoded(crate::probe::Seen(merge)));
             return Ok(false);
         }
     }
-    decoded(merge);
+    crate::probe::reach(crate::probe::Site::MergeDecoded(crate::probe::Seen(merge)));
     Ok(true)
 }
 
@@ -511,7 +461,7 @@ fn replay(
     while let Some(row) = merge.next_role() {
         crate::import::require_active(active)?;
         let (row, role) = row?;
-        replayed(role);
+        crate::probe::count(crate::probe::Site::RowReplayed(role), 1);
         let more = match role {
             Role::Base => {
                 let parent = if file::storage(row.payload())?.is_some() {
@@ -524,11 +474,11 @@ fn replay(
             Role::Change => fold.change(&row, emit)?,
         };
         if !more {
-            decoded(merge);
+            crate::probe::reach(crate::probe::Site::MergeDecoded(crate::probe::Seen(merge)));
             return Ok(false);
         }
     }
-    decoded(merge);
+    crate::probe::reach(crate::probe::Site::MergeDecoded(crate::probe::Seen(merge)));
     Ok(true)
 }
 
@@ -547,25 +497,8 @@ fn replay_changes(
     Ok(true)
 }
 
-/// Counts the payload units a source merge decoded and the pages it took from the store's cache.
-fn decoded(merge: &Merge<'_>) {
-    cfg_select! {
-        test => tests::READS.with(|reads| {
-            let mut counts = reads.get();
-            let [decoded, cached] = merge.unit_decodes();
-            counts[3] += decoded;
-            counts[5] += cached;
-            reads.set(counts);
-        }),
-        _ => {
-            let _ = merge;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use core::cell::Cell;
     use core::ops::RangeInclusive;
     use std::sync::Arc;
 
@@ -581,12 +514,28 @@ mod tests {
     use crate::import::index::{Sources, Wanted};
     use shukuzo_core::memory::{Budget, Charge};
 
-    thread_local! {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "a tally of the rows one thread read, read back on that thread"
-        )]
-        pub(crate) static READS: Cell<[u64; 6]> = const { Cell::new([0; 6]) };
+    /// The rows the derivations of this thread read while the watch lives: base and change
+    /// rows, then the bytes, payloads, nothing and cached pages of their files.
+    fn watch_reads() -> crate::probe::tests::Watch<[u64; 6]> {
+        use crate::close::merge::Role;
+        use crate::probe::{Seen, Site};
+        crate::probe::tests::Watch::new(|counts: &mut [u64; 6], site, _| match site {
+            Site::RowTaken(Role::Base) | Site::RowReplayed(Role::Base) => counts[0] += 1,
+            Site::RowTaken(Role::Change) | Site::RowReplayed(Role::Change) => counts[1] += 1,
+            Site::CursorFinished(Seen(cursor)) => {
+                for read in cursor.reads() {
+                    counts[2] += read.bytes;
+                    counts[3] += read.payloads;
+                    counts[5] += read.cached;
+                }
+            }
+            Site::MergeDecoded(Seen(merge)) => {
+                let [decoded, cached] = merge.unit_decodes();
+                counts[3] += decoded;
+                counts[5] += cached;
+            }
+            _ => {}
+        })
     }
 
     /// Records `prefix`'s entry in the flat state's authenticated inventory.
@@ -708,9 +657,9 @@ mod tests {
         })
         .collect();
         let budget = Arc::new(Budget::new(16 << 20).unwrap());
-        let before = budget.remaining_shared();
+        let before = budget.remaining();
         let mut actual = Vec::new();
-        READS.set([0; 6]);
+        let stream_reads = watch_reads();
         super::rows(
             store.core(),
             None,
@@ -735,9 +684,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(budget.remaining_shared(), before);
-        assert_eq!(READS.get()[0], 1);
-        assert_eq!(READS.get()[1], 5);
+        assert_eq!(budget.remaining(), before);
+        assert_eq!(stream_reads.get()[0], 1);
+        assert_eq!(stream_reads.get()[1], 5);
         actual.sort_unstable();
         expected.sort_unstable();
         assert_eq!(actual, expected);
@@ -807,9 +756,9 @@ mod tests {
         let index = Entry::Index(path(AccountId32::type_info()));
         let schemas = [(0..=end, schema(&metadata(false), &extension(false), &index).unwrap())];
         let run = |end: u32, cancel: bool| {
-            READS.set([0; 6]);
+            let stream_reads = watch_reads();
             let budget = Arc::new(Budget::new(16 << 20).unwrap());
-            let before = budget.remaining_shared();
+            let before = budget.remaining();
             let mut count = 0;
             let mut calls = 0;
             super::rows(
@@ -830,8 +779,8 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(budget.remaining_shared(), before);
-            (count, calls, READS.get())
+            assert_eq!(budget.remaining(), before);
+            (count, calls, stream_reads.get())
         };
         let small_end = store.chain().blocks_per_file() / 4;
         let small = run(small_end, false);
@@ -866,7 +815,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
-        assert_eq!(budget.remaining_shared(), 1);
+        assert_eq!(budget.remaining(), 1);
     }
 
     /// One write of a source key: the whole storage key, its block and whether it is present.
@@ -1026,8 +975,8 @@ mod tests {
         budget: &Arc<Budget>,
         emitted: &mut dyn FnMut(),
     ) -> (Vec<crate::import::Row>, [u64; 2]) {
-        READS.set([0; 6]);
-        let before = budget.remaining_shared();
+        let stream_reads = watch_reads();
+        let before = budget.remaining();
         let mut actual = Vec::new();
         super::rows(
             store.core(),
@@ -1054,9 +1003,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(budget.remaining_shared(), before);
+        assert_eq!(budget.remaining(), before);
         actual.sort_unstable();
-        let [base, changes, ..] = READS.get();
+        let [base, changes, ..] = stream_reads.get();
         (actual, [base, changes])
     }
 
@@ -1138,7 +1087,7 @@ mod tests {
         let (index, schemas) = accounts(&[&source], 6);
         let budget = Arc::new(Budget::new(16 << 20).unwrap());
         let derived = |store: &crate::Store, under: Option<&[&[u8]]>| {
-            READS.set([0; 6]);
+            let stream_reads = watch_reads();
             let mut rows = Vec::new();
             let result = super::rows(
                 store.core(),
@@ -1168,7 +1117,7 @@ mod tests {
                 },
             );
             rows.sort_unstable();
-            result.map(|()| (rows, READS.get()[1]))
+            result.map(|()| (rows, stream_reads.get()[1]))
         };
         let (all, every) = derived(&store, None).unwrap();
         assert_eq!(all, transitions(&writes, |suffix| vec![suffix.to_vec()]));
@@ -1223,15 +1172,16 @@ mod tests {
         resume(&store, 6);
         let (index, schemas) = accounts(&[&first, &second], 6);
         let budget = Arc::new(Budget::new(16 << 20).unwrap());
+        let stream_reads = watch_reads();
         let mut drained = None;
         let mut held = usize::MAX;
         let (actual, reads) =
             streamed(&store, (&index, &schemas), 1..=6, &budget, &mut || match drained {
                 None => {
                     drain(&store, &generation, &writes);
-                    drained = Some((READS.get()[1], budget.remaining_shared()));
+                    drained = Some((stream_reads.get()[1], budget.remaining()));
                 }
-                Some(_) => held = held.min(budget.remaining_shared()),
+                Some(_) => held = held.min(budget.remaining()),
             });
         let members = |suffix: &[u8]| vec![suffix[suffix.len() - 32..].to_vec()];
         assert_eq!(actual, transitions(&writes, members));
@@ -1384,7 +1334,7 @@ mod tests {
         resume(&store, 1);
         let (index, schemas) = accounts(&[&source], 1);
         let refused = Arc::new(Budget::new(3 << 20).unwrap());
-        let before = refused.remaining_shared();
+        let before = refused.remaining();
         let error = super::rows(
             store.core(),
             None,
@@ -1399,7 +1349,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Exhausted, "{error}");
-        assert_eq!(refused.remaining_shared(), before);
+        assert_eq!(refused.remaining(), before);
         let budget = Arc::new(Budget::new(16 << 20).unwrap());
         let (actual, reads) = streamed(&store, (&index, &schemas), 1..=1, &budget, &mut || {});
         assert_eq!(actual, transitions(&[(key, 1, true)], |suffix| vec![suffix.to_vec()]));
@@ -1434,7 +1384,7 @@ mod tests {
         // reason: the merge hands its winning row out by move rather than copying its key, so the
         // fold's work and the held row peak just above six key lengths.
         let refused = Arc::new(Budget::new(long.len() * 6).unwrap());
-        let before = refused.remaining_shared();
+        let before = refused.remaining();
         let error = super::rows(
             store.core(),
             None,
@@ -1449,7 +1399,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Exhausted, "{error}");
-        assert_eq!(refused.remaining_shared(), before);
+        assert_eq!(refused.remaining(), before);
         let budget = Arc::new(Budget::new(64 << 20).unwrap());
         let (actual, reads) = streamed(&store, (&index, &schemas), 1..=1, &budget, &mut || {});
         assert_eq!(actual, []);

@@ -122,13 +122,13 @@ fn selected_snapshot_owns_no_publication_or_later_file_and_refunds_on_drop() {
     let published = Arc::clone(&history.store.core().published.load());
     let publication = Arc::downgrade(&published);
     let budget = Arc::new(shukuzo_core::memory::Budget::new(32 << 20).unwrap());
-    let before = budget.remaining_shared();
+    let before = budget.remaining();
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let mut selected = Selection::new(&published, block, &entry, key.len(), Some(&budget)).unwrap();
     let identity = Arc::downgrade(selected.snapshot.as_ref().unwrap().1.row().1.identity());
     let files = identities(&selected);
     assert_eq!(files.len(), 1);
-    assert!(budget.remaining_shared() < before);
+    assert!(budget.remaining() < before);
     drop(published);
     for number in 32..=100 {
         let _ = history.commit(vec![(key.clone(), Some(vec![number as u8; 40]))], Vec::new());
@@ -181,14 +181,14 @@ fn selected_snapshot_owns_no_publication_or_later_file_and_refunds_on_drop() {
     });
     assert_eq!(counts.reader_opens, 1, "both reads share one opened source");
     let owners = identity.strong_count();
-    let retained = before - budget.remaining_shared();
+    let retained = before - budget.remaining();
     drop(selected);
     assert_eq!(
         identity.strong_count(),
         owners - 2,
         "release drops the selected identity and its reader"
     );
-    assert_eq!(budget.remaining_shared(), before);
+    assert_eq!(budget.remaining(), before);
     assert!(identity.upgrade().is_none(), "release drops the last physical file owner");
     let _ = history.store.prune().unwrap();
     assert!(!path.exists(), "removal unlinks the file after the holder drops");

@@ -264,11 +264,11 @@ fn refused_alias_marker_releases_its_native_declaration() {
     let mut charge = budget.charge(0).unwrap();
     let schema = shape::<Alias>(1, false);
     let declaration = Declaration::new_charged(&schema, 0, &mut charge).unwrap();
-    assert!(budget.remaining_shared() < MAX_BYTES);
+    assert!(budget.remaining() < MAX_BYTES);
     deny.store(true, Ordering::Relaxed);
     assert!(matches!(declaration.index_alias(IndexAlias::Account), Err(AlignmentError::Memory(_))));
     deny.store(false, Ordering::Relaxed);
-    assert_eq!(budget.remaining_shared(), MAX_BYTES);
+    assert_eq!(budget.remaining(), MAX_BYTES);
 }
 
 #[test]
@@ -303,47 +303,47 @@ fn declaration_admits_cold_compilation_and_shares_warm_programs() {
     let mut caller = pool.charge(7).unwrap();
 
     let guarded = base.select_charged("member", id, &mut cache_charge).unwrap();
-    let before = cache.remaining_shared();
+    let before = cache.remaining();
     let declaration = Declaration::new_charged(&guarded, 0, &mut caller).unwrap();
-    let layout = before - cache.remaining_shared();
+    let layout = before - cache.remaining();
     assert!(layout > 0);
     let compile_peak = largest.load(Ordering::Relaxed);
-    assert!(compile_peak > MAX_BYTES - cache.remaining_shared());
-    let recipe = MAX_BYTES - 7 - pool.remaining_shared();
+    assert!(compile_peak > MAX_BYTES - cache.remaining());
+    let recipe = MAX_BYTES - 7 - pool.remaining();
     assert!(recipe > 0);
     drop(declaration);
-    assert_eq!(pool.remaining_shared(), MAX_BYTES - 7);
+    assert_eq!(pool.remaining(), MAX_BYTES - 7);
 
     let tight = Arc::new(Budget::new(compile_peak - 1).unwrap());
     let mut tight_owner = tight.charge(0).unwrap();
     let cold = base.select_charged("member", id, &mut tight_owner).unwrap();
-    let before = tight.remaining_shared();
+    let before = tight.remaining();
     assert!(matches!(
         Declaration::new_charged(&cold, 0, &mut caller),
         Err(AlignmentError::Memory(MemoryError::Exhausted))
     ));
-    assert_eq!(tight.remaining_shared(), before);
-    assert_eq!(pool.remaining_shared(), MAX_BYTES - 7);
+    assert_eq!(tight.remaining(), before);
+    assert_eq!(pool.remaining(), MAX_BYTES - 7);
 
     let same = base.select_charged("member", id, &mut cache_charge).unwrap();
-    let before = cache.remaining_shared();
+    let before = cache.remaining();
     // Either public constructor uses this schema's memo budget for its first fill.
     let another = Declaration::new(Arc::new(same.clone()), 0).unwrap();
-    assert_eq!(before - cache.remaining_shared(), layout);
-    let before = cache.remaining_shared();
+    assert_eq!(before - cache.remaining(), layout);
+    let before = cache.remaining();
     let warm = Declaration::new_charged(&same, 0, &mut caller).unwrap();
-    assert_eq!(cache.remaining_shared(), before);
-    assert_eq!(MAX_BYTES - 7 - pool.remaining_shared(), recipe);
+    assert_eq!(cache.remaining(), before);
+    assert_eq!(MAX_BYTES - 7 - pool.remaining(), recipe);
     let witnesses = [Domain::new(&[another]).unwrap(), Domain::new(&[warm]).unwrap()];
     assert!(witnesses[0].same_encoding(&witnesses[1]));
     drop((same, witnesses));
-    assert_eq!(pool.remaining_shared(), MAX_BYTES - 7);
+    assert_eq!(pool.remaining(), MAX_BYTES - 7);
 
     let codec = Program::new(&guarded, 0).unwrap();
     drop(guarded);
-    assert!(cache.remaining_shared() < MAX_BYTES);
+    assert!(cache.remaining() < MAX_BYTES);
     drop(codec);
-    assert_eq!(cache.remaining_shared(), MAX_BYTES);
+    assert_eq!(cache.remaining(), MAX_BYTES);
     assert_eq!(caller.bytes(), 7);
 }
 
@@ -358,7 +358,7 @@ fn portable_type_projection_keeps_cold_mappings_local() {
     assert!(base.mapped(id).is_none());
     let local = Declaration::from_type_charged(&base, "member", id, &mut caller).unwrap();
     assert!(base.mapped(id).is_none());
-    assert!(memory.remaining_shared() < MAX_BYTES);
+    assert!(memory.remaining() < MAX_BYTES);
     let legacy = base.select(&[("member", id)]).unwrap();
     let legacy = Declaration::new(Arc::new(legacy), 0).unwrap();
     assert!(base.mapped(id).is_some());
@@ -366,7 +366,7 @@ fn portable_type_projection_keeps_cold_mappings_local() {
     assert_eq!(domains[0].field(), domains[1].field());
     assert!(domains[0].same_encoding(&domains[1]));
     drop(domains);
-    assert_eq!(memory.remaining_shared(), MAX_BYTES);
+    assert_eq!(memory.remaining(), MAX_BYTES);
 }
 
 #[test]
@@ -391,7 +391,7 @@ fn domain_admits_clone_merge_and_fields_and_releases_workspace() {
     let mut caller = budget.charge(0).unwrap();
     let domain = Domain::new_charged(&declarations, &mut caller).unwrap();
     let peak = first.load(Ordering::Relaxed);
-    let retained = MAX_BYTES - budget.remaining_shared();
+    let retained = MAX_BYTES - budget.remaining();
     assert!(released.load(Ordering::Relaxed));
     assert!(retained > 0);
 
@@ -401,7 +401,7 @@ fn domain_admits_clone_merge_and_fields_and_releases_workspace() {
         Domain::new_charged(&declarations, &mut refusal),
         Err(AlignmentError::Memory(MemoryError::Exhausted))
     ));
-    assert_eq!(small.remaining_shared(), peak - 1);
+    assert_eq!(small.remaining(), peak - 1);
 
     let ordinary = Domain::new(&declarations).unwrap();
     assert!(domain.same_encoding(&ordinary));
@@ -415,9 +415,9 @@ fn domain_admits_clone_merge_and_fields_and_releases_workspace() {
     let (field, field_owner) = domain.field_with_owner();
     drop(domain);
     assert_eq!(field, *ordinary.field());
-    assert_eq!(budget.remaining_shared(), MAX_BYTES - field_owner.allocation.bytes());
+    assert_eq!(budget.remaining(), MAX_BYTES - field_owner.allocation.bytes());
     drop((field, field_owner));
-    assert_eq!(budget.remaining_shared(), MAX_BYTES);
+    assert_eq!(budget.remaining(), MAX_BYTES);
     assert_eq!(caller.bytes(), 0);
 }
 

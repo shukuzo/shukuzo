@@ -1271,7 +1271,7 @@ impl Statement {
         if inputs.is_empty() {
             return Ok(());
         }
-        before_history(state, self);
+        crate::probe::reach(crate::probe::Site::BeforeHistory { state, statement: self });
         let budget = history::query(&self.pool)?;
         let capture = self
             .view
@@ -1364,14 +1364,6 @@ fn collect_lookups(call: &Call, blocks: &RangeInclusive<u32>, lookups: &mut Vec<
 fn uses_block_times(call: &Call) -> bool {
     matches!(call, Call::Fixed(Fixed::Blocks))
         || matches!(call, Call::Blocks { blocks: _, columns } if columns.uses("timestamp"))
-}
-
-/// Exposes the boundary between the code and history capture to the backfill witness.
-fn before_history(state: &SessionState, statement: &Statement) {
-    cfg_select! {
-        test => tests::before_history(state, statement),
-        _ => { let _ = (state, statement); }
-    }
 }
 
 fn requested_relations(

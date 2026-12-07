@@ -296,11 +296,6 @@ fn value_bytes<'value, D: HashDBRef<BlakeTwo256, Vec<u8>>>(
 pub(crate) mod tests {
     use super::*;
 
-    thread_local! {
-        #[expect(clippy::disallowed_types, reason = "a test counter that one thread reads and writes")]
-        pub(crate) static OLD_VALUE_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    }
-
     /// One forest walk derives standalone main entries and live row counts.
     pub(crate) fn inventory(
         nodes: &sp_trie::PrefixedMemoryDB<BlakeTwo256>,

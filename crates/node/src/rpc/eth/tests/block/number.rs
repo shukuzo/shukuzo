@@ -3,7 +3,6 @@ use crate::rpc::eth::tests::read::{
     committing, exports, import_storage, import_storage_at, stored,
 };
 use crate::rpc::eth::tests::{Native, invalid, native, raw_response, response, result};
-use core::sync::atomic::Ordering;
 use ethereum::{BlockV3, PartialHeader, TransactionV3};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
@@ -75,7 +74,7 @@ async fn count_matches_runtime_at_the_head_and_an_older_kept_block() {
         assert_eq!(result(&node.module, METHOD, json!([selector])).await, earlier);
     }
     assert_eq!(result(&node.module, METHOD, json!({"number_or_hash":"latest"})).await, latest);
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -125,7 +124,7 @@ async fn count_uses_complete_digests_below_the_state_window_without_runtime_call
         node.store.record_first_kept_test(head.number).unwrap();
         let _ = node.client.state_at(selected.hash()).unwrap_err();
         assert_eq!(result(&node.module, METHOD, json!([selected.number])).await, count);
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+        assert_eq!(node.memo.executions(), 0);
     }
 }
 
@@ -142,7 +141,7 @@ async fn count_requires_kept_state_for_a_hash_only_digest() {
     let answer = response(&node.module, METHOD, json!([selected.number])).await;
     assert_eq!(answer["error"]["code"], -32603, "{answer}");
     assert!(answer.get("result").is_none());
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -165,7 +164,7 @@ async fn count_rejects_malformed_or_ambiguous_digests_without_runtime_substituti
         let answer = response(&node.module, METHOD, json!([selected.number])).await;
         assert_eq!(answer["error"]["code"], -32603, "{answer}");
         assert!(answer.get("result").is_none());
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+        assert_eq!(node.memo.executions(), 0);
     }
 }
 
@@ -200,7 +199,7 @@ async fn count_preserves_selector_forms_and_reference_height_errors() {
         let answer = raw_response(&node.module, &request).await;
         assert_eq!(answer["error"]["code"], -32602, "{answer}");
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -252,14 +251,14 @@ async fn count_admits_header_and_runtime_reads_with_one_serving_permit() {
         assert_eq!(answer.status(), http::StatusCode::OK);
         let answer: Value = serde_json::from_slice(answer.body()).unwrap();
         assert_eq!(answer["result"], "0x11", "{answer}");
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+        assert_eq!(node.memo.executions(), 0);
         assert_eq!(node.pool.available_permits(), 1);
     }
     let request = json!({"jsonrpc":"2.0","id":1,"method":METHOD,"params":[complete.number]});
     let answer =
         crate::rpc::eth::tests::waiting_http(address, &request, &node.pool, &registry).await;
     assert_eq!(answer["result"], "0x11", "{answer}");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
     assert_eq!(node.pool.available_permits(), 1);
     drop((server, methods));
 }

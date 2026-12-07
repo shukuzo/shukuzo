@@ -1,47 +1,34 @@
-//! Test-only observations of the point path, separate from its returned values and caches.
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Counts {
-    pub held_probes: usize,
-    pub held_answers: usize,
-    pub held_seeks: usize,
-    pub held_steps: usize,
-    /// Direct segment positions used, also included in `changes_answers`.
-    pub positioned: usize,
-    pub changes_answers: usize,
-    pub snapshot_answers: usize,
-    pub flat_probes: usize,
-    pub flat_answers: usize,
-    pub absent_answers: usize,
-    pub range_probes: usize,
-    /// Changes-file candidates examined, excluding the directly selected snapshot.
-    pub file_candidates: usize,
-    pub fence_exclusions: usize,
-    pub selections: usize,
-    pub reader_opens: usize,
-    pub requested_bytes: u64,
-    pub unit_decodes: u64,
-    pub cache_hits: u64,
-    pub dictionary_prepares: usize,
-}
-
-/// Adds one event to the counts of the measurement running on this thread, if any.
-pub(crate) fn record(update: impl FnOnce(&mut Counts)) {
-    cfg_select! {
-        test => tests::record(update),
-        _ => { let _ = update; }
-    }
-}
+//! Observations of the point path, separate from its returned values and caches, which the
+//! tests read from the probe table.
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::Counts;
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) struct Counts {
+        pub held_probes: usize,
+        pub held_answers: usize,
+        pub held_seeks: usize,
+        pub held_steps: usize,
+        /// Direct segment positions used, also included in `changes_answers`.
+        pub positioned: usize,
+        pub changes_answers: usize,
+        pub snapshot_answers: usize,
+        pub flat_probes: usize,
+        pub flat_answers: usize,
+        pub absent_answers: usize,
+        pub range_probes: usize,
+        /// Changes-file candidates examined, excluding the directly selected snapshot.
+        pub file_candidates: usize,
+        pub fence_exclusions: usize,
+        pub selections: usize,
+        pub reader_opens: usize,
+        pub requested_bytes: u64,
+        pub unit_decodes: u64,
+        pub cache_hits: u64,
+        pub dictionary_prepares: usize,
+    }
+
     use crate::{BlockTrie, Store};
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the read counts are a Copy set read by the thread that measures"
-    )]
-    use core::cell::Cell;
     use sc_client_api::backend::{Backend as _, TrieCacheContext};
     use shukuzo_core::block::Header;
     use shukuzo_test_support::spec;
@@ -51,37 +38,40 @@ pub(crate) mod tests {
     use sp_storage::{StateVersion, well_known_keys::CODE};
     use std::sync::Arc;
 
-    thread_local! {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "the read counts are a Copy set read by the thread that measures"
-        )]
-        static COUNTS: Cell<Option<Counts>> = const { Cell::new(None) };
-    }
-
-    pub(crate) fn record(update: impl FnOnce(&mut Counts)) {
-        if let Some(mut counts) = COUNTS.get() {
-            update(&mut counts);
-            COUNTS.set(Some(counts));
-        }
-    }
-
-    #[clippy::has_significant_drop]
-    struct Active;
-
-    impl Drop for Active {
-        fn drop(&mut self) {
-            COUNTS.set(None);
-        }
-    }
-
+    /// Runs `read` and returns what its point path did on this thread.
     pub(crate) fn measure<T>(read: impl FnOnce() -> T) -> (T, Counts) {
-        assert!(COUNTS.get().is_none());
-        COUNTS.set(Some(Counts::default()));
-        let active = Active;
+        use crate::import::history::point::Answering;
+        use crate::probe::{Seen, Site};
+        let watch =
+            crate::probe::tests::Watch::new(|counts: &mut Counts, site, amount| match site {
+                Site::HeldProbe => counts.held_probes += amount,
+                Site::HeldAnswer => counts.held_answers += amount,
+                Site::HeldSeek => counts.held_seeks += amount,
+                Site::HeldStep => counts.held_steps += amount,
+                Site::FlatProbe => counts.flat_probes += amount,
+                Site::FlatAnswer => counts.flat_answers += amount,
+                Site::AbsentAnswer => counts.absent_answers += amount,
+                Site::RangeProbe => counts.range_probes += amount,
+                Site::FileCandidate => counts.file_candidates += amount,
+                Site::PositionedCandidate => {
+                    counts.file_candidates += amount;
+                    counts.positioned += amount;
+                }
+                Site::FenceExclusion => counts.fence_exclusions += amount,
+                Site::Selection => counts.selections += amount,
+                Site::ReaderOpen => counts.reader_opens += amount,
+                Site::Answered(Answering::Snapshot) => counts.snapshot_answers += amount,
+                Site::Answered(Answering::Changes) => counts.changes_answers += amount,
+                Site::FileRead(Seen(reads)) => {
+                    counts.requested_bytes += reads.requested_bytes;
+                    counts.unit_decodes += reads.unit_decodes;
+                    counts.cache_hits += reads.cache_hits;
+                }
+                Site::DictionaryPrepared => counts.dictionary_prepares += amount,
+                _ => {}
+            });
         let result = read();
-        let counts = COUNTS.get().expect("the active measurement installed its counts");
-        drop(active);
+        let counts = watch.get();
         (result, counts)
     }
 

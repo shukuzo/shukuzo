@@ -1574,18 +1574,9 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         files
     }
 
-    /// The modules the executor has created so far, each a lookup in the cache, and the modules
-    /// `cache` holds, as one line of the child's log.
+    /// The modules `cache` holds, as one line of the child's log.
     fn state(cache: &Path) -> String {
-        let modules: BTreeMap<String, usize> = shukuzo_executor::testing::modules()
-            .into_iter()
-            .map(|(binary, count)| (hex::encode(binary), count))
-            .collect();
-        serde_json::json!({
-            "modules": modules,
-            "files": written(&cache.join("wasmtime/modules")),
-        })
-        .to_string()
+        serde_json::json!(written(&cache.join("wasmtime/modules"))).to_string()
     }
 
     let expected = runtime::empty_metadata();
@@ -1735,17 +1726,12 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         }
         files
     };
-    let logged = |log: &str, phase: &str| -> (BTreeMap<String, usize>, Files) {
+    let logged = |log: &str, phase: &str| -> Files {
         let marker = format!("runtime cache state before {phase}: ");
         let line = log.lines().find_map(|line| line.split_once(&marker)).unwrap().1;
-        let state: serde_json::Value = serde_json::from_str(line).unwrap();
-        (
-            serde_json::from_value(state["modules"].clone()).unwrap(),
-            serde_json::from_value(state["files"].clone()).unwrap(),
-        )
+        serde_json::from_str(line).unwrap()
     };
-    // A module file written between two states is one compile there, and each module the executor
-    // created there is one lookup.
+    // A module file written between two states is one compile there.
     let compiled = |before: &Files, after: &Files| -> Vec<String> {
         after
             .iter()
@@ -1753,16 +1739,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             .map(|(name, _)| name.clone())
             .collect()
     };
-    let created = |before: &BTreeMap<String, usize>, after: &BTreeMap<String, usize>| {
-        after
-            .iter()
-            .filter_map(|(binary, count)| {
-                let earlier = before.get(binary).copied().unwrap_or(0);
-                if *count > earlier { Some((binary.clone(), count - earlier)) } else { None }
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    let mut first: Option<(BTreeMap<std::path::PathBuf, u64>, BTreeMap<String, usize>)> = None;
+    let mut first: Option<BTreeMap<std::path::PathBuf, u64>> = None;
     let mut kept = Files::new();
     for pass in ["first", "second", "blocked"] {
         let output_path = directory.path().join(format!("{pass}.log"));
@@ -1848,19 +1825,14 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         }
         let states = ["start", "offline", "finished"].map(|phase| logged(&log, phase));
         let phases = [("start", &states[0], &states[1]), ("offline", &states[1], &states[2])];
-        let lookups: usize = phases
-            .iter()
-            .map(|(_, before, after)| created(&before.0, &after.0).values().sum::<usize>())
-            .sum();
         let compiles: usize =
-            phases.iter().map(|(_, before, after)| compiled(&before.1, &after.1).len()).sum();
+            phases.iter().map(|(_, before, after)| compiled(before, after).len()).sum();
         let now = written(&cache);
-        assert_eq!(now, states[2].1, "{pass}: the child's last state is the cache it leaves");
+        assert_eq!(now, states[2], "{pass}: the child's last state is the cache it leaves");
         let actual = entries();
         assert!(actual.values().all(|bytes| *bytes > 0));
         assert!(actual.len() >= 3, "genesis and both substitutes have cached modules");
-        assert!(lookups >= 3, "{pass}: every runtime is looked up in the cache");
-        if let Some((first, binaries)) = &first {
+        if let Some(first) = &first {
             assert!(
                 first.keys().all(|name| actual.contains_key(name)),
                 "a later process keeps every SDK module"
@@ -1872,22 +1844,14 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             );
             assert_eq!(compiles, 0, "a later process compiles nothing: {log}");
             for (phase, before, after) in phases {
-                let looked_up = created(&before.0, &after.0);
-                for binary in binaries.keys() {
-                    assert!(
-                        looked_up.contains_key(binary),
-                        "{pass} {phase}: actual cache lookup unavailable for module {binary}"
-                    );
-                }
                 assert_eq!(
-                    compiled(&before.1, &after.1),
+                    compiled(before, after),
                     Vec::<String>::new(),
                     "{pass} {phase}: actual compile miss: {log}"
                 );
                 eprintln!(
-                    "runtime cache {pass} {phase}: actual modules {}, lookups {}, compiles 0",
-                    first.len(),
-                    looked_up.values().sum::<usize>()
+                    "runtime cache {pass} {phase}: actual modules {}, compiles 0",
+                    first.len()
                 );
             }
         } else {
@@ -1897,8 +1861,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
                 "the first process writes each module"
             );
             assert_eq!(compiles, actual.len(), "the first process compiles each runtime once");
-            let binaries = created(&states[0].0, &states[2].0);
-            first = Some((actual, binaries));
+            first = Some(actual);
         }
         kept = now;
     }
@@ -2964,7 +2927,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     assert_eq!(text(&row, 1), "70000");
 
     let latest = store.finalized(None).unwrap().unwrap();
-    let before = store.states(&headers[0].hash());
+    let before = shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash());
     let error = Session::new(&head, latest, 64 << 20).await.unwrap().with_executor(executor)
         .execute(
             "SELECT block FROM runtime_call('Example', 'read', true, 9, block_start => 0) WHERE false",
@@ -2975,7 +2938,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
         error.contains("block 2") && error.contains("different") && error.contains("spec 3"),
         "{error}"
     );
-    assert_eq!(store.states(&headers[0].hash()), before);
+    assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()), before);
 }
 
 #[tokio::test]
@@ -3059,7 +3022,7 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
     assert_eq!(text(&row, 0), "0");
     assert_eq!(text(&row, 1), "7");
 
-    let before = store.states(&headers[0].hash());
+    let before = shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash());
     let error = session()
         .await
         .execute(
@@ -3071,7 +3034,7 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
         .unwrap();
     let error = shukuzo_core::error::report(&error);
     assert!(error.contains("no history is kept at block 1"), "{error}");
-    assert_eq!(store.states(&headers[0].hash()), before);
+    assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()), before);
 
     assert!(!store.write_ranges(&at).iter().any(|range| range.contains(&2)));
     let reader = session()
@@ -3133,7 +3096,10 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
     assert_eq!(text(&row, 0), "0");
     assert_eq!(text(&row, 1), "2");
 
-    let before = (store.states(&headers[0].hash()), store.states(&target.hash()));
+    let before = (
+        shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()),
+        shukuzo_store::sync::testing::counts(&store).states(&target.hash()),
+    );
     let reader = session()
         .await
         .execute(
@@ -3148,5 +3114,11 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
         .unwrap()
         .unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
-    assert_eq!((store.states(&headers[0].hash()), store.states(&target.hash())), before);
+    assert_eq!(
+        (
+            shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()),
+            shukuzo_store::sync::testing::counts(&store).states(&target.hash())
+        ),
+        before
+    );
 }

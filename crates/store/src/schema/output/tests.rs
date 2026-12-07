@@ -137,9 +137,9 @@ fn a_budget_of_exactly_the_admitted_size_charges_every_layout() {
         let admitted = batch.get_array_memory_size();
         let budget = Arc::new(Budget::new(admitted).unwrap());
         let charged = owned(batch, budget.charge(0).unwrap()).unwrap();
-        assert!(budget.remaining_shared() < budget.limit());
+        assert!(budget.remaining() < budget.limit());
         drop(charged);
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 }
 
@@ -154,21 +154,21 @@ fn a_buffer_kept_after_its_batch_stays_charged_until_it_drops() {
     drop(integers);
     let budget = Arc::new(Budget::new(64 << 10).unwrap());
     let batch = owned(batch, budget.charge(0).unwrap()).unwrap();
-    let held = budget.limit() - budget.remaining_shared();
+    let held = budget.limit() - budget.remaining();
     assert!(held < batch.get_array_memory_size());
 
     let column = Arc::clone(batch.column(0));
     let escaped = column.to_data().buffers()[1].clone();
     let sliced = batch.column(1).slice(3, 2);
     drop((batch, column));
-    let kept = budget.limit() - budget.remaining_shared();
+    let kept = budget.limit() - budget.remaining();
     assert!(kept >= capacity + size_of::<[u32; 8]>());
     assert!(kept < held);
 
     drop(sliced);
-    assert_eq!(budget.limit() - budget.remaining_shared(), escaped.capacity());
+    assert_eq!(budget.limit() - budget.remaining(), escaped.capacity());
     drop(escaped);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 #[test]
@@ -177,5 +177,5 @@ fn a_refused_admission_charges_nothing() {
     let budget = Arc::new(Budget::new(batch.get_array_memory_size() - 1).unwrap());
     let error = owned(batch, budget.charge(0).unwrap()).unwrap_err();
     assert!(matches!(error, StoreError::InsufficientMemory), "{error:?}");
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }

@@ -13,51 +13,6 @@ use sp_storage::{ChildInfo, StateVersion};
 use sp_trie::{LayoutV0, LayoutV1};
 use trie_db::{Trie as _, node, triedbmut::Value};
 
-#[cfg(any(test, feature = "testing"))]
-mod hooks;
-
-#[cfg(any(test, feature = "testing"))]
-pub(crate) use hooks::OBSERVER;
-
-/// Whether a measured call begins or ends.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Edge {
-    Entering,
-    Leaving,
-}
-
-/// Reports a real call, including the SDK's by-value transaction clone, to the hook of this
-/// thread when it begins and when it ends; nothing without the test edges.
-fn observed(event: &'static str, edge: Edge) {
-    cfg_select! {
-        any(test, feature = "testing") => {
-            if let Some(observer) = OBSERVER.get() {
-                observer(event, edge == Edge::Entering);
-            }
-        }
-        _ => {
-            let _ = event;
-            let _ = edge;
-        }
-    }
-}
-
-#[clippy::has_significant_drop]
-pub(crate) struct Measure {
-    event: &'static str,
-}
-impl Measure {
-    pub(crate) fn new(event: &'static str) -> Self {
-        observed(event, Edge::Entering);
-        Self { event }
-    }
-}
-impl Drop for Measure {
-    fn drop(&mut self) {
-        observed(self.event, Edge::Leaving);
-    }
-}
-
 /// The parent and state version an update is computed over. An update continues another of the
 /// same key; [`TrieUpdate::requested`] tells the rows it was computed for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -261,10 +216,10 @@ impl TrieUpdate {
         version: StateVersion,
         read: &F,
     ) -> Result<Self, StoreError> {
-        let _measure_guard = Measure::new("update");
+        crate::probe::count(crate::probe::Site::TrieUpdated, 1);
         let previous = match previous {
             Some(previous) if previous.continued_by(parent, &main, &children, read)? => {
-                let _continued_guard = Measure::new("continued update");
+                crate::probe::count(crate::probe::Site::ContinuedUpdate, 1);
                 previous
             }
             Some(_) | None => Self::unchanged(parent),
@@ -775,7 +730,7 @@ fn lost<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send +
     root: &H256,
     transaction: &mut BackendTransaction<BlakeTwo256>,
 ) -> Result<Lost, StoreError> {
-    let _measure_guard = Measure::new("lost child");
+    crate::probe::count(crate::probe::Site::LostChild, 1);
     let mut nodes = Delta::prefixed(|hash: &H256, prefix: Prefix<'_>| read(hash, prefix));
     let space = child.keyspace();
     let mut retired = sp_trie::KeySpacedDBMut::new(transaction, space);

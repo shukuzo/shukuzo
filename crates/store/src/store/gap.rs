@@ -804,7 +804,7 @@ impl Store {
         let tables =
             crate::finality::HeaderTables { blocks: &blocks, published: &published.published };
         for number in events {
-            event_read();
+            crate::probe::count(crate::probe::Site::FinalityPointRead, 1);
             let row = self.event_header(tables, number, last)?;
             let Some(crate::finality::Row { header, proof: stored, encoded: _ }) = row else {
                 return Err(StoreError::MissingHeader { block: number });
@@ -1237,14 +1237,6 @@ fn body_row(
 /// The pinned files of a run of blocks, each with the block it starts at.
 type Pins = Vec<(u32, crate::pin::Pin<'static>)>;
 
-/// Counts one event read by the span walk, for the finality tests that count reads.
-fn event_read() {
-    cfg_select! {
-        test => crate::finality::tests::READS.with(|reads| reads.set(reads.get() + 1)),
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
@@ -1448,7 +1440,7 @@ mod tests {
                             closing: Arc::new(
                                 rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
                             ),
-                            sync: crate::sync::testing::observed,
+                            effects: crate::sync::testing::observed,
                         },
                         budgets: crate::Budgets { cache_bytes: 1 << 20 },
                     },
@@ -1518,12 +1510,12 @@ mod tests {
                 .unwrap(),
             1
         );
-        crate::finality::tests::READS.with(|reads| reads.set(0));
+        crate::probe::tests::clear(crate::probe::Site::FinalityPointRead);
         assert_eq!(
             store.settle_justifications(1, &[]).unwrap(),
             super::Settlement::JustificationRequired(199)
         );
-        assert_eq!(crate::finality::tests::READS.with(core::cell::Cell::get), 3);
+        assert_eq!(crate::probe::tests::counted(crate::probe::Site::FinalityPointRead), 3);
         let received = [199, 700].map(|number| {
             (
                 headers[number].hash(),
@@ -1533,12 +1525,12 @@ mod tests {
                 ))),
             )
         });
-        crate::finality::tests::READS.with(|reads| reads.set(0));
+        crate::probe::tests::clear(crate::probe::Site::FinalityPointRead);
         assert_eq!(
             store.settle_justifications(1, &received).unwrap(),
             super::Settlement::Settled(1)
         );
-        assert_eq!(crate::finality::tests::READS.with(core::cell::Cell::get), 5);
+        assert_eq!(crate::probe::tests::counted(crate::probe::Site::FinalityPointRead), 5);
         assert_eq!(store.set_changes().unwrap(), [(0, 199)]);
         store.refresh_validated().unwrap();
         assert_eq!(
@@ -1549,7 +1541,7 @@ mod tests {
 
         drop(store);
         let (store, _) = open();
-        crate::finality::tests::READS.with(|reads| reads.set(0));
+        crate::probe::tests::clear(crate::probe::Site::FinalityPointRead);
         let encoded_bytes = store.chain().genesis().encoded_size();
         let (validated, allocations) = crate::tests::allocations_of(encoded_bytes, || {
             crate::testing::finality_validated(&store).unwrap()
@@ -1561,7 +1553,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(allocations, 0, "the fold uses the known genesis header");
-        assert_eq!(crate::finality::tests::READS.with(core::cell::Cell::get), 4);
+        assert_eq!(crate::probe::tests::counted(crate::probe::Site::FinalityPointRead), 4);
         store.sets.store(None);
         let invalid = [(
             headers[199].hash(),
@@ -1608,10 +1600,10 @@ mod tests {
                 &finalized,
             )
             .unwrap();
-        crate::finality::tests::READS.set(0);
+        crate::probe::tests::clear(crate::probe::Site::FinalityPointRead);
         assert_eq!(crate::testing::finality_validated(&store).unwrap(), Some(1001));
         assert_eq!(
-            crate::finality::tests::READS.get(),
+            crate::probe::tests::counted(crate::probe::Site::FinalityPointRead),
             0,
             "an unchanged signal set reads no ancestry headers"
         );

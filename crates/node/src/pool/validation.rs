@@ -171,6 +171,8 @@ pub(crate) struct Validation {
         reason = "the blocking job sets the retained workspace once on an operational failure"
     )]
     retained_workspace: OnceLock<Charge>,
+    /// The table of the queue that made it, which the tests count and hold at a named point.
+    counts: crate::Counted,
 }
 
 #[derive(Clone)]
@@ -180,6 +182,26 @@ pub(crate) struct Completed(Arc<Validation>);
 pub(crate) struct Validated(Completed);
 
 impl Validation {
+    /// Adds `amount` to the count of `site` in its queue's table, and runs the hook a test set.
+    fn count(&self, site: crate::probe::Site, amount: usize) {
+        cfg_select! {
+            test => self.counts.count(site, amount),
+            _ => {
+                let _ = (&self.counts, site, amount);
+            }
+        }
+    }
+
+    /// Runs the hook a test set for `site` in its queue's table.
+    fn reach(&self, site: crate::probe::Site) {
+        cfg_select! {
+            test => self.counts.reach(site),
+            _ => {
+                let _ = (&self.counts, site);
+            }
+        }
+    }
+
     pub(crate) async fn wait(this: Arc<Self>) -> Result<Completed, PoolError> {
         let mut completed = this.completed.clone();
         loop {
@@ -273,30 +295,6 @@ impl Cache {
     }
 }
 
-#[derive(Default)]
-struct Probe {
-    calls: Arc<Mutex<usize>>,
-    before: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-struct CapturedProbe {
-    calls: Arc<Mutex<usize>>,
-    before: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl Probe {
-    fn capture(&self) -> CapturedProbe {
-        CapturedProbe { calls: Arc::clone(&self.calls), before: self.before.lock().take() }
-    }
-}
-
-const fn probe_count() -> usize {
-    cfg_select! {
-        test => 1,
-        _ => 0,
-    }
-}
-
 /// Owns at most two runtime calls and four admitted jobs. A wait may last until the runtime
 /// returns: the executor bounds memory and concurrency, not instructions or elapsed time.
 #[clippy::has_significant_drop]
@@ -308,12 +306,23 @@ pub(crate) struct Queue {
     work: Arc<Semaphore>,
     metadata: Arc<Budget>,
     workspace: Arc<Budget>,
-    probes: [Probe; probe_count()],
+    /// The validations' calls, which the tests count and hold at a named point.
+    counts: crate::Counted,
 }
 
 impl Queue {
     pub(crate) fn budget(&self) -> &Arc<Budget> {
         &self.metadata
+    }
+
+    /// The table a validation of this queue counts into: the queue's own, under test.
+    fn shared_counts(&self) -> crate::Counted {
+        cfg_select! {
+            test => self.counts.clone(),
+            _ => {
+                let _ = (&self.counts,);
+            }
+        }
     }
     pub(crate) fn new(
         spawn: Arc<dyn SpawnNamed>,
@@ -339,7 +348,7 @@ impl Queue {
             work: Arc::new(Semaphore::new(WORKERS)),
             metadata,
             workspace: Arc::new(Budget::new(workspace).map_err(shukuzo_store::StoreError::from)?),
-            probes: core::array::from_fn(|_| Probe::default()),
+            counts: crate::Counted::default(),
         })
     }
 
@@ -387,6 +396,7 @@ impl Queue {
                 completed: receiver,
                 charge: Arc::new(Mutex::new(charge)),
                 retained_workspace: OnceLock::new(),
+                counts: self.shared_counts(),
             });
             let _ = cache.values.insert(key, Arc::downgrade(&validation));
             (validation, sender, job)
@@ -396,14 +406,13 @@ impl Queue {
         let work = Arc::clone(&self.work);
         let workspace = Arc::clone(&self.workspace);
         let store = Arc::downgrade(&validation.at.store);
-        let mut probes = self.probes.each_ref().map(Probe::capture);
         self.spawn.spawn(
             "transaction-validation",
             Some("transaction-pool"),
             crate::service::supervised(store, "transaction-validation", async move {
                 let Ok(work) = work.acquire_owned().await else { return Ok(()) };
                 crate::blocking::run(move || {
-                    let result = complete(&running, &workspace, &mut probes)
+                    let result = complete(&running, &workspace)
                         .map_err(|error| ApiError::Application(Box::new(error)));
                     drop((job, work));
                     // reason: waiters can start another validation as soon as they see this result.
@@ -425,20 +434,12 @@ impl Drop for Queue {
     }
 }
 
-fn complete(
-    running: &Validation,
-    workspace: &Arc<Budget>,
-    probes: &mut [CapturedProbe; probe_count()],
-) -> Result<Validity, PoolError> {
+fn complete(running: &Validation, workspace: &Arc<Budget>) -> Result<Validity, PoolError> {
     let output =
         workspace.charge(OUTPUT_BYTES + running.transaction.encoded_size() + ARGUMENT_BYTES);
-    for probe in &mut *probes {
-        if let Some(before) = probe.before.take() {
-            before();
-        }
-    }
+    running.reach(crate::probe::Site::Validating);
     let (result, retained) = match output {
-        Ok(output) => match validate(running, probes) {
+        Ok(output) => match validate(running) {
             Ok(result) => (Ok(result.map(|validity| Arc::new(running.valid(validity)))), None),
             Err(error) => (Err(error), Some(output)),
         },
@@ -451,10 +452,7 @@ fn complete(
     result
 }
 
-fn validate(
-    validation: &Validation,
-    probes: &[CapturedProbe; probe_count()],
-) -> Result<TransactionValidity, PoolError> {
+fn validate(validation: &Validation) -> Result<TransactionValidity, PoolError> {
     let at = &validation.at;
     let api = at.client.runtime_api();
     let Some(version) = api
@@ -480,9 +478,7 @@ fn validate(
         2 => (validation.key.source, validation.transaction.data.as_ref()).encode(),
         _ => (validation.key.source, validation.transaction.data.as_ref(), at.block.hash).encode(),
     };
-    for probe in probes {
-        *probe.calls.lock() += 1;
-    }
+    validation.count(crate::probe::Site::ValidationCall, 1);
     let encoded = <<Client as ProvideRuntimeApi<Block>>::Api as TaggedTransactionQueue<Block>>::__runtime_api_internal_call_api_at(
         &*api,
         at.block.hash,

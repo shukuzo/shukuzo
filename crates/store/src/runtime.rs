@@ -632,27 +632,8 @@ fn recorded(store: &Store, identity: &[u8; DIGEST_BYTES]) -> Result<Option<Metad
     Ok(Some(metadata))
 }
 
-/// Counts one read transaction, for the tests that measure how many a lookup begins.
-fn read_began() {
-    cfg_select! {
-        test => crate::store::tests::READ_TRANSACTIONS.set(crate::store::tests::READ_TRANSACTIONS.get() + 1),
-        _ => {}
-    }
-}
-
-/// Counts one table open, for the tests that measure how many a lookup makes.
-fn table_opened() {
-    cfg_select! {
-        test => crate::store::tests::TABLE_OPENS.set(crate::store::tests::TABLE_OPENS.get() + 1),
-        _ => {}
-    }
-}
-
 fn stored(store: &Store, hash: &[u8; DIGEST_BYTES]) -> Result<Option<Arc<Prepared>>, StoreError> {
-    for lookups in &store.core().runtime_lookups {
-        // reason: a statistic that no other memory depends on.
-        let _ = lookups.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
+    store.core().report(&crate::sync::Event::RuntimeLookup);
     {
         let mut preparations = store.runtimes().preparations.lock();
         trim(&mut preparations, idle_preparation);
@@ -660,9 +641,9 @@ fn stored(store: &Store, hash: &[u8; DIGEST_BYTES]) -> Result<Option<Arc<Prepare
             return Ok(Some(Arc::clone(facts)));
         }
     }
-    read_began();
+    crate::probe::count(crate::probe::Site::ReadBegun, 1);
     let read = store.core().db.begin_read()?;
-    table_opened();
+    crate::probe::count(crate::probe::Site::TableOpened, 1);
     let table = match read.open_table(PREPARED) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),

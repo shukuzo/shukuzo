@@ -342,11 +342,11 @@ mod tests {
         assert_eq!(input.owner().unwrap().bytes(), allowance);
         let work = input.workspace(super::websocket_workspace(READ_BYTES));
         input.seal(0);
-        assert_eq!(root.remaining_shared(), allowance - READ_BYTES - work.bytes());
+        assert_eq!(root.remaining(), allowance - READ_BYTES - work.bytes());
         drop(input);
         drop(work);
         drop(control);
-        assert_eq!(root.remaining_shared(), allowance + 139);
+        assert_eq!(root.remaining(), allowance + 139);
     }
 
     #[tokio::test]
@@ -369,7 +369,7 @@ mod tests {
                 input.receive(&stream, 32, &root, 1024, &paused, |cx| poll_peek(&stream, cx));
             let mut receiving = core::pin::pin!(receiving);
             assert!(futures::poll!(receiving.as_mut()).is_pending());
-            assert_eq!(root.remaining_shared(), 1024);
+            assert_eq!(root.remaining(), 1024);
             assert_eq!(root.waiting(), 0);
         }
         assert_eq!(input.bytes().capacity(), 0);
@@ -392,9 +392,9 @@ mod tests {
         }
         let used = shukuzo_test_utils::allocations::thread().unwrap().since(before);
         assert_eq!(used.allocations, 0);
-        assert_eq!(root.remaining_shared(), 0);
+        assert_eq!(root.remaining(), 0);
         drop(input);
-        assert_eq!(root.remaining_shared(), 1024);
+        assert_eq!(root.remaining(), 1024);
     }
 
     #[test]
@@ -423,11 +423,11 @@ mod tests {
         assert_eq!(calls.allocations, 13);
         assert_eq!(measured.bytes(), 2 * maximum);
         assert!(measured.bytes() <= allowance);
-        assert_eq!(root.remaining_shared(), 0);
+        assert_eq!(root.remaining(), 0);
         drop(parameters);
         drop(input);
         assert_eq!(measured.live(), 0);
-        assert_eq!(root.remaining_shared(), allowance);
+        assert_eq!(root.remaining(), allowance);
         eprintln!(
             "completion credit: peak {} bytes, allowance {allowance}, receive/SDK allocations {}",
             measured.bytes(),

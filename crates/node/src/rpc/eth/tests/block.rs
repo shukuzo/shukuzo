@@ -1,6 +1,5 @@
 use crate::rpc::eth::tests::read::{committing, exports, import_storage, plain, stored};
 use crate::rpc::eth::tests::{Native, native, response, result};
-use core::sync::atomic::Ordering;
 use ethereum::legacy::TransactionSignature;
 use ethereum::{BlockV3, LegacyTransaction, PartialHeader, TransactionAction};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
@@ -128,11 +127,11 @@ async fn coinbase_reads_the_stored_block_without_executing_the_runtime() {
     let node = native(false);
     let head = import_storage(&node, code(1, Some(block(1).encode())));
     let author = plain(&node, "EthereumRuntimeRPCApi_author", &[], head.hash());
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
     let answer = result(&node.module, "eth_coinbase", json!([])).await;
     assert_eq!(answer, beneficiary(&node, head.hash()));
     assert_ne!(answer, json!(format!("0x{}", hex::encode(&author))));
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -173,7 +172,7 @@ async fn coinbase_answers_uncached_with_one_serving_permit() {
     assert_eq!(answer.status(), http::StatusCode::OK);
     let answer: Value = serde_json::from_slice(answer.body()).unwrap();
     assert_eq!(answer["result"], expected, "{answer}");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
     assert_eq!(node.pool.available_permits(), 1);
     drop((server, methods));
 }
@@ -221,5 +220,5 @@ async fn raw_transaction_uses_the_original_digested_envelope_without_execution_o
         let envelope = ethereum::EnvelopedEncodable::encode(tx);
         assert_eq!(raw, json!(sp_core::Bytes(envelope.to_vec())));
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }

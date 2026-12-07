@@ -632,15 +632,6 @@ fn shared_rows(random: &mut Random, size: usize) -> sp_state_machine::StorageCol
         .collect()
 }
 
-mod enumerated_count;
-use enumerated_count::ENUMERATED;
-
-fn enumerated(event: &'static str, start: bool) {
-    if start && event == "lost child" {
-        ENUMERATED.set(ENUMERATED.get() + 1);
-    }
-}
-
 /// Chains of generated blocks over a main trie and children whose root rows share prefixes: after
 /// each block, the parent's pairs with the rows the update reports applied equal the pairs of the
 /// SDK's trie after the SDK's update of the same delta, main and every child's, and the roots
@@ -658,7 +649,6 @@ fn update_rows_follow_the_sdk_trie() {
     let names = [b"a".to_vec(), b"a0".to_vec(), b"ap".to_vec()];
     let infos: Vec<_> = names.iter().map(|name| ChildInfo::new_default(name)).collect();
     let (mut taken, mut refusals, mut vanished) = (0, 0, 0);
-    super::OBSERVER.set(Some(enumerated));
     for version in [StateVersion::V0, StateVersion::V1] {
         for _ in 0..150 {
             let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
@@ -711,7 +701,7 @@ fn update_rows_follow_the_sdk_trie() {
                     refusals += 1;
                     continue;
                 };
-                ENUMERATED.set(0);
+                crate::probe::tests::clear(crate::probe::Site::LostChild);
                 let direct = TrieUpdate::compute(
                     &parent,
                     None,
@@ -721,7 +711,11 @@ fn update_rows_follow_the_sdk_trie() {
                     &read,
                 )
                 .unwrap();
-                assert_eq!(ENUMERATED.get(), 0, "a root walks no lost child");
+                assert_eq!(
+                    crate::probe::tests::counted(crate::probe::Site::LostChild),
+                    0,
+                    "a root walks no lost child"
+                );
                 let part = |rows: &sp_state_machine::StorageCollection, random: &mut Random| {
                     rows.iter().filter(|_| random.below(2) == 0).cloned().collect::<Vec<_>>()
                 };
@@ -750,9 +744,13 @@ fn update_rows_follow_the_sdk_trie() {
                 )
                 .unwrap();
                 compare(&continued, direct, version, &read).unwrap();
-                ENUMERATED.set(0);
+                crate::probe::tests::clear(crate::probe::Site::LostChild);
                 let update = continued.canonicalized(version, &read).unwrap();
-                assert_eq!(ENUMERATED.get(), update.lost.len(), "one walk per lost child");
+                assert_eq!(
+                    crate::probe::tests::counted(crate::probe::Site::LostChild),
+                    update.lost.len(),
+                    "one walk per lost child"
+                );
                 assert_eq!(update.root, root);
                 vanished += update.lost.len();
                 let reloaded = TrieUpdate::compute(
@@ -834,7 +832,6 @@ fn update_rows_follow_the_sdk_trie() {
             }
         }
     }
-    super::OBSERVER.set(None);
     let counts = format!("{taken} taken, {refusals} refused, {vanished} vanished");
     assert!(taken > 0, "no removal took another key's value: {counts}");
     assert!(refusals > 0, "no delta the SDK's trie cannot write: {counts}");

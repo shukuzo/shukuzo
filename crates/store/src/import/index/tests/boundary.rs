@@ -86,7 +86,7 @@ fn a_refused_second_prefix_refunds_the_first_prefix() {
         let mut charge = budget.charge(0).unwrap();
         let result = boundary.seeks(&literal, 0, &mut charge);
         let admissions = state.lock().1;
-        (result, admissions, charge.bytes(), budget.remaining_shared(), budget.limit())
+        (result, admissions, charge.bytes(), budget.remaining(), budget.limit())
     };
     let (prefixes, admits, charged, _, _) = observe(None);
     assert_eq!(prefixes.unwrap(), [Some(vec![12, 0, 7, 0]), Some(vec![20, 1, 7, 0, 0, 0])]);

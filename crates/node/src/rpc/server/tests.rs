@@ -170,15 +170,15 @@ fn input_root_is_one_fixed_allowance_for_every_listener() {
     assert!(Arc::ptr_eq(&owners[0], &owners[1]));
     let first = owners[0].charge(256 << 20).unwrap();
     let second = owners[1].charge(256 << 20).unwrap();
-    assert_eq!(root.remaining_shared(), 0);
+    assert_eq!(root.remaining(), 0);
     assert_eq!(
         owners[0].charge(1).map_err(StoreError::from).unwrap_err().kind(),
         shukuzo_store::ErrorKind::Exhausted
     );
     drop(first);
-    assert_eq!(owners[1].remaining_shared(), 256 << 20);
+    assert_eq!(owners[1].remaining(), 256 << 20);
     drop(second);
-    assert_eq!(root.remaining_shared(), 536_870_912);
+    assert_eq!(root.remaining(), 536_870_912);
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn input_root_admission_allocates_no_waiter_when_capacity_is_available() {
     drop(charge);
     let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
     assert_eq!(allocated.allocations, 0, "{allocated:?}");
-    assert_eq!(root.remaining_shared(), 536_870_912);
+    assert_eq!(root.remaining(), 536_870_912);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

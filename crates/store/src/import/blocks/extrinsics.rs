@@ -216,7 +216,7 @@ mod tests {
         assert!(charge.bytes() >= retained);
         drop(outputs);
         drop(charge);
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 
     /// The caller charges the file reader's workspace, and the read charges its pass and the one
@@ -343,6 +343,6 @@ mod tests {
             let error = read.unwrap_err();
             assert!(matches!(error, crate::StoreError::MalformedBody), "{error}");
         }
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 }

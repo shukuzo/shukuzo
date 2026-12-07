@@ -747,7 +747,7 @@ pub(crate) mod tests {
             assert!(unwritten(&chain, &published.catalogue, &wanted, 3..=3).unwrap());
             assert!(!unwritten(&chain, &published.catalogue, &wanted, 1..=3).unwrap());
             assert!(!unwritten(&chain, &published.catalogue, &wanted, 3..=4).unwrap());
-            let before = budget.remaining_shared();
+            let before = budget.remaining();
             let constant = entry_constant(&chain, &published, &wanted, 3, &|| false)
                 .map(|range| range.unwrap().continue_value().unwrap())
                 .collect::<Vec<_>>();
@@ -761,9 +761,9 @@ pub(crate) mod tests {
                 !constant.iter().any(|range| range.contains(&1)),
                 "a source's first known state does not invent its predecessor"
             );
-            assert_eq!(before, budget.remaining_shared());
+            assert_eq!(before, budget.remaining());
             drop(constant);
-            assert_eq!(budget.remaining_shared(), before);
+            assert_eq!(budget.remaining(), before);
         }
         for seeded in [false, true] {
             let mut published = store.core().facts();
@@ -819,7 +819,7 @@ pub(crate) mod tests {
             published.insert(store.core(), &(kind.clone(), first), &record).unwrap();
         }
         let bounded = std::sync::Arc::new(shukuzo_core::memory::Budget::new(64 << 10).unwrap());
-        let before = bounded.remaining_shared();
+        let before = bounded.remaining();
         let chain = store.chain().genesis_hash();
         let examined = core::cell::Cell::new(0);
         let count = || examined.set(examined.get() + 1);
@@ -833,7 +833,7 @@ pub(crate) mod tests {
             2,
             "a historical head examines its source and one end sentinel, not the future catalogue"
         );
-        assert_eq!(bounded.remaining_shared(), before);
+        assert_eq!(bounded.remaining(), before);
         let polls = core::cell::Cell::new(0);
         let stopped_before_source = || {
             polls.set(polls.get() + 1);
@@ -853,7 +853,7 @@ pub(crate) mod tests {
         assert_eq!(polls.get(), 1);
         assert_eq!(examined.get(), 0, "cancellation precedes catalogue head examination");
         drop(historical);
-        assert_eq!(bounded.remaining_shared(), before);
+        assert_eq!(bounded.remaining(), before);
         let mut emitted = 0;
         for range in entry_constant(
             &chain,
@@ -879,7 +879,7 @@ pub(crate) mod tests {
             emitted += 1;
         }
         assert!(emitted >= 64, "the bound must cover multiple actual source Facts");
-        assert_eq!(bounded.remaining_shared(), before);
+        assert_eq!(bounded.remaining(), before);
         let polls = core::cell::Cell::new(0);
         let stopped = || {
             polls.set(polls.get() + 1);
@@ -899,7 +899,7 @@ pub(crate) mod tests {
         assert!(constants.any(|next| next.unwrap().is_break()));
         assert_eq!(polls.get(), 7);
         drop(constants);
-        assert_eq!(bounded.remaining_shared(), before);
+        assert_eq!(bounded.remaining(), before);
     }
 
     fn child_membership_changes(store: &crate::Store) {

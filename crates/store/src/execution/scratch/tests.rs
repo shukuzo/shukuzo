@@ -256,7 +256,7 @@ fn scratch_open_refuses_damage_on_second_start() {
             let file =
                 fs::OpenOptions::new().write(true).open(directory.join("state.redb")).unwrap();
             file.write_all_at(&[0; 16], 0).unwrap();
-            crate::sync::file(store.core().writes.sync, &file, &directory.join("state.redb"));
+            crate::sync::file(store.core().writes.effects, &file, &directory.join("state.redb"));
         }
         let error = match Scratch::inspect(Arc::clone(&store), &directory, 1 << 20) {
             Ok(saved) if matches!(damage, "root" | "rc") => {

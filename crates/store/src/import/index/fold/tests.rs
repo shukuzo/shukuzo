@@ -18,13 +18,13 @@ fn folded_capacity_stays_charged_across_sources() {
     let extension = extension(false);
     let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(16 << 20).unwrap());
     let mut fold = Fold::new(&wanted, &[], &extension, 0, budget.charge(0).unwrap(), 1).unwrap();
-    let before = budget.remaining_shared();
+    let before = budget.remaining();
     for source in &sources {
         assert!(fold.begin(source).unwrap().unwrap().member());
         assert!(fold.end(&mut |_, _| Ok(true)).unwrap());
         assert!(fold.folded.capacity() > 0);
         assert_eq!(
-            before - budget.remaining_shared(),
+            before - budget.remaining(),
             fold.folded.capacity() * size_of::<Folded>(),
             "after {source:?}"
         );

@@ -1,4 +1,3 @@
-use core::cell::{Cell, RefCell};
 use shukuzo_core::merkle::StorageBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -14,51 +13,11 @@ use crate::changes::{Journal, NodeRow};
 use crate::nodes::branches::BRANCHES;
 use crate::nodes::file::{FORMAT, NodeRanges, Records, TRAILER, apply, extend, load, path};
 
-type Allocation = Box<dyn FnOnce(u64)>;
-
 fn encode<'a>(journals: impl IntoIterator<Item = &'a Journal>) -> Result<Vec<u8>, StoreError> {
     let journals = journals.into_iter().collect::<Vec<_>>();
     let (bytes, _) = super::encode(journals.iter().map(|journal| journal.cursor()), Vec::new())?;
     assert_eq!(bytes, collected(journals.iter().copied())?);
     Ok(bytes)
-}
-
-thread_local! {
-    pub(crate) static BEFORE_ALLOCATION: RefCell<Option<Allocation>> = const { RefCell::new(None) };
-    pub(crate) static PAYLOAD_BYTES: Cell<usize> = const { Cell::new(0) };
-}
-
-type Owners = RefCell<Vec<(usize, crate::tests::journals::Owner)>>;
-
-thread_local! {
-    static READERS: Owners = const { RefCell::new(Vec::new()) };
-    static WRITERS: Owners = const { RefCell::new(Vec::new()) };
-}
-
-pub(crate) fn register_reader(bytes: usize) {
-    let owner = crate::tests::journals::reader_buffer(bytes);
-    READERS.with_borrow_mut(|owners| owners.push((bytes, owner)));
-}
-
-pub(crate) fn release_reader(bytes: usize) {
-    let owner = READERS.with_borrow_mut(|owners| {
-        let at = owners.iter().position(|(held, _)| *held == bytes)?;
-        Some(owners.swap_remove(at))
-    });
-    drop(owner);
-}
-
-pub(crate) fn register_writer(bytes: usize) {
-    let owner = crate::tests::journals::writer_buffer(bytes);
-    WRITERS.with_borrow_mut(|owners| owners.push((bytes, owner)));
-}
-
-pub(crate) fn release_writer(bytes: usize) {
-    let owner = WRITERS.with_borrow_mut(|owners| {
-        let at = owners.iter().position(|(held, _)| *held == bytes)?;
-        Some(owners.swap_remove(at))
-    });
-    drop(owner);
 }
 
 #[test]
@@ -67,16 +26,21 @@ fn oversized_file_is_refused_before_allocating_its_body() {
     std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();
     let file = std::fs::File::create(path(directory.path(), 0)).unwrap();
     file.set_len(u64::from(u32::MAX) + TRAILER as u64 + 1).unwrap();
-    BEFORE_ALLOCATION.set(Some(Box::new(|length| {
-        assert!(
-            length <= u64::from(u32::MAX),
-            "allocating {length} bytes for an oversized node file"
-        );
-    })));
+    crate::probe::tests::once_at(
+        "Allocating",
+        |site| matches!(site, crate::probe::Site::Allocating(_)),
+        |site| {
+            let crate::probe::Site::Allocating(length) = site else { return };
+            assert!(
+                u64::try_from(length).unwrap() <= u64::from(u32::MAX),
+                "allocating {length} bytes for an oversized node file"
+            );
+        },
+    );
     let Err(error) = load(directory.path(), &BTreeSet::from([0]), 32) else {
         panic!("an oversized node file was opened");
     };
-    drop(BEFORE_ALLOCATION.take());
+    crate::probe::tests::forget_named("Allocating");
     assert_eq!(error.kind(), crate::ErrorKind::Backend);
 }
 
@@ -127,9 +91,9 @@ fn indexing_materializes_no_node_payloads() {
     .unwrap();
     let _ = write(directory.path(), &writes, 0, &encode([&journal]).unwrap()).unwrap();
     let mut nodes = load(directory.path(), &BTreeSet::from([0]), 32).unwrap();
-    PAYLOAD_BYTES.set(0);
+    crate::probe::tests::clear(crate::probe::Site::NodePayloadBytes);
     assert_eq!(super::node(&nodes, &first_key).unwrap(), Some(first));
-    let cold = PAYLOAD_BYTES.replace(0);
+    let cold = crate::probe::tests::take(crate::probe::Site::NodePayloadBytes);
     let journal = Journal::new(
         vec![NodeRow { key: second_key.clone(), node: second.clone(), count: 1, branch: 0 }],
         vec![],
@@ -138,7 +102,7 @@ fn indexing_materializes_no_node_payloads() {
     let bytes = encode([&journal]).unwrap();
     let file = write(directory.path(), &writes, 1, &bytes).unwrap();
     extend(&mut nodes, file, 32).unwrap();
-    let extended = PAYLOAD_BYTES.replace(0);
+    let extended = crate::probe::tests::take(crate::probe::Site::NodePayloadBytes);
     assert_eq!(super::node(&nodes, &second_key).unwrap(), Some(second));
     assert_eq!((cold, extended), (0, 0));
 }
@@ -1063,8 +1027,7 @@ fn buffered<'journal>(
     bytes.extend_from_slice(&count);
     bytes.extend_from_slice(&crc.to_le_bytes());
     bytes.extend_from_slice(&FORMAT);
-    #[cfg(test)]
-    crate::tests::journals::encoded(bytes.len());
+    crate::probe::count(crate::probe::Site::NodeFileEncoded, bytes.len());
     Ok(bytes)
 }
 
@@ -1078,7 +1041,7 @@ fn write(
         .map_err(StoreError::Create)?
         .into_parts();
     output.write_all(bytes).map_err(StoreError::Write)?;
-    crate::sync::file(writes.sync, &output, &temporary);
+    crate::sync::file(writes.effects, &output, &temporary);
     writes.node_bytes.inc_by(bytes.len() as u64);
     writes.node_syncs.inc();
     let named = path(directory, first);
@@ -1129,7 +1092,7 @@ fn surviving_node_output_workspace_is_bounded() {
                     (file, nodes)
                 });
                 let reading = crate::tests::journals::Reading::new();
-                PAYLOAD_BYTES.set(0);
+                crate::probe::tests::clear(crate::probe::Site::NodePayloadBytes);
                 let ((file, nodes), peak) = crate::tests::allocated(|| {
                     let file = super::write(directory.path(), &writes, first + 1, sources.iter().map(|source| source.cursor())).unwrap();
                     let mut nodes = base.clone();
@@ -1138,7 +1101,7 @@ fn surviving_node_output_workspace_is_bounded() {
                 });
                 let counts = reading.counts();
                 drop(reading);
-                let materialized = PAYLOAD_BYTES.get();
+                let materialized = crate::probe::tests::counted(crate::probe::Site::NodePayloadBytes);
                 let output = std::fs::read(path(directory.path(), first + 1)).unwrap();
                 writeln!(std::io::stdout().lock(), "node_output records_per_block={records} blocks=32 mode={mode} indexed={indexed} before_peak={before_peak} preparation_peak={peak} cursor_peak={} record_peak={} record_bytes_peak={} writer_buffer_peak={} reader_buffer_peak={} reloads={} output_bytes={}", counts.peak_cursors, counts.peak_records, counts.peak_record_bytes, counts.peak_writer_bytes, counts.peak_reader_bytes, counts.peak, output.len()).unwrap();
                 assert_eq!(output, expected);
@@ -1234,10 +1197,10 @@ fn streamed_index_refuses_payload_corruption_before_installing() {
         .unwrap()
         .write_all_at(&[8], u64::from(at))
         .unwrap();
-    PAYLOAD_BYTES.set(0);
+    crate::probe::tests::clear(crate::probe::Site::NodePayloadBytes);
     let error = extend(&mut nodes, file, 4096).unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Backend);
-    assert_eq!(PAYLOAD_BYTES.get(), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::NodePayloadBytes), 0);
     let range = nodes.values().next().unwrap();
     assert!(Arc::ptr_eq(&previous, &range.keys));
     assert_eq!(range.files.len(), 1);
@@ -1423,7 +1386,7 @@ fn node_file_encoding_refuses_count_and_branch_overflow() {
 
 #[test]
 fn applying_cancelled_branch_deltas_keeps_existing_rows() {
-    READERS.with_borrow_mut(|owners| owners.reserve(16));
+    drop(crate::probe::tests::here());
     let allocations = [16_u32, 64, 256].map(|records| {
         let directory = shukuzo_test_utils::directory::scratch();
         std::fs::create_dir_all(directory.path().join(super::DIRECTORY)).unwrap();

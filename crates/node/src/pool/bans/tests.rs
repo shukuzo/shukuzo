@@ -106,13 +106,13 @@ fn configured_count_keeps_sdk_pruning_counts_and_charges_table_growth_overlap() 
             let old_count = bans.since.len();
             let old_capacity = bans.since.capacity();
             let old_charge = bans.charge.bytes();
-            let remaining = budget.remaining_shared();
+            let remaining = budget.remaining();
             let before = allocations::thread().unwrap();
             bans.ban(time, &[hash]).unwrap();
             let allocated = allocations::thread().unwrap().since(before);
             assert!(allocated.bytes as usize <= bans.charge.bytes());
             assert!(old_charge <= bans.charge.bytes());
-            assert_eq!(remaining + old_charge, budget.remaining_shared() + bans.charge.bytes());
+            assert_eq!(remaining + old_charge, budget.remaining() + bans.charge.bytes());
             if old_capacity == bans.since.capacity() {
                 assert_eq!(allocated.allocations, 0);
                 assert_eq!(old_charge, bans.charge.bytes());
@@ -136,7 +136,7 @@ fn configured_count_keeps_sdk_pruning_counts_and_charges_table_growth_overlap() 
         bans.clear_timeouts(time + duration + Duration::from_nanos(1));
         assert!(bans.since.is_empty());
         drop(bans);
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 }
 
@@ -144,7 +144,7 @@ fn configured_count_keeps_sdk_pruning_counts_and_charges_table_growth_overlap() 
 fn metadata_refusal_changes_no_ban_and_prepared_capacity_needs_no_more_allocation() {
     let time = now();
     let (mut bans, budget) = new(16, Duration::from_secs(7));
-    let held = budget.charge(budget.remaining_shared()).unwrap();
+    let held = budget.charge(budget.remaining()).unwrap();
     let before = allocations::thread().unwrap();
     let floor = budget.charge(budget.limit());
     let floor_counts = allocations::thread().unwrap().since(before);
@@ -162,13 +162,13 @@ fn metadata_refusal_changes_no_ban_and_prepared_capacity_needs_no_more_allocatio
         assert_eq!(refused.allocations, floor_counts.allocations);
         assert!(refused.bytes <= floor_counts.bytes);
         assert!(bans.since.is_empty());
-        assert_eq!(budget.remaining_shared(), 0);
+        assert_eq!(budget.remaining(), 0);
     }
     drop(held);
     let hashes: Vec<_> = (0..33).map(H256::from_low_u64_be).collect();
     bans.reserve(hashes.len()).unwrap();
     let charge = bans.charge.bytes();
-    let held = budget.charge(budget.remaining_shared()).unwrap();
+    let held = budget.charge(budget.remaining()).unwrap();
     let before = allocations::thread().unwrap();
     bans.ban(time, &hashes).unwrap();
     let allocated = allocations::thread().unwrap().since(before);
@@ -182,5 +182,5 @@ fn metadata_refusal_changes_no_ban_and_prepared_capacity_needs_no_more_allocatio
     assert_eq!(refused.allocations, 0);
     assert_eq!(bans.since.len(), 16);
     drop(bans);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }

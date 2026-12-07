@@ -191,7 +191,7 @@ pub(crate) fn native_at(
     source: Option<(&Kind, u32)>,
 ) -> Result<(raw::Pages<'static>, (Kind, Range, u32)), StoreError> {
     let allowance = match charge.budget() {
-        Some(budget) => budget.remaining_shared(),
+        Some(budget) => budget.remaining(),
         None => usize::MAX,
     };
     let _ = io::Seek::seek(&mut input, io::SeekFrom::End(-4)).map_err(StoreError::Read)?;

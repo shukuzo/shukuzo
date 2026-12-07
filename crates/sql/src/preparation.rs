@@ -10,14 +10,6 @@ use shukuzo_store::{BlockTimes, ReadView, StoreError, code};
 use sp_core::traits::CallContext;
 use std::sync::Arc;
 
-/// Counts one capture, for the tests that prove how many a statement takes.
-fn captured() {
-    cfg_select! {
-        test => tests::CAPTURES.set(tests::CAPTURES.get() + 1),
-        _ => {}
-    }
-}
-
 /// One statement's runtime sources over `0..=head`, read from a capture that ends with `new`; a
 /// runtime is selected only for the runs a statement reads.
 pub(crate) struct Preparation {
@@ -49,7 +41,7 @@ impl Preparation {
         query: Option<Arc<shukuzo_core::memory::Budget>>,
         blocks: Option<Arc<shukuzo_store::import::Blocks>>,
     ) -> Result<Self, StoreError> {
-        captured();
+        crate::probe::count(crate::probe::Site::Captured, 1);
         let source = Arc::new(view.code_history(
             head,
             states.clone(),

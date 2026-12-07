@@ -5,10 +5,8 @@ use shukuzo_core::block::Header;
 use sp_state_machine::{Backend as _, IterArgs};
 use sp_storage::ChildInfo;
 
-use crate::generation::tests::TRANSITION_ROWS;
 use crate::state::FlatStorage;
 use crate::state::diff::TransitionKeys;
-use crate::state::diff::tests::CATALOGUE_WALKS;
 use crate::state::versions::tests::{child, headers, opened};
 use crate::store::backend::tests::{Signed, finalize};
 use crate::{BlockTrie, Store};
@@ -326,11 +324,14 @@ fn one_block_difference_visits_its_rows_and_catalogue_once() {
         let prefix = [0x42; 32];
         let expected = plain(&state, &previous, None, &prefix);
         assert_eq!(expected.len(), 3);
-        TRANSITION_ROWS.set(0);
-        CATALOGUE_WALKS.set(0);
+        crate::probe::tests::clear(crate::probe::Site::TransitionRowVisited);
+        crate::probe::tests::clear(crate::probe::Site::CatalogueWalked);
         assert_eq!(difference(&state, &previous, 34, None, &prefix), expected);
         assert_eq!(
-            (TRANSITION_ROWS.get(), CATALOGUE_WALKS.get()),
+            (
+                crate::probe::tests::counted(crate::probe::Site::TransitionRowVisited),
+                crate::probe::tests::counted(crate::probe::Site::CatalogueWalked)
+            ),
             (3, 1),
             "row advances and catalogue walks with a {cache_mib} MiB cache"
         );

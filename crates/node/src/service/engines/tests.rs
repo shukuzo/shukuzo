@@ -8,8 +8,6 @@ use shukuzo_test_support::{generated, history, justification};
 use shukuzo_test_utils::wait;
 use sp_core::Pair as _;
 
-use crate::service::engines::Engines;
-
 /// Completing a span records its final partial range before releasing its execution slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn historical_worker_records_its_terminal_partial_range() {
@@ -168,10 +166,4 @@ async fn historical_worker_records_its_terminal_partial_range() {
         partial.task_manager
     };
     shukuzo_test_support::service::shutdown(tasks).await;
-}
-
-impl Engines {
-    pub(crate) fn babe_snapshot(&self) -> (usize, bool) {
-        (self.babe.built.lock().len(), self.babe.chain.get().is_some())
-    }
 }

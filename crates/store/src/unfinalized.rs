@@ -1920,7 +1920,7 @@ mod tests {
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
@@ -2132,7 +2132,7 @@ mod tests {
                             closing: Arc::new(
                                 ThreadPoolBuilder::new().num_threads(threads).build().unwrap(),
                             ),
-                            sync: crate::sync::testing::observed,
+                            effects: crate::sync::testing::observed,
                         },
                         budgets: crate::Budgets { cache_bytes: 64 << 20 },
                     },
@@ -2636,12 +2636,14 @@ mod tests {
                 }),
             block.version,
         );
-        crate::changes::tests::OLD_VALUE_READS.with(|reads| reads.set(0));
+        crate::probe::tests::clear(crate::probe::Site::StateOldValueRead);
         drop(transaction);
         let held = Materialized::new(&state, block).unwrap();
-        crate::changes::tests::OLD_VALUE_READS.with(|reads| {
-            assert_eq!(reads.get(), 0, "the update must supply old values without flat reads");
-        });
+        assert_eq!(
+            crate::probe::tests::counted(crate::probe::Site::StateOldValueRead),
+            0,
+            "the update must supply old values without flat reads"
+        );
         assert_eq!(
             held.changes.main().to_vec(),
             vec![(b"inline".to_vec(), Some(vec![3; 40])), (b"new".to_vec(), Some(vec![2; 8])),]

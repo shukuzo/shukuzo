@@ -20,48 +20,6 @@ const HASH_NAME_LEN: usize = 64;
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// Counts a call of `first`, for the tests that prove a read calculates the window once.
-fn first_called() {
-    cfg_select! {
-        test => tests::FIRST_CALLS.set(tests::FIRST_CALLS.get() + 1),
-        _ => {}
-    }
-}
-
-/// Counts a catalogue selection.
-fn selection_ran() {
-    cfg_select! {
-        test => tests::SELECTIONS.set(tests::SELECTIONS.get() + 1),
-        _ => {}
-    }
-}
-
-/// Counts a file the selection visits.
-fn candidate_visited() {
-    cfg_select! {
-        test => tests::CANDIDATES.set(tests::CANDIDATES.get() + 1),
-        _ => {}
-    }
-}
-
-/// Lets a test change the catalogue between the selection and its transaction.
-fn concurrent_change(store: &Store) {
-    cfg_select! {
-        test => tests::change_revision(store).expect("the test commits its revision change"),
-        _ => {
-            let _ = store;
-        }
-    }
-}
-
-/// Lets a test hold the pruning thread before it publishes.
-fn publishing() {
-    cfg_select! {
-        test => tests::hold_publication(),
-        _ => {}
-    }
-}
-
 /// The blocks whose state the pruning window keeps in `read`: the last `--state-pruning N` finalized
 /// blocks through the committed head, or a received store's authority head, as
 /// `finality::committed` reads it, and every block from the lowest the SDK client pins; none
@@ -121,7 +79,7 @@ fn pin_window(floor: Option<u32>, window: RangeInclusive<u32>) -> RangeInclusive
 
 /// Widening grows from the first kept block; it never restores removed history.
 pub(crate) fn first(head: u32, states: Option<core::num::NonZeroU32>, first_kept: u32) -> u32 {
-    first_called();
+    crate::probe::count(crate::probe::Site::PruneWindowCalculated, 1);
     match states {
         Some(count) => head.saturating_sub(count.get() - 1),
         None => 0,
@@ -548,7 +506,7 @@ fn removals(
         };
         for ((_, from), record) in files.range((Bound::Included((kind.clone(), 0)), upper)) {
             let file::Record { file, range, crc: _, writes: _ } = record.record();
-            candidate_visited();
+            crate::probe::count(crate::probe::Site::PruneCandidate, 1);
             let file::Domain { first: _, last: to } = file::domain(&kind, range);
             if !retains(&kind, *from, range, start, floors, runtime_code, closing) {
                 remove.push(Removal {
@@ -633,7 +591,7 @@ fn selected(
     store: &Store,
     prepared: &mut BTreeMap<(u32, u32), (Runs, shukuzo_core::memory::Charge)>,
 ) -> Result<Option<u32>, StoreError> {
-    selection_ran();
+    crate::probe::count(crate::probe::Site::PruneSelection, 1);
     let published = store.core().published.load_full();
     let Some(window) = window(store, &published.published) else {
         return Err(StoreError::MissingHead);
@@ -673,7 +631,7 @@ fn selected(
     let floors = snapshot_floors(store, &published, start, bodies, closing, head)?;
     let (mut remove, mut indices) =
         removals(&files, start, bodies, &floors, &runtime_code, closing);
-    concurrent_change(store);
+    crate::probe::reach(crate::probe::Site::PruneSelected(crate::probe::Seen(store)));
     let abandons = has_abandoned(store, start)?;
     // Dependencies are prepared before excluding file readers; the revision is checked below.
     if remove.is_empty() && !abandons {
@@ -714,7 +672,7 @@ fn selected(
     // last publication naming them drops, before this run's unlink pass.
     drop(files);
     let retiring = pin_removals(store, &remove)?;
-    publishing();
+    crate::probe::reach(crate::probe::Site::PrunePublishing);
     let removal_window = RemovalWindow { start, bodies, replay };
     commit_removal(store, &files_guard, &remove, derived, retiring, removal_window)
 }
@@ -1223,7 +1181,7 @@ pub(crate) fn retired(
         unowned.extend(rows);
         return requeue(store, unowned, error);
     }
-    let _ = store.core().fault(crate::store::Site::Unlink);
+    store.core().reach(crate::probe::Site::Fault(crate::store::Site::Unlink));
     if let Err(error) = unlink(store, unowned.iter().map(|row| row.hash)) {
         return requeue(store, unowned, error);
     }

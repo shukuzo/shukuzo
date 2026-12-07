@@ -2,7 +2,6 @@ use crate::rpc::eth::tests::block::number::append;
 use crate::rpc::eth::tests::block::{block, code, transaction};
 use crate::rpc::eth::tests::read::{import_storage, stored};
 use crate::rpc::eth::tests::{Native, invalid, native, raw_response, response, result};
-use core::sync::atomic::Ordering;
 use ethereum::eip2930::{MalleableTransactionSignature, TransactionSignature};
 use ethereum::{
     AccessListItem, AuthorizationListItem, BlockV3, EIP1559Transaction, EIP2930Transaction,
@@ -114,7 +113,7 @@ async fn header_matches_runtime_rlp_at_the_head_and_an_older_kept_block() {
     let decoded: ethereum::Header = rlp::decode(&bytes.0).unwrap();
     assert_eq!(decoded.state_root, block(2).header.state_root);
     assert_ne!(decoded.state_root, head.state_root);
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -155,7 +154,7 @@ async fn block_matches_runtime_rlp_and_envelopes_at_the_head_and_an_older_kept_b
         result(&node.module, HEADER, json!(["latest"])).await,
         json!(Bytes(rlp::encode(&committed.header).to_vec()))
     );
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -175,7 +174,7 @@ async fn reads_use_post_block_digests_below_the_state_window_without_runtime_cal
     ] {
         assert_eq!(result(&node.module, method, json!([selected.number])).await, expected);
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -194,7 +193,7 @@ async fn reads_take_pre_block_headers_from_finalized_runtime_output() {
         let finalized = current(&node, selected.hash());
         assert_eq!(finalized.header.number, selected.number.into());
         assert_ne!(finalized.header.hash(), supplied.header.hash());
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+        assert_eq!(node.memo.executions(), 0);
         for (method, expected) in [
             (HEADER, json!(Bytes(rlp::encode(&finalized.header).to_vec()))),
             (BLOCK, json!(Bytes(rlp::encode(&finalized).to_vec()))),
@@ -209,7 +208,7 @@ async fn reads_take_pre_block_headers_from_finalized_runtime_output() {
             assert_eq!(answer["error"]["code"], -32603, "{answer}");
             assert!(answer.get("result").is_none());
         }
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+        assert_eq!(node.memo.executions(), 0);
     }
 }
 
@@ -237,7 +236,7 @@ async fn reads_require_kept_state_for_digest_hashes() {
             assert_eq!(answer["error"]["code"], -32603, "{answer}");
             assert!(answer.get("result").is_none());
         }
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+        assert_eq!(node.memo.executions(), 0);
     }
 }
 
@@ -296,7 +295,7 @@ async fn reads_reject_malformed_or_ambiguous_digests_without_runtime_substitutio
             assert_eq!(answer["error"]["code"], -32603, "{answer}");
             assert!(answer.get("result").is_none());
         }
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+        assert_eq!(node.memo.executions(), 0);
     }
 }
 
@@ -333,7 +332,7 @@ async fn reads_preserve_selector_validation_and_reference_height_errors() {
             assert_eq!(answer["error"]["code"], -32602, "{answer}");
         }
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -389,14 +388,14 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
             assert_eq!(answer.status(), http::StatusCode::OK);
             let answer: Value = serde_json::from_slice(answer.body()).unwrap();
             assert_eq!(answer["result"], expected, "{answer}");
-            assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+            assert_eq!(node.memo.executions(), 0);
             assert_eq!(node.pool.available_permits(), 1);
         }
         let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":[complete.number]});
         let answer =
             crate::rpc::eth::tests::waiting_http(address, &request, &node.pool, &registry).await;
         assert_eq!(answer["result"], encoded, "{answer}");
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+        assert_eq!(node.memo.executions(), 0);
         assert_eq!(node.pool.available_permits(), 1);
         drop((server, methods));
     }

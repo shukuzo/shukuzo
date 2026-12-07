@@ -1578,7 +1578,7 @@ fn state_import_keeps_child_roots() {
                     closing: Arc::new(
                         rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
                     ),
-                    sync: shukuzo_store::sync::testing::observed,
+                    effects: shukuzo_store::sync::testing::observed,
                 },
                 budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             },

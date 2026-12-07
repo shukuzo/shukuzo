@@ -153,8 +153,8 @@ fn genesis_snapshots(
 
 /// Derives `one` from the closed history, as a query captures it, and publishes it.
 fn write(store: &Arc<Store>, indices: &Indices, one: &Missing) -> Result<(), StoreError> {
-    if store.core().fault(crate::store::Site::Derive) {
-        return Err(StoreError::Read(std::io::Error::from(std::io::ErrorKind::Interrupted)));
+    if let Some(error) = store.core().failure(crate::store::Site::Derive) {
+        return Err(error);
     }
     let Missing { index, occurrence, blocks, snapshot } = one;
     let start = *blocks.start();
@@ -199,7 +199,7 @@ fn write(store: &Arc<Store>, indices: &Indices, one: &Missing) -> Result<(), Sto
             &mut staged,
         )?
     };
-    let _ = store.core().fault(crate::store::Site::Written);
+    store.core().reach(crate::probe::Site::Fault(crate::store::Site::Written));
     let _ = super::publish(store, state, vec![record], &mut [staged])?;
     Ok(())
 }

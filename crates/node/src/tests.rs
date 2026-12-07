@@ -57,7 +57,7 @@ pub(crate) fn pools() -> shukuzo_store::Pools {
     shukuzo_store::Pools {
         state: pool(),
         closing: pool(),
-        sync: shukuzo_store::sync::testing::observed,
+        effects: shukuzo_store::sync::testing::observed,
     }
 }
 
@@ -68,6 +68,22 @@ pub(crate) fn closing_store() -> (
     shukuzo_store::finality::Finalized,
 ) {
     closing_store_over(pools())
+}
+
+/// Runs `fault` once, in place of the next synchronization under `root` while the returned
+/// registration lives: in a store's closing pass, the first file the pass writes.
+pub(crate) fn at_next_sync(
+    root: &std::path::Path,
+    fault: impl FnOnce() + Send + 'static,
+) -> shukuzo_store::sync::testing::Observing {
+    let fault = parking_lot::Mutex::new(Some(fault));
+    let observer: shukuzo_store::sync::testing::Observer = Arc::new(move |_, _, _| {
+        let taken = fault.lock().take();
+        if let Some(fault) = taken {
+            fault();
+        }
+    });
+    shukuzo_store::sync::testing::observe(root, observer)
 }
 
 /// [`closing_store`] over the state and closing `pools`.

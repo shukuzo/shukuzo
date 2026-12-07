@@ -129,7 +129,7 @@ fn open(chain: Request, randomness: &Randomness) -> (Arc<Store>, Scratch) {
         closing: Arc::new(
             ThreadPoolBuilder::new().num_threads(1).build().expect("the closing pool builds"),
         ),
-        sync: shukuzo_store::sync::issue,
+        effects: shukuzo_store::sync::issue,
     };
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Store::open(

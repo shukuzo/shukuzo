@@ -564,7 +564,7 @@ fn immutable_inventories_fit_their_retained_entries() {
     }
     assert_eq!(inventories.len(), 4);
     drop(inventories);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
     admitted_rows_keep_their_account();
     body_projection_keeps_its_account();
 }
@@ -579,7 +579,7 @@ fn admitted_rows_keep_their_account() {
         ErrorKind::Exhausted
     );
     assert!(entries.is_empty());
-    assert_eq!(tiny.remaining_shared(), tiny.limit());
+    assert_eq!(tiny.remaining(), tiny.limit());
 
     let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
     let mut rows = Rows::new(Some(&budget)).unwrap();
@@ -594,9 +594,9 @@ fn admitted_rows_keep_their_account() {
     let retained = Arc::clone(&rows.as_slice()[0].available);
     drop(rows);
     assert!(retained.contains(&Entry::Extrinsics));
-    assert!(budget.remaining_shared() < budget.limit());
+    assert!(budget.remaining() < budget.limit());
     drop(retained);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 fn body_projection_keeps_its_account() {
@@ -620,7 +620,7 @@ fn body_projection_keeps_its_account() {
     ]));
     let requested = BTreeSet::from([Entry::Extrinsics, index.clone()]);
     let request = super::Request { requested: &requested, report: Report::Requested };
-    let pressure = budget.charge(budget.remaining_shared()).unwrap();
+    let pressure = budget.charge(budget.remaining()).unwrap();
     let err = super::add_bodies(&mut rows, 1, 1, super::Bodies::Closed, &(0..=1), 1, request);
     assert_eq!(err.unwrap_err().kind(), ErrorKind::Exhausted);
     assert!(Arc::ptr_eq(&rows.as_slice()[1].available, &base));
@@ -637,8 +637,8 @@ fn body_projection_keeps_its_account() {
     super::add_bodies(&mut rows, 2, 2, super::Bodies::Rows, &(0..=2), 2, request).unwrap();
     assert!(rows.as_slice()[2].available.contains(&index));
     drop((rows, base, empty));
-    assert_eq!(budget.remaining_shared(), budget.limit());
-    assert_eq!(foreign.remaining_shared(), foreign.limit());
+    assert_eq!(budget.remaining(), budget.limit());
+    assert_eq!(foreign.remaining(), foreign.limit());
 }
 
 #[test]

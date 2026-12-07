@@ -157,7 +157,7 @@ impl Requests {
             let _ = write.open_table(REQUESTS)?;
             crate::sync::commit(write, &writes)?;
             fs::rename(temporary.path(), &path).map_err(StoreError::Rename)?;
-            crate::sync::directory(writes.sync, &directory);
+            crate::sync::directory(writes.effects, &directory);
             db
         };
         Ok(Self { db, _store: store, writes })

@@ -64,12 +64,6 @@ use substrate_prometheus_endpoint::Registry;
 mod authorities;
 mod refusal;
 
-/// The calls `method` of a runtime has received through the executor of every node of this
-/// process, including attempts that fail before they enter Wasm.
-pub(crate) fn runtime_calls(method: &str) -> usize {
-    shukuzo_executor::testing::calls(method)
-}
-
 pub(crate) fn aura_input(rows: Vec<(Vec<u8>, Vec<u8>)>) -> (Header, Vec<u8>) {
     let root = BlakeTwo256::trie_root(rows.clone(), StateVersion::V1);
     let genesis = history::header(0, H256::zero(), root);
@@ -279,7 +273,7 @@ async fn queued_import_keeps_prepared_roots_across_aura_to_babe() {
     );
     let fourth = babe(&third, 4, Vec::new());
     for header in [&first, &second, &third, &fourth] {
-        let before = service.parts.backend.root_updates();
+        let before = shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
         let imported = queue::import(
             &mut service.task_manager,
             &mut service.parts.import_queue,
@@ -294,16 +288,22 @@ async fn queued_import_keeps_prepared_roots_across_aura_to_babe() {
         // reason: generated::code makes no runtime root call; the SDK drains its overlay
         // through full_storage_root once. The queue runs on another thread, so use the Store counter.
         assert_eq!(
-            service.parts.backend.root_updates() - before,
+            shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates - before,
             1,
             "block {}: zero extra commit updates",
             header.number
         );
-        assert_eq!(service.parts.backend.root_results_held(), 0);
-        assert_eq!(service.parts.backend.active_preparations(), 0);
+        assert_eq!(
+            shukuzo_store::sync::testing::counts(&service.parts.backend).root_results_held,
+            0
+        );
+        assert_eq!(
+            shukuzo_store::sync::testing::counts(&service.parts.backend).active_preparations,
+            0
+        );
         assert_eq!(service.parts.client.info().best_hash, header.hash());
     }
-    let before = service.parts.backend.root_updates();
+    let before = shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
     let mut known = incoming(&[(fourth.clone(), None)]);
     known[0].import_existing = true;
     let imported = queue::import(
@@ -317,9 +317,9 @@ async fn queued_import_keeps_prepared_roots_across_aura_to_babe() {
         matches!(imported[..], [(Ok(BlockImportStatus::ImportedKnown(4, _)), _)]),
         "{imported:?}"
     );
-    assert_eq!(service.parts.backend.root_updates(), before);
-    assert_eq!(service.parts.backend.root_results_held(), 0);
-    assert_eq!(service.parts.backend.active_preparations(), 0);
+    assert_eq!(shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates, before);
+    assert_eq!(shukuzo_store::sync::testing::counts(&service.parts.backend).root_results_held, 0);
+    assert_eq!(shukuzo_store::sync::testing::counts(&service.parts.backend).active_preparations, 0);
     assert_eq!(
         sc_consensus_babe::aux_schema::load_block_weight(&*service.parts.client, first.hash())
             .unwrap(),
@@ -354,12 +354,12 @@ fn prepared_params(
 
 fn no_prepared_updates(store: &Store, before: u64) {
     assert_eq!(
-        store.root_updates(),
+        shukuzo_store::sync::testing::counts(store).root_updates,
         before,
         "refusal or header-only forward executes no root update"
     );
-    assert_eq!(store.root_results_held(), 0);
-    assert_eq!(store.active_preparations(), 0);
+    assert_eq!(shukuzo_store::sync::testing::counts(store).root_results_held, 0);
+    assert_eq!(shukuzo_store::sync::testing::counts(store).active_preparations, 0);
 }
 
 async fn prepared_starting_state(path: &Path) -> (Service, Header, Header) {
@@ -406,7 +406,8 @@ fn prepared_import_checks_own_block_before_parent() {
             for execute_if_possible in [false, true] {
                 for body in [false, true] {
                     for header in [&second, &first].into_iter().take(if missing { 1 } else { 2 }) {
-                        let before = service.parts.backend.root_updates();
+                        let before = shukuzo_store::sync::testing::counts(&service.parts.backend)
+                            .root_updates;
                         assert_eq!(
                             alive(
                                 "the prepared block import returns",
@@ -442,7 +443,8 @@ fn prepared_import_refuses_known_bad_and_unknown_parents() {
         for execute_if_possible in [false, true] {
             for body in [false, true] {
                 for header in [&second, &unknown] {
-                    let before = service.parts.backend.root_updates();
+                    let before =
+                        shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
                     assert_eq!(
                         alive(
                             "the prepared block import returns",
@@ -475,7 +477,8 @@ fn prepared_import_refuses_known_bad_and_unknown_parents() {
         for existing in [false, true] {
             for execute_if_possible in [false, true] {
                 for body in [false, true] {
-                    let before = service.parts.backend.root_updates();
+                    let before =
+                        shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
                     assert_eq!(
                         alive(
                             "the prepared block import returns",
@@ -530,7 +533,8 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
         for execute_if_possible in [false, true] {
             for body in [false, true] {
                 for header in [&first, &second] {
-                    let before = service.parts.backend.root_updates();
+                    let before =
+                        shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
                     let result = alive(
                         "the prepared block import returns",
                         &mut [("importing", &mut service.task_manager)],
@@ -583,7 +587,7 @@ fn prepared_import_preserves_pruned_parent_and_header_only_results() {
         let _ = service.parts.client.state_at(second.hash()).unwrap();
         for (offset, execute_if_possible) in [false, true].into_iter().enumerate() {
             let child = aura(&second, 3 + offset as u64, Vec::new());
-            let before = service.parts.backend.root_updates();
+            let before = shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
             let result = alive(
                 "the prepared block import returns",
                 &mut [("importing", &mut service.task_manager)],
@@ -623,7 +627,7 @@ fn prepared_import_forwards_non_execution_to_sdk() {
             open(directory.path(), &document(&[(genesis().hash(), 0)]), &["--sync=full"]);
         for body in [false, true] {
             let header = aura(&genesis(), 1 + u64::from(body), Vec::new());
-            let before = service.parts.backend.root_updates();
+            let before = shukuzo_store::sync::testing::counts(&service.parts.backend).root_updates;
             let mut params = prepared_params(&header, false, body, false);
             params.state_action = sc_consensus::StateAction::Skip;
             let result = alive(
@@ -914,7 +918,7 @@ fn aura_slot_duration_matches_sdk_heap_contexts() {
                         true,
                     ),
                 ] {
-                    let before = runtime_calls("AuraApi_slot_duration");
+                    let before = logged_calls(target);
                     let code = shukuzo_test_support::generated::aura_counting(
                         1,
                         6000,
@@ -976,7 +980,7 @@ fn aura_slot_duration_matches_sdk_heap_contexts() {
                         _ => core::error::Error::source(&error)
                             .map_or_else(|| error.to_string(), ToString::to_string),
                     });
-                    let calls = runtime_calls("AuraApi_slot_duration") - before;
+                    let calls = logged_calls(target) - before;
                     let expected_calls = 1 + usize::from(!refused);
                     observations.push(json!({"heap":hex::encode(heap),"expected_refusal":refused,"sdk":sdk,"ours":ours,"expected_calls":expected_calls,"observed_calls":calls,"pass":sdk == ours && sdk.is_err() == refused && calls == expected_calls}));
                 }
@@ -2796,7 +2800,7 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
             pools: shukuzo_store::Pools {
                 state,
                 closing: Arc::clone(&closing),
-                sync: shukuzo_store::sync::testing::observed,
+                effects: shukuzo_store::sync::testing::observed,
             },
             budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
         },

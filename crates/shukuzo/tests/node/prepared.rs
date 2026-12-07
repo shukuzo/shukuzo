@@ -131,8 +131,8 @@ async fn wait<T>(service: &mut service::Service, what: &str, event: impl Future<
         || {
             format!(
                 "{} active preparations; {} root results held",
-                store.active_preparations(),
-                store.root_results_held(),
+                shukuzo_store::sync::testing::counts(store).active_preparations,
+                shukuzo_store::sync::testing::counts(store).root_results_held,
             )
         },
         async {
@@ -157,7 +157,7 @@ fn concurrent_rpc_does_not_add_commit_root_updates() {
         let block = block(parent, 1, 1);
         let import = service.parts.consensus.clone();
         let calls = interleave(&service, "Test_root", Vec::new());
-        let before = store.root_updates();
+        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
         assert!(matches!(
             wait(
                 &mut service,
@@ -169,9 +169,13 @@ fn concurrent_rpc_does_not_add_commit_root_updates() {
             ImportResult::Imported(_)
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(store.root_updates() - before, 2, "one import and one RPC root");
-        assert_eq!(store.root_results_held(), 0);
-        assert_eq!(store.active_preparations(), 0);
+        assert_eq!(
+            shukuzo_store::sync::testing::counts(&store).root_updates - before,
+            2,
+            "one import and one RPC root"
+        );
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
         shutdown(service).await;
     });
 }
@@ -187,7 +191,7 @@ fn sibling_forks_keep_their_prepared_root_results() {
         assert_ne!(first.header.state_root, sibling.header.state_root);
         let import = service.parts.consensus.clone();
         let calls = interleave(&service, "Core_execute_block", sibling.encode());
-        let before = store.root_updates();
+        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
         let (first_result, sibling_result) =
             wait(&mut service, "both competing block imports return", async {
                 futures::join!(
@@ -199,7 +203,11 @@ fn sibling_forks_keep_their_prepared_root_results() {
         assert!(matches!(first_result.unwrap(), ImportResult::Imported(_)));
         assert!(matches!(sibling_result.unwrap(), ImportResult::Imported(_)));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(store.root_updates() - before, 4, "two imports and two RPC roots");
+        assert_eq!(
+            shukuzo_store::sync::testing::counts(&store).root_updates - before,
+            4,
+            "two imports and two RPC roots"
+        );
         for block in [&first, &sibling] {
             let state = service.parts.client.state_at(block.header.hash()).unwrap();
             assert_eq!(*state.root(), block.header.state_root);
@@ -208,8 +216,8 @@ fn sibling_forks_keep_their_prepared_root_results() {
                 Some(u32::try_from(block.encoded_size()).unwrap().to_le_bytes().to_vec())
             );
         }
-        assert_eq!(store.root_results_held(), 0);
-        assert_eq!(store.active_preparations(), 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
         drop(import);
         shutdown(service).await;
         drop(store);
@@ -222,8 +230,8 @@ fn sibling_forks_keep_their_prepared_root_results() {
                 Some(u32::try_from(block.encoded_size()).unwrap().to_le_bytes().to_vec())
             );
         }
-        assert_eq!(store.root_results_held(), 0);
-        assert_eq!(store.active_preparations(), 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
         shutdown(service).await;
     });
 }
@@ -235,7 +243,7 @@ fn refused_preparation_releases_root_result() {
         let (_config, store, mut service) = start(directory.path());
         let refused = block(store.chain().genesis(), 2, 1);
         let import = service.parts.consensus.clone();
-        let before = store.root_updates();
+        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
         let _ = wait(
             &mut service,
             "the refused preparation returns",
@@ -243,16 +251,16 @@ fn refused_preparation_releases_root_result() {
         )
         .await
         .unwrap_err();
-        assert_eq!(store.root_updates() - before, 1);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 1);
         assert_eq!(
-            store.root_results_held(),
+            shukuzo_store::sync::testing::counts(&store).root_results_held,
             0,
             "refusal leaves no checked result in the live importer"
         );
-        assert_eq!(store.active_preparations(), 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
         let mut wrong_root = block(store.chain().genesis(), 1, 1);
         wrong_root.header.state_root = H256::repeat_byte(9);
-        let before = store.root_updates();
+        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
         let _ = wait(
             &mut service,
             "the wrong-root import is refused",
@@ -260,9 +268,9 @@ fn refused_preparation_releases_root_result() {
         )
         .await
         .unwrap_err();
-        assert_eq!(store.root_updates() - before, 1);
-        assert_eq!(store.root_results_held(), 0);
-        assert_eq!(store.active_preparations(), 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 1);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
         shutdown(service).await;
     });
 }
@@ -305,7 +313,7 @@ fn prepared_import_reexecutes_existing_block_without_commit_update() {
         .unwrap();
         assert!(matches!(checked, ImportResult::AlreadyInChain));
         let calls = interleave(&service, "Test_root", Vec::new());
-        let before = store.root_updates();
+        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
         assert!(matches!(
             wait(
                 &mut service,
@@ -317,8 +325,12 @@ fn prepared_import_reexecutes_existing_block_without_commit_update() {
             ImportResult::Imported(_)
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(store.root_updates() - before, 2, "one import and one RPC root");
-        let before = store.root_updates();
+        assert_eq!(
+            shukuzo_store::sync::testing::counts(&store).root_updates - before,
+            2,
+            "one import and one RPC root"
+        );
+        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
         assert!(matches!(
             wait(
                 &mut service,
@@ -329,9 +341,9 @@ fn prepared_import_reexecutes_existing_block_without_commit_update() {
             .unwrap(),
             ImportResult::AlreadyInChain
         ));
-        assert_eq!(store.root_updates(), before);
-        assert_eq!(store.root_results_held(), 0);
-        assert_eq!(store.active_preparations(), 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates, before);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
         shutdown(service).await;
     });
 }

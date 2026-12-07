@@ -224,7 +224,7 @@ impl Stored {
             Ok(state) => state,
             Err(cause) => {
                 drop(lease);
-                remove_directory(store.core().writes.sync, &directory)?;
+                remove_directory(store.core().writes.effects, &directory)?;
                 let path = directory;
                 return Ok(Restored::Discarded(super::Discarded { path, cause: Box::new(cause) }));
             }
@@ -234,7 +234,7 @@ impl Stored {
         }
         if execution.number < store.window().start {
             drop((scratch, execution, lease));
-            remove_directory(store.core().writes.sync, &directory)?;
+            remove_directory(store.core().writes.effects, &directory)?;
             return Ok(Restored::Obsolete);
         }
         Ok(Restored::Backend(Arc::new(crate::execution::Backend {
@@ -252,7 +252,7 @@ impl Stored {
 
     /// Only checked, obsolete or joined work is retired, after all client owners have dropped.
     pub fn retire(self) -> Result<(), StoreError> {
-        let (directory, sync) = (self.directory.clone(), self.writes.sync);
+        let (directory, sync) = (self.directory.clone(), self.writes.effects);
         drop(self);
         remove_directory(sync, &directory)
     }
@@ -332,7 +332,7 @@ fn open(
 
 /// Rename first: a kill during recursive deletion leaves only an explicitly retired directory.
 pub(crate) fn remove_directory(
-    sync: crate::sync::Synchronize,
+    effects: crate::sync::Effects,
     directory: &Path,
 ) -> Result<(), StoreError> {
     let root = directory
@@ -345,7 +345,7 @@ pub(crate) fn remove_directory(
     name.push(file_name);
     let retired = root.join(name);
     fs::rename(directory, &retired).map_err(StoreError::Rename)?;
-    crate::sync::directory(sync, root);
+    crate::sync::directory(effects, root);
     fs::remove_dir_all(retired).map_err(StoreError::Remove)?;
     Ok(())
 }
@@ -423,7 +423,7 @@ impl Seeding {
             .expect("the scratch directory is a child of the store directory, built by the store");
         // The accepted name is exposed only after the seed's flushed commit.
         fs::rename(temporary.path(), &directory).map_err(StoreError::Rename)?;
-        crate::sync::directory(writes.sync, root);
+        crate::sync::directory(writes.effects, root);
         Ok(Scratch {
             writes,
             db,
@@ -618,7 +618,7 @@ fn apply_batch(
 
 impl Scratch {
     pub(crate) fn retire(self) -> Result<(), StoreError> {
-        let (directory, sync) = (self.directory.clone(), self.writes.sync);
+        let (directory, sync) = (self.directory.clone(), self.writes.effects);
         drop(self);
         remove_directory(sync, &directory)
     }

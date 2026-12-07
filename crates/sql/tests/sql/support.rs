@@ -24,6 +24,6 @@ pub(crate) fn pools() -> shukuzo_store::Pools {
     shukuzo_store::Pools {
         state: pool(),
         closing: pool(),
-        sync: shukuzo_store::sync::testing::observed,
+        effects: shukuzo_store::sync::testing::observed,
     }
 }

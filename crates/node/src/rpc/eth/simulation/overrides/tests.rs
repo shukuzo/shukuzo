@@ -157,5 +157,5 @@ async fn measure_override(node: &Native, text: String, rows: usize, body: usize,
 }
 
 fn charged(input: &Budget, body: usize) -> usize {
-    input.limit() - input.remaining_shared() - body
+    input.limit() - input.remaining() - body
 }

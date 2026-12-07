@@ -241,7 +241,7 @@ impl Store {
 
     /// The header of block `hash`, which finality displaced.
     fn displaced(read: &ReadTransaction, hash: &H256) -> Result<Option<Header>, StoreError> {
-        table_opened();
+        crate::probe::count(crate::probe::Site::TableOpened, 1);
         let table = read.open_table(DISPLACED)?;
         let Some(header) = table.get(hash.0)? else { return Ok(None) };
         Ok(Some(shukuzo_core::scale::decode_all(header.value())?))
@@ -319,7 +319,7 @@ impl<'read> Read<'read> {
         let Some(decoded) = self.finalized_block(published, number, hash)? else {
             return Ok(None);
         };
-        header_decoded();
+        crate::probe::count(crate::probe::Site::FinalizedHeaderDecoded, 1);
         Ok(Some(either::Either::Right(Arc::clone(&decoded.header))))
     }
 
@@ -740,25 +740,9 @@ impl AuxStore for Store {
     // claim(accessor-prefix): `AuxStore` declares the method as `get_aux`.
     fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
         let published = self.core.published.load();
-        table_opened();
+        crate::probe::count(crate::probe::Site::TableOpened, 1);
         let table = published.read.open_table(AUX).map_err(StoreError::from)?;
         Ok(table.get(key).map_err(StoreError::from)?.map(|value| Vec::from(value.value())))
-    }
-}
-
-/// Counts one table open, for the tests that measure how many a read makes.
-fn table_opened() {
-    cfg_select! {
-        test => crate::store::tests::TABLE_OPENS.set(crate::store::tests::TABLE_OPENS.get() + 1),
-        _ => {}
-    }
-}
-
-/// Counts one finalized header decode, for the tests that measure how many a read makes.
-fn header_decoded() {
-    cfg_select! {
-        test => crate::store::tests::FINALIZED_HEADER_DECODES.set(crate::store::tests::FINALIZED_HEADER_DECODES.get() + 1),
-        _ => {}
     }
 }
 
@@ -809,16 +793,12 @@ mod tests {
             .file
             .hash();
         store.headers.lock().clear();
-        crate::file::raw::tests::reads::reset([&store.pool, &store.closing_pool], 4);
+        let reads = crate::file::raw::tests::reads::reset([&store.pool, &store.closing_pool], 4);
         assert_eq!(store.hash(header.number).unwrap(), Some(header.hash()));
-        let opened = crate::file::raw::tests::reads::of(file).opens;
+        let opened = reads.of(file).opens;
         assert!(opened > 0, "the hash read opens the block file");
         assert_eq!(store.header(header.hash()).unwrap().as_ref(), Some(header));
-        assert_eq!(
-            crate::file::raw::tests::reads::of(file).opens,
-            opened,
-            "the header read opens no block file"
-        );
+        assert_eq!(reads.of(file).opens, opened, "the header read opens no block file");
     }
 
     /// A finalized chain of 40 blocks, the last justified, closed into block files when `closed`.
@@ -848,7 +828,11 @@ mod tests {
     }
 
     /// The opens of the block file holding block `number`.
-    fn block_file_opens(store: &crate::Store, number: u32) -> usize {
+    fn block_file_opens(
+        store: &crate::Store,
+        reads: &crate::file::raw::tests::reads::Sink,
+        number: u32,
+    ) -> usize {
         let kind = crate::file::Kind::Chain(crate::file::Chain::Block);
         let file = store
             .core
@@ -863,7 +847,7 @@ mod tests {
             .record()
             .file
             .hash();
-        crate::file::raw::tests::reads::of(file).opens
+        reads.of(file).opens
     }
 
     /// A block's justifications live in its header's row: a closed block's header and its
@@ -885,7 +869,8 @@ mod tests {
         )));
         for header_first in [true, false] {
             store.headers.lock().clear();
-            crate::file::raw::tests::reads::reset([&store.pool, &store.closing_pool], 4);
+            let reads =
+                crate::file::raw::tests::reads::reset([&store.pool, &store.closing_pool], 4);
             let mut opened = None;
             for header_read in [header_first, !header_first] {
                 if header_read {
@@ -893,7 +878,7 @@ mod tests {
                 } else {
                     assert_eq!(store.justifications(header.hash()).unwrap(), expected);
                 }
-                let opens = block_file_opens(&store, header.number);
+                let opens = block_file_opens(&store, &reads, header.number);
                 assert!(opens > 0, "the first read opens the block file");
                 assert_eq!(
                     *opened.get_or_insert(opens),
@@ -940,13 +925,13 @@ mod tests {
         let (_chain, _directory, store, headers) = decoded_chain(true);
         let header = &headers[10];
         store.headers.lock().clear();
-        crate::file::raw::tests::reads::reset([&store.pool, &store.closing_pool], 4);
+        let reads = crate::file::raw::tests::reads::reset([&store.pool, &store.closing_pool], 4);
         assert_eq!(store.header(header.hash()).unwrap().as_ref(), Some(header));
-        let opened = block_file_opens(&store, header.number);
+        let opened = block_file_opens(&store, &reads, header.number);
         assert!(opened > 0, "the header read opens the block file");
         assert_eq!(store.hash(header.number).unwrap(), Some(header.hash()));
         assert_eq!(
-            block_file_opens(&store, header.number),
+            block_file_opens(&store, &reads, header.number),
             opened,
             "the hash read opens no block file"
         );

@@ -39,7 +39,7 @@ pub(crate) fn run() {
     let pools = shukuzo_store::Pools {
         state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
         closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-        sync: shukuzo_store::sync::issue,
+        effects: shukuzo_store::sync::issue,
     };
     let aura = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
     let grandpa = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);

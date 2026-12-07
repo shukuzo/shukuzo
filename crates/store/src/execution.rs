@@ -322,21 +322,13 @@ impl fmt::Debug for Nodes {
     }
 }
 
-/// Counts one old value read by a runtime call, for the tests that prove how many it reads.
-fn old_value_read() {
-    cfg_select! {
-        test => trie::tests::OLD_VALUE_READS.with(|reads| reads.set(reads.get() + 1)),
-        _ => {}
-    }
-}
-
 impl sp_state_machine::TrieBackendStorage<BlakeTwo256> for Nodes {
     fn get(
         &self,
         key: &H256,
         prefix: hash_db::Prefix<'_>,
     ) -> Result<Option<Vec<u8>>, sp_state_machine::DefaultError> {
-        old_value_read();
+        crate::probe::count(crate::probe::Site::ExecutionOldValueRead, 1);
         match self.0.nodes.node(key, &prefix) {
             Ok(Some(bytes)) => Ok(Some(bytes)),
             result => {
@@ -422,7 +414,7 @@ impl Backend {
                 Ok(state) => state,
                 Err(cause) if refuses(&cause) => return Err(cause),
                 Err(cause) => {
-                    scratch::remove_directory(store.core().writes.sync, &path)?;
+                    scratch::remove_directory(store.core().writes.effects, &path)?;
                     kept.discarded.push(Discarded { path, cause: Box::new(cause) });
                     continue;
                 }
@@ -467,7 +459,11 @@ impl Backend {
 
     pub(crate) fn state_at_current(&self) -> ParentTrie {
         let execution = self.blockchain.execution.read_arc();
-        ParentTrie::new(Nodes(execution), self.active.lock().clone())
+        ParentTrie::new(
+            Nodes(execution),
+            self.active.lock().clone(),
+            Arc::clone(self.blockchain.store.core()),
+        )
     }
 
     /// A backend at genesis built from `storage`, which must commit to the genesis header's root.
@@ -739,7 +735,11 @@ impl backend::Backend<Block> for Backend {
         if execution.hash != hash {
             return Err(sp_blockchain::Error::UnknownBlock(format!("{hash}")));
         }
-        let state = ParentTrie::new(Nodes(execution), self.active.lock().clone());
+        let state = ParentTrie::new(
+            Nodes(execution),
+            self.active.lock().clone(),
+            Arc::clone(self.blockchain.store.core()),
+        );
         Ok(match trie_cache_context {
             TrieCacheContext::Trusted => {
                 state.executing(self.blockchain.store.timer(|metrics| &metrics.execution))

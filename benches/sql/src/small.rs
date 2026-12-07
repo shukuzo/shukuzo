@@ -60,7 +60,7 @@ pub(crate) fn open(chain: Request) -> (Scratch, Arc<Store>) {
             pools: shukuzo_store::Pools {
                 state: pool(),
                 closing: pool(),
-                sync: shukuzo_store::sync::issue,
+                effects: shukuzo_store::sync::issue,
             },
             budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },

@@ -5,7 +5,6 @@ use crate::rpc::eth::tests::block::number::populated;
 use crate::rpc::eth::tests::read::import_storage;
 use crate::rpc::eth::tests::{Native, native, result};
 use core::fmt::Write as _;
-use core::sync::atomic::Ordering;
 use frame_metadata::v14::{PalletConstantMetadata, PalletMetadata};
 use jsonrpsee::{Extensions, RpcModule};
 use parity_scale_codec::Encode as _;
@@ -64,10 +63,10 @@ async fn pending_requests_reuse_the_prefix_until_the_slot_ready_view_or_parent_c
     let second = pending_balance(&later_in_slot).await;
     assert_eq!(first, "0x12");
     assert_eq!(second, first);
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(node.memo.executions(), 1);
 
     assert_eq!(pending_balance(&next_slot).await, "0x18");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
+    assert_eq!(node.memo.executions(), 2);
 
     let transaction = shukuzo_test_support::generated::development::extrinsic(37);
     let hash = simulation.pool.hash_of(&transaction);
@@ -76,12 +75,12 @@ async fn pending_requests_reuse_the_prefix_until_the_slot_ready_view_or_parent_c
         hash,
     );
     assert_eq!(pending_balance(&next_slot).await, "0x18");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 3);
+    assert_eq!(node.memo.executions(), 3);
 
     let new_best = import_parent(&node, &simulation, 12_000).await;
     assert_ne!(new_best, best);
     assert_eq!(pending_balance(&next_slot).await, "0x18");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 4);
+    assert_eq!(node.memo.executions(), 4);
 }
 
 #[tokio::test]
@@ -115,7 +114,7 @@ async fn pending_requests_keep_the_original_timestamp_when_slot_start_is_too_ear
 
     assert_eq!(pending_balance(&rpc).await, "0x13");
     assert_eq!(pending_balance(&rpc).await, "0x13");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
+    assert_eq!(node.memo.executions(), 2);
 }
 
 fn pending_module(simulation: &Simulation, timestamp: fn() -> u64) -> RpcModule<()> {

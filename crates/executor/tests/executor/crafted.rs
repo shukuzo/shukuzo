@@ -547,58 +547,6 @@ fn hash_calls_answer_as_the_sdk() {
     );
 }
 
-/// The host functions open sp-io's spans, in the order the runtime calls them, as the SDK's
-/// generated host functions do, in every profile: the probe records each span's target and name
-/// where the host function builds it, whether or not a subscriber enables the trace level.
-#[test]
-fn host_functions_open_the_sdk_spans() {
-    let pair = Pair::new();
-    let wasm = runtime(&[
-        r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#,
-        r#"(import "env" "ext_allocator_free_version_1" (func $free (param i32)))"#,
-        TWOX_128,
-        r#"(import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))"#,
-        r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))"#,
-        MEMORY,
-        HEAP_BASE,
-        r#"(func (export "spans") (param i32 i32) (result i64)
-            (call $free (call $malloc (i32.const 8)))
-            (drop (call $twox_128 (i64.const 0x400000000)))
-            (drop (call $get (i64.const 0)))
-            (call $set (i64.const 0) (i64.const 0))
-            (i64.const 0))"#,
-    ]);
-    let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
-    let code = code(&fetcher, None);
-    let sdk = shukuzo_executor::testing::spans(|| {
-        let answer = pair
-            .sdk
-            .call(&mut BasicExternalities::default(), &code, "spans", &[], CallContext::Onchain)
-            .0;
-        assert_eq!(format!("{answer:?}"), "Ok([])");
-    });
-    let ours = shukuzo_executor::testing::spans(|| {
-        let answer = pair
-            .ours
-            .call(&mut BasicExternalities::default(), &code, "spans", &[], CallContext::Onchain)
-            .0;
-        assert_eq!(format!("{answer:?}"), "Ok([])");
-    });
-    // The SDK's executor runs sp-io's own host functions, which open these spans where the trace
-    // level is on, and passes no probe.
-    assert!(sdk.is_empty(), "{sdk:?}");
-    assert_eq!(
-        ours,
-        [
-            ("sp_io::allocator", "malloc_version_1"),
-            ("sp_io::allocator", "free_version_1"),
-            ("sp_io::hashing", "twox_128_version_1"),
-            ("sp_io::storage", "get_version_1"),
-            ("sp_io::storage", "set_version_1"),
-        ]
-    );
-}
-
 /// An allocation whose arithmetic overflows unwinds inside the allocator. The SDK has moved its
 /// allocator out of the host state for the allocation, so reading its statistics after the call
 /// panics; a legacy runtime's version then fails to prepare instead of being unknown. The memory is

@@ -183,7 +183,7 @@ fn warp_proof_encoded_handoff_keeps_delayed_finalizing_sets() {
         let accepted = serving.verify(&proof, 0, voters(0));
         assert_eq!(accepted.is_ok(), delay == 0);
         assert!(store.head().is_none());
-        assert_eq!(store.root_updates(), 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates, 0);
         if delay != 0 {
             let prefix = EncodedProof((&fragments[..1], false).encode());
             let _ = serving.verify(&prefix, 0, voters(0)).unwrap();
@@ -202,12 +202,23 @@ fn warp_proof_oversized_refusal_allocates_only_its_error() {
     let proof = EncodedProof(repeated_fragments(&fragment, u32::try_from(count).unwrap()));
     assert!(proof.0.len() > sc_network::MAX_RESPONSE_SIZE as usize);
     let voters = voters(0);
-    let before = (store.head(), store.authority_set().set_id(), store.root_updates());
+    let before = (
+        store.head(),
+        store.authority_set().set_id(),
+        shukuzo_store::sync::testing::counts(&store).root_updates,
+    );
     let allocated = allocations::thread().unwrap();
     let refused = serving.verify(&proof, 0, voters);
     let calls = allocations::thread().unwrap().since(allocated);
     assert!(refused.is_err());
-    assert_eq!((store.head(), store.authority_set().set_id(), store.root_updates(),), before,);
+    assert_eq!(
+        (
+            store.head(),
+            store.authority_set().set_id(),
+            shukuzo_store::sync::testing::counts(&store).root_updates,
+        ),
+        before,
+    );
     assert!(calls.bytes <= 1024, "only the fixed error: {calls:?}");
 }
 
@@ -270,7 +281,11 @@ fn warp_proof_refusal_has_zero_product_proof_decodes() {
     let serving = provider(&store);
     let mut proof = serving.generate(headers[0].hash()).unwrap();
     proof.0.push(0);
-    let before = (store.head(), store.authority_set().set_id(), store.root_updates());
+    let before = (
+        store.head(),
+        store.authority_set().set_id(),
+        shukuzo_store::sync::testing::counts(&store).root_updates,
+    );
     let subscriber =
         tracing_subscriber::registry().with(tracing::level_filters::LevelFilter::DEBUG);
     shukuzo_test_support::capture::scope(subscriber, || {
@@ -288,7 +303,14 @@ fn warp_proof_refusal_has_zero_product_proof_decodes() {
         assert_eq!(decoded.allocations, sdk.allocations);
         assert_eq!(decoded.bytes, sdk.bytes);
     });
-    assert_eq!((store.head(), store.authority_set().set_id(), store.root_updates(),), before,);
+    assert_eq!(
+        (
+            store.head(),
+            store.authority_set().set_id(),
+            shukuzo_store::sync::testing::counts(&store).root_updates,
+        ),
+        before,
+    );
 }
 
 #[test]

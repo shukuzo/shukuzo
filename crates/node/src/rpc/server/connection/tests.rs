@@ -295,7 +295,7 @@ async fn http_admission_drains_earlier_output() {
             drop(client);
             wait::completed("the pipelined HTTP connection ends", served).await.unwrap();
             drop(held);
-            assert_eq!(root.remaining_shared(), root.limit());
+            assert_eq!(root.remaining(), root.limit());
         })
         .await;
 }

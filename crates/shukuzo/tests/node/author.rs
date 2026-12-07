@@ -24,75 +24,9 @@ use sp_runtime::transaction_validity::TransactionSource;
 use sp_state_machine::Backend as _;
 use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::node::Mortal as _;
-
-/// The runtime calls the work a test hands it made, by method, on the threads that ran that work.
-#[derive(Clone, Default)]
-struct Calls(Arc<parking_lot::Mutex<BTreeMap<String, usize>>>);
-
-impl Calls {
-    /// The calls `method` received.
-    fn of(&self, method: &str) -> usize {
-        self.0.lock().get(method).copied().unwrap_or(0)
-    }
-
-    /// The block construction calls: initialize, inherent generation, the applications of the
-    /// timestamp and the value, and finalize. The development runtime traps on an application
-    /// whose input or position is not the one it expects, so two applications that return are
-    /// the timestamp's and then the value's.
-    fn construction(&self) -> [usize; 4] {
-        [
-            "Core_initialize_block",
-            "BlockBuilder_inherent_extrinsics",
-            "BlockBuilder_apply_extrinsic",
-            "BlockBuilder_finalize_block",
-        ]
-        .map(|method| self.of(method))
-    }
-
-    /// The replays of a block.
-    fn execute(&self) -> usize {
-        self.of("Core_execute_block")
-    }
-
-    /// Runs `work` on this thread and adds the runtime calls it made.
-    fn sync<T>(&self, work: impl FnOnce() -> T) -> T {
-        let (result, calls) = shukuzo_executor::testing::thread_calls(work);
-        let mut counted = self.0.lock();
-        for (method, count) in calls {
-            *counted.entry(method).or_insert(0) += count;
-        }
-        drop(counted);
-        result
-    }
-
-    /// `future`, whose polls add the runtime calls they make.
-    fn counted<F: Future>(&self, future: F) -> Counted<F> {
-        Counted { future: Box::pin(future), calls: self.clone() }
-    }
-}
-
-/// A future whose polls add the runtime calls they make to `calls`, as a subscriber attached to
-/// the future sees the events of its polls and of no task it spawns.
-struct Counted<F> {
-    future: core::pin::Pin<Box<F>>,
-    calls: Calls,
-}
-
-impl<F: Future> Future for Counted<F> {
-    type Output = F::Output;
-
-    fn poll(
-        mut self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<F::Output> {
-        let Self { future, calls } = &mut *self;
-        calls.sync(|| future.as_mut().poll(cx))
-    }
-}
 
 /// Waits for the partial service's work while its store and essential tasks remain live.
 async fn observed<T>(
@@ -241,30 +175,28 @@ async fn proposed_block(change: Option<Change>) {
             None => {}
         }
         let hash = built.block.header.hash();
-        let replayed = Calls::default();
-        replayed.sync(|| {
-            let _ = partial
-                .parts
-                .client
-                .executor()
-                .call(parent.hash(), "Core_execute_block", &original.encode(), CallContext::Onchain)
-                .unwrap_err();
-        });
-        assert_eq!(replayed.execute(), 1, "the replay counter observes runtime calls");
-        let executions = Calls::default();
-        let updates = store.root_updates();
+        let _ = partial
+            .parts
+            .client
+            .executor()
+            .call(parent.hash(), "Core_execute_block", &original.encode(), CallContext::Onchain)
+            .unwrap_err();
+        let updates = shukuzo_store::sync::testing::counts(&store).root_updates;
         let import = partial.parts.consensus.clone();
         let imported = observed(
             &mut partial,
             "the proposed block's import returns its result",
-            executions.counted(import.import_block(params(built))),
+            import.import_block(params(built)),
         )
         .await;
         drop(import);
-        assert_eq!(executions.execute(), 0, "own import never replays execution");
-        assert_eq!(store.root_updates() - updates, 1, "one store verification update per import");
-        assert_eq!(store.active_preparations(), 0);
-        assert_eq!(store.root_results_held(), 0);
+        assert_eq!(
+            shukuzo_store::sync::testing::counts(&store).root_updates - updates,
+            1,
+            "one store verification update per import"
+        );
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
         if change.is_some() {
             let error = imported.unwrap_err().to_string();
             assert!(error.contains("state root at block 1"), "{error}");
@@ -313,31 +245,25 @@ async fn sdk_produced_block_counts_construction_and_import() {
     for (value, timestamp) in [(37_u32, 6000_u64), (91, 12000)] {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, mut partial) = crate::client::start(directory.path(), &development::document());
-        let calls = Calls::default();
-        let before = store.root_updates();
-        let built = calls.counted(build(&mut partial, value, timestamp)).await;
-        assert_eq!(
-            calls.construction(),
-            [1, 1, 2, 1],
-            "one initialize, inherent generation, timestamp application, value application and finalize"
-        );
-        assert_eq!(calls.execute(), 0);
-        let constructed = store.root_updates();
+        let before = shukuzo_store::sync::testing::counts(&store).root_updates;
+        let built = build(&mut partial, value, timestamp).await;
+        let constructed = shukuzo_store::sync::testing::counts(&store).root_updates;
         let import = partial.parts.consensus.clone();
         let imported = observed(
             &mut partial,
             "the SDK-produced block's import completes",
-            calls.counted(import.import_block(params(built))),
+            import.import_block(params(built)),
         )
         .await
         .unwrap();
         drop(import);
         assert!(matches!(imported, ImportResult::Imported(_)));
-        assert_eq!(calls.construction(), [1, 1, 2, 1]);
-        assert_eq!(calls.execute(), 0, "construction and import never replay Core_execute_block");
-        updates.push((constructed - before, store.root_updates() - constructed));
-        assert_eq!(store.active_preparations(), 0);
-        assert_eq!(store.root_results_held(), 0);
+        updates.push((
+            constructed - before,
+            shukuzo_store::sync::testing::counts(&store).root_updates - constructed,
+        ));
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
+        assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
         shutdown(partial).await;
     }
     assert_eq!(

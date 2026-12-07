@@ -60,7 +60,7 @@ fn captures_without_files_keep_core() {
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -176,7 +176,7 @@ fn code_read_failure_is_not_absence() {
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
@@ -340,15 +340,15 @@ fn statement_reads_no_cached_code() {
     };
     store.runtimes().forget_code(expected[1]);
     assert!(store.runtimes().cached(&expected[1]).is_none());
-    crate::state::kept::tests::CODE_VALUES.set(0);
+    crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
     let cold = statement();
     assert_ne!(cold, Vec::<[u8; 32]>::new());
     assert_eq!(cold, expected);
-    assert!(crate::state::kept::tests::CODE_VALUES.get() > 0);
+    assert!(crate::probe::tests::counted(crate::probe::Site::CodeValueRead) > 0);
     let cached = cold.iter().map(|hash| store.runtimes().cached(hash).unwrap()).collect::<Vec<_>>();
-    crate::state::kept::tests::CODE_VALUES.set(0);
+    crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
     assert_eq!(statement(), cold);
-    assert_eq!(crate::state::kept::tests::CODE_VALUES.get(), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeValueRead), 0);
     drop(cached);
 }
 
@@ -464,7 +464,7 @@ fn coded(
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -539,7 +539,7 @@ fn coded(
 fn closing_hashes_written_code_without_reading_it_back() {
     let blocks_per_file = 32;
     let (deleted, restored, head) = (blocks_per_file / 4, blocks_per_file / 2, blocks_per_file + 4);
-    crate::file::raw::tests::WRITTEN_PAYLOAD_DECODES.store(0, Ordering::SeqCst);
+    let (_watch, written) = crate::file::raw::tests::watch_written();
     let (_directory, store, codes) = coded(
         0,
         |number| match number {
@@ -554,11 +554,7 @@ fn closing_hashes_written_code_without_reading_it_back() {
         blocks_per_file,
     );
     assert_eq!(store.chain().blocks_per_file(), blocks_per_file);
-    assert_eq!(
-        crate::file::raw::tests::WRITTEN_PAYLOAD_DECODES.load(Ordering::SeqCst),
-        0,
-        "closing decoded a payload of a file it had just written"
-    );
+    assert_eq!(written.lock()[0], 0, "closing decoded a payload of a file it had just written");
     let header = store.authority_set().head().unwrap().clone();
     let capture = store.code_history(&header, 0..=head, CallContext::Offchain, None).unwrap();
     assert_eq!(
@@ -575,14 +571,10 @@ fn closing_hashes_written_code_without_reading_it_back() {
 /// file's Keys region to count them again.
 #[test]
 fn closing_counts_no_written_file_back() {
-    crate::file::raw::tests::WRITTEN_LOGICAL_COUNTS.store(0, Ordering::SeqCst);
+    let (_watch, written) = crate::file::raw::tests::watch_written();
     let (_directory, store, _codes) = alternating_from_with_blocks_per_file(0, &[8], 36, None, 32);
     assert_eq!(store.chain().blocks_per_file(), 32);
-    assert_eq!(
-        crate::file::raw::tests::WRITTEN_LOGICAL_COUNTS.load(Ordering::SeqCst),
-        0,
-        "closing counted a file it had just written"
-    );
+    assert_eq!(written.lock()[1], 0, "closing counted a file it had just written");
 }
 
 /// A closed block's `:code` read moves its value once after the read fills its row: the row
@@ -594,7 +586,7 @@ fn closed_code_read_moves_its_value_once() {
         store.core().published.load().published.drained() > 1,
         "block 1 is read from its range's files"
     );
-    crate::file::raw::tests::reads::MOVED.set(0);
+    crate::probe::tests::clear(crate::probe::Site::RowBytesMoved);
     crate::state::kept::value(
         &crate::state::kept::Publication::current(store.core()),
         &store.chain().genesis_hash(),
@@ -608,7 +600,7 @@ fn closed_code_read_moves_its_value_once() {
         },
     )
     .unwrap();
-    let moved = crate::file::raw::tests::reads::MOVED.get();
+    let moved = crate::probe::tests::counted(crate::probe::Site::RowBytesMoved);
     assert!(
         moved <= codes[0].len(),
         "the read moved {moved} bytes of a {} byte value",
@@ -643,7 +635,7 @@ fn code_bytes_read_the_value_path_only() {
         store.runtimes().forget_code(expected);
         assert!(store.runtimes().cached(&expected).is_none());
         let head = store.authority_set().head().unwrap().clone();
-        crate::state::kept::tests::CODE_VALUES.set(0);
+        crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
         let capture = store.code_history(&head, 4092..=4092, CallContext::Offchain, None).unwrap();
         let selected = capture
             .sources()
@@ -657,7 +649,7 @@ fn code_bytes_read_the_value_path_only() {
         assert_eq!(selected.code().hash(), expected);
         assert_eq!(selected.code().blob(), codes[1]);
         assert!(
-            crate::state::kept::tests::CODE_VALUES.get() > 0,
+            crate::probe::tests::counted(crate::probe::Site::CodeValueRead) > 0,
             "code bypassed the shared value path (reopened={reopened})"
         );
     }
@@ -1003,9 +995,9 @@ fn returned_code_bytes_keep_their_charge() {
         upgrade.len() + crate::code::history::arc_bytes::<crate::code::history::Blob>()
     );
     drop(capture);
-    assert_eq!(caller.remaining_shared() + blob.charged(), caller.limit());
+    assert_eq!(caller.remaining() + blob.charged(), caller.limit());
     drop(blob);
-    assert_eq!(caller.remaining_shared(), caller.limit());
+    assert_eq!(caller.remaining(), caller.limit());
 }
 
 /// A capture requested under a caller's budget charges its sources to that budget, keeps it for
@@ -1022,9 +1014,9 @@ fn capture_keeps_its_caller_budget() {
     let capture =
         store.code_history(&head, states.clone(), CallContext::Offchain, Some(&caller)).unwrap();
     assert!(Arc::ptr_eq(capture.charge().unwrap().budget().unwrap(), &caller));
-    assert!(caller.remaining_shared() < caller.limit());
+    assert!(caller.remaining() < caller.limit());
     drop(capture);
-    assert_eq!(caller.remaining_shared(), caller.limit());
+    assert_eq!(caller.remaining(), caller.limit());
     let small = Arc::new(Budget::new(1).unwrap());
     assert!(matches!(
         store.code_history(&head, states, CallContext::Offchain, Some(&small)),
@@ -1037,25 +1029,25 @@ fn capture_keeps_its_caller_budget() {
 fn code_identity_is_captured_once_per_state() {
     let (_directory, store, codes) = alternating(&[4092], 4092);
     let expected = crate::code::history::hash(&codes[1]);
-    crate::code::history::tests::IDENTITY_READS.set(0);
+    crate::probe::tests::clear(crate::probe::Site::CodeIdentityRead);
     let state = store.state().unwrap();
-    assert_eq!(crate::code::history::tests::IDENTITY_READS.get(), 0);
-    crate::code::history::tests::HASHED_BYTES.set(0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead), 0);
+    crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
     for _ in 0..4 {
         assert_eq!(state.code(CallContext::Offchain).unwrap().code().hash(), expected.0);
     }
-    assert_eq!(crate::code::history::tests::IDENTITY_READS.get(), 0);
-    assert_eq!(crate::code::history::tests::HASHED_BYTES.get(), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes), 0);
     let header =
         store.finalized(Some(&sp_runtime::generic::BlockId::Number(4091))).unwrap().unwrap();
     let historical =
         store.state_at(header.hash(), sc_client_api::backend::TrieCacheContext::Untrusted).unwrap();
-    assert_eq!(crate::code::history::tests::IDENTITY_READS.get(), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead), 0);
     for _ in 0..4 {
         let _ = historical.code(CallContext::Offchain).unwrap();
     }
-    assert_eq!(crate::code::history::tests::IDENTITY_READS.get(), 1);
-    assert_eq!(crate::code::history::tests::HASHED_BYTES.get(), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead), 1);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes), 0);
 }
 
 /// Genesis code is the first ordinary storage version, including after pruning and reopen.
@@ -1091,7 +1083,7 @@ fn genesis_code_reads_the_value_path_after_pruning() {
         let expected = &codes[usize::from(block == 1)];
         let hash = H256(sp_crypto_hashing::blake2_256(expected));
         store.runtimes().forget_code(hash.0);
-        crate::code::history::tests::HASHED_BYTES.set(0);
+        crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
         let selected = store.code_at(&header, CallContext::Offchain).unwrap();
         assert_eq!(selected.code().blob(), expected);
         crate::state::kept::value(
@@ -1107,7 +1099,7 @@ fn genesis_code_reads_the_value_path_after_pruning() {
             },
         )
         .unwrap();
-        assert_eq!(crate::code::history::tests::HASHED_BYTES.get(), 0);
+        assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes), 0);
         core::assert_matches!(
             store.state_at(header.hash(), sc_client_api::backend::TrieCacheContext::Untrusted),
             Err(sp_blockchain::Error::UnknownBlock(_))
@@ -1169,11 +1161,11 @@ fn reopened_code_history_preserves_identities() {
     let after = crate::code::history::tests::identities(&store, 4091..=4350);
     assert_eq!(after, before);
     let state = store.state().unwrap();
-    crate::code::history::tests::HASHED_BYTES.set(0);
+    crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
     for _ in 0..3 {
         let _ = state.code(CallContext::Offchain).unwrap();
     }
-    assert_eq!(crate::code::history::tests::HASHED_BYTES.get(), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes), 0);
 }
 
 /// The first blocks of the `:code` snapshots `store` publishes.
@@ -1337,8 +1329,8 @@ fn code_identities_survive_reopen_and_pruning() {
     let chain = Arc::clone(store.chain());
     let reopen = || {
         let pools = crate::store::tests::pools();
-        crate::file::raw::tests::reads::reset([&pools.state, &pools.closing], 1 << 12);
-        Store::open(
+        let reads = crate::file::raw::tests::reads::reset([&pools.state, &pools.closing], 1 << 12);
+        let store = Store::open(
             directory.path(),
             Arc::clone(&chain),
             Vec::new(),
@@ -1351,7 +1343,8 @@ fn code_identities_survive_reopen_and_pruning() {
             None,
             &crate::testing::RANDOMNESS,
         )
-        .unwrap()
+        .unwrap();
+        (store, reads)
     };
     let code = Entry::Main(Entry::of(CODE).into_owned());
     let sources = |store: &Arc<Store>| {
@@ -1373,7 +1366,7 @@ fn code_identities_survive_reopen_and_pruning() {
             .collect::<Vec<_>>()
     };
     drop(store);
-    let store = reopen();
+    let (store, reads) = reopen();
     let reopened = sources(&store);
     assert!(
         reopened.iter().any(|(kind, _, _)| matches!(kind, Kind::Storage(Storage::Changes(_)))),
@@ -1381,7 +1374,7 @@ fn code_identities_survive_reopen_and_pruning() {
     );
     for (kind, from, hash) in &reopened {
         assert_eq!(
-            crate::file::raw::tests::reads::of(*hash).payload_decodes,
+            reads.of(*hash).payload_decodes,
             0,
             "reopening read the :code value of {kind:?} at {from} back"
         );
@@ -1427,7 +1420,7 @@ fn code_identities_survive_reopen_and_pruning() {
     named[0].0 = first..=*named[0].0.end();
     assert_eq!(hashes(&store, first..=head), named);
     drop(store);
-    let store = reopen();
+    let (store, _reads) = reopen();
     assert_eq!(rows(&store), pruned);
     assert_eq!(hashes(&store, first..=head), named);
 }
@@ -1616,11 +1609,9 @@ fn code_value_read_has_no_outer_files_guard() {
     let hash = crate::code::history::hash(&codes[1]);
     store.runtimes().forget_code(hash.0);
     let core = Arc::clone(store.core());
-    crate::state::kept::tests::VALUE_ENTRY.with_borrow_mut(|entry| {
-        *entry = Some(Box::new(move || {
-            let writer = core.files.try_write();
-            assert!(writer.is_some(), "code kept an outer files guard across value()");
-        }))
+    crate::probe::tests::once(crate::probe::Site::ValueEntered, move || {
+        let writer = core.files.try_write();
+        assert!(writer.is_some(), "code kept an outer files guard across value()");
     });
     let head = store.authority_set().head().unwrap().clone();
     let selected = store.code_at(&head, CallContext::Offchain).unwrap();
@@ -1645,19 +1636,19 @@ fn changed_code_refuses_a_missing_merkle_element() {
 /// The SDK's historical runtime-code lookup reads its captured identity without hashing bytes.
 #[test]
 fn historical_storage_hash_reads_code_identity_without_hashing() {
-    crate::state::backend::tests::STORAGE_HASHED_BYTES.set(0);
+    crate::probe::tests::clear(crate::probe::Site::StorageHashedBytes);
     let (_directory, store, codes) = alternating(&[4092], 4094);
     let header =
         store.finalized(Some(&sp_runtime::generic::BlockId::Number(4091))).unwrap().unwrap();
     let expected = BlakeTwo256::hash(&codes[0]);
-    crate::code::history::tests::HASHED_BYTES.set(0);
+    crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
     let state =
         store.state_at(header.hash(), sc_client_api::backend::TrieCacheContext::Untrusted).unwrap();
     for _ in 0..4 {
         assert_eq!(state.storage_hash(CODE).unwrap(), Some(expected));
     }
-    assert_eq!(crate::code::history::tests::HASHED_BYTES.get(), 0);
-    assert_eq!(crate::state::backend::tests::STORAGE_HASHED_BYTES.get(), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::StorageHashedBytes), 0);
 }
 
 /// A historical state cannot invent a runtime identity when its code-history row is absent.

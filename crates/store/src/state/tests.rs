@@ -26,49 +26,44 @@ use crate::{Store, Unfinalized};
 /// What a writer or reader of the index calls at each point.
 pub(crate) type Pause = Arc<dyn Fn(OverlayEvent) + Send + Sync>;
 
-static POINTS: parking_lot::Mutex<Vec<(usize, Pause)>> = parking_lot::Mutex::new(Vec::new());
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "the payload only the tests read lives with the tests"
+)]
+impl BlockOverlay {
+    /// The block's payload until the drain releases it.
+    pub(crate) fn payload(&self) -> Option<Arc<Changes>> {
+        self.0.changes.load_full()
+    }
+}
 
 impl NonCanonicalOverlay {
+    /// Replaces the hook of the index's pause points; a displacement is a point only when a
+    /// displaced block held state.
     pub(crate) fn set_points(&self, hook: Option<Pause>) {
-        let address = core::ptr::from_ref(self).addr();
-        let mut points = POINTS.lock();
-        points.retain(|(held, _)| *held != address);
+        self.counts.off_all();
         if let Some(hook) = hook {
-            points.push((address, hook));
+            let _ = self.counts.on(move |site, _| {
+                match site {
+                    crate::probe::Site::Overlay(point) => hook(point),
+                    crate::probe::Site::Displaced(crate::probe::Seen(left))
+                        if left.iter().any(|block| block.state.is_some()) =>
+                    {
+                        hook(OverlayEvent::Displaced);
+                    }
+                    _ => {}
+                }
+                crate::probe::tests::Hooked::Again
+            });
         }
     }
-}
-
-pub(crate) fn reached(rows: &NonCanonicalOverlay, point: OverlayEvent) {
-    let address = core::ptr::from_ref(rows).addr();
-    let hook =
-        POINTS.lock().iter().find(|(held, _)| *held == address).map(|(_, hook)| Arc::clone(hook));
-    if let Some(hook) = hook {
-        hook(point);
-    }
-}
-
-thread_local! {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "each test thread counts its own merkle views and reads the count on that thread"
-    )]
-    pub(crate) static MERKLE_VIEWS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 /// A held block's journal for one full read: its memory, or its scratch file's bytes read once.
 #[clippy::has_significant_drop]
 pub(crate) enum Loaded {
     BlockJournal(Arc<BlockJournal>),
-    Read(crate::changes::Journal),
-}
-
-impl Drop for Loaded {
-    fn drop(&mut self) {
-        if let Self::Read(journal) = self {
-            crate::tests::journals::dropped(journal.bytes());
-        }
-    }
+    Read { journal: crate::changes::Journal, _loaded: crate::probe::tests::Held },
 }
 
 impl core::ops::Deref for Loaded {
@@ -81,7 +76,7 @@ impl core::ops::Deref for Loaded {
                 // reason: `BlockOverlay::journal` reads a spilled journal into `Read`.
                 BlockJournal::File(_) => unreachable!("a loaded spilled journal is read"),
             },
-            Self::Read(journal) => journal,
+            Self::Read { journal, _loaded: _ } => journal,
         }
     }
 }
@@ -136,8 +131,8 @@ impl BlockOverlay {
             BlockJournal::Memory(_) => Loaded::BlockJournal(kept),
             BlockJournal::File(spilled) => {
                 let journal = spilled.journal()?;
-                crate::tests::journals::loaded(journal.bytes());
-                Loaded::Read(journal)
+                let held = crate::tests::journals::loaded(journal.bytes());
+                Loaded::Read { journal, _loaded: held }
             }
         })
     }

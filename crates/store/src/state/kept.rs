@@ -25,131 +25,6 @@ pub(crate) use holding::{
 
 pub(crate) mod reads;
 
-/// Records the commit a read acquired, for the tests that assert the acquired range.
-fn acquired(commit: u64) {
-    cfg_select! {
-        test => tests::ACQUIRED.set(Some(match tests::ACQUIRED.get() {
-            Some((first, last)) => (first.min(commit), last.max(commit)),
-            None => (commit, commit),
-        })),
-        _ => {
-            let _ = commit;
-        }
-    }
-}
-
-/// Runs the tests' hook between a read's acquiring a publication and its use of it.
-fn at_returned(commit: u64) {
-    cfg_select! {
-        test => {
-            if let Some(hook) = tests::AT_RETURN.take() {
-                hook(commit);
-            }
-        }
-        _ => {
-            let _ = commit;
-        }
-    }
-}
-
-/// Counts one row a range read examined.
-fn row_visited() {
-    cfg_select! {
-        test => tests::VISITED.set(tests::VISITED.get() + 1),
-        _ => {}
-    }
-}
-
-/// Adds the counters of one batch of reads to the tests' tally of native reads.
-fn native_reads(reads: &crate::import::history::point::Reads) {
-    cfg_select! {
-        test => {
-            for crate::import::cursor::FileReads { file: _, bytes, payloads, metadata, cached } in reads {
-                let previous = tests::NATIVE_READS.get();
-                tests::NATIVE_READS.set((
-                    previous.0 + bytes,
-                    previous.1 + payloads,
-                    previous.2 + metadata,
-                    previous.3 + cached,
-                ));
-            }
-        }
-        _ => {
-            let _ = reads;
-        }
-    }
-}
-
-/// Counts one node read.
-fn node_read() {
-    cfg_select! {
-        test => tests::NODE_READS.set(tests::NODE_READS.get() + 1),
-        _ => {}
-    }
-}
-
-/// Counts one exact flat get of a node read.
-fn exact_probe() {
-    cfg_select! {
-        test => tests::FLAT_PROBES.set((tests::FLAT_PROBES.get().0 + 1, tests::FLAT_PROBES.get().1)),
-        _ => {}
-    }
-}
-
-/// Counts one flat range read of a node read.
-fn range_probe() {
-    cfg_select! {
-        test => tests::FLAT_PROBES.set((tests::FLAT_PROBES.get().0, tests::FLAT_PROBES.get().1 + 1)),
-        _ => {}
-    }
-}
-
-/// Counts one reconstruction.
-fn reconstruction() {
-    cfg_select! {
-        test => tests::RECONSTRUCTIONS.set(tests::RECONSTRUCTIONS.get() + 1),
-        _ => {}
-    }
-}
-
-/// Runs the tests' hook as a value read begins.
-fn value_entered() {
-    cfg_select! {
-        test => {
-            tests::VALUE_ENTRY.with_borrow_mut(|entry| {
-                if let Some(entry) = entry.take() {
-                    entry();
-                }
-            });
-        }
-        _ => {}
-    }
-}
-
-/// Counts a value read.
-fn value_read() {
-    cfg_select! {
-        test => tests::VALUE_READS.set(tests::VALUE_READS.get() + 1),
-        _ => {}
-    }
-}
-
-/// Counts one read of the runtime code's value.
-fn code_read() {
-    cfg_select! {
-        test => tests::CODE_VALUES.set(tests::CODE_VALUES.get() + 1),
-        _ => {}
-    }
-}
-
-/// Counts one table open of a capture.
-fn table_opened() {
-    cfg_select! {
-        test => crate::store::tests::TABLE_OPENS.set(crate::store::tests::TABLE_OPENS.get() + 1),
-        _ => {}
-    }
-}
-
 /// The catalogue, tables and selected transition sources one reader captured. A State owns
 /// this value for its lifetime; reads never replace it with a successor publication.
 pub(crate) struct Publication {
@@ -237,8 +112,7 @@ impl Publication {
         if let Some(hold) = &self.hold {
             hold.check(&published.published, block)?;
         }
-        acquired(published.commit);
-        at_returned(published.commit);
+        crate::probe::reach(crate::probe::Site::Acquired(published.commit));
         Ok(published)
     }
 }
@@ -566,7 +440,7 @@ impl<R: StorageRow> HistoryRows<R> {
         let (_, branch) = self.layers.as_ref()?;
         let result = (|| {
             for row in self.page.by_ref() {
-                row_visited();
+                crate::probe::count(crate::probe::Site::RangeRowVisited, 1);
                 let current = row.key(branch);
                 if match &self.from {
                     Bound::Included(from) => current < from.as_slice(),
@@ -844,7 +718,7 @@ impl<R: StorageRow> HistoryRows<R> {
                 }
                 continue;
             };
-            native_reads(&reads);
+            crate::probe::reach(crate::probe::Site::NativeReads(crate::probe::Seen(&reads)));
             drop(reads);
             self.page = rows?.into_iter();
         })();
@@ -967,7 +841,7 @@ pub(crate) fn node(
     cache: &crate::nodes::SharedCache,
     historical: impl FnOnce() -> Result<Option<Vec<u8>>, StoreError>,
 ) -> Result<Option<Vec<u8>>, StoreError> {
-    node_read();
+    crate::probe::count(crate::probe::Site::NodeRead, 1);
     let Some(block) = block else { return Ok(None) };
     let tables = publication.at(block)?;
     if !flat_available(&tables.published, block) {
@@ -986,7 +860,7 @@ pub(crate) fn node(
         return Ok(Some(node));
     }
     if prefix.1.is_none() {
-        exact_probe();
+        crate::probe::count(crate::probe::Site::ExactFlatGet, 1);
     }
     let view = &tables.published.view;
     if prefix.1.is_none()
@@ -997,7 +871,7 @@ pub(crate) fn node(
         return Ok(Some(node));
     }
     let (from, to) = super::node_bounds(prefix);
-    range_probe();
+    crate::probe::count(crate::probe::Site::RangeFlatRead, 1);
     let mut main = view.head()?.range::<&[u8]>((
         Bound::Included(from.as_slice()),
         match &to {
@@ -1030,7 +904,7 @@ fn child_node(
     let mut child = [root_prefix, prefix.0].concat();
     for length in (0..=prefix.0.len()).rev() {
         child.truncate(root_prefix.len() + length);
-        exact_probe();
+        crate::probe::count(crate::probe::Site::ExactFlatGet, 1);
         if roots.get(child.as_slice())?.is_none() {
             continue;
         }
@@ -1043,7 +917,7 @@ fn child_node(
             Bound::Excluded(end) => Bound::Excluded((child, end.as_slice())),
             Bound::Unbounded => Bound::Unbounded,
         };
-        range_probe();
+        crate::probe::count(crate::probe::Site::RangeFlatRead, 1);
         let mut rows = view
             .child_head()?
             .range::<(&[u8], &[u8])>((Bound::Included((child, child_from.as_slice())), upper))?;
@@ -1108,7 +982,7 @@ pub(crate) fn reconstructed(
     block: u32,
     root: &H256,
 ) -> Result<MerkleValues, StoreError> {
-    reconstruction();
+    crate::probe::count(crate::probe::Site::Reconstruction, 1);
     let (values, _) = merkle(publication, block, None, chain)?;
     if values.root() != *root {
         return Err(StoreError::RecordMismatch);
@@ -1171,10 +1045,10 @@ pub(crate) fn value_of<T>(
 ) -> Result<T, StoreError> {
     let Target { child, key } = *target;
     let Layers { block, branch } = layers;
-    value_entered();
-    value_read();
+    crate::probe::reach(crate::probe::Site::ValueEntered);
+    crate::probe::count(crate::probe::Site::ValueRead, 1);
     if child.is_none() && key == sp_storage::well_known_keys::CODE {
-        code_read();
+        crate::probe::count(crate::probe::Site::CodeValueRead, 1);
     }
     let entry = match child {
         None => Entry::of(key),
@@ -1251,7 +1125,7 @@ fn flat_value<T>(
     let Target { child, key } = *target;
     let row = match child {
         None => {
-            reads::record(|counts| counts.flat_probes += 1);
+            crate::probe::count(crate::probe::Site::FlatProbe, 1);
             let view = &published.published.view;
             crate::state::flat::live(view.head()?, view.values()?, &key)?
         }
@@ -1267,7 +1141,7 @@ fn flat_value<T>(
             selection.flat(published, selected, key, admit)?
         }
     };
-    reads::record(|counts| counts.flat_answers += 1);
+    crate::probe::count(crate::probe::Site::FlatAnswer, 1);
     let found = row.as_ref().and_then(crate::state::flat::Found::value);
     receive(
         found.map(|value| StorageBytes { hashed: value.hashed, bytes: Cow::Borrowed(value.bytes) }),
@@ -1360,7 +1234,7 @@ impl Selections {
         }) {
             Ok(at) => at,
             Err(at) => {
-                reads::record(|counts| counts.selections += 1);
+                crate::probe::count(crate::probe::Site::Selection, 1);
                 let entry = match child {
                     Some(child) => Entry::Child(Box::from(child.storage_key())),
                     None => Entry::Main(Entry::of(key).into_owned()),
@@ -1501,8 +1375,8 @@ impl Selection {
     ) -> Result<Option<crate::import::history::point::FlatRow>, StoreError> {
         match &mut self.child {
             Some(child) => {
-                reads::record(|counts| counts.flat_probes += 1);
-                crate::history::point_got();
+                crate::probe::count(crate::probe::Site::FlatProbe, 1);
+                crate::probe::count(crate::probe::Site::FlatRowGot, 1);
                 child.encoded.truncate(child.prefix);
                 self.charge.reserve(&mut child.encoded, key.len())?;
                 child.encoded.extend_from_slice(key);
@@ -1668,7 +1542,7 @@ impl Opened {
                 };
                 let charge = crate::import::charge(self.budget.as_ref(), workspace)?;
                 let reader = pin.into_region(&region, opening, bytes)?;
-                reads::record(|counts| counts.reader_opens += 1);
+                crate::probe::count(crate::probe::Site::ReaderOpen, 1);
                 slot.insert((region, reader, charge))
             }
         };
@@ -1697,7 +1571,7 @@ pub(crate) fn merkle(
         read_merkle(&pin, boundary, None, &mut base, &mut charge)?;
         read_merkle(&pin, at, Some(boundary), &mut values, &mut charge)?;
     } else {
-        table_opened();
+        crate::probe::count(crate::probe::Site::TableOpened, 1);
         let table_guard = published.read.open_table(MERKLE)?;
         let range = table_guard.iter()?;
         for row in range {
@@ -1839,40 +1713,9 @@ pub(crate) mod tests {
     use sp_state_machine::backend::AsTrieBackend as _;
     use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
     use std::collections::BTreeMap;
-    // claim(imports): the test module is its own module, so this declaration cannot join the file's own
-    use std::sync::mpsc;
 
-    type AtReturn = Box<dyn FnOnce(u64)>;
-
-    thread_local! {
-        #[expect(clippy::disallowed_types, reason = "a one-shot hook the code tests set through with_borrow_mut")]
-        pub(crate) static VALUE_ENTRY: core::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { core::cell::RefCell::new(None) };
-        /// Point reads that reached a source: a held block's change or `value`.
-        #[expect(clippy::disallowed_types, reason = "a counter of one thread")]
-        pub(crate) static VALUE_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-        #[expect(clippy::disallowed_types, reason = "a counter of one thread")]
-        pub(crate) static RECONSTRUCTIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-        #[expect(clippy::disallowed_types, reason = "a counter of one thread")]
-        pub(crate) static CODE_VALUES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-        /// Exact gets and range reads of flat tables on this thread.
-        #[expect(clippy::disallowed_types, reason = "a counter pair of one thread")]
-        pub(crate) static FLAT_PROBES: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
-        #[expect(clippy::disallowed_types, reason = "a counter of one thread")]
-        pub(crate) static NODE_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-        #[expect(clippy::disallowed_types, reason = "a counter of one thread")]
-        pub(crate) static VISITED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-        #[expect(clippy::disallowed_types, reason = "counters of one thread")]
-        pub(crate) static NATIVE_READS: core::cell::Cell<(u64, u64, u64, u64)> = const { core::cell::Cell::new((0, 0, 0, 0)) };
-        /// The least and greatest commit actually acquired since the last reset.
-        #[expect(clippy::disallowed_types, reason = "a Copy range of one thread")]
-        pub(crate) static ACQUIRED: core::cell::Cell<Option<(u64, u64)>> = const { core::cell::Cell::new(None) };
-        /// Catalogue lookups of an entry's latest snapshot on this thread.
-        #[expect(clippy::disallowed_types, reason = "a counter of one thread")]
-        pub(crate) static SNAPSHOT_LOOKUPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-        /// Runs as `Publication::at` returns a publication, before its caller reads through it.
-        #[expect(clippy::disallowed_types, reason = "a one-shot hook of one thread, taken and set whole")]
-        pub(crate) static AT_RETURN: core::cell::Cell<Option<AtReturn>> = const { core::cell::Cell::new(None) };
-    }
+    use crate::probe::Site;
+    use crate::probe::tests::{Hooked, Watch};
 
     impl Publication {
         /// A per-call reader's, starting at the current publication.
@@ -1886,8 +1729,66 @@ pub(crate) mod tests {
         store.state_at(hash, sc_client_api::TrieCacheContext::Untrusted).unwrap()
     }
 
-    fn assert_acquired(state: &crate::BlockTrie<crate::state::FlatStorage>) {
-        if let Some(commits) = ACQUIRED.get() {
+    /// The least and greatest commit the reads of this thread acquire while the watch lives.
+    pub(crate) fn watch_acquired() -> Watch<Option<(u64, u64)>> {
+        Watch::new(|acquired: &mut Option<(u64, u64)>, site: Site<'_>, _| {
+            if let Site::Acquired(commit) = site {
+                *acquired = Some(match *acquired {
+                    Some((first, last)) => (first.min(commit), last.max(commit)),
+                    None => (commit, commit),
+                });
+            }
+        })
+    }
+
+    /// Runs `hook` with the commit of the next publication a read of this thread acquires, and
+    /// returns the number of the hook, which is gone once it ran.
+    fn at_return(hook: impl FnOnce(u64) + Send + 'static) -> u64 {
+        let hook = parking_lot::Mutex::new(Some(hook));
+        crate::probe::tests::on(move |site, _| {
+            let Site::Acquired(commit) = site else { return Hooked::Again };
+            let taken = hook.lock().take();
+            if let Some(hook) = taken {
+                hook(commit);
+            }
+            Hooked::Done
+        })
+    }
+
+    /// The bytes, payload decodes, metadata decodes and cache hits of the native reads of this
+    /// thread while the watch lives.
+    pub(crate) fn watch_native_reads() -> Watch<(u64, u64, u64, u64)> {
+        Watch::new(|tally: &mut (u64, u64, u64, u64), site: Site<'_>, _| match site {
+            Site::NativeReads(crate::probe::Seen(reads)) => {
+                for crate::import::cursor::FileReads {
+                    file: _,
+                    bytes,
+                    payloads,
+                    metadata,
+                    cached,
+                } in reads
+                {
+                    *tally =
+                        (tally.0 + bytes, tally.1 + payloads, tally.2 + metadata, tally.3 + cached);
+                }
+            }
+            Site::FileReads(crate::probe::Seen(reads)) => {
+                *tally = (
+                    tally.0 + reads.requested_bytes,
+                    tally.1 + reads.unit_decodes,
+                    tally.2,
+                    tally.3 + reads.cache_hits,
+                );
+            }
+            _ => {}
+        })
+    }
+
+    fn assert_acquired(
+        acquired: &Watch<Option<(u64, u64)>>,
+        state: &crate::BlockTrie<crate::state::FlatStorage>,
+    ) {
+        if let Some(commits) = acquired.get() {
             let commit = state.flat().publication.installed.commit;
             assert_eq!(commits, (commit, commit), "every acquired commit is captured");
         }
@@ -2457,7 +2358,7 @@ pub(crate) mod tests {
             read += 1;
         }
         assert!(read > 1);
-        assert_eq!(budget.remaining_shared(), budget.limit(), "after {read} rows");
+        assert_eq!(budget.remaining(), budget.limit(), "after {read} rows");
         drop(rows);
     }
 
@@ -2815,9 +2716,9 @@ pub(crate) mod tests {
             "the captured source keeps the drained block's journal indexed"
         );
         crate::nodes::tests::clear(store.nodes());
-        ACQUIRED.set(None);
+        let acquired = watch_acquired();
         assert_eq!(captured.closest_merkle_value(&key(1)).unwrap(), expected);
-        assert_acquired(&captured);
+        assert_acquired(&acquired, &captured);
     }
 
     #[test]
@@ -2833,11 +2734,14 @@ pub(crate) mod tests {
         assert!(store.core().published.load().published.drained() > block.number);
         assert_ne!(store.core().published.load().commit, commit);
         store.core().values.clear();
-        AT_RETURN.set(Some(Box::new(move |used| {
+        let at_return = at_return(move |used| {
             assert_eq!(used, commit, "the point read uses its captured commit");
-        })));
+        });
         assert_eq!(captured.storage(&key(1)).unwrap(), Some(vec![1; 40]));
-        assert!(AT_RETURN.take().is_none(), "the uncached point read acquired its publication");
+        assert!(
+            !crate::probe::tests::has(at_return),
+            "the uncached point read acquired its publication"
+        );
         assert_eq!(captured.storage(&key(2)).unwrap(), None);
     }
 
@@ -2863,11 +2767,11 @@ pub(crate) mod tests {
             "the capture owns every selected transition after drain"
         );
         store.core().values.clear();
-        ACQUIRED.set(None);
+        let acquired = watch_acquired();
         for (key, value) in &writes {
             assert_eq!(captured.storage(key).unwrap().as_ref(), Some(value));
         }
-        assert_acquired(&captured);
+        assert_acquired(&acquired, &captured);
     }
 
     #[test]
@@ -2886,13 +2790,13 @@ pub(crate) mod tests {
 
         finalize(&store, &chain, &headers[1..]);
         crate::store::tests::drain(&store);
-        ACQUIRED.set(None);
+        let acquired = watch_acquired();
         assert_eq!(
             rows.next().unwrap().unwrap(),
             (writes[1].0.clone(), StorageBytes::hashed(writes[1].1.clone()))
         );
         assert!(rows.next().is_none());
-        assert_acquired(&captured);
+        assert_acquired(&acquired, &captured);
     }
 
     #[test]
@@ -2915,7 +2819,7 @@ pub(crate) mod tests {
         while store.core().published.load().published.drained() < top.number {
             crate::store::tests::drain(&store);
         }
-        ACQUIRED.set(None);
+        let acquired = watch_acquired();
         assert_eq!(
             rows.collect::<Result<Vec<_>, _>>().unwrap(),
             writes[1..]
@@ -2923,7 +2827,7 @@ pub(crate) mod tests {
                 .map(|(key, value)| (key.clone(), StorageBytes::hashed(value.clone())))
                 .collect::<Vec<_>>()
         );
-        assert_acquired(&captured);
+        assert_acquired(&acquired, &captured);
     }
 
     #[test]
@@ -2936,9 +2840,9 @@ pub(crate) mod tests {
         while store.core().published.load().published.drained() < headers[2].number {
             crate::store::tests::drain(&store);
         }
-        ACQUIRED.set(None);
+        let acquired = watch_acquired();
         assert_eq!(captured.merkle().unwrap().root(), headers[1].state_root);
-        assert_acquired(&captured);
+        assert_acquired(&acquired, &captured);
     }
 
     #[test]
@@ -2950,14 +2854,14 @@ pub(crate) mod tests {
         let original = Arc::downgrade(&captured.flat().publication.installed);
         crate::store::tests::drain(&store);
         assert_ne!(store.core().published.load().commit, original.upgrade().unwrap().commit);
-        ACQUIRED.set(None);
+        let acquired = watch_acquired();
         let ((source, bytes), work) =
             reads::tests::measure(|| crate::tests::allocated_bytes(|| captured.into_row_source()));
         assert_eq!(crate::tests::calls(), 0);
         assert_eq!(bytes, 0);
         assert_eq!(work.selections, 0);
         assert_eq!(work.reader_opens, 0);
-        assert_eq!(ACQUIRED.get(), None);
+        assert_eq!(acquired.get(), None);
         assert!(Arc::ptr_eq(&source.state.publication.installed, &original.upgrade().unwrap()));
         let _: &(dyn Send + Sync) = &source;
         drop(source);
@@ -3016,7 +2920,7 @@ pub(crate) mod tests {
         crate::store::tests::drain(&store);
         store.close_all().unwrap();
         let _ = store.prune().unwrap();
-        ACQUIRED.set(None);
+        let acquired = watch_acquired();
         assert_eq!(
             source.rows(None, &bounds).unwrap().collect::<Result<Vec<_>, _>>().unwrap(),
             expected
@@ -3027,7 +2931,7 @@ pub(crate) mod tests {
             let upper = b"z".to_vec();
             source.rows(Some(&child), &(Bound::Included(&lower), Bound::Included(&upper))).unwrap()
         };
-        assert_eq!(ACQUIRED.get(), Some((commit, commit)));
+        assert_eq!(acquired.get(), Some((commit, commit)));
         drop(source);
         assert!(original.upgrade().is_some());
         assert_eq!(first.collect::<Result<Vec<_>, _>>().unwrap(), expected[1..]);
@@ -3069,7 +2973,7 @@ pub(crate) mod tests {
                 identities: pins.values().filter(|pin| pin.strong_count() != 0).count(),
                 identity_owners: pins.values().map(std::sync::Weak::strong_count).sum(),
                 database_pages: pages,
-                charged_bytes: budget.limit() - budget.remaining_shared(),
+                charged_bytes: budget.limit() - budget.remaining(),
             }
         }
 
@@ -3101,7 +3005,7 @@ pub(crate) mod tests {
             Arc::get_mut(&mut flat.publication).unwrap().budget = Some(Arc::clone(budget));
             assert_eq!(reader.storage(b"k").unwrap(), Some(vec![1; 40]));
             assert_eq!(reader.child_storage(&child, b"a").unwrap(), Some(vec![7; 40]));
-            assert!(budget.remaining_shared() < budget.limit());
+            assert!(budget.remaining() < budget.limit());
         }
         let [held, control] = readers;
         drop(control);
@@ -3154,7 +3058,7 @@ pub(crate) mod tests {
         assert_eq!(held.storage(b"k").unwrap(), Some(vec![1; 40]));
         drop(held);
         assert!(
-            budgets[0].remaining_shared() < budgets[0].limit(),
+            budgets[0].remaining() < budgets[0].limit(),
             "the cursor still owns the capture's selections"
         );
         assert_eq!(cursor.next().unwrap().unwrap().0, b"z");
@@ -3309,11 +3213,11 @@ pub(crate) mod tests {
         let read = || {
             // Read the source rather than a cached answer.
             store.core().values.clear();
-            ACQUIRED.set(None);
+            let acquired = watch_acquired();
             for ((key, _), expected) in writes.iter().zip(&expected) {
                 assert_eq!(&captured.storage(key).unwrap(), expected);
             }
-            assert_acquired(&captured);
+            assert_acquired(&acquired, &captured);
         };
         read();
         for drained in &headers[1..] {
@@ -3445,12 +3349,12 @@ pub(crate) mod tests {
         assert_eq!(answers(&high), high_answers);
         for generation in 0..3 {
             crate::store::tests::drain(&store);
-            ACQUIRED.set(None);
+            let acquired = watch_acquired();
             assert_eq!(answers(&high), high_answers, "after drain {generation}");
-            assert_acquired(&high);
-            ACQUIRED.set(None);
+            assert_acquired(&acquired, &high);
+            let acquired = watch_acquired();
             assert_eq!(answers(&low), low_answers, "after drain {generation}");
-            assert_acquired(&low);
+            assert_acquired(&acquired, &low);
             assert_eq!(low.flat().publication.installed.commit, commit);
             assert_eq!(high.flat().publication.installed.commit, commit);
         }
@@ -3521,14 +3425,14 @@ pub(crate) mod tests {
             store.core().values.clear();
             let draining = Arc::clone(&store);
             let commit = publication.commit;
-            AT_RETURN.set(Some(Box::new(move |used| {
+            let at_return = at_return(move |used| {
                 assert_eq!(used, commit, "the read acquired its original commit");
                 crate::store::tests::drain(&draining)
-            })));
-            ACQUIRED.set(None);
+            });
+            let acquired = watch_acquired();
             assert_eq!(captured.storage(key).unwrap(), *value);
-            assert!(AT_RETURN.take().is_none(), "the drain ran inside the read");
-            assert_acquired(&captured);
+            assert!(!crate::probe::tests::has(at_return), "the drain ran inside the read");
+            assert_acquired(&acquired, &captured);
             assert!(Arc::ptr_eq(&publication, &captured.flat().publication.installed));
         }
         assert_eq!(store.core().published.load().published.drained(), block);
@@ -3577,8 +3481,8 @@ pub(crate) mod tests {
             let (key, value) = writes.last().unwrap();
             let held = store.state().unwrap();
             let path = store.core().directory.join("store.redb");
-            let (entered, entering) = mpsc::sync_channel(1);
-            let (resume, resumed) = mpsc::sync_channel(1);
+            let (entered, entering) = std::sync::mpsc::sync_channel(1);
+            let (resume, resumed) = std::sync::mpsc::sync_channel(1);
             let resumed = parking_lot::Mutex::new(resumed);
             let once = core::sync::atomic::AtomicBool::new(false);
             let observer: crate::sync::testing::Observer = Arc::new(move |_, syncing, _| {
@@ -3588,7 +3492,7 @@ pub(crate) mod tests {
                 }
             });
             let observing = crate::sync::testing::observe(&store.core().directory, observer);
-            let (answered, answer) = mpsc::sync_channel(2);
+            let (answered, answer) = std::sync::mpsc::sync_channel(2);
             std::thread::scope(|scope| {
                 let writing = scope.spawn(|| match writer {
                     "drain" => store.drain(&store.closing().lock(), None),
@@ -3696,7 +3600,7 @@ pub(crate) mod tests {
                     closing: Arc::new(
                         rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
                     ),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
@@ -3729,14 +3633,14 @@ pub(crate) mod tests {
             for number in 4092..=4094 {
                 let state = state(&store, number);
                 let raw = Some(vec![(number - 4092) as u8; 64]);
-                let clones = store.identity_clones();
+                let clones = crate::probe::tests::counted(Site::IdentityShared);
                 assert_eq!(state.storage(b"raw").unwrap(), raw);
-                first.push(store.identity_clones() - clones);
+                first.push(crate::probe::tests::counted(Site::IdentityShared) - clones);
                 store.core().values.clear();
-                let clones = store.identity_clones();
+                let clones = crate::probe::tests::counted(Site::IdentityShared);
                 assert_eq!(state.storage(b"raw").unwrap(), raw);
                 assert_eq!(
-                    store.identity_clones(),
+                    crate::probe::tests::counted(Site::IdentityShared),
                     clones,
                     "a held entry's later reads share no identity"
                 );
@@ -3754,7 +3658,7 @@ pub(crate) mod tests {
         };
         // reason: the receiver outlives the scope's join, so a reader released after the timeout
         // still delivers its result.
-        let (sent, received) = mpsc::sync_channel(1);
+        let (sent, received) = std::sync::mpsc::sync_channel(1);
         std::thread::scope(|scope| {
             // reason: the guard lives inside the scope, so a timed-out reader is released by the
             // unwinding guard before the scope joins it.
@@ -3792,7 +3696,7 @@ pub(crate) mod tests {
             let _ = pairs.next().unwrap().unwrap();
         }
         // reason: the iterations' sources shared their identities and released them above.
-        let clones = store.identity_clones();
+        let clones = crate::probe::tests::counted(Site::IdentityShared);
         let head = store.authority_set().head().unwrap().clone();
         let kind = Kind::Chain(file::Chain::Block);
         let selected = store
@@ -3839,7 +3743,7 @@ pub(crate) mod tests {
             if store.chain().extension().timestamp().is_some() { timestamps } else { 0 };
         assert!(bodies + selected + timestamp_files > 0);
         let captured = store.blocks(&head, 1..=4094, None).unwrap();
-        assert_eq!(store.identity_clones(), clones);
+        assert_eq!(crate::probe::tests::counted(Site::IdentityShared), clones);
         assert_eq!(owners(&store), owned);
         let read = || {
             captured
@@ -3855,7 +3759,11 @@ pub(crate) mod tests {
         let headers = read();
         assert!(headers > 0, "the capture reads kept headers");
         assert_eq!(read(), headers);
-        assert_eq!(store.identity_clones(), clones, "closed-header reads clone no identity");
+        assert_eq!(
+            crate::probe::tests::counted(Site::IdentityShared),
+            clones,
+            "closed-header reads clone no identity"
+        );
         assert_eq!(owners(&store), owned, "repeated reads keep no new direct owners");
         drop(captured);
         assert_eq!(owners(&store), owned);
@@ -3941,7 +3849,7 @@ pub(crate) mod tests {
         let mut admitted = std::collections::BTreeSet::new();
         for block in [blocks + 5, blocks + sources / 2 * interval + 7, 2 * blocks - 1] {
             let mut charge = Charge::default();
-            crate::history::tests::POINT_GETS.set(0);
+            crate::probe::tests::clear(Site::FlatRowGot);
             let (row, reads) = crate::import::history::point::tests::exact(
                 store.core(),
                 &store.chain().genesis_hash(),
@@ -3960,7 +3868,7 @@ pub(crate) mod tests {
                 Some(StorageBytes::inline(block.to_le_bytes().as_slice()))
             );
             assert_eq!(
-                crate::history::tests::POINT_GETS.get(),
+                crate::probe::tests::counted(Site::FlatRowGot),
                 0,
                 "{block}: the key index answers"
             );
@@ -4098,17 +4006,17 @@ pub(crate) mod tests {
         let published = store.core().published.load_full();
         let entry = Entry::Child(b"later".as_slice().into());
         let budget = Arc::new(Budget::new(1024).unwrap());
-        let available = budget.remaining_shared();
+        let available = budget.remaining();
         let mut selection = Selection::new(&published, 0, &entry, 4, Some(&budget)).unwrap();
         let capacity = selection.child.as_ref().unwrap().encoded.capacity();
-        let remaining = budget.remaining_shared();
+        let remaining = budget.remaining();
         let longer = vec![9; 256];
         assert!(
             selection.flat(&published, &entry, &longer, &mut Charge::default()).unwrap().is_none()
         );
         let grown = selection.child.as_ref().unwrap().encoded.capacity();
         assert!(grown > capacity);
-        assert_eq!(remaining - budget.remaining_shared(), grown - capacity);
+        assert_eq!(remaining - budget.remaining(), grown - capacity);
         for key in [longer.as_slice(), &[9; 4]] {
             let (row, bytes) = crate::tests::allocated_bytes(|| {
                 selection.flat(&published, &entry, key, &mut Charge::default())
@@ -4117,7 +4025,7 @@ pub(crate) mod tests {
             assert_eq!(crate::tests::calls(), 0);
             assert_eq!(bytes, 0);
         }
-        let remaining = budget.remaining_shared();
+        let remaining = budget.remaining();
         let oversized = vec![9; available];
         let error = selection
             .flat(&published, &entry, &oversized, &mut Charge::default())
@@ -4125,9 +4033,9 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
         assert_eq!(selection.child.as_ref().unwrap().encoded.capacity(), grown);
-        assert_eq!(budget.remaining_shared(), remaining);
+        assert_eq!(budget.remaining(), remaining);
         drop(selection);
-        assert_eq!(budget.remaining_shared(), available);
+        assert_eq!(budget.remaining(), available);
     }
 
     /// Distinct keys of one entry read through one State at a closed block select the entry's
@@ -4140,21 +4048,21 @@ pub(crate) mod tests {
         let block = crate::store::SEGMENT_BLOCKS + 8;
         assert!(store.core().published.load().published.drained() > block);
         let state = state(store, block);
-        file::raw::tests::reads::reset(
+        let reads = file::raw::tests::reads::reset(
             [crate::store::tests::pool(store), store.closing_pool()],
             64,
         );
-        SNAPSHOT_LOOKUPS.set(0);
+        crate::probe::tests::clear(Site::SnapshotLookup);
         for key in &keys {
             assert_eq!(state.storage(key).unwrap(), Some(vec![key[32]; 8]));
         }
-        assert_eq!(SNAPSHOT_LOOKUPS.get(), 1, "catalogue lookups");
+        assert_eq!(crate::probe::tests::counted(Site::SnapshotLookup), 1, "catalogue lookups");
         let opens: Vec<_> = store
             .capture()
             .unwrap()
             .records()
             .map(|crate::testing::RecordEntry { kind, from, record }| {
-                let opens = file::raw::tests::reads::of(record.file.hash()).opens;
+                let opens = reads.of(record.file.hash()).opens;
                 (kind.clone(), from, opens)
             })
             .filter(|(_, _, opens)| *opens > 0)
@@ -4191,13 +4099,13 @@ pub(crate) mod tests {
             .unwrap();
         assert!(expected.is_none());
         let fresh = state(store, block);
-        file::raw::tests::reads::reset(
+        let reads = file::raw::tests::reads::reset(
             [crate::store::tests::pool(store), store.closing_pool()],
             64,
         );
         assert_eq!(fresh.storage(&key).unwrap(), expected);
         assert_eq!(
-            file::raw::tests::reads::of(kept.record().file.hash()).opens,
+            reads.of(kept.record().file.hash()).opens,
             0,
             "a fence-excluded file needs no reader or workspace"
         );
@@ -4210,7 +4118,7 @@ pub(crate) mod tests {
         let (mut history, keys) = entry_history();
         let block = crate::store::SEGMENT_BLOCKS + 8;
         let lookups = |publication: &Publication, block: u32| {
-            SNAPSHOT_LOOKUPS.set(0);
+            crate::probe::tests::clear(Site::SnapshotLookup);
             let published = publication.at(block).unwrap();
             let _ = Selections::of(
                 &mut publication.selections.lock(),
@@ -4220,7 +4128,7 @@ pub(crate) mod tests {
                 None,
             )
             .unwrap();
-            SNAPSHOT_LOOKUPS.get()
+            crate::probe::tests::counted(Site::SnapshotLookup)
         };
         let first = Publication::current(history.store.core());
         assert_eq!(lookups(&first, block), 1);
@@ -4234,13 +4142,13 @@ pub(crate) mod tests {
         assert_eq!(lookups(&first, block + 1), 0, "the first reader kept its selection");
     }
 
-    fn opened(store: &crate::Store) -> Vec<(Kind, u32)> {
+    fn opened(store: &crate::Store, reads: &file::raw::tests::reads::Sink) -> Vec<(Kind, u32)> {
         store
             .capture()
             .unwrap()
             .records()
             .filter(|crate::testing::RecordEntry { kind: _, from: _, record }| {
-                file::raw::tests::reads::of(record.file.hash()).opens > 0
+                reads.of(record.file.hash()).opens > 0
             })
             .map(|crate::testing::RecordEntry { kind, from, record: _ }| (kind.clone(), from))
             .collect()
@@ -4269,14 +4177,14 @@ pub(crate) mod tests {
         let store = &history.store;
         assert_eq!(store.core().published.load().published.drained(), start + 5);
         store.core().cache.clear();
-        file::raw::tests::reads::reset(
+        let reads = file::raw::tests::reads::reset(
             [crate::store::tests::pool(store), store.closing_pool()],
             64,
         );
         let publication = Publication::current(store.core());
         let (actual, _) = merkle(&publication, start + 2, None, &chain).unwrap();
         assert_eq!(actual, expected.unwrap());
-        assert_eq!(opened(store), vec![(Kind::Chain(file::Chain::Merkle), start + 2)]);
+        assert_eq!(opened(store, &reads), vec![(Kind::Chain(file::Chain::Merkle), start + 2)]);
     }
 
     fn recent_point_reads(segments: u32) -> (usize, usize) {
@@ -4293,7 +4201,7 @@ pub(crate) mod tests {
         crate::store::tests::drain(&history.store);
         let store = &history.store;
         let entry = Entry::Main(Entry::of(&key).into_owned());
-        crate::history::tests::POINT_GETS.set(0);
+        crate::probe::tests::clear(Site::FlatRowGot);
         let (row, reads) = crate::import::history::point::tests::exact(
             store.core(),
             &store.chain().genesis_hash(),
@@ -4307,7 +4215,7 @@ pub(crate) mod tests {
         );
         let row = row.unwrap().unwrap();
         assert_eq!(row.block, block);
-        (usize::try_from(crate::history::tests::POINT_GETS.get()).unwrap(), reads.len())
+        (crate::probe::tests::counted(Site::FlatRowGot), reads.len())
     }
 
     /// A recent point read below the drained state takes no flat row get, its range's key

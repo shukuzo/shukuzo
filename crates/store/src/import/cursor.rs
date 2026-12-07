@@ -1747,13 +1747,13 @@ mod tests {
             let mut workspace = budget.charge(0).unwrap();
             let first = rows.copied(&mut workspace, &|_| Ok(()), None, target).unwrap().unwrap();
             assert!(first.len() > 1 && first.len() < 64);
-            assert!(budget.remaining_shared() < limit);
+            assert!(budget.remaining() < limit);
             let mut found: Vec<_> = first.into_iter().map(|row| row.block).collect();
             while let Some(page) = rows.copied(&mut workspace, &|_| Ok(()), None, target).unwrap() {
                 found.extend(page.into_iter().map(|row| row.block));
             }
             assert_eq!(found, super::ordered(values.clone(), direction).collect::<Vec<_>>());
-            assert_eq!(budget.remaining_shared(), limit);
+            assert_eq!(budget.remaining(), limit);
 
             let clipped = 3..=62;
             let mut counter = Rows::new(
@@ -1798,7 +1798,7 @@ mod tests {
         };
         let pass = file.rows.block_scan_bytes().unwrap() - reader;
         assert!(file.workspace >= reader, "{reader} of {}", file.workspace);
-        assert_eq!(MAX_BUDGET_BYTES - budget.remaining_shared(), file.workspace);
+        assert_eq!(MAX_BUDGET_BYTES - budget.remaining(), file.workspace);
         let copied: usize = page.iter().map(crate::file::raw::Row::capacity).sum();
         let cursor = size_of::<super::FileCursor<'_>>()
             + rows.reads.capacity() * size_of::<super::FileReads>()
@@ -1843,14 +1843,14 @@ mod tests {
             &mut workspace,
             &|bytes| {
                 output.lock().resize(bytes)?;
-                totals.lock().push(limit - budget.remaining_shared());
+                totals.lock().push(limit - budget.remaining());
                 Ok(())
             },
             None,
         );
         let first = page.map(|page| page.unwrap().first().unwrap().block);
         output.lock().resize(rows.retained_output_bytes().unwrap()).unwrap();
-        (first, totals.into_inner(), limit - budget.remaining_shared())
+        (first, totals.into_inner(), limit - budget.remaining())
     }
 
     /// The little-endian block number of each of 64 blocks.
@@ -2016,7 +2016,7 @@ mod tests {
         budget: &shukuzo_core::memory::Budget,
         bound: core::num::NonZeroUsize,
     ) {
-        let initial = budget.remaining_shared();
+        let initial = budget.remaining();
         let boundary = counter.first;
         let refused = counter.count_storage(
             workspace,
@@ -2026,7 +2026,7 @@ mod tests {
         );
         assert_eq!(refused.unwrap_err().kind(), crate::ErrorKind::Exhausted);
         assert_eq!(counter.first, boundary);
-        assert_eq!(budget.remaining_shared(), initial);
+        assert_eq!(budget.remaining(), initial);
 
         let calls = parking_lot::Mutex::new(0_usize);
         let active = || {
@@ -2037,13 +2037,13 @@ mod tests {
         let cancelled = counter.count_storage(workspace, &|_| Ok(()), Some(&active), bound);
         assert!(matches!(cancelled, Err(crate::StoreError::QueryClosed)));
         assert_eq!(counter.first, boundary);
-        assert_eq!(budget.remaining_shared(), initial);
+        assert_eq!(budget.remaining(), initial);
         assert_eq!(
             counter.count_storage(workspace, &|_| Ok(()), None, bound).unwrap(),
             Some(expected),
         );
         assert_eq!(counter.count_storage(workspace, &|_| Ok(()), None, bound).unwrap(), None);
-        assert_eq!(budget.remaining_shared(), initial);
+        assert_eq!(budget.remaining(), initial);
     }
 
     #[test]

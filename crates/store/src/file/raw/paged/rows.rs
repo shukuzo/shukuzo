@@ -13,22 +13,6 @@ use crate::file::raw::paged::{At, Loaded, Pages, ROWS, SEGMENT, Version, native_
 use crate::file::raw::{Reads, Row, StorageRow, Workspace, length, size};
 use crate::generation::Direction;
 
-/// Counts one decoded key-order run, for the tests that prove how many runs a read decodes.
-fn count_run() {
-    cfg_select! {
-        test => tests::KEY_RUNS.set(tests::KEY_RUNS.get() + 1),
-        _ => {}
-    }
-}
-
-/// Counts one version a key-order reader walked, for the tests that prove how many it walks.
-pub(crate) fn count_version() {
-    cfg_select! {
-        test => tests::KEY_VERSIONS.set(tests::KEY_VERSIONS.get() + 1),
-        _ => {}
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Next {
     index: usize,
@@ -517,7 +501,7 @@ impl<'file> KeyRows<'file> {
                     continue;
                 }
                 let mut run = self.pages.placed(at)?;
-                count_run();
+                crate::probe::count(crate::probe::Site::KeyRunDecoded, 1);
                 if RESOLVE_ARRAYS {
                     self.pages.resolve(&mut run).map_err(|error| self.pages.error(error))?;
                 }
@@ -1129,27 +1113,16 @@ impl<'file> BlockRows<'file> {
 #[cfg(test)]
 mod tests {
     use crate::file::raw::paged::rows::KeyRows;
-    use crate::file::raw::paged::tests::reader::LOADS;
     use crate::file::raw::paged::tests::{open, segment};
     use crate::file::raw::storage;
     use shukuzo_core::merkle::StorageBytes;
 
-    std::thread_local! {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "a per-thread counter of runs a test reader decoded, read back by the same thread"
-        )]
-        pub(super) static KEY_RUNS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-        #[expect(
-            clippy::disallowed_types,
-            reason = "a per-thread counter of versions a test reader walked, read back by the same thread"
-        )]
-        pub(super) static KEY_VERSIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    }
-
     impl KeyRows<'_> {
         pub(crate) fn key_counts() -> (usize, usize) {
-            (KEY_RUNS.get(), KEY_VERSIONS.get())
+            (
+                crate::probe::tests::counted(crate::probe::Site::KeyRunDecoded),
+                crate::probe::tests::counted(crate::probe::Site::KeyVersionWalked),
+            )
         }
 
         pub(crate) fn reads(&self) -> &super::Reads {
@@ -1340,7 +1313,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let mut rows = KeyRows::new(open(&file, &descriptor), 32..=63, None);
             rows.seek_versions(key.to_vec());
-            let before = LOADS.get();
+            let before = crate::probe::tests::counted(crate::probe::Site::RunLoaded);
             let mut actual = Vec::new();
             while let Some(required) = rows.required().unwrap() {
                 for row in rows.read(required).unwrap().unwrap() {
@@ -1355,7 +1328,7 @@ mod tests {
             }
             assert_eq!(actual, expected);
             assert_eq!(
-                LOADS.get() - before,
+                crate::probe::tests::counted(crate::probe::Site::RunLoaded) - before,
                 usize::from(!expected.is_empty()),
                 "only the requested run is loaded for {selected}"
             );

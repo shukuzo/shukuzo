@@ -112,7 +112,7 @@ fn recovery_heap_stays_within_its_limit() {
                             pools: crate::Pools {
                                 state: Arc::clone(&pool),
                                 closing: Arc::clone(&closing),
-                                sync: crate::sync::testing::observed,
+                                effects: crate::sync::testing::observed,
                             },
                             budgets: crate::Budgets { cache_bytes: 64 << 20 },
                             hasher: crate::SeedableRandomState::fixed(),
@@ -162,7 +162,7 @@ fn finality_preserves_transition_owners() {
                 .collect::<Vec<_>>()
         };
         let published = store.core.published.load_full();
-        let updates = store.core.root_updates[0].load(core::sync::atomic::Ordering::Relaxed);
+        let updates = crate::sync::testing::counts(&store).root_updates;
         let route = headers.iter().collect::<Vec<_>>();
         let proof = chain.justify(headers.last().unwrap());
         let flushes = store.core.writes.flushed.get();
@@ -190,7 +190,7 @@ fn finality_preserves_transition_owners() {
             "finality blocks={blocks} payloads={} generations={generations} handles={} inventory_rows={} inventory_replaced={inventory_replaced} publications={} root_updates={} flushes={} reloads={} reload_bytes={} call_peak={peak}",
             payloads.len(), handles.len(), committed.published.merkle.elements().len(),
             committed.commit - published.commit,
-            store.core.root_updates[0].load(core::sync::atomic::Ordering::Relaxed) - updates,
+            crate::sync::testing::counts(&store).root_updates - updates,
             store.core.writes.flushed.get() - flushes, journals.peak, journals.peak_bytes,
         )
         .unwrap();
@@ -199,7 +199,7 @@ fn finality_preserves_transition_owners() {
         assert_eq!(journals.peak, 0);
         assert_eq!(handles.len(), payloads.len());
         assert_eq!(store.tree.read().len(), 0);
-        assert_eq!(store.core.root_updates[0].load(core::sync::atomic::Ordering::Relaxed), updates);
+        assert_eq!(crate::sync::testing::counts(&store).root_updates, updates);
         for (handle, payload) in handles.iter().zip(&payloads) {
             assert!(Arc::ptr_eq(&handle.payload().unwrap(), &payload.upgrade().unwrap()));
         }

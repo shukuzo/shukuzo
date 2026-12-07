@@ -1136,7 +1136,7 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1165,9 +1165,9 @@ pub(crate) mod tests {
         assert!(futures::poll!(owner.as_mut()).is_pending());
         drop(held);
         owner.await.unwrap();
-        assert_eq!(root.remaining_shared(), 0);
+        assert_eq!(root.remaining(), 0);
         drop(request);
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1193,7 +1193,7 @@ pub(crate) mod tests {
             if released {
                 drop(held);
                 drop(waiting.await.unwrap());
-                assert_eq!(root.remaining_shared(), 0);
+                assert_eq!(root.remaining(), 0);
             } else {
                 tokio::time::advance(TARGET / 2).await;
                 let Err(error) = waiting.await else { panic!("held workspace was admitted") };
@@ -1202,7 +1202,7 @@ pub(crate) mod tests {
             }
             drop(request);
             drop(view);
-            assert_eq!(root.remaining_shared(), root.limit());
+            assert_eq!(root.remaining(), root.limit());
         }
     }
 
@@ -1237,7 +1237,7 @@ pub(crate) mod tests {
         tokio::time::advance(TARGET).await;
         assert_eq!(worker.await.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
         drop(held);
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1275,7 +1275,7 @@ pub(crate) mod tests {
         drop(reply);
         drop(request);
         drop(view);
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
     }
 
     #[tokio::test]
@@ -1291,14 +1291,14 @@ pub(crate) mod tests {
         let account = Arc::clone(&request.budget);
         let mut completing = Box::pin(account.completion());
         assert!(futures::FutureExt::now_or_never(completing.as_mut()).is_none());
-        assert_eq!(root.remaining_shared(), 0);
+        assert_eq!(root.remaining(), 0);
         drop(request);
         assert!(completing.await.is_err());
         drop(account);
-        assert_eq!(root.remaining_shared(), SMALL_BYTES);
+        assert_eq!(root.remaining(), SMALL_BYTES);
         assert_eq!(slots.available_permits(), 1);
         drop(held);
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1333,7 +1333,7 @@ pub(crate) mod tests {
             render(&view, &id, &[], |writer| {
                 writer.value(&payload)?;
                 peak.store(
-                    account.limit() - account.remaining_shared(),
+                    account.limit() - account.remaining(),
                     core::sync::atomic::Ordering::Relaxed,
                 );
                 Ok(())
@@ -1346,7 +1346,7 @@ pub(crate) mod tests {
         assert_eq!(observed.load(core::sync::atomic::Ordering::Relaxed), SMALL_BYTES);
         drop(request);
         drop(written);
-        assert_eq!(root.remaining_shared(), root.limit());
+        assert_eq!(root.remaining(), root.limit());
     }
 
     #[test]

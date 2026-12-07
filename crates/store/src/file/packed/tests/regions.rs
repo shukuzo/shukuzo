@@ -283,7 +283,7 @@ fn a_file_dictionary_is_prepared_once_per_process() {
         );
         (reader, opened, binding)
     };
-    let prepared = || crate::file::raw::tests::reads::DICTIONARY_PREPARES.get();
+    let prepared = || crate::probe::tests::counted(crate::probe::Site::DictionaryPrepared);
     let before = prepared();
     let mut held = Vec::new();
     for (index, entry) in [1_u8, 1, 1, 2].into_iter().enumerate() {

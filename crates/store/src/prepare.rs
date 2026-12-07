@@ -1,6 +1,5 @@
 //! A checked result belongs to one execution, then to that execution's import operation.
 use core::fmt;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parking_lot::{Mutex, MutexGuard};
@@ -22,16 +21,12 @@ pub(crate) type Active = Mutex<Option<Arc<Results>>>;
 #[clippy::has_significant_drop]
 pub(crate) struct Results {
     value: Mutex<Option<(Key, TrieUpdate)>>,
-    /// The store's count of held results, which the tests read; none outside them.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "every result of the store adds to the one count the tests read"
-    )]
-    held: [Arc<AtomicUsize>; crate::store::test_counters()],
+    /// The store whose effects take the results' events.
+    core: Arc<Core>,
 }
 impl Results {
-    fn new(core: &Core) -> Self {
-        Self { value: Mutex::new(None), held: core.prepared_root_results.clone() }
+    fn new(core: &Arc<Core>) -> Self {
+        Self { value: Mutex::new(None), core: Arc::clone(core) }
     }
     /// The held result's root for a request over `key` of exactly `main` and `children`.
     fn cached(
@@ -53,20 +48,15 @@ impl Results {
             return None;
         }
         let previous = value.take().map(|(_, update)| update);
-        for held in &self.held {
-            // reason: the count is a statistic; no other memory is published through it.
-            let _ = held.fetch_sub(1, Ordering::Relaxed);
-        }
+        drop(value);
+        self.core.report(&crate::sync::Event::ResultReleased);
         previous
     }
     fn record(&self, key: &Key, update: TrieUpdate) -> (H256, BackendTransaction<BlakeTwo256>) {
         let returned = (update.root, BackendTransaction::default());
         let previous = self.value.lock().replace((*key, update));
         if previous.is_none() {
-            for held in &self.held {
-                // reason: the count is a statistic; no other memory is published through it.
-                let _ = held.fetch_add(1, Ordering::Relaxed);
-            }
+            self.core.report(&crate::sync::Event::ResultHeld);
         }
         drop(previous);
         returned
@@ -74,10 +64,7 @@ impl Results {
     fn take(&self) -> Option<(Key, TrieUpdate)> {
         let result = self.value.lock().take();
         if result.is_some() {
-            for held in &self.held {
-                // reason: the count is a statistic; no other memory is published through it.
-                let _ = held.fetch_sub(1, Ordering::Relaxed);
-            }
+            self.core.report(&crate::sync::Event::ResultReleased);
         }
         result
     }
@@ -120,12 +107,6 @@ pub(crate) fn root_result(
 pub struct Scope<'active> {
     active: &'active Active,
     results: Arc<Results>,
-    /// The store's count of active scopes, which the tests read; none outside them.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "every scope of the store adds to the one count the tests read"
-    )]
-    active_count: [Arc<AtomicUsize>; crate::store::test_counters()],
 }
 impl fmt::Debug for Scope<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -133,18 +114,15 @@ impl fmt::Debug for Scope<'_> {
     }
 }
 impl<'active> Scope<'active> {
-    pub(crate) fn new(active: &'active Active, core: &Core) -> Self {
+    pub(crate) fn new(active: &'active Active, core: &Arc<Core>) -> Self {
         let results = Arc::new(Results::new(core));
         let mut attached = active.lock();
         // reason: the importer serializes preparations before creating their scope.
         assert!(attached.is_none(), "one active preparation per importer");
         *attached = Some(Arc::clone(&results));
         drop(attached);
-        for count in &core.active_preparations {
-            // reason: the count is a statistic; no other memory is published through it.
-            let _ = count.fetch_add(1, Ordering::Relaxed);
-        }
-        Self { active, results, active_count: core.active_preparations.clone() }
+        core.report(&crate::sync::Event::PreparationBegun);
+        Self { active, results }
     }
     /// Takes the result of the execution's last root request: the SDK drains its changes over
     /// that root, recomputing it through this scope whenever a write followed the request.
@@ -158,10 +136,7 @@ impl<'active> Scope<'active> {
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
         let _ = self.active.lock().take();
-        for count in &self.active_count {
-            // reason: the count is a statistic; no other memory is published through it.
-            let _ = count.fetch_sub(1, Ordering::Relaxed);
-        }
+        self.results.core.report(&crate::sync::Event::PreparationEnded);
         let _ = self.results.take();
     }
 }
@@ -249,6 +224,7 @@ impl Backend {
         assert!(handed.is_none(), "one handoff per prepared import");
         *handed = Some((*hash, handoff));
         drop(handed);
+        self.store.core().report(&crate::sync::Event::ResultHeld);
         Handed { store: &self.store }
     }
 }
@@ -265,7 +241,10 @@ impl fmt::Debug for Handed<'_> {
 }
 impl Drop for Handed<'_> {
     fn drop(&mut self) {
-        let _ = self.store.core().prepared.lock().take();
+        let taken = self.store.core().prepared.lock().take();
+        if taken.is_some() {
+            self.store.core().report(&crate::sync::Event::ResultReleased);
+        }
     }
 }
 fn unsupported() -> sp_blockchain::Error {
@@ -410,8 +389,9 @@ mod tests {
         }
         crate::unfinalized::normalize(&mut ordered, core::mem::swap);
         let key = Key::new(&H256::repeat_byte(1), StateVersion::V1);
-        let results =
-            Results { value: parking_lot::Mutex::new(None), held: [std::sync::Arc::default()] };
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::backend::tests::Signed::new().open(directory.path(), None);
+        let results = Results::new(store.core());
         let _ = results.record(&key, update_of(ordered, groups.clone()));
         let cached = results.cached(&key, &requested, &groups).map(|(root, _)| root);
         assert_eq!(cached, Some(H256::repeat_byte(2)));
@@ -425,8 +405,9 @@ mod tests {
     #[test]
     fn previous_takes_the_held_result_of_the_same_parent_and_version() {
         let parent = H256::repeat_byte(1);
-        let results =
-            Results { value: parking_lot::Mutex::new(None), held: [std::sync::Arc::default()] };
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::backend::tests::Signed::new().open(directory.path(), None);
+        let results = Results::new(store.core());
         let rows = |value: u8| vec![(vec![value], Some(vec![value]))];
         let _ =
             results.record(&Key::new(&parent, StateVersion::V1), update_of(rows(1), Vec::new()));
@@ -437,6 +418,6 @@ mod tests {
         assert!(
             results.cached(&Key::new(&parent, StateVersion::V1), &rows(1), &Vec::new()).is_none()
         );
-        assert_eq!(results.held[0].load(core::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(crate::sync::testing::counts(&store).root_results_held, 0);
     }
 }

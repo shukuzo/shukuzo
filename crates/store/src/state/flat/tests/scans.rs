@@ -2,7 +2,6 @@
 //! the oldest range: its first key, its step, a walk reopened per page as `state_getKeysPaged`
 //! reopens it, the rows its merge examines and the pages it reads.
 
-use crate::import::history::point::tests::{EXAMINED, VALUED};
 use crate::state::flat::tests::reads::{N, Writes, commit, value};
 use crate::state::{BlockTrie, FlatStorage};
 use crate::store::drain::tests::History;
@@ -66,12 +65,15 @@ fn scan(history: &History, prefix: &[u8], block: u32, expected: &[Vec<u8>]) -> S
         expected.first(),
         "first key at {block}"
     );
-    EXAMINED.set(0);
-    VALUED.set(0);
+    crate::probe::tests::clear(crate::probe::Site::MergeRowExamined);
+    crate::probe::tests::clear(crate::probe::Site::MergeValueRead);
     let head = walk(&continuous, prefix, prefix, 1);
     let rest = walk(&continuous, prefix, &head[0], keys);
     assert_eq!([head, rest].concat(), expected, "walk at {block}");
-    let (examined, valued) = (EXAMINED.get(), VALUED.get());
+    let (examined, valued) = (
+        crate::probe::tests::counted(crate::probe::Site::MergeRowExamined),
+        crate::probe::tests::counted(crate::probe::Site::MergeValueRead),
+    );
     let mut from = Vec::from(prefix);
     let mut found = Vec::new();
     loop {

@@ -1642,7 +1642,7 @@ async fn head_tables_follow_state_import() {
             pools: shukuzo_store::Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-                sync: shukuzo_store::sync::testing::observed,
+                effects: shukuzo_store::sync::testing::observed,
             },
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },

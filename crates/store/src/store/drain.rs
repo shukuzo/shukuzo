@@ -29,7 +29,7 @@ impl Store {
             return Ok(false);
         };
         let first = *blocks.start();
-        selected(1);
+        crate::probe::count(crate::probe::Site::DrainSelected, 1);
         let published = self.core.published.load_full();
         let base = published.read.open_table(MERKLE)?;
         // reason: only the closing owner changes the node indexes, at a drain or a close.
@@ -98,8 +98,9 @@ impl Store {
     /// Reports the prepared `blocks` and `segments`, then brings the segments and the node file
     /// to stable storage.
     fn sync_prepared(&self, blocks: usize, segments: usize) {
-        prepared(blocks, segments);
-        preparing();
+        crate::probe::count(crate::probe::Site::DrainBlocks, blocks);
+        crate::probe::count(crate::probe::Site::DrainOutputs, segments);
+        crate::probe::reach(crate::probe::Site::DrainPreparing);
         crate::close::synced(&self.core.directory, &self.core.writes);
         crate::nodes::file::synced(&self.core.directory, &self.core.writes);
     }
@@ -118,7 +119,7 @@ impl Store {
             first,
             journals.iter().map(|journal| journal.cursor()),
         )?;
-        loaded(journals.len());
+        crate::probe::count(crate::probe::Site::DrainLoaded, journals.len());
         drop(journals);
         Ok(file)
     }
@@ -155,45 +156,6 @@ fn record_drained(
             false
         })?;
     Ok(())
-}
-
-/// Records the generations the drain selected, for the tests that measure what it handles.
-fn selected(generations: usize) {
-    cfg_select! {
-        test => tests::counts::selected(generations),
-        _ => {
-            let _ = generations;
-        }
-    }
-}
-
-/// Records the journals the drain loaded, for the tests that measure what it handles.
-fn loaded(journals: usize) {
-    cfg_select! {
-        test => tests::counts::loaded(journals),
-        _ => {
-            let _ = journals;
-        }
-    }
-}
-
-/// Records the blocks and outputs the drain prepared, for the tests that measure what it handles.
-fn prepared(blocks: usize, outputs: usize) {
-    cfg_select! {
-        test => tests::counts::prepared(blocks, outputs),
-        _ => {
-            let _ = blocks;
-            let _ = outputs;
-        }
-    }
-}
-
-/// Records the memory held while the drain prepares, for the tests that measure what it handles.
-fn preparing() {
-    cfg_select! {
-        test => tests::counts::preparing(),
-        _ => {}
-    }
 }
 
 #[cfg(test)]

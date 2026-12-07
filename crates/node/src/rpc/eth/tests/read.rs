@@ -1,6 +1,5 @@
 use crate::rpc::eth::tests::{Native, invalid, native, raw_response, response, result};
 use crate::rpc::state_metadata_module;
-use core::sync::atomic::Ordering;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::backend::{
     Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
@@ -255,18 +254,18 @@ async fn direct_reads_share_the_state_call_memo() {
         .await,
         json!(format!("0x{}", hex::encode(&raw)))
     );
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(node.memo.executions(), 1);
     for rpc in ["eth_getBalance", "eth_getTransactionCount"] {
         assert_eq!(
             result(&node.module, rpc, json!([address, head.number])).await,
             expected(rpc, &raw)
         );
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 1);
+        assert_eq!(node.memo.executions(), 1);
     }
     for rpc in ["eth_chainId", "net_version"] {
         let raw = plain(&node, "EthereumRuntimeRPCApi_chain_id", &[], head.hash());
         assert_eq!(result(&node.module, rpc, json!([])).await, expected(rpc, &raw));
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), 2);
+        assert_eq!(node.memo.executions(), 2);
     }
 }
 
@@ -309,7 +308,7 @@ async fn unsupported_selectors_and_invalid_heights_do_not_execute() {
         future.push(json!(head.number + 1));
         assert_eq!(response(&node.module, rpc, json!(future)).await["error"]["code"], -32000);
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -320,7 +319,7 @@ async fn pending_nonce_reads_best_without_a_consensus_api() {
         result(&node.module, "eth_getTransactionCount", json!([addresses()[0], "pending"])).await,
         "0x10000000000000000000000000000000000000001",
     );
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -339,7 +338,7 @@ async fn invalid_raw_selectors_do_not_execute() {
         assert_eq!(answer["error"]["code"], -32602, "{request}: {answer}");
         assert_eq!(answer["error"]["message"], "Invalid params");
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -412,7 +411,7 @@ async fn a_memo_hit_cannot_read_below_the_kept_window() {
         ),
     );
     assert_eq!(result(&node.module, "eth_getBalance", parameters.clone()).await, expected);
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(node.memo.executions(), 1);
     node.store.record_first_kept_test(head.number).unwrap();
     let answer = response(&node.module, "eth_getBalance", parameters).await;
     assert_eq!(answer["error"]["code"], -32603, "{answer}");
@@ -424,7 +423,7 @@ async fn a_memo_hit_cannot_read_below_the_kept_window() {
         "{answer}"
     );
     assert!(answer.get("result").is_none());
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 1);
+    assert_eq!(node.memo.executions(), 1);
 }
 
 #[tokio::test]
@@ -506,7 +505,7 @@ async fn direct_reads_answer_uncached_with_one_serving_permit() {
         assert_eq!(answer.status(), http::StatusCode::OK);
         let answer: Value = serde_json::from_slice(answer.body()).unwrap();
         assert_eq!(answer["result"], expected, "{rpc}: {answer}");
-        assert_eq!(node.memo.executions().load(Ordering::Relaxed), index + 1);
+        assert_eq!(node.memo.executions(), index + 1);
         assert_eq!(node.pool.available_permits(), 1);
     }
     drop((server, methods));

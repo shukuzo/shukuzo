@@ -21,37 +21,36 @@ use crate::pruning::Pruning;
 use crate::store::{FILES, RESUME};
 use crate::{ErrorKind, Store, StoreError};
 
-thread_local! {
-    #[expect(clippy::disallowed_types, reason = "a counter the counting thread alone reads")]
-    pub(crate) static FIRST_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    #[expect(clippy::disallowed_types, reason = "a counter the counting thread alone reads")]
-    pub(crate) static REVISION_CHANGES: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-    #[expect(clippy::disallowed_types, reason = "a counter the counting thread alone reads")]
-    pub(crate) static SELECTIONS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-    #[expect(clippy::disallowed_types, reason = "a counter the counting thread alone reads")]
-    pub(crate) static CANDIDATES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the pruning thread alone sets the channel pair and takes it once at publication"
-    )]
-    pub(crate) static PUBLICATION_ENTRY: core::cell::Cell<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>> = const { core::cell::Cell::new(None) };
+/// The catalogue revision changes left for this thread's prunes to commit, one between each
+/// selection and its transaction; none until a test sets them.
+pub(crate) fn change_revisions() -> Arc<parking_lot::Mutex<u32>> {
+    let left = Arc::new(parking_lot::Mutex::new(0));
+    let changing = Arc::clone(&left);
+    let _ = crate::probe::tests::on(move |site, _| {
+        if let crate::probe::Site::PruneSelected(crate::probe::Seen(store)) = site {
+            let mut left = changing.lock();
+            if *left > 0 {
+                *left -= 1;
+                let write = store.core().db.begin_write().unwrap();
+                crate::store::catalogue_changed(
+                    &mut write.open_table(crate::store::CATALOGUE_REVISION).unwrap(),
+                )
+                .unwrap();
+                store.commit_flushed(write, store.core().facts()).unwrap();
+            }
+        }
+        crate::probe::tests::Hooked::Again
+    });
+    left
 }
 
-pub(crate) fn change_revision(store: &Store) -> Result<(), StoreError> {
-    if REVISION_CHANGES.get() > 0 {
-        REVISION_CHANGES.set(REVISION_CHANGES.get() - 1);
-        let write = store.core().db.begin_write()?;
-        crate::store::catalogue_changed(&mut write.open_table(crate::store::CATALOGUE_REVISION)?)?;
-        store.commit_flushed(write, store.core().facts())?;
-    }
-    Ok(())
-}
-
-pub(crate) fn hold_publication() {
-    if let Some((entered, proceed)) = PUBLICATION_ENTRY.take() {
+/// Holds this thread's next prune before it publishes: it sends on `entered`, then waits on
+/// `proceed`.
+pub(crate) fn hold_publication(entered: mpsc::SyncSender<()>, proceed: mpsc::Receiver<()>) {
+    crate::probe::tests::once(crate::probe::Site::PrunePublishing, move || {
         entered.send(()).unwrap();
         proceed.recv().unwrap();
-    }
+    });
 }
 
 fn chain() -> crate::chain::Request {
@@ -72,7 +71,7 @@ fn open(path: &Path, blocks: Option<NonZeroU32>) -> Arc<Store> {
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -1121,9 +1120,9 @@ fn pruning_selection_does_not_visit_kept_tails_or_archive_files() {
             let _ = file(&store, &kind, number..=number);
         }
         head(&store, 8197);
-        CANDIDATES.set(0);
+        crate::probe::tests::clear(crate::probe::Site::PruneCandidate);
         let _ = store.prune().unwrap();
-        visits.push(CANDIDATES.get());
+        visits.push(crate::probe::tests::counted(crate::probe::Site::PruneCandidate));
         assert!(!has(&store, &kind, 0));
         assert!(!has(&store, &kind, 4095));
         for number in 8096..=last {
@@ -1138,9 +1137,9 @@ fn pruning_selection_does_not_visit_kept_tails_or_archive_files() {
         let _ = file(&store, &kind, number..=number);
     }
     head(&store, 8196);
-    CANDIDATES.set(0);
+    crate::probe::tests::clear(crate::probe::Site::PruneCandidate);
     let _ = store.prune().unwrap();
-    assert_eq!(CANDIDATES.get(), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::PruneCandidate), 0);
     for number in [0, 4095, 8096, 8160] {
         assert!(has(&store, &kind, number));
     }
@@ -1183,11 +1182,12 @@ fn pruning_bounds_catalogue_revision_retries() {
         seed(&store);
         let kind = Kind::Chain(file::Chain::Merkle);
         let _ = file(&store, &kind, 4000..=4095);
-        SELECTIONS.set(0);
-        REVISION_CHANGES.set(changes);
+        crate::probe::tests::clear(crate::probe::Site::PruneSelection);
+        let left = change_revisions();
+        *left.lock() = changes;
         let result = store.prune();
-        assert_eq!(REVISION_CHANGES.get(), 0);
-        assert_eq!(SELECTIONS.get(), 2);
+        assert_eq!(*left.lock(), 0);
+        assert_eq!(crate::probe::tests::counted(crate::probe::Site::PruneSelection), 2);
         if changes == 1 {
             assert!(matches!(result, Ok(Some(_))), "{result:?}");
             assert!(!has(&store, &kind, 4000));
@@ -1270,7 +1270,7 @@ pub(crate) fn paused<T>(store: &Arc<Store>, during: impl FnOnce() -> T) -> (Opti
     let (proceed, proceeding) = mpsc::sync_channel(1);
     let pruning = Arc::clone(store);
     let pruner = thread::spawn(move || {
-        PUBLICATION_ENTRY.set(Some((entered, proceeding)));
+        hold_publication(entered, proceeding);
         pruning.prune()
     });
     entering.recv().unwrap();
@@ -1775,7 +1775,7 @@ fn the_window_changes_between_opens() {
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -1833,7 +1833,7 @@ fn a_store_without_a_recorded_first_kept_block_is_refused() {
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
@@ -1908,7 +1908,7 @@ fn archive_and_window_refuse_each_other() {
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
@@ -2039,7 +2039,7 @@ fn keeping(path: &Path, pruning: Pruning) -> Arc<Store> {
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -2087,9 +2087,9 @@ fn bodies_leave_by_their_own_count() {
 fn a_store_keeping_every_state_and_body_removes_nothing() {
     let directory = tempfile::tempdir().unwrap();
     let store = keeping(directory.path(), Pruning::default());
-    CANDIDATES.set(0);
+    crate::probe::tests::clear(crate::probe::Site::PruneCandidate);
     assert_eq!(store.prune().unwrap(), Some(0));
-    assert_eq!(CANDIDATES.get(), 0);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::PruneCandidate), 0);
     assert!(has(&store, &changes_of_a(), 4000));
     assert!(has(&store, &bodies(), 4000));
 }

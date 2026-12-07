@@ -273,7 +273,7 @@ async fn publication_capacity_is_reserved_before_any_fork_changes() {
     let mut forks = new_forks(best, &[], &options, node.queue());
     let before = forks.ready();
     let budget = Arc::clone(forks.queue.budget());
-    let charge = budget.charge(budget.remaining_shared()).unwrap();
+    let charge = budget.charge(budget.remaining()).unwrap();
     let answer = tokio::time::timeout(
         ANSWER,
         forks.submit(
@@ -898,9 +898,9 @@ async fn fork_selection_reserves_its_complete_publication_before_changing_best()
     let before = forks.ready();
     let budget = Arc::clone(forks.queue.budget());
     let available = before._charge.bytes();
-    let held = budget.charge(budget.remaining_shared() - available).unwrap();
+    let held = budget.charge(budget.remaining() - available).unwrap();
     assert!(matches!(forks.select(&hash), Err(Error::ImmediatelyDropped)));
-    assert_eq!(budget.remaining_shared(), available);
+    assert_eq!(budget.remaining(), available);
     assert!(Arc::ptr_eq(&before, &forks.ready()));
     assert_eq!(forks.best.at.block().hash, before.at());
     assert_eq!(forks.others[0].at.block().hash, hash);
@@ -926,7 +926,7 @@ async fn current_and_uncaptured_fork_selection_allocate_nothing_and_keep_ready()
     let mut forks = new_forks(best, &[], &options, node.queue());
     let ready = forks.ready();
     let budget = Arc::clone(forks.queue.budget());
-    let held = budget.charge(budget.remaining_shared()).unwrap();
+    let held = budget.charge(budget.remaining()).unwrap();
     for (hash, expected) in [(hash, true), (unknown, false)] {
         let before = shukuzo_test_utils::allocations::thread().unwrap();
         let selected = forks.select(&hash);

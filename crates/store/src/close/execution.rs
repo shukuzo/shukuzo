@@ -54,44 +54,6 @@ struct Reach {
     imported: Option<u32>,
 }
 
-/// Counts one catalogue read, for the test that proves a closing reads the catalogue once per range.
-fn catalogue_read() {
-    cfg_select! {
-        test => tests::CATALOGUE_READS.with(|count| count.set(count.get() + 1)),
-        _ => {}
-    }
-}
-
-/// Runs the step a test installed, before the recording takes its first lock.
-fn before_record(run: Option<&Run>) {
-    cfg_select! {
-        test => {
-            if let Some(run) = run {
-                tests::BEFORE_RECORD.with_borrow_mut(|hook| {
-                    if let Some(hook) = hook.take() {
-                        hook(run);
-                    }
-                });
-            }
-        }
-        _ => {
-            let _ = run;
-        }
-    }
-}
-
-/// Runs the step a test installed, between reading the floor and committing.
-fn before_commit() {
-    cfg_select! {
-        test => {
-            if let Some(hook) = tests::BEFORE_COMMIT.take() {
-                hook();
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Writes authenticated starting snapshots before the first historical block runs, or closes
 /// the execution's current range. Only the file catalogue changes; head progress stays local
 /// to the head's closing.
@@ -138,7 +100,7 @@ fn catalogue_holds(
 ) -> Result<CatalogueHolds, StoreError> {
     let starting = matches!(range, file::Range::Snapshot(_));
     let read = store.core().db.begin_read()?;
-    catalogue_read();
+    crate::probe::count(crate::probe::Site::CatalogueRead, 1);
     let files = read.open_table(crate::store::FILES)?;
     let bodies = !starting
         && close::holds(&files, &Kind::Storage(Storage::Changes(Entry::Extrinsics)), range)?;
@@ -429,12 +391,14 @@ pub(crate) fn validate(
     store: &crate::Store,
     recorded: Option<Recorded<'_>>,
 ) -> Result<bool, StoreError> {
-    before_record(recorded.as_ref().map(|recorded| recorded.run));
+    crate::probe::reach(crate::probe::Site::Recording(
+        recorded.as_ref().map(|recorded| crate::probe::Seen(recorded.run)),
+    ));
     let files_guard = store.core().files.write();
     let writing_guard = store.core().writing.lock();
     let (floor, trust) = crate::execution::validation::current(store, &writing_guard)?;
     // reason: a hook may install the next transaction's.
-    before_commit();
+    crate::probe::reach(crate::probe::Site::Committing);
     let current = store.core().published.load_full();
     let read = &current.read;
     let executed = recorded.as_ref().and_then(|recorded| executed_range(recorded, floor));
@@ -742,31 +706,8 @@ pub(crate) mod tests {
     use sp_trie::TrieMut as _;
 
     use super::*;
-    // claim(imports): the production import of this module is `Run` alone; the tests name `Backend` too.
-    use crate::execution::Backend;
-
-    thread_local! {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "a test counts catalogue reads of the thread that closes"
-        )]
-        pub(crate) static CATALOGUE_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-        #[expect(
-            clippy::disallowed_types,
-            reason = "a test installs a one-shot step that the closing thread takes and runs"
-        )]
-        pub(crate) static BEFORE_RECORD: core::cell::RefCell<Option<Hook>> = const { core::cell::RefCell::new(None) };
-        #[expect(
-            clippy::disallowed_types,
-            reason = "a test installs a one-shot step that the closing thread takes and runs"
-        )]
-        pub(crate) static BEFORE_COMMIT: core::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { core::cell::RefCell::new(None) };
-    }
 
     type Files = BTreeMap<(Kind, u32), Vec<u8>>;
-
-    /// A one-shot step a test runs on the closing thread.
-    type Hook = Box<dyn FnOnce(&Run)>;
 
     /// Historical writing keeps the authenticated body layout when state and body versions differ.
     #[test]
@@ -787,7 +728,7 @@ pub(crate) mod tests {
         }
         let parent = &chain.headers[0];
         assert_eq!(root, parent.state_root);
-        let backend = Backend::received(Arc::clone(&store), parent.number)
+        let backend = crate::execution::Backend::received(Arc::clone(&store), parent.number)
             .unwrap()
             .unwrap()
             .position_nodes(&pool)
@@ -1001,11 +942,12 @@ pub(crate) mod tests {
                     }
                 }
                 assert_eq!(root, parent.state_root);
-                let backend = Backend::received(Arc::clone(&historical), parent.number)
-                    .unwrap()
-                    .unwrap()
-                    .position_nodes(&nodes)
-                    .unwrap();
+                let backend =
+                    crate::execution::Backend::received(Arc::clone(&historical), parent.number)
+                        .unwrap()
+                        .unwrap()
+                        .position_nodes(&nodes)
+                        .unwrap();
                 let mut run = Run::new(Arc::clone(&backend), 1 << 20).unwrap();
                 for _ in 0..chain.blocks_per_file {
                     let changes = vec![
@@ -1228,7 +1170,7 @@ pub(crate) mod tests {
         }
         assert_eq!(root, boundary.state_root);
         let start = |store: &Arc<crate::Store>, nodes| {
-            let backend = Backend::received(Arc::clone(store), boundary.number)
+            let backend = crate::execution::Backend::received(Arc::clone(store), boundary.number)
                 .unwrap()
                 .unwrap()
                 .position_nodes(&nodes)
@@ -1370,10 +1312,17 @@ pub(crate) mod tests {
                 progress = Some(historical.unclosed().unwrap());
                 let writes = &historical.core().writes;
                 before = (writes.history_syncs.get(), writes.directory_syncs.get());
-                BEFORE_RECORD.with_borrow_mut(|hook| {
-                    *hook =
-                        Some(Box::new(move |run: &Run| spilled(run, blocks, every_block_writes)));
-                });
+                crate::probe::tests::once_at(
+                    "Recording",
+                    |site| matches!(site, crate::probe::Site::Recording(Some(_))),
+                    move |site| {
+                        let crate::probe::Site::Recording(Some(crate::probe::Seen(run))) = site
+                        else {
+                            return;
+                        };
+                        spilled(run, blocks, every_block_writes);
+                    },
+                );
             }
             run.apply_raw(
                 header.hash(),
@@ -1391,7 +1340,7 @@ pub(crate) mod tests {
             last = header;
         }
         assert!(
-            BEFORE_RECORD.with_borrow(|hook| hook.is_none()),
+            !crate::probe::tests::waiting_named("Recording"),
             "the range's last block recorded it"
         );
         let writes = &historical.core().writes;
@@ -1669,9 +1618,9 @@ pub(crate) mod tests {
     /// The starting snapshot and the range each open one FILES read transaction.
     #[test]
     fn historical_close_consumes_declared_empty_sources_and_bodies() {
-        CATALOGUE_READS.set(0);
+        crate::probe::tests::clear(crate::probe::Site::CatalogueRead);
         close_updates(Updates::default());
-        assert_eq!(CATALOGUE_READS.get(), 2);
+        assert_eq!(crate::probe::tests::counted(crate::probe::Site::CatalogueRead), 2);
     }
 
     /// Updating a present key does not add index membership after a range rebase.
@@ -1777,7 +1726,7 @@ pub(crate) mod tests {
         }
         let parent = &chain.headers[0];
         assert_eq!(root, parent.state_root);
-        let mut backend = Backend::received(Arc::clone(&store), parent.number)
+        let mut backend = crate::execution::Backend::received(Arc::clone(&store), parent.number)
             .unwrap()
             .unwrap()
             .position_nodes(&pool)
@@ -1795,11 +1744,11 @@ pub(crate) mod tests {
             let captured = Arc::clone(&store);
             let hash = chain.headers[0].hash();
             if !unpin_while_recording {
-                BEFORE_RECORD.with_borrow_mut(|hook| {
-                    *hook = Some(Box::new(move |_: &Run| {
-                        sc_client_api::backend::Backend::unpin_block(&*captured, hash);
-                    }));
-                });
+                crate::probe::tests::once_at(
+                    "Recording",
+                    |site| matches!(site, crate::probe::Site::Recording(Some(_))),
+                    move |_| sc_client_api::backend::Backend::unpin_block(&*captured, hash),
+                );
                 return None;
             }
             let (unpinned, waiting) = std::sync::mpsc::sync_channel(1);
@@ -1807,26 +1756,24 @@ pub(crate) mod tests {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
             let shared = Arc::clone(&waiting);
             let recording = Arc::clone(&store);
-            BEFORE_COMMIT.with_borrow_mut(|hook| {
-                *hook = Some(Box::new(move || {
-                    assert!(
-                        recording.core().writing.is_locked(),
-                        "the recording derives its floor under writing"
-                    );
-                    pool.spawn(move || {
-                        sc_client_api::backend::Backend::unpin_block(&*captured, hash);
-                        unpinned.send(()).unwrap();
-                    });
-                    let waiting = shared.lock();
-                    assert!(
-                        waiting
-                            .as_ref()
-                            .unwrap()
-                            .recv_timeout(core::time::Duration::from_millis(200))
-                            .is_err(),
-                        "an unpin waits for the recording that derived its floor"
-                    );
-                }));
+            crate::probe::tests::once(crate::probe::Site::Committing, move || {
+                assert!(
+                    recording.core().writing.is_locked(),
+                    "the recording derives its floor under writing"
+                );
+                pool.spawn(move || {
+                    sc_client_api::backend::Backend::unpin_block(&*captured, hash);
+                    unpinned.send(()).unwrap();
+                });
+                let waiting = shared.lock();
+                assert!(
+                    waiting
+                        .as_ref()
+                        .unwrap()
+                        .recv_timeout(core::time::Duration::from_millis(200))
+                        .is_err(),
+                    "an unpin waits for the recording that derived its floor"
+                );
             });
             Some(waiting)
         };
@@ -1888,7 +1835,7 @@ pub(crate) mod tests {
                 run.record().unwrap();
                 if restart && value == 9 {
                     drop((run, backend));
-                    backend = Backend::stored(&store, 1 << 20)
+                    backend = crate::execution::Backend::stored(&store, 1 << 20)
                         .unwrap()
                         .stored
                         .pop()
@@ -1919,7 +1866,7 @@ pub(crate) mod tests {
         if !record_each {
             if let Some(waiting) = armed {
                 assert!(
-                    BEFORE_COMMIT.with_borrow(|hook| hook.is_none()),
+                    !crate::probe::tests::waiting(crate::probe::Site::Committing),
                     "the recording derived its floor"
                 );
                 waiting
@@ -1936,7 +1883,7 @@ pub(crate) mod tests {
                 store.refresh_validated().unwrap();
             }
             assert!(
-                BEFORE_RECORD.with_borrow(|hook| hook.is_none()),
+                !crate::probe::tests::waiting_named("Recording"),
                 "the range's last block recorded it"
             );
             if slide {

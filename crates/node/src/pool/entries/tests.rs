@@ -136,7 +136,7 @@ fn failed_replacement_leaves_every_existing_owner_and_byte_count_intact() {
         entries.insert(entry(5, None, time, &budget)),
         Err(Error::ImmediatelyDropped)
     ));
-    let charge = budget.charge(budget.remaining_shared()).unwrap();
+    let charge = budget.charge(budget.remaining()).unwrap();
     assert!(matches!(
         entries.insert(entry(6, Some(1000), time, &budget)),
         Err(Error::ImmediatelyDropped)
@@ -234,14 +234,13 @@ fn entry_growth_is_charged_and_owners_return_after_each_removal() {
             let next = entry(id as u32, Some(1), time, &budget);
             owners.push(Arc::downgrade(&next.transaction));
             let old = entries.entries.capacity();
-            let remaining = budget.remaining_shared();
+            let remaining = budget.remaining();
             let before = shukuzo_test_utils::allocations::thread().unwrap();
             drop(entries.insert(next).unwrap());
             let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
             if old != entries.entries.capacity() {
                 assert!(
-                    allocated.bytes as usize
-                        <= remaining - budget.remaining_shared() + old * ENTRY_BYTES
+                    allocated.bytes as usize <= remaining - budget.remaining() + old * ENTRY_BYTES
                 );
             }
             assert_eq!(
@@ -255,16 +254,16 @@ fn entry_growth_is_charged_and_owners_return_after_each_removal() {
         assert!(owners.iter().all(|owner| owner.upgrade().is_some()));
         drop(removed);
         assert!(owners.iter().all(|owner| owner.upgrade().is_none()));
-        let empty = budget.remaining_shared();
+        let empty = budget.remaining();
         for id in 0..count {
             let next = entry(id as u32, Some(1), time, &budget);
             let hash = next.transaction.hash;
             drop(entries.insert(next).unwrap());
             drop(entries.remove(&[hash]).unwrap());
-            assert_eq!(budget.remaining_shared(), empty);
+            assert_eq!(budget.remaining(), empty);
         }
         drop(entries);
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 }
 
@@ -346,9 +345,9 @@ async fn retiring_validation_contexts_releases_pins_and_keeps_the_canonical_extr
     eventually(
         "entry metadata released",
         ANSWER,
-        || format!("{} of {} metadata bytes available", budget.remaining_shared(), budget.limit()),
+        || format!("{} of {} metadata bytes available", budget.remaining(), budget.limit()),
         node.died(),
-        async || budget.remaining_shared() == budget.limit(),
+        async || budget.remaining() == budget.limit(),
     )
     .await;
     node.shutdown().await;

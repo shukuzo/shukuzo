@@ -33,30 +33,6 @@ pub mod extension;
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// Counts a chain input hash, for the test that proves it is not rehashed.
-fn identified() {
-    cfg_select! {
-        test => tests::IDENTITIES.with(|count| count.set(count.get() + 1)),
-        _ => {}
-    }
-}
-
-/// Counts a chain input encoding, for the test that proves it is not re-encoded.
-fn encoded() {
-    cfg_select! {
-        test => tests::ENCODINGS.with(|count| count.set(count.get() + 1)),
-        _ => {}
-    }
-}
-
-/// Counts a chain input insert, for the test that proves finality never rewrites it.
-fn written() {
-    cfg_select! {
-        test => tests::WRITES.with(|count| count.set(count.get() + 1)),
-        _ => {}
-    }
-}
-
 /// Every field a Subtensor chain spec may hold: sc-chain-spec's `ClientSpec` and its `RawGenesis`
 /// (`chain_spec.rs:204-210,280-313`), the extensions Subtensor declares
 /// (`node/src/chain_spec/mod.rs`) and Shukuzo's own. Any other key refuses, naming it, so a
@@ -634,7 +610,7 @@ impl<N> Spec<N> {
 
     /// Genesis and inputs used to interpret history through the supplied finalized height.
     pub fn identity(&self, at: u32) -> (H256, H256) {
-        identified();
+        crate::probe::count(crate::probe::Site::ChainInputHashed, 1);
         (
             self.genesis_hash,
             BlakeTwo256::hash_of(&(
@@ -742,7 +718,7 @@ impl Chain {
     /// Keeps the complete configured inputs once, including future hard forks. Public identities
     /// still bind only the prefix consumed through their requested height.
     pub(crate) fn write(&self, write: &WriteTransaction) -> Result<bool, StoreError> {
-        encoded();
+        crate::probe::count(crate::probe::Site::ChainInputEncoded, 1);
         let bytes = [
             self.blocks_per_file.get().encode(),
             self.genesis_hash.encode(),
@@ -756,7 +732,7 @@ impl Chain {
             return Ok(false);
         }
         let _ = table.insert(0, bytes.as_slice())?;
-        written();
+        crate::probe::count(crate::probe::Site::ChainInputWritten, 1);
         Ok(true)
     }
 

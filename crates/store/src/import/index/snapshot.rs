@@ -260,20 +260,10 @@ fn write_run<'row>(
         output.write_all(&row.block.to_le_bytes()).map_err(StoreError::Write)?;
         output.write_all(&[u8::from(present)]).map_err(StoreError::Write)?;
         output.write_all(key).map_err(StoreError::Write)?;
-        written(TERM_HEADER_BYTES + key.len());
+        crate::probe::count(crate::probe::Site::TermBytesWritten, TERM_HEADER_BYTES + key.len());
     }
     output.flush().map_err(StoreError::Write)?;
     Ok(Run { path, level, _charge: charge })
-}
-
-/// Counts the bytes of one written term, for the test that bounds what the merge rewrites.
-fn written(bytes: usize) {
-    cfg_select! {
-        test => tests::WRITTEN_BYTES.set(tests::WRITTEN_BYTES.get() + bytes),
-        _ => {
-            let _ = bytes;
-        }
-    }
 }
 
 fn read_run(path: &std::path::Path) -> Result<BufReader<std::fs::File>, StoreError> {
@@ -1063,14 +1053,6 @@ pub(crate) mod tests {
         }
     }
 
-    thread_local! {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "a counter of one thread's written bytes, read back on that thread"
-        )]
-        pub(crate) static WRITTEN_BYTES: Cell<usize> = const { Cell::new(0) };
-    }
-
     /// A snapshot merging `files` kept files, its runs merged `fan_in` at a time.
     fn merged_files(store: &Store, budget: &Arc<Budget>, files: u8, fan_in: usize) -> Snapshot {
         let entry = Entry::Index(scale_info::Path { segments: vec!["generated".into()] });
@@ -1261,7 +1243,7 @@ pub(crate) mod tests {
         drop(source);
         assert!(weak.upgrade().is_some());
         assert!(path.exists());
-        assert!(budget.remaining_shared() < budget.limit());
+        assert!(budget.remaining() < budget.limit());
         let excluded = Default::default();
         let rows = file_terms(parts(&inputs), 1, &excluded, Some(&budget), None)
             .unwrap()
@@ -1274,7 +1256,7 @@ pub(crate) mod tests {
         drop(inputs);
         assert!(weak.upgrade().is_none());
         assert!(!path.exists());
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 
     #[test]
@@ -1337,19 +1319,19 @@ pub(crate) mod tests {
         let (decoded, charge) = entry(&key, Some(&budget)).unwrap();
         assert_eq!(decoded, expected);
         assert_eq!(charge.bytes(), BYTES);
-        assert_eq!(budget.remaining_shared(), 0);
+        assert_eq!(budget.remaining(), 0);
         drop((decoded, charge));
-        assert_eq!(budget.remaining_shared(), BYTES);
+        assert_eq!(budget.remaining(), BYTES);
 
         let refused = Arc::new(Budget::new(1).unwrap());
         let (result, copies) = crate::tests::allocations_of(BYTES, || entry(&key, Some(&refused)));
         assert!(matches!(result, Err(error) if error.kind() == crate::ErrorKind::Exhausted));
         assert_eq!(copies, 0);
-        assert_eq!(refused.remaining_shared(), 1);
+        assert_eq!(refused.remaining(), 1);
 
         let result = entry(&key[..key.len() - 1], Some(&budget));
         assert!(matches!(result, Err(error) if error.kind() == crate::ErrorKind::Source));
-        assert_eq!(budget.remaining_shared(), BYTES);
+        assert_eq!(budget.remaining(), BYTES);
     }
 
     #[test]
@@ -1493,7 +1475,7 @@ pub(crate) mod tests {
         let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
         ordered.scratch.as_mut().unwrap().fan_in = 2;
         assert_eq!(ordered.charge.bytes(), 0);
-        WRITTEN_BYTES.set(0);
+        crate::probe::tests::clear(crate::probe::Site::TermBytesWritten);
         for batch in 0..BATCHES as u8 {
             ordered.batch(&[key(&[batch], 11)]).unwrap();
             assert_eq!(ordered.charge.bytes(), ordered.runs.capacity() * size_of::<Run>());
@@ -1514,7 +1496,7 @@ pub(crate) mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
-        let written = WRITTEN_BYTES.get();
+        let written = crate::probe::tests::counted(crate::probe::Site::TermBytesWritten);
         let bound = BATCHES * TERM_BYTES * (BATCHES.ilog2() as usize + 1);
         assert!(
             written <= bound,

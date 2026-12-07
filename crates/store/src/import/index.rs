@@ -148,7 +148,7 @@ fn publish(
     mut records: Vec<Prepared>,
     unpublished: &mut [Option<StagedPath<'_>>],
 ) -> Result<bool, StoreError> {
-    crate::sync::directory(store.core().writes.sync, &store.core().directory);
+    crate::sync::directory(store.core().writes.effects, &store.core().directory);
     store.core().writes.directory_syncs.inc();
     let _files_guard = store.core().files.write();
     let writing = store.core().writing.lock();

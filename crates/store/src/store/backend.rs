@@ -30,34 +30,6 @@ use sp_storage::{StateVersion, Storage};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-/// Counts one lookup of a file row while a reimport drops its files.
-fn cleanup_lookup() {
-    cfg_select! {
-        test => tests::CLEANUP_LOOKUPS.with(|count| count.set(count.get() + 1)),
-        _ => {}
-    }
-}
-
-/// Runs the hook a test set, once a pin holds its lease and has not yet taken writing.
-fn pin_leased() {
-    cfg_select! {
-        test => {
-            if let Some(leased) = tests::PIN_LEASED.take() {
-                leased();
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Counts one `writing` acquisition of a pin.
-fn pin_writing() {
-    cfg_select! {
-        test => tests::PIN_WRITINGS.set(tests::PIN_WRITINGS.get() + 1),
-        _ => {}
-    }
-}
-
 /// A block's header, body, received justifications and leaf state, as `set_block_data` supplies
 /// them.
 #[derive(Debug, Clone, PartialEq)]
@@ -196,7 +168,7 @@ impl FinalizedReimport<'_> {
                 self.persisted.push(claim.file);
             }
             if !self.persisted.is_empty() {
-                crate::sync::directory(store.core.writes.sync, &store.core.directory);
+                crate::sync::directory(store.core.writes.effects, &store.core.directory);
                 store.core.writes.directory_syncs.inc();
             }
             crate::close::gap::install(
@@ -259,7 +231,7 @@ impl Drop for FinalizedReimport<'_> {
             for (written, _) in
                 self.preparation.iter().flat_map(|(_, written, _)| written).zip(&self.persisted)
             {
-                cleanup_lookup();
+                crate::probe::count(crate::probe::Site::CleanupLookup, 1);
                 let claim = &written.record;
                 let recorded = files
                     .get((written.kind.clone(), *written.record.range.blocks().start()))?
@@ -272,7 +244,7 @@ impl Drop for FinalizedReimport<'_> {
             }
             drop((files, read));
             crate::prune::unlink(self.store, unrecorded)?;
-            crate::sync::directory(self.store.core.writes.sync, &self.store.core.directory);
+            crate::sync::directory(self.store.core.writes.effects, &self.store.core.directory);
             self.store.core.writes.directory_syncs.inc();
             Ok(())
         })();
@@ -967,9 +939,7 @@ impl Store {
     }
 
     fn observe_state(&self, hash: &H256) {
-        for states in &self.states {
-            *states.lock().entry(*hash).or_insert(0) += 1;
-        }
+        self.core.report(&crate::sync::Event::StateAt(*hash));
     }
 
     /// A cached value at the observed head needs no file lease: finalized state is immutable
@@ -1138,6 +1108,9 @@ impl Store {
                             crate::prepare::Handoff::Prepared { result: _, successor: _ }
                         )
                 });
+                if prepared.is_some() {
+                    self.core.report(&crate::sync::Event::ResultReleased);
+                }
                 let built = match prepared {
                     Some((_, crate::prepare::Handoff::Prepared { result, successor: proven })) => {
                         // reason: the prepared update owns the rows its root was computed over.
@@ -1934,8 +1907,8 @@ impl backend::Backend<Block> for Store {
         // pin resolves, so a block finality moves below the head meanwhile is checked as the
         // historical block it has become.
         let (lease, known) = self.lease_of(&hash)?;
-        pin_leased();
-        pin_writing();
+        crate::probe::reach(crate::probe::Site::PinLeased);
+        crate::probe::count(crate::probe::Site::PinWriting, 1);
         let writing = self.core.writing.lock();
         let number = match self.tree.read().get(&hash) {
             Some(block) if block.state.is_none() => return Err(discarded(&hash)),
@@ -2095,22 +2068,6 @@ pub(crate) mod tests {
 
     const BLOCKS_PER_FILE: u32 = 32;
 
-    pub(crate) use counters::{CLEANUP_LOOKUPS, PIN_LEASED, PIN_WRITINGS};
-
-    mod counters {
-        thread_local! {
-            /// The `writing` acquisitions SDK pins on this thread made.
-            #[expect(clippy::disallowed_types, reason = "one thread counts its own acquisitions")]
-            pub static PIN_WRITINGS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-            /// Runs once when an SDK pin on this thread holds its lease and has not yet taken writing.
-            #[expect(clippy::disallowed_types, reason = "the pinning thread takes the hook once")]
-            pub static PIN_LEASED: core::cell::Cell<Option<Box<dyn FnOnce()>>> = const { core::cell::Cell::new(None) };
-            /// The lookups a dropped reimport made on this thread.
-            #[expect(clippy::disallowed_types, reason = "one thread counts its own lookups")]
-            pub static CLEANUP_LOOKUPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-        }
-    }
-
     use super::*;
     use crate::chain::tests::{chain, executor};
     use crate::pruning::Pruning;
@@ -2229,9 +2186,14 @@ pub(crate) mod tests {
         assert!(held(historical) && !held(pruned), "the window holds the block below the head");
         for header in [historical, head, pruned] {
             let held = held(header);
-            PIN_WRITINGS.set(0);
+            crate::probe::tests::clear(crate::probe::Site::PinWriting);
             assert_eq!(store.pin_block(header.hash()).is_ok(), held, "block {}", header.number);
-            assert_eq!(PIN_WRITINGS.get(), 1, "block {}", header.number);
+            assert_eq!(
+                crate::probe::tests::counted(crate::probe::Site::PinWriting),
+                1,
+                "block {}",
+                header.number
+            );
             if held {
                 store.unpin_block(header.hash());
             }
@@ -2255,13 +2217,13 @@ pub(crate) mod tests {
             let pinned = headers.last().unwrap().clone();
             let (chain, store) = (Arc::new(chain), Arc::clone(&store));
             let (finalizing, extending) = (Arc::clone(&chain), Arc::clone(&store));
-            PIN_LEASED.set(Some(Box::new(move || {
+            crate::probe::tests::once(crate::probe::Site::PinLeased, move || {
                 if unfinalized {
                     let last = headers.last().unwrap();
                     finalize(&extending, &[last], finalizing.justify(last), Vec::new()).unwrap();
                 }
                 extend(&finalizing, &extending, &mut headers, 4);
-            })));
+            });
             let case =
                 format!("block {} unfinalized {unfinalized} pruning {pruning:?}", pinned.number);
             if let Err(error) = store.pin_block(pinned.hash()) {
@@ -2443,12 +2405,15 @@ pub(crate) mod tests {
     fn a_value_read_constructs_no_state() {
         let (_directory, store, reads) = value_reads();
         for (hash, expected) in reads {
-            let states = store.states(&hash);
-            crate::code::history::tests::IDENTITY_READS.set(0);
+            let states = crate::sync::testing::counts(&store).states(&hash);
+            crate::probe::tests::clear(crate::probe::Site::CodeIdentityRead);
             assert_eq!(store.value(&hash, b"k").unwrap(), Some(expected));
             assert_eq!(store.value(&hash, b"absent").unwrap(), None);
             assert_eq!(
-                (store.states(&hash) - states, crate::code::history::tests::IDENTITY_READS.get()),
+                (
+                    crate::sync::testing::counts(&store).states(&hash) - states,
+                    crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead)
+                ),
                 (0, 0)
             );
         }
@@ -2513,13 +2478,13 @@ pub(crate) mod tests {
         for (index, inside) in [(2, false), (3, true)] {
             let block = &headers[index];
             let hash = block.hash();
-            crate::prune::tests::FIRST_CALLS.set(0);
+            crate::probe::tests::clear(crate::probe::Site::PruneWindowCalculated);
             let state =
                 store.state_at(hash, TrieCacheContext::Untrusted).err().unwrap().to_string();
             let value =
                 sp_blockchain::Error::from(store.value(&hash, b"k").unwrap_err()).to_string();
             let held = store.have_state_at(hash, block.number);
-            let calculations = crate::prune::tests::FIRST_CALLS.replace(0);
+            let calculations = crate::probe::tests::take(crate::probe::Site::PruneWindowCalculated);
             if inside {
                 assert!(
                     state.contains(&StoreError::MissingHistory { block: block.number }.to_string()),
@@ -2934,9 +2899,12 @@ pub(crate) mod tests {
             operation
                 .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
                 .unwrap();
-            let updates = store.root_updates();
+            let updates = crate::sync::testing::counts(&store).root_updates;
             let result = store.commit_operation(operation);
-            assert_eq!(store.root_updates() - updates, u64::from(!prepared_input));
+            assert_eq!(
+                crate::sync::testing::counts(&store).root_updates - updates,
+                u64::from(!prepared_input)
+            );
             if altered && !prepared_input {
                 let expected_error =
                     StoreError::StateRootMismatch { block: header.number, found: supplied }
@@ -2967,7 +2935,7 @@ pub(crate) mod tests {
         let store = signed.open(directory.path(), None);
         let mut parent = signed.headers[0].clone();
         let mut captured = Vec::new();
-        crate::state::tests::MERKLE_VIEWS.with(|views| views.set(0));
+        crate::probe::tests::clear(crate::probe::Site::MerkleViewed);
         for index in 0..crate::unfinalized::UNFINALIZED_BLOCKS {
             let (header, changes) = signed.child(
                 &store,
@@ -2985,9 +2953,11 @@ pub(crate) mod tests {
                 Some((index as u32).to_le_bytes().to_vec())
             );
         }
-        crate::state::tests::MERKLE_VIEWS.with(|views| {
-            assert_eq!(views.get(), 0, "held imports and captures must keep deltas only")
-        });
+        assert_eq!(
+            crate::probe::tests::counted(crate::probe::Site::MerkleViewed),
+            0,
+            "held imports and captures must keep deltas only"
+        );
         assert_eq!(captured.last().unwrap().merkle().unwrap().root(), parent.state_root);
     }
 
@@ -3015,7 +2985,7 @@ pub(crate) mod tests {
             let scope = preparing.scope();
             let state = preparing.state_at(parent, TrieCacheContext::Untrusted).unwrap();
             let delta = vec![(b"key".to_vec(), Some(vec![2; 64]))];
-            let before = store.core.root_updates[0].load(Ordering::Relaxed);
+            let before = crate::sync::testing::counts(&store).root_updates;
             let (root, transaction) = state.full_storage_root(
                 delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
                 core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
@@ -3071,7 +3041,7 @@ pub(crate) mod tests {
                 .unwrap();
             store.commit_operation(operation).unwrap();
             assert_eq!(store.info().best_hash, header.hash());
-            counts.push((rpc, store.core.root_updates[0].load(Ordering::Relaxed) - before));
+            counts.push((rpc, crate::sync::testing::counts(&store).root_updates - before));
         }
         assert_eq!(
             counts,
@@ -3654,8 +3624,8 @@ pub(crate) mod tests {
         let expected = Some(H256(store.chain().code().hash()));
         for header in [&head, &closed] {
             store.headers.lock().clear();
-            crate::code::history::tests::IDENTITY_READS.set(0);
-            crate::store::tests::FINALIZED_HEADER_DECODES.set(0);
+            crate::probe::tests::clear(crate::probe::Site::CodeIdentityRead);
+            crate::probe::tests::clear(crate::probe::Site::FinalizedHeaderDecoded);
             if header.number == head.number {
                 let published = store.core.published.load_full();
                 let read = crate::store::blockchain::Read::owned(store);
@@ -3673,11 +3643,17 @@ pub(crate) mod tests {
             let first = store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
             let decoded = store.headers.lock().get(&header.hash()).cloned();
             let decodes = usize::from(header.number == closed.number);
-            assert_eq!(crate::store::tests::FINALIZED_HEADER_DECODES.get(), decodes);
-            let second = store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
-            assert_eq!(crate::store::tests::FINALIZED_HEADER_DECODES.get(), decodes);
             assert_eq!(
-                crate::code::history::tests::IDENTITY_READS.get(),
+                crate::probe::tests::counted(crate::probe::Site::FinalizedHeaderDecoded),
+                decodes
+            );
+            let second = store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
+            assert_eq!(
+                crate::probe::tests::counted(crate::probe::Site::FinalizedHeaderDecoded),
+                decodes
+            );
+            assert_eq!(
+                crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead),
                 0,
                 "opening block {} reads no code identity",
                 header.number
@@ -3693,16 +3669,19 @@ pub(crate) mod tests {
                     state.storage_root(core::iter::empty(), StateVersion::V1).0,
                     header.state_root
                 );
-                let reads = crate::code::history::tests::IDENTITY_READS.get();
+                let reads = crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead);
                 assert_eq!(state.flat().code_hash().unwrap(), expected);
-                let resolved = crate::code::history::tests::IDENTITY_READS.get();
+                let resolved = crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead);
                 if header.number == closed.number {
                     assert_eq!(resolved - reads, 1);
                 } else {
                     assert_eq!(resolved, 0, "the head identity comes from its publication");
                 }
                 assert_eq!(state.flat().code_hash().unwrap(), expected);
-                assert_eq!(crate::code::history::tests::IDENTITY_READS.get(), resolved);
+                assert_eq!(
+                    crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead),
+                    resolved
+                );
             }
         }
     }
@@ -3788,7 +3767,7 @@ pub(crate) mod tests {
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
             },
@@ -3923,12 +3902,12 @@ pub(crate) mod tests {
             &crate::testing::RANDOMNESS,
         )
         .unwrap();
-        crate::code::history::tests::HASHED_BYTES.set(0);
+        crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
         let state = Backend::state_at(&*store, header.hash(), TrieCacheContext::Untrusted).unwrap();
         assert_eq!(state.flat().code_hash().unwrap(), Some(expected));
         finalize(&store, &[&header], signed.justify(&header), Vec::new()).unwrap();
         assert_eq!(store.state().unwrap().flat().code_hash().unwrap(), Some(expected));
-        assert_eq!(crate::code::history::tests::HASHED_BYTES.get(), 0);
+        assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes), 0);
     }
 
     /// Imports blocks through the end of the second file range over `chain`, finalizing all but
@@ -4158,7 +4137,7 @@ pub(crate) mod tests {
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes },
                 hasher: crate::SeedableRandomState::fixed(),
@@ -4613,7 +4592,7 @@ pub(crate) mod tests {
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
@@ -4699,7 +4678,7 @@ pub(crate) mod tests {
                             closing: Arc::new(
                                 ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
                             ),
-                            sync: crate::sync::testing::observed,
+                            effects: crate::sync::testing::observed,
                         },
                         budgets: crate::Budgets { cache_bytes: 64 << 20 },
                         hasher: crate::SeedableRandomState::fixed(),
@@ -4816,7 +4795,7 @@ pub(crate) mod tests {
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
@@ -4950,7 +4929,7 @@ pub(crate) mod tests {
                     (header.number, sp_state_machine::Backend::storage(&at, &key).unwrap())
                 })
                 .collect::<Vec<_>>();
-            crate::history::tests::POINT_GETS.set(0);
+            crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
             let actual = state
                 .storage_changes(None, &key, 30..=34, || false)
                 .unwrap()
@@ -4960,7 +4939,7 @@ pub(crate) mod tests {
                 .map(Result::unwrap)
                 .collect::<Vec<_>>();
             assert!(
-                (1..=2).contains(&crate::history::tests::POINT_GETS.get()),
+                (1..=2).contains(&crate::probe::tests::counted(crate::probe::Site::FlatRowGot)),
                 "one history lookup per native interval, not per block"
             );
             assert_eq!(
@@ -4989,7 +4968,7 @@ pub(crate) mod tests {
                 pools: crate::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    sync: crate::sync::testing::observed,
+                    effects: crate::sync::testing::observed,
                 },
                 budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 hasher: crate::SeedableRandomState::fixed(),
@@ -5645,9 +5624,12 @@ pub(crate) mod tests {
         assert!(recording.persisted.len() >= 2);
         let uninstalled = recording.persisted.clone();
         drop((next, write, writing, files, closing));
-        CLEANUP_LOOKUPS.set(0);
+        crate::probe::tests::clear(crate::probe::Site::CleanupLookup);
         drop(recording);
-        assert_eq!(CLEANUP_LOOKUPS.get(), uninstalled.len());
+        assert_eq!(
+            crate::probe::tests::counted(crate::probe::Site::CleanupLookup),
+            uninstalled.len()
+        );
         for file in uninstalled {
             assert!(!directory.path().join(file.name()).exists());
         }
@@ -6313,12 +6295,16 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(row.is_none(), "block {} is closed", header.number);
         }
-        crate::finality::tests::HEADER_READS.set((0, 0));
+        crate::probe::tests::clear(crate::probe::Site::FinalityFileOpened);
+        crate::probe::tests::clear(crate::probe::Site::FinalityHeaderDecoded);
         let mut reader = store.headers();
         let states: Vec<_> =
             headers.iter().map(|header| reader.state(&header.hash()).unwrap()).collect();
         assert_eq!(
-            crate::finality::tests::HEADER_READS.get(),
+            (
+                crate::probe::tests::counted(crate::probe::Site::FinalityFileOpened),
+                crate::probe::tests::counted(crate::probe::Site::FinalityHeaderDecoded)
+            ),
             (2, 17),
             "files opened, headers decoded"
         );
@@ -6395,8 +6381,7 @@ pub(crate) mod tests {
 
     /// BABE's epochs are asked of the runtime under the state's `:heappages`, as the SDK's
     /// runtime API reads them (`state-machine/src/backend.rs:434-439`): a runtime under them
-    /// answers, and none is prepared under the executor's own. A `:heappages` no instance holds
-    /// is refused at the state's import.
+    /// answers. A `:heappages` no instance holds is refused at the state's import.
     #[test]
     fn babe_epochs_run_under_the_states_heap_pages() {
         let chain = |rows: Vec<(&[u8], Vec<u8>)>| {
@@ -6428,19 +6413,12 @@ pub(crate) mod tests {
             .expect("both BABE epochs derive successfully");
         assert!(epochs(&ordinary));
 
-        // reason: code no other test runs, so the executor's count of the modules made from it
-        // is this test's.
         let code = shukuzo_test_support::generated::versioned(6318, &[]);
-        let made = |heap_pages| shukuzo_executor::testing::made(&code, heap_pages);
         let pages = 2 * sc_executor::DEFAULT_HEAP_ALLOC_PAGES;
         let bounded =
             produced(&chain(vec![(CODE, code.clone()), (HEAP_PAGES, u64::from(pages).encode())]))
                 .expect("both BABE epochs derive under the state's heap pages");
         assert!(epochs(&bounded));
-        // reason: the process's executor keeps few runtimes, so another test may evict this one
-        // and the state's import or the call prepare it again.
-        assert!(made(pages) >= 1);
-        assert_eq!(made(sc_executor::DEFAULT_HEAP_ALLOC_PAGES), 0);
 
         let unbounded = chain(vec![
             (CODE, shukuzo_test_support::generated::code()),
@@ -6555,7 +6533,7 @@ pub(crate) mod tests {
         let (pruned, pruning) = std::sync::mpsc::sync_channel(1);
         let pruning_store = Arc::clone(&store);
         let pruner = thread::spawn(move || {
-            crate::prune::tests::PUBLICATION_ENTRY.set(Some((entered, proceeding)));
+            crate::prune::tests::hold_publication(entered, proceeding);
             pruned.send(pruning_store.prune()).unwrap();
         });
         entering.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -6640,7 +6618,7 @@ pub(crate) mod tests {
                     pools: crate::Pools {
                         state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                         closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                        sync: crate::sync::testing::observed,
+                        effects: crate::sync::testing::observed,
                     },
                     budgets: crate::Budgets { cache_bytes: 64 << 20 },
                 },

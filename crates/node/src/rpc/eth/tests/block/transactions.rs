@@ -3,7 +3,6 @@ use crate::rpc::eth::tests::block::raw::typed;
 use crate::rpc::eth::tests::block::{block, transaction};
 use crate::rpc::eth::tests::read::{committing, exports, import_storage, stored};
 use crate::rpc::eth::tests::{Native, invalid, native, raw_response, response, result};
-use core::sync::atomic::Ordering;
 use ethereum::legacy::TransactionSignature;
 use ethereum::{BlockV3, Log, PartialHeader, TransactionAction, TransactionV3};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
@@ -152,7 +151,7 @@ async fn transaction_by_number_matches_stored_blocks_and_statuses_at_the_head_an
         result(&node.module, METHOD, json!({"number_or_hash":"latest","index":"0x1"})).await,
         expected(&block, &statuses, 1)
     );
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -193,7 +192,7 @@ async fn transaction_by_number_uses_finalized_coordinates_for_pre_block() {
         let answer = result(&node.module, METHOD, json!([selected.number, index])).await;
         assert_eq!(answer, expected(&finalized, &statuses, index));
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
     assert_eq!(node.client.block_body(selected.hash()).unwrap(), Some(Vec::new()));
 
     let hash = supplied.transactions[0].hash();
@@ -223,7 +222,7 @@ async fn transaction_by_number_returns_null_for_absent_positions_without_reading
     }
     let _ = import_storage(&node, code(2, None, Some(vec![2])));
     assert_eq!(result(&node.module, METHOD, json!(["latest", 0])).await, Value::Null);
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -289,7 +288,7 @@ async fn transaction_by_number_cannot_reuse_statuses_below_the_state_window() {
             Value::Null
         );
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -330,7 +329,7 @@ async fn transaction_by_number_preserves_selector_and_index_validation() {
     );
     let answer = raw_response(&node.module, &request).await;
     assert_eq!(answer["error"]["code"], -32602, "{answer}");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -373,12 +372,12 @@ async fn transaction_by_number_admits_header_and_status_reads_with_one_serving_p
     assert_eq!(answer.status(), http::StatusCode::OK);
     let answer: Value = serde_json::from_slice(answer.body()).unwrap();
     assert_eq!(answer["result"], expected, "{answer}");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
     assert_eq!(node.pool.available_permits(), 1);
     let answer =
         crate::rpc::eth::tests::waiting_http(address, &request, &node.pool, &registry).await;
     assert_eq!(answer["result"], expected, "{answer}");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
     assert_eq!(node.pool.available_permits(), 1);
     drop((server, methods));
 }

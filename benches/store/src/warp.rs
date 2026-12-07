@@ -31,7 +31,11 @@ pub(crate) fn run() {
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools { state: pool, closing, sync: shukuzo_store::sync::issue },
+            pools: shukuzo_store::Pools {
+                state: pool,
+                closing,
+                effects: shukuzo_store::sync::issue,
+            },
             budgets: shukuzo_store::Budgets { cache_bytes: generated::CACHE_BYTES },
         },
         None,

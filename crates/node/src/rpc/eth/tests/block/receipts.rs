@@ -4,7 +4,6 @@ use crate::rpc::eth::tests::block::block;
 use crate::rpc::eth::tests::block::number::append;
 use crate::rpc::eth::tests::read::{committing, exports, import_storage, stored};
 use crate::rpc::eth::tests::{Native, invalid, native, raw_response, response, result};
-use core::sync::atomic::Ordering;
 use ethereum::{EIP658ReceiptData, EnvelopedDecodable, EnvelopedEncodable, Log, ReceiptV4};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::Finalizer as _;
@@ -94,7 +93,7 @@ async fn raw_receipts_match_stored_envelopes_at_the_head_and_an_older_kept_block
     for (bytes, receipt) in bytes.iter().zip(&committed) {
         assert_eq!(<ReceiptV4 as EnvelopedDecodable>::decode(&bytes.0).unwrap(), *receipt);
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -139,7 +138,7 @@ async fn raw_receipts_require_kept_state_even_with_a_complete_block_digest() {
     let answer = response(&node.module, METHOD, json!([selected.number])).await;
     assert_eq!(answer["error"]["code"], -32603, "{answer}");
     assert!(answer.get("result").is_none());
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -151,7 +150,7 @@ async fn raw_receipts_do_not_read_unrelated_block_digests() {
         result(&node.module, METHOD, json!([selected.number])).await,
         expected(&current(&node, selected.hash()))
     );
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -182,7 +181,7 @@ async fn raw_receipts_preserve_selector_validation_and_reference_height_errors()
         let answer = raw_response(&node.module, &request).await;
         assert_eq!(answer["error"]["code"], -32602, "{answer}");
     }
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
 }
 
 #[tokio::test]
@@ -224,12 +223,12 @@ async fn raw_receipts_admit_block_resolution_and_runtime_reads_with_one_serving_
     assert_eq!(answer.status(), http::StatusCode::OK);
     let answer: Value = serde_json::from_slice(answer.body()).unwrap();
     assert_eq!(answer["result"], expected, "{answer}");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
     assert_eq!(node.pool.available_permits(), 1);
     let answer =
         crate::rpc::eth::tests::waiting_http(address, &request, &node.pool, &registry).await;
     assert_eq!(answer["result"], expected, "{answer}");
-    assert_eq!(node.memo.executions().load(Ordering::Relaxed), 0);
+    assert_eq!(node.memo.executions(), 0);
     assert_eq!(node.pool.available_permits(), 1);
     drop((server, methods));
 }

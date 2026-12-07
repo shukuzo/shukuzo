@@ -133,9 +133,8 @@ async fn opens_one_file() {
 
 /// SQL reads of closed history mint no identity: a historical point read and a storage diff over
 /// the closed changes complete while the test holds the identity registry, which minting takes,
-/// and leave the registry and the footprint as they found them. A point read borrows its
-/// publication's identities; the diff's read of the old values shares each file the entry's
-/// selection holds once, and every share ends with the statement.
+/// and leave the registry and the footprint as they found them, so every share ends with the
+/// statement. How many identities each read shares is the store's, which its tests count.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -158,7 +157,6 @@ async fn reads_mint_no_identity_and_share_an_entrys_files_once() {
             tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(
                 async {
                     let session = tests::session(&store, 64 << 20).await;
-                    let mut shared = Vec::new();
                     for sql in [
                         point_at(1, 4094),
                         point_at(2, 4094),
@@ -168,21 +166,14 @@ async fn reads_mint_no_identity_and_share_an_entrys_files_once() {
                             .prepare(&sql, ParamValues::List(Vec::new()), false)
                             .await
                             .unwrap();
-                        // reason: a statement's capture outlives each call and keeps clones;
-                        // executing it reads, which borrows.
-                        let clones = store.identity_clones();
                         let batches =
                             DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
-                        shared.push(store.identity_clones() - clones);
                         assert_eq!(
                             batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
                             1,
                             "{sql}"
                         );
                     }
-                    // Point reads borrow. The diff has three owners: the snapshot selection,
-                    // the point-file reader, and the cursor's retained opened-region pin.
-                    assert_eq!(shared, [0, 0, 3], "the identities each statement shares");
                 },
             )
         }

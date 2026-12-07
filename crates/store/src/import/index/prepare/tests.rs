@@ -63,14 +63,14 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
         assert_eq!((snapshot(&store), snapshot(&foreign)), before);
         assert!(Arc::ptr_eq(&store.core().published.load_full(), &published.0));
         assert!(Arc::ptr_eq(&foreign.core().published.load_full(), &published.1));
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
     let error = store
         .prepare_lookup(history, index, super::Occurrence::Keys, blocks, &[&[]], &budget, &|| false)
         .unwrap_err();
     assert!(matches!(error, crate::StoreError::QueryClosed), "{error}");
     assert_eq!((snapshot(&store), snapshot(&foreign)), before);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 fn account(number: u32) -> Vec<u8> {
@@ -172,7 +172,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
         let key = (account(33), &source, account(33)).encode();
         let bytes = key.len() + 5;
         for (prefix, expected) in [(account(33).encode(), 1), (account(u32::MAX).encode(), 0)] {
-            crate::file::raw::tests::reads::reset(
+            let reads = crate::file::raw::tests::reads::reset(
                 [crate::store::tests::pool(&store), store.closing_pool()],
                 16,
             );
@@ -196,7 +196,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
                 })
                 .collect::<std::collections::BTreeSet<_>>()
                 .iter()
-                .map(|hash| crate::file::raw::tests::reads::of(*hash).opens)
+                .map(|hash| reads.of(*hash).opens)
                 .sum::<usize>();
             assert_eq!(considered, files, "blocks={count}, hit={expected}");
             if let Some(row) = rows.first() {
@@ -212,7 +212,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
 #[test]
 fn prepared_prefix_rows_refuse_limits_admission_and_cancellation_without_truncation() {
     let (_directory, _store, index, budget) = prepared(3, 4);
-    let before = budget.remaining_shared();
+    let before = budget.remaining();
     let mut admit = Charge::default();
     let active = || true;
     let mut rows = index.rows(&[], 1, &mut admit, &active).unwrap();
@@ -220,7 +220,7 @@ fn prepared_prefix_rows_refuse_limits_admission_and_cancellation_without_truncat
     assert_eq!(rows.next().unwrap().unwrap_err().kind(), crate::ErrorKind::Exhausted);
     assert!(rows.next().is_none());
     drop(rows);
-    assert_eq!(budget.remaining_shared(), before);
+    assert_eq!(budget.remaining(), before);
     assert!(
         index.rows(&account(u32::MAX).encode(), 0, &mut admit, &active).unwrap().next().is_none()
     );
@@ -241,7 +241,7 @@ fn prepared_prefix_rows_refuse_limits_admission_and_cancellation_without_truncat
     assert!(matches!(error, crate::StoreError::QueryClosed), "{error}");
     assert!(rows.next().is_none());
     drop(rows);
-    assert_eq!(budget.remaining_shared(), before);
+    assert_eq!(budget.remaining(), before);
 }
 
 #[test]
@@ -271,7 +271,7 @@ fn prepared_prefix_rows_release_partial_reservations_on_external_refusal() {
             &|| true,
         )
         .unwrap();
-    let before = prepared.remaining_shared();
+    let before = prepared.remaining();
     let prefix = account(3).encode();
     ceiling.store(prepared.limit() - before + prefix.len(), Ordering::Relaxed);
 
@@ -296,12 +296,12 @@ fn prepared_prefix_rows_release_partial_reservations_on_external_refusal() {
     );
     assert!(rows.next().is_none());
     assert!(maximum.load(Ordering::Relaxed) > 7 + prefix.len());
-    assert_eq!(reader.remaining_shared(), reader.limit() - 7 - prefix.len());
-    assert_eq!(prepared.remaining_shared(), before - prefix.len());
+    assert_eq!(reader.remaining(), reader.limit() - 7 - prefix.len());
+    assert_eq!(prepared.remaining(), before - prefix.len());
     drop(rows);
     assert_eq!(retained.bytes(), 7);
-    assert_eq!(reader.remaining_shared(), reader.limit() - 7);
-    assert_eq!(prepared.remaining_shared(), before);
+    assert_eq!(reader.remaining(), reader.limit() - 7);
+    assert_eq!(prepared.remaining(), before);
 }
 
 #[test]
@@ -393,7 +393,7 @@ fn prepared_prefix_rows_cancel_during_an_empty_version_search() {
     let before = crate::file::raw::paged::rows::KeyRows::key_counts().0;
     let active = || crate::file::raw::paged::rows::KeyRows::key_counts().0 == before;
     let mut admit = Charge::default();
-    let remaining = budget.remaining_shared();
+    let remaining = budget.remaining();
     let mut rows = index.rows(&[], 1, &mut admit, &active).unwrap();
     let error = rows.next().unwrap().unwrap_err();
     assert!(matches!(error, crate::StoreError::QueryClosed), "{error}");
@@ -404,7 +404,7 @@ fn prepared_prefix_rows_cancel_during_an_empty_version_search() {
     );
     assert!(rows.next().is_none());
     drop(rows);
-    assert_eq!(budget.remaining_shared(), remaining);
+    assert_eq!(budget.remaining(), remaining);
 }
 
 #[test]
@@ -426,7 +426,7 @@ fn prepared_prefix_rows_materialize_without_searching_later_runs() {
     let before = crate::file::raw::paged::rows::KeyRows::key_counts().0;
     let active = || crate::file::raw::paged::rows::KeyRows::key_counts().0 <= before + 1;
     let mut admit = Charge::default();
-    let remaining = budget.remaining_shared();
+    let remaining = budget.remaining();
     let mut rows = index.rows(&[], 2, &mut admit, &active).unwrap();
     let selected = rows.next().unwrap();
     assert_eq!(
@@ -446,7 +446,7 @@ fn prepared_prefix_rows_materialize_without_searching_later_runs() {
     );
     assert!(rows.next().is_none());
     drop((row, rows));
-    assert_eq!(budget.remaining_shared(), remaining);
+    assert_eq!(budget.remaining(), remaining);
 }
 
 #[test]
@@ -475,7 +475,7 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
     assert!(cursor_bytes <= workspace, "the cursor retains no separate key");
     let slots = (super::ROW_SLOTS - 1) * size_of::<crate::file::Row>();
     let allowance = workspace + (required - cursor_bytes) + slots - 1;
-    let held = budget.charge(budget.remaining_shared() - allowance).unwrap();
+    let held = budget.charge(budget.remaining() - allowance).unwrap();
     let mut admit = Charge::default();
     let active = || true;
     let mut rows = index.rows(&[], 1, &mut admit, &active).unwrap();
@@ -485,9 +485,9 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
     assert_eq!(answer.unwrap_err().kind(), crate::ErrorKind::Exhausted);
     assert!(rows.next().is_none());
     drop(rows);
-    assert_eq!(budget.remaining_shared(), allowance);
+    assert_eq!(budget.remaining(), allowance);
     drop(held);
-    let remaining = budget.remaining_shared();
+    let remaining = budget.remaining();
     let exact = allowance + 1;
     let held = budget.charge(remaining - exact).unwrap();
     let mut admit = budget.charge(0).unwrap();
@@ -497,12 +497,12 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
     let row = answer.unwrap();
     assert_eq!(copies, [0, 1], "the key is copied only into the returned row");
     assert_eq!(row.key().len(), key_bytes);
-    assert_eq!(budget.remaining_shared(), 0);
+    assert_eq!(budget.remaining(), 0);
     drop((row, rows));
     assert_eq!(admit.bytes(), required - cursor_bytes + slots);
-    assert_eq!(budget.remaining_shared(), workspace);
+    assert_eq!(budget.remaining(), workspace);
     drop((admit, held));
-    assert_eq!(budget.remaining_shared(), remaining);
+    assert_eq!(budget.remaining(), remaining);
 }
 
 /// Over a store bootstrapped at block 4091 above the unvalidated blocks 0..=4090, lookups

@@ -194,27 +194,13 @@ impl Limiter<Arc<Key>, bytes::Bytes> for Bytes {
     }
 }
 
-/// The length of a count that only the tests read: one counter in a test build, none in
-/// production.
-const fn test_counters() -> usize {
-    cfg_select! {
-        test => 1,
-        _ => 0,
-    }
-}
-
 /// Completed answers use one byte LRU; async waiters occupy no blocking thread or permit.
 pub(crate) struct Memo {
     entries: Mutex<Entries>,
     pool: Arc<Semaphore>,
     pending: pending::Prefix,
-    /// The executions the memo ran, which the tests read to prove a kept answer runs nothing;
-    /// none outside them.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "blocking tasks on any thread add to the count that tests read"
-    )]
-    executions: [Arc<AtomicUsize>; test_counters()],
+    /// The executions the memo ran, which the tests read to prove a kept answer runs nothing.
+    counts: crate::Counted,
 }
 
 struct Entries {
@@ -369,7 +355,7 @@ impl Memo {
             }),
             pool,
             pending: pending::Prefix::default(),
-            executions: core::array::from_fn(|_| Arc::default()),
+            counts: crate::Counted::default(),
         }
     }
 
@@ -390,9 +376,17 @@ impl Memo {
     }
 
     pub(crate) fn count_pending(&self) {
-        for count in &self.executions {
-            // reason: this statistic only counts prefix constructions, without publishing other memory.
-            let _ = count.fetch_add(1, Ordering::Relaxed);
+        self.count(crate::probe::Site::Executed, 1);
+    }
+
+    /// Adds `amount` to the count of `site`, which the tests read once the calls that add to it
+    /// have answered.
+    fn count(&self, site: crate::probe::Site, amount: usize) {
+        cfg_select! {
+            test => self.counts.count(site, amount),
+            _ => {
+                let _ = (&self.counts, site, amount);
+            }
         }
     }
 
@@ -502,7 +496,6 @@ impl Memo {
         #[expect(clippy::disallowed_types, reason = "the phase that `Queued::phase` declares")]
         let phase = Arc::new(AtomicU8::new(QUEUED));
         let entering = Arc::clone(&phase);
-        let executions = self.executions.clone();
         let work = tokio::task::spawn_blocking(move || {
             // reason: the winner of the exchange owns the job's start or abort; the failed load needs no other memory.
             if entering
@@ -512,22 +505,26 @@ impl Memo {
                 return None;
             }
             let _permits_guard = permits;
-            for count in &executions {
-                // reason: the count is read by tests after the call returns; no other memory is published through it.
-                let _ = count.fetch_add(1, Ordering::Relaxed);
-            }
             Some(execute(&key))
         });
         let queued = Queued { abort: work.abort_handle(), phase: Arc::clone(&phase) };
         drop(tokio::spawn(async move {
             // reason: the abort that cancelled the job was made after the phase became abandoned.
             let outcome = match work.await {
-                Ok(Some(Ok(answer))) => {
-                    let answer =
-                        running.memo.entries.lock().retain(Arc::clone(&running.key), answer);
-                    Outcome::Answer(Ok(answer))
+                Ok(Some(executed)) => {
+                    running.memo.count(crate::probe::Site::Executed, 1);
+                    match executed {
+                        Ok(answer) => {
+                            let answer = running
+                                .memo
+                                .entries
+                                .lock()
+                                .retain(Arc::clone(&running.key), answer);
+                            Outcome::Answer(Ok(answer))
+                        }
+                        Err(error) => Outcome::Answer(Err(Failure::Execution(Arc::from(error)))),
+                    }
                 }
-                Ok(Some(Err(error))) => Outcome::Answer(Err(Failure::Execution(Arc::from(error)))),
                 Ok(None) => Outcome::Abandoned,
                 Err(error)
                     if error.is_cancelled() && phase.load(Ordering::Acquire) == ABANDONED =>
@@ -618,7 +615,7 @@ pub(crate) enum Failure {
 mod tests {
     use crate::rpc::answer::tests::response;
     use crate::rpc::memo::{CALL_MEMO_BYTES, Failure, Key, Memo, Output, serialize_hex};
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::Ordering;
     use futures::FutureExt as _;
     use jsonrpsee::core::server::{MethodResponse, ResponsePayload};
     use jsonrpsee::types::Id;
@@ -647,12 +644,14 @@ mod tests {
             bytes.payload.load(Ordering::Relaxed) + bytes.table
         }
 
-        #[expect(
-            clippy::disallowed_types,
-            reason = "blocking tasks on any thread add to the count that tests read"
-        )]
-        pub(crate) fn executions(&self) -> &Arc<AtomicUsize> {
-            &self.executions[0]
+        /// The executions the memo ran so far, on any thread.
+        pub(crate) fn executions(&self) -> usize {
+            self.counts.counted(crate::probe::Site::Executed)
+        }
+
+        /// The memo's counts, which its executions add to from any thread.
+        pub(crate) fn counts(&self) -> crate::Counted {
+            self.counts.clone()
         }
     }
 
@@ -820,7 +819,7 @@ mod tests {
             assert!(answer.is_success());
             assert_eq!(answer.as_result().len(), 1_048_488);
         }
-        assert_eq!(memo.executions().load(Ordering::Relaxed), 1);
+        assert_eq!(memo.executions(), 1);
     }
 
     #[test]

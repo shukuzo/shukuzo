@@ -8,11 +8,6 @@
 
 mod wide_multiply;
 
-/// The counters that the tests of other packages read. They count on every thread of the process,
-/// since a node makes its runtime calls on threads its tests do not own.
-#[cfg(any(test, feature = "testing"))]
-pub mod testing;
-
 use core::any::TypeId;
 use core::fmt;
 use core::hash::BuildHasherDefault;
@@ -637,7 +632,7 @@ impl<H: HostFunctions> Executor<H> {
         context: CallContext,
     ) -> Result<Vec<u8>, CallError> {
         tracing::trace!(target: "executor", %method, "Executing function");
-        called(method);
+        count(&Site::Called(method), 1);
         self.execute(
             ext,
             runtime_code,
@@ -1117,7 +1112,7 @@ fn instance_pre<H: HostFunctions>(
     missing_imports: MissingImports,
 ) -> Result<InstancePre<Guest>, Refused> {
     let mut binary = sized(blob, heap_pages)?;
-    created(&binary);
+    count(&Site::Created(&binary), 1);
     wide_multiply::lower(&mut binary);
     let module = Module::new(engine, binary).map_err(|error| format_module_error(&error))?;
     let mut linker = Linker::new(engine);
@@ -1405,7 +1400,7 @@ fn refused_free(result: Result<(), HostError>) -> wasmtime::Result<()> {
 /// refused allocation panics with sp-io's message, which the panic hook reports, and the panic's
 /// message is the trap's.
 fn malloc(mut caller: Caller<'_, Guest>, size: u32) -> wasmtime::Result<u32> {
-    count_host_call();
+    count(&Site::HostCall, 1);
     within_host_call(
         || tracing::trace_span!(target: "sp_io::allocator", "malloc_version_1"),
         || {
@@ -1425,7 +1420,7 @@ fn malloc(mut caller: Caller<'_, Guest>, size: u32) -> wasmtime::Result<u32> {
 
 /// sp-io's `Allocator::free`, as [`malloc`] is its `malloc`.
 fn free(mut caller: Caller<'_, Guest>, pointer: u32) -> wasmtime::Result<()> {
-    count_host_call();
+    count(&Site::HostCall, 1);
     within_host_call(
         || tracing::trace_span!(target: "sp_io::allocator", "free_version_1"),
         || {
@@ -1709,7 +1704,7 @@ fn traced_host_call<R>(
 /// sp-runtime-interface's macros): an error's text is the trap's, and so is a panic's message after
 /// the SDK's prefix.
 fn host_call<R>(call: impl FnOnce() -> Result<R, HostError>) -> wasmtime::Result<R> {
-    count_host_call();
+    count(&Site::HostCall, 1);
     catch_host_call(call)
 }
 
@@ -2009,7 +2004,7 @@ fn reuse_restores_memory(config: &wasmtime::Config) -> Result<bool, WasmError> {
     let _ = probe.memory_init_cow(true);
     let _ = probe.allocation_strategy(pooling(1));
     let engine = engine(&probe)?;
-    created(&PROBE);
+    count(&Site::Created(&PROBE), 1);
     let module = Module::new(&engine, PROBE).map_err(|error| format_module_error(&error))?;
     {
         let mut store = Store::new(&engine, ());
@@ -2046,20 +2041,26 @@ fn instantiate(module: &Module, store: &mut Store<()>) -> Result<wasmtime::Memor
     Ok(memory)
 }
 
-/// Counts one host function entered, for the tests that count a runtime's host calls.
-fn count_host_call() {
-    cfg_select! {
-        test => tests::HOST_CALLS.set(tests::HOST_CALLS.get() + 1),
-        _ => {}
-    }
+/// A point of the executor that its tests observe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Site<'at> {
+    /// A call of the method through `CodeExecutor::call`, including one that fails before it
+    /// enters Wasm.
+    Called(&'at str),
+    /// A module created from the binary: with a cache configured, each creation is one lookup in
+    /// it.
+    Created(&'at [u8]),
+    /// A specialized host function entered.
+    HostCall,
 }
 
-/// Counts one call of `method`, for the tests that count the runtime calls a node makes.
-fn called(method: &str) {
+/// Adds `amount` to the count of `site` on this thread, for the tests that count the executor's
+/// work.
+fn count(site: &Site<'_>, amount: usize) {
     cfg_select! {
-        any(test, feature = "testing") => testing::called(method),
+        test => tests::count(site, amount),
         _ => {
-            let _ = method;
+            let _ = (site, amount);
         }
     }
 }
@@ -2068,20 +2069,9 @@ fn called(method: &str) {
 /// that compare the spans with the SDK's.
 fn spanned(span: &impl Fn() -> tracing::Span) {
     cfg_select! {
-        any(test, feature = "testing") => testing::spanned(span),
+        test => tests::spanned(span),
         _ => {
             let _ = span;
-        }
-    }
-}
-
-/// Counts one module created from `binary`, for the tests that count the lookups in the cache of
-/// compiled modules.
-fn created(binary: &[u8]) {
-    cfg_select! {
-        any(test, feature = "testing") => testing::created(binary),
-        _ => {
-            let _ = binary;
         }
     }
 }

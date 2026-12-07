@@ -284,7 +284,7 @@ pub fn pools() -> Result<shukuzo_store::Pools, std::io::Error> {
     Ok(shukuzo_store::Pools {
         state: pool("state", parallelism, None)?,
         closing: pool("closing", parallelism.min(CLOSING_WORKERS), None)?,
-        sync: shukuzo_store::sync::issue,
+        effects: shukuzo_store::sync::issue,
     })
 }
 
@@ -419,7 +419,7 @@ pub fn data_path(base: &Path, data: &Path) -> Result<(), std::io::Error> {
 pub fn data_directories(
     base: &Path,
     data: &Path,
-    sync: shukuzo_store::sync::Synchronize,
+    effects: shukuzo_store::sync::Effects,
 ) -> Result<(), std::io::Error> {
     data_path(base, data)?;
     let levels = levels(base, data)?;
@@ -434,11 +434,11 @@ pub fn data_directories(
                 Some(parent) if !parent.as_os_str().is_empty() => parent,
                 Some(_) | None => Path::new("."),
             };
-            shukuzo_store::sync::directory(sync, parent);
+            shukuzo_store::sync::directory(effects, parent);
         }
     }
     for level in &levels {
-        shukuzo_store::sync::directory(sync, level);
+        shukuzo_store::sync::directory(effects, level);
     }
     Ok(())
 }
@@ -619,7 +619,7 @@ pub fn open_admitted(
     let overrides = overrides(config.wasm_runtime_overrides.as_deref())?;
     let _ = crate::rpc::keystore::location(config)?;
     let _ = existing_directory(&config.data_path.join("executor"))?;
-    let sync_with = resources.pools.sync;
+    let sync_with = resources.pools.effects;
     let registry = config.prometheus_registry();
     let accepted = admission.accept(chain, overrides, pruning, resources, registry, randomness)?;
     // reason: a refused start makes nothing, so the directories a new store needs are made after

@@ -12,15 +12,6 @@ mod golden;
 
 const BLOCKS_PER_FILE: u32 = 32;
 
-thread_local! {
-    /// The length checks of kept-file opens this thread made, each one `fstat`.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a test's Copy counter that only its own thread reads and sets"
-    )]
-    pub(crate) static LENGTH_CHECKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-}
-
 pub(crate) fn binding(chain: H256, kind: &Kind, range: &Range) -> Result<Vec<u8>, StoreError> {
     let fields = (chain, kind, range.file());
     let bytes = fields.encoded_size();

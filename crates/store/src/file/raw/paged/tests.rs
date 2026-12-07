@@ -26,6 +26,13 @@ use crate::generation::Direction;
 use crate::store::drain::tests::{History, drain_frozen};
 use crate::{ErrorKind, StoreError};
 
+impl ArrayIndex {
+    /// The checked bytes and parsed offsets, without shared-allocation overhead.
+    pub(crate) fn memory_usage(&self) -> usize {
+        self.bytes.len() + size_of_val(&*self.offsets)
+    }
+}
+
 mod cursor;
 pub(crate) mod reader;
 
@@ -640,10 +647,10 @@ fn cached_page_indexes_are_checked_once() {
         )
         .unwrap()
     };
-    let before = reads::INDEX_CHECKS.get();
+    let before = crate::probe::tests::counted(crate::probe::Site::IndexChecked);
     let mut first = open();
     let mut second = open();
-    assert_eq!(reads::INDEX_CHECKS.get() - before, 1);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::IndexChecked) - before, 1);
     assert_eq!(second.reads.requested_bytes, 0, "the second open reads nothing");
     assert_eq!(first.index().last(), second.index().last());
     for (key, versions) in &model {
@@ -675,12 +682,12 @@ fn dictionary_published_after_a_miss_is_reused() {
     assert!(descriptor.dictionary.0 > 0);
     let identity = crate::File::import(&mut b"shared dictionary".as_slice()).unwrap();
     let cache = Arc::new(Cache::new(64 << 20));
-    let second = std::rc::Rc::new(core::cell::RefCell::new(None));
-    reader::DICTIONARY_MISS.set(Some(Box::new({
+    let second = Arc::new(parking_lot::Mutex::new(None));
+    crate::probe::tests::once(crate::probe::Site::DictionaryMissed, {
         let file = file.try_clone().unwrap();
         let descriptor = descriptor.clone();
         let cache = Arc::clone(&cache);
-        let second = std::rc::Rc::clone(&second);
+        let second = Arc::clone(&second);
         move || {
             let reader = Pages::open(
                 crate::file::Input::Shared(Arc::new(file)),
@@ -691,10 +698,10 @@ fn dictionary_published_after_a_miss_is_reused() {
                 Some(Cached { file: identity, cache, checked: None }),
             )
             .unwrap();
-            *second.borrow_mut() = reader.dictionary;
+            *second.lock() = reader.dictionary;
         }
-    })));
-    let before = reads::DICTIONARY_PREPARES.get();
+    });
+    let before = crate::probe::tests::counted(crate::probe::Site::DictionaryPrepared);
     let first = Pages::open(
         crate::file::Input::Shared(Arc::new(file)),
         0,
@@ -704,8 +711,8 @@ fn dictionary_published_after_a_miss_is_reused() {
         Some(Cached { file: identity, cache, checked: None }),
     )
     .unwrap();
-    assert_eq!(reads::DICTIONARY_PREPARES.get() - before, 1);
-    assert!(Arc::ptr_eq(first.dictionary.as_ref().unwrap(), second.borrow().as_ref().unwrap()));
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::DictionaryPrepared) - before, 1);
+    assert!(Arc::ptr_eq(first.dictionary.as_ref().unwrap(), second.lock().as_ref().unwrap()));
 }
 
 #[test]
@@ -745,20 +752,28 @@ fn concurrent_dictionary_misses_prepare_one_shared_value() {
                 _ => unreachable!(),
             };
             scope.spawn(move |_| {
-                crate::cache::tests::PREPARING.set(Some(Box::new(move |preparing| {
-                    missed.send(reader).unwrap();
-                    started.recv_timeout(WAIT).unwrap();
-                    if reader == 1 {
-                        waiting.send(preparing.try_lock().is_none()).unwrap();
-                    }
-                })));
+                crate::probe::tests::once_at(
+                    "CacheMissed",
+                    |site| matches!(site, crate::probe::Site::CacheMissed(_)),
+                    move |site| {
+                        let crate::probe::Site::CacheMissed(crate::probe::Seen(preparing)) = site
+                        else {
+                            return;
+                        };
+                        missed.send(reader).unwrap();
+                        started.recv_timeout(WAIT).unwrap();
+                        if reader == 1 {
+                            waiting.send(preparing.try_lock().is_none()).unwrap();
+                        }
+                    },
+                );
                 if let Some((entered, finished)) = held {
-                    reader::DICTIONARY_INITIALIZING.set(Some(Box::new(move || {
+                    crate::probe::tests::once(crate::probe::Site::DictionaryPrepared, move || {
                         entered.send(()).unwrap();
                         finished.recv_timeout(WAIT).unwrap();
-                    })));
+                    });
                 }
-                let before = reads::DICTIONARY_PREPARES.get();
+                let before = crate::probe::tests::counted(crate::probe::Site::DictionaryPrepared);
                 let pages = Pages::open(
                     crate::file::Input::Shared(Arc::new(file)),
                     0,
@@ -771,7 +786,7 @@ fn concurrent_dictionary_misses_prepare_one_shared_value() {
                 done.send((
                     reader,
                     pages.dictionary.unwrap(),
-                    reads::DICTIONARY_PREPARES.get() - before,
+                    crate::probe::tests::counted(crate::probe::Site::DictionaryPrepared) - before,
                 ))
                 .unwrap();
             });
@@ -2377,13 +2392,13 @@ fn array_index_cache_charges_both_allocations_and_leaves_evicted_readers_usable(
         }
         assert!(cache.allocated() <= budget);
         cache.clear();
-        let before = reader::ARRAY_INDEX_PARSES.get();
+        let before = crate::probe::tests::counted(crate::probe::Site::ArrayIndexParsed);
         let found = reader
             .version(b"full", domain.last)
             .unwrap()
             .map(|(at, value)| (at, value.storage().map(StorageBytes::into_owned)));
         assert_eq!(found, latest_of(&model, b"full", domain.last));
-        assert_eq!(reader::ARRAY_INDEX_PARSES.get(), before);
+        assert_eq!(crate::probe::tests::counted(crate::probe::Site::ArrayIndexParsed), before);
         assert!(cache.allocated() <= budget);
         drop(reader);
         cache.clear();
@@ -2484,7 +2499,10 @@ fn passed_runs_load_no_entry() {
         }
         let mut passing = open(&file, &descriptor);
         let (mut reached, mut stops) = (Vec::new(), 0);
-        let before = (reader::LOADS.get(), passing.reads.unit_decodes);
+        let before = (
+            crate::probe::tests::counted(crate::probe::Site::RunLoaded),
+            passing.reads.unit_decodes,
+        );
         let mut next = passing.walk_from(&Bound::Unbounded).unwrap();
         let mut bounds = None;
         while let Some(at) = next {
@@ -2513,7 +2531,11 @@ fn passed_runs_load_no_entry() {
             })
             .collect();
         assert_eq!(reached, expected, "{window:?}: sorted source rows");
-        assert_eq!(reader::LOADS.get() - before.0, stops, "{window:?}");
+        assert_eq!(
+            crate::probe::tests::counted(crate::probe::Site::RunLoaded) - before.0,
+            stops,
+            "{window:?}"
+        );
         // A window no run serves passes every run up to the first key `stop` accepts, across
         // pages, and never past it.
         let keys: Vec<&Vec<u8>> = model.keys().collect();

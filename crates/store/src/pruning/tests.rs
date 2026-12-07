@@ -344,13 +344,13 @@ fn index_candidates_release_discarded_sources() {
         let pallets = schema::pallets(&metadata).unwrap().unwrap();
         let registry = shukuzo_core::schema::registry(&metadata).unwrap();
         let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
-        let before = budget.remaining_shared();
+        let before = budget.remaining();
         let mut charge = budget.charge(0).unwrap();
         let candidates =
             indices(registry, &pallets, &extension, Some(&selected), &mut charge).unwrap();
         assert!(candidates.is_empty(), "a single source is not an index candidate");
         assert_eq!(charge.bytes(), 0, "discarded candidates retain no charge");
-        assert_eq!(budget.remaining_shared(), before);
+        assert_eq!(budget.remaining(), before);
 
         let selected = BTreeSet::from([Entry::Index(type_path::<Key>())]);
         let kept = indices(registry, &pallets, &extension, Some(&selected), &mut charge).unwrap();
@@ -362,7 +362,7 @@ fn index_candidates_release_discarded_sources() {
         assert_eq!(all_charge.bytes(), retained);
         drop((all, kept));
         drop((all_charge, charge));
-        assert_eq!(budget.remaining_shared(), before);
+        assert_eq!(budget.remaining(), before);
     }
 }
 
@@ -398,17 +398,17 @@ fn index_candidates_refuse_and_release_query_admission() {
             );
             assert_eq!(charge.bytes(), 0);
             assert_eq!(current.load(Ordering::Relaxed), 0);
-            assert_eq!(parent.remaining_shared(), parent.limit());
+            assert_eq!(parent.remaining(), parent.limit());
         }
         limit.store(usize::MAX, Ordering::Relaxed);
         let candidates = indices(registry, &pallets, &extension, None, &mut charge).unwrap();
         assert!(candidates.contains_key(&Entry::Index(type_path::<Key>())));
         assert!(charge.bytes() > 0);
         assert_eq!(current.load(Ordering::Relaxed), charge.bytes());
-        assert_eq!(parent.remaining_shared(), parent.limit() - charge.bytes());
+        assert_eq!(parent.remaining(), parent.limit() - charge.bytes());
         drop(candidates);
         drop(charge);
         assert_eq!(current.load(Ordering::Relaxed), 0);
-        assert_eq!(parent.remaining_shared(), parent.limit());
+        assert_eq!(parent.remaining(), parent.limit());
     }
 }

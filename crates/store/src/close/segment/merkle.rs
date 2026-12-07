@@ -28,35 +28,15 @@ fn element_of(key: &[u8], value: &StorageBytes<&[u8]>) -> Result<Element, StoreE
     Ok(Element::new(Entry::of(key).into_owned(), value.into_owned())?)
 }
 
-cfg_select! {
-    test => {
-        /// A live parent row, counted while it lives for the tests that bound how many rows a
-        /// close holds.
-        type Counted = crate::tests::merkle::Row;
-    }
-    _ => {
-        /// A live parent row.
-        type Counted = ();
-    }
-}
-
 pub(crate) struct Parent {
     element: Element,
     depth: usize,
-    _row: Counted,
+    _row: crate::Held,
 }
 
 impl Parent {
     pub(crate) fn element(&self) -> &Element {
         &self.element
-    }
-}
-
-/// Counts one live row until the returned guard drops.
-fn counted() -> Counted {
-    cfg_select! {
-        test => crate::tests::merkle::row(),
-        _ => {}
     }
 }
 
@@ -70,10 +50,15 @@ fn depth(key: &[u8], left: Option<&[u8]>, right: Option<&[u8]>) -> usize {
 pub(crate) fn positions(
     parent: impl Iterator<Item = Result<Element, StoreError>>,
 ) -> impl Iterator<Item = Result<Parent, StoreError>> {
-    let mut parent = parent.map(|row| row.map(|element| (element, counted()))).peekable();
+    let mut parent = parent
+        .map(|row| {
+            row.map(|element| (element, crate::probe::holding(crate::probe::Site::MerkleRow, 1)))
+        })
+        .peekable();
     let mut left: Option<Vec<u8>> = None;
     core::iter::from_fn(move || {
-        let (element, row) = match parent.next()? {
+        let read = parent.next()?;
+        let (element, row) = match read {
             Ok(counted) => counted,
             Err(error) => return Some(Err(error)),
         };

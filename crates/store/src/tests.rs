@@ -28,6 +28,9 @@ static ALLOCATOR: Hooked<System, Probe> = Hooked(Counting(System), Probe);
 /// Measures the calling thread while `work` runs, from an empty account, and returns its heap peak.
 pub(crate) fn allocated<T>(work: impl FnOnce() -> T) -> (T, usize) {
     assert!(!MEASURED.get());
+    // reason: the thread's probe table is built before the measurement, which then sees no
+    // allocation of the probes.
+    drop(crate::probe::tests::here());
     LIVE.set(0);
     PEAK.set(0);
     ALLOCATED.set(0);
@@ -136,6 +139,7 @@ pub(crate) fn allocations_of_each<T, const N: usize>(
     work: impl FnOnce() -> T,
 ) -> (T, [usize; N]) {
     assert!(!MEASURED.get());
+    drop(crate::probe::tests::here());
     let mut measured = [0; 3];
     measured[..N].copy_from_slice(&sizes);
     ALLOCATIONS.set([0; 3]);

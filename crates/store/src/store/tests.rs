@@ -6,18 +6,6 @@ mod writes;
 
 pub(crate) use crate::store::tests::faults::PowerLoss;
 
-thread_local! {
-    /// The redb read transactions reads on this thread began.
-    #[expect(clippy::disallowed_types, reason = "a counter of one thread, read by that thread's test")]
-    pub(crate) static READ_TRANSACTIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    /// The redb tables reads on this thread opened.
-    #[expect(clippy::disallowed_types, reason = "a counter of one thread, read by that thread's test")]
-    pub(crate) static TABLE_OPENS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    /// Headers decoded by the finalized-header reader on this thread.
-    #[expect(clippy::disallowed_types, reason = "a counter of one thread, read by that thread's test")]
-    pub(crate) static FINALIZED_HEADER_DECODES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-}
-
 impl GenerationQueue {
     /// The frozen generations, oldest first: every queued one but the active.
     pub(crate) fn frozen_generations(&self) -> impl Iterator<Item = &LiveGeneration> {
@@ -52,6 +40,11 @@ fn held(blocks: &[Arc<crate::changes::Changes>]) -> Vec<crate::state::BlockOverl
     reason = "the methods only the tests call live beside them, not among the store's own"
 )]
 impl Store {
+    /// Arms `fault` to run once at the next pass through `site`, as a panic or a pause there.
+    pub(crate) fn inject(&self, site: Site, fault: impl FnOnce() + Send + 'static) {
+        self.core.counts.once(crate::probe::Site::Fault(site), fault);
+    }
+
     pub(crate) fn replace_authorities(&self, authorities: AuthoritySet) {
         let mut next = self.core.facts();
         next.authorities = Arc::new(authorities);
@@ -287,6 +280,7 @@ fn open_requested(path: &Path, requested: u32) -> Result<Arc<Store>, StoreError>
 }
 
 use super::*;
+use core::sync::atomic::AtomicUsize;
 
 use hash_db::HashDB as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
@@ -1059,9 +1053,9 @@ fn capture_charge_stays_bounded_as_the_catalogue_grows() {
             blocks: 0..=header.number,
         }];
         let held = store.history(&head, &inputs, Some(&budget)).unwrap();
-        charges.push(limit - budget.remaining_shared());
+        charges.push(limit - budget.remaining());
         drop(held);
-        assert_eq!(budget.remaining_shared(), limit);
+        assert_eq!(budget.remaining(), limit);
     }
 
     assert_eq!(charges, [charges[0]; 3]);
@@ -1500,7 +1494,7 @@ fn incompatible_chain_preserves_pending_and_unreferenced_files() {
             pools: Pools {
                 state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
@@ -2046,7 +2040,7 @@ fn pool_of(threads: usize) -> Arc<ThreadPool> {
 /// A state and a closing pool of one thread each for one store, the two threads a
 /// two-descriptor store serves, so no other test's work runs on them.
 pub(crate) fn pools() -> Pools {
-    Pools { state: pool_of(1), closing: pool_of(1), sync: crate::sync::testing::observed }
+    Pools { state: pool_of(1), closing: pool_of(1), effects: crate::sync::testing::observed }
 }
 
 /// The scratch merges' share of the descriptors gives each closing and state thread a merge of
@@ -2163,7 +2157,7 @@ fn dropped_store_releases_its_directory() {
             pools: Pools {
                 state: Arc::clone(&pool),
                 closing: pool,
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
@@ -2251,7 +2245,7 @@ fn cache_misses_promote_bounded_hash_shared_nodes() {
             pools: Pools {
                 state: pool_of(2),
                 closing: pool_of(2),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: Budgets { cache_bytes: 64 << 20_u32 },
         },
@@ -3531,7 +3525,7 @@ fn storage_root_matches_delta_trie_root() {
                     pools: Pools {
                         state: pool_of(threads),
                         closing: pool_of(threads),
-                        sync: crate::sync::testing::observed,
+                        effects: crate::sync::testing::observed,
                     },
                     budgets: Budgets { cache_bytes: bytes },
                 },
@@ -3779,9 +3773,15 @@ fn open_computes_one_root_update_per_held_block() {
     )
     .unwrap();
     assert!(store.core.published.load().published.drained() < headers[0].number);
+    // reason: the counts are the directory's, so the open's are those after the first store's.
+    let before = crate::sync::testing::counts(&store).root_updates;
     drop(store);
     let reopened = chain.reopen_pruned(directory.path(), Pruning { states: None, blocks: None });
-    assert_eq!(reopened.root_updates(), 5, "3 finalized and 2 unfinalized held blocks");
+    assert_eq!(
+        crate::sync::testing::counts(&reopened).root_updates - before,
+        5,
+        "3 finalized and 2 unfinalized held blocks"
+    );
 }
 
 #[test]

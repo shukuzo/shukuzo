@@ -63,7 +63,7 @@ fn setup(timestamp: Option<H256>, end: u32) -> (Scratch, Arc<Store>, Finalized) 
             pools: crate::Pools {
                 state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                sync: crate::sync::testing::observed,
+                effects: crate::sync::testing::observed,
             },
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
@@ -119,14 +119,14 @@ fn captured_headers_keep_their_original_identity() {
     let (_directory, store, head) = setup(None, 1);
     let header = head.header().clone();
     let captured = store.blocks(&head, 0..=1, None).unwrap();
-    let before = budget.remaining_shared();
+    let before = budget.remaining();
     let mut reverse = captured.headers(0..=1, Direction::Reverse, &mut charge, None);
-    assert_eq!(budget.remaining_shared(), before);
+    assert_eq!(budget.remaining(), before);
     assert_eq!(reverse.next().unwrap().unwrap().header.number, 1);
-    let first = budget.remaining_shared();
+    let first = budget.remaining();
     assert!(first < before);
     assert_eq!(reverse.next().unwrap().unwrap().header.number, 0);
-    assert!(budget.remaining_shared() < first);
+    assert!(budget.remaining() < first);
     assert!(reverse.next().is_none());
     let mut different = header.clone();
     different.state_root = H256::repeat_byte(9);
@@ -552,7 +552,7 @@ fn body_output_admission_refusals_preserve_their_cause() {
         let captured = store.blocks(&head, number..=number, Some(&budget)).unwrap();
         let reservations = [tree + container, payload];
         let before = crate::store::tests::finalization::snapshot(&store);
-        let remaining = budget.remaining_shared();
+        let remaining = budget.remaining();
         for refused in 0..reservations.len() {
             let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
             let observed = Arc::clone(&calls);
@@ -564,7 +564,7 @@ fn body_output_admission_refusals_preserve_their_cause() {
             let error = captured.bodies(number..=number, &mut charge).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Exhausted, "{error}");
             assert_eq!(*calls.lock(), reservations[..=refused]);
-            assert_eq!(budget.remaining_shared(), remaining);
+            assert_eq!(budget.remaining(), remaining);
             assert_eq!(crate::store::tests::finalization::snapshot(&store), before);
         }
         let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -576,10 +576,10 @@ fn body_output_admission_refusals_preserve_their_cause() {
         let admitted = captured.bodies(number..=number, &mut charge).unwrap();
         assert_eq!(admitted, BTreeMap::from([(number, expected.clone())]));
         assert_eq!(*calls.lock(), reservations);
-        assert_eq!(budget.remaining_shared(), remaining);
+        assert_eq!(budget.remaining(), remaining);
         assert_eq!(crate::store::tests::finalization::snapshot(&store), before);
         drop(captured);
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 }
 
@@ -658,7 +658,7 @@ fn native_headers_materialize_only_the_requested_candidate() {
     );
     let pin = held.unwrap();
     let workspace = pin.read_bytes().unwrap();
-    let hold = budget.charge(budget.remaining_shared() - (workspace - 1)).unwrap();
+    let hold = budget.charge(budget.remaining() - (workspace - 1)).unwrap();
     let opened = crate::file::raw::tests::reads::Sink::new(1);
     opened.count();
     let mut reads = crate::file::Reads::default();
@@ -669,7 +669,7 @@ fn native_headers_materialize_only_the_requested_candidate() {
     assert_eq!(reads.span_requests, 0, "a refused reader reads no page");
     assert_eq!(allocations, 0, "a refused reader materializes no candidate");
     assert_eq!(opened.of(file.hash()).opens, 0, "workspace is admitted before opening");
-    assert_eq!(budget.remaining_shared(), workspace - 1);
+    assert_eq!(budget.remaining(), workspace - 1);
     drop(hold);
     let permitted = bounded
         .headers(4..=4, Direction::Forward, &mut Charge::default(), None)

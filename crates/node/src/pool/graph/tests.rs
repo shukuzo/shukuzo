@@ -327,7 +327,7 @@ fn future_capacity_removes_oldest_and_ready_removal_keeps_unrelated_futures() {
 fn ready_publication_keeps_shared_extrinsics_and_their_charges_until_drop() {
     let rows = [(1, sdk::validity(1, &[], &[10]))];
     let (mut graph, _, budget) = new(&rows, options());
-    let empty = budget.remaining_shared();
+    let empty = budget.remaining();
     let transaction = transaction(development::extrinsic(1));
     let weak = Arc::downgrade(&transaction);
     let data = Arc::clone(&transaction.data);
@@ -338,12 +338,12 @@ fn ready_publication_keeps_shared_extrinsics_and_their_charges_until_drop() {
     assert!(Arc::ptr_eq(ready.at(0).unwrap().0.data(), &data));
     drop(graph.remove(&[*ready.at(0).unwrap().0.hash()]).unwrap());
     assert!(weak.upgrade().is_some());
-    assert!(budget.remaining_shared() < empty);
+    assert!(budget.remaining() < empty);
     drop(ready);
     assert!(weak.upgrade().is_none());
-    assert_eq!(budget.remaining_shared(), empty);
+    assert_eq!(budget.remaining(), empty);
     drop(graph);
-    assert_eq!(budget.remaining_shared(), budget.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 
 #[test]
@@ -381,7 +381,7 @@ fn ready_snapshot_replacement_keeps_the_previous_view_and_releases_its_evicted_o
 fn submissions_and_removals_release_facts_without_growing_the_reserved_slots() {
     for count in [16, 64, 256] {
         let (mut graph, _, budget) = new(&[], options());
-        let empty = budget.remaining_shared();
+        let empty = budget.remaining();
         let capacity = graph.entries.capacity();
         for id in 0..count {
             let transaction = transaction(development::extrinsic(id));
@@ -391,7 +391,7 @@ fn submissions_and_removals_release_facts_without_growing_the_reserved_slots() {
             drop(graph.ready().unwrap());
             drop(graph.remove(&[hash]).unwrap());
             assert!(weak.upgrade().is_none());
-            assert_eq!(budget.remaining_shared(), empty);
+            assert_eq!(budget.remaining(), empty);
             assert_eq!(graph.entries.capacity(), capacity);
         }
     }
@@ -403,7 +403,7 @@ fn refused_metadata_admission_does_not_change_the_ready_publication() {
     let (mut graph, _, budget) = new(&rows, options());
     drop(graph.import(transaction(development::extrinsic(1)), rows[0].1.clone().unwrap()).unwrap());
     let before = hashes(&graph.ready().unwrap());
-    let charge = budget.charge(budget.remaining_shared()).unwrap();
+    let charge = budget.charge(budget.remaining()).unwrap();
     assert!(matches!(
         graph.import(transaction(development::extrinsic(2)), sdk::validity(1, &[], &[20]).unwrap()),
         Err(Error::ImmediatelyDropped)
@@ -426,7 +426,7 @@ fn graph_metadata_does_not_copy_or_charge_extrinsic_body_bytes() {
     let mut counts = Vec::new();
     for bytes in [1024, 1 << 20, 10 << 20] {
         let (mut graph, _, budget) = new(&[], options());
-        let empty = budget.remaining_shared();
+        let empty = budget.remaining();
         let transaction = transaction(
             sp_runtime::OpaqueExtrinsic::from_bytes(&vec![0u8; bytes].encode()).unwrap(),
         );
@@ -436,7 +436,7 @@ fn graph_metadata_does_not_copy_or_charge_extrinsic_body_bytes() {
         let ready = graph.ready().unwrap();
         let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
         assert!(Arc::ptr_eq(ready.at(0).unwrap().0.data(), &data));
-        counts.push((empty - budget.remaining_shared(), allocated.allocations, allocated.bytes));
+        counts.push((empty - budget.remaining(), allocated.allocations, allocated.bytes));
     }
     assert!(
         counts.windows(2).all(|pair| pair[0] == pair[1]),
@@ -489,7 +489,7 @@ fn occupied_slots_alone_grow_storage_and_the_growth_overlap_is_charged() {
             let validity = sdk::validity(1, &[], &[u8::try_from(id).unwrap()]).unwrap();
             let old = graph.entries.len();
             let old_providers = graph.indices.charge.bytes();
-            let remaining = budget.remaining_shared();
+            let remaining = budget.remaining();
             let before = shukuzo_test_utils::allocations::thread().unwrap();
             let changes = graph.import(transaction, validity).unwrap();
             let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
@@ -498,9 +498,7 @@ fn occupied_slots_alone_grow_storage_and_the_growth_overlap_is_charged() {
                     if graph.indices.charge.bytes() == old_providers { 0 } else { old_providers };
                 assert!(
                     usize::try_from(allocated.bytes).unwrap()
-                        <= remaining - budget.remaining_shared()
-                            + old * SLOT_BYTES
-                            + released_providers
+                        <= remaining - budget.remaining() + old * SLOT_BYTES + released_providers
                 );
             }
             drop(changes);
@@ -522,7 +520,7 @@ fn occupied_slots_alone_grow_storage_and_the_growth_overlap_is_charged() {
         drop(ready);
         drop(graph);
         assert!(owners.iter().all(|owner| owner.upgrade().is_none()));
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 }
 
@@ -587,7 +585,7 @@ fn resubmission_keeps_the_sdk_order_with_repeated_dependency_edges() {
             );
         }
         let before = hashes(&graph.ready().unwrap());
-        let remaining = budget.remaining_shared();
+        let remaining = budget.remaining();
         assert_eq!(
             graph.resubmission(&[]),
             core::iter::once(0)
@@ -601,7 +599,7 @@ fn resubmission_keeps_the_sdk_order_with_repeated_dependency_edges() {
             assert_eq!(filtered.len(), expected);
             assert!(filtered.iter().all(|hash| !invalid.contains(hash)));
         }
-        assert_eq!(budget.remaining_shared(), remaining);
+        assert_eq!(budget.remaining(), remaining);
         assert_eq!(graph.stack, Vec::<usize>::new());
         assert_eq!(graph.group, Vec::<usize>::new());
         assert_eq!(hashes(&graph.ready().unwrap()), before);
@@ -611,7 +609,7 @@ fn resubmission_keeps_the_sdk_order_with_repeated_dependency_edges() {
         assert!(owners.iter().all(|owner| owner.upgrade().is_some()));
         drop(copy);
         assert!(owners.iter().all(|owner| owner.upgrade().is_none()));
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 }
 
@@ -625,18 +623,18 @@ fn a_refused_duplicate_preserves_inventory_and_charges() {
         .outcome
         .unwrap();
     let before = hashes(&graph.ready().unwrap());
-    let held = budget.charge(budget.remaining_shared()).unwrap();
+    let held = budget.charge(budget.remaining()).unwrap();
     assert!(matches!(graph.duplicate(), Err(Error::ImmediatelyDropped)));
     assert_eq!(graph.stack, Vec::<usize>::new());
-    assert_eq!(budget.remaining_shared(), 0);
+    assert_eq!(budget.remaining(), 0);
     drop(held);
-    let remaining = budget.remaining_shared();
+    let remaining = budget.remaining();
     assert_eq!(hashes(&graph.ready().unwrap()), before);
     let mut copy = graph.duplicate().unwrap();
     assert_eq!(hashes(&copy.ready().unwrap()), before);
     assert_eq!(copy.status().ready, 1);
     drop(copy);
-    assert_eq!(budget.remaining_shared(), remaining);
+    assert_eq!(budget.remaining(), remaining);
 }
 
 #[test]
@@ -671,7 +669,7 @@ fn removed_sibling_edges_keep_sdk_unlock_order_when_the_slot_is_reused() {
             submit(&mut graph, &sdk, &rows, 5).await;
             assert_eq!(hashes(&graph.ready().unwrap()), sdk::inventory(&sdk));
             let before = graph.ready().unwrap();
-            let remaining = budget.remaining_shared();
+            let remaining = budget.remaining();
             let resubmission = graph.resubmission(&[]);
             assert_eq!(hashes(&graph.ready().unwrap()), hashes(&before));
             let root = sdk::hash(&development::extrinsic(1));
@@ -681,7 +679,7 @@ fn removed_sibling_edges_keep_sdk_unlock_order_when_the_slot_is_reused() {
             assert_eq!(resubmission, expected);
             assert_eq!(graph.edges, []);
             assert_eq!(graph.edges.capacity(), graph.entries.len());
-            assert_eq!(budget.remaining_shared(), remaining);
+            assert_eq!(budget.remaining(), remaining);
         }
     });
 }
@@ -863,11 +861,11 @@ fn ready_pruning_allocates_only_retained_tags_and_yields_the_removed_owners() {
                 .unwrap();
         }
         let tags = [vec![(count - 1) as u8]];
-        let remaining = budget.remaining_shared();
+        let remaining = budget.remaining();
         let held = budget.charge(remaining).unwrap();
         assert!(matches!(graph.prune_tags(&tags, drop), Err(Error::ImmediatelyDropped)));
         assert_eq!(graph.status().ready, count);
-        assert_eq!(budget.remaining_shared(), 0);
+        assert_eq!(budget.remaining(), 0);
         drop(held);
         let mut pruned = Vec::with_capacity(count);
         let allocated = shukuzo_test_utils::allocations::thread().unwrap();
@@ -893,7 +891,7 @@ fn ready_pruning_allocates_only_retained_tags_and_yields_the_removed_owners() {
         assert!(owners.iter().all(|owner| owner.upgrade().is_some()));
         drop(pruned);
         assert!(owners.iter().all(|owner| owner.upgrade().is_none()));
-        assert_eq!(budget.remaining_shared(), budget.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 }
 
@@ -1136,7 +1134,7 @@ fn pruning_admits_all_buffers_before_mutation_and_publishes_the_sdk_ready_count(
             let recent_bytes =
                 size_of::<Recent>() + 2 * size_of::<usize>() + size_of::<Vec<u8>>() + 2;
             let needed = status_bytes + scratch_bytes + recent_bytes;
-            let held = budget.charge(budget.remaining_shared() - (needed - 1)).unwrap();
+            let held = budget.charge(budget.remaining() - (needed - 1)).unwrap();
             let prefix = budget.charge(status_bytes + scratch_bytes).unwrap();
             let allocated = shukuzo_test_utils::allocations::thread().unwrap();
             let _ = budget.charge(recent_bytes).unwrap_err();
@@ -1148,17 +1146,17 @@ fn pruning_admits_all_buffers_before_mutation_and_publishes_the_sdk_ready_count(
             assert_eq!((refused.allocations, refused.bytes), (floor.allocations, floor.bytes));
             assert_eq!(graph.status().ready, 1);
             assert_eq!(graph.status().future, count);
-            assert_eq!(budget.remaining_shared(), needed - 1);
+            assert_eq!(budget.remaining(), needed - 1);
             drop(held);
             assert_eq!(hashes(&graph.ready().unwrap()), hashes(&before));
-            let remaining = budget.remaining_shared();
+            let remaining = budget.remaining();
             let allocated = shukuzo_test_utils::allocations::thread().unwrap();
             let actual =
                 graph.prune_tags(&tags, |_| panic!("no ready provider of this tag")).unwrap();
             let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(allocated);
             assert_eq!(allocated.allocations, 6);
             assert_eq!(allocated.bytes as usize, status_bytes + scratch_bytes + recent_bytes);
-            assert_eq!(remaining - budget.remaining_shared(), status_bytes + recent_bytes);
+            assert_eq!(remaining - budget.remaining(), status_bytes + recent_bytes);
             let expected = sdk.validated_pool().prune_tags(tags);
             assert_eq!(expected.pruned.len(), 0);
             assert_eq!(expected.failed, []);

@@ -129,8 +129,16 @@ struct Batches<F, I> {
     observation: Observation,
 }
 
-/// What a probe keeps of a production until it ends; production keeps nothing.
-type Observation = Option<Box<dyn Fn(usize) + Send + Sync>>;
+cfg_select! {
+    test => {
+        /// What a probe keeps of a production until it ends.
+        type Observation = Option<Box<dyn Fn(usize) + Send + Sync>>;
+    }
+    _ => {
+        /// Nothing: production keeps nothing of a production.
+        type Observation = ();
+    }
+}
 
 #[clippy::has_significant_drop]
 struct Cancellation(
@@ -251,8 +259,8 @@ pub(crate) fn published_stream<I: Iterator<Item = Result<RecordBatch>> + Send + 
                 Source::Rows(source) => source,
             };
             let Some(batch) = source.next().transpose()? else { return Ok(None) };
-            observe_rows(&state.observation, batch.num_rows());
             state.source = Source::Rows(source);
+            state.observe_rows(batch.num_rows());
             Ok(Some((batch, state)))
         })
         .join_unwind()
@@ -274,18 +282,18 @@ fn observe_start(context: &TaskContext) -> Observation {
         test => tests::observe(context),
         _ => {
             let _ = context;
-            None
         }
     }
 }
 
-/// Records the rows of a production, for the tests that count them.
-fn observe_rows(observation: &Observation, rows: usize) {
-    cfg_select! {
-        test => tests::rows(observation, rows),
-        _ => {
-            let _ = observation;
-            let _ = rows;
+impl<F, I> Batches<F, I> {
+    /// Records the rows of this production, for the tests that count them.
+    fn observe_rows(&self, rows: usize) {
+        cfg_select! {
+            test => tests::rows(&self.observation, rows),
+            _ => {
+                let _ = (&self.observation, rows);
+            }
         }
     }
 }

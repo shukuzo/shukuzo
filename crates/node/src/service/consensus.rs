@@ -51,6 +51,8 @@ pub struct Consensus {
         reason = "the context owns the handle that holds it, so the handle holds it weakly"
     )]
     context: std::sync::Weak<crate::prepared::RuntimeCalls>,
+    /// The counts of the live engines, which the tests read.
+    counts: crate::Counted,
 }
 
 impl core::fmt::Debug for Consensus {
@@ -75,8 +77,6 @@ enum ConsensusRequest {
         received: Option<Arc<shukuzo_store::execution::Completed>>,
         reply: tokio::sync::oneshot::Sender<Result<ImportResult, sp_consensus::Error>>,
     },
-    #[cfg(test)]
-    Babe(tokio::sync::oneshot::Sender<(usize, bool)>),
 }
 
 enum FinalityRequest {
@@ -142,6 +142,16 @@ impl Consensus {
         self.best.clone()
     }
 
+    /// The table a copy of this handle reads the engines' counts from: this one's, under test.
+    fn shared_counts(&self) -> crate::Counted {
+        cfg_select! {
+            test => self.counts.clone(),
+            _ => {
+                let _ = (&self.counts,);
+            }
+        }
+    }
+
     pub(crate) fn receiving(&self, completed: Arc<shukuzo_store::execution::Completed>) -> Self {
         Self {
             requests: self.requests.clone(),
@@ -154,6 +164,7 @@ impl Consensus {
                 reason = "the copy holds the context as weakly as the handle it copies"
             )]
             context: std::sync::Weak::<crate::prepared::RuntimeCalls>::clone(&self.context),
+            counts: self.shared_counts(),
         }
     }
 }
@@ -516,11 +527,6 @@ async fn request(
             }
             return Ok(Some(ConsensusReply::Import { reply, result: imported }));
         }
-        #[cfg(test)]
-        ConsensusRequest::Babe(reply) => {
-            // reason: a dropped receiver means the caller no longer waits for the answer.
-            reply.send(engines.babe_snapshot()).unwrap_or(());
-        }
     }
     Ok(None)
 }
@@ -571,8 +577,15 @@ pub(crate) fn start(
     let (head, restored) = engines.initial(store)?;
     let (published, state) = tokio::sync::watch::channel(restored);
     let (best, announced) = tokio::sync::watch::channel(head);
-    let consensus =
-        Consensus { requests, finality, state, best: announced, received: None, context };
+    let consensus = Consensus {
+        requests,
+        finality,
+        state,
+        best: announced,
+        received: None,
+        context,
+        counts: engines.shared_counts(),
+    };
     spawn.spawn_blocking(
         "live-consensus",
         Some("block-import"),

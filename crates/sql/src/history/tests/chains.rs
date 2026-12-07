@@ -46,7 +46,7 @@ async fn preserve_accepted_input() {
                 pools: shukuzo_store::Pools {
                     state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                     closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    sync: shukuzo_store::sync::testing::observed,
+                    effects: shukuzo_store::sync::testing::observed,
                 },
                 budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
             },
