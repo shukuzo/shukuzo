@@ -517,7 +517,7 @@ fn open_refuses_an_earlier_node_file() {
         );
         assert_eq!(
             error.to_string(),
-            "node file records no readable version, expected 2; keep it and sync or import into a new base path"
+            "node file records no readable version, expected 2; keep it and sync into a new base path"
         );
     }
     // reason: a marker whose two version characters are not both digits records no version.

@@ -14,12 +14,13 @@ use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Staged, Store, Unfinalized, prepare};
+use shukuzo_store::{Store, Unfinalized, prepare};
 use shukuzo_test_support::recorded::Changes;
 use shukuzo_test_support::slice;
 use shukuzo_test_support::slice::Slice;
 use shukuzo_test_utils::directory::Scratch;
 use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
+use sp_core::H256;
 use sp_runtime::OpaqueExtrinsic;
 use sp_state_machine::{Backend as _, ChildStorageCollection, StorageChanges, StorageCollection};
 use sp_storage::well_known_keys::CODE;
@@ -44,8 +45,8 @@ pub(crate) struct Block {
     changes: Changes,
 }
 
-/// A block as the archive command stages it: its changes over its parent, its encoded body with
-/// its extrinsics root's state version, and its finality.
+/// A block as the store commits it: its changes over its parent, its encoded body with its
+/// extrinsics root's state version, and its finality.
 pub(crate) struct Archived {
     block: shukuzo_store::Candidate,
     finalized: Finalized,
@@ -172,10 +173,10 @@ impl Block {
     }
 }
 
-impl Archived {
+impl Followed {
     /// The block's number.
     pub(crate) fn number(&self) -> u32 {
-        self.finalized.header().number
+        self.header.number
     }
 }
 
@@ -188,8 +189,8 @@ impl Bootstrapped {
         let _ = self.store.commit(changes, &finalized).unwrap();
     }
 
-    /// `block` as the archive command stages it.
-    pub(crate) fn archived(&self, block: Block) -> Archived {
+    /// `block` as the store commits it.
+    fn archived(&self, block: Block) -> Archived {
         let (main, children) = Block::split(block.changes);
         let header = block.finalized.header().clone();
         Archived {
@@ -208,26 +209,22 @@ impl Bootstrapped {
         }
     }
 
-    /// Checks `archived`'s root and body and holds it over its parent without finality, as the
-    /// archive command stages each block.
-    pub(crate) fn stage(&self, archived: Archived) -> Staged {
-        let _import = self.store.import_lock().write();
-        self.store.stage(archived.block, &archived.finalized).unwrap()
-    }
-
-    /// Finalizes the staged `batch` in one operation, as the archive command finalizes a batch.
-    pub(crate) fn finalize(&self, batch: &[Staged]) {
-        let _import = self.store.import_lock().write();
-        self.store.finalize(batch).unwrap();
-    }
-
-    /// Imports `block` as a following node imports it. The block's execution asks `preparation`
-    /// for the root of its changes over its parent, which the store keeps for the block's import;
-    /// the SDK client then imports the block as the best block through the store's backend.
-    /// GRANDPA then finalizes it in an operation of its own, with the justification the slice
-    /// records for it, if any. GRANDPA's auxiliary write of its best justification in that
-    /// operation is left out: the slice records a justification for only some blocks.
+    /// Imports `block` as a following node imports it, then finalizes it in an operation of its
+    /// own as GRANDPA does.
     pub(crate) fn follow(&self, preparation: &prepare::Backend, block: Followed) {
+        self.finalize([self.hold(preparation, block)]);
+    }
+
+    /// Imports `block` as a following node imports it, without finality, and returns its hash and
+    /// the justification the slice records for it.
+    /// The block's execution asks `preparation` for the root of its changes over its parent, which
+    /// the store keeps for the block's import; the SDK client then imports the block as the best
+    /// block through the store's backend.
+    pub(crate) fn hold(
+        &self,
+        preparation: &prepare::Backend,
+        block: Followed,
+    ) -> (H256, Option<Vec<u8>>) {
         let Followed { header, body, main, children, justification } = block;
         let (hash, parent) = (header.hash(), header.parent_hash);
         let version = self.state_version;
@@ -265,11 +262,20 @@ impl Bootstrapped {
             self.store.commit_operation(operation).unwrap();
         }
         drop((published, preparing));
+        (hash, justification)
+    }
+
+    /// Finalizes `blocks`, held in order above the head, in one operation, each with the
+    /// justification the slice records for it, if any. GRANDPA's auxiliary write of its best
+    /// justification is left out: the slice records a justification for only some blocks.
+    pub(crate) fn finalize(&self, blocks: impl IntoIterator<Item = (H256, Option<Vec<u8>>)>) {
         let _import = self.store.import_lock().write();
         let mut operation = self.store.begin_operation().unwrap();
-        operation
-            .mark_finalized(hash, justification.map(|proof| (GRANDPA_ENGINE_ID, proof)))
-            .unwrap();
+        for (hash, justification) in blocks {
+            operation
+                .mark_finalized(hash, justification.map(|proof| (GRANDPA_ENGINE_ID, proof)))
+                .unwrap();
+        }
         self.store.commit_operation(operation).unwrap();
     }
 }

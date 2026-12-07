@@ -1,14 +1,11 @@
 use crate::setup;
 use crate::setup::store_directory;
-use shukuzo_core::merkle::StorageBytes;
 use shukuzo_test_utils::wait;
 
-mod import;
 mod output;
 
 use core::time::Duration;
 use shukuzo_core::block::Header;
-use shukuzo_node::archive::Db;
 use shukuzo_store::{ErrorKind, file};
 use shukuzo_test_support::spec;
 use sp_core::H256;
@@ -42,7 +39,7 @@ fn run(args: &[&str]) -> Output {
 }
 
 /// The service command under the descriptor limit `limit`, as `node_with` runs it, serving from
-/// the store it imported; an accept failure is one of its lines.
+/// the store at `base`; an accept failure is one of its lines.
 fn limited(
     chain: &Path,
     base: &Path,
@@ -214,243 +211,6 @@ fn binary_commands() {
     assert!(process.stop("-INT", wait::STOP).success());
 }
 
-#[test]
-fn binary_import_recovers_closing() {
-    let generated = shukuzo_test_utils::directory::scratch();
-    let source_path = generated.path().join("archive");
-    let (document, headers) = setup::source(&source_path);
-    let before = setup::files(&source_path);
-    let mut sources = std::collections::BTreeSet::new();
-    for completed in [false, true] {
-        let _ = sources.insert(fs::canonicalize(&source_path).unwrap());
-        let directory = shukuzo_test_utils::directory::scratch();
-        let chain_path = directory.path().join("chain.json");
-        fs::write(&chain_path, &document).unwrap();
-        let base = directory.path().join("store");
-        {
-            let store = setup::store(&store_directory(&base, &document), &document, 32);
-            let secondary = shukuzo_test_utils::directory::scratch();
-            let source = Db::open(&source_path, secondary.path(), store.chain()).unwrap();
-            let (_, storage) = shukuzo_store::chain::Request::new(
-                &document,
-                store.chain().executor(),
-                core::num::NonZeroU32::new(32),
-            )
-            .unwrap();
-            let mut state = storage.top;
-            let mut authorities = store.authority_set();
-            let first = authorities.advance(&headers[..1], None).unwrap().unwrap();
-            {
-                let _import = store.import_lock().write();
-                let _ = store
-                    .bootstrap(
-                        state.iter().map(|(key, value)| {
-                            Ok(shukuzo_store::Row {
-                                child: None,
-                                key: key.clone(),
-                                value: StorageBytes::inline(value.clone()),
-                            })
-                        }),
-                        &first,
-                        None,
-                    )
-                    .unwrap();
-            }
-            if completed {
-                {
-                    let _closing = store.import_lock().upgradable_read();
-                    store.close().map(|closed| assert_eq!(closed, Some(29..=29)))
-                }
-                .unwrap();
-                assert!(store.boundary().unwrap().is_none());
-                let (state_version, body_version) = {
-                    let state = store.state().unwrap();
-                    let selected = state.code(sp_core::traits::CallContext::Onchain).unwrap();
-                    let version = selected.code().version();
-                    (version.state_version(), version.extrinsics_root_state_version())
-                };
-                let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Item");
-                for header in &headers[1..] {
-                    let finalized =
-                        authorities.advance(core::slice::from_ref(header), None).unwrap().unwrap();
-                    let mut next = state.clone();
-                    let _ = next
-                        .insert(prefix.to_vec(), setup::value(headers[0].number, header.number));
-                    let changes = shukuzo_test_support::history::changes(&state, &next);
-                    {
-                        let _import = store.import_lock().write();
-                        let _ = store
-                            .commit(
-                                shukuzo_store::Candidate {
-                                    changes: shukuzo_store::Unfinalized::new(
-                                        header.clone(),
-                                        changes,
-                                        Vec::new(),
-                                        state_version,
-                                        shukuzo_store::Parents::seeded(
-                                            shukuzo_store::SeedableRandomState::fixed(),
-                                        ),
-                                    ),
-                                    body: shukuzo_test_support::history::empty_body(),
-                                    version: body_version,
-                                },
-                                &finalized,
-                            )
-                            .unwrap();
-                    }
-                    state = next;
-                    if header.number == 30 {
-                        assert_eq!(store.close().unwrap(), Some(30..=30));
-                    }
-                }
-                assert_eq!(store.boundary().unwrap(), Some(31..=31));
-            } else {
-                assert_eq!(store.boundary().unwrap(), Some(29..=29));
-            }
-            // reason: an earlier closing leaves its emptied `pending` directory, which the
-            // obstruction replaces.
-            let pending = store_directory(&base, &document).join("pending");
-            if pending.is_dir() {
-                fs::remove_dir(&pending).unwrap();
-            }
-            fs::write(&pending, b"closing obstruction").unwrap();
-            let blocks = store.boundary().unwrap().unwrap();
-            assert!(matches!(
-                { let _closing = store.import_lock().upgradable_read(); store.close() },
-                Err(error) if error.kind() == ErrorKind::Backend && core::iter::successors(core::error::Error::source(&error), |cause| cause.source()).any(<dyn core::error::Error + 'static>::is::<std::io::Error>)
-            ));
-            assert_eq!(store.boundary().unwrap(), Some(blocks));
-            drop(source);
-        }
-        declare(&chain_path, 32);
-        let args = [
-            "import",
-            "--chain",
-            chain_path.to_str().unwrap(),
-            "--base-path",
-            base.to_str().unwrap(),
-            "--source",
-            source_path.to_str().unwrap(),
-        ];
-        let failed = collected(&mut command(&args), None, wait::START);
-        assert!(!failed.status.success());
-        assert!(
-            String::from_utf8_lossy(&failed.stderr).contains("file or directory does not open"),
-            "{}",
-            String::from_utf8_lossy(&failed.stderr)
-        );
-        fs::remove_file(store_directory(&base, &document).join("pending")).unwrap();
-        let _ = run(&args);
-        let store = setup::store(&store_directory(&base, &document), &document, 32);
-        assert_eq!(store.head(), Some((31, headers[2].hash())));
-        assert!(store.boundary().unwrap().is_none());
-        assert_eq!(setup::files(&source_path), before);
-    }
-    assert_eq!(sources.len(), 1);
-}
-
-#[test]
-fn binary_import_requires_finality() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let generated = shukuzo_test_utils::directory::scratch();
-    let source = generated.path().join("archive");
-    let (document, headers) = setup::source(&source);
-    let before = setup::files(&source);
-    let mut document: serde_json::Value = serde_json::from_slice(&document).unwrap();
-    document["shukuzo"]["hardForks"].as_array_mut().unwrap().truncate(1);
-    let document = serde_json::to_vec(&document).unwrap();
-    let chain = directory.path().join("chain.json");
-    fs::write(&chain, &document).unwrap();
-    let base = directory.path().join("store");
-    declare(&chain, 32);
-    let imported = collected(
-        &mut command(&[
-            "import",
-            "--state-pruning",
-            "256",
-            "--chain",
-            chain.to_str().unwrap(),
-            "--base-path",
-            base.to_str().unwrap(),
-            "--source",
-            source.to_str().unwrap(),
-        ]),
-        None,
-        wait::START,
-    );
-    assert!(imported.status.success(), "{}", String::from_utf8_lossy(&imported.stderr));
-    let store = setup::store(&store_directory(&base, &document), &document, 32);
-    assert_eq!(store.head(), Some((29, headers[0].hash())));
-    assert_eq!(setup::files(&source), before);
-}
-
-#[test]
-fn binary_import_stops_between_blocks() {
-    const FILE_BLOCKS: u32 = 64;
-    const LAST: u32 = FILE_BLOCKS * 16 - 1;
-    let directory = shukuzo_test_utils::directory::scratch();
-    let generated = shukuzo_test_utils::directory::scratch();
-    let source = generated.path().join("archive");
-    let (document, headers) = setup::bootstrapped(&source, FILE_BLOCKS - 3, LAST, usize::MAX);
-    let before = setup::files(&source);
-    let chain = directory.path().join("chain.json");
-    fs::write(&chain, &document).unwrap();
-    let base = directory.path().join("store");
-    declare(&chain, FILE_BLOCKS);
-    let args = [
-        "import",
-        "--state-pruning",
-        "256",
-        "--chain",
-        chain.to_str().unwrap(),
-        "--base-path",
-        base.to_str().unwrap(),
-        "--source",
-        source.to_str().unwrap(),
-    ];
-    let child = command(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut process = Running::new(child);
-    let imported = store_directory(&base, &document);
-    wait::until(
-        "the import's witness",
-        Duration::from_secs(30),
-        || format!("import files at {imported:?} are incomplete"),
-        || {
-            assert!(
-                process.0.as_mut().unwrap().try_wait().unwrap().is_none(),
-                "import finished before interruption witness"
-            );
-            imported.try_exists().unwrap()
-                && fs::read_dir(&imported).unwrap().any(|entry| {
-                    let name = entry.unwrap().file_name();
-                    let Some(name) = name.to_str() else {
-                        return false;
-                    };
-                    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-        },
-    );
-    assert!(process.stop("-INT", wait::STOP).success());
-    {
-        let store = setup::store(&store_directory(&base, &document), &document, FILE_BLOCKS);
-        let (number, hash) = store.head().unwrap();
-        assert!(
-            (FILE_BLOCKS - 3..LAST).contains(&number),
-            "interruption committed through {number}, expected a head before {LAST}"
-        );
-        assert_eq!(headers.iter().find(|header| header.number == number).unwrap().hash(), hash);
-    }
-    let _ = run(&args);
-    let store = setup::store(&store_directory(&base, &document), &document, FILE_BLOCKS);
-    assert_eq!(store.head(), Some((LAST, headers.last().unwrap().hash())));
-    assert_eq!(setup::files(&source), before);
-}
-
 /// A hard open-file limit below the store's kept files and the node's other descriptors refuses
 /// the start and names the limit it needs; at that limit, connections that use up every
 /// descriptor fail their accepts without ending the service.
@@ -596,45 +356,6 @@ fn read_only_commands_create_nothing() {
         assert!(stderr.contains(refusal), "{args:?}: {stderr}");
         assert!(!base.exists(), "{args:?} created {}", base.display());
         assert!(!Path::new(output).exists(), "{args:?}");
-    }
-}
-
-/// An import whose source does not resolve, is a file, or is a directory holding no database it
-/// recognizes is refused before its destination is made.
-#[test]
-fn an_import_from_an_unusable_source_makes_nothing() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let chain = directory.path().join("chain.json");
-    fs::write(&chain, setup::blocks(29, 31).document).unwrap();
-    let base = directory.path().join("base");
-    let file = directory.path().join("file");
-    fs::write(&file, b"file").unwrap();
-    let empty = directory.path().join("empty");
-    fs::create_dir(&empty).unwrap();
-    for (source, expected) in [
-        (directory.path().join("absent"), "archive I/O failed"),
-        (file, "archive I/O failed"),
-        (empty, "archive backend markers are missing or ambiguous"),
-    ] {
-        let output = collected(
-            &mut command(&[
-                "import",
-                "--chain",
-                chain.to_str().unwrap(),
-                "--base-path",
-                base.to_str().unwrap(),
-                "--state-pruning",
-                "archive-canonical",
-                "--source",
-                source.to_str().unwrap(),
-            ]),
-            None,
-            wait::START,
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{}: {stderr}", source.display());
-        assert!(stderr.contains(expected), "{}: {stderr}", source.display());
-        assert!(!base.exists(), "{}: {stderr}", source.display());
     }
 }
 

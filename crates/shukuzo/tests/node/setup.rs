@@ -1,14 +1,12 @@
 use frame_metadata::v14;
 use parity_scale_codec::Encode as _;
-use rocksdb::{DB, Options};
 use scale_info::meta_type;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, StorageBytes};
+use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
-use shukuzo_store::{File, Store};
 use shukuzo_test_support::{history, runtime, spec};
 use sp_core::{H256, Pair as _};
-use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV0, PrefixedMemoryDB};
@@ -55,39 +53,6 @@ pub(crate) fn store_directory(base: &Path, document: &[u8]) -> PathBuf {
     base.join("chains").join(document["id"].as_str().unwrap()).join("store")
 }
 
-pub(crate) fn key(header: &Header) -> Vec<u8> {
-    [header.number.to_be_bytes().as_slice(), header.hash().as_bytes()].concat()
-}
-
-pub(crate) fn put(db: &DB, column: &str, key: &[u8], value: &[u8]) {
-    db.put_cf(db.cf_handle(column).unwrap(), key, value).unwrap();
-}
-
-pub(crate) fn header(db: &DB, header: &Header) {
-    let lookup = key(header);
-    put(db, "col3", &header.number.to_be_bytes(), &lookup);
-    put(db, "col3", header.hash().as_bytes(), &lookup);
-    put(db, "col4", &lookup, &header.encode());
-}
-
-pub(crate) fn database(path: &Path) -> DB {
-    let mut options = Options::default();
-    options.create_if_missing(true);
-    options.create_missing_column_families(true);
-    DB::open_cf(&options, path, (0..13).map(|index| format!("col{index}"))).unwrap()
-}
-
-pub(crate) fn files(path: &Path) -> BTreeMap<PathBuf, File> {
-    fs::read_dir(path)
-        .unwrap()
-        .map(|entry| {
-            let path = entry.unwrap().path();
-            let file = File::import(&mut fs::File::open(&path).unwrap()).unwrap();
-            (path.file_name().unwrap().into(), file)
-        })
-        .collect()
-}
-
 pub(crate) fn store_files(root: &Path, directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut files = Vec::new();
     for entry in fs::read_dir(directory).unwrap() {
@@ -119,86 +84,12 @@ pub(crate) struct Generated {
     pub headers: Vec<Header>,
 }
 
-pub(crate) fn source(path: &Path) -> (Vec<u8>, Vec<Header>) {
-    source_to(path, 31)
-}
-
-pub(crate) fn source_to(path: &Path, last: u32) -> (Vec<u8>, Vec<Header>) {
-    forked_to(path, last, usize::MAX)
-}
-
-/// Configures hard forks for only the first `forks` headers, leaving later headers unauthenticated.
-pub(crate) fn forked_to(path: &Path, last: u32, forks: usize) -> (Vec<u8>, Vec<Header>) {
-    bootstrapped(path, 29, last, forks)
-}
-
-/// An archive as [`forked_to`] writes it, with a GRANDPA justification of each block in
-/// `justified`, which the set of its last hard fork signs.
-pub(crate) fn justified_to(
-    path: &Path,
-    last: u32,
-    forks: usize,
-    justified: &[u32],
-) -> (Vec<u8>, Vec<Header>) {
-    let (document, headers) = forked_to(path, last, forks);
-    let db = database(path);
-    let key_pair =
-        sp_consensus_grandpa::AuthorityPair::from_seed(&shukuzo_test_support::generated::SEED);
-    let set = u64::try_from(forks - 1).unwrap();
-    for header in headers.iter().filter(|header| justified.contains(&header.number)) {
-        let proof = shukuzo_test_support::justification::justification(
-            header,
-            core::slice::from_ref(&key_pair),
-            1,
-            set,
-        )
-        .encode();
-        let stored =
-            sp_runtime::Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof));
-        put(&db, "col6", &key(header), &stored.encode());
-    }
-    (document, headers)
-}
-
-/// An archive whose first hard fork, the bootstrap block, is `first`, with headers through `last`.
-pub(crate) fn bootstrapped(
-    path: &Path,
-    first: u32,
-    last: u32,
-    forks: usize,
-) -> (Vec<u8>, Vec<Header>) {
-    let (document, headers, mut memory) = generated_chain(first, last, forks);
-    let chain = chain(&document, 32);
-    let parent = history::header(first - 1, chain.genesis().hash(), chain.genesis().state_root);
-    {
-        let db = database(path);
-        put(&db, "col0", b"type", b"full");
-        put(&db, "col0", b"gen", chain.genesis().hash().as_bytes());
-        put(&db, "col0", b"final", &key(headers.last().unwrap()));
-        put(&db, "col2", b"mode", b"archive");
-        header(&db, chain.genesis());
-        header(&db, &parent);
-        for block in &headers {
-            header(&db, block);
-            put(&db, "col5", &key(block), &Vec::<OpaqueExtrinsic>::new().encode());
-        }
-        for (key, (bytes, _)) in memory.drain() {
-            put(&db, "col1", &key, &bytes);
-        }
-    }
-    fs::write(path.join("db_version"), b"4").unwrap();
-    (document, headers)
-}
-
 pub(crate) fn value(first: u32, number: u32) -> Vec<u8> {
     ((number - (first - 1)) * 10).encode()
 }
 
-fn generated_chain(
-    first: u32,
-    last: u32,
-    forks: usize,
-) -> (Vec<u8>, Vec<Header>, PrefixedMemoryDB<BlakeTwo256>) {
+/// Generated headers and chain input, each block a hard fork.
+pub(crate) fn blocks(first: u32, last: u32) -> Generated {
     let metadata = runtime::storage_metadata(
         ("Public", 0),
         "Physical",
@@ -246,7 +137,6 @@ fn generated_chain(
     let headers = history::chain(first, parent.hash(), roots);
     let forks: Vec<_> = headers
         .iter()
-        .take(forks)
         .enumerate()
         .map(|(index, header)| {
             // reason: the authority from `SEED` signs each fork's justification in a warp proof.
@@ -262,14 +152,7 @@ fn generated_chain(
         })
         .collect();
     spec::extension(&mut document, &forks);
-    let document = serde_json::to_vec(&document).unwrap();
-    (document, headers, memory)
-}
-
-/// Generated headers and chain input, without an SDK archive.
-pub(crate) fn blocks(first: u32, last: u32) -> Generated {
-    let (document, headers, _) = generated_chain(first, last, usize::MAX);
-    Generated { document, headers }
+    Generated { document: serde_json::to_vec(&document).unwrap(), headers }
 }
 
 /// Generated history built at `path` through verified commits with `open`'s pruning, reopened.

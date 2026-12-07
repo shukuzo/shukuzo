@@ -43,10 +43,6 @@ impl Built {
     pub(crate) fn into_store(self) -> (Arc<Store>, shukuzo_test_utils::directory::Scratch) {
         (self.store, self.directory)
     }
-
-    pub(crate) fn headers(&self) -> &[Header] {
-        &self.headers
-    }
 }
 
 pub(crate) fn chain(
@@ -667,24 +663,16 @@ async fn exercise(blocks_per_file: u32) -> Built {
     built
 }
 
-/// The slice at 32 blocks per file, then over the same build: the documented queries, the archive
-/// import of the slice into a second store and the Index derived alike over both. One build
-/// serves every check, which only reads it.
+/// The slice at 32 blocks per file, then over the same build: the documented queries and the
+/// Index. One build serves every check, which only reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slice_at_32_blocks_per_file() {
     let built = exercise(32).await;
     documented_queries_answer_over_the_slice(&built.store).await;
-    let (imported, directory) =
-        crate::archive::slice_archive_imports_as_its_commits_build(&built).await;
     // The bootstrap point has no held parent for key-membership changes.
     let first = built.headers[1].number + 1;
     let head = built.headers.last().unwrap().number;
-    crate::index::index_derives_alike(
-        [(built.store, built.directory.path()), (imported, &directory.path().join("store"))],
-        first,
-        head,
-    )
-    .await;
+    crate::index::index_answers_the_recorded_insertion(&built.store, first, head).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

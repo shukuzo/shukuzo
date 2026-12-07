@@ -100,23 +100,23 @@ fn messages_name_the_payload_and_not_the_cause() {
     );
     assert_eq!(
         StoreError::UnsupportedVersion { found: None }.to_string(),
-        "the database records no store version; keep it and sync or import into a new base path"
+        "the database records no store version; keep it and sync into a new base path"
     );
     assert_eq!(
         StoreError::MistypedEntry { name: String::from("aux") }.to_string(),
-        "the store holds aux with another type than its format declares; keep it and sync or import into a new base path"
+        "the store holds aux with another type than its format declares; keep it and sync into a new base path"
     );
     assert_eq!(
         StoreError::UnexpectedEntry { name: String::from("rebuild") }.to_string(),
-        "the store holds rebuild, which its format does not declare; keep it and sync or import into a new base path"
+        "the store holds rebuild, which its format does not declare; keep it and sync into a new base path"
     );
     assert_eq!(
         StoreError::UnsupportedDerivedTable { name: String::from("code/0") }.to_string(),
-        "derived table code/0 is another version than the one this binary keeps; keep it and sync or import into a new base path"
+        "derived table code/0 is another version than the one this binary keeps; keep it and sync into a new base path"
     );
     assert_eq!(
         StoreError::UnsupportedFlatRevision { found: Some(0) }.to_string(),
-        "flat row derivation version 0 is unsupported; keep it and sync or import into a new base path"
+        "flat row derivation version 0 is unsupported; keep it and sync into a new base path"
     );
     assert_eq!(
         StoreError::UnsupportedVersion { found: Some(crate::format::STORE + 1) }.to_string(),
@@ -129,7 +129,7 @@ fn messages_name_the_payload_and_not_the_cause() {
     assert_eq!(
         StoreError::UnsupportedVersion { found: Some(0) }.to_string(),
         format!(
-            "store version 0 is older than version {}, the only one this binary opens; keep it and sync or import into a new base path",
+            "store version 0 is older than version {}, the only one this binary opens; keep it and sync into a new base path",
             crate::format::STORE
         )
     );
@@ -148,7 +148,7 @@ fn messages_name_the_payload_and_not_the_cause() {
 /// states name.
 #[test]
 fn damage_names_the_new_base_path() {
-    let remedy = "; keep it and sync or import into a new base path";
+    let remedy = "; keep it and sync into a new base path";
     let file = kept_file();
     for (error, text) in [
         (StoreError::MissingFile { file }, format!("kept file {} is absent", file.name())),

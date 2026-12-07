@@ -4,7 +4,6 @@ use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
 use core::ops::RangeInclusive;
 use parity_scale_codec::Encode as _;
-use redb::ReadableDatabase as _;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::File;
 use shukuzo_store::file::{self, Kind};
@@ -18,27 +17,6 @@ fn slice_chain() -> &'static shukuzo_store::chain::Chain {
 }
 
 type IndexFiles = BTreeMap<(Kind, u32), (File, file::Range)>;
-
-/// The files-table rows of `index` in the store at `path`.
-fn index_files(path: &std::path::Path, index: &Entry) -> IndexFiles {
-    const FILES: redb::TableDefinition<'_, (Kind, u32), file::Record> =
-        redb::TableDefinition::new("files");
-    let db = redb::Database::open(path.join("store.redb")).unwrap();
-    let read = db.begin_read().unwrap();
-    let files = read.open_table(FILES).unwrap();
-    let mut held = BTreeMap::new();
-    for kind in [
-        Kind::Storage(file::Storage::Changes(index.clone())),
-        Kind::Storage(file::Storage::Snapshot(index.clone())),
-    ] {
-        for row in files.range((kind.clone(), 0)..=(kind, u32::MAX)).unwrap() {
-            let (key, record) = row.unwrap();
-            let record = record.value();
-            let _ = held.insert(key.value(), (record.file, record.range));
-        }
-    }
-    held
-}
 
 type IndexDomains = BTreeMap<(Kind, u32, u32), File>;
 
@@ -293,12 +271,10 @@ fn empty_index_files_still_require_complete_common_availability() {
     );
 }
 
-/// The Index derived over each of two stores holding the slice's kept history answers the same
-/// between `first` and `head`, and holds the same files over the ranges closing has closed:
-/// derivation reads only the kept history. The open blocks at the head answer from memory, so no
-/// file holds them.
-pub(crate) async fn index_derives_alike(
-    stores: [(Arc<shukuzo_store::Store>, &std::path::Path); 2],
+/// The Index over the slice's kept history between `first` and `head` answers the recorded
+/// account's insertion.
+pub(crate) async fn index_answers_the_recorded_insertion(
+    store: &Arc<shukuzo_store::Store>,
     first: u32,
     head: u32,
 ) {
@@ -311,12 +287,9 @@ pub(crate) async fn index_derives_alike(
     let query = format!(
         "SELECT * FROM index('sp_core::crypto::AccountId32', X'{account}', {first}, {head}) ORDER BY pallet, entry, key, block"
     );
-    let mut answers = Vec::new();
-    for (store, _) in &stores {
-        answers.push(committed::query(store, query.clone()).await);
-    }
+    let answer = committed::query(store, query).await;
     assert!(
-        answers[0].iter().any(|batch| {
+        answer.iter().any(|batch| {
             let blocks = batch.column(0).as_primitive::<UInt32Type>();
             let pallets = batch.column(1).as_string_view();
             let entries = batch.column(2).as_string_view();
@@ -332,34 +305,4 @@ pub(crate) async fn index_derives_alike(
         }),
         "the account insertion from the recorded slice was absent"
     );
-    assert_eq!(answers[0], answers[1]);
-    let closed = stores.each_ref().map(|(store, _)| {
-        assert_eq!(store.unclosed().unwrap(), None, "a complete range awaits closing");
-        let finalized = store.finalized(None).unwrap().unwrap();
-        let requested = shukuzo_store::import::Requested { entries: None, blocks: first..=head };
-        let history = store.history(&finalized, &[requested], None).unwrap();
-        history.open_blocks().map_or(head, |open| *open.start() - 1)
-    });
-    assert_eq!(closed[0], closed[1], "the stores closed different ranges");
-    let chain = Arc::clone(stores[0].0.chain());
-    // reason: the files table is read from each store's database, which its open Store holds.
-    let directories = stores.map(|(store, directory)| {
-        assert!(Arc::try_unwrap(store).is_ok(), "a query retained its Store");
-        directory
-    });
-    let logical = scale_info::Path::from_segments_unchecked(
-        ["sp_core", "crypto", "AccountId32"].map(str::to_owned),
-    );
-    let mut physical = chain.extension().index_path(&logical).clone();
-    // reason: this fixture has no runtime overrides, and index() writes the keys occurrence.
-    physical.segments.insert(0, String::from("keys"));
-    let index = Entry::Index(physical);
-    let [source, target] = directories;
-    compare_index_files(
-        Indexed { path: source, files: &index_files(source, &index) },
-        Indexed { path: target, files: &index_files(target, &index) },
-        &chain,
-        first..=closed[0],
-    )
-    .unwrap();
 }

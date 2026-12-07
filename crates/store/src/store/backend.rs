@@ -1409,24 +1409,19 @@ impl Store {
                 recording,
             )?;
         } else {
-            let live = imported.as_ref().map(|new| (new.header.number, new.hash.0));
             self.write_held(&aux, recording, |unfinalized, finalized_head| {
-                let mut update = match (imported, successor) {
+                match (imported, successor) {
                     (Some(child), Some(target)) => {
-                        self.admit_successor(unfinalized, finalized_head.as_ref(), child, &target)?
+                        self.admit_successor(unfinalized, finalized_head.as_ref(), child, &target)
                     }
                     (child, None) => unfinalized.update(
                         child,
                         Finality::None,
                         best.as_ref(),
                         finalized_head.as_ref().map(|(_, hash)| hash),
-                    )?,
-                    (None, Some(_)) => return Err(StoreError::InvalidHeaderPath),
-                };
-                if let Some(live) = &live {
-                    update.clear_staged_of(live);
+                    ),
+                    (None, Some(_)) => Err(StoreError::InvalidHeaderPath),
                 }
-                Ok(update)
             })?;
         }
         Ok(())
@@ -4170,6 +4165,38 @@ pub(crate) mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// An earlier binary's staged table goes at open: an empty one alone, and one naming a held
+    /// block with every held block, reverted to the finalized head as the SDK reverts.
+    #[test]
+    fn open_drops_an_earlier_binarys_staged_table() {
+        for named in [false, true] {
+            let chain = Signed::new();
+            let directory = shukuzo_test_utils::directory::scratch();
+            let store = chain.open(directory.path(), None);
+            let headers = held_chain(&chain, &store, 3);
+            let last = headers.last().unwrap();
+            let write = store.core().db.begin_write().unwrap();
+            {
+                let mut staged = write.open_table(crate::unfinalized::STAGED).unwrap();
+                if named {
+                    let _ = staged.insert((last.number, last.hash().0), ()).unwrap();
+                }
+            }
+            write.commit().unwrap();
+            drop(store);
+            let store = reopen(&chain, &directory);
+            let read = redb::ReadableDatabase::begin_read(&*store.core().db).unwrap();
+            let staged = redb::TableHandle::name(&crate::unfinalized::STAGED);
+            assert!(
+                read.list_tables().unwrap().all(|table| redb::TableHandle::name(&table) != staged)
+            );
+            let best = if named { &chain.headers[0] } else { last };
+            let info = store.info();
+            assert_eq!((info.best_number, info.best_hash), (best.number, best.hash()));
+            assert_eq!(info.finalized_hash, chain.headers[0].hash());
+        }
     }
 
     #[test]

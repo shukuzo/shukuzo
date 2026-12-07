@@ -123,7 +123,8 @@ pub(crate) fn normalized(
 }
 
 impl TrieUpdate {
-    /// SDK import records the canonical transition; the archive API keeps its supplied writes.
+    /// SDK import records the canonical transition; the store's own commit keeps its supplied
+    /// writes.
     pub(crate) fn canonicalized<
         F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
     >(

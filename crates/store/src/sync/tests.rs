@@ -1,13 +1,10 @@
-use crate::finality::Finalized;
 use crate::store::SEGMENT_BLOCKS;
-use crate::store::backend::tests::Signed;
+use crate::store::backend::tests::{Signed, finalize, import};
 use crate::store::drain::tests::History;
-use crate::{Store, Unfinalized};
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
-use sp_runtime::traits::BlakeTwo256;
-use sp_state_machine::{InMemoryBackend, StorageCollection};
-use sp_storage::StateVersion;
+use sc_client_api::backend::NewBlockState;
+use sp_state_machine::StorageCollection;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io::{Read as _, Seek as _};
@@ -180,57 +177,8 @@ fn shape(synced: &[Synced]) -> Vec<Synced> {
         .collect()
 }
 
-/// `blocks` blocks above `chain`'s first, each writing one key, with their changes and their
-/// finality as an archive authenticates a batch: the last by its justification, every other as
-/// an ancestor of the last.
-fn batch(chain: &Signed, store: &Store, blocks: u32) -> Vec<(Unfinalized, Finalized)> {
-    let mut sdk = InMemoryBackend::<BlakeTwo256>::from((chain.storage(), StateVersion::V1));
-    assert_eq!(*sdk.root(), chain.headers[0].state_root);
-    let mut headers = vec![chain.headers[0].clone()];
-    let mut changes = Vec::new();
-    for _ in 0..blocks {
-        let parent = headers.last().unwrap();
-        let main: StorageCollection =
-            vec![(parent.number.to_le_bytes().to_vec(), Some(vec![1; 40]))];
-        sdk.insert([(None, main.clone())], StateVersion::V1);
-        let header = shukuzo_test_support::history::child(parent, *sdk.root());
-        headers.push(header);
-        changes.push(main);
-    }
-    let headers = headers.split_off(1);
-    let last = store
-        .authority_set()
-        .advance(&headers, Some(&chain.justify(headers.last().unwrap())))
-        .unwrap()
-        .unwrap();
-    let mut finalized = vec![last];
-    for header in headers.iter().rev().skip(1) {
-        let parent = finalized.last().unwrap().parent(header.clone()).unwrap();
-        finalized.push(parent);
-    }
-    finalized.reverse();
-    headers
-        .into_iter()
-        .zip(changes)
-        .zip(finalized)
-        .map(|((header, main), finalized)| {
-            (
-                Unfinalized::new(
-                    header,
-                    main,
-                    Vec::new(),
-                    StateVersion::V1,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-                ),
-                finalized,
-            )
-        })
-        .collect()
-}
-
 /// A finality batch is one flushed commit of the chain database whatever its length: two syncs,
-/// and no sync of a file or directory. Staging holds each block in an unflushed commit, which
-/// syncs nothing: a killed process loses the staged blocks, and the archive stages them again.
+/// and no sync of a file or directory.
 #[test]
 fn a_finality_batch_syncs_the_chain_database_twice_whatever_its_length() {
     for blocks in [1, SEGMENT_BLOCKS, 2 * SEGMENT_BLOCKS] {
@@ -239,30 +187,21 @@ fn a_finality_batch_syncs_the_chain_database_twice_whatever_its_length() {
         chain.blocks_per_file = 4096;
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), None);
-        let batch = batch(&chain, &store, blocks);
+        let mut headers = vec![chain.headers[0].clone()];
+        for _ in 0..blocks {
+            let parent = headers.last().unwrap();
+            let key = parent.number.to_le_bytes();
+            let (header, changes) = chain.child(&store, parent, (&key, vec![1; 40]), &[]);
+            import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+            headers.push(header);
+        }
+        store.finish_import_batch(blocks as usize).unwrap();
         let flushed = store.core().writes.flushed.get();
         let (synced, observing) = recorded(&store.core().directory);
-        let staged: Vec<_> = batch
-            .into_iter()
-            .map(|(block, finalized)| {
-                let _import = store.import_lock().write();
-                let body = shukuzo_test_support::history::empty_body();
-                store
-                    .stage(
-                        crate::Candidate { changes: block, body, version: StateVersion::V0 },
-                        &finalized,
-                    )
-                    .unwrap()
-            })
-            .collect();
-        let staging = core::mem::take(&mut *synced.lock());
-        {
-            let _import = store.import_lock().write();
-            store.finalize(&staged).unwrap();
-        }
+        let route: Vec<_> = headers[1..].iter().collect();
+        finalize(&store, &route, chain.justify(route.last().unwrap()), Vec::new()).unwrap();
         drop(observing);
         let finality = core::mem::take(&mut *synced.lock());
-        assert_eq!(shape(&staging), [], "staging {blocks} blocks");
         // The first makes the batch's header slot durable, the second makes it the primary one:
         // without it, recovery loses the batch's finalized blocks, bodies, changes,
         // justifications and authority set, and the finalized number regresses.

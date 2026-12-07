@@ -173,9 +173,7 @@ async fn wildcard_listeners_share_their_port() {
 fn errors_stay_within_48_bytes() {
     for (name, size) in [
         ("BackfillError", size_of::<crate::backfill::BackfillError>()),
-        ("DiffError", size_of::<crate::archive::trie::DiffError>()),
         ("ExecutionError", size_of::<crate::execution::ExecutionError>()),
-        ("ImportError", size_of::<crate::import::ImportError>()),
         ("LoggingError", size_of::<crate::cli::logging::LoggingError>()),
         ("OutputError", size_of::<crate::cli::output::OutputError>()),
         ("Failure", size_of::<crate::rpc::memo::Failure>()),
@@ -184,7 +182,6 @@ fn errors_stay_within_48_bytes() {
         ("PoolError", size_of::<crate::pool::PoolError>()),
         ("PrepareError", size_of::<crate::prepared::PrepareError>()),
         ("ProofError", size_of::<crate::cli::proof::ProofError>()),
-        ("ReadError", size_of::<crate::archive::ReadError>()),
         ("RpcError", size_of::<crate::rpc::RpcError>()),
         ("StatusError", size_of::<crate::cli::status::StatusError>()),
         ("WarpError", size_of::<crate::warp::WarpError>()),

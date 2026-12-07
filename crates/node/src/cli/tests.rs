@@ -183,7 +183,7 @@ fn published_guides_have_parsed_commands_and_sql() {
         ("README.md", include_str!("../../../../README.md"), (8, 0)),
         ("docs/CRATES.md", include_str!("../../../../docs/CRATES.md"), (10, 0)),
         ("docs/QUERYING.md", include_str!("../../../../docs/QUERYING.md"), (24, 16)),
-        ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md"), (26, 3)),
+        ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md"), (23, 2)),
     ];
     for (path, source, expected) in guides {
         let parts = source.split("```").collect::<Vec<_>>();
@@ -675,7 +675,7 @@ fn default_base_path_does_not_follow_the_file_name() {
 
 /// The usage text of the service command and of each subcommand, as `--help` prints it.
 fn usages() -> Vec<(&'static str, &'static str)> {
-    ["", "import", "query", "prove", "verify", "status", "check-store"]
+    ["", "query", "prove", "verify", "status", "check-store"]
         .into_iter()
         .map(|command| {
             let line = ["shukuzo", command, "--help"].into_iter().filter(|word| !word.is_empty());
@@ -722,7 +722,7 @@ fn a_usage_error_names_the_misuse_then_the_usage() {
             "error: unexpected argument '--sealing' found",
             "Usage: shukuzo [OPTIONS]",
         ),
-        (&["shukuzo", "import"], "error: --source is required", "Usage: shukuzo import"),
+        (&["shukuzo", "prove"], "error: --output is required", "Usage: shukuzo prove"),
         (
             &["shukuzo", "query", "--format", "xml"],
             "error: invalid value 'xml' for --format",

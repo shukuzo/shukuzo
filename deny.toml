@@ -170,14 +170,11 @@ allow-org = { github = [] }
 # Admitted by the workspace: the third-party crates whose build script was read (DEP-14).
 allow-build-scripts = [
     # Compile native code the crate ships, link a library of the system, or link an archive the crate ships.
-    # jemalloc runs its configure and make, zstd can use cmake, and RocksDB fetches its sources with git only
-    # where the package lacks them, which a registry package does not.
+    # jemalloc runs its configure and make, and zstd can use cmake.
     "blake3",
-    "clang-sys",
     "iana-time-zone-haiku",
     "ipconfig",
     "ittapi-sys",
-    "librocksdb-sys",
     "lz4-sys",
     "network-interface",
     "ntapi",
@@ -216,7 +213,6 @@ allow-build-scripts = [
     "wasmtime-internal-cache",
     # Generate Rust or tables into the build directory from data the crate ships.
     "bigdecimal",
-    "bindgen",
     "chrono-tz",
     "cpp_demangle",
     "cranelift-assembler-x64",

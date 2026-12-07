@@ -820,7 +820,7 @@ fn reopen_sync_store(
     path: &std::path::Path,
     chain: Arc<shukuzo_store::chain::Chain>,
 ) -> Arc<shukuzo_store::Store> {
-    let store = shukuzo_store::Store::open(
+    shukuzo_store::Store::open(
         path,
         chain,
         Vec::new(),
@@ -833,9 +833,7 @@ fn reopen_sync_store(
         None,
         &crate::tests::RANDOMNESS,
     )
-    .unwrap();
-    assert_eq!(store.continue_live().unwrap(), 0);
-    store
+    .unwrap()
 }
 
 #[tokio::test]
@@ -1279,7 +1277,6 @@ async fn completed_import_batches_recover_their_best_state_bodies_and_consensus(
             &crate::tests::RANDOMNESS,
         )
         .unwrap();
-        assert_eq!(recovered.continue_live().unwrap(), 0);
         let info = recovered.info();
         assert_eq!(
             (info.best_hash, info.best_number, info.finalized_number),

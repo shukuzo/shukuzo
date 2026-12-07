@@ -21,8 +21,7 @@ pub(crate) fn guard(fail: impl FnOnce(ClosingError)) -> sp_core::defer::DeferGua
 }
 
 /// Closes every snapshot and file range awaiting closing, pruning after each, as
-/// `Store::close_all` does, and reports each closing as its `Closed` line, so the service and the
-/// archive import report their closings alike.
+/// `Store::close_all` does, and reports each closing as its `Closed` line.
 pub(crate) fn close_all(
     store: &Arc<shukuzo_store::Store>,
 ) -> Result<(), shukuzo_store::StoreError> {

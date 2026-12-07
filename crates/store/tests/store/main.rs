@@ -176,7 +176,7 @@ fn store_refuses_unknown_version() {
     assert!(matches!(older, StoreError::UnsupportedVersion { found: Some(0) }), "{older:?}");
     assert_eq!(
         older.to_string(),
-        "store version 0 is older than version 3, the only one this binary opens; keep it and sync or import into a new base path"
+        "store version 0 is older than version 3, the only one this binary opens; keep it and sync into a new base path"
     );
     let unversioned = root.path().join("unversioned");
     fs::create_dir(&unversioned).unwrap();
@@ -261,7 +261,7 @@ fn a_store_from_an_older_build_names_its_directory_and_how_to_start_again() {
             write.commit().unwrap();
         }
         let expected = format!(
-            "the store lacks {missing}, which its format names; keep it and sync or import into a new base path"
+            "the store lacks {missing}, which its format names; keep it and sync into a new base path"
         );
         for result in [
             open(51),
@@ -790,7 +790,6 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
             "resume",
             "runtime-metadata/1",
             "runtimes/2",
-            "staged",
             "store_identity",
         ]
     );

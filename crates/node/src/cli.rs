@@ -135,8 +135,6 @@ pub struct Cli {
 pub enum Command {
     /// Follow the chain and serve it.
     Run(Run),
-    /// Import an SDK archive database into the store.
-    Import(Import),
     /// Run SQL against the running node or a stopped store.
     Query(query::Query),
     /// Write a state proof.
@@ -314,15 +312,6 @@ pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .on_thread_stop(|| sc_utils::metrics::TOKIO_THREADS_ALIVE.dec())
         .enable_all()
         .build()
-}
-
-/// The import command: the store to fill, the SDK archive database it reads and the history the
-/// store keeps.
-#[derive(Debug, Clone)]
-pub struct Import {
-    pub location: Location,
-    pub source: PathBuf,
-    pub pruning: pruning::Retention,
 }
 
 /// `check-store`'s word and exit status for what redb's integrity check found.

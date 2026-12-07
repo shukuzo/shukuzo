@@ -6,8 +6,8 @@
 //! options. Anything else that starts with `-` is an unknown option.
 
 use crate::cli::{
-    Chain, Cli, Command, Directory, Format, Import, Interfaces, Location, Log, Metrics, NodeKey,
-    Peers, Run, logging, proof, pruning, query, status,
+    Chain, Cli, Command, Directory, Format, Interfaces, Location, Log, Metrics, NodeKey, Peers,
+    Run, logging, proof, pruning, query, status,
 };
 use core::fmt;
 use core::str::FromStr;
@@ -160,7 +160,6 @@ Usage: shukuzo [OPTIONS]
        shukuzo <COMMAND> [OPTIONS]
 
 Commands:
-  import       Import an SDK archive database into the store
   query        Run SQL against the running node, or a stopped store with -d or --chain;
                without SQL, read it at a prompt
   prove        Write a state proof from a stopped store
@@ -200,23 +199,6 @@ Options:
 
 Every other Substrate node option is accepted: Shukuzo decides its answer itself and names it
 once at start, so it can be removed.";
-
-const IMPORT: &str = "\
-Import an SDK archive database into the store; the database is read and never written.
-
-Usage: shukuzo import --source <PATH> [OPTIONS]
-
-Options:
-      --source <PATH>          The SDK archive database's directory, RocksDB or ParityDB
-  -d, --base-path <PATH>       The store's data directory
-      --chain <CHAIN>          finney, or a raw chain spec file [default: finney]
-      --state-pruning <MODE>   archive-canonical, or the last N finalized states; required for a new
-                               store
-      --blocks-pruning <MODE>  archive-canonical, or the last N finalized bodies [new store:
-                               archive-canonical; an existing store keeps its own]
-  -l, --log <DIRECTIVES>...
-      --log-format <FORMAT>
-  -h, --help                   Print help";
 
 const QUERY: &str = "\
 Run SQL against the running node, or a stopped store with -d or --chain; without SQL, read it at a prompt.
@@ -912,7 +894,6 @@ impl Store {
 /// The subcommands.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    Import,
     Query,
     Prove,
     Verify,
@@ -923,7 +904,6 @@ enum Kind {
 impl Kind {
     fn named(name: &OsStr) -> Option<Self> {
         Some(match name.to_str()? {
-            "import" => Self::Import,
             "query" => Self::Query,
             "prove" => Self::Prove,
             "verify" => Self::Verify,
@@ -935,7 +915,6 @@ impl Kind {
 
     const fn usage(self) -> &'static str {
         match self {
-            Self::Import => IMPORT,
             Self::Query => QUERY,
             Self::Prove => PROVE,
             Self::Verify => VERIFY,
@@ -974,8 +953,6 @@ struct Subcommand {
     format: Option<Format>,
     output: Option<PathBuf>,
     scope: proof::Arguments,
-    source: Option<PathBuf>,
-    retention: pruning::Retention,
 }
 
 impl Subcommand {
@@ -988,8 +965,6 @@ impl Subcommand {
             format: None,
             output: None,
             scope: proof::Arguments::default(),
-            source: None,
-            retention: pruning::Retention::default(),
         }
     }
 
@@ -1000,7 +975,7 @@ impl Subcommand {
         token: &Token<'arguments>,
     ) -> Result<bool, UsageError> {
         let kind = self.kind;
-        let store = matches!(kind, Kind::Import | Kind::Query | Kind::Prove | Kind::CheckStore)
+        let store = matches!(kind, Kind::Query | Kind::Prove | Kind::CheckStore)
             || (kind == Kind::Verify && matches!(token, Token::Long { name: "chain", value: _ }));
         if store && self.store.read(reader, token)? {
             return Ok(true);
@@ -1031,18 +1006,6 @@ impl Subcommand {
                 let path = PathBuf::from(reader.value(&option, inline)?);
                 reader.once(&mut self.output, &option, path)?;
             }
-            (Kind::Import, "source") => {
-                let path = PathBuf::from(reader.value(&option, inline)?);
-                reader.once(&mut self.source, &option, path)?;
-            }
-            (Kind::Import, "state-pruning" | "pruning") => {
-                let mode = mode(reader, &option, inline)?;
-                reader.once(&mut self.retention.states, &option, mode)?;
-            }
-            (Kind::Import, "blocks-pruning" | "keep-blocks") => {
-                let mode = mode(reader, &option, inline)?;
-                reader.once(&mut self.retention.blocks, &option, mode)?;
-            }
             (Kind::Prove, _) => return self.scope.read(reader, &option, name, inline),
             _ => return Ok(false),
         }
@@ -1057,16 +1020,6 @@ impl Subcommand {
             return Err(reader.misuse(Misuse::Unexpected(extra.clone())));
         }
         Ok(match self.kind {
-            Kind::Import => {
-                let Some(source) = self.source else {
-                    return Err(reader.misuse(Misuse::Missing("--source")));
-                };
-                Command::Import(Import {
-                    location: self.store.location(),
-                    source,
-                    pruning: self.retention,
-                })
-            }
             Kind::Prove => {
                 let Some(output) = self.output else {
                     return Err(reader.misuse(Misuse::Missing("--output")));

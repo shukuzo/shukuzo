@@ -1660,7 +1660,7 @@ pub(crate) const AUTHORITY_SET: TableDefinition<'_, (), &[u8]> =
 
 /// The authority set changes the store verified itself, each set id and the last block that set
 /// finalizes, as GRANDPA's `AuthoritySetChanges` records them (`authorities.rs:629`): those a
-/// warp proof the store accepted crossed, those its archive import and SDK finality enacted, and
+/// warp proof the store accepted crossed, those its own commit and SDK finality enacted, and
 /// those backfill derives over the kept chain. GRANDPA's separate auxiliary record is not a proof
 /// source: this table is the only record of every writer's transitions.
 pub(crate) const AUTHORITY_SET_CHANGES: TableDefinition<'_, u64, u32> =

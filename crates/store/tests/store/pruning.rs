@@ -75,7 +75,7 @@ fn a_stored_entry_selection_is_refused_before_recovery() {
     assert!(matches!(error, StoreError::UnsupportedPruning), "{error:?}");
     assert_eq!(
         error.to_string(),
-        "the store's pruning record is not one this binary reads; keep it and sync or import into a new base path"
+        "the store's pruning record is not one this binary reads; keep it and sync into a new base path"
     );
     assert_eq!(std::fs::read(&pending).unwrap(), b"keep");
 }

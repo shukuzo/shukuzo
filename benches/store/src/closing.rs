@@ -4,10 +4,7 @@
 
 use crate::finalization::{Held, Inputs};
 use crate::{finalization, generated, persisted};
-use shukuzo_store::Unfinalized;
-use shukuzo_test_support::history;
 use shukuzo_test_utils::bench::bench;
-use sp_storage::StateVersion;
 
 const CALLS: u32 = 1;
 
@@ -47,37 +44,11 @@ pub(crate) fn run() {
 }
 
 fn awaiting(inputs: &Inputs) -> Held {
-    let mut held = finalization::held(inputs, 1);
-    {
-        let _import = held.store.import_lock().write();
-        held.store.finalize(&held.staged).unwrap();
-    }
+    let held = finalization::held(inputs, 1);
+    finalization::finalize_held(&held, inputs, 1..=1);
     held.store.close_each(|| (), |(), _| {}).unwrap();
-    held.staged.clear();
-    {
-        let _import = held.store.import_lock().write();
-        for (finalized, changes) in inputs.finalized[2..].iter().zip(&inputs.changes[1..]) {
-            let changes = Unfinalized::new(
-                finalized.header().clone(),
-                changes.clone(),
-                Vec::new(),
-                StateVersion::V1,
-                shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
-            );
-            held.staged.push(
-                held.store
-                    .stage(
-                        shukuzo_store::Candidate {
-                            changes,
-                            body: history::empty_body(),
-                            version: StateVersion::V1,
-                        },
-                        finalized,
-                    )
-                    .unwrap(),
-            );
-        }
-        held.store.finalize(&held.staged).unwrap();
-    }
+    let last = inputs.finalized.len() - 1;
+    finalization::hold(&held, inputs, 2..=last);
+    finalization::finalize_held(&held, inputs, 2..=last);
     held
 }

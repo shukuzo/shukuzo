@@ -144,7 +144,7 @@ pub use crate::store::gap::{Ancestry, Settlement, Window};
 pub use crate::store::{
     Accepted, Admission, Awaiting, BACKLOG_BLOCKS, BlockImportOperation, BlockTimeOrder,
     BlockTimes, Budgets, Candidate, Cause, Changed, Closed, End, Holding, ImportHold, Limit,
-    Opening, Pools, Randomness, ReadView, Resources, Row, SEGMENT_BLOCKS, Settling, Staged, Store,
+    Opening, Pools, Randomness, ReadView, Resources, Row, SEGMENT_BLOCKS, Settling, Store,
     Unproven, Unsupported, Work,
 };
 pub use crate::unfinalized::{Parents, UNFINALIZED_BLOCKS, Unfinalized};

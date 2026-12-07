@@ -1,6 +1,6 @@
 # Shukuzo
 
-Shukuzo is a Bittensor node that keeps finalized history. It follows Finney through the SDK's sync, executes the blocks it keeps and checks each block's state root against its header, stores flat state and immutable history files, and serves the SDK's JSON-RPC, SQL and Flight SQL. It also imports the finalized blocks of an SDK archive database, checking every block against its header.
+Shukuzo is a Bittensor node that keeps finalized history. It follows Finney through the SDK's sync, executes the blocks it keeps and checks each block's state root against its header, stores flat state and immutable history files, and serves the SDK's JSON-RPC, SQL and Flight SQL.
 
 The specification is [SHUKUZO.md](SHUKUZO.md). [Operating a node](docs/OPERATING.md) covers service setup, paths, backups and metrics. See [JSON-RPC](docs/OPERATING.md#json-rpc) for the served interface and [options](docs/OPERATING.md#options) for every option the node takes.
 
@@ -107,10 +107,6 @@ When a restarted store holds finalized state, the node reports `mode=full`. A wa
 On a terminal lines have local times and colour; elsewhere they are logfmt with a UTC time, or carry the journald priority prefix under systemd. `--log-format json` writes one JSON object per line. A nonempty `NO_COLOR` turns colour off. `--log target=level` and `RUST_LOG` filter as on the SDK's node: by default Shukuzo's events are shown with the SDK's warnings and errors, and `--log sync=info` restores an SDK target's information. The events and their fields are listed in [SHUKUZO section 10.1](SHUKUZO.md#101-operator-output).
 
 Stop the node with SIGINT (Ctrl-C) or SIGTERM. It prints `Stopping`, waits at most 60 seconds for its tasks, closes the store and prints `Stopped` with the block the store closed at. Store closure has no time bound. A second signal skips the remaining ordinary task and runtime-join waits. The node still waits for the voter acknowledgement until the shutdown deadline and for the store to close, then exits with status 130.
-
-### Starting from an SDK archive
-
-[Import finalized blocks](docs/OPERATING.md#import-finalized-blocks) before starting the node.
 
 ## Status
 

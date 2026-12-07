@@ -28,9 +28,6 @@ struct Admitted {
     changes: Option<Arc<Imported>>,
 }
 
-/// Length of a block hash in bytes.
-const HASH_LEN: usize = 32;
-
 /// Values by block hash.
 type ByHash<V> = HashMap<H256, V, BuildHasherDefault<DefaultHasher>>;
 
@@ -205,8 +202,8 @@ pub(crate) const UNFINALIZED_INDICES: usize = 1 << 23;
 /// keeps the header of a displaced block.
 pub(crate) const DISPLACED: TableDefinition<'_, [u8; 32], &[u8]> =
     TableDefinition::new("displaced");
-/// The held blocks the store's archive import staged, which no SDK verifier imported, so no SDK
-/// consensus state covers them; they leave with their rows.
+/// The held blocks an earlier binary's archive import checked, which no SDK verifier imported, so
+/// no SDK consensus state covers them. Open reverts them and deletes the table.
 pub(crate) const STAGED: TableDefinition<'_, (u32, [u8; 32]), ()> = TableDefinition::new("staged");
 /// The best block, where it is held above the finalized head.
 pub(crate) const BEST: TableDefinition<'_, (), [u8; 32]> = TableDefinition::new("best");
@@ -351,7 +348,7 @@ impl Materialized {
     /// transition: no block's nodes are stored, and the recorded merkle rows are not read. The
     /// storage rows stay as recorded: they are the rows import wrote, which the root binds. They
     /// keep every write, as import recorded them: rows SDK import canonicalized hold no write of
-    /// an unchanged value, and an archive block's unchanged writes keep their merkle delta rows.
+    /// an unchanged value, and a committed block's unchanged writes keep their merkle delta rows.
     /// Its code is prepared as [`Self::build`] prepares it, so a binary that cannot prepare it
     /// loads no state of the block.
     pub(crate) fn reloaded(
@@ -459,12 +456,6 @@ pub(crate) struct TreeUpdate {
     best: Option<H256>,
     /// The leaf set afterwards.
     leaves: Leaves,
-    /// Whether the imported block is the store's own archive import's, whose consensus state no
-    /// SDK verifier wrote.
-    staged: bool,
-    /// The block an SDK verifier imported, held already or not, whose staged row the update
-    /// clears: its consensus state is the verifier's from then on.
-    live: Option<(u32, [u8; HASH_LEN])>,
 }
 
 impl TreeUpdate {
@@ -479,19 +470,7 @@ impl TreeUpdate {
             displaced: Vec::new(),
             best: best.copied(),
             leaves,
-            staged: false,
-            live: None,
         }
-    }
-
-    /// Marks the imported block as the store's own archive import's.
-    pub(crate) const fn mark_staged(&mut self) {
-        self.staged = true;
-    }
-
-    /// Records the block an SDK verifier imported, whose staged row the update clears.
-    pub(crate) const fn clear_staged_of(&mut self, live: &(u32, [u8; HASH_LEN])) {
-        self.live = Some(*live);
     }
 
     /// The leaf set afterwards.
@@ -550,13 +529,6 @@ impl TreeUpdate {
                 crate::block::Key { number: block.header.number, hash: block.hash.0 },
                 block.order,
             )?;
-            if self.staged {
-                let _ =
-                    write.open_table(STAGED)?.insert((block.header.number, block.hash.0), ())?;
-            }
-        }
-        if let Some(key) = self.live {
-            let _ = write.open_table(STAGED)?.remove(key)?;
         }
         if let Some(block) = &self.changes {
             let key = crate::block::Key { number: block.header.number, hash: block.hash.0 };
@@ -568,12 +540,10 @@ impl TreeUpdate {
             crate::block::remove(rows, bodies, &key)?;
             let _ = changes.remove(key)?;
             let _ = write.open_table(crate::changes::ORDER)?.remove(key)?;
-            let _ = write.open_table(STAGED)?.remove((key.number, key.hash))?;
         }
         for block in &self.finalized {
             let key = crate::block::Key { number: block.header.number, hash: block.hash.0 };
             let _ = write.open_table(crate::changes::ORDER)?.remove(key)?;
-            let _ = write.open_table(STAGED)?.remove((key.number, key.hash))?;
         }
         let mut headers = write.open_table(DISPLACED)?;
         for block in self.reverted.iter().chain(&self.displaced) {
@@ -957,17 +927,6 @@ impl Tree {
         );
         let mut update = TreeUpdate::new(leaves, self.best.as_ref());
         update.removed = vec![Arc::clone(block)];
-        Some(update)
-    }
-
-    /// The update removing leaf `hash` as [`Self::remove`] does, the best block moving to its
-    /// parent, or to the finalized head, where `hash` was best.
-    pub(crate) fn remove_staged(&self, hash: &H256) -> Option<TreeUpdate> {
-        let parent = self.unfinalized(hash)?.header.parent_hash;
-        let mut update = self.remove(hash)?;
-        if self.best == Some(*hash) {
-            update.best = self.unfinalized(&parent).map(|_| parent);
-        }
         Some(update)
     }
 
@@ -2583,7 +2542,7 @@ mod tests {
     /// A block's changes keep only its state transition: a write of the value and form the parent
     /// holds, in the main trie or a child trie, and a removal of a key the parent lacks are
     /// dropped from SDK import; a write of a value in another hashed form is kept, because it
-    /// changes the root. The archive API separately preserves its supplied logical writes.
+    /// changes the root. The store's own commit separately preserves its supplied logical writes.
     #[test]
     fn materialization_keeps_only_the_transition() {
         let directory = shukuzo_test_utils::directory::scratch();
@@ -2761,258 +2720,6 @@ mod tests {
         let _ = tree
             .update(Some(block(number, &shared)), crate::unfinalized::Finality::None, None, None)
             .unwrap();
-    }
-
-    /// Writes of block `number` in four 32-byte key regions and one short key, `seed` telling
-    /// sibling blocks apart.
-    fn written(number: u32, seed: u8) -> StorageCollection {
-        (0..4u8)
-            .map(|region| {
-                let key = [[region * 64 + seed; 32].as_slice(), &number.to_le_bytes()].concat();
-                (key, Some(vec![seed; 40]))
-            })
-            .chain(core::iter::once((number.to_le_bytes().to_vec(), Some(vec![seed]))))
-            .collect()
-    }
-
-    /// The finality an archive authenticates for `headers`, a chain above `store`'s finalized
-    /// head: the last block's by its justification, each other as an ancestor of the last.
-    fn finalities(
-        chain: &crate::store::backend::tests::Signed,
-        store: &Store,
-        headers: &[Header],
-    ) -> Vec<crate::finality::Finalized> {
-        let last = store
-            .authority_set()
-            .advance(headers, Some(&chain.justify(headers.last().unwrap())))
-            .unwrap()
-            .unwrap();
-        let mut finalized = vec![last];
-        for header in headers.iter().rev().skip(1) {
-            let parent = finalized.last().unwrap().parent(header.clone()).unwrap();
-            finalized.push(parent);
-        }
-        finalized.reverse();
-        finalized
-    }
-
-    /// `block` staged over its held parent, with the merkle deltas staging applied to merkle
-    /// values.
-    fn staged(
-        store: &Store,
-        block: crate::Candidate,
-        finalized: &crate::finality::Finalized,
-    ) -> (crate::Staged, usize) {
-        let _import = store.import_lock().write();
-        crate::state::tests::MERKLE_VIEWS.with(|views| views.set(0));
-        let staged = store.stage(block, finalized).unwrap();
-        (staged, crate::state::tests::MERKLE_VIEWS.with(core::cell::Cell::get))
-    }
-
-    /// The rows of `table` in `store`'s chain database, owned.
-    fn rows<K: redb::Key + 'static, V: redb::Value + 'static, T>(
-        store: &Store,
-        table: redb::TableDefinition<'_, K, V>,
-        owned: impl Fn(K::SelfType<'_>, V::SelfType<'_>) -> T,
-    ) -> Vec<T> {
-        let read = redb::ReadableDatabase::begin_read(&*store.core().db).unwrap();
-        let table = read.open_table(table).unwrap();
-        redb::ReadableTable::iter(&table)
-            .unwrap()
-            .map(|row| {
-                let (key, value) = row.unwrap();
-                owned(key.value(), value.value())
-            })
-            .collect()
-    }
-
-    /// Staging a block over a held chain applies no merkle delta to merkle values at any depth
-    /// of its batch: the state root is the trie update's, checked against the header, and the
-    /// block keeps only its delta. A finalized staged batch stores the rows and state that
-    /// committing its blocks one by one stores, and each held block reads its own state.
-    #[test]
-    fn staging_derives_no_merkle_values_and_stores_what_commits_store() {
-        let mut chain = crate::store::backend::tests::Signed::new();
-        // No file range ends within the batch.
-        chain.blocks_per_file = 4096;
-        let mut sdk = InMemoryBackend::<BlakeTwo256>::from((chain.storage(), StateVersion::V1));
-        let mut headers = vec![chain.headers[0].clone()];
-        let mut writes = Vec::new();
-        for _ in 0..crate::store::SEGMENT_BLOCKS {
-            let parent = headers.last().unwrap();
-            let main = written(parent.number + 1, 1);
-            sdk.insert([(None, main.clone())], StateVersion::V1);
-            headers.push(shukuzo_test_support::history::child(parent, *sdk.root()));
-            writes.push(main);
-        }
-        let headers = headers.split_off(1);
-        let staging_directory = shukuzo_test_utils::directory::scratch();
-        let committing_directory = shukuzo_test_utils::directory::scratch();
-        let staging = chain.open(staging_directory.path(), None);
-        let committing = chain.open(committing_directory.path(), None);
-        let finalized = finalities(&chain, &staging, &headers);
-        let block = |index: usize| crate::Candidate {
-            changes: Unfinalized::new(
-                headers[index].clone(),
-                writes[index].clone(),
-                Vec::new(),
-                StateVersion::V1,
-                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-            ),
-            body: shukuzo_test_support::history::empty_body(),
-            version: StateVersion::V0,
-        };
-        let mut batch = Vec::new();
-        for (index, finalized) in finalized.iter().enumerate() {
-            let (staged, applied) = staged(&staging, block(index), finalized);
-            assert_eq!(applied, 0, "merkle deltas applied staging at held depth {index}");
-            batch.push(staged);
-        }
-        for (header, main) in headers.iter().zip(&writes) {
-            let state = sc_client_api::Backend::state_at(
-                &*staging,
-                header.hash(),
-                TrieCacheContext::Untrusted,
-            )
-            .unwrap();
-            assert_eq!(state.merkle().unwrap().root(), header.state_root);
-            for (key, value) in main {
-                assert_eq!(&state.storage(key).unwrap(), value);
-            }
-        }
-        {
-            let _import = staging.import_lock().write();
-            staging.finalize(&batch).unwrap();
-        }
-        for (index, finalized) in finalized.iter().enumerate() {
-            let _import = committing.import_lock().write();
-            let _ = committing.commit(block(index), finalized).unwrap();
-        }
-        for store in [&staging, &committing] {
-            let state = store.state().unwrap();
-            assert_eq!(state.merkle().unwrap().root(), headers.last().unwrap().state_root);
-        }
-        assert_eq!(
-            staging.state().unwrap().merkle().unwrap(),
-            committing.state().unwrap().merkle().unwrap()
-        );
-        let changes = |store| {
-            rows(store, crate::changes::CHANGES, |key, value| (key, value.map(<[u8]>::to_vec)))
-        };
-        assert_eq!(changes(&staging), changes(&committing));
-        let bodies = |store| rows(store, crate::block::BODIES, |key, value| (key, value.to_vec()));
-        assert_eq!(bodies(&staging), bodies(&committing));
-        // The revision counts later facts: a staged block's row gains its proof at finality.
-        let blocks = |store| {
-            rows(
-                store,
-                crate::block::BLOCKS,
-                |key, crate::block::Row { header, body: version, proofs, .. }| {
-                    (key, header.to_vec(), version, proofs.map(<[u8]>::to_vec))
-                },
-            )
-        };
-        assert_eq!(blocks(&staging), blocks(&committing));
-    }
-
-    /// Two children staged over one held block each start from that block's state, and a child
-    /// staged over the first after the second became best starts from the first's.
-    #[test]
-    fn sibling_blocks_stage_over_their_held_parent() {
-        let mut chain = crate::store::backend::tests::Signed::new();
-        chain.blocks_per_file = 4096;
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), None);
-        let mut sdk = InMemoryBackend::<BlakeTwo256>::from((chain.storage(), StateVersion::V1));
-        let extend = |sdk: &mut InMemoryBackend<BlakeTwo256>, parent: &Header, seed: u8| {
-            let main = written(parent.number + 1, seed);
-            sdk.insert([(None, main.clone())], StateVersion::V1);
-            (shukuzo_test_support::history::child(parent, *sdk.root()), main)
-        };
-        let block = |header: &Header, main: &StorageCollection| crate::Candidate {
-            changes: Unfinalized::new(
-                header.clone(),
-                main.clone(),
-                Vec::new(),
-                StateVersion::V1,
-                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-            ),
-            body: shukuzo_test_support::history::empty_body(),
-            version: StateVersion::V0,
-        };
-        let first = extend(&mut sdk, &chain.headers[0], 1);
-        let (_, applied) = staged(
-            &store,
-            block(&first.0, &first.1),
-            &finalities(&chain, &store, core::slice::from_ref(&first.0))[0],
-        );
-        assert_eq!(applied, 0);
-        let mut left_sdk = sdk.clone();
-        let left = extend(&mut left_sdk, &first.0, 2);
-        let right = extend(&mut sdk, &first.0, 3);
-        let above = extend(&mut left_sdk, &left.0, 4);
-        for (path, (header, main)) in [
-            (vec![first.0.clone(), left.0.clone()], &left),
-            (vec![first.0.clone(), right.0.clone()], &right),
-            (vec![first.0.clone(), left.0.clone(), above.0.clone()], &above),
-        ] {
-            let finalized = finalities(&chain, &store, &path).pop().unwrap();
-            let (_, applied) = staged(&store, block(header, main), &finalized);
-            assert_eq!(applied, 0, "block {}", header.number);
-        }
-        for (header, main) in [&first, &left, &right, &above] {
-            let state = sc_client_api::Backend::state_at(
-                &*store,
-                header.hash(),
-                TrieCacheContext::Untrusted,
-            )
-            .unwrap();
-            assert_eq!(state.merkle().unwrap().root(), header.state_root);
-            for (key, value) in main {
-                assert_eq!(&state.storage(key).unwrap(), value);
-            }
-        }
-        let state =
-            sc_client_api::Backend::state_at(&*store, right.0.hash(), TrieCacheContext::Untrusted)
-                .unwrap();
-        assert_eq!(state.storage(&left.1[0].0).unwrap(), None);
-    }
-
-    /// Staging refuses the changes of a block other than the finalized one it names.
-    #[test]
-    fn staging_refuses_changes_of_another_block() {
-        let mut chain = crate::store::backend::tests::Signed::new();
-        chain.blocks_per_file = 4096;
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), None);
-        let mut sdk = InMemoryBackend::<BlakeTwo256>::from((chain.storage(), StateVersion::V1));
-        let mut other = sdk.clone();
-        let parent = &chain.headers[0];
-        let main = written(parent.number + 1, 1);
-        sdk.insert([(None, main.clone())], StateVersion::V1);
-        let header = shukuzo_test_support::history::child(parent, *sdk.root());
-        let sibling = written(parent.number + 1, 2);
-        other.insert([(None, sibling.clone())], StateVersion::V1);
-        let sibling = Unfinalized::new(
-            shukuzo_test_support::history::child(parent, *other.root()),
-            sibling,
-            Vec::new(),
-            StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-        );
-        let finalized = finalities(&chain, &store, core::slice::from_ref(&header)).remove(0);
-        let _import = store.import_lock().write();
-        let Err(refused) = store.stage(
-            crate::Candidate {
-                changes: sibling,
-                body: shukuzo_test_support::history::empty_body(),
-                version: StateVersion::V0,
-            },
-            &finalized,
-        ) else {
-            panic!("a sibling's changes are refused");
-        };
-        assert!(matches!(refused, StoreError::ChangesMismatch), "{refused}");
     }
 
     /// `Parents` holds a node only under the hash of its bytes, so a node supplied under another

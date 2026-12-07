@@ -1,8 +1,6 @@
 //! The chains, runtimes and recorded blocks the workspace's tests share, as the SDK keeps
 //! `substrate-test-runtime-client`; the standard-library helpers are `shukuzo-test-utils`.
 
-#[cfg(feature = "archive")]
-pub mod archive;
 pub mod capture;
 pub mod generated;
 pub mod history;

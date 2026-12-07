@@ -9,11 +9,9 @@ use crate::finalization::{Held, Inputs};
 use crate::{finalization, generated, persisted};
 use core::num::NonZeroU32;
 use parity_scale_codec::Encode as _;
+use shukuzo_store::Store;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Store, Unfinalized};
-use shukuzo_test_support::history;
 use shukuzo_test_utils::bench::bench;
-use sp_storage::StateVersion;
 use std::collections::BTreeSet;
 
 const CALLS: u32 = 1;
@@ -194,46 +192,19 @@ fn orphans(inputs: &Inputs) {
 }
 
 fn stores(inputs: &Inputs, ranges: usize, window: u32) -> Vec<Held> {
-    let mut held = finalization::bootstrapped_with(
+    let held = finalization::bootstrapped_with(
         inputs,
         Pruning { states: NonZeroU32::new(window), blocks: NonZeroU32::new(window) },
     );
     while held.store.close().unwrap().is_some() {}
     let mut next = 1;
     for last in (31..=(ranges + 1) * 32 - 1).step_by(32) {
-        held.staged.clear();
-        {
-            let _import = held.store.import_lock().write();
-            for (finalized, changes) in
-                inputs.finalized[next..=last].iter().zip(&inputs.changes[next - 1..])
-            {
-                let changes = Unfinalized::new(
-                    finalized.header().clone(),
-                    changes.clone(),
-                    Vec::new(),
-                    StateVersion::V1,
-                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
-                );
-                held.staged.push(
-                    held.store
-                        .stage(
-                            shukuzo_store::Candidate {
-                                changes,
-                                body: history::empty_body(),
-                                version: StateVersion::V1,
-                            },
-                            finalized,
-                        )
-                        .unwrap(),
-                );
-            }
-            held.store.finalize(&held.staged).unwrap();
-        }
+        finalization::hold(&held, inputs, next..=last);
+        finalization::finalize_held(&held, inputs, next..=last);
         while held.store.close().unwrap().is_some() {}
         next = last + 1;
     }
-    let Held { store, staged, directory } = held;
-    drop(staged);
+    let Held { store, directory } = held;
     drop(store);
     (0..CALLS + 2)
         .map(|_| {
@@ -250,7 +221,7 @@ fn stores(inputs: &Inputs, ranges: usize, window: u32) -> Vec<Held> {
                 },
             )
             .unwrap();
-            Held { store, staged: Vec::new(), directory: copy }
+            Held { store, directory: copy }
         })
         .collect()
 }

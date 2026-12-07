@@ -1107,7 +1107,7 @@ impl fmt::Display for StoreError {
             Self::AuthoritySetOverflow => f.write_str("authority set id overflows"),
             Self::BeginTransaction(_) => f.write_str("database transaction does not begin"),
             Self::BindingMismatch => f.write_str(
-                "kept file declaration differs from its catalogue record; keep it and sync or import into a new base path",
+                "kept file declaration differs from its catalogue record; keep it and sync into a new base path",
             ),
             Self::BlockHashMismatch { block, found } => {
                 write!(f, "block {block} has hash {found:#x}, another than the configured one")
@@ -1129,7 +1129,7 @@ impl fmt::Display for StoreError {
             ),
             Self::ChainSpecMismatch { block } => write!(
                 f,
-                "chain spec changes inputs the store has used through block {block}; restore them, or import the chain into another store directory"
+                "chain spec changes inputs the store has used through block {block}; restore them, or sync the chain into another store directory"
             ),
             Self::ChangesMismatch => {
                 f.write_str("storage changes differ from those their root was checked with")
@@ -1139,7 +1139,7 @@ impl fmt::Display for StoreError {
                 f.write_str("warp sync checkpoint contradicts the stored canonical chain")
             }
             Self::ChecksumMismatch => f.write_str(
-                "kept file region does not match its checksum; keep it and sync or import into a new base path",
+                "kept file region does not match its checksum; keep it and sync into a new base path",
             ),
             Self::ChildRootMismatch => {
                 f.write_str("child trie rebuilds to another root than the main state names")
@@ -1195,7 +1195,7 @@ impl fmt::Display for StoreError {
             Self::FileLengthMismatch { file } => {
                 write!(
                     f,
-                    "kept file {} has another length than catalogued; keep it and sync or import into a new base path",
+                    "kept file {} has another length than catalogued; keep it and sync into a new base path",
                     file.name()
                 )
             }
@@ -1258,7 +1258,7 @@ impl fmt::Display for StoreError {
             Self::MalformedFile { file } => {
                 write!(
                     f,
-                    "kept file {} holds bytes other than the store wrote; keep it and sync or import into a new base path",
+                    "kept file {} holds bytes other than the store wrote; keep it and sync into a new base path",
                     file.name()
                 )
             }
@@ -1283,7 +1283,7 @@ impl fmt::Display for StoreError {
             Self::MissingEpoch => f.write_str("genesis carries no BABE epoch"),
             Self::MissingFile { file } => write!(
                 f,
-                "kept file {} is absent; keep it and sync or import into a new base path",
+                "kept file {} is absent; keep it and sync into a new base path",
                 file.name()
             ),
             Self::MissingHardFork { block } => write!(
@@ -1304,10 +1304,10 @@ impl fmt::Display for StoreError {
                 write!(f, "no state of block {block}'s parent is kept")
             }
             Self::MissingRecord => {
-                f.write_str("database lacks a record; keep it and sync or import into a new base path")
+                f.write_str("database lacks a record; keep it and sync into a new base path")
             }
             Self::MissingRegion => f.write_str(
-                "kept file lacks its catalogued region; keep it and sync or import into a new base path",
+                "kept file lacks its catalogued region; keep it and sync into a new base path",
             ),
             Self::MissingSegment { block } => {
                 write!(f, "key index names the segment at {block}, which is not held")
@@ -1323,10 +1323,10 @@ impl fmt::Display for StoreError {
                 f.write_str("value is stored hashed below the SDK's threshold")
             }
             Self::ObsoleteLayout => f.write_str(
-                "store was written by an older Shukuzo; keep it and sync or import into a new base path",
+                "store was written by an older Shukuzo; keep it and sync into a new base path",
             ),
             Self::UnsupportedPruning => f.write_str(
-                "the store's pruning record is not one this binary reads; keep it and sync or import into a new base path",
+                "the store's pruning record is not one this binary reads; keep it and sync into a new base path",
             ),
             Self::Open(_) => f.write_str("file or directory does not open"),
             Self::OpenDatabase(_) => f.write_str("database does not open"),
@@ -1336,7 +1336,7 @@ impl fmt::Display for StoreError {
                     redb::TableError::TableTypeMismatch { table: _, key: _, value: _ }
                         | redb::TableError::TypeDefinitionChanged { name: _, alignment: _, width: _ }
                 ) {
-                    f.write_str("database table has another store layout; keep it and sync or import into a new base path")
+                    f.write_str("database table has another store layout; keep it and sync into a new base path")
                 } else {
                     f.write_str("database table does not open")
                 }
@@ -1361,7 +1361,7 @@ impl fmt::Display for StoreError {
             Self::ReadMetadata(_) => f.write_str("runtime metadata does not describe its storage"),
             Self::ReadState => f.write_str("state read failed"),
             Self::RecordMismatch => {
-                f.write_str("database records disagree; keep it and sync or import into a new base path")
+                f.write_str("database records disagree; keep it and sync into a new base path")
             }
             Self::RegisterMetrics(_) => f.write_str("metric is not registered"),
             Self::Remove(_) => f.write_str("file or directory is not removed"),
@@ -1377,7 +1377,7 @@ impl fmt::Display for StoreError {
             Self::StoreBusy => f.write_str("another Shukuzo process has this store open"),
             Self::StoreClosed { cause } => write!(f, "the node is stopping: {cause}"),
             Self::StoreEmpty => {
-                f.write_str("store database is empty; keep it and sync or import into a new base path")
+                f.write_str("store database is empty; keep it and sync into a new base path")
             }
             Self::TooManyBlocks => f.write_str("too many finalized blocks"),
             Self::TooManyExtrinsics => f.write_str("too many extrinsics"),
@@ -1394,14 +1394,14 @@ impl fmt::Display for StoreError {
             Self::MissingEntry { name } => {
                 write!(
                 f,
-                "the store lacks {name}, which its format names; keep it and sync or import into a new base path"
+                "the store lacks {name}, which its format names; keep it and sync into a new base path"
             )
             }
             Self::MistypedEntry { name } => {
-                write!(f, "the store holds {name} with another type than its format declares; keep it and sync or import into a new base path")
+                write!(f, "the store holds {name} with another type than its format declares; keep it and sync into a new base path")
             }
             Self::UnexpectedEntry { name } => {
-                write!(f, "the store holds {name}, which its format does not declare; keep it and sync or import into a new base path")
+                write!(f, "the store holds {name}, which its format does not declare; keep it and sync into a new base path")
             }
             Self::UnexpectedKey => f.write_str("key lies outside its entry"),
             Self::UnexpectedState => f.write_str("state is unexpected"),
@@ -1428,10 +1428,10 @@ impl fmt::Display for StoreError {
                 f.write_str("runtime supplies no supported metadata version")
             }
             Self::UnsupportedArtifactVersion { artifact, found, expected } => match found {
-                None => write!(f, "{artifact} records no readable version, expected {expected}; keep it and sync or import into a new base path"),
+                None => write!(f, "{artifact} records no readable version, expected {expected}; keep it and sync into a new base path"),
                 Some(version) if version < expected => write!(
                     f,
-                    "{artifact} version {version} is older than version {expected}, the oldest this binary opens; keep it and sync or import into a new base path"
+                    "{artifact} version {version} is older than version {expected}, the oldest this binary opens; keep it and sync into a new base path"
                 ),
                 Some(version) => write!(
                     f,
@@ -1440,19 +1440,19 @@ impl fmt::Display for StoreError {
             },
             Self::UnsupportedDerivedTable { name } => write!(
                 f,
-                "derived table {name} is another version than the one this binary keeps; keep it and sync or import into a new base path"
+                "derived table {name} is another version than the one this binary keeps; keep it and sync into a new base path"
             ),
             Self::UnsupportedFlatLayout { found: None } => f.write_str(
-                "the state database records no flat row format version; keep it and sync or import into a new base path",
+                "the state database records no flat row format version; keep it and sync into a new base path",
             ),
             Self::UnsupportedFlatLayout { found: Some(version) } => {
-                write!(f, "flat row format version {version} is unsupported; keep it and sync or import into a new base path")
+                write!(f, "flat row format version {version} is unsupported; keep it and sync into a new base path")
             }
             Self::UnsupportedFlatRevision { found: None } => f.write_str(
-                "the chain database records no flat row derivation version; keep it and sync or import into a new base path",
+                "the chain database records no flat row derivation version; keep it and sync into a new base path",
             ),
             Self::UnsupportedFlatRevision { found: Some(version) } => {
-                write!(f, "flat row derivation version {version} is unsupported; keep it and sync or import into a new base path")
+                write!(f, "flat row derivation version {version} is unsupported; keep it and sync into a new base path")
             }
             Self::UnsupportedProofVersion { version } => {
                 write!(f, "proof version {version} is unsupported, expected {}", crate::proof::VERSION)
@@ -1460,11 +1460,11 @@ impl fmt::Display for StoreError {
             Self::UnsupportedEventShape => f.write_str("the outer variant does not wrap one pallet event"),
             Self::UnsupportedRequest => f.write_str("the store serves no such request"),
             Self::UnsupportedVersion { found: None } => {
-                f.write_str("the database records no store version; keep it and sync or import into a new base path")
+                f.write_str("the database records no store version; keep it and sync into a new base path")
             }
             Self::UnsupportedVersion { found: Some(version) } => {
                 let relation = if *version < crate::format::STORE { "older" } else { "newer" };
-                let remedy = if *version < crate::format::STORE { "keep it and sync or import into a new base path" } else { "keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it" };
+                let remedy = if *version < crate::format::STORE { "keep it and sync into a new base path" } else { "keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it" };
                 write!(
                     f,
                     "store version {version} is {relation} than version {}, the only one this binary opens; {remedy}",

@@ -800,9 +800,14 @@ pub fn new_partial(
         "shukuzo_start_client_time",
         "Time [s] of assembling the client, transaction pool and import queue at start",
     )?;
-    let _ = store
-        .continue_live()
-        .map_err(|error| sc_service::Error::Other(shukuzo_core::error::report(&error)))?;
+    {
+        // reason: a stop between a hard fork's import and its crossing leaves it held; GRANDPA
+        // reads the declared set only once the store has crossed it.
+        let _import_guard = store.import_lock().write();
+        store
+            .cross()
+            .map_err(|error| sc_service::Error::Other(shukuzo_core::error::report(&error)))?;
+    }
     let keystore_container = crate::rpc::keystore::prepare(config)
         .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
     let mut task_manager =

@@ -1,8 +1,7 @@
-//! The node's integration tests, one test binary whose modules share its archives and
+//! The node's integration tests, one test binary whose modules share its fixtures and
 //! node configuration.
 #![cfg(unix)]
 
-mod archive;
 mod author;
 mod node;
 mod queue;

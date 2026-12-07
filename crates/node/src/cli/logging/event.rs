@@ -506,7 +506,6 @@ impl fmt::Display for Warp<'_> {
 #[derive(Debug)]
 pub enum Blocks<'text> {
     Imported { block: u32, hash: &'text str, extrinsics: Option<u64>, finalized: u32 },
-    Archive { block: u32 },
     Catchup { blocks: u32, block: u32, ms: u64 },
     Reorg { block: u32, hash: &'text str, replaces: &'text str, ancestor: u32 },
 }
@@ -526,14 +525,6 @@ impl Blocks<'_> {
                 hash = *hash,
                 extrinsics = *extrinsics,
                 finalized = *finalized
-            ),
-            Self::Archive { block } => emit!(
-                "shukuzo.operator",
-                self,
-                Level::INFO,
-                "shukuzo::import",
-                "Importing",
-                block = *block
             ),
             Self::Catchup { blocks, block, ms } => emit!(
                 "shukuzo.operator",
@@ -567,7 +558,6 @@ impl Blocks<'_> {
                 extrinsics.map(|count| counted(count, "extrinsic")),
                 Some(format!("finalized #{}", grouped(finalized))),
             ]),
-            Self::Archive { block } => format!("committed through #{}", grouped(block)),
             Self::Catchup { blocks, block, ms } => {
                 format!(
                     "{} to #{} in {}",

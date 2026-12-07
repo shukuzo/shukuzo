@@ -37,7 +37,7 @@ sc-consensus-babe-rpc.workspace = true
 sc-block-builder = { workspace = true }
 wat.workspace = true
 jsonrpsee = { workspace = true, features = ["async-client", "client-ws-transport-no-tls", "server"] }
-shukuzo-test-support = { workspace = true, features = ["archive", "node"] }
+shukuzo-test-support = { workspace = true, features = ["node"] }
 shukuzo-test-utils.workspace = true
 shukuzo-store = { path = "../store", features = ["testing"] }
 fdlimit.workspace = true
@@ -94,9 +94,6 @@ prost-sdk.workspace = true
 frame-decode.workspace = true
 sp-trie.workspace = true
 zstd.workspace = true
-
-[target.'cfg(unix)'.dev-dependencies]
-rocksdb.workspace = true
 
 [[bin]]
 name = "shukuzo"

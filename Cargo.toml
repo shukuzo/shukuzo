@@ -179,8 +179,6 @@ redb = { version = "=4.2.0", default-features = false }
 either = { version = "=1.15.0", default-features = false }
 rand = { version = "=0.9.4", default-features = false }
 rayon = { version = "=1.11.0" }
-parity-db = { version = "=0.4.13", default-features = false }
-rocksdb = { version = "=0.21.0", default-features = false, features = ["snappy"] }
 finality-grandpa = { version = "=0.16.3", default-features = false }
 
 
@@ -226,10 +224,6 @@ opt-level = 3
 # workspace's tests do not check.
 [profile.dev.package.redb]
 debug-assertions = false
-
-# Rust line tables otherwise give the RocksDB C++ build full debug information.
-[profile.release.package.librocksdb-sys]
-debug = false
 
 [profile.release-test.package."*"]
 debug = false

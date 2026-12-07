@@ -2,16 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(unix)]
-pub mod archive;
 pub mod backfill;
 pub mod blocking;
 pub mod cli;
 mod closing;
 pub mod execution;
 pub mod flight;
-#[cfg(unix)]
-pub mod import;
 mod informant;
 pub mod listener;
 mod pool;

@@ -296,27 +296,18 @@ fn every_sdk_option_is_decided_or_read() {
     }
 }
 
-/// The pruning the service command and `import` request from `flags` for a store that is `new`,
-/// or exists.
-fn requested(flags: &[&str], new: Existence) -> [Result<Request, cli::options::UsageError>; 2] {
-    [None, Some("import")].map(|name| {
-        let mut line = vec!["shukuzo"];
-        line.extend(name);
-        if name.is_some() {
-            line.extend(["--source", "archive"]);
-        }
-        line.extend(flags);
-        Ok(match parse(&line)?.command {
-            Command::Run(run) => pruning::parse(run.pruning, new),
-            Command::Import(import) => pruning::parse(import.pruning, new),
-            other => panic!("service or import command, not {other:?}"),
-        })
-    })
+/// The pruning the service command requests from `flags` for a store that is `new`, or exists.
+fn requested(flags: &[&str], new: Existence) -> Result<Request, cli::options::UsageError> {
+    let line = [&["shukuzo"][..], flags].concat();
+    match parse(&line)?.command {
+        Command::Run(run) => Ok(pruning::parse(run.pruning, new)),
+        other => panic!("service command, not {other:?}"),
+    }
 }
 
 /// A store's pruning, printed as flags, reads back as the same pruning.
 #[test]
-fn displayed_pruning_flags_are_parsed_by_service_and_import() {
+fn displayed_pruning_flags_are_parsed_by_the_service() {
     for policy in [
         Pruning { states: None, blocks: None },
         Pruning { states: NonZeroU32::new(10), blocks: NonZeroU32::new(10) },
@@ -326,9 +317,7 @@ fn displayed_pruning_flags_are_parsed_by_service_and_import() {
         let displayed = policy.to_string();
         let flags: Vec<_> = displayed.split_whitespace().collect();
         for new in [Existence::Existing, Existence::New] {
-            for parsed in requested(&flags, new) {
-                assert_eq!(parsed.unwrap(), Request::from(&policy), "{displayed}");
-            }
+            assert_eq!(requested(&flags, new).unwrap(), Request::from(&policy), "{displayed}");
         }
     }
 }
@@ -372,24 +361,18 @@ fn pruning_is_parsed_once() {
             (PruningMode::blocks_pruning(4), every),
         ),
     ] {
-        for parsed in requested(flags, Existence::New) {
-            let parsed = parsed.unwrap().over(&Pruning::default());
-            assert_eq!(parsed, Pruning { states, blocks }, "{flags:?}");
-            assert_eq!(pruning::sdk(&parsed), sdk, "{flags:?}");
-        }
+        let parsed = requested(flags, Existence::New).unwrap().over(&Pruning::default());
+        assert_eq!(parsed, Pruning { states, blocks }, "{flags:?}");
+        assert_eq!(pruning::sdk(&parsed), sdk, "{flags:?}");
     }
     let default = pruning::sdk_window();
-    for parsed in requested(&[], Existence::New) {
-        let parsed = parsed.unwrap();
-        assert_eq!(parsed, Request { states: Count::Last(default), blocks: Count::All });
-        assert_eq!(
-            pruning::sdk(&parsed.over(&Pruning::default())),
-            (PruningMode::default(), BlocksPruning::KeepFinalized)
-        );
-    }
-    for parsed in requested(&[], Existence::Existing) {
-        assert_eq!(parsed.unwrap(), Request::default());
-    }
+    let parsed = requested(&[], Existence::New).unwrap();
+    assert_eq!(parsed, Request { states: Count::Last(default), blocks: Count::All });
+    assert_eq!(
+        pruning::sdk(&parsed.over(&Pruning::default())),
+        (PruningMode::default(), BlocksPruning::KeepFinalized)
+    );
+    assert_eq!(requested(&[], Existence::Existing).unwrap(), Request::default());
     // reason: a flag left out of the command line leaves an existing store's count as it is.
     for (flags, request) in [
         (
@@ -409,9 +392,7 @@ fn pruning_is_parsed_once() {
             Request { states: Count::Stored, blocks: Count::All },
         ),
     ] {
-        for parsed in requested(flags, Existence::Existing) {
-            assert_eq!(parsed.unwrap(), request, "{flags:?}");
-        }
+        assert_eq!(requested(flags, Existence::Existing).unwrap(), request, "{flags:?}");
     }
     for flags in [
         &["--state-pruning=-1"][..],
@@ -424,13 +405,11 @@ fn pruning_is_parsed_once() {
         &["--state-pruning", "256", "--pruning", "256"],
         &["--blocks-pruning", "256", "--keep-blocks", "256"],
     ] {
-        for parsed in requested(flags, Existence::New) {
-            let refused = parsed.unwrap_err();
-            assert!(
-                matches!(*refused.misuse, Misuse::InvalidValue(_) | Misuse::Duplicate(_)),
-                "{flags:?}: {refused}"
-            );
-        }
+        let refused = requested(flags, Existence::New).unwrap_err();
+        assert!(
+            matches!(*refused.misuse, Misuse::InvalidValue(_) | Misuse::Duplicate(_)),
+            "{flags:?}: {refused}"
+        );
     }
 }
 

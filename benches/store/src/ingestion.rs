@@ -1,6 +1,5 @@
-//! Separates root preparation from a followed block's prepared import, and stages an archive
-//! block without finality, then imports a finalized successor directly. Each operation has the
-//! same update through the SDK's memory database
+//! Separates root preparation from a followed block's prepared import, then commits a finalized
+//! successor directly. Each operation has the same update through the SDK's memory database
 //! handler beside it; the root line uses the SDK trie directly. All parents hold the same 256
 //! generated keys and runtime code, with one, sixteen or 256 keys changed per block.
 
@@ -72,10 +71,7 @@ fn batches() {
 fn parent(inputs: &Inputs, blocks: usize, drained: bool) -> Held {
     let held = finalization::held(inputs, blocks);
     if drained {
-        {
-            let _import = held.store.import_lock().write();
-            held.store.finalize(&held.staged).unwrap();
-        }
+        finalization::finalize_held(&held, inputs, 1..=blocks);
         held.store.close_each(|| (), |(), _| {}).unwrap();
     }
     held
@@ -84,7 +80,6 @@ fn parent(inputs: &Inputs, blocks: usize, drained: bool) -> Held {
 fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
     let mut prepared = Vec::with_capacity(2);
     bench(&format!("prepare imports of {changed} keys {place}"), 1, || {
-        let archive: Vec<_> = (0..=CALLS).map(|_| parent(inputs, at, drained)).collect();
         let followed: Vec<_> = (0..=CALLS).map(|_| parent(inputs, at, drained)).collect();
         let sdk_parent = || {
             let backend = finalization::sdk(inputs, at);
@@ -98,10 +93,9 @@ fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
             backend
         };
         let sdk: Vec<_> = (0..=CALLS).map(|_| sdk_parent()).collect();
-        let sdk_archive: Vec<_> = (0..=CALLS).map(|_| sdk_parent()).collect();
-        prepared.push((archive, followed, sdk, sdk_archive));
+        prepared.push((followed, sdk));
     });
-    let (archive, followed, sdk, sdk_archive) = prepared.pop().unwrap();
+    let (followed, sdk) = prepared.pop().unwrap();
     drop(prepared);
     let finalized = &inputs.finalized[at + 1];
     let header = finalized.header();
@@ -122,48 +116,6 @@ fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
         assert_eq!(result.0, header.state_root);
         result
     });
-
-    let mut archive_inputs = archive
-        .iter()
-        .map(|held| {
-            (
-                held,
-                Unfinalized::new(
-                    header.clone(),
-                    changes.clone(),
-                    Vec::new(),
-                    StateVersion::V1,
-                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
-                ),
-                history::empty_body(),
-            )
-        })
-        .collect::<Vec<_>>()
-        .into_iter();
-    bench(&format!("stage an archive block changing {changed} keys {place}"), CALLS, || {
-        let (held, changes, body) = archive_inputs.next().unwrap();
-        let _import = held.store.import_lock().write();
-        held.store
-            .stage(shukuzo_store::Candidate { changes, body, version: StateVersion::V1 }, finalized)
-            .unwrap()
-    });
-    let mut awaiting = sdk_archive.iter();
-    bench(
-        &format!("update and import {changed} keys in the SDK memory handler {place}"),
-        CALLS,
-        || {
-            let backend = awaiting.next().unwrap();
-            let state = backend.state_at(header.parent_hash, TrieCacheContext::Untrusted).unwrap();
-            let (root, transaction) = root(&state, changes);
-            assert_eq!(root, header.state_root);
-            import(
-                backend,
-                header.clone(),
-                storage(changes.clone(), root, transaction),
-                NewBlockState::Best,
-            );
-        },
-    );
 
     let mut followed_inputs = followed
         .iter()
@@ -207,10 +159,10 @@ fn lines(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool) {
         },
     );
     let key = &changes[0].0;
-    for held in archive.iter().chain(&followed) {
+    for held in &followed {
         assert_eq!(held.store.value(&header.hash(), key).unwrap(), changes[0].1);
     }
-    for backend in sdk.iter().chain(&sdk_archive) {
+    for backend in &sdk {
         let state = backend.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
         assert_eq!(state.storage(key).unwrap(), changes[0].1);
     }
@@ -221,12 +173,8 @@ fn commits(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool)
     bench(&format!("prepare direct finalized import of {changed} keys {place}"), 1, || {
         let native: Vec<_> = (0..=CALLS)
             .map(|_| {
-                let mut held = finalization::held(inputs, at);
-                {
-                    let _import = held.store.import_lock().write();
-                    held.store.finalize(&held.staged).unwrap();
-                }
-                held.staged.clear();
+                let held = finalization::held(inputs, at);
+                finalization::finalize_held(&held, inputs, 1..=at);
                 if drained {
                     held.store.close_each(|| (), |(), _| {}).unwrap();
                 }
@@ -346,7 +294,7 @@ fn storage(
     }
 }
 
-fn prepare(
+pub(crate) fn prepare(
     backend: &prepare::Backend,
     header: &Header,
     changes: &StorageCollection,
@@ -361,7 +309,7 @@ fn prepare(
     (changes, prepared)
 }
 
-fn import(
+pub(crate) fn import(
     backend: &impl sc_client_api::backend::Backend<Block>,
     header: Header,
     changes: StorageChanges<BlakeTwo256>,

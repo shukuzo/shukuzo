@@ -42,8 +42,6 @@ pub enum Cause {
     Interrupt,
     /// The terminate signal.
     Terminate,
-    /// The archive import's cancellation.
-    Cancelled,
 }
 
 impl Cause {
@@ -52,7 +50,6 @@ impl Cause {
         match self {
             Self::Interrupt => "interrupt",
             Self::Terminate => "terminate",
-            Self::Cancelled => "import cancelled",
         }
     }
 }

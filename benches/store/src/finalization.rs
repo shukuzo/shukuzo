@@ -1,12 +1,12 @@
 //! Finalizes an already held route without importing, draining or closing in the counted call.
-//! Archive finality and the SDK backend receive the same blocks, beside the SDK's in-memory
-//! database handler. That handler's line excludes disk persistence. Each block changes one of
+//! The store backend and the SDK's in-memory database handler receive the same blocks. That handler's line excludes disk persistence. Each block changes one of
 //! sixteen keys; finality starts above the closed bootstrap state with exactly the named number
 //! of held blocks. Chain inputs and authenticated headers are shared across every size.
 //! The SDK memory database has no trie cache, avoiding a process scan each time a database opens.
 
-use crate::generated;
+use crate::{generated, ingestion};
 use core::num::NonZeroU32;
+use core::ops::RangeInclusive;
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::{Block, Header};
@@ -14,7 +14,7 @@ use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Staged, Store, Unfinalized};
+use shukuzo_store::{Store, prepare};
 use shukuzo_test_support::justification::justification;
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::bench::{Scope, bench};
@@ -40,7 +40,6 @@ pub(crate) struct Inputs {
 
 pub(crate) struct Held {
     pub store: Arc<Store>,
-    pub staged: Vec<Staged>,
     pub directory: Scratch,
 }
 
@@ -50,28 +49,17 @@ pub(crate) fn run() {
     for blocks in [1, 16, 256] {
         let mut prepared = Vec::with_capacity(2);
         bench(&format!("prepare finality over {blocks} held blocks"), 1, || {
-            let archive: Vec<_> = (0..=CALLS).map(|_| held(&inputs, blocks)).collect();
             let followed: Vec<_> = (0..=CALLS).map(|_| held(&inputs, blocks)).collect();
             let sdk: Vec<_> = (0..=CALLS).map(|_| sdk(&inputs, blocks)).collect();
-            prepared.push((archive, followed, sdk));
+            prepared.push((followed, sdk));
         });
-        let (archive, followed, sdk) = prepared.pop().unwrap();
+        let (followed, sdk) = prepared.pop().unwrap();
         drop(prepared);
         let headers: Vec<_> = inputs.finalized[1..=blocks]
             .iter()
             .map(|finalized| finalized.header().clone())
             .collect();
         let hashes: Vec<_> = headers.iter().map(Header::hash).collect();
-        let mut awaiting = archive.iter();
-        bench(
-            &format!("finalize {blocks} staged archive blocks above the flat head"),
-            CALLS,
-            || {
-                let held = awaiting.next().unwrap();
-                let _import = held.store.import_lock().write();
-                held.store.finalize(&held.staged).unwrap();
-            },
-        );
         let mut awaiting = followed.iter();
         bench(&format!("finalize {blocks} held blocks through the store backend"), CALLS, || {
             let held = awaiting.next().unwrap();
@@ -85,7 +73,7 @@ pub(crate) fn run() {
             || finalize(awaiting.next().unwrap(), &hashes),
         );
         let last = headers.last().unwrap();
-        for held in archive.iter().chain(&followed) {
+        for held in &followed {
             assert_eq!(held.store.head(), Some((last.number, last.hash())));
             assert_eq!(
                 held.store.value(&last.hash(), &generated::key(0)).unwrap(),
@@ -205,37 +193,43 @@ pub(crate) fn bootstrapped_with(inputs: &Inputs, pruning: Pruning) -> Held {
         });
         let _ = store.bootstrap(rows, &inputs.finalized[0], None).unwrap();
     }
-    Held { store, staged: Vec::new(), directory }
+    Held { store, directory }
 }
 
+/// A bootstrapped and closed store holding `inputs`' first `blocks` blocks above its head.
 pub(crate) fn held(inputs: &Inputs, blocks: usize) -> Held {
-    let mut held = bootstrapped(inputs);
+    let held = bootstrapped(inputs);
     held.store.close_each(|| (), |(), _| {}).unwrap();
-    held.staged = inputs.finalized[1..=blocks]
-        .iter()
-        .zip(&inputs.changes)
-        .map(|(finalized, changes)| {
-            let _import = held.store.import_lock().write();
-            let changes = Unfinalized::new(
-                finalized.header().clone(),
-                changes.clone(),
-                Vec::new(),
-                StateVersion::V1,
-                shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
-            );
-            held.store
-                .stage(
-                    shukuzo_store::Candidate {
-                        changes,
-                        body: history::empty_body(),
-                        version: StateVersion::V1,
-                    },
-                    finalized,
-                )
-                .unwrap()
-        })
-        .collect();
+    hold(&held, inputs, 1..=blocks);
     held
+}
+
+/// Imports `inputs`' `blocks` as a following node imports a batch, each the best block, without
+/// finality.
+pub(crate) fn hold(held: &Held, inputs: &Inputs, blocks: RangeInclusive<usize>) {
+    let changes = &inputs.changes[blocks.start() - 1..];
+    for (finalized, changes) in inputs.finalized[blocks.clone()].iter().zip(changes) {
+        hold_block(&held.store, finalized.header(), changes);
+    }
+    held.store.finish_import_batch(blocks.count()).unwrap();
+}
+
+/// Imports `header` with `changes` over its parent as a following node imports the best block,
+/// its root prepared first.
+pub(crate) fn hold_block(store: &Arc<Store>, header: &Header, changes: &StorageCollection) {
+    let preparing = prepare::Backend::new(Arc::clone(store));
+    let (changes, prepared) = ingestion::prepare(&preparing, header, changes);
+    let _preparing = preparing.lock();
+    let _published = preparing.publish(&header.hash(), prepared);
+    let _import = store.import_lock().write();
+    ingestion::import(&**store, header.clone(), changes, NewBlockState::Best);
+}
+
+/// Finalizes `inputs`' held `blocks` in one operation, as GRANDPA finalizes a route.
+pub(crate) fn finalize_held(held: &Held, inputs: &Inputs, blocks: RangeInclusive<usize>) {
+    let hashes: Vec<_> = inputs.finalized[blocks].iter().map(Finalized::hash).collect();
+    let _import = held.store.import_lock().write();
+    finalize(&*held.store, &hashes);
 }
 
 pub(crate) fn sdk_empty() -> sc_client_db::Backend<Block> {

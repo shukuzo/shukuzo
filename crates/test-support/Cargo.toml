@@ -11,7 +11,6 @@ test = false
 doctest = false
 
 [features]
-archive = ["dep:sc-client-api", "dep:sc-client-db"]
 node = ["dep:futures", "dep:sc-network", "dep:sc-service", "dep:tokio"]
 
 [dependencies]
@@ -23,8 +22,6 @@ flate2 = { workspace = true, features = ["rust_backend"] }
 frame-metadata = { workspace = true, features = ["current", "decode"] }
 hex.workspace = true
 parity-scale-codec.workspace = true
-sc-client-api = { workspace = true, optional = true }
-sc-client-db = { workspace = true, optional = true }
 sc-consensus-grandpa.workspace = true
 sc-network = { workspace = true, optional = true }
 sc-service = { workspace = true, optional = true }

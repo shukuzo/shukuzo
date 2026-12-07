@@ -554,8 +554,7 @@ fn finalized_aux_survives_kill() {
 }
 
 /// The store's own finality refuses to keep a block the live node imported above the head it
-/// finalizes, below a block it staged too, since it writes GRANDPA's and BABE's live state at
-/// that head.
+/// finalizes, since it writes GRANDPA's and BABE's live state at that head.
 #[test]
 fn own_finality_refuses_a_live_block_above_it() {
     let history = History::new();
@@ -600,23 +599,6 @@ fn own_finality_refuses_a_live_block_above_it() {
         store.commit_operation(operation).unwrap();
     }
     let _import = store.import_lock().write();
-    // A staged block above them proves nothing about the blocks below it.
-    let _ = store
-        .stage(
-            shukuzo_store::Candidate {
-                changes: Unfinalized::new(
-                    history.headers[3].clone(),
-                    vec![(b"a".to_vec(), history.states[3].get(&b"a"[..]).cloned())],
-                    Vec::new(),
-                    StateVersion::V1,
-                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
-                ),
-                body: history.bodies[3].as_ref().unwrap().encode(),
-                version: StateVersion::V0,
-            },
-            &finalized[3],
-        )
-        .unwrap();
     let refused = store.commit(
         shukuzo_store::Candidate {
             changes: Unfinalized::new(

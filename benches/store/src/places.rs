@@ -1,17 +1,18 @@
 //! The slice over a deeper state in a store of 64 blocks per file, holding a block at each place a
-//! read finds its state: its blocks committed as the archive command commits them, each complete
-//! file range closed before the next commit as the store's closing task closes it, and its last
-//! four blocks held above the head without finality. The head, 8,870,699, reads the flat state
+//! read finds its state: its blocks committed one finality batch each, each complete file range
+//! closed before the next commit as the store's closing task closes it, and its last four blocks
+//! imported above the head without finality as a following node imports them. The head, 8,870,699, reads the flat state
 //! under the finalized blocks of its range's second segment; 8,870,703 is held; the first segment
 //! of the open range 8,870,656..=8,870,719 has drained; 8,870,592..=8,870,655 is the newest closed
 //! range and 8,870,528..=8,870,591 the oldest; the first kept block, 8,870,575, is the bootstrap
 //! snapshot's.
 
 use crate::slice;
-use shukuzo_store::Staged;
+use shukuzo_store::prepare;
 use shukuzo_test_support::slice::Slice;
 use sp_core::H256;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// The slice's blocks the store finalizes; the rest it holds above them.
 const FINALIZED: usize = 124;
@@ -30,7 +31,6 @@ pub(crate) struct Places {
     pub slice: slice::Bootstrapped,
     pub deep: Slice,
     pub places: Vec<Place>,
-    _held: Vec<Staged>,
 }
 
 pub(crate) fn places() -> Places {
@@ -50,7 +50,10 @@ pub(crate) fn with_cache(cache_bytes: u64) -> Places {
         slice.commit(block);
     }
     slice.store.close_each(|| (), |(), _| {}).unwrap();
-    let held = blocks.map(|block| slice.stage(slice.archived(block))).collect();
+    let preparation = prepare::Backend::new(Arc::clone(&slice.store));
+    for block in blocks {
+        let _ = slice.hold(&preparation, block.followed());
+    }
     let hash = |number: u32| hashes.iter().find(|(at, _)| *at == number).unwrap().1;
     let places = [
         ("at the head", 8_870_699, 8_870_698),
@@ -63,7 +66,7 @@ pub(crate) fn with_cache(cache_bytes: u64) -> Places {
     .into_iter()
     .map(|(name, number, beside)| Place { name, hash: hash(number), beside: hash(beside) })
     .collect();
-    Places { slice, deep, places, _held: held }
+    Places { slice, deep, places }
 }
 
 impl Places {

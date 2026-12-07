@@ -8,15 +8,15 @@ use crate::{finalization, generated, persisted};
 use core::num::NonZeroU32;
 use redb::{ReadableDatabase as _, ReadableTableMetadata as _, TableDefinition, TableHandle as _};
 use shukuzo_core::merkle::StorageBytes;
+use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Store, Unfinalized};
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::bench::bench;
 use shukuzo_test_utils::directory::Scratch;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::StateVersion;
+use sp_state_machine::StorageCollection;
 use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 use std::collections::BTreeMap;
@@ -148,32 +148,10 @@ fn cases() -> Vec<Case> {
                         }
                         store.close_each(|| (), |(), _| {}).unwrap();
                         if stopped {
-                            let finalized = authorities
-                                .advance(core::slice::from_ref(&successor), None)
-                                .unwrap()
-                                .unwrap();
-                            let changes = Unfinalized::new(
-                                successor.clone(),
-                                (0..keys)
-                                    .map(|index| (generated::key(index), Some(vec![1; 8])))
-                                    .collect(),
-                                Vec::new(),
-                                StateVersion::V1,
-                                shukuzo_store::Parents::seeded(
-                                    shukuzo_store::SeedableRandomState::fixed(),
-                                ),
-                            );
-                            let _import = store.import_lock().write();
-                            let _ = store
-                                .stage(
-                                    shukuzo_store::Candidate {
-                                        changes,
-                                        body: history::empty_body(),
-                                        version: StateVersion::V1,
-                                    },
-                                    &finalized,
-                                )
-                                .unwrap();
+                            let changes: StorageCollection = (0..keys)
+                                .map(|index| (generated::key(index), Some(vec![1; 8])))
+                                .collect();
+                            finalization::hold_block(&store, &successor, &changes);
                         }
                     }
                     drop(store);
@@ -224,15 +202,13 @@ fn cases() -> Vec<Case> {
 fn restart(inputs: &finalization::Inputs, blocks: usize, finalized: bool) -> Case {
     let held = finalization::held(inputs, blocks);
     if finalized {
-        let _import = held.store.import_lock().write();
-        held.store.finalize(&held.staged).unwrap();
+        finalization::finalize_held(&held, inputs, 1..=blocks);
     }
     let expected = &inputs.finalized[if finalized { blocks } else { 0 }];
     let head = Some((expected.header().number, expected.hash()));
     assert_eq!(held.store.head(), head);
-    let finalization::Held { store, staged, directory } = held;
+    let finalization::Held { store, directory } = held;
     let closed = store.closed();
-    drop(staged);
     drop(store);
     assert_eq!(closed.head().unwrap().unwrap(), head);
     {

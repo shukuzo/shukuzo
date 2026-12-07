@@ -564,7 +564,7 @@ fn authority_set_persists_across_open() {
         assert_eq!(store.import_head().unwrap(), Some(end));
         first = last + 1;
     }
-    // reason: the archive import enacts the scheduled changes at 4082 and 4094; the configured
+    // reason: the store's commits enact the scheduled changes at 4082 and 4094; the configured
     // hard fork at 4088 replaces the set, which ends no set the chain signalled.
     assert_eq!(store.set_changes().unwrap(), [(0, 4082), (7, 4094)]);
     let transaction = store.core().db.begin_write().unwrap();

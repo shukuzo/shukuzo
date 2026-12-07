@@ -1,5 +1,4 @@
-//! The `shukuzo` command: runs a node, imports an SDK archive, and queries, proves and checks what
-//! a node keeps.
+//! The `shukuzo` command: runs a node, and queries, proves and checks what a node keeps.
 
 #![forbid(unsafe_code)]
 
@@ -21,7 +20,6 @@ use rustyline::error::ReadlineError;
 use sc_client_api::{ExecutorProvider as _, HeaderBackend as _};
 use sc_service::{Configuration, RpcHandlers, TaskManager};
 use shukuzo_core::block::Block;
-use shukuzo_node::archive::{Db, ReadError, Source};
 use shukuzo_node::cli::logging::{LoggingError, event};
 use shukuzo_node::cli::output::OutputError;
 use shukuzo_node::cli::proof::ProofError;
@@ -30,7 +28,6 @@ use shukuzo_node::cli::query::{self, Query};
 use shukuzo_node::cli::status::StatusError;
 use shukuzo_node::cli::stop::INTERRUPTED;
 use shukuzo_node::cli::{Command, ConfigurationError, Format, Interfaces, shell, stop};
-use shukuzo_node::import::ImportError;
 use shukuzo_node::listener::Presence;
 use shukuzo_node::service::OpenError;
 use shukuzo_node::{blocking, cli, listener, service};
@@ -68,17 +65,12 @@ const PREPARED_BYTES: usize = FLIGHT_BYTES / shukuzo_sql::flight::MAX_CONNECTION
 // reason: an unused ticket holds its planned query's pool, so the process's tickets alone never
 // take a session permit they could not hold.
 const _: () = assert!(MAX_TICKETS <= FLIGHT_BYTES / QUERY_BYTES);
-const IMPORT_PROGRESS: Duration = Duration::from_secs(60);
 const CONNECTION_AGE: Duration = Duration::from_secs(3600);
 type Connection = Either<Head, Channel>;
 
 /// Reasons a command fails.
 #[derive(Debug)]
 enum CommandError {
-    /// The SDK archive refused to open or read.
-    Archive(ReadError),
-    /// The store's close failed after the import ended.
-    Closed(Arc<dyn error::Error + Send + Sync>),
     /// The chain or the node's configuration was not made.
     Configuration(ConfigurationError),
     /// The Flight SQL server was not reached.
@@ -89,8 +81,6 @@ enum CommandError {
     Execute(Box<DataFusionError>),
     /// The Flight SQL server refused the query or a result.
     Flight(FlightError),
-    /// The import stopped.
-    Import(ImportError),
     /// The Flight SQL URI does not parse.
     InvalidUri(InvalidUri),
     /// The operating system refused an operation.
@@ -109,10 +99,6 @@ enum CommandError {
     MalformedStatus(core::str::Utf8Error),
     /// The store has no committed head to read at.
     MissingHead,
-    /// The import committed no head.
-    MissingImportedHead,
-    /// A new import has no explicit state retention choice.
-    MissingImportPruning,
     /// A Flight endpoint carries no ticket.
     MissingTicket,
     /// The service's store or its peer key was not opened.
@@ -142,14 +128,11 @@ enum CommandError {
 impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Archive(source) => fmt::Display::fmt(source, f),
-            Self::Closed(source) => fmt::Display::fmt(source, f),
             Self::Configuration(source) => fmt::Display::fmt(source, f),
             Self::Connect(source) => fmt::Display::fmt(source, f),
             Self::Edit(source) => fmt::Display::fmt(source, f),
             Self::Execute(source) => fmt::Display::fmt(source, f),
             Self::Flight(source) => fmt::Display::fmt(source, f),
-            Self::Import(source) => fmt::Display::fmt(source, f),
             Self::InvalidUri(source) => fmt::Display::fmt(source, f),
             Self::Io(source) => fmt::Display::fmt(source, f),
             Self::Join(source) => fmt::Display::fmt(source, f),
@@ -159,10 +142,6 @@ impl fmt::Display for CommandError {
             Self::MalformedSchema(source) => fmt::Display::fmt(source, f),
             Self::MalformedStatus(source) => fmt::Display::fmt(source, f),
             Self::MissingHead => f.write_str("store has no committed head"),
-            Self::MissingImportedHead => f.write_str("import produced no committed head"),
-            Self::MissingImportPruning => f.write_str(
-                "new import requires --state-pruning archive-canonical or a positive number",
-            ),
             Self::MissingTicket => f.write_str("Flight endpoint has no ticket"),
             Self::Open(source) => fmt::Display::fmt(source, f),
             Self::Output(source) => fmt::Display::fmt(source, f),
@@ -184,14 +163,11 @@ impl fmt::Display for CommandError {
 impl error::Error for CommandError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::Archive(source) => Some(source),
-            Self::Closed(source) => source.source(),
             Self::Configuration(source) => source.source(),
             Self::Connect(source) | Self::ServeFlight(source) => Some(source),
             Self::Edit(source) => Some(source),
             Self::Execute(source) => Some(&**source),
             Self::Flight(source) => Some(source),
-            Self::Import(source) => Some(source),
             Self::InvalidUri(source) => Some(source),
             Self::Io(source) => Some(source),
             Self::Join(source) => Some(source),
@@ -208,19 +184,11 @@ impl error::Error for CommandError {
             Self::Status(source) => Some(source),
             Self::Store(source) => Some(&**source),
             Self::MissingHead
-            | Self::MissingImportedHead
-            | Self::MissingImportPruning
             | Self::MissingTicket
             | Self::ServingClosed
             | Self::StoreHeld
             | Self::UnsupportedRedirect => None,
         }
-    }
-}
-
-impl From<ReadError> for CommandError {
-    fn from(source: ReadError) -> Self {
-        Self::Archive(source)
     }
 }
 
@@ -257,12 +225,6 @@ impl From<ArrowError> for CommandError {
 impl From<FlightError> for CommandError {
     fn from(source: FlightError) -> Self {
         Self::Flight(source)
-    }
-}
-
-impl From<ImportError> for CommandError {
-    fn from(source: ImportError) -> Self {
-        Self::Import(source)
     }
 }
 
@@ -433,9 +395,9 @@ struct Environment<'value> {
     journal_stream: Option<&'value OsStr>,
 }
 
-/// Runs the command line: the service command and `import` on the process's runtime, which stop
-/// them at SIGINT or SIGTERM as Substrate's node stops, and the output commands, where a stop
-/// signal ends the command with the shell's interrupted status, because its output is incomplete.
+/// Runs the command line: the service command on the process's runtime, which stops it at SIGINT
+/// or SIGTERM as Substrate's node stops, and the output commands, where a stop signal ends the
+/// command with the shell's interrupted status, because its output is incomplete.
 /// A command line the node does not take prints its usage error and exits with `cli::USAGE`
 /// before the logger is installed; everything after it is an event.
 fn run(
@@ -475,13 +437,6 @@ fn run(
                 event::Opening::Archive.emit();
             }
             service(run, started, &filter, &Startup::new(rpc_clock, &draw_entropy()), parallelism)?
-        }
-        Command::Import(command) => {
-            if command.pruning.archive() {
-                event::Opening::Archive.emit();
-            }
-            let entropy = draw_entropy();
-            import(command, parallelism, &store_randomness(&entropy), hasher(&entropy))?
         }
         Command::Query(query) => output(async |handle| {
             let mut connection = connect(&query.source, parallelism, handle, draw_entropy).await?;
@@ -569,48 +524,6 @@ fn located(
     let document = run.chain.document()?;
     let config = cli::configuration(&run, cli::chain_spec(&document)?, parallelism, handle)?;
     Ok((config, document))
-}
-
-/// The import command on the process's runtime, which a stop signal ends as it ends the service
-/// command.
-fn import(
-    command: &cli::Import,
-    parallelism: NonZeroUsize,
-    randomness: &Randomness,
-    hasher: SeedableRandomState,
-) -> Result<ExitCode, CommandError> {
-    let runtime = cli::runtime()?;
-    let signals = runtime.block_on(async { stop::Signals::capture() })?;
-    let (config, document) = located(&command.location, parallelism, runtime.handle().clone())?;
-    let (mut secondary, mut closed) = (None, None);
-    let imported = runtime.block_on(async {
-        let importing = import_run(
-            &config,
-            &document,
-            command,
-            &mut secondary,
-            &mut closed,
-            randomness,
-            hasher,
-        );
-        tokio::select! {
-            biased;
-            signal = signals.next() => signal.map(drop).map_err(CommandError::from),
-            imported = importing => imported,
-        }
-    });
-    // reason: the runtime joins the import's blocking work, which reads the archive through its
-    // secondary directory, so both drop after it.
-    drop(runtime);
-    drop(secondary);
-    // reason: a close failing after a stop cancelled the import is the store's own end,
-    // which no task returns.
-    match closed.as_ref().and_then(shukuzo_store::Closed::end) {
-        Some(shukuzo_store::End::Failed(error)) if imported.is_ok() => {
-            Err(CommandError::Closed(error))
-        }
-        _ => imported.map(|()| ExitCode::SUCCESS),
-    }
 }
 
 /// The service command on the process's runtime, as sc-cli's `Runner::run_node_until_exit` runs it.
@@ -990,91 +903,6 @@ fn socket(address: &sc_network::Multiaddr) -> String {
         }
         _ => format!("{address}"),
     }
-}
-
-/// Refuses a new import without an explicit state retention choice.
-fn import_pruning(
-    retention: cli::pruning::Retention,
-    existence: Existence,
-) -> Result<shukuzo_store::pruning::Request, CommandError> {
-    if matches!(existence, Existence::New) && retention.states.is_none() {
-        return Err(CommandError::MissingImportPruning);
-    }
-    Ok(cli::pruning::parse(retention, existence))
-}
-
-/// Imports history from the SDK archive `--source` names, reading it through the directory kept
-/// in `secondary`.
-async fn import_run(
-    config: &Configuration,
-    document: &[u8],
-    command: &cli::Import,
-    secondary: &mut Option<tempfile::TempDir>,
-    closed: &mut Option<shukuzo_store::Closed>,
-    randomness: &Randomness,
-    hasher: SeedableRandomState,
-) -> Result<(), CommandError> {
-    let (chain, genesis) = service::chain(config, document, None, None)?;
-    let path = service::store_directory(&config.data_path);
-    let retention = command.pruning;
-    let (source, pools) = (command.source.clone(), service::pools()?);
-    let registry = config.prometheus_registry().cloned();
-    let store_randomness = *randomness;
-    let (base, data) = (config.base_path.path().to_path_buf(), config.data_path.clone());
-    let (store, db, directory) = blocking::run(move || -> Result<_, CommandError> {
-        service::data_path(&base, &data)?;
-        let admission = Store::admit_to_create(&path, service::CACHE_BYTES)?;
-        let existence = if admission.exists() { Existence::Existing } else { Existence::New };
-        let pruning = import_pruning(retention, existence)?;
-        // reason: the store refuses its own directory first; a source that does not resolve or
-        // holds no database it recognizes is refused before anything is made.
-        let source = Source::resolve(&source)?;
-        let resources = service::resources(pools, hasher);
-        let accepted = admission.accept(
-            chain,
-            Vec::new(),
-            pruning,
-            resources,
-            registry.as_ref(),
-            &store_randomness,
-        )?;
-        service::data_directories(&base, &data, shukuzo_store::sync::issue)?;
-        let store = accepted.open()?;
-        let directory = store.pending()?;
-        let db = Arc::new(Db::open_source(&source, directory.path(), store.chain())?);
-        Ok((store, db, directory))
-    })
-    .await??;
-    *secondary = Some(directory);
-    *closed = Some(store.closed());
-    let mut reported = store.head().map(|(block, _)| block);
-    let importing = shukuzo_node::import::run(Arc::clone(&store), db, genesis);
-    tokio::pin!(importing);
-    loop {
-        tokio::select! {
-            biased;
-            result = &mut importing => break result?,
-            () = tokio::time::sleep(IMPORT_PROGRESS) => {
-                if let Some((block, _)) = store.head()
-                    && reported != Some(block)
-                {
-                    event::Blocks::Archive { block }.emit();
-                    reported = Some(block);
-                }
-            }
-        }
-    }
-    let Some(head) = blocking::run(move || store.finalized(None)).await?? else {
-        return Err(CommandError::MissingImportedHead);
-    };
-    event::Blocks::Imported {
-        block: head.header().number,
-        hash: &format!("{:#x}", head.hash()),
-        extrinsics: None,
-        finalized: head.header().number,
-    }
-    .emit();
-    Ok(())
 }
 
 /// The `name` listeners at `port` on `interfaces`, as sc-cli's `--rpc-external` binds JSON-RPC
@@ -1698,10 +1526,10 @@ mod tests {
                 let before = data_image(&data);
                 let expected = match tag {
                     None => format!(
-                        "{artifact} records no readable version, expected 3; keep it and sync or import into a new base path"
+                        "{artifact} records no readable version, expected 3; keep it and sync into a new base path"
                     ),
                     Some([found @ 0..=2, 0, 0, 0]) => format!(
-                        "{artifact} version {found} is older than version 3, the oldest this binary opens; keep it and sync or import into a new base path"
+                        "{artifact} version {found} is older than version 3, the oldest this binary opens; keep it and sync into a new base path"
                     ),
                     Some([4, 0, 0, 0]) => format!(
                         "{artifact} version 4 is newer than version 3, the newest this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
@@ -1725,40 +1553,6 @@ mod tests {
                 );
                 let Err(error) = reopen else { panic!("opened the incompatible authority state") };
                 assert_eq!(error.to_string(), expected);
-                assert_image(&data, &before);
-
-                let missing_source = fixture.path().join("source");
-                let cli::Command::Import(import) = parsed(&[
-                    "import".as_ref(),
-                    "--chain".as_ref(),
-                    chain_path.as_os_str(),
-                    "--base-path".as_ref(),
-                    fixture.path().as_os_str(),
-                    "--source".as_ref(),
-                    missing_source.as_os_str(),
-                ]) else {
-                    panic!("archive import command");
-                };
-                let (archive_config, _) = crate::located(
-                    &import.location,
-                    PARALLELISM,
-                    tokio::runtime::Handle::current(),
-                )
-                .unwrap();
-                let (mut secondary, mut closed) = (None, None);
-                let error = crate::import_run(
-                    &archive_config,
-                    &document,
-                    &import,
-                    &mut secondary,
-                    &mut closed,
-                    &RANDOMNESS,
-                    shukuzo_store::SeedableRandomState::fixed(),
-                )
-                .await
-                .unwrap_err();
-                assert_eq!(shukuzo_core::error::report(&error), expected);
-                assert!(secondary.is_none() && closed.is_none());
                 assert_image(&data, &before);
 
                 let (mut opened, mut tasks) = (None, None);

@@ -4,7 +4,6 @@
 #[path = "../../allocator.rs"]
 mod allocator;
 mod announcement;
-mod archive;
 mod backfill;
 mod blocks;
 mod calls;
@@ -65,7 +64,6 @@ fn main() -> std::process::ExitCode {
         &[
             ("rpc", rpc::run),
             ("blocks", blocks::run),
-            ("archive", archive::run),
             ("flight", flight::run),
             ("state", state::run),
             ("backfill", backfill::run),

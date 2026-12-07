@@ -5,10 +5,7 @@
 
 use crate::finalization::{Held, Inputs};
 use crate::{finalization, generated, persisted};
-use shukuzo_store::Unfinalized;
-use shukuzo_test_support::history;
 use shukuzo_test_utils::bench::bench;
-use sp_storage::StateVersion;
 
 const CALLS: u32 = 1;
 
@@ -75,27 +72,8 @@ fn awaiting(inputs: &Inputs, first_history: bool) -> Held {
     let held = finalization::bootstrapped(inputs);
     if first_history {
         assert_eq!(held.store.close().unwrap(), Some(30..=30));
-        let finalized = &inputs.finalized[1];
-        let _import = held.store.import_lock().write();
-        let changes = Unfinalized::new(
-            finalized.header().clone(),
-            inputs.changes[0].clone(),
-            Vec::new(),
-            StateVersion::V1,
-            shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
-        );
-        let staged = held
-            .store
-            .stage(
-                shukuzo_store::Candidate {
-                    changes,
-                    body: history::empty_body(),
-                    version: StateVersion::V1,
-                },
-                finalized,
-            )
-            .unwrap();
-        held.store.finalize(&[staged]).unwrap();
+        finalization::hold(&held, inputs, 1..=1);
+        finalization::finalize_held(&held, inputs, 1..=1);
     }
     held
 }

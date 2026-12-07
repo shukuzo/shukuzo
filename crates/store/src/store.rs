@@ -111,8 +111,8 @@ pub(crate) const JUSTIFIED: u8 = 6;
 /// The next local bootstrap snapshot point; only its recording transaction advances it.
 pub(crate) const SNAPSHOT: u8 = 7;
 /// `metadata` key of the store's import head: the finalized head its own import set last, the
-/// block whose state it imported or the last block an archive import committed. SDK finality
-/// moves the finalized head past it without moving it.
+/// block whose state it imported or the last block its own commit finalized. SDK finality moves
+/// the finalized head past it without moving it.
 pub(crate) const IMPORT_HEAD: u8 = 8;
 /// Lowest block whose justification backfill can settle from the authenticated warp fold.
 pub(crate) const JUSTIFICATION_FLOOR: u8 = 9;
@@ -248,8 +248,8 @@ pub(crate) enum Durability {
 pub(crate) enum Step {
     /// The client's GRANDPA, which writes its own record; the SDK's verifiers own the live state.
     Client,
-    /// The store's own archive import, which advances its import head and writes GRANDPA's and
-    /// BABE's live state at the head it finalizes.
+    /// The store's own commit, which advances its import head and writes GRANDPA's and BABE's
+    /// live state at the head it finalizes. The live path never takes it; fixtures do.
     Archive,
     /// The store's crossing of a configured hard fork declaring another set, which writes that
     /// set as GRANDPA's record; BABE's state at the fork stays the one its import wrote.
@@ -1759,7 +1759,6 @@ macro_rules! chain_tables {
         $required($transaction, crate::changes::ORDER)?;
         $required($transaction, crate::unfinalized::DISPLACED)?;
         $required($transaction, crate::unfinalized::BEST)?;
-        $required($transaction, crate::unfinalized::STAGED)?;
         $required($transaction, crate::unfinalized::LEAVES)?;
         $required($transaction, crate::code::history::IDENTITIES)?;
         $required(
@@ -1856,6 +1855,15 @@ fn undeclared(
     Ok(())
 }
 
+/// Refuses the store's own finality where `update` keeps a block above `head`: the store writes
+/// GRANDPA's and BABE's live state at `head` only where no SDK verifier holds state above it.
+fn alone_above(update: &crate::unfinalized::TreeUpdate, head: &H256) -> Result<(), StoreError> {
+    match update.leaves().hashes().into_iter().find(|leaf| leaf != head) {
+        Some(hash) => Err(StoreError::InvalidBlock { hash }),
+        None => Ok(()),
+    }
+}
+
 /// Whether `version` is a family version as a writer spells it: a number without a leading zero.
 fn numbered(version: &str) -> bool {
     let digits = !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit());
@@ -1920,6 +1928,10 @@ fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     let mut inventory = Inventory { read, names: BTreeSet::new() };
     let held = &mut inventory;
     chain_tables!(held, open_required);
+    // reason: an earlier binary's store holds the staged table until its open drops it.
+    if read.list_tables()?.any(|table| table.name() == crate::unfinalized::STAGED.name()) {
+        open_required(held, crate::unfinalized::STAGED)?;
+    }
     undeclared(
         read,
         &inventory.names,
@@ -2747,54 +2759,6 @@ pub(crate) fn inverted(start: &Bound<&[u8]>, end: &Bound<&[u8]>) -> bool {
     }
 }
 
-/// An authenticated archive block whose state and body were checked before it entered the held tree.
-/// Finalization consumes only the same held block, so a later SDK import cannot substitute its body.
-#[derive(Debug)]
-pub struct Staged {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a staged block must not keep the held block alive, or a dropped import could never release its tree slot"
-    )]
-    block: Weak<Imported>,
-    finalized: Finalized,
-}
-
-impl Staged {
-    /// The finalized block this staged block holds.
-    pub fn finalized(&self) -> &Finalized {
-        &self.finalized
-    }
-}
-
-/// The finalizing step of `staged`, whose authority change `authorities` folds in and `enacted`
-/// collects.
-fn fold_staged(
-    tree: &Tree,
-    staged: &Staged,
-    authorities: &mut AuthoritySet,
-    enacted: &mut Vec<(u64, u32)>,
-) -> Result<Finalizing, StoreError> {
-    let finalized = &staged.finalized;
-    let Some(block) = tree
-        .unfinalized(&finalized.hash())
-        .filter(|block| core::ptr::eq(Arc::as_ptr(block), staged.block.as_ptr()))
-    else {
-        return Err(StoreError::InvalidBlock { hash: finalized.hash() });
-    };
-    // reason: only stage constructs Staged after checking and holding its state and body.
-    let held = block.state.as_ref().expect("staged block has checked state");
-    let ((), change) = finality::enacted(authorities, finalized.header().number, |authorities| {
-        authorities.append(finalized)
-    })?;
-    enacted.extend(change);
-    Ok(Finalizing {
-        held: Arc::clone(&held.0),
-        body: None,
-        blob: None,
-        finalized: finalized.clone(),
-    })
-}
-
 /// The finalizing step of the held `block` at `finalized`, which the store keeps with its state
 /// and body.
 fn finalizing(block: &Imported, finalized: Finalized) -> Result<Finalizing, StoreError> {
@@ -2918,8 +2882,7 @@ struct Reopened {
     change_rows: ReadOnlyTable<crate::block::Key, Option<&'static [u8]>>,
 }
 
-/// An archive block prepared over its parent's state, which [`Store::stage`] and [`Store::commit`]
-/// check against its finality.
+/// A block prepared over its parent's state, which [`Store::commit`] checks against its finality.
 pub struct Candidate {
     /// The block's changes to its parent's state.
     pub changes: Unfinalized,
@@ -3880,6 +3843,7 @@ impl Store {
         self: &Arc<Self>,
         registry: Option<&'open Registry>,
     ) -> Result<Opening<'open>, StoreError> {
+        self.drop_staged()?;
         {
             let _pruning_guard = self.timer(|metrics| &metrics.prune);
             prune::unreferenced(self)?;
@@ -3979,7 +3943,7 @@ impl Store {
             None,
         )?;
         if import.recorder == Recorder::Store {
-            self.alone_above(&update, &hash)?;
+            alone_above(&update, &hash)?;
         }
         let number = finalized.header().number;
         let mut next = self.core.facts();
@@ -4104,9 +4068,9 @@ impl Store {
         Ok((written, authorities, recorder))
     }
 
-    /// The caller holds `import_lock().write()` from parent selection through this commit.
-    /// `finalized` is the
-    /// archive caller's, so its changes' root and its body are verified here, once.
+    /// Writes a finalized chain in one step; the live path never calls this, fixtures do.
+    /// The caller holds `import_lock().write()` from parent selection through this commit, and
+    /// `finalized`'s changes' root and body are verified here, once.
     pub fn commit(&self, staged: Candidate, finalized: &Finalized) -> Result<Proven, StoreError> {
         let Candidate { changes, body, version } = staged;
         let _commit_guard = self.timer(|metrics| &metrics.commit);
@@ -4147,70 +4111,6 @@ impl Store {
             AuthorityRecords { authorities, step: Step::Archive, recorded: change.as_slice() },
         )?;
         Ok(proven)
-    }
-
-    /// Checks and holds one archive block over its actual parent without advancing finality.
-    /// Its state root is checked as its trie update computes it, so no merkle values of a held
-    /// block are derived and staging costs the same at any depth of its batch.
-    /// The caller holds the import write guard from parent selection through staging.
-    pub fn stage(&self, checked: Candidate, finalized: &Finalized) -> Result<Staged, StoreError> {
-        let Candidate { changes, body, version } = checked;
-        self.held_admission()?;
-        let _commit_guard = self.timer(|metrics| &metrics.commit);
-        let Some(state) = self.state_of(&changes.header.parent_hash)? else {
-            return Err(StoreError::MissingParentState { block: changes.header.number });
-        };
-        let held = Self::check_changes(changes, &state, finalized)?;
-        crate::verify::body(&body, finalized, version)?;
-        let hash = finalized.hash();
-        let imported = Imported {
-            header: finalized.header().clone(),
-            hash,
-            body: Some(Arc::new(body)),
-            justifications: None,
-            state: Some((held, version)),
-            order: 0,
-        };
-        self.write_held(&[], None, |tree, head| {
-            // reason: a block the live node already holds has the consensus state an SDK
-            // verifier wrote for it, so staging its state and body leaves it the live node's.
-            let staged = tree.unfinalized(&hash).is_none();
-            let mut update = tree.update(
-                Some(imported),
-                Finality::None,
-                Some(&hash),
-                head.as_ref().map(|(_, head_hash)| head_hash),
-            )?;
-            if staged {
-                update.mark_staged();
-            }
-            Ok(update)
-        })?;
-        let tree = self.tree.read();
-        // reason: write_held installed this checked block; the caller holds the import write guard.
-        let block = tree.unfinalized(&hash).expect("staged block is held");
-        Ok(Staged { block: Arc::downgrade(block), finalized: finalized.clone() })
-    }
-
-    /// Finalizes an authenticated archive batch whose changes and bodies were checked at staging.
-    /// The caller holds the import write guard through this operation.
-    pub fn finalize(&self, blocks: &[Staged]) -> Result<(), StoreError> {
-        let Some((last, prefix)) = blocks.split_last() else { return Ok(()) };
-        let _finality_guard = self.timer(|metrics| &metrics.finality);
-        self.successors(blocks.iter().map(|staged| staged.finalized.header()))?;
-        let mut authorities = self.authority_set();
-        let mut enacted = Vec::new();
-        let tree = self.tree.read();
-        let mut folded = Vec::with_capacity(prefix.len());
-        for staged in prefix {
-            folded.push(fold_staged(&tree, staged, &mut authorities, &mut enacted)?);
-        }
-        let last = fold_staged(&tree, last, &mut authorities, &mut enacted)?;
-        drop(tree);
-        self.write_store_finality(
-            &Finalization { disposition: FinalityDisposition::Held, last, prefix: folded },
-            AuthorityRecords { authorities, step: Step::Archive, recorded: &enacted },
-        )
     }
 
     /// The next held hard fork: Break names the earlier enactment still awaiting finality;
@@ -4336,7 +4236,7 @@ impl Store {
         )?))
     }
 
-    /// Records finality from archive import or a hard fork, without SDK operation writes.
+    /// Records finality from the store's own commit or a hard fork, without SDK operation writes.
     fn write_store_finality(
         &self,
         blocks: &Finalization,
@@ -4349,7 +4249,7 @@ impl Store {
     /// transaction with the operation's auxiliary writes, its imported block and its best block,
     /// deleting the rows of the unfinalized blocks it finalizes and keeping only the headers of those it
     /// displaces. Every finality batch flushes before installation. `records` holds every set
-    /// change the fold enacted. Only the store's own archive import advances its import head.
+    /// change the fold enacted. Only the store's own commit advances its import head.
     fn write_blocks(
         &self,
         blocks: &Finalization,
@@ -4387,16 +4287,9 @@ impl Store {
             }
         };
         let head = records.authorities.head().map(Finalized::hash);
-        let live = imported
-            .as_ref()
-            .filter(|_| step == Step::Client)
-            .map(|block| (block.header.number, block.hash.0));
         let mut update = self.tree.read().update(imported, finality, best, head.as_ref())?;
-        if let Some(live) = &live {
-            update.clear_staged_of(live);
-        }
         if step != Step::Client {
-            self.alone_above(&update, &last.finalized.hash())?;
+            alone_above(&update, &last.finalized.hash())?;
         }
         let write = self.core.db.begin_write()?;
         let mut next = self.core.facts();
@@ -4503,7 +4396,7 @@ impl Store {
         let mut merkle = self.core.published.load().published.merkle.clone();
         // reason: each delta is the Merkle delta of the trie update whose root the block's
         // import compared with its header's state root (`Unfinalized::checked` for a client's
-        // block, `Store::check_changes` for an archive's) and is held in the block's changes
+        // block, `Store::check_changes` for a committed one) and is held in the block's changes
         // unchanged since, so the values the replay leaves are those of the last header's root
         // and no root is computed here again.
         for block in blocks.blocks() {
@@ -4548,31 +4441,6 @@ impl Store {
         }
         self.progress.notify();
         drop(writing);
-        Ok(())
-    }
-
-    /// Refuses the store's own finality where `update` keeps a block above `head` that the live
-    /// node imported, on the path from any leaf down to `head`: the store writes GRANDPA's and BABE's live state at `head` only where no SDK
-    /// verifier holds state above it, and every block it staged is dropped at a live start.
-    fn alone_above(
-        &self,
-        update: &crate::unfinalized::TreeUpdate,
-        head: &H256,
-    ) -> Result<(), StoreError> {
-        let tree = self.tree.read();
-        let staged = self.core.db.begin_read()?.open_table(crate::unfinalized::STAGED)?;
-        for leaf in update.leaves().hashes() {
-            let mut block = leaf;
-            while block != *head {
-                let Some(held) = tree.unfinalized(&block) else {
-                    return Err(StoreError::InvalidBlock { hash: block });
-                };
-                if staged.get((held.header.number, block.0))?.is_none() {
-                    return Err(StoreError::InvalidBlock { hash: block });
-                }
-                block = held.header.parent_hash;
-            }
-        }
         Ok(())
     }
 
@@ -5419,45 +5287,29 @@ impl Store {
     }
 
     /// The store's import head (`IMPORT_HEAD`): the finalized head its own import set last, the
-    /// block whose state it imported or the last block an archive import committed; none before
+    /// block whose state it imported or the last block its own commit finalized; none before
     /// either. SDK finality moves the finalized head past it.
     pub fn import_head(&self) -> Result<Option<u32>, StoreError> {
         metadata_row(self.core.published.load().metadata()?, IMPORT_HEAD)
     }
 
-    /// Drops the held blocks the archive import staged, leaf by leaf back to the finalized head,
-    /// and returns how many it dropped: no SDK verifier imported them, so no SDK consensus state
-    /// covers them, and the live node continues the chain without them, fetching them again from
-    /// peers. Blocks the live node imported stay, with the consensus state the SDK wrote for them,
-    /// and a held hard fork declaring another set is crossed.
-    pub fn continue_live(&self) -> Result<u32, StoreError> {
-        let _import_guard = self.import_lock.write();
-        let mut dropped = 0;
-        loop {
-            let read = self.core.db.begin_read()?;
-            let staged_rows = read.open_table(crate::unfinalized::STAGED)?;
-            let mut staged = Vec::new();
-            for row in staged_rows.iter()? {
-                staged.push(H256::from(row?.0.value().1));
-            }
-            if staged.is_empty() {
-                break;
-            }
-            let mut removed = false;
-            for hash in staged {
-                let Some(update) = self.tree.read().remove_staged(&hash) else { continue };
-                self.write_held(&[], None, |_, _| Ok(update))?;
-                dropped += 1;
-                removed = true;
-            }
-            if !removed {
-                return Err(StoreError::RecordMismatch);
-            }
+    /// Deletes the staged table an earlier binary's store holds. Where it names any block, every
+    /// held block is reverted first, with the SDK's revert: that binary's node start emptied the
+    /// table, so a non-empty one means its import wrote last and no node has run since, and no SDK
+    /// consensus state covers a staged block; sync fetches them again. A stop in between leaves
+    /// the table, and the next open repeats both.
+    fn drop_staged(&self) -> Result<(), StoreError> {
+        let staged = match self.core.db.begin_read()?.open_table(crate::unfinalized::STAGED) {
+            Ok(table) => !table.is_empty()?,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(error) => return Err(StoreError::from(error)),
+        };
+        if staged {
+            let _ = sc_client_api::backend::Backend::revert(self, u32::MAX, false)?;
         }
-        // reason: a stop between a hard fork's import and its crossing leaves it held; GRANDPA
-        // reads the declared set only once the store has crossed it.
-        self.cross()?;
-        Ok(dropped)
+        let write = self.core.db.begin_write()?;
+        let _ = write.delete_table(crate::unfinalized::STAGED)?;
+        self.commit_flushed(write, self.core.facts())
     }
 
     /// The caller's hasher state for this open, also used by attached tables.

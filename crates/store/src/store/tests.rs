@@ -4214,7 +4214,7 @@ fn admission_refuses_a_format_3_store_without_replay_markers() {
     );
     assert_eq!(
         refused.unwrap_err().to_string(),
-        "the store lacks replay_files, which its format names; keep it and sync or import into a new base path"
+        "the store lacks replay_files, which its format names; keep it and sync into a new base path"
     );
     refuse_before_recovery(directory.path(), &chain);
 }

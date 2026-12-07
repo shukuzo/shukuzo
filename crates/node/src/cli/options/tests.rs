@@ -232,7 +232,7 @@ fn help_and_version_are_answered_by_every_command() {
     );
     assert!(matches!(parsed(&["-h"]).unwrap().command, Command::Help(_)));
     assert!(matches!(parsed(&["-V"]).unwrap().command, Command::Version));
-    for subcommand in ["import", "query", "prove", "verify", "status", "check-store"] {
+    for subcommand in ["query", "prove", "verify", "status", "check-store"] {
         let Command::Help(usage) = parsed(&[subcommand, "--help"]).unwrap().command else {
             panic!("{subcommand} help")
         };
@@ -306,21 +306,6 @@ fn status_connects_to_an_http_uri_without_user_information() {
         misuse(&["status", "--uri", "http://node"]),
         Misuse::Unexpected(OsString::from("--uri"))
     );
-}
-
-#[test]
-fn import_requires_its_source() {
-    assert_eq!(misuse(&["import"]), Misuse::Missing("--source"));
-    let Command::Import(import) =
-        parsed(&["import", "--source", "/old/db/full", "-d", "/data", "--pruning", "256"])
-            .unwrap()
-            .command
-    else {
-        panic!("import")
-    };
-    assert_eq!(import.source, std::path::Path::new("/old/db/full"));
-    assert_eq!(import.location.base.as_deref(), Some("/data".as_ref()));
-    assert_eq!(import.pruning.states, Some(Mode::Last(256.try_into().unwrap())));
 }
 
 #[test]
