@@ -145,23 +145,18 @@ fn pending_at(
     }
     let mut changes = OverlayedChanges::default();
     let executor = calls.store.chain().executor();
-    let block = call_at(
-        &calls.client,
-        executor,
-        state,
-        best,
-        &selection,
-        &(PENDING_BLOCK, &input),
-        &mut changes,
-    )
-    .map_err(|source| EthError::Call { message: BLOCK_FAILED, source: Arc::from(source) })?;
+    let block =
+        call_at(&calls.client, executor, state, &selection, &(PENDING_BLOCK, &input), &mut changes)
+            .map_err(|source| EthError::Call {
+                message: BLOCK_FAILED,
+                source: Arc::from(source),
+            })?;
     let (block, statuses): (Option<BlockV3>, Option<Vec<transaction::Status>>) =
         decode_bytes(PENDING_BLOCK, &block, BLOCK_FAILED)?;
     let quote = call_at(
         &calls.client,
         executor,
         state,
-        best,
         &selection,
         &("EthereumRuntimeRPCApi_gas_price", &[]),
         &mut changes,

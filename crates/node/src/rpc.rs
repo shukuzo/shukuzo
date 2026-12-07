@@ -50,7 +50,7 @@ use sp_core::traits::{CallContext, RuntimeCode, SpawnNamed, WrappedRuntimeCode};
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, IterArgs, OverlayedChanges, StateMachine};
 use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
+use sp_storage::well_known_keys::CODE;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -674,7 +674,17 @@ pub(crate) struct SignedBlock {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct KeptBlock {
     header: Header,
-    extrinsics: Vec<String>,
+    extrinsics: Vec<Hex<Vec<u8>>>,
+}
+
+/// Bytes as `sp_core::Bytes` serializes them, the hex written straight into the answer.
+#[derive(Clone)]
+pub(crate) struct Hex<B>(pub B);
+
+impl<B: AsRef<[u8]>> Serialize for Hex<B> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        memo::serialize_hex(self.0.as_ref(), serializer)
+    }
 }
 
 /// The block methods answered from the kept body.
@@ -692,7 +702,7 @@ impl BlockReads {
         let header = self.client.header(*hash).map_err(read_block)?;
         let extrinsics = self
             .store
-            .extrinsics(hash, |extrinsic| sp_core::bytes::to_hex(extrinsic, false))
+            .extrinsics(hash, |extrinsic| Hex(Vec::from(extrinsic)))
             .map_err(|error| read_block(sp_blockchain::Error::from(error)))?;
         let justifications = sc_client_api::BlockBackend::justifications(&*self.client, *hash)
             .map_err(read_block)?;
@@ -739,7 +749,7 @@ fn archive_body_module(context: BlockReads) -> Result<RpcModule<()>, RegisterMet
     let mut module = RpcModule::new(context);
     let _ = module.register_method(
         "archive_v1_body",
-        |params, bodies, _| -> Result<Option<Vec<String>>, RpcError> {
+        |params, bodies, _| -> Result<Option<Vec<Hex<Vec<u8>>>>, RpcError> {
             let hash = parameters(&params, |sequence| {
                 Ok(ArchiveBodyParams { hash: sequence.next().map_err(Box::new)? })
             })?
@@ -1073,7 +1083,6 @@ fn answer(
         client,
         executor,
         state,
-        block,
         &selection,
         &(&key.method, &key.arguments),
         &mut OverlayedChanges::default(),
@@ -1081,33 +1090,28 @@ fn answer(
     .map(|bytes| bytes::Bytes::from(bytes.into_boxed_slice()))
 }
 
-/// A call over `state`, block `block`'s, as the SDK's call executor executes it
-/// (`substrate/client/service/src/client/call_executor.rs:95-128`) with the code `selection` holds
-/// in place of its code provider's, which the store selects as that provider does.
+/// A call over `state`, the block's `selection` was made at, as the SDK's call executor executes
+/// it (`substrate/client/service/src/client/call_executor.rs:95-128`) with the code `selection`
+/// holds in place of its code provider's, which the store selects as that provider does.
 fn call_at(
     client: &Client,
     executor: &Executor<HostFunctions>,
     state: &BlockTrie<FlatStorage>,
-    block: &H256,
     selection: &Selection,
     call: &(&str, &[u8]),
     changes: &mut OverlayedChanges<BlakeTwo256>,
 ) -> Result<Vec<u8>, Box<sp_blockchain::Error>> {
     let &(method, input) = call;
-    let number = client.expect_block_number_from_id(&sp_runtime::generic::BlockId::Hash(*block))?;
+    let (number, block) = selection.at();
     let code = selection.code();
-    // reason: the SDK's `BackendRuntimeCode` reads `:heappages` this way, ignoring its faults.
-    let heap_pages = state
-        .storage(HEAP_PAGES)
-        .ok()
-        .flatten()
-        .and_then(|value| <u64 as parity_scale_codec::Decode>::decode(&mut &value[..]).ok());
+    // reason: an offchain call runs with the executor's own heap; only an onchain one reads
+    // `:heappages`.
     let runtime_code = RuntimeCode {
         code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(code.blob())),
         hash: Vec::from(code.hash()),
-        heap_pages,
+        heap_pages: None,
     };
-    let mut extensions = client.execution_extensions().extensions(*block, number);
+    let mut extensions = client.execution_extensions().extensions(block, number);
     StateMachine::new(
         state,
         changes,
@@ -1118,7 +1122,7 @@ fn call_at(
         &runtime_code,
         CallContext::Offchain,
     )
-    .set_parent_hash(*block)
+    .set_parent_hash(block)
     .execute()
     .map_err(|error| Box::new(sp_blockchain::Error::from(error)))
 }

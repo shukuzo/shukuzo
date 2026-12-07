@@ -149,8 +149,7 @@ impl Simulation {
         let calls = self.calls.clone();
         tokio::task::spawn_blocking(move || {
             let _permits_guard = permits;
-            let mut state =
-                Execution::new(&calls, captured, sp_core::traits::CallContext::Offchain)?;
+            let mut state = Execution::new(&calls, captured)?;
             if let Some((pool, ready, timestamp)) = ready {
                 prepare_pending(&mut state, &calls, &pool, &ready, timestamp)?;
             }

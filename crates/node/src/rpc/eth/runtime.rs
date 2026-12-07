@@ -3,7 +3,6 @@ use parity_scale_codec::DecodeAll;
 use sc_client_api::ExecutorProvider as _;
 use shukuzo_core::memory::Charge;
 use shukuzo_store::code::Selection;
-use sp_core::storage::well_known_keys::HEAP_PAGES;
 use sp_core::traits::{CallContext, RuntimeCode, WrappedRuntimeCode};
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::backend::AsTrieBackend as _;
@@ -27,30 +26,17 @@ pub(crate) struct Execution<'calls> {
     // Keep the charge through the drop of the overlay that owns the allocation.
     override_input: Option<Charge>,
     selection: Selection,
-    heap_pages: Option<u64>,
 }
 
 impl<'calls> Execution<'calls> {
-    pub(crate) fn new(
-        calls: &'calls RuntimeCalls,
-        captured: Captured,
-        context: CallContext,
-    ) -> Result<Self, RpcError> {
-        let state = &captured.state;
-        let selection = state.execution_code(context).map_err(error)?;
-        let heap_pages = state
-            .storage(HEAP_PAGES)
-            .map_err(error)?
-            .map(|bytes| u64::decode_all(&mut bytes.as_slice()))
-            .transpose()
-            .map_err(error)?;
+    pub(crate) fn new(calls: &'calls RuntimeCalls, captured: Captured) -> Result<Self, RpcError> {
+        let selection = captured.state.execution_code(CallContext::Offchain).map_err(error)?;
         Ok(Self {
             calls,
             captured,
             changes: OverlayedChanges::default(),
             override_input: None,
             selection,
-            heap_pages,
         })
     }
 
@@ -115,7 +101,7 @@ impl<'calls> Execution<'calls> {
         let runtime = RuntimeCode {
             code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(code.blob())),
             hash: Vec::from(code.hash()),
-            heap_pages: self.heap_pages,
+            heap_pages: None,
         };
         self.changes.enter_runtime().expect("one host entry into the runtime");
         let result = self.calls.store.chain().executor().call_if_present(
@@ -146,7 +132,7 @@ impl<'calls> Execution<'calls> {
         let runtime = RuntimeCode {
             code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(code.blob())),
             hash: Vec::from(code.hash()),
-            heap_pages: self.heap_pages,
+            heap_pages: None,
         };
         let state = self.captured.state.as_trie_backend();
         self.calls
