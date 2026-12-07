@@ -385,7 +385,7 @@ impl<R: StorageRow> Rows<'_, R> {
         &mut self,
         source: usize,
         walked: &file::raw::paged::Walked,
-    ) -> Result<Option<file::raw::paged::WalkedValue>, StoreError> {
+    ) -> Result<Option<file::raw::paged::WalkedBytes>, StoreError> {
         // reason: a batch hands walked runs only from a kept merge, which the next batch takes.
         let merge = self.merge.as_mut().expect("the handed batch's merge");
         let input = merge.inputs.get_mut(source).expect("a handed run's source is in the merge");
@@ -447,9 +447,7 @@ impl<R: StorageRow> Rows<'_, R> {
         let counters = self.reads.capacity() * READ_ROW_BYTES;
         let (carried, spare) = carried(resumed.as_deref_mut());
         let (mut used, mut handed) = (0_usize, 0_usize);
-        let mut reserve =
-            |bytes| batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit);
-        reserve(counters + carried)?;
+        batch_reserve(counters + carried, &mut used, &mut self.reserved, &mut self.admit)?;
         let (mut inputs, boundary, opened) = match resumed {
             Some(merge) => (merge.inputs, merge.boundary, None),
             None => {
@@ -457,23 +455,25 @@ impl<R: StorageRow> Rows<'_, R> {
                 // later block the flat rows hold the entry, so a closing, which reads its
                 // range there while a reader may hold the inventory's preparation, never
                 // waits for it.
-                let (boundary, opened) = open_view(
+                let (boundary, mut opened) = open_view(
                     published,
                     &self.entry,
                     self.block,
                     self.absent,
                     self.provenance,
-                    &mut reserve,
+                    &mut |bytes| {
+                        batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit)
+                    },
                 )?;
-                (Vec::new(), boundary, Some(Opened { held: self.held_cursor.take(), ..opened }))
+                opened.held = self.held_cursor.take();
+                (Vec::new(), boundary, Some(opened))
             }
         };
-        let branch = &self.layers.1;
         #[expect(clippy::disallowed_methods, reason = "an unbounded cursor has no kept lower key")]
         let frame = Frame {
             provenance: self.provenance,
             published,
-            branch,
+            branch: &self.layers.1,
             entry: &self.entry,
             block: self.block,
             prefix: self.prefix.as_slice(),
@@ -492,11 +492,11 @@ impl<R: StorageRow> Rows<'_, R> {
             opened,
             &mut self.seen,
             Limit { rows: self.rows, bytes: self.limit.bytes },
-            &mut reserve,
+            &mut |bytes| batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit),
             &mut handed,
         );
         let last = result.as_ref().ok().and_then(Option::as_ref).and_then(|output| output.last());
-        self.resume_after(last.map(|last| Vec::from(last.key(branch))));
+        self.resume_after(last.map(|last| Vec::from(last.key(&self.layers.1))));
         measured(&mut inputs, &mut self.reads);
         // reason: the cursor holds its publication, so its sources stay open between batches. An
         // ended source stays: a run it handed reads its value through it.
@@ -1770,7 +1770,7 @@ pub(crate) enum Selected<'catalogue, 'selection> {
     /// the reader that read the key's Keys entry there, with the version it chose.
     File { source: Catalogued<'catalogue>, written: u32, keys: Option<Reader<'catalogue>> },
     /// The key's flat row, whose value or deletion answers, and the block it reports.
-    Flat { row: FlatRow, written: u32 },
+    Flat { row: crate::state::flat::Found, written: u32 },
     /// A file a reader's selection holds, the block of the version it serves and, for a changes
     /// file, the version its open reader chose.
     Held {
@@ -1779,9 +1779,6 @@ pub(crate) enum Selected<'catalogue, 'selection> {
         chosen: Option<file::raw::paged::Selected>,
     },
 }
-
-/// A key's flat state a read got.
-pub(crate) type FlatRow = crate::state::flat::Found;
 
 /// A catalogue entry: a file's identity and its held file.
 #[derive(Clone, Copy)]
@@ -2236,7 +2233,7 @@ pub(crate) fn flat(
     tables: &Committed,
     point: &EntryKey<'_>,
     admit: &mut shukuzo_core::memory::Charge,
-) -> Result<Option<FlatRow>, StoreError> {
+) -> Result<Option<crate::state::flat::Found>, StoreError> {
     let EntryKey { entry, key } = *point;
     crate::probe::count(crate::probe::Site::FlatProbe, 1);
     crate::probe::count(crate::probe::Site::FlatRowGot, 1);

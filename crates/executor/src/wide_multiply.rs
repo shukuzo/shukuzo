@@ -47,18 +47,14 @@ const NOP: u8 = 0x01;
 /// Walk the serialized runtime by function body. The original signatures and bytes must match
 /// the builtin exactly. A parse failure leaves the original for the engine to diagnose.
 pub(crate) fn lower(wasm: &mut [u8]) {
-    let Some(bodies) = multiply_bodies(wasm) else {
-        return;
-    };
+    let Some(bodies) = multiply_bodies(wasm) else { return };
     if bodies.is_empty() {
         return;
     }
 
     let (low, high) = multiply();
     for range in bodies {
-        let Some(body) = wasm.get_mut(range) else {
-            continue;
-        };
+        let Some(body) = wasm.get_mut(range) else { continue };
         lay_out(body, LOCALS_END..LOW_STORE, &low);
         lay_out(body, LOW_STORE_END..HIGH_STORE, &high);
     }
@@ -123,9 +119,7 @@ fn multiply() -> (Vec<u8>, Vec<u8>) {
 }
 
 fn lay_out(body: &mut [u8], range: Range<usize>, instructions: &[u8]) {
-    let Some(bytes) = body.get_mut(range) else {
-        return;
-    };
+    let Some(bytes) = body.get_mut(range) else { return };
     let Some((encoded, padding)) = bytes.split_at_mut_checked(instructions.len()) else {
         return;
     };

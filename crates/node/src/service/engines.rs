@@ -445,7 +445,7 @@ impl Engines {
 /// which divides no time into slots, refuses the header.
 pub(crate) fn inherent_data(
     duration: sp_consensus_aura::SlotDuration,
-    // claim(erased-error): the verifiers' inherent data providers take a boxed error.
+    // plainstyle-allow(erased-error): the verifiers' inherent data providers take a boxed error.
 ) -> Result<
     (sp_consensus_aura::inherents::InherentDataProvider, sp_timestamp::InherentDataProvider),
     Box<dyn core::error::Error + Send + Sync>,
@@ -476,7 +476,7 @@ impl Verifier<Block> for Engines {
     async fn verify(
         &self,
         block: BlockImportParams<Block>,
-        // claim(erased-error): the SDK's `Verifier::verify` returns a `String` error.
+        // plainstyle-allow(erased-error): the SDK's `Verifier::verify` returns a `String` error.
     ) -> Result<BlockImportParams<Block>, String> {
         // reason: the store reports no block gap, so no SDK sync imports a block without
         // execution, which the SDK's verifiers would accept unchecked

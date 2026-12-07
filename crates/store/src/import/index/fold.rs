@@ -918,26 +918,33 @@ impl Admission<'_> {
                 ) else {
                     return Ok(true);
                 };
-                for member in members {
-                    let Ok(encoded) =
-                        declared.domain.encoded(member.declaration, member.bytes, &mut scratch)
-                    else {
-                        return Ok(true);
-                    };
-                    let Ok(lead) = boundary::prefix(&encoded, None, &mut scratch) else {
-                        return Ok(true);
-                    };
-                    if under
-                        .iter()
-                        .any(|prefix| lead.starts_with(prefix) || prefix.starts_with(&lead))
-                    {
-                        return Ok(true);
-                    }
+                if leads_under(declared.domain, members, under, &mut scratch) {
+                    return Ok(true);
                 }
             }
         }
         Ok(false)
     }
+}
+
+/// Whether one of `members` leads a row under one of the prefixes `under`, or its lead does not
+/// read.
+fn leads_under(
+    domain: &TypeDomain,
+    members: Vec<boundary::Member<'_>>,
+    under: &[&[u8]],
+    scratch: &mut Charge,
+) -> bool {
+    for member in members {
+        let Ok(encoded) = domain.encoded(member.declaration, member.bytes, scratch) else {
+            return true;
+        };
+        let Ok(lead) = boundary::prefix(&encoded, None, scratch) else { return true };
+        if under.iter().any(|prefix| lead.starts_with(prefix) || prefix.starts_with(&lead)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The declaration runs a keys file of `source` selects over its `changed` blocks: none where the

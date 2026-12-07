@@ -180,39 +180,50 @@ fn decode(
     decoding: &mut Decoding<'_>,
     out: &mut Vec<RecordBatch>,
 ) -> Result<()> {
-    if let Some(typed) = typed.filter(|typed| !typed.runs.is_empty()) {
-        let mut rest = rows;
-        while let Some(first) = rest.first() {
-            let index = run_of(typed, first.block)?;
-            let mut length = 1;
-            for row in rest.get(1..).unwrap_or(&[]) {
-                if run_of(typed, row.block)? != index {
-                    break;
-                }
-                length += 1;
+    let Some(typed) = typed.filter(|typed| !typed.runs.is_empty()) else {
+        return run(rows, entry, typed, decoding, out);
+    };
+    let mut rest = rows;
+    while let Some(first) = rest.first() {
+        let index = run_of(typed, first.block)?;
+        let mut length = 1;
+        for row in rest.get(1..).unwrap_or(&[]) {
+            if run_of(typed, row.block)? != index {
+                break;
             }
-            let Some((group, after)) = rest.split_at_checked(length) else {
-                unreachable!("a run holds rows of the rest")
-            };
-            let Some(run) = typed.runs.get(index) else {
-                unreachable!("a run index comes from a position in the runs")
-            };
-            let typed = Typed {
-                metadata: run.metadata.clone(),
-                storage: run.storage.clone(),
-                extrinsics: run.extrinsics.clone(),
-                prefix: typed.prefix.clone(),
-                aligned: typed.aligned.clone(),
-                removed: typed.removed.clone(),
-                columns: typed.columns.clone(),
-                projection: run.projection.clone(),
-                runs: Arc::from([]),
-            };
-            decode(group, entry, Some(&typed), decoding, out)?;
-            rest = after;
+            length += 1;
         }
-        return Ok(());
+        let Some((group, after)) = rest.split_at_checked(length) else {
+            unreachable!("a run holds rows of the rest")
+        };
+        let Some(selected) = typed.runs.get(index) else {
+            unreachable!("a run index comes from a position in the runs")
+        };
+        let typed = Typed {
+            metadata: selected.metadata.clone(),
+            storage: selected.storage.clone(),
+            extrinsics: selected.extrinsics.clone(),
+            prefix: typed.prefix.clone(),
+            aligned: typed.aligned.clone(),
+            removed: typed.removed.clone(),
+            columns: typed.columns.clone(),
+            projection: selected.projection.clone(),
+            runs: Arc::from([]),
+        };
+        run(group, entry, Some(&typed), decoding, out)?;
+        rest = after;
     }
+    Ok(())
+}
+
+/// Decodes rows that one schema types, or that no run divides.
+fn run(
+    rows: &[Version<'_>],
+    entry: &Entry,
+    typed: Option<&Typed>,
+    decoding: &mut Decoding<'_>,
+    out: &mut Vec<RecordBatch>,
+) -> Result<()> {
     if let Some(typed) = typed
         && let Some(storage) = typed.storage.as_ref()
     {

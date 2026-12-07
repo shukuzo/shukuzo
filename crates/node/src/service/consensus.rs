@@ -69,7 +69,7 @@ enum ConsensusRequest {
     Verify {
         block: Box<BlockImportParams<Block>>,
         received: Option<Arc<shukuzo_store::execution::Completed>>,
-        // claim(erased-error): carries the answer of the SDK's `Verifier::verify`, whose error is a `String`.
+        // plainstyle-allow(erased-error): carries the answer of the SDK's `Verifier::verify`, whose error is a `String`.
         reply: tokio::sync::oneshot::Sender<Result<BlockImportParams<Block>, String>>,
     },
     Import {
@@ -443,7 +443,7 @@ impl Verifier<Block> for Consensus {
     async fn verify(
         &self,
         block: BlockImportParams<Block>,
-        // claim(erased-error): the SDK's `Verifier::verify` returns a `String` error.
+        // plainstyle-allow(erased-error): the SDK's `Verifier::verify` returns a `String` error.
     ) -> Result<BlockImportParams<Block>, String> {
         let (reply, result) = tokio::sync::oneshot::channel();
         let sent = self

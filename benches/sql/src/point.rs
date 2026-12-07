@@ -43,7 +43,7 @@ pub(crate) fn run() {
         let number = format!(r#"SELECT value FROM "System"."Number" VERSION AS OF {block}"#);
         bench(&format!("answer Number {tier}"), 50, || answer(&number));
         let account = format!(
-            r#"SELECT value FROM System.Account VERSION AS OF {block} WHERE key_0 = X'{account}'"#
+            "SELECT value FROM System.Account VERSION AS OF {block} WHERE key_0 = X'{account}'"
         );
         bench(&format!("answer Account {tier}"), 50, || answer(&account));
     }

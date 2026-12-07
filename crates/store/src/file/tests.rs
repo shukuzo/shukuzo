@@ -181,7 +181,7 @@ fn file_kinds_decode_their_bytes_and_derived_kinds_only_their_version() {
         Entry::Index(path),
     ];
     for entry in entries {
-        let version = matches!(entry, Entry::Index(_)).then_some(2_u8);
+        let version = if matches!(entry, Entry::Index(_)) { Some(2_u8) } else { None };
         for kind in [
             Kind::Storage(Storage::Changes(entry.clone())),
             Kind::Storage(Storage::Snapshot(entry.clone())),

@@ -207,7 +207,7 @@ pub(crate) struct HistoryRows<R: StorageRow> {
 /// The selected row of a walk, through its captured branch and base.
 pub(crate) enum PositionedRow<V> {
     Ready { key: Vec<u8>, value: V },
-    File { key: file::raw::paged::WalkedKey, value: Option<file::raw::paged::WalkedValue> },
+    File { key: file::raw::paged::WalkedKey, value: Option<file::raw::paged::WalkedBytes> },
     Flat,
     Held(Place),
 }
@@ -1372,7 +1372,7 @@ impl Selection {
         entry: &Entry,
         key: &[u8],
         admit: &mut Charge,
-    ) -> Result<Option<crate::import::history::point::FlatRow>, StoreError> {
+    ) -> Result<Option<crate::state::flat::Found>, StoreError> {
         match &mut self.child {
             Some(child) => {
                 crate::probe::count(crate::probe::Site::FlatProbe, 1);

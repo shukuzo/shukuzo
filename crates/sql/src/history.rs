@@ -1463,7 +1463,7 @@ impl ExecutionPlan for Scan {
         Vec::new()
     }
     fn with_new_children(
-        // claim(receiver-type): DataFusion's `ExecutionPlan` declares this method with an `Arc<Self>` receiver.
+        // plainstyle-allow(receiver-type): DataFusion's `ExecutionPlan` declares this method with an `Arc<Self>` receiver.
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -1554,7 +1554,7 @@ impl ExecutionPlan for Scan {
             updated_node: Some(Arc::new(scan)),
         })
     }
-    // claim(receiver-type): DataFusion's `ExecutionPlan` declares this method with an `Arc<Self>` receiver.
+    // plainstyle-allow(receiver-type): DataFusion's `ExecutionPlan` declares this method with an `Arc<Self>` receiver.
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
         // A reset TopK owns a fresh filter; an old bound must not prune its next execution.
         Ok(Arc::new(Self {

@@ -421,7 +421,7 @@ impl Store {
                 .lock()
                 .rows()
                 .get(&file.hash())
-                .is_some_and(|seen| seen.damaged());
+                .is_some_and(pin::CheckedFile::damaged);
             if !damaged {
                 files.push(KeptFile { kind: listed, from: start, file });
             }

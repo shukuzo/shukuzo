@@ -335,12 +335,12 @@ async fn events_and_extrinsics_preserve_values() {
     }
     let mut queries = vec![
         ("SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index".into(), None),
-        (r#"SELECT * FROM (SELECT block, CAST(row_number() OVER (PARTITION BY block ORDER BY block) - 1 AS INT UNSIGNED) AS index, value FROM (SELECT block, unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095))) ORDER BY block, index"#.into(), None),
+        ("SELECT * FROM (SELECT block, CAST(row_number() OVER (PARTITION BY block ORDER BY block) - 1 AS INT UNSIGNED) AS index, value FROM (SELECT block, unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095))) ORDER BY block, index".into(), None),
     ];
     for (table, rows) in [
         ("(SELECT block, index FROM extrinsics WHERE block BETWEEN 4093 AND 4095)", 4),
         (
-            r#"(SELECT block, CAST(row_number() OVER (PARTITION BY block ORDER BY block) - 1 AS INT UNSIGNED) AS index, value FROM (SELECT block, unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095)))"#,
+            "(SELECT block, CAST(row_number() OVER (PARTITION BY block ORDER BY block) - 1 AS INT UNSIGNED) AS index, value FROM (SELECT block, unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095)))",
             3,
         ),
     ] {
@@ -560,7 +560,7 @@ async fn events_and_extrinsics_preserve_values() {
     // The events source drops the absent vectors of 4094's neighbours and serves the order and
     // fetch; each statement equals itself over the collected relation, rows tied within a block
     // compared by their per-block counts.
-    let events = r#"(SELECT block, CAST(row_number() OVER (PARTITION BY block ORDER BY block) - 1 AS INT UNSIGNED) AS index, value FROM (SELECT block, unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095)))"#;
+    let events = "(SELECT block, CAST(row_number() OVER (PARTITION BY block ORDER BY block) - 1 AS INT UNSIGNED) AS index, value FROM (SELECT block, unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095)))";
     let collected = tests::rows(&mut session, &format!("SELECT * FROM {events}")).await;
     assert_eq!(collected.column_by_name("index").unwrap().null_count(), 0);
     let reference = datafusion::prelude::SessionContext::new();
@@ -1300,7 +1300,7 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
     for (relation, value, filter) in [
         ("extrinsics", "call.encoded", ""),
         (
-            r#"(SELECT block, CAST(0 AS INT UNSIGNED) AS index, unnest(value) AS value FROM table_changes('Ledger.Events', 4096, 4098))"#,
+            "(SELECT block, CAST(0 AS INT UNSIGNED) AS index, unnest(value) AS value FROM table_changes('Ledger.Events', 4096, 4098))",
             "value.event.encoded",
             "",
         ),

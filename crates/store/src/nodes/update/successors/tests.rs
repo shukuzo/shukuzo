@@ -11,9 +11,9 @@ fn sorted_seeks_reuse_the_decoded_trail_and_match_the_sdk() {
         .flat_map(|slot| {
             [
                 (vec![slot, 0x12], vec![3; 33]),
-                (vec![slot, 0x12, 0xab], vec![1; 35]),
-                (vec![slot, 0x12, 0xb0], vec![2; 3]),
-                (vec![slot, 0x12, 0xc0, 0x01], vec![4; 6]),
+                (vec![slot, 0x12, 0xAB], vec![1; 35]),
+                (vec![slot, 0x12, 0xB0], vec![2; 3]),
+                (vec![slot, 0x12, 0xC0, 0x01], vec![4; 6]),
             ]
         })
         .collect::<BTreeMap<_, _>>();
@@ -28,11 +28,11 @@ fn sorted_seeks_reuse_the_decoded_trail_and_match_the_sdk() {
     let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(&nodes, &root).build();
     let mut keys = trie.key_iter().unwrap();
 
-    let mut queries = BTreeSet::from([vec![], vec![0xff], vec![0xff, 0xff]]);
+    let mut queries = BTreeSet::from([vec![], vec![0xFF], vec![0xFF, 0xFF]]);
     for slot in 0..=20_u8 {
         let _ = queries.insert(vec![slot]);
         let _ = queries.insert(vec![slot, 0x13]);
-        for byte in 0xa0..=0xd0 {
+        for byte in 0xA0..=0xD0 {
             let _ = queries.insert(vec![slot, 0x12, byte]);
         }
     }

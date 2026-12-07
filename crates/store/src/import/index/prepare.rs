@@ -55,6 +55,8 @@ impl<'index> Iterator for Files<'index> {
     }
 }
 
+const _: () = assert!(size_of::<Coverage>() == 136);
+
 struct Coverage {
     occurrence: Occurrence,
     changes: file::Kind,
@@ -336,7 +338,7 @@ pub struct Candidates<'index> {
 )]
 enum Reading<'index> {
     File(file::raw::paged::rows::KeyRows<'index>),
-    Open(slice::Iter<'index, file::Row>, RangeInclusive<u32>),
+    Open { rows: slice::Iter<'index, file::Row>, blocks: RangeInclusive<u32> },
 }
 
 impl fmt::Debug for Candidates<'_> {
@@ -402,13 +404,13 @@ impl<'index> Candidates<'index> {
                     require_active(Some(self.active))?;
                     self.working = None;
                 }
-                Some(Reading::Open(mut rows, blocks)) => {
+                Some(Reading::Open { mut rows, blocks }) => {
                     let prefix = self.prefix.as_slice();
                     let mut matching =
                         rows.by_ref().take_while(|row| row.key().starts_with(prefix));
                     if let Some(row) = matching.find(|row| blocks.contains(&row.block)) {
                         let row = self.open_row(row)?;
-                        self.current = Some(Reading::Open(rows, blocks));
+                        self.current = Some(Reading::Open { rows, blocks });
                         return Ok(Some(row));
                     }
                 }
@@ -419,7 +421,7 @@ impl<'index> Candidates<'index> {
                 Some(Piece::Open { rows, blocks }) => {
                     let first = rows.partition_point(|row| row.key() < self.prefix.as_slice());
                     let rows = rows.get(first..).expect("a partition point lies within its slice");
-                    self.current = Some(Reading::Open(rows.iter(), blocks));
+                    self.current = Some(Reading::Open { rows: rows.iter(), blocks });
                 }
                 Some(Piece::File { kind, kept, blocks }) => {
                     let pin = kept.held(&self.index.history.core().chain.genesis_hash(), kind);
@@ -438,11 +440,9 @@ impl<'index> Candidates<'index> {
                         Some(self.prefix.clone()),
                     );
                     let cursor = rows.key_scan_bytes()?.saturating_sub(workspace);
-                    if cursor > 0 {
-                        working.output.grow(cursor)?;
-                        if let Some(prepared) = &mut working.prepared {
-                            prepared.grow(cursor)?;
-                        }
+                    working.output.grow(cursor)?;
+                    if let Some(prepared) = &mut working.prepared {
+                        prepared.grow(cursor)?;
                     }
                     require_active(Some(self.active))?;
                     self.current = Some(Reading::File(rows));

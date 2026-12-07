@@ -422,32 +422,39 @@ impl Rows {
             reason = "the visit's output callback is shared; it records the last reservation the copies grow from"
         )]
         let held = core::sync::atomic::AtomicUsize::new(0);
-        let reserve = |bytes: usize| {
-            held.store(bytes, core::sync::atomic::Ordering::Relaxed);
-            output(bytes)
-        };
         let mut copied = Vec::new();
-        let visited = self.visit(workspace, &reserve, active, rows, &mut |versions, _| {
-            let mut bytes = 0_usize;
-            for version in versions {
-                let version = version?;
-                let (slots, held_slots) = grown(&copied, 1)?;
-                let row = crate::file::raw::owned_bytes(&version, entry.as_ref())?;
-                let total = held
-                    .load(core::sync::atomic::Ordering::Relaxed)
-                    .checked_add(held_slots)
-                    .and_then(|total| total.checked_add(bytes))
-                    .and_then(|total| total.checked_add(row))
-                    .ok_or(StoreError::SizeOverflow)?;
-                output(total)?;
-                let Ok(()) = copied.try_reserve_exact(slots - copied.len()) else {
-                    return Err(StoreError::OutOfMemory);
-                };
-                copied.push(crate::file::raw::owned(&version, entry.as_ref(), row)?);
-                bytes += row;
-            }
-            Ok(())
-        })?;
+        let visited = self.visit(
+            workspace,
+            &|bytes: usize| {
+                // reason: the callbacks share only this count; it orders no other memory.
+                held.store(bytes, core::sync::atomic::Ordering::Relaxed);
+                output(bytes)
+            },
+            active,
+            rows,
+            &mut |versions, _| {
+                let mut bytes = 0_usize;
+                for version in versions {
+                    let version = version?;
+                    let (slots, held_slots) = grown(&copied, 1)?;
+                    let row = crate::file::raw::owned_bytes(&version, entry.as_ref())?;
+                    // reason: the callbacks share only this count; it orders no other memory.
+                    let total = held
+                        .load(core::sync::atomic::Ordering::Relaxed)
+                        .checked_add(held_slots)
+                        .and_then(|total| total.checked_add(bytes))
+                        .and_then(|total| total.checked_add(row))
+                        .ok_or(StoreError::SizeOverflow)?;
+                    output(total)?;
+                    let Ok(()) = copied.try_reserve_exact(slots - copied.len()) else {
+                        return Err(StoreError::OutOfMemory);
+                    };
+                    copied.push(crate::file::raw::owned(&version, entry.as_ref(), row)?);
+                    bytes += row;
+                }
+                Ok(())
+            },
+        )?;
         Ok(if visited { Some(copied) } else { None })
     }
 
@@ -1147,11 +1154,12 @@ fn bodies_next(
             let _ = extrinsic?;
         }
         bytes = bytes.saturating_add(body.value().len());
-        held.push((key.number.to_be_bytes(), key.number, version, body));
+        held.push((key.number.to_be_bytes(), version, body));
     }
-    let Some(&(_, last, _, _)) = held.last() else { return Ok(None) };
-    let mut versions = held.iter().map(|(key, number, version, body)| {
-        Ok(crate::file::Version::body(key, *number, *version, body.value()))
+    let Some((last, _, _)) = held.last() else { return Ok(None) };
+    let last = u32::from_be_bytes(*last);
+    let mut versions = held.iter().map(|(key, version, body)| {
+        Ok(crate::file::Version::body(key, u32::from_be_bytes(*key), *version, body.value()))
     });
     receive(&mut versions, held.len(), bytes)?;
     Ok(Some(last))

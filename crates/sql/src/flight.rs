@@ -669,7 +669,7 @@ impl FlightService for Server {
     type DoActionStream = Pin<Box<dyn Stream<Item = Result<arrow_flight::Result, Status>> + Send>>;
     type ListActionsStream = Pin<Box<dyn Stream<Item = Result<ActionType, Status>> + Send>>;
 
-    // claim(accessor-prefix): the method name is `FlightService`'s own.
+    // plainstyle-allow(accessor-prefix): the method name is `FlightService`'s own.
     async fn get_flight_info(
         &self,
         request: Request<FlightDescriptor>,
@@ -728,7 +728,7 @@ impl FlightService for Server {
         ))
     }
 
-    // claim(accessor-prefix): the method name is `FlightService`'s own.
+    // plainstyle-allow(accessor-prefix): the method name is `FlightService`'s own.
     async fn get_schema(
         &self,
         request: Request<FlightDescriptor>,
@@ -847,7 +847,7 @@ impl FlightService for Server {
         let _timer_guard = self.timer(|metrics| &metrics.do_action);
         let connection = connection(&request)?;
         let action = request.into_inner();
-        // claim(raw-identifier): `type` is the field name of the generated `Action`.
+        // plainstyle-allow(raw-identifier): `type` is the field name of the generated `Action`.
         let body = match action.r#type.as_str() {
             "CreatePreparedStatement" => Some(self.create_statement(&connection, &action.body)?),
             "ClosePreparedStatement" => {
@@ -896,7 +896,7 @@ impl FlightService for Server {
             .into_iter()
             .map(|(name, description)| {
                 Ok(ActionType {
-                    // claim(raw-identifier): `type` is the field name of the generated `ActionType`.
+                    // plainstyle-allow(raw-identifier): `type` is the field name of the generated `ActionType`.
                     r#type: String::from(name),
                     description: String::from(description),
                 })
@@ -969,7 +969,7 @@ fn connection<T>(request: &Request<T>) -> Result<Arc<Connection>, Status> {
 
 /// The Flight SQL command a command descriptor carries.
 fn descriptor(descriptor: &FlightDescriptor) -> Result<Command, Status> {
-    // claim(raw-identifier): `type` is the field name of the generated `FlightDescriptor`.
+    // plainstyle-allow(raw-identifier): `type` is the field name of the generated `FlightDescriptor`.
     if descriptor.r#type != i32::from(DescriptorType::Cmd) {
         return Err(Status::invalid_argument("Flight SQL requires a command descriptor"));
     }

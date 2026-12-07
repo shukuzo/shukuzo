@@ -486,18 +486,18 @@ pub trait StorageRow: RowFacts + Clone {
 }
 
 impl RowFacts for Row {
-    // claim(recursion-budget): this calls the inherent method of the same name, not itself.
+    // plainstyle-allow(recursion-limit): this calls the inherent method of the same name, not itself.
     fn key(&self) -> &[u8] {
         self.key()
     }
     fn block(&self) -> u32 {
         self.block
     }
-    // claim(recursion-budget): this calls the inherent method of the same name, not itself.
+    // plainstyle-allow(recursion-limit): this calls the inherent method of the same name, not itself.
     fn bytes(&self) -> usize {
         self.bytes()
     }
-    // claim(recursion-budget): this calls the inherent method of the same name, not itself.
+    // plainstyle-allow(recursion-limit): this calls the inherent method of the same name, not itself.
     fn capacity(&self) -> usize {
         self.capacity()
     }
@@ -506,7 +506,7 @@ impl RowFacts for Row {
 impl StorageRow for Row {
     type Value = StorageBytes<Vec<u8>>;
     const VALUES: bool = true;
-    // claim(recursion-budget): this calls the module function of the same name, not itself.
+    // plainstyle-allow(recursion-limit): this calls the module function of the same name, not itself.
     fn storage(
         key: &[u8],
         block: u32,

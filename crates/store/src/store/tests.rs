@@ -4116,7 +4116,11 @@ fn admission_refuses_a_packed_file_from_another_version_before_recovery() {
         .catalogue
         .iter()
         .find_map(|((kind, _), kept)| {
-            matches!(kind, Kind::Storage(Storage::Snapshot(_))).then(|| kept.record().file.name())
+            if matches!(kind, Kind::Storage(Storage::Snapshot(_))) {
+                Some(kept.record().file.name())
+            } else {
+                None
+            }
         })
         .unwrap();
     drop((published, store));
@@ -4146,8 +4150,11 @@ fn admission_refuses_a_packed_file_by_its_format_alone() {
         .catalogue
         .iter()
         .find_map(|((kind, from), kept)| {
-            matches!(kind, Kind::Storage(Storage::Snapshot(_)))
-                .then(|| ((kind.clone(), *from), kept.record().file))
+            if matches!(kind, Kind::Storage(Storage::Snapshot(_))) {
+                Some(((kind.clone(), *from), kept.record().file))
+            } else {
+                None
+            }
         })
         .unwrap();
     drop((published, store));
@@ -4521,7 +4528,11 @@ fn admission_refuses_a_linked_packed_file_by_its_open() {
         .catalogue
         .iter()
         .find_map(|((kind, _), kept)| {
-            matches!(kind, Kind::Storage(Storage::Snapshot(_))).then(|| kept.record().file)
+            if matches!(kind, Kind::Storage(Storage::Snapshot(_))) {
+                Some(kept.record().file)
+            } else {
+                None
+            }
         })
         .unwrap();
     drop((published, store));

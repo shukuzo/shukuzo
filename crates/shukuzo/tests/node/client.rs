@@ -2613,7 +2613,7 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
     )
     .into();
     let calls = [
-        ("Example_record", 0x04030201_u32, vec![73, 0, 0, 0]),
+        ("Example_record", 0x0403_0201_u32, vec![73, 0, 0, 0]),
         ("Example_read", 7_u32, vec![42, 0, 0, 0]),
         ("Example_read", 8, vec![42, 0, 0]),
         ("Example_read", 9, vec![42, 0, 0, 0, 99]),

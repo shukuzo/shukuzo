@@ -372,7 +372,7 @@ impl Schema {
     }
 
     /// The portable registry of the schema's metadata.
-    // claim(recursion-budget): this calls the free function `registry`, not itself.
+    // plainstyle-allow(recursion-limit): this calls the free function `registry`, not itself.
     pub fn registry(&self) -> &PortableRegistry {
         // reason: Schema::new accepts only metadata containing a portable registry.
         registry(&self.metadata.1).expect("accepted metadata has a portable registry")

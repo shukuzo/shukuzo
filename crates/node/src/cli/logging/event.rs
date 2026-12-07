@@ -9,7 +9,7 @@ use tracing::Level;
 /// An operator event's callsite, whose name states how its line is drawn and whose private
 /// operator field carries the event, displayed as its line.
 macro_rules! emit {
-    // claim(macro-fragment): a tracing callsite is a static of its own whose field names are written at it, so no function can stand in for it.
+    // plainstyle-allow(macro-fragment): a tracing callsite is a static of its own whose field names are written at it, so no function can stand in for it.
     ($name:literal, $event:expr, $level:expr, $target:literal, $word:literal $(, $field:ident = $value:expr)* $(,)?) => {{
         tracing::event!(name: $name, target: $target, $level,
             __operator = tracing::field::display($event),
@@ -781,7 +781,7 @@ impl Execution<'_> {
                     Trust::Fold { through } => ("checked", Some(*through)),
                 };
                 macro_rules! status {
-                    // claim(macro-fragment): a tracing callsite's level is constant, so each level is written at its own callsite.
+                    // plainstyle-allow(macro-fragment): a tracing callsite's level is constant, so each level is written at its own callsite.
                     ($level:expr) => {
                         emit!(
                             "shukuzo.operator",

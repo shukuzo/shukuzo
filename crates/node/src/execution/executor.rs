@@ -32,7 +32,7 @@ impl ReadRuntimeVersion for Executor {
         &self,
         wasm_code: &[u8],
         ext: &mut dyn Externalities,
-        // claim(erased-error): the signature is fixed by the `ReadRuntimeVersion` trait
+        // plainstyle-allow(erased-error): the signature is fixed by the `ReadRuntimeVersion` trait
     ) -> Result<Vec<u8>, String> {
         self.wasm.read_runtime_version(wasm_code, ext)
     }

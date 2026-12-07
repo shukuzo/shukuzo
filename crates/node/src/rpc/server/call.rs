@@ -1169,7 +1169,7 @@ impl Future for SubscriptionResponse {
 }
 
 impl Drop for SubscriptionResponse {
-    // claim(recursion-budget): `drop` does not call itself; the field it drops is another type's drop, and nesting does not follow input.
+    // plainstyle-allow(recursion-limit): `drop` does not call itself; the field it drops is another type's drop, and nesting does not follow input.
     fn drop(&mut self) {
         if let Some(future) = self.future.take() {
             // Normal completion creates no task. Cancellation leaves the receipt with the

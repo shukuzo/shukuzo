@@ -292,7 +292,7 @@ impl SyncingStrategy<Block> for Strategy {
         }
     }
 
-    // claim(accessor-prefix): the SDK's `ChainSync` trait fixes this method name
+    // plainstyle-allow(accessor-prefix): the SDK's `ChainSync` trait fixes this method name
     fn set_sync_fork_request(&mut self, peers: Vec<PeerId>, hash: &H256, number: u32) {
         self.sdk.set_sync_fork_request(peers, hash, number);
     }

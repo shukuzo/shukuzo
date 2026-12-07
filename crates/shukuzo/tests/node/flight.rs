@@ -800,7 +800,7 @@ async fn flight_parameters_are_flat_scalars() {
         .wait(
             "the Flight action response starts",
             client.inner_mut().do_action(Action {
-                // claim(raw-identifier): `Action` is Arrow Flight's struct and spells this field `type`
+                // plainstyle-allow(raw-identifier): `Action` is Arrow Flight's struct and spells this field `type`
                 r#type: "CreatePreparedStatement".into(),
                 body: action.as_any().encode_to_vec().into(),
             }),
@@ -1612,7 +1612,7 @@ async fn cumulative_parameter_limits_preserve_the_previous_binding() {
             .wait(
                 "the prepared statement is created",
                 client.inner_mut().do_action(Action {
-                    // claim(raw-identifier): `Action` is Arrow Flight's struct and spells this field `type`
+                    // plainstyle-allow(raw-identifier): `Action` is Arrow Flight's struct and spells this field `type`
                     r#type: "CreatePreparedStatement".into(),
                     body: action.as_any().encode_to_vec().into(),
                 }),

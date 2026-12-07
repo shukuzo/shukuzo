@@ -1125,10 +1125,10 @@ impl<'declarations> Occurrences<'declarations> {
             let count = Compact::<u32>::decode(&mut input)?.0;
             let (scanner, keyed) = self.scanner(storage)?;
             let mut walk = admit.split(0);
-            // claim(closure-block): `Program::scan` takes a callback run per event record, not an iterator adapter
+            // plainstyle-allow(closure-block): `Program::scan` takes a callback run per event record, not an iterator adapter
             let decoded = scanner.scan(&mut input, count, &mut walk, |position, record, found| {
                 let Some((buffer, used)) = event_suffix(record, keyed, position) else {
-                    // claim(closure-control-flow): the callback returns for a record no index keys
+                    // plainstyle-allow(closure-control-flow): the callback returns for a record no index keys
                     return ControlFlow::Continue(());
                 };
                 let suffix = buffer.get(..used).expect("a compact position fits its suffix");

@@ -73,7 +73,6 @@ fn interval(
     // finalized headers it names prove it.
     let count = merkle.changes.len() + 1;
     charge.grow(3 * count * size_of::<(MerkleValues, Finalized)>())?;
-    let finalized = |block: u32| headers.get(&block).cloned().ok_or(StoreError::ProofRangeMismatch);
     let decoded: Vec<Row> = shukuzo_core::scale::decode_all_with(
         &merkle.values,
         |bytes| charge.grow(bytes).map_err(StoreError::from),
@@ -94,7 +93,7 @@ fn interval(
     let mut values = MerkleValues::new(charged_values(&mut charge, decoded)?)?;
     let mut block = merkle.first;
     let mut rows = Vec::with_capacity(count);
-    rows.push((values.clone(), finalized(block)?));
+    rows.push((values.clone(), finalized(headers, block)?));
     for change in &merkle.changes {
         let stored: Vec<Change> = shukuzo_core::scale::decode_all_with(
             change,
@@ -109,9 +108,14 @@ fn interval(
             .collect();
         values = verify::apply(&values, changes, &mut charge)?;
         block += 1;
-        rows.push((values.clone(), finalized(block)?));
+        rows.push((values.clone(), finalized(headers, block)?));
     }
     verify::charged_roots(rows, charge)
+}
+
+/// The finalized header the proof names at `block`.
+fn finalized(headers: &BTreeMap<u32, Finalized>, block: u32) -> Result<Finalized, StoreError> {
+    headers.get(&block).cloned().ok_or(StoreError::ProofRangeMismatch)
 }
 
 /// One encoded row of the first block's merkle values.

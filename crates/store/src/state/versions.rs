@@ -353,7 +353,7 @@ impl<F: FnMut() -> bool> Iterator for Versions<'_, F> {
 struct VersionCursor {
     catalogue: crate::store::Catalogue,
     indexes: crate::state::index::Indexes,
-    flat: Option<crate::import::history::point::FlatRow>,
+    flat: Option<crate::state::flat::Found>,
     entry: Entry,
     key: Vec<u8>,
     chain: sp_core::H256,

@@ -417,7 +417,7 @@ fn a_refused_null_append_preserves_the_batch_for_retry() {
     let competing = budget.charge(budget.limit() - held).unwrap();
     assert!(matches!(
         decoder.append_null(&mut charge),
-        Err(DecodeError::InsufficientMemory { .. })
+        Err(DecodeError::InsufficientMemory { requested: _ })
     ));
     assert_eq!(charge.bytes(), held);
     drop(competing);

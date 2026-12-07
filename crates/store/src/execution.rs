@@ -610,7 +610,7 @@ impl AuxStore for Backend {
     ) -> sp_blockchain::Result<()> {
         Err(unsupported())
     }
-    // claim(accessor-prefix): the SDK's `AuxStore` declares `get_aux`
+    // plainstyle-allow(accessor-prefix): the SDK's `AuxStore` declares `get_aux`
     fn get_aux(&self, _: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
         Ok(None)
     }
@@ -625,7 +625,7 @@ impl backend::BlockImportOperation<Block> for Operation {
     fn state(&self) -> sp_blockchain::Result<Option<&ParentTrie>> {
         match *self {}
     }
-    // claim(accessor-prefix): the SDK's `BlockImportOperation` declares `set_block_data`
+    // plainstyle-allow(accessor-prefix): the SDK's `BlockImportOperation` declares `set_block_data`
     fn set_block_data(
         &mut self,
         _: Header,
@@ -642,7 +642,7 @@ impl backend::BlockImportOperation<Block> for Operation {
     ) -> sp_blockchain::Result<()> {
         match *self {}
     }
-    // claim(accessor-prefix): the SDK's `BlockImportOperation` declares `set_genesis_state`
+    // plainstyle-allow(accessor-prefix): the SDK's `BlockImportOperation` declares `set_genesis_state`
     fn set_genesis_state(
         &mut self,
         _: Storage,
@@ -676,7 +676,7 @@ impl backend::BlockImportOperation<Block> for Operation {
     fn update_transaction_index(&mut self, _: Vec<IndexOperation>) -> sp_blockchain::Result<()> {
         match *self {}
     }
-    // claim(accessor-prefix): the SDK's `BlockImportOperation` declares `set_create_gap`
+    // plainstyle-allow(accessor-prefix): the SDK's `BlockImportOperation` declares `set_create_gap`
     fn set_create_gap(&mut self, _: bool) {
         match *self {}
     }
@@ -753,7 +753,7 @@ impl backend::Backend<Block> for Backend {
     fn remove_leaf_block(&self, _: H256) -> sp_blockchain::Result<()> {
         Err(unsupported())
     }
-    // claim(accessor-prefix): the SDK's `Backend` declares `get_import_lock`
+    // plainstyle-allow(accessor-prefix): the SDK's `Backend` declares `get_import_lock`
     fn get_import_lock(&self) -> &RwLock<()> {
         &self.import
     }

@@ -199,7 +199,7 @@ struct Cte {
 }
 
 struct StatementShape<'call> {
-    // claim(bulk-size): visitor depth is bounded by the statement limit, independently of the compiler's layout of the standard-library maps.
+    // plainstyle-allow(bulk-size): visitor depth is bounded by the statement limit, independently of the compiler's layout of the standard-library maps.
     frames: Vec<Frame>,
     normalizer: IdentNormalizer,
     arguments: Option<Arguments<'call>>,

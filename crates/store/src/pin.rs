@@ -166,9 +166,7 @@ impl Checked {
         hash: &H256,
         region: Arc<CheckedRegion>,
     ) -> Arc<CheckedRegion> {
-        let Some(row) = self.rows.get_mut(hash).filter(|row| !row.damaged) else {
-            return region;
-        };
+        let Some(row) = self.rows.get_mut(hash).filter(|row| !row.damaged) else { return region };
         let kept = row.regions.entry(region.region.key().clone()).or_insert(region);
         // reason: publishes the region recorded in the row to a reader that loads the flag.
         kept.kept.store(true, Ordering::Release);

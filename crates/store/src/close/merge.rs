@@ -202,7 +202,7 @@ impl<'published, 'pin> Selection<'published, 'pin> {
     /// The selection of only the keys `keys` wants, decided before any of a key's versions is
     /// read where the source can pass over a key unread.
     pub(crate) const fn only(self, keys: &'pin Keys<'pin>) -> Self {
-        Self { keys: Some(keys), ..self }
+        Self { committed: self.committed, hold: self.hold, keys: Some(keys) }
     }
 }
 

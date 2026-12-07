@@ -263,6 +263,7 @@ fn replay_entry(
     let Source { entry, key, event, complete } = *source;
     if fold.member() && !complete {
         let admission = fold.admission()?;
+        // plainstyle-allow(closure-binding): the merge holds this filter after the call that takes it
         let admits = |stored: &[u8]| match &admission {
             Some(admission) => admission.admits(stored),
             None => Ok(true),
@@ -1110,7 +1111,11 @@ mod tests {
                         crate::import::Row {
                             key: row.key().to_vec(),
                             block: row.block,
-                            value: present.then(|| StorageBytes::inline(Vec::new())),
+                            value: if present {
+                                Some(StorageBytes::inline(Vec::new()))
+                            } else {
+                                None
+                            },
                         }
                     }));
                     Ok(true)

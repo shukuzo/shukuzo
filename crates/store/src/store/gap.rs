@@ -677,7 +677,7 @@ impl Store {
     /// The authority set changes the store verified itself (`AUTHORITY_SET_CHANGES`), each
     /// `(set id, last block it finalizes)` as GRANDPA's set-change list records them, in
     /// ascending order.
-    // claim(accessor-prefix): `set` is the authority set the changes belong to, not a setter, and callers in other crates spell the name.
+    // plainstyle-allow(accessor-prefix): `set` is the authority set the changes belong to, not a setter, and callers in other crates spell the name.
     pub fn set_changes(&self) -> Result<Vec<(u64, u32)>, StoreError> {
         let read = self.core.db.begin_read()?;
         let table = read.open_table(crate::finality::AUTHORITY_SET_CHANGES)?;

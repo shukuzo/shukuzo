@@ -918,7 +918,7 @@ impl TryFrom<(Response, Id<'_>)> for Writer<[Extensions; 0]> {
     }
 }
 
-// claim(banned-trait-impl): `bytes::Bytes::from_owner` takes the writer as its owner and requires `AsRef<[u8]>`.
+// plainstyle-allow(banned-trait-impl): `bytes::Bytes::from_owner` takes the writer as its owner and requires `AsRef<[u8]>`.
 impl AsRef<[u8]> for Writer<[Extensions; 0]> {
     fn as_ref(&self) -> &[u8] {
         &self.bytes

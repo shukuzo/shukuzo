@@ -22,12 +22,12 @@ impl Peers {
 
 #[async_trait]
 impl NetworkPeers for Peers {
-    // claim(accessor-prefix): the method name is fixed by the NetworkPeers trait
+    // plainstyle-allow(accessor-prefix): the method name is fixed by the NetworkPeers trait
     fn set_authorized_peers(&self, peers: HashSet<PeerId>) {
         self.network.set_authorized_peers(peers);
     }
 
-    // claim(accessor-prefix): the method name is fixed by the NetworkPeers trait
+    // plainstyle-allow(accessor-prefix): the method name is fixed by the NetworkPeers trait
     fn set_authorized_only(&self, reserved_only: bool) {
         self.network.set_authorized_only(reserved_only);
     }
@@ -64,7 +64,7 @@ impl NetworkPeers for Peers {
         self.network.remove_reserved_peer(peer_id);
     }
 
-    // claim(accessor-prefix): the method name is fixed by the NetworkPeers trait
+    // plainstyle-allow(accessor-prefix): the method name is fixed by the NetworkPeers trait
     fn set_reserved_peers(
         &self,
         protocol: ProtocolName,

@@ -258,20 +258,20 @@ debug = false
 # plainstyle:begin  The lint tables and profiles of PlainStyle, replaced by `plainstyle update`.
 
 # ---------------------------------------------------------------------------
-# Lints. Every entry is `deny`: there are no warnings. A diagnostic is either
-# an error or it is not emitted. The floor, what rustc and Clippy report by
-# default, is denied whole. Every lint above it is named on a line of its own
-# with the rule it enforces. The toolchain is pinned in rust-toolchain.toml,
-# so only a toolchain upgrade can add a lint to the floor, and an upgrade is a
-# commit of its own.
+# Lints. Every entry is `deny`: there are no warnings. A lint is either an
+# error or it is not emitted. The default lints, what rustc and Clippy report
+# by default, are denied whole. Every lint beyond them is listed on a line of
+# its own with the rule it enforces. The toolchain is pinned in
+# rust-toolchain.toml, so only a toolchain upgrade can add a default lint, and
+# an upgrade is a commit of its own.
 # ---------------------------------------------------------------------------
 
 [workspace.lints.rust]
-# The floor: every lint that rustc reports by default. Negative priority lets
+# The default lints: every lint that rustc reports by default. Negative priority lets
 # the single entries below override it.
 warnings = { level = "deny", priority = -1 } # CI-5
 
-# Allow-by-default lints this style turns on.
+# Allow-by-default lints PlainStyle turns on.
 ambiguous_negative_literals = "deny" # ARITH-11
 closure_returning_async_block = "deny" # ASYNC-15
 elided_lifetimes_in_paths = "deny" # LIFE-3
@@ -302,17 +302,17 @@ unused_qualifications = "deny" # FILE-4
 unused_results = "deny" # FLOW-10
 
 [workspace.lints.rustdoc]
-# The rustdoc lints that warn by default are in the floor of `warnings`.
-# Allow-by-default lints this style turns on.
+# The rustdoc lints that warn by default are among the default lints of `warnings`.
+# Allow-by-default lints PlainStyle turns on.
 missing_crate_level_docs = "deny" # DOC-1
 private_doc_tests = "deny" # DOC-9
 unescaped_backticks = "deny" # DOC-8
 
 [workspace.lints.clippy]
-# The floor: Clippy's default groups.
+# The default lints: Clippy's default groups.
 all = { level = "deny", priority = -1 } # CI-5
 
-# Members of the floor switched off, each for a stated reason.
+# Default lints switched off, each for a stated reason.
 manual_unwrap_or_default = "allow" # suggests `unwrap_or_default`, which hides the value
 unwrap_or_default = "allow"        # suggests `or_default`, which hides the value
 
@@ -548,7 +548,7 @@ wildcard_enum_match_arm = "deny" # MATCH-1
 # ---------------------------------------------------------------------------
 
 [profile.dev]
-# Line tables keep file and line in backtraces; full debug information and the
+# Line tables keep file and line in backtraces. Full debug information and the
 # incremental cache were most of the build directory, and saved no rebuild time.
 debug = "line-tables-only"
 incremental = false

@@ -26,11 +26,10 @@ use sc_network::config::{
     NonReservedPeerMode, Secret, SetConfig, SyncMode, TransportConfig,
 };
 use sc_network::multiaddr::Protocol;
-use sc_service::config::TelemetryEndpoints;
 use sc_service::config::{
     BasePath, DatabaseSource, ExecutorConfiguration, KeystoreConfig, Multiaddr,
     OffchainWorkerConfig, PrometheusConfig, RpcBatchRequestConfig, RpcConfiguration, RpcEndpoint,
-    RpcMethods, WasmExecutionMethod, WasmtimeInstantiationStrategy,
+    RpcMethods, TelemetryEndpoints, WasmExecutionMethod, WasmtimeInstantiationStrategy,
 };
 use sc_service::{
     BlocksPruning, ChainSpec, ChainType, Configuration, GenericChainSpec, NoExtension, Properties,
@@ -476,7 +475,7 @@ impl ChainSpec for RawSpec {
         self.0.add_boot_node(addr);
     }
 
-    // claim(erased-error): `ChainSpec::as_json` fixes the error type as `String`.
+    // plainstyle-allow(erased-error): `ChainSpec::as_json` fixes the error type as `String`.
     fn as_json(&self, _: bool) -> Result<String, String> {
         Err(String::from("Shukuzo writes no chain spec"))
     }
@@ -489,6 +488,7 @@ impl ChainSpec for RawSpec {
         Box::new(self.clone())
     }
 
+    // plainstyle-allow(accessor-prefix): the method name is fixed by the ChainSpec trait
     fn set_storage(&mut self, storage: Storage) {
         ChainSpec::set_storage(&mut self.0, storage);
     }
@@ -499,7 +499,7 @@ impl ChainSpec for RawSpec {
 }
 
 impl BuildStorage for RawSpec {
-    // claim(erased-error): `BuildStorage::assimilate_storage` fixes the error type as `String`.
+    // plainstyle-allow(erased-error): `BuildStorage::assimilate_storage` fixes the error type as `String`.
     fn assimilate_storage(&self, _: &mut Storage) -> Result<(), String> {
         Err(String::from("Shukuzo's store builds genesis storage from the raw chain spec"))
     }

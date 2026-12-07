@@ -135,7 +135,7 @@ impl<K, V> Node<K, V> {
         *root = left;
     }
 
-    // claim(recursion-budget): a balanced tree fitting in memory has fewer than two levels per bit of usize, and each call descends one level.
+    // plainstyle-allow(recursion-limit): a balanced tree fitting in memory has fewer than two levels per bit of usize, and each call descends one level.
     fn join(left: Link<K, V>, row: Arc<Row<K, V>>, right: Link<K, V>) -> Arc<Self> {
         let left_height = Self::height(&left);
         let right_height = Self::height(&right);
@@ -156,7 +156,7 @@ impl<K, V> Node<K, V> {
         }
     }
 
-    // claim(recursion-budget): a balanced tree fitting in memory has fewer than two levels per bit of usize, and each call descends one level.
+    // plainstyle-allow(recursion-limit): a balanced tree fitting in memory has fewer than two levels per bit of usize, and each call descends one level.
     fn owned(root: &Link<K, V>) -> usize {
         match root {
             Some(root) if Arc::strong_count(root) == 1 => {
@@ -166,7 +166,7 @@ impl<K, V> Node<K, V> {
         }
     }
 
-    // claim(recursion-budget): a balanced tree fitting in memory has fewer than two levels per bit of usize, and each call descends one level.
+    // plainstyle-allow(recursion-limit): a balanced tree fitting in memory has fewer than two levels per bit of usize, and each call descends one level.
     fn pop_first(link: &mut Link<K, V>) -> Option<Arc<Row<K, V>>> {
         let root = link.as_mut()?;
         let node = Arc::make_mut(root);
@@ -182,7 +182,7 @@ impl<K, V> Node<K, V> {
 }
 
 impl<K: Ord, V> Node<K, V> {
-    // claim(recursion-budget): a balanced tree fitting in memory has fewer than two levels per bit of usize, and each call descends one level.
+    // plainstyle-allow(recursion-limit): a balanced tree fitting in memory has fewer than two levels per bit of usize, and each call descends one level.
     fn insert(link: &mut Link<K, V>, row: Arc<Row<K, V>>) {
         let Some(root) = link else {
             *link = Some(Self::joined(row, None, None));
@@ -197,7 +197,7 @@ impl<K: Ord, V> Node<K, V> {
         Self::balance(root);
     }
 
-    // claim(recursion-budget): a balanced tree fitting in memory has fewer than two levels per bit of usize, and each call descends one level.
+    // plainstyle-allow(recursion-limit): a balanced tree fitting in memory has fewer than two levels per bit of usize, and each call descends one level.
     fn remove(link: &mut Link<K, V>, key: &K) -> Option<Arc<Row<K, V>>> {
         let root = link.as_mut()?;
         let node = Arc::make_mut(root);

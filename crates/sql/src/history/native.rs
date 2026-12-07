@@ -57,15 +57,20 @@ pub(crate) struct FileRows {
     workspace: shukuzo_core::memory::Charge,
     memory: MemoryReservation,
     cursor: cursor::Rows,
+    delivery: Delivery,
+    counted: [u64; READ_COUNTERS],
+    active: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// What a file's deliveries are checked against and counted in.
+struct Delivery {
     counters: Option<Counters>,
     decoded: Option<Count>,
     removed: Option<Arc<str>>,
-    counted: [u64; READ_COUNTERS],
     admitting: Vec<Arc<dyn PhysicalExpr>>,
     /// Whether the cursor's own count answers a count of the input's rows. Such a scan reports
     /// the rows its passes read; any other reports the rows delivered.
     countable: bool,
-    active: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl FileRows {
@@ -74,7 +79,7 @@ impl FileRows {
     }
 
     pub(crate) fn countable(&self) -> bool {
-        self.countable
+        self.delivery.countable
     }
 
     pub(crate) fn count_versions(&mut self, bound: NonZeroUsize) -> Result<Option<usize>> {
@@ -94,7 +99,7 @@ impl FileRows {
         let remaining = self.cursor.retained_output_bytes().map_err(external("history"))?;
         self.memory.try_resize(remaining)?;
         if let Some(count) = count
-            && let Some(counters) = &self.counters
+            && let Some(counters) = &self.delivery.counters
         {
             counters.rows.add(count);
         }
@@ -112,27 +117,14 @@ impl FileRows {
             let retained = self.cursor.retained_output_bytes().map_err(external("history"))?;
             self.memory.try_resize(retained)?;
             let mut result = Ok(None);
-            let (memory, counters, decoded) = (&self.memory, &self.counters, &self.decoded);
-            let (removed, admitting, countable) = (&self.removed, &self.admitting, self.countable);
+            let (memory, delivery) = (&self.memory, &self.delivery);
             let continued = self.cursor.visit(
                 &mut self.workspace,
                 &|bytes| reserve(memory, bytes),
                 Some(self.active.as_ref()),
                 bound,
                 &mut |rows, read| {
-                    result = held(rows, memory).and_then(|(mut versions, _slots)| {
-                        undeclared(&versions, removed.as_deref())?;
-                        if let Some(counters) = counters {
-                            counters.rows.add(if countable { read } else { versions.len() });
-                        }
-                        admit(&mut versions, admitting, &memory.new_empty())?;
-                        if let Some(decoded) = decoded {
-                            decoded.add(
-                                versions.chunk_by(|row, next| row.block == next.block).count(),
-                            );
-                        }
-                        if versions.is_empty() { Ok(None) } else { receive(&versions) }
-                    });
+                    result = delivery.deliver(rows, read, memory, &mut receive);
                     if result.is_err() { Err(StoreError::QueryClosed) } else { Ok(()) }
                 },
             );
@@ -146,7 +138,7 @@ impl FileRows {
     }
 
     fn count_reads(&mut self) -> Result<()> {
-        let Some(counters) = &self.counters else { return Ok(()) };
+        let Some(counters) = &self.delivery.counters else { return Ok(()) };
         let mut totals = [0; READ_COUNTERS];
         for cursor::FileReads { file: _, bytes, payloads, metadata, cached } in self.cursor.reads()
         {
@@ -162,6 +154,29 @@ impl FileRows {
             *previous = total;
         }
         add_reads(&counters.reads, &deltas)
+    }
+}
+
+impl Delivery {
+    /// Hands one delivery's versions, checked, counted and admitted, to `receive` unless none
+    /// is left. `read` is the rows the cursor's passes read for it.
+    fn deliver<'row, T>(
+        &self,
+        rows: &mut dyn Iterator<Item = core::result::Result<Version<'row>, StoreError>>,
+        read: usize,
+        memory: &MemoryReservation,
+        receive: &mut impl FnMut(&[Version<'row>]) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let (mut versions, _slots) = held(rows, memory)?;
+        undeclared(&versions, self.removed.as_deref())?;
+        if let Some(counters) = &self.counters {
+            counters.rows.add(if self.countable { read } else { versions.len() });
+        }
+        admit(&mut versions, &self.admitting, &memory.new_empty())?;
+        if let Some(decoded) = &self.decoded {
+            decoded.add(versions.chunk_by(|row, next| row.block == next.block).count());
+        }
+        if versions.is_empty() { Ok(None) } else { receive(&versions) }
     }
 }
 
@@ -380,12 +395,14 @@ fn file_rows(
         workspace: crate::table::charge(Arc::new(memory.new_empty()))?,
         memory,
         cursor,
-        counters,
-        decoded,
-        removed: typed.as_ref().and_then(|typed| typed.removed.clone()),
+        delivery: Delivery {
+            counters,
+            decoded,
+            removed: typed.as_ref().and_then(|typed| typed.removed.clone()),
+            admitting,
+            countable,
+        },
         counted: [0; READ_COUNTERS],
-        admitting,
-        countable,
         active,
     });
     Ok(Source::File(reader))

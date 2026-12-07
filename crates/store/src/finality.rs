@@ -693,7 +693,7 @@ impl AuthoritySet {
         }
     }
     /// The current authority set id.
-    // claim(accessor-prefix): `set_id` names the id of the authority set, not a setter, and is the public name callers and tests spell.
+    // plainstyle-allow(accessor-prefix): `set_id` names the id of the authority set, not a setter, and is the public name callers and tests spell.
     pub fn set_id(&self) -> u64 {
         self.set_id
     }

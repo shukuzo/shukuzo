@@ -2247,7 +2247,7 @@ async fn integer_arithmetic_reports_overflow_before_returning_values() {
         let session = session(&store, 64 << 20).await;
         let error = match session.execute(sql, ParamValues::List(Vec::new())).await {
             Err(error) => format!("{error}"),
-            Ok(mut reader) => format!("{}", reader.find_map(|batch| batch.err()).unwrap()),
+            Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
         };
         assert!(error.to_ascii_lowercase().contains("overflow"), "{sql}: {error}");
     }
@@ -2293,7 +2293,7 @@ async fn sql_rejects_ambiguous_struct_member_names() {
         let session = session(&store, 64 << 20).await;
         let error = match session.execute(sql, ParamValues::List(Vec::new())).await {
             Err(error) => format!("{error}"),
-            Ok(mut reader) => format!("{}", reader.find_map(|batch| batch.err()).unwrap()),
+            Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
         };
         assert!(error.contains("duplicate struct member \"name\""), "{sql}: {error}");
     }
@@ -2319,7 +2319,7 @@ async fn integer_sums_preserve_decimal_inputs_and_refuse_sliding_distinct() {
     let sql = "SELECT sum(DISTINCT x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1), (2), (3)) v(x)";
     let error = match statement.execute(sql, ParamValues::List(Vec::new())).await {
         Err(error) => format!("{error}"),
-        Ok(mut reader) => format!("{}", reader.find_map(|batch| batch.err()).unwrap()),
+        Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
     };
     assert!(error.contains("SUM(DISTINCT) over sliding window frames"), "{error}");
 }

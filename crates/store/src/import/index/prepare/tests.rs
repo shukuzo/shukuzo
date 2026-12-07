@@ -3,7 +3,9 @@ use shukuzo_core::merkle::{Entry, StorageBytes};
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
+use scale_info::TypeInfo as _;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use sp_core::crypto::AccountId32;
 
 #[test]
 fn index_preparation_refuses_foreign_history_and_non_index_entries_without_writes() {
@@ -85,8 +87,6 @@ fn prepared(
 ) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>, super::Index, Arc<Budget>) {
     use frame_decode::storage::encode_storage_key_prefix;
     use sc_client_api::backend::{Backend as _, NewBlockState, TrieCacheContext};
-    use scale_info::TypeInfo as _;
-    use sp_core::crypto::AccountId32;
     use sp_state_machine::Backend as _;
     use sp_storage::well_known_keys::CODE;
     use std::collections::BTreeSet;
@@ -509,10 +509,6 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
 /// reaching below the bootstrap refuse as unavailable at a block the store names.
 #[test]
 fn lookups_over_unvalidated_blocks_refuse_as_unavailable() {
-    use crate::import::Occurrence::{Events, Keys, Signers};
-    use scale_info::TypeInfo as _;
-    use sp_core::crypto::AccountId32;
-
     let code = crate::import::tests::kept::runtime(false);
     let (_directory, store, _) =
         crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
@@ -520,14 +516,14 @@ fn lookups_over_unvalidated_blocks_refuse_as_unavailable() {
     let head = store.finalized(None).unwrap().unwrap();
     let index = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
     let lookups = [
-        (Keys, 4093..=4095),
-        (Events, 4093..=4095),
-        (Signers, 4093..=4095),
-        (Keys, 4092..=4095),
-        (Keys, 4091..=4095),
-        (Events, 4091..=4095),
-        (Keys, 4090..=4095),
-        (Events, 4090..=4095),
+        (super::Occurrence::Keys, 4093..=4095),
+        (super::Occurrence::Events, 4093..=4095),
+        (super::Occurrence::Signers, 4093..=4095),
+        (super::Occurrence::Keys, 4092..=4095),
+        (super::Occurrence::Keys, 4091..=4095),
+        (super::Occurrence::Events, 4091..=4095),
+        (super::Occurrence::Keys, 4090..=4095),
+        (super::Occurrence::Events, 4090..=4095),
     ];
     assert_eq!(
         crate::import::index::tests::lookup_outcomes(&store, &head, &index, &lookups),

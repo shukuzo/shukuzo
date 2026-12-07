@@ -242,7 +242,7 @@ struct Output {
     _collecting: Option<OwnedSemaphorePermit>,
 }
 
-// claim(banned-trait-impl): `Bytes::from_owner` accepts only an `AsRef<[u8]>` owner.
+// plainstyle-allow(banned-trait-impl): `Bytes::from_owner` accepts only an `AsRef<[u8]>` owner.
 impl AsRef<[u8]> for Output {
     fn as_ref(&self) -> &[u8] {
         &self.bytes

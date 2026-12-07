@@ -24,7 +24,7 @@ const TIME_LEN: usize = size_of::<u128>();
     unexpected_cfgs,
     reason = "the macro emits `cfg(substrate_runtime)` into the crate it expands in, which the SDK sets only when it builds the wasm runtime"
 )]
-// claim(attribute-macro): the macro emits the `HostFunctions` impl, the ABI glue and the versioned `ext_benchmarking_*` symbols the wasm runtime links by name; written out by hand they would drift from the SDK's.
+// plainstyle-allow(attribute-macro): the macro emits the `HostFunctions` impl, the ABI glue and the versioned `ext_benchmarking_*` symbols the wasm runtime links by name; written out by hand they would drift from the SDK's.
 #[sp_runtime_interface::runtime_interface]
 pub(crate) trait Benchmarking {
     /// The nanoseconds since the UNIX epoch, as u128 little-endian bytes.
@@ -45,25 +45,25 @@ pub(crate) trait Benchmarking {
         sp_externalities::Externalities::commit(&mut **self)
     }
 
-    // claim(recursion-budget): the body calls the Externalities method of the same name, not this function.
+    // plainstyle-allow(recursion-limit): the body calls the Externalities method of the same name, not this function.
     fn read_write_count(
         &self,
-        // claim(wide-tuple): the runtime interface fixes this return type, which the wasm runtime decodes.
+        // plainstyle-allow(wide-tuple): the runtime interface fixes this return type, which the wasm runtime decodes.
     ) -> AllocateAndReturnByCodec<(u32, u32, u32, u32)> {
         self.read_write_count()
     }
 
-    // claim(recursion-budget): the body calls the Externalities method of the same name, not this function.
+    // plainstyle-allow(recursion-limit): the body calls the Externalities method of the same name, not this function.
     fn reset_read_write_count(&mut self) {
         self.reset_read_write_count()
     }
 
-    // claim(accessor-prefix): the name is the SDK's, which fixes the `ext_benchmarking_get_whitelist_version_1` symbol the wasm runtime links.
+    // plainstyle-allow(accessor-prefix): the name is the SDK's, which fixes the `ext_benchmarking_get_whitelist_version_1` symbol the wasm runtime links.
     fn get_whitelist(&self) -> AllocateAndReturnByCodec<Vec<TrackedStorageKey>> {
         sp_externalities::Externalities::get_whitelist(&**self)
     }
 
-    // claim(accessor-prefix): the name is the SDK's, which fixes the `ext_benchmarking_set_whitelist_version_1` symbol the wasm runtime links.
+    // plainstyle-allow(accessor-prefix): the name is the SDK's, which fixes the `ext_benchmarking_set_whitelist_version_1` symbol the wasm runtime links.
     fn set_whitelist(&mut self, new: PassFatPointerAndDecode<Vec<TrackedStorageKey>>) {
         sp_externalities::Externalities::set_whitelist(&mut **self, new)
     }
@@ -90,15 +90,15 @@ pub(crate) trait Benchmarking {
         self.set_whitelist(whitelist);
     }
 
-    // claim(accessor-prefix): the name is the SDK's, which fixes the `ext_benchmarking_get_read_and_written_keys_version_1` symbol the wasm runtime links.
+    // plainstyle-allow(accessor-prefix): the name is the SDK's, which fixes the `ext_benchmarking_get_read_and_written_keys_version_1` symbol the wasm runtime links.
     fn get_read_and_written_keys(
         &self,
-        // claim(wide-tuple): the runtime interface fixes this return type, which the wasm runtime decodes.
+        // plainstyle-allow(wide-tuple): the runtime interface fixes this return type, which the wasm runtime decodes.
     ) -> AllocateAndReturnByCodec<Vec<(Vec<u8>, u32, u32, bool)>> {
         sp_externalities::Externalities::get_read_and_written_keys(&**self)
     }
 
-    // claim(recursion-budget): the body calls the Externalities method of the same name, not this function.
+    // plainstyle-allow(recursion-limit): the body calls the Externalities method of the same name, not this function.
     fn proof_size(&self) -> AllocateAndReturnByCodec<Option<u32>> {
         self.proof_size()
     }

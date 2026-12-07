@@ -498,7 +498,7 @@ impl ExecutionPlan for Scan {
         Vec::new()
     }
     fn with_new_children(
-        // claim(receiver-type): DataFusion's `ExecutionPlan` declares this method with an `Arc<Self>` receiver.
+        // plainstyle-allow(receiver-type): DataFusion's `ExecutionPlan` declares this method with an `Arc<Self>` receiver.
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {

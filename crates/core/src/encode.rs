@@ -289,7 +289,7 @@ impl Rows<'_> {
     /// # Errors
     ///
     /// [`EncodeError`] when the row is missing or its value does not fit the schema.
-    // claim(recursion-budget): the call is to the free function `row`, which encodes one bound value; this method does not call itself.
+    // plainstyle-allow(recursion-limit): the call is to the free function `row`, which encodes one bound value; this method does not call itself.
     pub fn row(&self, index: usize) -> Result<Vec<u8>, EncodeError> {
         let Self { root: _, root_ty, nulls, prefix } = *self;
         match &self.root {

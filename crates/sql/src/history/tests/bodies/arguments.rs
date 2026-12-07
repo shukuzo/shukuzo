@@ -214,7 +214,7 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
         };
         let (plan, _) = session.prepare(written, vec![key].into(), false).await.unwrap();
         let data = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
-        assert_eq!(data.iter().map(|batch| batch.num_rows()).sum::<usize>(), expected);
+        assert_eq!(data.iter().map(arrow::array::RecordBatch::num_rows).sum::<usize>(), expected);
         for batch in data.iter().filter(|batch| batch.num_rows() != 0) {
             let value = batch.column(0).as_primitive::<arrow::datatypes::UInt32Type>();
             assert_eq!(value.null_count(), 0);

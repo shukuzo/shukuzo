@@ -3798,7 +3798,7 @@ fn babe_epoch_wait_reads_only_the_version_before_state_import() {
             panic!("the epoch wait only reads auxiliary data");
         }
 
-        // claim(accessor-prefix): `get_aux` is the method name `AuxStore` declares.
+        // plainstyle-allow(accessor-prefix): `get_aux` is the method name `AuxStore` declares.
         fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
             self.0.lock().push(key.to_vec());
             Ok(None)
@@ -4853,7 +4853,7 @@ fn proven_chain(
     let mut blocks = Vec::new();
     for number in first..=last {
         parent = aura(&parent, slot + u64::from(number), Vec::new());
-        let proof = proven.contains(&number).then(|| justify(&parent, &SEED, 0));
+        let proof = if proven.contains(&number) { Some(justify(&parent, &SEED, 0)) } else { None };
         blocks.push((parent.clone(), proof));
     }
     blocks

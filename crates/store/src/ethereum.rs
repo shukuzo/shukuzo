@@ -7,7 +7,7 @@ use redb::{
     ReadableTable as _, ReadableTableMetadata as _, Table, TableDefinition, WriteTransaction,
 };
 use shukuzo_core::block::Header;
-use shukuzo_core::block::ethereum::{Log, log};
+use shukuzo_core::block::ethereum::{CURRENT_BLOCK, Log, identities, log};
 use sp_core::H256;
 use sp_runtime::DigestItem;
 
@@ -23,7 +23,6 @@ pub(crate) enum Genesis {
 impl Genesis {
     /// pallet-ethereum's `CurrentBlock` in the genesis state, as the runtime's current block reads it.
     pub(crate) fn read(storage: &sp_storage::Storage) -> Self {
-        use shukuzo_core::block::ethereum::{CURRENT_BLOCK, identities};
         let Some(bytes) = storage.top.get(CURRENT_BLOCK.as_slice()) else { return Self::Empty };
         match identities(bytes) {
             Ok(identities) => Self::Block(std::sync::Arc::new(identities)),

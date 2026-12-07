@@ -944,7 +944,7 @@ fn a_second_node_on_a_listening_p2p_port_is_refused() {
 }
 
 /// A node restarted within a second of stopping binds its P2P port again, while the connection it
-/// accepted there lingers in TIME_WAIT: the node binds the port with `SO_REUSEADDR`, as litep2p
+/// accepted there lingers in `TIME_WAIT`: the node binds the port with `SO_REUSEADDR`, as litep2p
 /// does.
 #[test]
 fn a_restart_within_a_second_binds_its_p2p_port() {

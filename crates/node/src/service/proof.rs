@@ -55,7 +55,7 @@ fn checkpoint(
     cached: &[OnceLock<SetId>],
     finalized: u32,
     begin: u32,
-    // claim(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
+    // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
 ) -> Result<Option<Checkpoint>, Box<dyn core::error::Error + Send + Sync>> {
     // reason: `cached` holds one cell for each hard fork of the chain input, as `WarpProvider::new` builds it.
     for (fork, memo) in forks.iter().zip(cached).rev() {
@@ -155,7 +155,7 @@ impl WarpProvider {
         headers: &dyn HeaderBackend<Block>,
         start: &H256,
         bound: usize,
-        // claim(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
+        // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
     ) -> Result<EncodedProof, Box<dyn core::error::Error + Send + Sync>> {
         let store = &*self.store;
         let head = fold.head().ok_or(warp_proof::Error::MissingData)?;
@@ -242,7 +242,7 @@ fn begin(
     store: &Store,
     start: &H256,
     finalized: u32,
-    // claim(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
+    // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
 ) -> Result<u32, Box<dyn core::error::Error + Send + Sync>> {
     // reason: the chain input declares the checkpoint's parent, which a store warp-synced to
     // the checkpoint or above holds only once backfill reaches it.
@@ -273,7 +273,7 @@ fn opening<'changes>(
     changes: impl DoubleEndedIterator<Item = &'changes (SetId, u32)>,
     checkpoint: Option<&Checkpoint>,
     fragments: &mut Fragments,
-    // claim(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
+    // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
 ) -> Result<(SetId, u32), Box<dyn core::error::Error + Send + Sync>> {
     let &Proving { store, headers, fold, begin, finalized } = proving;
     if let Some(&Checkpoint { hash, number, set_id }) =
@@ -305,7 +305,7 @@ fn linked<'changes>(
     after: u32,
     mut expected: SetId,
     fragments: &mut Fragments,
-    // claim(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
+    // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
 ) -> Result<(SetId, bool), Box<dyn core::error::Error + Send + Sync>> {
     let &Proving { store, headers, fold: _, begin: _, finalized: _ } = proving;
     for (set_id, number) in changes {
@@ -338,7 +338,7 @@ fn add_best<'changes>(
     proving: &Proving<'_>,
     links: Links<impl Iterator<Item = &'changes (SetId, u32)>>,
     fragments: &mut Fragments,
-    // claim(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
+    // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
 ) -> Result<(), Box<dyn core::error::Error + Send + Sync>> {
     let &Proving { store, headers, fold, begin, finalized } = proving;
     let Links { changes, contiguous } = links;
@@ -385,7 +385,7 @@ fn add_best<'changes>(
 fn kept_justification(
     store: &Store,
     hash: &H256,
-    // claim(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
+    // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
 ) -> Result<Option<Vec<u8>>, Box<dyn core::error::Error + Send + Sync>> {
     use sp_blockchain::Backend as _;
     Ok(store
@@ -421,7 +421,7 @@ fn encode(
     fragments: Vec<(shukuzo_core::block::Header, Vec<u8>)>,
     bytes: usize,
     ending: Ending,
-    // claim(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
+    // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
 ) -> Result<EncodedProof, Box<dyn core::error::Error + Send + Sync>> {
     if fragments.is_empty() {
         return Err(BoxError::from(warp_proof::Error::MissingData));
@@ -443,7 +443,7 @@ impl WarpSyncProvider<Block> for WarpProvider {
     fn generate(
         &self,
         start: H256,
-        // claim(erased-error): the SDK's `WarpSyncProvider::generate` returns a boxed error.
+        // plainstyle-allow(erased-error): the SDK's `WarpSyncProvider::generate` returns a boxed error.
     ) -> Result<EncodedProof, Box<dyn core::error::Error + Send + Sync>> {
         let fold = self.store.authority_set();
         self.encoded_proof(&fold, &*self.store, &start, WARP_PROOF_BYTES)
@@ -454,7 +454,7 @@ impl WarpSyncProvider<Block> for WarpProvider {
         proof: &EncodedProof,
         set_id: SetId,
         authorities: AuthorityList,
-        // claim(erased-error): the SDK's `WarpSyncProvider::verify` returns a boxed error.
+        // plainstyle-allow(erased-error): the SDK's `WarpSyncProvider::verify` returns a boxed error.
     ) -> Result<VerificationResult<Block>, Box<dyn core::error::Error + Send + Sync>> {
         // reason: the SDK warp request-response configuration uses MAX_RESPONSE_SIZE
         // (`network/sync/src/warp_request_handler.rs:56`); its decoder cannot take an Input budget.

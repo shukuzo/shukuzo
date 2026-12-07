@@ -330,8 +330,11 @@ impl Table {
     pub(crate) fn failure(&self, site: Site<'_>) -> Option<crate::StoreError> {
         let armed = self.waiting(site);
         self.reach(site);
-        armed
-            .then(|| crate::StoreError::Read(std::io::Error::from(std::io::ErrorKind::Interrupted)))
+        if armed {
+            Some(crate::StoreError::Read(std::io::Error::from(std::io::ErrorKind::Interrupted)))
+        } else {
+            None
+        }
     }
 
     /// Whether a hook added by [`Table::once`] still waits at `site`.

@@ -272,7 +272,7 @@ async fn execution_refusals_keep_closed_ranges() {
 async fn failed_execution(spill_failure: bool) {
     let directory = shukuzo_test_utils::directory::scratch();
     let end = if spill_failure { 1 } else { 32 };
-    let refused = (!spill_failure).then_some(end);
+    let refused = if !spill_failure { Some(end) } else { None };
     let (store, backend, config, headers) = configured_execution(directory.path(), end, refused);
     let executions = directory.path().join("executions");
     let schedule = Scheduler::new(

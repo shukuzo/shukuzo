@@ -1492,7 +1492,7 @@ fn flight_parameters_of_the_other_byte_order_are_refused() {
         field.add_name(name);
         field.add_nullable(false);
         field.add_type_type(arrow::ipc::Type::Int);
-        // claim(trailing-underscore): `add_type_` is the generated flatbuffers setter of arrow's IPC schema.
+        // plainstyle-allow(trailing-underscore): `add_type_` is the generated flatbuffers setter of arrow's IPC schema.
         field.add_type_(int.as_union_value());
         field.add_children(children);
         field.finish()

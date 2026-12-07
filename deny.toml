@@ -1,9 +1,9 @@
 # The dependency graph, checked by `cargo deny check`.
 #
-# The checks are the standard's, and `plainstyle update` replaces them. The
-# lists marked "admitted by the workspace" are the workspace's own: each entry
+# The checks belong to PlainStyle, and `plainstyle update` replaces them. The
+# lists marked "allowed by the workspace" are the workspace's own: each entry
 # is a decision someone made after reading the crate, the advisory or the
-# license, and `plainstyle update` keeps them. The standard ships them empty.
+# license, and `plainstyle update` keeps them. PlainStyle ships them empty.
 
 [graph]
 # Optional dependencies are part of the graph too.
@@ -12,11 +12,11 @@ all-features = true
 [advisories]
 # A vulnerability, an unsound release or a yanked version anywhere in the graph
 # is an error: it is compiled into the program. An unmaintained crate is an
-# error where the workspace depends on it directly; deeper in the graph it is
+# error where the workspace depends on it directly. Deeper in the graph it is
 # the choice of the dependency that pulls it in (DEP-1).
 yanked = "deny"
 unmaintained = "workspace"
-# Admitted by the workspace: { id = "RUSTSEC-...", reason = "..." }.
+# Allowed by the workspace: { id = "RUSTSEC-...", reason = "..." }.
 ignore = [
     { id = "RUSTSEC-2023-0091", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); the shipped binary builds no sc-executor engine: only tests and benchmarks run it, over the repository's own modules; SIMD miscompilations unreachable: sc-executor sets wasm_simd(false)" },
     { id = "RUSTSEC-2026-0087", reason = "wasmtime 8.0.1 inside the exact SDK graph Subtensor d1718c99c locks (RaoFoundation/polkadot-sdk cacb431); the shipped binary builds no sc-executor engine: only tests and benchmarks run it, over the repository's own modules; SIMD miscompilations unreachable: sc-executor sets wasm_simd(false)" },
@@ -70,7 +70,7 @@ ignore = [
 ]
 
 [licenses]
-# Admitted by the workspace: the licenses its own license accepts. The standard
+# Allowed by the workspace: the licenses its own license accepts. PlainStyle
 # lists the permissive licenses that every license accepts.
 allow = [
     "MIT",
@@ -88,7 +88,7 @@ allow = [
     "CC0-1.0",
     "BSL-1.0",
 ]
-# Admitted by the workspace: { crate = "...", allow = ["..."] }, one license for one crate.
+# Allowed by the workspace: { crate = "...", allow = ["..."] }, one license for one crate.
 exceptions = [
     # File-level copyleft: both crates are used as published, with no file of theirs changed.
     { allow = ["MPL-2.0"], crate = "option-ext" },
@@ -103,31 +103,31 @@ ignore = true
 
 [bans]
 multiple-versions = "deny"
-# Admitted by the workspace: { crate = "...", reason = "..." } for a version
-# that a dependency pins; skip-tree for a dependency that pins many.
+# Allowed by the workspace: { crate = "...", reason = "..." } for a version
+# that a dependency pins, and skip-tree for a dependency that pins many.
 skip = []
 skip-tree = [
     { reason = "the SDK revision Subtensor locks fixes every version below its service crate, the older releases it holds beside Arrow's and DataFusion's included", crate = "sc-service" },
 ]
 wildcards = "deny"
-# A path dependency inside this workspace carries no version.
+# A path dependency inside this workspace has no version.
 allow-wildcard-paths = true
 # Refused as a dependency of a package of the workspace (DEP-12). The gate lets
 # a refused crate through where only a crate outside the workspace depends on
-# it: that crate was admitted as a whole (DEP-1).
+# it: that crate was allowed as a whole (DEP-1).
 deny = [
     { crate = "anyhow", reason = "an error is an enum of the failures that can happen, not an erased box" },
     { crate = "eyre", reason = "an error is an enum of the failures that can happen, not an erased box" },
     { crate = "thiserror", reason = "write the Display and Error impls" },
     { crate = "snafu", reason = "write the Display and Error impls" },
-    { crate = "derive_more", reason = "the derive list is closed: write the impl" },
+    { crate = "derive_more", reason = "the derive list is fixed: write the impl" },
     { crate = "async-trait", reason = "write `async fn` in the trait" },
     { crate = "derive_builder", reason = "a value is built with a struct literal that names every field" },
     { crate = "typed-builder", reason = "a value is built with a struct literal that names every field" },
     { crate = "bon", reason = "a value is built with a struct literal that names every field" },
     { crate = "derive-new", reason = "write the constructor" },
-    { crate = "educe", reason = "the derive list is closed: write the impl" },
-    { crate = "derivative", reason = "the derive list is closed: write the impl" },
+    { crate = "educe", reason = "the derive list is fixed: write the impl" },
+    { crate = "derivative", reason = "the derive list is fixed: write the impl" },
     { crate = "smart-default", reason = "a default value is a named constant" },
     { crate = "strum", reason = "write the match: the names and the conversions of an enum are written out" },
     { crate = "strum_macros", reason = "write the match: the names and the conversions of an enum are written out" },
@@ -135,8 +135,8 @@ deny = [
     { crate = "getset", reason = "a field is read by its name, or through a method that is written" },
     { crate = "enum_dispatch", reason = "write the match that forwards each call" },
     { crate = "delegate", reason = "write the method that forwards the call" },
-    { crate = "lazy_static", reason = "a lazily initialized global is ambient state: build the value in main" },
-    { crate = "once_cell", reason = "a lazily initialized global is ambient state: build the value in main" },
+    { crate = "lazy_static", reason = "a lazily initialized value is global state: build the value in main" },
+    { crate = "once_cell", reason = "a lazily initialized value is global state: build the value in main" },
     { crate = "ctor", reason = "no code runs before main" },
     { crate = "inventory", reason = "a registry filled at link time is a hidden global: write the table" },
     { crate = "linkme", reason = "a registry filled at link time is a hidden global: write the table" },
@@ -162,12 +162,12 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Admitted by the workspace: repositories, or the organizations that own them.
+# Allowed by the workspace: repositories, or the organizations that own them.
 allow-git = ["https://github.com/RaoFoundation/polkadot-sdk.git"]
 allow-org = { github = [] }
 
 [bans.build]
-# Admitted by the workspace: the third-party crates whose build script was read (DEP-14).
+# Allowed by the workspace: the third-party crates whose build script was read (DEP-14).
 allow-build-scripts = [
     # Compile native code the crate ships, link a library of the system, or link an archive the crate ships.
     # jemalloc runs its configure and make, and zstd can use cmake.

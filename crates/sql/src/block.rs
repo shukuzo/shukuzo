@@ -315,7 +315,7 @@ impl ExecutionPlan for Scan {
         Vec::new()
     }
     fn with_new_children(
-        // claim(receiver-type): the DataFusion ExecutionPlan trait declares this method with an Arc<Self> receiver.
+        // plainstyle-allow(receiver-type): the DataFusion ExecutionPlan trait declares this method with an Arc<Self> receiver.
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -708,7 +708,7 @@ impl Reader {
 struct Queue<H> {
     headers: H,
     pending: Option<Input>,
-    // claim(bulk-size): admission uses the compiler's actual layout of the store row and DataFusion reservations.
+    // plainstyle-allow(bulk-size): admission uses the compiler's actual layout of the store row and DataFusion reservations.
     waiting: VecDeque<Input>,
     bodies: BTreeMap<u32, Vec<Vec<u8>>>,
     body_memory: Charge,

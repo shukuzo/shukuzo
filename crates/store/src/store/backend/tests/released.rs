@@ -3,16 +3,20 @@
 
 use core::ops::{Bound, ControlFlow};
 use core::time::Duration;
-use shukuzo_core::merkle::StorageBytes;
+use shukuzo_core::merkle::{Entry, StorageBytes};
 use std::sync::{Arc, Weak};
 
+use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
+use shukuzo_core::memory::Charge;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, StorageCollection};
 use sp_storage::StateVersion;
 
 use crate::Store;
+use crate::availability::Provenance;
+use crate::import::{Occurrence, Requested};
 use crate::state::{BlockTrie, FlatStorage, OverlayEvent};
 use crate::store::backend::tests::Signed;
 
@@ -126,6 +130,14 @@ fn payloads(store: &Store, headers: &[Header]) -> Vec<Weak<crate::changes::Chang
     observed
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "the tests observe whether a payload is freed without owning it"
+)]
+fn live(observed: &[Weak<crate::changes::Changes>]) -> Vec<bool> {
+    observed.iter().map(|payload| payload.strong_count() != 0).collect()
+}
+
 fn finalize(store: &Store, chain: &Signed, headers: &[Header]) {
     let last = headers.last().unwrap();
     super::finalize(store, &headers.iter().collect::<Vec<_>>(), chain.justify(last), Vec::new())
@@ -142,8 +154,6 @@ fn drain_through(store: &Store, block: u32) {
 /// A point and cursor serve the captured endpoints through drain and refuse the next block.
 #[test]
 fn narrow_history_respects_both_point_endpoints_across_drain() {
-    use shukuzo_core::merkle::Entry;
-
     let chain = Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
@@ -169,10 +179,7 @@ fn narrow_history_respects_both_point_endpoints_across_drain() {
     let history = store
         .history(
             &head,
-            &[crate::import::Requested {
-                entries: Some(entries.clone()),
-                blocks: first.number..=last.number,
-            }],
+            &[Requested { entries: Some(entries.clone()), blocks: first.number..=last.number }],
             None,
         )
         .unwrap();
@@ -188,51 +195,54 @@ fn narrow_history_respects_both_point_endpoints_across_drain() {
 
 fn check_history_points(
     history: &crate::import::History,
-    entry: &shukuzo_core::merkle::Entry,
+    entry: &Entry,
     key: &[u8],
     endpoints: [(u32, u8); 2],
     outside: u32,
 ) {
-    use crate::availability::Provenance;
-    use shukuzo_core::memory::Charge;
-
-    let point = |block| {
-        history.point_row(entry, block, key, Provenance::Reported, &mut Charge::default()).0
-    };
-    let scan = |block| -> Result<Vec<crate::file::Row>, crate::StoreError> {
-        let rows = history.point_rows(
-            entry.clone(),
-            block,
-            Vec::from(key),
-            16,
-            1 << 20,
-            Provenance::Reported,
-            Charge::default(),
-        )?;
-        let mut collected = Vec::new();
-        for (batch, _) in rows {
-            collected.extend(batch?);
-        }
-        Ok(collected)
-    };
     for (block, tag) in endpoints {
-        let row = point(block).unwrap().unwrap();
+        let (row, _) =
+            history.point_row(entry, block, key, Provenance::Reported, &mut Charge::default());
+        let row = row.unwrap().unwrap();
         assert_eq!(row.key(), key);
         assert_eq!(row.write_block(), Some(block));
         assert_eq!(
             crate::file::storage(row.payload()).unwrap(),
             Some(StorageBytes::hashed([tag; 40].as_slice()))
         );
-        assert_eq!(scan(block).unwrap(), [row]);
+        assert_eq!(scan(history, entry, key, block).unwrap(), [row]);
     }
     assert!(matches!(
-        point(outside),
+        history.point_row(entry, outside, key, Provenance::Reported, &mut Charge::default()).0,
         Err(crate::StoreError::MissingHistory { block }) if block == outside
     ));
     assert!(matches!(
-        scan(outside),
+        scan(history, entry, key, outside),
         Err(crate::StoreError::MissingHistory { block }) if block == outside
     ));
+}
+
+/// Every row a point cursor over `key` at `block` hands out, in order.
+fn scan(
+    history: &crate::import::History,
+    entry: &Entry,
+    key: &[u8],
+    block: u32,
+) -> Result<Vec<crate::file::Row>, crate::StoreError> {
+    let rows = history.point_rows(
+        entry.clone(),
+        block,
+        Vec::from(key),
+        16,
+        1 << 20,
+        Provenance::Reported,
+        Charge::default(),
+    )?;
+    let mut collected = Vec::new();
+    for (batch, _) in rows {
+        collected.extend(batch?);
+    }
+    Ok(collected)
 }
 
 /// A writer paused at a point of its retirement, and the readers' classifications since.
@@ -770,11 +780,8 @@ fn refuse(store: &Store, block: &Header) {
 /// falls on a deletion. A narrow capture keeps those inputs across drain.
 #[test]
 fn pruned_typed_history_holds_only_its_lookup_sources() {
-    use crate::import::Requested;
     use crate::import::index::tests::{entry, metadata, path};
-    use parity_scale_codec::Encode as _;
     use scale_info::TypeInfo as _;
-    use shukuzo_core::merkle::Entry;
     use sp_core::crypto::AccountId32;
 
     let declared = metadata(false);
@@ -807,7 +814,6 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
     finalize(&store, &chain, &[last.clone(), younger, top.clone()]);
     let fork = child(&store, &top, vec![(key(4), Some(vec![4; 40]))], NewBlockState::Normal);
     observed.extend(payloads(&store, core::slice::from_ref(&fork)));
-    let live = || observed.iter().map(|payload| payload.strong_count() != 0).collect::<Vec<_>>();
     assert_eq!(store.prune().unwrap(), Some(first.number));
     let head = store.finalized(None).unwrap().unwrap();
     check_pruned_lookup_parent(&store, &first, &parent, &member);
@@ -825,20 +831,17 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
         )
         .unwrap();
     let posting = (&alice[..], &source, &alice[..]).encode();
-    let verify = || {
-        check_typed_lookup(&history, &store, &index, &declared, &posting, &blocks, &budget);
-    };
-    verify();
+    check_typed_lookup(&history, &store, &index, &declared, &posting, &blocks, &budget);
     check_pruned_tail_lookups(&store, &head, &index);
     let retained = budget.limit() - budget.remaining();
     assert!(retained > 0);
     Backend::remove_leaf_block(&*store, fork.hash()).unwrap();
     drain_through(&store, top.number);
-    verify();
-    let after_drain = live();
+    check_typed_lookup(&history, &store, &index, &declared, &posting, &blocks, &budget);
+    let after_drain = live(&observed);
     let writer = store.overlay.read().statuses();
     drop(history);
-    let after_drop = live();
+    let after_drop = live(&observed);
     assert_eq!(budget.remaining(), budget.limit());
     assert_eq!(writer, (0, 0, 0));
     assert_eq!(after_drop, [false; 4]);
@@ -847,21 +850,15 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
 
 /// Lookups of the store pruned to block 31, whose tail runs through block 34, refuse below the
 /// floor, and wherever they refuse, as unavailable at a block the store names.
-fn check_pruned_tail_lookups(
-    store: &Arc<Store>,
-    head: &crate::finality::Finalized,
-    index: &shukuzo_core::merkle::Entry,
-) {
-    use crate::import::Occurrence::{Events, Keys, Signers};
-
+fn check_pruned_tail_lookups(store: &Arc<Store>, head: &crate::finality::Finalized, index: &Entry) {
     assert_eq!(store.core().published.load().published.first_kept, 31);
     let lookups = [
-        (Keys, 31..=34),
-        (Events, 31..=34),
-        (Signers, 31..=34),
-        (Keys, 32..=34),
-        (Keys, 30..=34),
-        (Events, 30..=34),
+        (Occurrence::Keys, 31..=34),
+        (Occurrence::Events, 31..=34),
+        (Occurrence::Signers, 31..=34),
+        (Occurrence::Keys, 32..=34),
+        (Occurrence::Keys, 30..=34),
+        (Occurrence::Events, 30..=34),
     ];
     assert_eq!(
         crate::import::index::tests::lookup_outcomes(store, head, index, &lookups),
@@ -878,7 +875,6 @@ fn check_pruned_tail_lookups(
 
 /// A signed scratch chain with a runtime declaring the typed key index.
 fn typed_lookup_chain(declared: &crate::runtime::Metadata) -> Signed {
-    use parity_scale_codec::Encode as _;
     use sp_storage::well_known_keys::CODE;
 
     let code = shukuzo_test_support::runtime::metadata_code(
@@ -891,8 +887,6 @@ fn typed_lookup_chain(declared: &crate::runtime::Metadata) -> Signed {
 
 /// The public floor discards the ordinary State and keeps the authenticated replay parent.
 fn check_pruned_lookup_parent(store: &Store, first: &Header, parent: &Header, key: &[u8]) {
-    use parity_scale_codec::Encode as _;
-
     {
         let current = store.core().published.load_full();
         assert_eq!(current.published.first_kept, first.number);
@@ -909,14 +903,12 @@ fn check_pruned_lookup_parent(store: &Store, first: &Header, parent: &Header, ke
 fn check_typed_lookup(
     history: &crate::import::History,
     store: &Store,
-    index: &shukuzo_core::merkle::Entry,
+    index: &Entry,
     declared: &crate::runtime::Metadata,
     posting: &[u8],
     blocks: &core::ops::RangeInclusive<u32>,
     budget: &Arc<shukuzo_core::memory::Budget>,
 ) {
-    use crate::import::Occurrence;
-
     let (first, last) = (*blocks.start(), *blocks.end());
     // SQL key lookups resolve names starting at the predecessor of their first row.
     let typed = first - 1..=last;
@@ -953,10 +945,6 @@ fn check_typed_lookup(
 /// Only a narrow History's selected payloads survive through its last point cursor.
 #[test]
 fn narrow_history_releases_unselected_payloads_and_writer_capacity() {
-    use crate::availability::Provenance;
-    use shukuzo_core::memory::Charge;
-    use shukuzo_core::merkle::Entry;
-
     let chain = Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
@@ -967,11 +955,10 @@ fn narrow_history_releases_unselected_payloads_and_writer_capacity() {
     finalize(&store, &chain, &headers);
     let fork = child(&store, top, vec![(key(4), Some(vec![8; 40]))], NewBlockState::Normal);
     observed.extend(payloads(&store, core::slice::from_ref(&fork)));
-    let live = || observed.iter().map(|payload| payload.strong_count() != 0).collect::<Vec<_>>();
     let wanted = key(0);
     let entry = Entry::Main(Entry::of(&wanted).into_owned());
     let head = store.finalized(None).unwrap().unwrap();
-    let requested = crate::import::Requested {
+    let requested = Requested {
         entries: Some(std::collections::BTreeSet::from([entry.clone()])),
         blocks: selected..=selected,
     };
@@ -987,15 +974,15 @@ fn narrow_history_releases_unselected_payloads_and_writer_capacity() {
 
     Backend::remove_leaf_block(&*store, fork.hash()).unwrap();
     drain_through(&store, top.number);
-    let after_drain = live();
+    let after_drain = live(&observed);
     let writer = store.overlay.read().statuses();
     drop(history);
-    let after_history = live();
+    let after_history = live(&observed);
     let (batch, _) = cursor.next().unwrap();
     assert_eq!(batch.unwrap(), [row]);
     assert!(cursor.next().is_none());
     drop(cursor);
-    let after_cursor = live();
+    let after_cursor = live(&observed);
 
     assert_eq!(writer, (0, 0, 0));
     assert_eq!(after_drain, [true, true, false, false, false]);

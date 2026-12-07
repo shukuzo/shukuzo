@@ -131,7 +131,7 @@ fn unavailable(message: impl Into<String>) -> ErrorObjectOwned {
 }
 
 /// The Ethereum runtime API's identifier, `blake2_64(b"EthereumRuntimeRPCApi")`.
-const API: [u8; 8] = [0x58, 0x22, 0x11, 0xf6, 0x5b, 0xb1, 0x4b, 0x89];
+const API: [u8; 8] = [0x58, 0x22, 0x11, 0xF6, 0x5B, 0xB1, 0x4B, 0x89];
 
 /// Number of hashes in the work package that `eth_getWork` answers.
 const WORK_PACKAGE_LEN: usize = 3;

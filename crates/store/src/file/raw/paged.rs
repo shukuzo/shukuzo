@@ -720,12 +720,12 @@ impl Held {
 }
 
 /// A selected value's decoded bytes, either lent by a page or assembled once.
-pub(crate) struct WalkedValue {
+pub(crate) struct WalkedBytes {
     bytes: Held,
     hashed: bool,
 }
 
-impl WalkedValue {
+impl WalkedBytes {
     /// The same positioned value on every read.
     pub(crate) fn value(&self) -> shukuzo_core::merkle::StorageBytes<&[u8]> {
         shukuzo_core::merkle::StorageBytes { hashed: self.hashed, bytes: self.bytes.bytes() }
@@ -2903,7 +2903,7 @@ impl<'file> Pages<'file> {
         &mut self,
         walked: &Walked,
         spare: &mut Vec<u8>,
-    ) -> Result<Option<WalkedValue>, StoreError> {
+    ) -> Result<Option<WalkedBytes>, StoreError> {
         let (version, _, payload) = walked.chosen.expect("a walked run's version");
         if walked.loaded.len(version) == 0 {
             self.reads.logical_decodes += 1;
@@ -2919,7 +2919,7 @@ impl<'file> Pages<'file> {
         };
         Ok(self
             .walked_value(walked, spare)?
-            .map(|hashed| WalkedValue { bytes: Held::Owned(core::mem::take(spare)), hashed }))
+            .map(|hashed| WalkedBytes { bytes: Held::Owned(core::mem::take(spare)), hashed }))
     }
 
     /// The selected version borrowed from its current page, if its layout permits that.
@@ -2927,7 +2927,7 @@ impl<'file> Pages<'file> {
         &mut self,
         loaded: &Loaded,
         version: Version,
-    ) -> Result<Option<WalkedValue>, StoreError> {
+    ) -> Result<Option<WalkedBytes>, StoreError> {
         let Version::Inline(index) = version else { return Ok(None) };
         if let Values::Paged(first) = loaded.values {
             let span = loaded.inline_span(index).map_err(|error| self.error(error))?;
@@ -2940,7 +2940,7 @@ impl<'file> Pages<'file> {
         };
         let tag = page.get(range.start).copied().expect("a present storage value has a tag");
         range.start += 1;
-        Ok(Some(WalkedValue { bytes: Held::Page { page, range }, hashed: tag == 2 }))
+        Ok(Some(WalkedBytes { bytes: Held::Page { page, range }, hashed: tag == 2 }))
     }
 
     /// The stored value of the version `walked` chose, written once into `out` after its

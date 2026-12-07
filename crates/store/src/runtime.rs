@@ -152,7 +152,7 @@ impl Metadata {
 
 /// The host functions every runtime runs with: Subtensor's tuple (`node/src/client.rs`), including
 /// the `frame-benchmarking` interface, which Finney's genesis code imports.
-// claim(type-alias): the SDK registers host functions as a tuple type, which no struct can stand in for.
+// plainstyle-allow(type-alias): the SDK registers host functions as a tuple type, which no struct can stand in for.
 pub type HostFunctions = (
     (sp_io::SubstrateHostFunctions, host::benchmarking::HostFunctions),
     (

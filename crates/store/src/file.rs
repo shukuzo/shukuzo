@@ -310,7 +310,7 @@ impl<Writes: redb::Value + 'static> redb::Value for RecordOf<Writes> {
         Self: 'value;
 
     fn fixed_width() -> Option<usize> {
-        // claim(wide-tuple): records written before are redb's encoding of this tuple.
+        // plainstyle-allow(wide-tuple): records written before are redb's encoding of this tuple.
         <(File, Range, u32, Writes) as redb::Value>::fixed_width()
     }
 
@@ -318,7 +318,7 @@ impl<Writes: redb::Value + 'static> redb::Value for RecordOf<Writes> {
     where
         Self: 'data,
     {
-        // claim(wide-tuple): records written before are redb's encoding of this tuple.
+        // plainstyle-allow(wide-tuple): records written before are redb's encoding of this tuple.
         let stored = <(File, Range, u32, Writes) as redb::Value>::from_bytes(data);
         RecordOf { file: stored.0, range: stored.1, crc: stored.2, writes: stored.3 }
     }
@@ -334,14 +334,14 @@ impl<Writes: redb::Value + 'static> redb::Value for RecordOf<Writes> {
         let file = <File as redb::Value>::as_bytes(&value.file);
         let range = <Range as redb::Value>::as_bytes(&value.range);
         let writes = Writes::as_bytes(&value.writes);
-        // claim(wide-tuple): records written before are redb's encoding of this tuple.
+        // plainstyle-allow(wide-tuple): records written before are redb's encoding of this tuple.
         let encoded = (file.as_ref(), range.as_ref(), value.crc, writes.as_ref());
-        // claim(wide-tuple): records written before are redb's encoding of this tuple.
+        // plainstyle-allow(wide-tuple): records written before are redb's encoding of this tuple.
         <(Stored<File>, Stored<Range>, u32, Stored<Writes>) as redb::Value>::as_bytes(&encoded)
     }
 
     fn type_name() -> redb::TypeName {
-        // claim(wide-tuple): records written before are redb's encoding of this tuple.
+        // plainstyle-allow(wide-tuple): records written before are redb's encoding of this tuple.
         <(File, Range, u32, Writes) as redb::Value>::type_name()
     }
 }

@@ -1083,7 +1083,7 @@ fn index_membership_is_derived_from_signers() {
 
 #[test]
 fn walked_signer_preserves_its_decoder_reservation_error() {
-    #[derive(TypeInfo, Encode)]
+    #[derive(Encode, TypeInfo)]
     struct Signer(Vec<Self>);
     let metadata = prefixed::<(), MultiAddress<Signer, u32>>(false, false, false);
     let table = Table::new(Arc::new(metadata), &[0; 32]).unwrap().unwrap();

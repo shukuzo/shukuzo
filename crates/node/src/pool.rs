@@ -136,7 +136,7 @@ impl error::Error for PoolError {
     }
 }
 
-// claim(error-from): pool failures retain the store transport classification of each memory refusal.
+// plainstyle-allow(error-from): pool failures retain the store transport classification of each memory refusal.
 impl From<MemoryError> for PoolError {
     fn from(source: MemoryError) -> Self {
         Self::Store(StoreError::from(source))

@@ -46,10 +46,11 @@ fn long(index: u8) -> String {
 /// One column of each layout the store and SQL decoders build, with nulls where a layout has them.
 fn columns() -> Vec<ArrayRef> {
     let strings: Vec<Option<String>> =
-        (0..20).map(|index| (index % 3 != 0).then(|| long(index))).collect();
+        (0..20).map(|index| if index % 3 != 0 { Some(long(index)) } else { None }).collect();
     let bytes: Vec<Option<&[u8]>> =
         strings.iter().map(|value| value.as_deref().map(str::as_bytes)).collect();
-    let integers = Int32Array::from_iter((0..60).map(|index| (index % 5 != 0).then_some(index)));
+    let integers =
+        Int32Array::from_iter((0..60).map(|index| if index % 5 != 0 { Some(index) } else { None }));
     let list = ListArray::new(
         Arc::new(Field::new("item", DataType::Int32, true)),
         OffsetBuffer::from_lengths([3, 0, 7, 10, 40]),

@@ -7,12 +7,12 @@
 
 /// The platform's allocator for a Shukuzo process.
 #[cfg(target_os = "linux")]
-// claim(type-alias): a wrapper would add an unsafe GlobalAlloc implementation just to name jemalloc.
+// plainstyle-allow(type-alias): a wrapper would add an unsafe GlobalAlloc implementation just to name jemalloc.
 pub type Allocator = tikv_jemallocator::Jemalloc;
 
 /// The platform's allocator for a Shukuzo process.
 #[cfg(not(target_os = "linux"))]
-// claim(type-alias): a wrapper would add an unsafe GlobalAlloc implementation just to name System.
+// plainstyle-allow(type-alias): a wrapper would add an unsafe GlobalAlloc implementation just to name System.
 pub type Allocator = std::alloc::System;
 
 /// The allocator to install, directly or inside the benchmark's counting wrapper.

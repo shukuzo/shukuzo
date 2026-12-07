@@ -1001,6 +1001,9 @@ fn trapped(store: &mut Store<Guest>, trap: &wasmtime::Error) -> CallError {
     }
 }
 
+/// The width Wasmtime pads the offset column of its backtrace lines to.
+const RAW_OFFSET_WIDTH: usize = 8;
+
 /// Formats a Wasmtime backtrace with the six-character hex offset column and fourteen-space
 /// inlined-frame indent `sc-executor-wasmtime` emits, keeping trap text byte-identical.
 fn format_backtrace(backtrace: &wasmtime::WasmBacktrace) -> String {
@@ -1015,7 +1018,7 @@ fn format_backtrace(backtrace: &wasmtime::WasmBacktrace) -> String {
             formatted.push_str(rest);
         } else if let Some((prefix, rest)) = line.split_once(": ")
             && let Some((offset, tail)) = rest.split_once(" - ")
-            && offset.len() == 8
+            && offset.len() == RAW_OFFSET_WIDTH
             && offset.trim_ascii_start().starts_with("0x")
         {
             let trimmed =
@@ -1123,6 +1126,7 @@ fn instance_pre<H: HostFunctions>(
         if pending.remove(name).is_none() {
             continue;
         }
+        // reason: `sdk_specialized` returns one slot for each entry of `SPECIALIZED`.
         let own = SPECIALIZED
             .iter()
             .zip(sdk)
@@ -1254,7 +1258,7 @@ fn register_error(fn_name: &str, error: &wasmtime::Error) -> WasmError {
 /// caller overrides in [`instance_pre`].
 fn sdk_specialized() -> [Option<&'static dyn Function>; SPECIALIZED.len()] {
     let mut sdk = [None; SPECIALIZED.len()];
-    // claim(wide-tuple): the SDK registers its host functions as one tuple of interfaces
+    // plainstyle-allow(wide-tuple): the SDK registers its host functions as one tuple of interfaces
     let functions = <(
         sp_io::allocator::HostFunctions,
         sp_io::hashing::HostFunctions,
@@ -1285,18 +1289,18 @@ fn val_type(value_type: ValueType) -> ValType {
     }
 }
 
-fn to_interface_value(value: &Val) -> Result<Value, &'static str> {
+fn to_interface_value(value: &Val) -> Option<Value> {
     match *value {
-        Val::I32(inner) => Ok(Value::I32(inner)),
-        Val::I64(inner) => Ok(Value::I64(inner)),
-        Val::F32(inner) => Ok(Value::F32(inner)),
-        Val::F64(inner) => Ok(Value::F64(inner)),
+        Val::I32(inner) => Some(Value::I32(inner)),
+        Val::I64(inner) => Some(Value::I64(inner)),
+        Val::F32(inner) => Some(Value::F32(inner)),
+        Val::F64(inner) => Some(Value::F64(inner)),
         Val::V128(_)
         | Val::FuncRef(_)
         | Val::ExternRef(_)
         | Val::AnyRef(_)
         | Val::ExnRef(_)
-        | Val::ContRef(_) => Err("unsupported WebAssembly value type at host boundary"),
+        | Val::ContRef(_) => None,
     }
 }
 
@@ -1331,6 +1335,9 @@ fn register_dynamic(
     Ok(())
 }
 
+/// The most arguments a dynamically registered host function is called with.
+const HOST_ARGUMENTS: usize = 16;
+
 fn dynamic_host_call(
     function: &'static dyn Function,
     caller: &mut Caller<'_, Guest>,
@@ -1339,13 +1346,17 @@ fn dynamic_host_call(
 ) -> wasmtime::Result<()> {
     let mut context = HostCall::of(caller);
     let returned = catch_host_panic(|| {
-        let mut converted = [Value::I32(0); 16];
+        let mut converted = [Value::I32(0); HOST_ARGUMENTS];
         let count = params.len();
         let Some(target) = converted.get_mut(..count) else {
             return Err(String::from("host function called with too many arguments"));
         };
+        // reason: `target` was cut to `params.len()` above.
         for (slot, param) in target.iter_mut().zip(params) {
-            *slot = to_interface_value(param).map_err(String::from)?;
+            let Some(value) = to_interface_value(param) else {
+                return Err(String::from("unsupported WebAssembly value type at host boundary"));
+            };
+            *slot = value;
         }
         let mut args = target.iter().copied();
         function.execute(&mut context, &mut args)
@@ -1722,17 +1733,23 @@ fn catch_wasmtime_call<R>(call: impl FnOnce() -> wasmtime::Result<R>) -> wasmtim
 )]
 fn catch_host_panic<R>(call: impl FnOnce() -> R) -> wasmtime::Result<R> {
     std::panic::catch_unwind(AssertUnwindSafe(call)).map_err(|panic| {
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&'static str>().copied());
-        match message {
-            Some(message) => wasmtime::Error::msg(format!(
-                "host code panicked while being called by the runtime: {message}"
-            )),
-            None => wasmtime::Error::msg("host code panicked while being called by the runtime"),
-        }
+        host_panic(
+            panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&'static str>().copied()),
+        )
     })
+}
+
+/// The error a host panic traps with, carrying the panic message when it has one.
+fn host_panic(message: Option<&str>) -> wasmtime::Error {
+    match message {
+        Some(message) => wasmtime::Error::msg(format!(
+            "host code panicked while being called by the runtime: {message}"
+        )),
+        None => wasmtime::Error::msg("host code panicked while being called by the runtime"),
+    }
 }
 
 impl<'caller> HostCall<'caller> {
@@ -1811,13 +1828,13 @@ impl HostCall<'_> {
 
 impl FunctionContext for HostCall<'_> {
     /// The default method's answer, without filling the buffer before copying into it.
-    // claim(erased-error): `FunctionContext` declares `String` errors.
+    // plainstyle-allow(erased-error): `FunctionContext` declares `String` errors.
     fn read_memory(&self, address: Pointer<u8>, size: WordSize) -> Result<Vec<u8>, String> {
         let length = usize::try_from(size).map_err(|error| format!("{error}"))?;
         Ok(Vec::from(self.read(address, length).map_err(|error| format!("{error}"))?))
     }
 
-    // claim(erased-error): `FunctionContext` declares `String` errors.
+    // plainstyle-allow(erased-error): `FunctionContext` declares `String` errors.
     fn read_memory_into(&self, address: Pointer<u8>, dest: &mut [u8]) -> Result<(), String> {
         let source = self.read(address, dest.len()).map_err(|error| format!("{error}"))?;
         #[expect(clippy::disallowed_methods, reason = "read returns exactly dest.len() bytes")]
@@ -1825,17 +1842,17 @@ impl FunctionContext for HostCall<'_> {
         Ok(())
     }
 
-    // claim(erased-error): `FunctionContext` declares `String` errors.
+    // plainstyle-allow(erased-error): `FunctionContext` declares `String` errors.
     fn write_memory(&mut self, address: Pointer<u8>, data: &[u8]) -> Result<(), String> {
         self.write_bytes(address, data).map_err(|error| format!("{error}"))
     }
 
-    // claim(erased-error): `FunctionContext` declares `String` errors.
+    // plainstyle-allow(erased-error): `FunctionContext` declares `String` errors.
     fn allocate_memory(&mut self, size: WordSize) -> Result<Pointer<u8>, String> {
         self.allocate(size).map_err(|error| format!("{error}"))
     }
 
-    // claim(erased-error): `FunctionContext` declares `String` errors.
+    // plainstyle-allow(erased-error): `FunctionContext` declares `String` errors.
     fn deallocate_memory(&mut self, ptr: Pointer<u8>) -> Result<(), String> {
         self.deallocate(ptr).map_err(|error| format!("{error}"))
     }
@@ -1854,7 +1871,7 @@ impl sc_allocator::Memory for Linear<'_> {
         run(self.bytes)
     }
 
-    // claim(erased-error): the allocator's `Memory` trait declares `Result<(), ()>`.
+    // plainstyle-allow(erased-error): the allocator's `Memory` trait declares `Result<(), ()>`.
     fn grow(&mut self, _: u32) -> Result<(), ()> {
         Err(())
     }
@@ -1903,7 +1920,7 @@ impl<H: HostFunctions> ReadRuntimeVersion for Executor<H> {
         &self,
         wasm_code: &[u8],
         ext: &mut dyn Externalities,
-        // claim(erased-error): `ReadRuntimeVersion` declares `String` errors.
+        // plainstyle-allow(erased-error): `ReadRuntimeVersion` declares `String` errors.
     ) -> Result<Vec<u8>, String> {
         let blob = RuntimeBlob::uncompress_if_needed(wasm_code)
             .map_err(|error| format!("Failed to create runtime blob: {error:?}"))?;
@@ -1981,9 +1998,9 @@ fn pooling(count: u32) -> InstanceAllocationStrategy {
         .max_unused_warm_slots(WARM_SLOTS)
         .max_core_instance_size(INSTANCE_BYTES)
         .table_elements(TABLE_ELEMENTS)
-        .max_memory_size(MEMORY_BYTES)
-        .max_tables_per_module(1)
-        .max_memories_per_module(1)
+        .max_memory_size(MEMORY_BYTES);
+    let _ = pooling.max_tables_per_module(1).max_memories_per_module(1);
+    let _ = pooling
         .total_core_instances(count)
         .total_tables(count)
         .total_memories(count)

@@ -120,34 +120,38 @@ impl Filter {
 /// Length in bytes of an Ethereum logs bloom.
 const BLOOM_BYTES: usize = 256;
 
-/// The three bits that Ethereum's M3:2048 bloom sets for an input: the low 11 bits of each of
-/// the first three big-endian byte pairs of its Keccak-256 hash.
-type Bits = [u16; 3];
+/// Bits that Ethereum's M3:2048 bloom sets for one input: the low 11 bits of each of the first
+/// three big-endian byte pairs of its Keccak-256 hash.
+const INPUT_BITS: usize = 3;
 
-fn bits(input: &[u8]) -> Bits {
+fn bits(input: &[u8]) -> [u16; INPUT_BITS] {
     let [first, second, third, fourth, fifth, sixth, ..] = sp_core::keccak_256(input);
     [[first, second], [third, fourth], [fifth, sixth]].map(|pair| u16::from_be_bytes(pair) & 2047)
 }
 
+/// Whether `bloom` has every one of `bits` set, each counted from the last byte of the
+/// big-endian bloom; `wrapping_shr` takes the bit within its byte modulo eight.
+fn all_set(bloom: &[u8; BLOOM_BYTES], bits: [u16; INPUT_BITS]) -> bool {
+    bits.iter().all(|&bit| {
+        bloom
+            .get(BLOOM_BYTES - 1 - usize::from(bit / 8))
+            .is_some_and(|byte| byte.wrapping_shr(u32::from(bit)) & 1 == 1)
+    })
+}
+
 /// A filter's addresses and constrained topic positions as their bloom bits.
 pub(crate) struct Bloom {
-    addresses: Option<Vec<Bits>>,
-    topics: Vec<Vec<Bits>>,
+    addresses: Option<Vec<[u16; INPUT_BITS]>>,
+    topics: Vec<Vec<[u16; INPUT_BITS]>>,
 }
 
 impl Bloom {
     /// Whether a block whose logs accrue to `bloom` may hold a log that the filter matches.
     pub(crate) fn admits(&self, bloom: &[u8; BLOOM_BYTES]) -> bool {
-        let set = |bits: &Bits| {
-            bits.iter().all(|&bit| {
-                let bit = usize::from(bit);
-                bloom
-                    .get(BLOOM_BYTES - 1 - bit / 8)
-                    .is_some_and(|byte| (byte >> (bit % 8)) & 1 == 1)
-            })
-        };
-        self.addresses.as_ref().is_none_or(|addresses| addresses.iter().any(set))
-            && self.topics.iter().all(|choices| choices.iter().any(set))
+        self.addresses
+            .as_ref()
+            .is_none_or(|addresses| addresses.iter().any(|&bits| all_set(bloom, bits)))
+            && self.topics.iter().all(|choices| choices.iter().any(|&bits| all_set(bloom, bits)))
     }
 }
 

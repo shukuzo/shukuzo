@@ -174,6 +174,7 @@ struct Term<'row> {
 }
 
 impl<'row> Term<'row> {
+    // plainstyle-allow(cow-position): a term keeps a row borrowed from a file or owned from a page
     fn new(row: Cow<'row, raw::Row>, source: usize) -> Result<Self, StoreError> {
         let present = crate::file::storage(row.payload())?.is_some();
         Ok(Self { row, present, source })
@@ -361,7 +362,7 @@ fn merge<'row, T>(
         }
     }
     Ok(iter::from_fn(move || {
-        let _charge = &charge;
+        let _charge_guard = &charge;
         let row = heap.pop()?;
         let input = inputs.get_mut(row.source).expect("a heap term's source indexes an input");
         match next(input, row.source) {
@@ -397,14 +398,17 @@ fn sort(rows: &mut Vec<raw::Row>, charge: &mut Charge) -> Result<(), StoreError>
         left.key().cmp(right.key()).then_with(|| left.block.cmp(&right.block))
     });
     charge.shrink(buffer);
-    rows.dedup_by(|later, earlier| {
-        let same = later.key() == earlier.key() && later.block == earlier.block;
-        if same {
-            core::mem::swap(later, earlier);
-        }
-        same
-    });
+    rows.dedup_by(keep_later);
     Ok(())
+}
+
+/// Whether `later` repeats `earlier`'s key and block, moving the later row into `earlier`'s place.
+fn keep_later(later: &mut raw::Row, earlier: &mut raw::Row) -> bool {
+    let same = later.key() == earlier.key() && later.block == earlier.block;
+    if same {
+        core::mem::swap(later, earlier);
+    }
+    same
 }
 
 fn merge_level(
@@ -995,9 +999,9 @@ pub(crate) mod tests {
 
     use super::*;
 
-    // claim(imports): only the tests call `encode`; the file's own declaration of this crate has no use for the trait.
+    // plainstyle-allow(imports): only the tests call `encode`; the file's own declaration of this crate has no use for the trait.
     use parity_scale_codec::Encode as _;
-    // claim(imports): only the tests read the batch size; the file's own declaration of this module has no use for it.
+    // plainstyle-allow(imports): only the tests read the batch size; the file's own declaration of this module has no use for it.
     use crate::import::BATCH_BYTES;
 
     impl<S> Held<S> {

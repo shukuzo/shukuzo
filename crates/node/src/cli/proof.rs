@@ -1,7 +1,6 @@
 use crate::cli;
-use crate::cli::options;
-use crate::cli::output;
 use crate::cli::output::OutputError;
+use crate::cli::{options, output};
 use core::{error, fmt};
 use either::Either;
 use parity_scale_codec::Encode as _;

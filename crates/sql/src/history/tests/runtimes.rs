@@ -19,7 +19,7 @@ use futures::TryStreamExt as _;
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
-use shukuzo_test_support::runtime::metadata_code;
+use shukuzo_test_support::runtime::{embedded, metadata_code, trapping, version};
 use shukuzo_test_support::{history, spec};
 use shukuzo_test_utils::directory::Scratch;
 
@@ -203,7 +203,6 @@ fn setup_keeping_blocks_per_file(
 
 /// Code whose embedded version prepares it at commit and whose every runtime call fails.
 pub(crate) fn failing() -> Vec<u8> {
-    use shukuzo_test_support::runtime::{embedded, trapping, version};
     embedded(trapping(), &version("failing", 2, 1, &[("Core", 4), ("Metadata", 1)]))
 }
 

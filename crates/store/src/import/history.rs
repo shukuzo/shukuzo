@@ -1477,9 +1477,8 @@ impl History {
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<(), StoreError> {
         availability::requested(blocks, self.head.header().number)?;
-        let outside = *blocks.start() < *self.blocks.start()
-            || *blocks.end() > *self.blocks.end()
-            || (!self.all && self.entries.binary_search(entry).is_err());
+        let beyond = *blocks.start() < *self.blocks.start() || *blocks.end() > *self.blocks.end();
+        let outside = beyond || (!self.all && self.entries.binary_search(entry).is_err());
         if outside {
             return Err(StoreError::MissingHistory { block: *blocks.start() });
         }

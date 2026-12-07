@@ -737,7 +737,7 @@ impl AuxStore for Store {
             .map_err(|error| self.core.failed(error))?)
     }
 
-    // claim(accessor-prefix): `AuxStore` declares the method as `get_aux`.
+    // plainstyle-allow(accessor-prefix): `AuxStore` declares the method as `get_aux`.
     fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
         let published = self.core.published.load();
         crate::probe::count(crate::probe::Site::TableOpened, 1);

@@ -381,7 +381,7 @@ fn indexed_empty_values_are_distinct() {
                     actual.push((
                         number,
                         hashed,
-                        values.is_valid(row).then(|| values.value_length(row)),
+                        if values.is_valid(row) { Some(values.value_length(row)) } else { None },
                     ));
                 }
             }

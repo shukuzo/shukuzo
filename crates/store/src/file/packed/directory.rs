@@ -132,7 +132,7 @@ impl Footer {
         (bytes, crc)
     }
 
-    // claim(recursion-budget): `checksum` in the body is the free function of that name, not this method
+    // plainstyle-allow(recursion-limit): `checksum` in the body is the free function of that name, not this method
     fn checksum(bytes: &[u8]) -> Result<(&[u8], u32), StoreError> {
         let Some((body, tail)) = bytes.split_last_chunk::<4>() else {
             return Err(StoreError::InvalidExtent);

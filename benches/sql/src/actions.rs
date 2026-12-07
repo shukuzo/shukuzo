@@ -104,7 +104,7 @@ pub(crate) fn run() {
     };
     let actions = listed(calls.request(Empty {}));
     assert_eq!(
-        // claim(raw-identifier): `r#type` is the field name of the upstream `ActionType` message.
+        // plainstyle-allow(raw-identifier): `r#type` is the field name of the upstream `ActionType` message.
         actions.iter().map(|action| action.r#type.as_str()).collect::<Vec<_>>(),
         ["CreatePreparedStatement", "ClosePreparedStatement", "CancelFlightInfo"],
     );

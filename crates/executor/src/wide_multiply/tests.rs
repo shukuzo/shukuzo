@@ -1,6 +1,6 @@
 use wasm_encoder::{
     CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemorySection,
-    MemoryType, Module as Wasm, TypeSection, ValType,
+    MemoryType, TypeSection, ValType,
 };
 use wasmtime::{Config, Engine, Instance, Module, OptLevel, Store, Trap, WasmBacktrace};
 
@@ -32,7 +32,7 @@ fn module(body: &[u8]) -> Vec<u8> {
     let _ = caller.instruction(&Instruction::Call(0)).instruction(&Instruction::End);
     let mut code = CodeSection::new();
     let _ = code.raw(body).function(&caller);
-    let mut wasm = Wasm::new();
+    let mut wasm = wasm_encoder::Module::new();
     let _ = wasm
         .section(&types)
         .section(&functions)
@@ -83,7 +83,7 @@ fn rewritten_products_equal_native_products() {
     let engine = Engine::new(&config()).expect("engine");
     let mut edges = vec![0, 1, 2, u128::MAX, u128::MAX - 1, 0xAAAA_AAAA_AAAA_AAAA];
     for bit in [31, 32, 33, 63, 64, 65, 95, 96, 97, 127] {
-        let power = 1u128 << bit;
+        let power = 1_u128 << bit;
         edges.extend([power - 1, power, power + 1, !power]);
     }
     let mut seed = 0x2843_90DB_4C56_20C1;

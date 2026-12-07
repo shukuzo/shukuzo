@@ -102,6 +102,8 @@ struct Resolved {
     descriptors: Vec<Descriptor>,
 }
 
+const _: () = assert!(size_of::<Input>() == 888);
+
 /// The merge of a reader's open sources, kept between batches: the heap of the sources whose head
 /// is past the merged key, the sources holding that key and the key.
 struct Merge {
@@ -316,20 +318,20 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
         }
         let counters = self.reads.capacity() * point::READ_ROW_BYTES;
         let mut used = self.recipe_bytes;
-        let mut reserve =
-            |bytes| point::batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit);
-        reserve(counters.checked_add(self.carried).ok_or(StoreError::SizeOverflow)?)?;
+        let carried = counters.checked_add(self.carried).ok_or(StoreError::SizeOverflow)?;
+        point::batch_reserve(carried, &mut used, &mut self.reserved, &mut self.admit)?;
         let cancelled = &self.cancelled;
-        let active = || !cancelled();
         let scope = Scope {
             entry: &self.entry,
             prefix: &self.prefix,
             to: Bound::Unbounded,
-            active: Some(&active),
+            active: Some(&|| !cancelled()),
         };
         if let Sources::Captured { resolved, flat } = &mut self.sources {
             let (resolved, flat) = (mem::take(resolved), flat.take());
-            self.sources = Sources::Open(open(resolved, flat.as_ref(), &scope, &mut reserve)?);
+            self.sources = Sources::Open(open(resolved, flat.as_ref(), &scope, &mut |bytes| {
+                point::batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit)
+            })?);
         }
         let Sources::Open(merge) = &mut self.sources else {
             unreachable!("the first read opened the captured sources");
@@ -342,7 +344,9 @@ impl<C: Fn() -> bool + Sync> LatestRows<C> {
             &self.domains,
             &mut self.output,
             &mut batch,
-            &mut reserve,
+            &mut |bytes| {
+                point::batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit)
+            },
             cancelled,
         );
         point::measured(merge.inputs.iter_mut().map(|input| &mut input.source), &mut self.reads);
@@ -571,8 +575,11 @@ impl Versions {
                 return Ok(None);
             }
             let inputs = &mut merge.inputs;
-            let physical =
-                merge.at.iter().filter_map(|&index| inputs.get_mut(index)?.version()).min();
+            let physical = merge
+                .at
+                .iter()
+                .filter_map(|&index| inputs.get_mut(index).and_then(Input::version))
+                .min();
             let snapshot = domains
                 .iter()
                 .filter_map(|domain| domain.point)
@@ -923,11 +930,10 @@ impl Input {
                 let first = descriptors.iter().map(|descriptor| *descriptor.blocks.start()).min();
                 let first = first.expect("a resolved source has a descriptor");
                 held.advance(scope, |branch, newest| {
-                    for place in branch.history(newest, first) {
-                        if serves(descriptors, place.number()) {
-                            file::raw::room(places, &mut *reserve)?;
-                            places.push(place);
-                        }
+                    let served = branch.history(newest, first);
+                    for place in served.filter(|place| serves(descriptors, place.number())) {
+                        file::raw::room(places, &mut *reserve)?;
+                        places.push(place);
                     }
                     Ok(!places.is_empty())
                 })?;
