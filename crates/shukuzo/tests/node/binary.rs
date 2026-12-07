@@ -14,7 +14,7 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
 use sp_storage::well_known_keys::CODE;
 use std::collections::BTreeMap;
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -212,8 +212,8 @@ fn binary_commands() {
 }
 
 /// A hard open-file limit below the store's kept files and the node's other descriptors refuses
-/// the start and names the limit it needs; at that limit, connections that use up every
-/// descriptor fail their accepts without ending the service.
+/// the start and names the limit it needs; at that limit, WebSocket sessions that use up every
+/// descriptor fail later accepts without ending the service.
 #[test]
 fn accept_errors_do_not_end_service() {
     const ACCEPT: Duration = Duration::from_secs(5);
@@ -258,9 +258,16 @@ fn accept_errors_do_not_end_service() {
     );
     let flight = format!("http://{flight_address}");
     let idle = descriptors(process.id());
+    // reason: a connection that sends nothing closes `FIRST_REQUEST` after its accept, sooner than
+    // a loaded host fills the rest, while a WebSocket session stays open under the SDK's keepalive.
+    let upgrade = format!(
+        "GET / HTTP/1.1\r\nHost: {rpc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
     let mut held = Vec::new();
     for _ in 0..descriptors_limit {
-        held.push(TcpStream::connect(&rpc).unwrap());
+        let mut session = TcpStream::connect(&rpc).unwrap();
+        session.write_all(upgrade.as_bytes()).unwrap();
+        held.push(session);
     }
     wait::until(
         "RPC descriptor pressure",

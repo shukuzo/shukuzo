@@ -855,11 +855,16 @@ impl tracing::Subscriber for AllocatorTraceSubscriber {
 /// A tracing subscriber that panics inside `sp_io::allocator`'s trace spans must turn into the
 /// SDK's host-panic trap (in ordinary calls, legacy `Core_version`, and `start` functions),
 /// leaving the runtime usable afterwards and surviving Substrate's panic hook; below trace level
-/// the subscriber is never entered.
+/// the subscriber is never entered. A build whose static level is below trace has no such spans,
+/// and every call answers as below trace level; its `start` function answers as in
+/// `a_start_function_calling_the_host_is_refused`.
 #[test]
 fn allocator_trace_subscriber_panics_answer_as_the_sdk() {
     shukuzo_test_utils::process::alone(|| {
         sp_panic_handler::set("", "test");
+        // reason: the node's `release_max_level_debug`, which a workspace build unifies into
+        // this test, compiles every trace span out of the release profiles.
+        let traced = tracing::Level::TRACE <= tracing::level_filters::STATIC_MAX_LEVEL;
         let pair = Pair::new();
         let malloc = r#"(import "env" "ext_allocator_malloc_version_1" (func $malloc (param i32) (result i32)))"#;
         let free = r#"(import "env" "ext_allocator_free_version_1" (func $free (param i32)))"#;
@@ -902,11 +907,15 @@ fn allocator_trace_subscriber_panics_answer_as_the_sdk() {
                 tracing::callsite::rebuild_interest_cache();
                 pair.onchain(&wasm, "alloc_and_free", &[])
             });
-            let trapped = assert_refusals(
-                answers,
-                r#"Err(AbortedDueToTrap(MessageWithBacktrace { message: "host code panicked while being called by the runtime: trace subscriber panicked"#,
-            );
-            assert!(trapped.contains(span_name), "{span_name}: {trapped}");
+            if traced {
+                let trapped = assert_refusals(
+                    answers,
+                    r#"Err(AbortedDueToTrap(MessageWithBacktrace { message: "host code panicked while being called by the runtime: trace subscriber panicked"#,
+                );
+                assert!(trapped.contains(span_name), "{span_name}: {trapped}");
+            } else {
+                assert_answers(answers, "Ok([])");
+            }
 
             // The runtime stays usable once the subscriber no longer panics.
             assert_answers(pair.onchain(&wasm, "alloc_and_free", &[]), "Ok([])");
@@ -928,20 +937,32 @@ fn allocator_trace_subscriber_panics_answer_as_the_sdk() {
                     tracing::callsite::rebuild_interest_cache();
                     pair.versions(&legacy_wasm)
                 });
-            assert_eq!(sdk, r#"Err(ApiError("Unknown version"))"#, "{span_name}: {sdk}");
+            if traced {
+                assert_eq!(sdk, r#"Err(ApiError("Unknown version"))"#, "{span_name}: {sdk}");
+                assert!(
+                    sdk_read.contains(
+                        "host code panicked while being called by the runtime: trace subscriber panicked"
+                    ),
+                    "{span_name}: {sdk_read}"
+                );
+            } else {
+                assert_eq!(
+                    sdk,
+                    r#"Err(RuntimeConstruction(Instantiation("failed to decode \"Core_version\" result using old runtime version")))"#,
+                    "{span_name}: {sdk}"
+                );
+                assert_eq!(sdk_read, "Ok([])", "{span_name}: {sdk_read}");
+            }
             assert_eq!(ours, sdk, "{span_name}: ours={ours} vs sdk={sdk}");
-            assert!(
-                sdk_read.contains(
-                    "host code panicked while being called by the runtime: trace subscriber panicked"
-                ),
-                "{span_name}: {sdk_read}"
-            );
             assert_eq!(
                 ours_read, sdk_read,
                 "{span_name}: ours_read={ours_read} vs sdk_read={sdk_read}"
             );
         }
 
+        if !traced {
+            return;
+        }
         let start_subscriber = AllocatorTraceSubscriber {
             level: tracing::level_filters::LevelFilter::TRACE,
             span_name: "malloc_version_1",
