@@ -18,7 +18,9 @@ use datafusion::execution::memory_pool::{
 };
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::session_state::SessionStateBuilder;
-use datafusion::execution::{FunctionRegistry as _, SessionState, TaskContext};
+use datafusion::execution::{
+    FunctionRegistry as _, SessionState, SessionStateDefaults, TaskContext,
+};
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::{AggregateUDF, LogicalPlan, ScalarUDF};
 use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
@@ -426,26 +428,34 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
     optimizer.repartition_sorts = false;
     config.options_mut().sql_parser.parse_float_as_decimal = true;
     config.options_mut().sql_parser.enable_ident_normalization = false;
-    let mut state = SessionStateBuilder::new_with_default_features()
+    let mut aggregates = SessionStateDefaults::default_aggregate_functions();
+    if let Some(sum) = aggregates.iter_mut().find(|function| function.name() == "sum") {
+        *sum = Arc::new(AggregateUDF::new_from_impl(arithmetic::IntegerSum::new(Arc::clone(sum))));
+    }
+    let encode = Arc::new(ss58::encode(store.chain().ss58_format()));
+    let decode = Arc::new(ss58::decode());
+    let comparisons = Arc::new(ss58::Comparisons::new(Arc::clone(&decode)));
+    let first: Arc<dyn ExprPlanner> = Arc::<ss58::Comparisons>::clone(&comparisons);
+    let mut existing_planners = SessionStateDefaults::default_expr_planners();
+    let mut planners = Vec::with_capacity(existing_planners.len() + 1);
+    planners.push(first);
+    planners.append(&mut existing_planners);
+    let state = SessionStateBuilder::new()
         .with_config(config)
+        .with_file_formats(SessionStateDefaults::default_file_formats())
+        .with_expr_planners(planners)
+        .with_scalar_functions(bounded_scalars(encode, decode));
+    let mut state = state
+        .with_higher_order_functions(SessionStateDefaults::default_higher_order_functions())
+        .with_aggregate_functions(aggregates)
+        .with_window_functions(SessionStateDefaults::default_window_functions())
+        .with_table_function_list(SessionStateDefaults::default_table_functions())
         .with_optimizer_rule(Arc::new(history::ValuePaths));
     for rule in &mut state.physical_optimizers().get_or_insert_default().rules {
         if rule.name() == EnsureRequirements.name() {
             *rule = Arc::new(EnsureRequirements);
         }
     }
-    let aggregates = state.aggregate_functions().get_or_insert_default();
-    if let Some(sum) = aggregates.iter_mut().find(|function| function.name() == "sum") {
-        *sum = Arc::new(AggregateUDF::new_from_impl(arithmetic::IntegerSum::new(Arc::clone(sum))));
-    }
-    let decode = Arc::new(ss58::decode());
-    let comparisons = Arc::new(ss58::Comparisons::new(Arc::clone(&decode)));
-    let first: Arc<dyn ExprPlanner> = Arc::<ss58::Comparisons>::clone(&comparisons);
-    let existing = state.expr_planners().get_or_insert_default();
-    let mut planners = Vec::with_capacity(existing.len() + 1);
-    planners.push(first);
-    planners.append(existing);
-    *existing = planners;
     let analyzer = state.analyzer().get_or_insert_default();
     let mut rules: Vec<Arc<dyn datafusion::optimizer::analyzer::AnalyzerRule + Send + Sync>> =
         Vec::with_capacity(analyzer.rules.len() + 2);
@@ -458,186 +468,129 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
         arithmetic::Checked::needed,
     )));
     analyzer.rules = rules;
-    let scalars = state.scalar_functions().get_or_insert_default();
-    scalars.retain(|function| SCALARS.contains(&function.name()));
-    if let Some(metadata) = scalars.iter_mut().find(|function| function.name() == "with_metadata") {
-        *metadata = Arc::new(ScalarUDF::new_from_impl(ss58::Metadata(
-            datafusion::functions::core::with_metadata::WithMetadataFunc::new(),
-        )));
-    }
-    scalars.extend([Arc::new(ss58::encode(store.chain().ss58_format())), decode]);
     state
 }
 
-/// `DataFusion`'s scalar functions a statement may call: each one's result is bounded by its
-/// arguments, so the query's pool bounds what it builds. A function whose result a number or a
-/// repeated argument sizes (`repeat`, `lpad`, `rpad`, `replace`, `regexp_replace`, `concat_ws`,
-/// `array_repeat`, `array_resize`, `array_replace*`, `array_to_string`), or a written type
-/// (`arrow_cast`, `arrow_try_cast`), builds its result before the pool sees it. Sessions register
-/// the two scalar series separately, with a reservation before building the lists. Their table
-/// forms stream their rows.
-pub(crate) const SCALARS: [&str; 160] = [
-    "abs",
-    "acos",
-    "acosh",
-    "arrow_field",
-    "arrow_metadata",
-    "arrow_typeof",
-    "ascii",
-    "asin",
-    "asinh",
-    "atan",
-    "atan2",
-    "atanh",
-    "bit_length",
-    "btrim",
-    "cast_to_type",
-    "cbrt",
-    "ceil",
-    "character_length",
-    "chr",
-    "coalesce",
-    "concat",
-    "contains",
-    "cos",
-    "cosh",
-    "cot",
-    "current_date",
-    "current_time",
-    "date_bin",
-    "date_part",
-    "date_trunc",
-    "decode",
-    "degrees",
-    "encode",
-    "ends_with",
-    "exp",
-    "factorial",
-    "file_row_index",
-    "find_in_set",
-    "floor",
-    "from_unixtime",
-    "gcd",
-    "get_field",
-    "greatest",
-    "initcap",
-    "input_file_name",
-    "isnan",
-    "iszero",
-    "lcm",
-    "least",
-    "left",
-    "levenshtein",
-    "ln",
-    "log",
-    "log10",
-    "log2",
-    "lower",
-    "ltrim",
-    "make_date",
-    "make_time",
-    "named_struct",
-    "nanvl",
-    "now",
-    "nullif",
-    "nvl",
-    "nvl2",
-    "octet_length",
-    "overlay",
-    "pi",
-    "power",
-    "radians",
-    "random",
-    "regexp_count",
-    "regexp_instr",
-    "regexp_like",
-    "regexp_match",
-    "reverse",
-    "right",
-    "round",
-    "rtrim",
-    "signum",
-    "sin",
-    "sinh",
-    "split_part",
-    "sqrt",
-    "starts_with",
-    "strpos",
-    "struct",
-    "substr",
-    "substr_index",
-    "tan",
-    "tanh",
-    "to_char",
-    "to_date",
-    "to_hex",
-    "to_local_time",
-    "to_time",
-    "to_timestamp",
-    "to_timestamp_micros",
-    "to_timestamp_millis",
-    "to_timestamp_nanos",
-    "to_timestamp_seconds",
-    "to_unixtime",
-    "translate",
-    "trunc",
-    "try_cast_to_type",
-    "union_extract",
-    "union_tag",
-    "upper",
-    "uuid",
-    "version",
-    "with_metadata",
-    "array_add",
-    "array_any_value",
-    "array_append",
-    "array_avg",
-    "array_compact",
-    "array_concat",
-    "array_dims",
-    "array_distance",
-    "array_distinct",
-    "array_element",
-    "array_except",
-    "array_has",
-    "array_has_all",
-    "array_has_any",
-    "array_intersect",
-    "array_length",
-    "array_max",
-    "array_min",
-    "array_ndims",
-    "array_normalize",
-    "array_pop_back",
-    "array_pop_front",
-    "array_position",
-    "array_positions",
-    "array_prepend",
-    "array_product",
-    "array_remove",
-    "array_remove_all",
-    "array_remove_n",
-    "array_reverse",
-    "array_scale",
-    "array_slice",
-    "array_sort",
-    "array_subtract",
-    "array_sum",
-    "array_union",
-    "arrays_zip",
-    "cardinality",
-    "cosine_distance",
-    "empty",
-    "flatten",
-    "inner_product",
-    "make_array",
-    "map",
-    "map_entries",
-    "map_extract",
-    "map_keys",
-    "map_values",
-    "string_to_array",
-];
+/// `DataFusion`'s scalar functions whose results their arguments bound, plus `ss58` and
+/// `from_ss58`. Excludes functions whose result a numeric or repeated argument sizes (`repeat`,
+/// `lpad`, `rpad`, `replace`, `regexp_replace`, `concat_ws`, `array_repeat`, `array_resize`,
+/// `array_replace*`, `array_to_string`) or a written type (`arrow_cast`, `arrow_try_cast`), and
+/// leaves scalar `range` / `generate_series` to [`series::functions`].
+fn bounded_scalars(encode: Arc<ScalarUDF>, decode: Arc<ScalarUDF>) -> Vec<Arc<ScalarUDF>> {
+    use datafusion::functions::{core, datetime, encoding, math, regex, string, unicode};
+
+    let mut scalars = math::functions();
+    scalars.extend(datetime::functions());
+    scalars.extend(encoding::functions());
+    for function in core::functions() {
+        match function.name() {
+            "arrow_cast" | "arrow_try_cast" => {}
+            "with_metadata" => scalars.push(Arc::new(ScalarUDF::new_from_impl(ss58::Metadata(
+                core::with_metadata::WithMetadataFunc::new(),
+            )))),
+            _ => scalars.push(function),
+        }
+    }
+    scalars.extend([
+        regex::regexp_count(),
+        regex::regexp_match(),
+        regex::regexp_instr(),
+        regex::regexp_like(),
+        string::ascii(),
+        string::bit_length(),
+        string::btrim(),
+        string::chr(),
+        string::concat(),
+        string::ends_with(),
+        string::levenshtein(),
+        string::lower(),
+        string::ltrim(),
+        string::octet_length(),
+        string::rtrim(),
+        string::split_part(),
+        string::starts_with(),
+        string::to_hex(),
+        string::upper(),
+        string::uuid(),
+        string::contains(),
+        unicode::character_length(),
+        unicode::find_in_set(),
+        unicode::initcap(),
+        unicode::left(),
+        unicode::reverse(),
+        unicode::right(),
+        unicode::strpos(),
+        unicode::substr(),
+        unicode::substr_index(),
+        unicode::translate(),
+        encode,
+        decode,
+    ]);
+    scalars.extend(bounded_nested_scalars());
+    scalars
+}
+
+fn bounded_nested_scalars() -> Vec<Arc<ScalarUDF>> {
+    use datafusion::functions_nested::{
+        array_add, array_avg, array_compact, array_has, array_normalize, array_product,
+        array_scale, array_subtract, array_sum, arrays_zip, cardinality, concat, cosine_distance,
+        dimension, distance, empty, except, extract, flatten, inner_product, length, make_array,
+        map, map_entries, map_extract, map_keys, map_values, min_max, position, remove, reverse,
+        set_ops, sort, string,
+    };
+
+    vec![
+        array_compact::array_compact_udf(),
+        string::string_to_array_udf(),
+        dimension::array_dims_udf(),
+        cardinality::cardinality_udf(),
+        dimension::array_ndims_udf(),
+        concat::array_append_udf(),
+        concat::array_prepend_udf(),
+        concat::array_concat_udf(),
+        except::array_except_udf(),
+        extract::array_element_udf(),
+        extract::array_pop_back_udf(),
+        extract::array_pop_front_udf(),
+        extract::array_slice_udf(),
+        extract::array_any_value_udf(),
+        make_array::make_array_udf(),
+        array_has::array_has_udf(),
+        array_has::array_has_all_udf(),
+        array_has::array_has_any_udf(),
+        empty::array_empty_udf(),
+        length::array_length_udf(),
+        array_normalize::array_normalize_udf(),
+        array_add::array_add_udf(),
+        array_avg::array_avg_udf(),
+        array_product::array_product_udf(),
+        array_scale::array_scale_udf(),
+        array_subtract::array_subtract_udf(),
+        array_sum::array_sum_udf(),
+        cosine_distance::cosine_distance_udf(),
+        inner_product::inner_product_udf(),
+        distance::array_distance_udf(),
+        flatten::flatten_udf(),
+        min_max::array_max_udf(),
+        min_max::array_min_udf(),
+        sort::array_sort_udf(),
+        reverse::array_reverse_udf(),
+        set_ops::array_distinct_udf(),
+        set_ops::array_intersect_udf(),
+        set_ops::array_union_udf(),
+        arrays_zip::arrays_zip_udf(),
+        position::array_position_udf(),
+        position::array_positions_udf(),
+        remove::array_remove_udf(),
+        remove::array_remove_all_udf(),
+        remove::array_remove_n_udf(),
+        map::map_udf(),
+        map_entries::map_entries_udf(),
+        map_extract::map_extract_udf(),
+        map_keys::map_keys_udf(),
+        map_values::map_values_udf(),
+    ]
+}
 
 /// The relations a statement is prepared over.
 #[derive(Clone, Copy, PartialEq, Eq)]

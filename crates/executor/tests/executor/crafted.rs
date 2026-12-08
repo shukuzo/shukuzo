@@ -17,7 +17,7 @@ use sp_state_machine::{BasicExternalities, ReadOnlyExternalities, new_in_mem};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::wasm::{HEAP_BASE, MEMORY, code, legacy, runtime, version};
+use crate::wasm::{HEAP_BASE, MEMORY, code, legacy, runtime, version, with_func_name};
 
 /// An entry point that returns its input.
 pub(crate) const ECHO: &str = r#"(func (export "echo") (param $ptr i32) (param $len i32) (result i64)
@@ -262,6 +262,24 @@ fn traps_and_panics_answer_as_the_sdk() {
             &[],
         ),
         r#"Err(AbortedDueToPanic(MessageWithBacktrace { message: "boom", backtrace: Some("#,
+    );
+    let mangled = "_ZN4core9panicking18panic_bounds_check17h576f605a1331a0a1E";
+    let named = with_func_name(
+        runtime(&[
+            MEMORY,
+            HEAP_BASE,
+            &format!(r#"(func (export "{mangled}") (param i32 i32) (result i64) unreachable)"#),
+        ]),
+        0,
+        mangled,
+    );
+    let demangled = assert_refusals(
+        pair.onchain(&named, mangled, &[]),
+        r#"Err(AbortedDueToTrap(MessageWithBacktrace { message: "wasm trap: wasm `unreachable` instruction executed", backtrace: Some("#,
+    );
+    assert!(
+        demangled.contains("core::panicking::panic_bounds_check::h576f605a1331a0a1"),
+        "{demangled}"
     );
 }
 

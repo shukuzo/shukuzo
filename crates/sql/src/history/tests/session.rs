@@ -308,7 +308,7 @@ async fn sessions_register_only_bounded_scalar_functions() {
     let session = session(&store, 64 << 20).await;
     let registered: BTreeSet<&str> =
         session.state().scalar_functions().values().map(|function| function.name()).collect();
-    let admitted: BTreeSet<&str> = crate::session::SCALARS
+    let admitted: BTreeSet<&str> = crate::session::tests::SCALARS
         .into_iter()
         .chain(["ss58", "from_ss58", "variant", "range", "generate_series"])
         .collect();

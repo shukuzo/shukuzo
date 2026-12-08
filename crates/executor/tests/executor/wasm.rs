@@ -38,6 +38,24 @@ pub(crate) fn legacy(parts: &[&str]) -> Vec<u8> {
     wat::parse_str(format!("(module\n{}\n)", parts.join("\n"))).expect("crafted module")
 }
 
+/// Appends a WebAssembly `name` custom section naming function `index` as `func_name`.
+pub(crate) fn with_func_name(mut wasm: Vec<u8>, index: usize, func_name: &str) -> Vec<u8> {
+    let mut sub = leb128(1);
+    sub.extend(leb128(index));
+    sub.extend(leb128(func_name.len()));
+    sub.extend(func_name.as_bytes());
+    let section = "name";
+    let mut content = leb128(section.len());
+    content.extend(section.as_bytes());
+    content.push(1);
+    content.extend(leb128(sub.len()));
+    content.extend(sub);
+    wasm.push(0);
+    wasm.extend(leb128(content.len()));
+    wasm.extend(content);
+    wasm
+}
+
 fn leb128(mut value: usize) -> Vec<u8> {
     let mut bytes = Vec::new();
     loop {

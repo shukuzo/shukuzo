@@ -1001,38 +1001,37 @@ fn trapped(store: &mut Store<Guest>, trap: &wasmtime::Error) -> CallError {
     }
 }
 
-/// The width Wasmtime pads the offset column of its backtrace lines to.
-const RAW_OFFSET_WIDTH: usize = 8;
+/// A Wasmtime backtrace formatted with the six-character hex offset column and Rust demangling
+/// `sc-executor-wasmtime` emits, keeping trap text byte-identical.
+struct FormattedBacktrace<'trace>(&'trace wasmtime::WasmBacktrace);
 
-/// Formats a Wasmtime backtrace with the six-character hex offset column and fourteen-space
-/// inlined-frame indent `sc-executor-wasmtime` emits, keeping trap text byte-identical.
-fn format_backtrace(backtrace: &wasmtime::WasmBacktrace) -> String {
-    let raw = format!("{backtrace}");
-    let mut formatted = String::with_capacity(raw.len());
-    for (index, line) in raw.split('\n').enumerate() {
-        if index > 0 {
-            formatted.push('\n');
+impl fmt::Display for FormattedBacktrace<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "error while executing at wasm backtrace:")?;
+        for (index, frame) in self.0.frames().iter().enumerate() {
+            if index > 0 {
+                writeln!(f)?;
+            }
+            let module = frame.module().name().unwrap_or("<unknown>");
+            write!(f, "  {index:>3}: ")?;
+            if let Some(offset) = frame.module_offset() {
+                write!(f, "{offset:#6x} - ")?;
+            }
+            write!(f, "{module}!")?;
+            match frame.func_name() {
+                Some(name) => match rustc_demangle::try_demangle(name) {
+                    Ok(demangled) => write!(f, "{demangled}")?,
+                    Err(_) => f.write_str(name)?,
+                },
+                None => write!(f, "<wasm function {}>", frame.func_index())?,
+            }
         }
-        if let Some(rest) = line.strip_prefix("                - ") {
-            formatted.push_str("              - ");
-            formatted.push_str(rest);
-        } else if let Some((prefix, rest)) = line.split_once(": ")
-            && let Some((offset, tail)) = rest.split_once(" - ")
-            && offset.len() == RAW_OFFSET_WIDTH
-            && offset.trim_ascii_start().starts_with("0x")
-        {
-            let trimmed =
-                offset.strip_prefix("  ").or_else(|| offset.strip_prefix(' ')).unwrap_or(offset);
-            formatted.push_str(prefix);
-            formatted.push_str(": ");
-            formatted.push_str(trimmed);
-            formatted.push_str(" - ");
-            formatted.push_str(tail);
-        } else {
-            formatted.push_str(line);
-        }
+        Ok(())
     }
-    formatted
+}
+
+fn format_backtrace(backtrace: &wasmtime::WasmBacktrace) -> String {
+    format!("{}", FormattedBacktrace(backtrace))
 }
 
 /// The SDK's error for `failure` of a call of `method`, in `sc-executor`'s words.

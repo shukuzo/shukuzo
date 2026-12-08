@@ -9367,6 +9367,7 @@ dependencies = [
  "hex",
  "parity-scale-codec",
  "parking_lot 0.12.5",
+ "rustc-demangle",
  "sc-allocator",
  "sc-executor",
  "sc-executor-common",

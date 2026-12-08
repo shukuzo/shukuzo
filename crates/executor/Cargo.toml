@@ -13,7 +13,8 @@ bench = false
 [dependencies]
 wasm-encoder.workspace = true
 wasmparser.workspace = true
-wasmtime = { workspace = true, features = ["cache", "cranelift", "demangle", "parallel-compilation", "pooling-allocator", "profiling", "runtime"] }
+rustc-demangle.workspace = true
+wasmtime = { workspace = true, features = ["cache", "cranelift", "parallel-compilation", "pooling-allocator", "profiling", "runtime"] }
 sc-allocator.workspace = true
 sc-executor.workspace = true
 sc-executor-common.workspace = true
