@@ -1810,7 +1810,9 @@ fn flight_statements_at_the_token_bound_complete_on_a_serving_stack() {
                     .unwrap()
                     .block_on(async {
                         let (_scratch, store) = crate::history::tests::genesis_store(4);
-                        let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 1, None);
+                        let head = Head::new(store)
+                            .with_planning_worker(crate::session::tests::planning_worker());
+                        let server = Server::new(Arc::new(head), 64 << 20, 1, None);
                         let connection = Arc::new(Connection::new(16 << 20));
                         let mut statements = deepest(MAX_STATEMENT_TOKENS);
                         let commented =

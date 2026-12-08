@@ -699,7 +699,7 @@ async fn stalled_http_output_releases_its_connection() {
 
 /// A client that reads its output slower than `KEEPALIVE_TIMEOUT` allows for the whole, but never
 /// stops, receives all of it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn slow_http_output_is_written_whole() {
     let (mut client, stream, peer, held) = fixed_buffers().await;
     let (mut connection, _stop) = connection(stream, peer, FIRST_REQUEST);

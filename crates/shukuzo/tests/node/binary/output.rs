@@ -57,6 +57,18 @@ fn chain() -> (shukuzo_test_utils::directory::Scratch, std::path::PathBuf, std::
     (directory, chain, base)
 }
 
+/// The small generated chain's spec and a base path in a fresh directory, for binary lifecycle
+/// tests that do not execute Finney runtime calls.
+fn generated_chain()
+-> (shukuzo_test_utils::directory::Scratch, std::path::PathBuf, std::path::PathBuf) {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let chain = directory.path().join("chain.json");
+    let genesis = shukuzo_test_support::generated::genesis();
+    fs::write(&chain, shukuzo_test_support::generated::document(&[(genesis.hash(), 0)])).unwrap();
+    let base = directory.path().join("base");
+    (directory, chain, base)
+}
+
 /// The service command executes and answers JSON-RPC and SQL with runtime calls through the
 /// client's executor from one store, listening for P2P, JSON-RPC, Flight SQL and Prometheus alone.
 /// `shukuzo status` reads one published observation through JSON-RPC. While it runs, a second
@@ -536,7 +548,7 @@ fn stop_during_start_is_named() {
 
 #[test]
 fn operator_field_filters_keep_server_and_store_announcements() {
-    let (_directory, chain, base) = chain();
+    let (_directory, chain, base) = generated_chain();
     for new in [true, false] {
         let mut process = command(&[]);
         let _ = process.env_remove("RUST_LOG");
@@ -918,7 +930,7 @@ async fn empty_exports_and_persistence_refusals_keep_their_contract() {
 #[test]
 fn public_listeners_warn_once() {
     const STOP: Duration = Duration::from_secs(20);
-    let (_directory, chain, base) = chain();
+    let (_directory, chain, base) = generated_chain();
     for (extra, warned) in
         [(&["--no-prometheus", "--rpc-external"][..], 1), (&["--no-prometheus"][..], 0)]
     {
@@ -942,7 +954,7 @@ fn public_listeners_warn_once() {
 /// start over the same store opens it.
 #[test]
 fn early_stops_exit_cleanly() {
-    let (_directory, chain, base) = chain();
+    let (_directory, chain, base) = generated_chain();
     for cycle in 0..2 {
         let (running, lines) = node(&chain, &base);
         let _ = announcements(&lines, [" INFO  Flight SQL addresses="]);

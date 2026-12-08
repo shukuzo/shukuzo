@@ -1,3 +1,4 @@
+use crate::session::control::{PLANNING_STACK_BYTES, PlanningWorker};
 use crate::session::planning::{self, Planning, Shape};
 use crate::session::{Head, Relations, Session};
 use crate::tables;
@@ -181,6 +182,17 @@ pub(crate) const SCALARS: [&str; 160] = [
     "string_to_array",
 ];
 
+pub(crate) fn planning_worker() -> PlanningWorker {
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .stack_size(PLANNING_STACK_BYTES)
+            .build()
+            .unwrap(),
+    );
+    PlanningWorker::new(move |job| pool.spawn(job))
+}
+
 pub(crate) fn lock_declarations(head: &Head) -> impl Drop + '_ {
     head.runtimes.lock()
 }
@@ -206,16 +218,7 @@ impl Session {
         &mut self.state
     }
 
-    #[expect(
-        closure_returning_async_block,
-        reason = "planning runs the future on a worker and needs it Send"
-    )]
-    pub(crate) async fn prepare(
-        &self,
-        sql: &str,
-        parameters: ParamValues,
-        declarations: bool,
-    ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
+    fn clone_for_planning(&self) -> Self {
         Self {
             state: self.state.clone(),
             information_schema: false,
@@ -227,11 +230,46 @@ impl Session {
             runtimes: Arc::clone(&self.runtimes),
             revision: self.revision,
         }
-        .planning(sql, parameters, move |mut session, sql, parameters| async move {
-            let relations = if declarations { Relations::Declared } else { Relations::Named };
-            session.prepare_inner(&sql, parameters, relations).await
-        })
-        .await
+    }
+
+    #[expect(
+        closure_returning_async_block,
+        reason = "planning runs the future on a worker and needs it Send"
+    )]
+    pub(crate) async fn prepare(
+        &self,
+        sql: &str,
+        parameters: ParamValues,
+        declarations: bool,
+    ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
+        self.clone_for_planning()
+            .planning(sql, parameters, move |mut session, sql, parameters| async move {
+                let relations = if declarations { Relations::Declared } else { Relations::Named };
+                session.prepare_inner(&sql, parameters, relations).await
+            })
+            .await
+    }
+
+    #[expect(
+        closure_returning_async_block,
+        reason = "planning runs the future on a worker and needs it Send"
+    )]
+    async fn plan_bounds(&self, sql: &str) -> Result<(usize, usize, bool), DataFusionError> {
+        self.clone_for_planning()
+            .planning(
+                sql,
+                ParamValues::List(Vec::new()),
+                move |mut session, sql, parameters| async move {
+                    let (plan, statement) =
+                        session.prepare_inner(&sql, parameters, Relations::Named).await?;
+                    let work = statement.control.work();
+                    let callbacks = validation_callbacks(&plan);
+                    let physical =
+                        super::physical_plan(&mut session.state, &plan, &statement.control).await?;
+                    Ok((work, callbacks, !physical.schema().fields().is_empty()))
+                },
+            )
+            .await
     }
 }
 
@@ -542,7 +580,13 @@ async fn token_bound_statements_fit_the_work_budget() {
     };
     let (_directory, store) = crate::history::tests::genesis_store(4);
     let head = store.authority_set().head().unwrap().clone();
-    let mut session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).await.unwrap();
+    let session = Session::new(
+        &Head::new(Arc::clone(&store)).with_planning_worker(planning_worker()),
+        head,
+        64 << 20,
+    )
+    .await
+    .unwrap();
     let mut statements = vec![
         at_bound("SELECT 0", "+0", "", " v"),
         at_bound("SELECT number FROM blocks WHERE number=1", " OR number=0", "", ""),
@@ -580,13 +624,10 @@ async fn token_bound_statements_fit_the_work_budget() {
     }
     statements.push(format!("{}\n-- {}", statements[0], "0+".repeat(bound)));
     for sql in statements {
-        let (plan, statement) =
-            session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap();
-        assert!(statement.control.work() <= planning::MAX_WORK);
-        assert!(validation_callbacks(&plan) <= 2 * planning::MAX_WORK);
-        let physical =
-            super::physical_plan(&mut session.state, &plan, &statement.control).await.unwrap();
-        assert!(!physical.schema().fields().is_empty());
+        let (work, callbacks, has_fields) = session.plan_bounds(&sql).await.unwrap();
+        assert!(work <= planning::MAX_WORK);
+        assert!(callbacks <= 2 * planning::MAX_WORK);
+        assert!(has_fields);
     }
 }
 

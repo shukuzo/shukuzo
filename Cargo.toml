@@ -187,19 +187,21 @@ finality-grandpa = { version = "=0.16.3", default-features = false }
 redb = { path = "vendor/redb" }
 sp-crypto-hashing = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a" }
 
-# Dependencies are CPU-bound in tests and block execution; the SDK builds its own the same way.
+# Build scripts and procedural macros run once at compile time; optimizing them costs more
+# in development and clippy builds than their execution saves.
+[profile.dev.build-override]
+opt-level = 0
+
+# Dependencies are CPU-bound in tests and block execution, so keep light optimization without
+# paying opt-level 3 codegen across the dependency graph in development.
 [profile.dev.package."*"]
 debug = false
-opt-level = 3
-
-# Core and sql build at opt-level 1 in development, where unoptimized frames would not fit
-# the stacks their recursion is bounded for: the decoder and the schema walk recurse to the
-# runtime's call depth on the native stack, and SQL planning recurses through DataFusion's generic
-# tree walks, instantiated here, as deep as the statement token bound lets a tree go.
-[profile.dev.package.shukuzo-core]
 opt-level = 1
 
-[profile.dev.package.shukuzo-sql]
+# Core builds at opt-level 1 in development, where unoptimized frames would not fit the stack
+# its recursion is bounded for: the decoder and the schema walk recurse to the runtime's call
+# depth on the native stack.
+[profile.dev.package.shukuzo-core]
 opt-level = 1
 
 # The store's tests take three times as long with the store unoptimized: code compiled in the store,
@@ -234,7 +236,7 @@ debug = false
 opt-level = 1
 
 [profile.release-test.package.shukuzo-sql]
-opt-level = 1
+opt-level = 0
 
 [profile.release-test.package.shukuzo-store]
 opt-level = 1

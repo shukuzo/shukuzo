@@ -20,9 +20,15 @@ use std::sync::Arc;
 #[path = "../../../tests/sql/slice.rs"]
 mod slice;
 
+fn built_slice() -> &'static slice::Built {
+    static BUILT: std::sync::LazyLock<slice::Built> =
+        std::sync::LazyLock::new(|| slice::build(32, &RANDOMNESS));
+    &BUILT
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history() {
-    let built = slice::build(32, &RANDOMNESS);
+    let built = built_slice();
     let first = shukuzo_test_support::slice::slice().first.0.number;
     let last = built.store.finalized(None).unwrap().unwrap();
     let discovery = include_str!("../../../../../docs/types/metagraph_tables.sql");
@@ -151,7 +157,7 @@ async fn answer(session: &Session, sql: &str) -> (Vec<String>, usize) {
 /// and without dynamic filters and hash repartitioning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn statements_answer_alike_whatever_the_filters_and_partitions() {
-    let built = slice::build(32, &RANDOMNESS);
+    let built = built_slice();
     let head = built.store.finalized(None).unwrap().unwrap();
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/types/finney");
     let mut paths: Vec<_> =
@@ -272,11 +278,12 @@ async fn partitions(session: &mut Session, sql: &str, target: usize) -> Vec<(Str
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partitioned_scans_keep_sql_rows_and_global_limits() {
-    let built = slice::build(32, &RANDOMNESS);
+    let built = built_slice();
     let head = built.store.finalized(None).unwrap().unwrap();
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let last = head.header().number;
-    let mut session = Session::new(&Head::new(built.store), head, 64 << 20).await.unwrap();
+    let mut session =
+        Session::new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).await.unwrap();
     let body = format!("FROM extrinsics WHERE block BETWEEN {first} AND {last}");
     let wide =
         format!("SELECT block, index, call.name AS name, success {body} ORDER BY block, index");
@@ -378,11 +385,12 @@ async fn ordered_limit_sources(session: &mut Session, body: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropping_partitioned_body_stream_refunds_every_worker() {
-    let built = slice::build(32, &RANDOMNESS);
+    let built = built_slice();
     let head = built.store.finalized(None).unwrap().unwrap();
     let first = shukuzo_test_support::slice::slice().first.0.number + 1;
     let last = head.header().number;
-    let mut session = Session::new(&Head::new(built.store), head, 64 << 20).await.unwrap();
+    let mut session =
+        Session::new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).await.unwrap();
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let observed = Arc::new(crate::table::tests::Observations::default());
     let config = session.state_mut().config_mut();
@@ -479,7 +487,7 @@ async fn assert_extrinsic_source_order(session: &Session) {
 
 #[tokio::test]
 async fn extrinsic_bounds_follow_written_columns_and_occurrences() {
-    let built = slice::build(32, &RANDOMNESS);
+    let built = built_slice();
     let tail = built.store.finalized(None).unwrap().unwrap();
     let session = Session::new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).await.unwrap();
     let control = "SELECT count(*) AS n FROM extrinsics WHERE block = 8870600 AND index = 0";
@@ -508,7 +516,7 @@ async fn extrinsic_bounds_follow_written_columns_and_occurrences() {
 
 #[tokio::test]
 async fn variant_inherits_a_correlated_scalar_source() {
-    let built = slice::build(32, &RANDOMNESS);
+    let built = built_slice();
     let tail = built.store.finalized(None).unwrap().unwrap();
     let session = Session::new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).await.unwrap();
     let (expected, _) = answer(
@@ -531,7 +539,7 @@ async fn variant_inherits_a_correlated_scalar_source() {
 
 #[tokio::test]
 async fn history_refusals_name_the_missing_block_or_declaration() {
-    let built = slice::build(32, &RANDOMNESS);
+    let built = built_slice();
     let tail = built.store.finalized(None).unwrap().unwrap();
     let session = Session::new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).await.unwrap();
     assert_eq!(

@@ -12,7 +12,12 @@ use std::fs;
 use std::sync::Arc;
 fn slice_chain() -> &'static shukuzo_store::chain::Chain {
     static CHAIN: std::sync::LazyLock<Arc<shukuzo_store::chain::Chain>> =
-        std::sync::LazyLock::new(|| Arc::clone(committed::build(32).store().chain()));
+        std::sync::LazyLock::new(|| {
+            let directory = shukuzo_test_utils::directory::scratch();
+            Arc::clone(
+                crate::setup::store_chain(directory.path(), committed::chain(32).0.clone()).chain(),
+            )
+        });
     &CHAIN
 }
 

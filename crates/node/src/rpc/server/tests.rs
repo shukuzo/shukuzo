@@ -1463,6 +1463,9 @@ async fn ws_waiting_at_the_request_bound_pauses_reading() {
                     other => panic!("frame {other:x} instead of an answer"),
                 }
             }
+            if answers == CALLS {
+                break;
+            }
             let mut chunk = [0_u8; 1024];
             let read = socket.read(&mut chunk).await.unwrap();
             assert_ne!(read, 0, "closed with calls unanswered");

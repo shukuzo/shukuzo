@@ -36,10 +36,6 @@ pub(crate) struct Built {
 }
 
 impl Built {
-    pub(crate) const fn store(&self) -> &Arc<Store> {
-        &self.store
-    }
-
     pub(crate) fn into_store(self) -> (Arc<Store>, shukuzo_test_utils::directory::Scratch) {
         (self.store, self.directory)
     }

@@ -314,7 +314,11 @@ fn pools(threads: usize) -> crate::Pools {
     crate::Pools { state: pool(), closing: pool(), effects: crate::sync::testing::observed }
 }
 
-fn open(recovery: &Recovery, directory: &Path, threads: usize) -> Result<Arc<Store>, StoreError> {
+fn open_with(
+    recovery: &Recovery,
+    directory: &Path,
+    pools: crate::Pools,
+) -> Result<Arc<Store>, StoreError> {
     Store::open(
         directory,
         Arc::clone(&recovery.chain),
@@ -325,12 +329,16 @@ fn open(recovery: &Recovery, directory: &Path, threads: usize) -> Result<Arc<Sto
         }),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
-            pools: pools(threads),
+            pools,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
         },
         None,
         &crate::testing::RANDOMNESS,
     )
+}
+
+fn open(recovery: &Recovery, directory: &Path, threads: usize) -> Result<Arc<Store>, StoreError> {
+    open_with(recovery, directory, pools(threads))
 }
 
 /// Runs `operation` until the first synchronization of the directory `root` at which `stop`
@@ -990,17 +998,23 @@ fn missing_body_file_keeps_headers() {
 const CREATION_SEEDS: u64 = 4;
 
 /// Opens one recorded creation image, preserving the creation recovery assertions.
-fn recover_creation(recovery: &Recovery, image: &Image, loss: u64, seed: u64, calls: u64) -> bool {
+fn recover_creation(
+    recovery: &Recovery,
+    pools: &crate::Pools,
+    image: &Image,
+    loss: u64,
+    seed: u64,
+    calls: u64,
+) -> bool {
     let directory = shukuzo_test_utils::directory::scratch();
     restore(directory.path(), image);
     let path = directory.path().join("store");
-    let pool = || crate::store::tests::pools();
     let complete = match Store::open_existing(
         &path,
         Arc::clone(&recovery.chain),
         Vec::new(),
         crate::Resources {
-            pools: pool(),
+            pools: pools.clone(),
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
             hasher: crate::SeedableRandomState::fixed(),
         },
@@ -1018,7 +1032,7 @@ fn recover_creation(recovery: &Recovery, image: &Image, loss: u64, seed: u64, ca
             false
         }
     };
-    let store = open(recovery, &path, 1).unwrap();
+    let store = open_with(recovery, &path, pools.clone()).unwrap();
     recovery.bootstrap(&store).unwrap();
     // reason: closing leaves no file of its own in `pending`.
     assert!(match fs::read_dir(path.join("pending")) {
@@ -1031,63 +1045,45 @@ fn recover_creation(recovery: &Recovery, image: &Image, loss: u64, seed: u64, ca
 /// Seeds of the second power loss, during the open that recovers a creation image.
 const RECOVERY_SEEDS: u64 = 2;
 
-/// The image power loss leaves when it strikes before synchronization `loss` of `operation`
-/// under `seed`, made by running `operation` again in a new root that `prepare` fills and that
-/// counts as synchronized.
-fn image_before(
-    loss: u64,
-    seed: u64,
-    prepare: impl FnOnce(&Path),
-    operation: impl FnOnce(&Path),
-) -> Image {
-    let root = shukuzo_test_utils::directory::scratch();
-    prepare(root.path());
-    let mut observed = PowerLoss::new(root.path());
-    let image = Arc::new(Mutex::new(None));
+/// Opens a creation image while power is lost at each synchronization of that open, and opens
+/// each image the second loss leaves to completion. Each second image is checked before the next
+/// is made, so one image is held at a time.
+fn recover_creation_twice(recovery: &Arc<Recovery>, pools: &crate::Pools, image: &Image) {
+    let directory = shukuzo_test_utils::directory::scratch();
+    restore(directory.path(), image);
+    let mut observed = PowerLoss::new(directory.path());
     let observer: Observer = {
-        let (disk, image) = (Arc::clone(&observed.disk), Arc::clone(&image));
+        let (disk, recovery, pools) =
+            (Arc::clone(&observed.disk), Arc::clone(recovery), pools.clone());
         Arc::new(move |_, _, _| {
             if std::thread::panicking() {
                 return;
             }
-            let mut disk = disk.lock();
-            if disk.calls + 1 == loss {
-                disk.random = SplitMix64(seed);
-                *image.lock() = Some(disk.image());
+            for seed in 0..RECOVERY_SEEDS {
+                let second = {
+                    let mut disk = disk.lock();
+                    disk.random = SplitMix64(seed);
+                    disk.image()
+                };
+                let directory = shukuzo_test_utils::directory::scratch();
+                restore(directory.path(), &second);
+                let reopened = open_with(&recovery, &directory.path().join("store"), pools.clone());
+                assert!(
+                    reopened.as_ref().is_ok_and(|store| store.head().is_none()),
+                    "{:?}, names {:?}",
+                    reopened.as_ref().err(),
+                    second.keys().collect::<Vec<_>>()
+                );
             }
         })
     };
     let capturing = observed.before(observer);
-    operation(root.path());
+    let driven = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        drop(open_with(recovery, &directory.path().join("store"), pools.clone()).unwrap());
+    }));
     drop(capturing);
-    let image = image.lock().take();
-    image.expect("the operation reaches the synchronization")
-}
-
-/// Opens a creation image while power is lost at each synchronization of that open, and opens
-/// each image the second loss leaves to completion. Each second image is made again from its
-/// synchronization and seed when it is checked, so one image is held at a time.
-fn recover_creation_twice(recovery: &Recovery, image: &Image) {
-    let recover = |root: &Path| drop(open(recovery, &root.join("store"), 1).unwrap());
-    let directory = shukuzo_test_utils::directory::scratch();
-    restore(directory.path(), image);
-    let counted = PowerLoss::new(directory.path());
-    recover(directory.path());
-    let calls = counted.calls();
-    drop(counted);
-    for loss in 1..=calls {
-        for seed in 0..RECOVERY_SEEDS {
-            let second = image_before(loss, seed, |root| restore(root, image), recover);
-            let directory = shukuzo_test_utils::directory::scratch();
-            restore(directory.path(), &second);
-            let reopened = open(recovery, &directory.path().join("store"), 1);
-            assert!(
-                reopened.as_ref().is_ok_and(|store| store.head().is_none()),
-                "{:?}, names {:?}",
-                reopened.as_ref().err(),
-                second.keys().collect::<Vec<_>>()
-            );
-        }
+    if let Err(panic) = driven {
+        std::panic::resume_unwind(panic);
     }
 }
 
@@ -1095,23 +1091,23 @@ fn recover_creation_twice(recovery: &Recovery, image: &Image) {
 /// names lost, leaves no store, which a reader refuses and opening creates again, or a complete
 /// store; once creation returns, always a complete store. Each synchronization is recorded once,
 /// before it takes effect, and each image is recovered before the next is made. Power lost again
-/// at each synchronization of the open that recovers an image leaves an image that opens; those
-/// images are made again from their synchronization and seed, so one is held at a time.
+/// at each synchronization of the open that recovers an image leaves an image that opens; each
+/// image is checked before the next is made, so one is held at a time.
 #[test]
 fn recorded_creation_images_leave_no_store() {
     let cuts: Arc<[u64]> = (0..CREATION_SEEDS).collect();
     let recovery = Arc::new(Recovery::new());
+    let shared_pools = pools(1);
     let reference = shukuzo_test_utils::directory::scratch();
     let mut observed = PowerLoss::new(reference.path());
     let complete = Arc::new(Mutex::new(Vec::new()));
-    let interrupted = Arc::new(Mutex::new(Vec::new()));
     let observer: Observer = {
-        let (disk, cuts, recovery, complete, interrupted) = (
+        let (disk, cuts, recovery, shared_pools, complete) = (
             Arc::clone(&observed.disk),
             Arc::clone(&cuts),
             Arc::clone(&recovery),
+            shared_pools.clone(),
             Arc::clone(&complete),
-            Arc::clone(&interrupted),
         );
         Arc::new(move |_, _, _| {
             if std::thread::panicking() {
@@ -1124,16 +1120,19 @@ fn recorded_creation_images_leave_no_store() {
                     disk.random = SplitMix64(seed);
                     disk.image()
                 };
-                let recovered = recover_creation(&recovery, &image, loss, seed, loss);
+                let recovered =
+                    recover_creation(&recovery, &shared_pools, &image, loss, seed, loss);
                 complete.lock().push(recovered);
-                interrupted.lock().push((loss, seed));
+                recover_creation_twice(&recovery, &shared_pools, &image);
             }
         })
     };
     let capturing = observed.before(observer);
     let mut store = None;
     let driven = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-        store = Some(open(&recovery, &reference.path().join("store"), 1).unwrap());
+        store = Some(
+            open_with(&recovery, &reference.path().join("store"), shared_pools.clone()).unwrap(),
+        );
         drop(store.take());
     }));
     drop(capturing);
@@ -1150,16 +1149,12 @@ fn recorded_creation_images_leave_no_store() {
             disk.random = SplitMix64(seed);
             disk.image()
         };
-        let recovered = recover_creation(&recovery, &image, calls + 1, seed, calls);
+        let recovered = recover_creation(&recovery, &shared_pools, &image, calls + 1, seed, calls);
         complete.lock().push(recovered);
     }
     let complete = complete.lock();
     assert_eq!(complete.len() as u64, (calls + 1) * CREATION_SEEDS);
     assert!(complete.contains(&true) && complete.contains(&false), "{complete:?}");
-    let create = |root: &Path| drop(open(&recovery, &root.join("store"), 1).unwrap());
-    for &(loss, seed) in interrupted.lock().iter() {
-        recover_creation_twice(&recovery, &image_before(loss, seed, |_| {}, create));
-    }
 }
 
 /// A store opened in a directory while another creates its store there is refused, so it neither
