@@ -1,7 +1,7 @@
 //! Read-only store admission under the lock that opening and recovery keep.
 
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -19,8 +19,9 @@ use crate::StoreError;
 use crate::chain::Persisted;
 use crate::file::{self, Kind, Range, Storage};
 use crate::import::index::identity::{self, Interpretation};
+use crate::nodes::head::Head;
 use crate::pruning::Pruning;
-use crate::state::flat;
+use crate::state::{flat, tries};
 use crate::store::block_times::BlockTimeOrder;
 use crate::store::{
     CHAIN, DRAINED, FLAT_ROWS, KEY_LOOKUP, Lock, METADATA, PRUNING, RAW_FILES, RAW_PENDING,
@@ -61,9 +62,9 @@ pub(crate) struct Existing {
     pub read: ReadTransaction,
     pub chain: Persisted,
     pub pruning: Pruning,
-    /// The first block of each recorded generation drained after the applied range, whose node
-    /// file recovery loads.
-    pub generations: BTreeSet<u32>,
+    /// The tries of the dense head, built as its rows are admitted, where a finalized block
+    /// exists and the flat layout is current.
+    pub dense: Option<Head>,
 }
 
 const _: () = assert!(
@@ -71,9 +72,9 @@ const _: () = assert!(
         == (size_of::<ReadTransaction>()
             + size_of::<Persisted>()
             + size_of::<Pruning>()
-            + size_of::<BTreeSet<u32>>())
+            + size_of::<Option<Head>>())
         .next_multiple_of(align_of::<Existing>()),
-    "an admitted store is its read, chain identity, pruning and generations",
+    "an admitted store is its read, chain identity, pruning and head tries",
 );
 
 /// Which committed roots an inspection reads in a database whose last session did not end
@@ -283,20 +284,20 @@ fn existing(
     let state = self::read(&directory.join(view::FILE), cache_bytes, roots)?;
     open_state_tables(&state)?;
     state_identity(&read, &state)?;
-    flat_rows(&read, &state)?;
+    let dense = flat_rows(&read, &state)?;
     let applied = check_applied(&read, &state)?;
-    let generations = kept_files(directory, &read, &chain, applied.unwrap_or(0))?;
+    kept_files(directory, &read, &chain, applied.unwrap_or(0))?;
     if let Some(block) = applied {
         check_close_frontier(&read, block, chain.blocks_per_file())?;
     }
     crate::execution::admit_directory(directory, roots)?;
-    Ok(Existing { read, chain, pruning, generations })
+    Ok(Existing { read, chain, pruning, dense })
 }
 
 /// The subdirectories a store owns, each a directory of its own wherever it exists, so that
 /// enumerating or removing their entries stays inside the store. Any other file at one of these
 /// names does not open as the directory it names.
-const OWNED: [&str; 3] = [crate::nodes::file::DIRECTORY, "pending", "executions"];
+const OWNED: [&str; 2] = ["pending", "executions"];
 
 fn owned_directories(directory: &Path) -> Result<(), StoreError> {
     for name in OWNED {
@@ -332,19 +333,24 @@ fn state_identity(chain: &ReadTransaction, state: &ReadTransaction) -> Result<()
     }
 }
 
-fn flat_rows(chain: &ReadTransaction, state: &ReadTransaction) -> Result<(), StoreError> {
+/// Admits the flat rows, building the head's tries as it reads the head rows, before the open
+/// writes anything, so a refused open changes nothing; before the first finalized block no
+/// state has tries.
+fn flat_rows(chain: &ReadTransaction, state: &ReadTransaction) -> Result<Option<Head>, StoreError> {
     let revision = chain.open_table(METADATA)?.get(FLAT_ROWS)?.map(|row| row.value());
     if revision != Some(flat::VERSION) {
         return Err(StoreError::UnsupportedFlatRevision { found: revision });
     }
     // reason: the open upgrades a flat state of the earlier layout, checking each row it moves.
     if view::layout(state)? == Some(flat::upgrade::FROM) {
-        return Ok(());
+        return Ok(None);
     }
-    check_flat(state, flat::MAIN.head, flat::admit_head)?;
     check_flat(state, flat::MAIN.graves, flat::admit_grave)?;
-    check_flat(state, flat::CHILDREN.head, flat::admit_head)?;
-    check_flat(state, flat::CHILDREN.graves, flat::admit_grave)
+    check_flat(state, flat::CHILDREN.graves, flat::admit_grave)?;
+    match resume(chain)? {
+        Some(_) => tries::dense(state).map(Some),
+        None => Ok(None),
+    }
 }
 
 fn check_flat<K: redb::Key + 'static, V: redb::Value + 'static>(
@@ -409,7 +415,7 @@ fn kept_files(
     read: &ReadTransaction,
     chain: &Persisted,
     applied: u32,
-) -> Result<BTreeSet<u32>, StoreError> {
+) -> Result<(), StoreError> {
     let mut packed = BTreeMap::new();
     let mut journals = BTreeMap::new();
     let drained = match read.open_table(DRAINED)?.get(())? {
@@ -467,7 +473,7 @@ fn kept_files(
         let (encoded, _) = key.value();
         let _ = catalogue_kind(encoded)?;
     }
-    node_files(directory, journals, applied, drained)
+    drained_segments(journals, applied, drained)
 }
 
 struct AdmittedBinding {
@@ -524,61 +530,23 @@ fn admit_binding(
     .map_err(|error| file::raw::local_error(file, None, error))
 }
 
-/// The recorded generations drained after the applied block, each beginning where the one
-/// before it ended, whose node files are checked.
-fn node_files(
-    directory: &Path,
-    journals: BTreeMap<u32, u32>,
+/// Refuses unless the recorded segments drained after the applied block each begin where the
+/// one before them ended and together reach the drained block: open builds the drained state's
+/// tries from the segments' keys.
+fn drained_segments(
+    segments: BTreeMap<u32, u32>,
     applied: u32,
     drained: u32,
-) -> Result<BTreeSet<u32>, StoreError> {
+) -> Result<(), StoreError> {
     let mut before = applied;
-    let mut generations = BTreeSet::new();
-    for (first, end) in journals {
+    for (first, end) in segments {
         if before.checked_add(1) != Some(first) || end < first || end > drained {
             return Err(StoreError::RecordMismatch);
         }
-        crate::nodes::file::admit(directory, first)?;
-        let _ = generations.insert(first);
         before = end;
     }
     if before < drained {
         return Err(StoreError::RecordMismatch);
-    }
-    node_names(directory, &generations, applied, drained)?;
-    Ok(generations)
-}
-
-/// Every name in the node directory is a recorded generation recovery loads, or one it removes:
-/// a generation outside the unapplied blocks, which closing applied or no drain recorded, or a
-/// writer's temporary. Any other name is refused before recovery.
-fn node_names(
-    directory: &Path,
-    generations: &BTreeSet<u32>,
-    applied: u32,
-    drained: u32,
-) -> Result<(), StoreError> {
-    let entries = match fs::read_dir(directory.join(crate::nodes::file::DIRECTORY)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(StoreError::Inspect(error)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(StoreError::Inspect)?;
-        if !entry.metadata().map_err(StoreError::Inspect)?.is_file() {
-            return Err(unexpected(&entry));
-        }
-        let name = entry.file_name();
-        match name.to_str().and_then(crate::nodes::file::generation) {
-            Some(first) if applied < first && first <= drained => {
-                if !generations.contains(&first) {
-                    return Err(unexpected(&entry));
-                }
-            }
-            Some(_) => {}
-            None if crate::nodes::file::temporary(&name) => {}
-            None => return Err(unexpected(&entry)),
-        }
     }
     Ok(())
 }
@@ -667,11 +635,6 @@ fn retire_from<V: redb::Value + 'static>(
         Some(error) => Err(error),
         None => Ok(changed),
     }
-}
-
-/// The refusal of `entry`, a name the node directory's format does not declare.
-fn unexpected(entry: &fs::DirEntry) -> StoreError {
-    StoreError::UnexpectedEntry { name: named(&entry.path()) }
 }
 
 fn read(path: &Path, cache_bytes: u64, roots: Roots) -> Result<ReadTransaction, StoreError> {

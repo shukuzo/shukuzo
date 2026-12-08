@@ -1,5 +1,4 @@
 use crate::close::{Flush, Removed, Written};
-use crate::generation::Generation;
 use crate::store::blockchain::HASH_LEN;
 use crate::store::{DRAINED, LiveGeneration, MERKLE};
 use crate::{Store, StoreError};
@@ -12,9 +11,9 @@ use std::sync::Arc;
 )]
 impl Store {
     /// Records the oldest frozen generation if it ends at or before `through`. Its segments
-    /// and node file reach stable storage before one transaction records them with the drained
-    /// state. Its blocks are released after installation, before another drain can start.
-    /// Flat rows and branch rows wait for the range's close. The closing owner admits nothing.
+    /// reach stable storage before one transaction records them with the drained state. Its
+    /// blocks are released after installation, before another drain can start. Flat rows wait
+    /// for the range's close. The closing owner admits nothing.
     pub(crate) fn drain(
         &self,
         _closing: &MutexGuard<'_, Option<(u32, sp_core::H256)>>,
@@ -32,8 +31,6 @@ impl Store {
         crate::probe::count(crate::probe::Site::DrainSelected, 1);
         let published = self.core.published.load_full();
         let base = published.read.open_table(MERKLE)?;
-        // reason: only the closing owner changes the node indexes, at a drain or a close.
-        let mut nodes = published.published.nodes.clone();
         // reason: only the closing owner clears a frozen generation, after recording it.
         let payloads =
             generation.payloads().expect("a frozen generation keeps its payloads until its drain");
@@ -44,8 +41,6 @@ impl Store {
             &payloads,
             || crate::close::segment::merkle::parent(&base),
         )?;
-        let file = self.write_nodes(&generation, first)?;
-        crate::nodes::file::extend(&mut nodes, file, self.chain().blocks_per_file())?;
         self.sync_prepared(payloads.len(), written.len());
         let removed = self.removals(&written)?;
         // reason: minting the segments' identities needs the files lock; readers hold their
@@ -74,7 +69,6 @@ impl Store {
                         .cloned()
                         .collect(),
                 );
-                next.nodes = nodes.clone();
                 crate::close::segment::merkle::apply(
                     &base,
                     &payloads,
@@ -95,33 +89,12 @@ impl Store {
         Ok(true)
     }
 
-    /// Reports the prepared `blocks` and `segments`, then brings the segments and the node file
-    /// to stable storage.
+    /// Reports the prepared `blocks` and `segments`, then brings the segments to stable storage.
     fn sync_prepared(&self, blocks: usize, segments: usize) {
         crate::probe::count(crate::probe::Site::DrainBlocks, blocks);
         crate::probe::count(crate::probe::Site::DrainOutputs, segments);
         crate::probe::reach(crate::probe::Site::DrainPreparing);
         crate::close::synced(&self.core.directory, &self.core.writes);
-        crate::nodes::file::synced(&self.core.directory, &self.core.writes);
-    }
-
-    /// Writes the node file of `generation`, whose first block is `first`, from its journals.
-    fn write_nodes(
-        &self,
-        generation: &Generation,
-        first: u32,
-    ) -> Result<Arc<crate::nodes::file::File>, StoreError> {
-        let journals: Vec<_> =
-            generation.handles().iter().map(crate::state::BlockOverlay::journal_source).collect();
-        let file = crate::nodes::file::write(
-            &self.core.directory,
-            &self.core.writes,
-            first,
-            journals.iter().map(|journal| journal.cursor()),
-        )?;
-        crate::probe::count(crate::probe::Site::DrainLoaded, journals.len());
-        drop(journals);
-        Ok(file)
     }
 
     /// The identities each of `written` replaces.

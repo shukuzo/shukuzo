@@ -10,7 +10,6 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_state_machine::Backend as _;
-use sp_storage::StateVersion;
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
 
 use crate::execution::{Backend, Start, trie};
@@ -374,11 +373,11 @@ impl Run {
         &mut self,
         hash: &H256,
         prepared: crate::prepare::Prepared,
-        version: StateVersion,
     ) -> Result<(), StoreError> {
         let previous = self.backend.state_at_current();
         let mut tallies = BTreeMap::<_, i64>::new();
-        let computed = prepared.into_update().canonicalized_with(
+        let (update, version) = prepared.into_parts();
+        let computed = update.canonicalized_with(
             version,
             &|node, position| previous.node(node, &position),
             |child, key, was, value| {
@@ -592,7 +591,7 @@ mod tests {
             &mut self,
             hash: H256,
             changes: StorageChanges<BlakeTwo256>,
-            version: StateVersion,
+            version: sp_storage::StateVersion,
         ) -> Result<(), StoreError> {
             let scope = self.backend.scope();
             let previous = self.backend.state_at_current();
@@ -612,7 +611,7 @@ mod tests {
                 version,
             );
             drop(previous);
-            self.apply(&hash, scope.finish()?, version)
+            self.apply(&hash, scope.finish()?)
         }
     }
 }

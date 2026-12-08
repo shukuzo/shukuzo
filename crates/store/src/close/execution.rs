@@ -836,7 +836,6 @@ pub(crate) mod tests {
                         // floors.
                         successor.catalogue = Default::default();
                         successor.indexes = Default::default();
-                        successor.nodes = Default::default();
                         let successor = observed
                             .core()
                             .viewing(&successor, Arc::clone(&successor.view))

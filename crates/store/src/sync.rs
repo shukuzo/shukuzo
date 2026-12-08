@@ -35,7 +35,7 @@ pub(crate) fn commit_unflushed(
     Ok(())
 }
 
-/// One synchronization a store or a node file asks for.
+/// One synchronization a store asks for.
 #[derive(Debug, Clone, Copy)]
 pub struct Synchronization<'file> {
     /// The file or directory to synchronize.

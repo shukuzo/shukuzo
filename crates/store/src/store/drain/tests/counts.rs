@@ -18,9 +18,6 @@ use crate::store::backend::tests::{Signed, finalize, import};
 struct Counts {
     generations: usize,
     blocks: usize,
-    journals: usize,
-    reloads: usize,
-    reload_bytes: usize,
     outputs: usize,
     preparation_peak: usize,
     prepared_bytes: usize,
@@ -32,7 +29,6 @@ fn watch() -> crate::probe::tests::Watch<Counts> {
     use crate::probe::Site;
     crate::probe::tests::Watch::new(|counts: &mut Counts, site, amount| match site {
         Site::DrainSelected => counts.generations = counts.generations.max(amount),
-        Site::DrainLoaded => counts.journals = counts.journals.max(amount),
         Site::DrainBlocks => counts.blocks = counts.blocks.max(amount),
         Site::DrainOutputs => counts.outputs = counts.outputs.max(amount),
         Site::DrainPreparing => {
@@ -102,18 +98,17 @@ fn held_with(
     let route: Vec<_> = held.states.iter().map(|(header, _)| header).collect();
     finalize(&held.store, &route, chain.justify(route.last().unwrap()), Vec::new()).unwrap();
     assert_eq!(held.store.core.published.load().commit, commit + 1);
-    let handles: Vec<_> = held
+    let held_blocks: usize = held
         .store
         .overlay
         .read()
         .generations
         .iter()
-        .flat_map(|crate::store::LiveGeneration { ordinal: _, blocks: _, generation }| {
-            generation.handles()
+        .map(|crate::store::LiveGeneration { ordinal: _, blocks: _, generation }| {
+            generation.handles().len()
         })
-        .collect();
-    assert_eq!(handles.len(), usize::try_from(blocks).unwrap());
-    assert!(handles.iter().all(|handle| handle.spilled() == (cache_bytes == 0)));
+        .sum();
+    assert_eq!(held_blocks, usize::try_from(blocks).unwrap());
     verify(&held);
     held
 }
@@ -167,30 +162,17 @@ fn workspace_measurement(entries: u32) -> Workspace {
     let drained_counts = watch();
     let closing = held.store.closing.lock();
     let window = crate::tests::merkle::Window::new();
-    let reading = crate::tests::journals::Reading::new();
     let (drained, peak, arrays) =
         crate::tests::allocated_sizes(sizes, || held.store.drain(&closing, None).unwrap());
-    let journals = reading.counts();
-    drop(reading);
     let (rows_live, rows_peak) = window.counts();
     drop(window);
     let live = crate::tests::live();
     let prepared = drained_counts.get();
     writeln!(
         std::io::stdout().lock(),
-        "merkle inventory_rows={inventory_rows} changed_blocks={SEGMENT_BLOCKS} changed_entries={changes} array_sizes={sizes:?} inventory_arrays={arrays:?} parent_rows_peak={rows_peak} preparation_peak={} prepared_bytes={} call_peak={peak} live_delta={live} reloads={} reload_bytes={} cursor_peak={} record_peak={} record_bytes_peak={} output_bytes={} writer_buffer_peak={} reader_buffer_peak={}",
-        prepared.preparation_peak, prepared.prepared_bytes, journals.peak, journals.peak_bytes,
-        journals.peak_cursors, journals.peak_records, journals.peak_record_bytes, journals.encoded_bytes,
-        journals.peak_writer_bytes, journals.peak_reader_bytes,
+        "merkle inventory_rows={inventory_rows} changed_blocks={SEGMENT_BLOCKS} changed_entries={changes} array_sizes={sizes:?} inventory_arrays={arrays:?} parent_rows_peak={rows_peak} preparation_peak={} prepared_bytes={} call_peak={peak} live_delta={live}",
+        prepared.preparation_peak, prepared.prepared_bytes,
     ).unwrap();
-    assert_eq!((journals.live, journals.live_bytes, journals.peak), (0, 0, 0));
-    assert_eq!(
-        (journals.live_cursors, journals.live_records, journals.live_record_bytes),
-        (0, 0, 0)
-    );
-    assert_eq!((journals.live_writer_bytes, journals.live_reader_bytes), (0, 0));
-    assert!(journals.peak_cursors <= segment());
-    assert!(journals.peak_records <= 2 * segment());
     assert_eq!(rows_live, 0);
     assert!(drained);
     assert_eq!(super::merkle::inventory(&held.store), expected);
@@ -266,26 +248,16 @@ fn measure(held: &Held, cache_bytes: u64) -> Vec<Counts> {
         let mut context = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut changed).poll(&mut context).is_pending());
         let drained_counts = watch();
-        let reading = crate::tests::journals::Reading::new();
         let (drained, peak) = crate::tests::allocated(|| store.drain(&closing, None).unwrap());
-        let reads = reading.counts();
-        drop(reading);
-        assert_eq!(reads.live, 0, "{reads:?}");
-        assert_eq!(reads.live_bytes, 0, "{reads:?}");
         assert!(drained);
         let mut counts = drained_counts.get();
-        counts.reloads = reads.peak;
-        counts.reload_bytes = reads.peak_bytes;
         counts.call_peak = peak;
         writeln!(
             std::io::stdout().lock(),
-            "drain blocks={} cache_bytes={cache_bytes} ordinal={ordinal} generations={} held_blocks={} journals={} reloads={} reload_bytes={} outputs={} preparation_peak={} prepared_bytes={} call_peak={peak}",
+            "drain blocks={} cache_bytes={cache_bytes} ordinal={ordinal} generations={} held_blocks={} outputs={} preparation_peak={} prepared_bytes={} call_peak={peak}",
             held.states.len(),
             counts.generations,
             counts.blocks,
-            counts.journals,
-            counts.reloads,
-            counts.reload_bytes,
             counts.outputs,
             counts.preparation_peak,
             counts.prepared_bytes,
@@ -336,9 +308,6 @@ fn drain_workspace_is_one_segment_after_finality() {
             for sample in samples {
                 assert_eq!(sample.generations, 1, "{blocks} blocks: {sample:?}");
                 assert!(sample.blocks <= segment(), "{sample:?}");
-                assert!(sample.journals <= segment(), "{sample:?}");
-                assert!(sample.reloads <= segment(), "{sample:?}");
-                assert!(sample.reload_bytes <= control.reload_bytes, "{sample:?}");
                 assert!(sample.outputs <= control.outputs, "{sample:?}");
                 // A writer's fixed workspace also covers initialization beside a segment's
                 // retained output; neither allowance depends on the finalized route length.
@@ -352,60 +321,6 @@ fn drain_workspace_is_one_segment_after_finality() {
             }
         }
     }
-}
-
-#[test]
-fn journal_buffers_loaded_after_preparation_are_counted() {
-    let held = held(256, 15, 4096, 0);
-    let reading = crate::tests::journals::Reading::new();
-    crate::probe::reach(crate::probe::Site::DrainPreparing);
-    let handles: Vec<_> = held
-        .store
-        .overlay
-        .read()
-        .generations
-        .iter()
-        .flat_map(|crate::store::LiveGeneration { ordinal: _, blocks: _, generation }| {
-            generation.handles()
-        })
-        .collect();
-    let journals: Result<Vec<_>, _> = handles.into_iter().map(|handle| handle.journal()).collect();
-    let journals = journals.unwrap();
-    let bytes = journals.iter().map(|journal| journal.bytes().len()).sum::<usize>();
-    let counts = reading.counts();
-    assert_eq!(counts.live, 256);
-    assert_eq!(counts.peak, 256);
-    assert!(counts.peak > segment());
-    assert_eq!(counts.live_bytes, bytes);
-    assert_eq!(counts.peak_bytes, bytes);
-    drop(journals);
-    let released = reading.counts();
-    assert_eq!(released.live, 0);
-    assert_eq!(released.live_bytes, 0);
-    assert_eq!(released.peak, 256);
-    assert_eq!(released.peak_bytes, bytes);
-}
-
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test moves a loaded journal to another thread to observe its drop in the original count"
-)]
-fn journal_drop_on_another_thread_returns_its_count() {
-    let held = held(1, 15, 4096, 0);
-    let mut handles = held.store.overlay.read().generations.front().unwrap().generation.handles();
-    let handle = handles.pop().unwrap();
-    let reading = crate::tests::journals::Reading::new();
-    let journal = handle.journal().unwrap();
-    let bytes = journal.bytes().len();
-    assert_eq!(reading.counts().live, 1);
-    assert_eq!(reading.counts().live_bytes, bytes);
-    std::thread::scope(|scope| scope.spawn(move || drop(journal)).join().unwrap());
-    let counts = reading.counts();
-    assert_eq!(counts.live, 0);
-    assert_eq!(counts.live_bytes, 0);
-    assert_eq!(counts.peak, 1);
-    assert_eq!(counts.peak_bytes, bytes);
 }
 
 #[test]
@@ -432,33 +347,4 @@ fn close_drains_every_eligible_segment_before_marking_the_head() {
         assert_eq!(held.store.close().unwrap(), None);
         verify(&held);
     }
-}
-
-#[test]
-fn spilled_journals_reopen_held_and_drain() {
-    let key = key(0);
-    let mut history = super::History::new(32, Vec::new());
-    history.store.core.held.limit(0);
-    for number in 32..64_u32 {
-        let _ = history
-            .commit(vec![(key.clone(), Some(vec![u8::try_from(number).unwrap(); 64]))], Vec::new());
-    }
-    let crate::store::LiveGeneration { ordinal: _, blocks: _, generation } =
-        history.store.overlay.read().frozen().unwrap();
-    let handles = generation.handles();
-    assert!(handles.iter().all(crate::state::BlockOverlay::spilled));
-    let before = history.store.core.published.load_full();
-    assert_eq!(before.published.drained(), 31);
-    drop(handles);
-    drop(generation);
-    drop(before);
-    let history = history.reopened();
-    assert_eq!(history.store.core.published.load().published.drained(), 31);
-    history.verify(core::slice::from_ref(&key), &[]);
-    {
-        let closing = history.store.closing.lock();
-        assert!(history.store.drain(&closing, None).unwrap());
-    }
-    assert_eq!(history.store.core.published.load().published.drained(), 63);
-    history.verify(core::slice::from_ref(&key), &[]);
 }

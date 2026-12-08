@@ -72,7 +72,7 @@ fn child(
 }
 
 /// A closed historical block's and an unfinalized block's repeated reads, through two States
-/// `state_at` built separately, reach the source once per key.
+/// `state_at` built separately, reach the source at most once per key.
 #[test]
 fn value_cache_answers_repeats_from_one_source_read() {
     let chain = Signed::new();
@@ -98,9 +98,12 @@ fn value_cache_answers_repeats_from_one_source_read() {
         NewBlockState::Best,
     );
     let keys = [key(0), key(1), key(2), key(3)];
-    for (header, expected) in [
-        (&first, [Some(vec![1; 40]), Some(vec![1; 4]), None, None]),
-        (&third, [None, Some(vec![1; 4]), Some(vec![2; 40]), Some(vec![3; 40])]),
+    // The head's cached values outlive its advances. The import of `first` read keys 0 and 1 at
+    // its parent, the head then, to find the leaves its writes reach, and each advance since
+    // updated them in place, so at `third`, the head now, only keys 2 and 3 reach the source.
+    for (header, expected, sourced) in [
+        (&first, [Some(vec![1; 40]), Some(vec![1; 4]), None, None], 4),
+        (&third, [None, Some(vec![1; 4]), Some(vec![2; 40]), Some(vec![3; 40])], 2),
     ] {
         let states = [opened(&store, header), opened(&store, header)];
         crate::probe::tests::clear(crate::probe::Site::ValueRead);
@@ -112,8 +115,8 @@ fn value_cache_answers_repeats_from_one_source_read() {
         }
         assert_eq!(
             crate::probe::tests::counted(crate::probe::Site::ValueRead),
-            keys.len(),
-            "block {}: each key reaches the source once",
+            sourced,
+            "block {}: each key reaches the source at most once",
             header.number
         );
     }

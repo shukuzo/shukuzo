@@ -1118,19 +1118,8 @@ impl Store {
                         successor = proven;
                         // reason: the prepared execution stands in for the SDK client's, which
                         // refuses a block whose root differs from its header's as this error.
-                        Materialized::from_prepared(parent, header.clone(), &hash, version, result)
-                            .map_err(|error| {
-                                if matches!(
-                                    error,
-                                    StoreError::StateRootMismatch { block: _, found: _ }
-                                ) {
-                                    StoreError::CallClient(Box::new(
-                                        sp_blockchain::Error::InvalidStateRoot,
-                                    ))
-                                } else {
-                                    error
-                                }
-                            })
+                        Materialized::from_prepared(parent, header.clone(), &hash, result)
+                            .map_err(client_refusal)
                     }
                     // reason: the take above accepts only a prepared result.
                     Some((_, crate::prepare::Handoff::Received(_))) => {
@@ -1199,8 +1188,11 @@ impl Store {
                     let materialized = Materialized::reloaded(&parent, header.clone(), &changes)
                         .map_err(|error| super::unsupported::refusal(header.number, error))?;
                     let held = &self.core.published.load_full().published.held;
-                    let Some(held) = held.commit(&header.parent_hash, &hash, &materialized.changes)
-                    else {
+                    // reason: a block over a held parent has tries; one without them has no held
+                    // parent either.
+                    let Some(held) = materialized.overlay.head().cloned().and_then(|head| {
+                        held.commit(&header.parent_hash, &hash, &materialized.changes, head)
+                    }) else {
                         return Err(StoreError::MissingRecord);
                     };
                     self.core.install_held(held)?;
@@ -1763,6 +1755,15 @@ impl Store {
     }
 }
 
+/// `error`, where it is a root other than the header's, as the SDK client refuses it.
+fn client_refusal(error: StoreError) -> StoreError {
+    if matches!(error, StoreError::StateRootMismatch { block: _, found: _ }) {
+        StoreError::CallClient(Box::new(sp_blockchain::Error::InvalidStateRoot))
+    } else {
+        error
+    }
+}
+
 impl backend::Backend<Block> for Store {
     type BlockImportOperation = BlockImportOperation;
     type Blockchain = Self;
@@ -2059,6 +2060,7 @@ impl LocalBackend<Block> for Store {}
 #[cfg(test)]
 pub(crate) mod tests {
     mod backlog;
+    mod head_tries;
     mod held_blocks;
     mod held_nodes;
     mod held_pages;
@@ -4330,82 +4332,10 @@ pub(crate) mod tests {
         assert!(store.tree.read().get(&fork[0].hash()).is_none());
     }
 
+    /// A main value whose bytes are a child trie's branch node, removed while the child keeps
+    /// that branch, leaves the child readable through drain and reopen.
     #[test]
-    fn committed_trie_journal_has_no_inert_zero_reference_rows() {
-        let rows: StorageCollection =
-            (0..64_u8).map(|index| (vec![0x10, index], Some(vec![index; 64]))).collect();
-        let chain = Signed::bootstrapped(vec![(None, rows.clone())]);
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), None);
-        let mut changes = rows;
-        changes.last_mut().unwrap().1 = Some(vec![0xFF; 64]);
-        let parent = store.state_at(chain.headers[0].hash(), TrieCacheContext::Untrusted).unwrap();
-        let (root, mut transaction) = parent.full_storage_root(
-            changes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-            core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
-            StateVersion::V1,
-        );
-        assert!(transaction.clone().drain().values().any(|(_, count)| *count == 0));
-        transaction.purge();
-        let expected = transaction.drain().into_iter().collect::<BTreeMap<_, _>>();
-        drop(parent);
-        let header = Header {
-            number: chain.headers[0].number + 1,
-            parent_hash: chain.headers[0].hash(),
-            state_root: root,
-            extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
-            digest: Default::default(),
-        };
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
-        let check = |store: &Store| {
-            let journal = crate::store::tests::journal(
-                store,
-                &crate::block::Key { number: header.number, hash: header.hash().0 },
-            )
-            .unwrap();
-            let mut native = BTreeMap::new();
-            for node in journal.nodes() {
-                let (count, branch) = journal.counts(&node);
-                if count != 0 {
-                    assert!(
-                        native.insert(node.key().to_vec(), (node.node().to_vec(), count)).is_none()
-                    );
-                }
-                assert!(
-                    count != 0 || branch != 0,
-                    "inert SDK node entered the committed journal: {:?}",
-                    node.key()
-                );
-            }
-            for (key, count, branch) in journal.references() {
-                if count != 0 {
-                    assert!(native.insert(key.to_vec(), (Vec::new(), count)).is_none());
-                }
-                assert_ne!(
-                    (count, branch),
-                    (0, 0),
-                    "inert SDK reference entered the committed journal"
-                );
-            }
-            assert_eq!(native, expected, "committed native projection equals the SDK after purge");
-            assert_eq!(
-                store
-                    .state_at(header.hash(), TrieCacheContext::Untrusted)
-                    .unwrap()
-                    .storage(&[0x10, 63])
-                    .unwrap(),
-                Some(vec![0xFF; 64])
-            );
-        };
-        check(&store);
-        drop(store);
-        let store = reopen(&chain, &directory);
-        check(&store);
-    }
-
-    /// Reopening charges each held block's changes and index to their accounts exactly as import did.
-    #[test]
-    fn sdk_record_aliases_keep_the_child_branch_through_drain() {
+    fn value_aliasing_a_child_branch_reads_through_drain() {
         let namespace = [0x40; 32];
         let child = ChildInfo::new_default(&namespace);
         let children: StorageCollection =
@@ -4417,7 +4347,6 @@ pub(crate) mod tests {
             StateVersion::V1,
         );
         let branch = child_records.raw(&root, (&namespace, None)).unwrap().0.clone();
-        let record_key = sp_trie::prefixed_key::<BlakeTwo256>(&root, (&namespace, None));
         for raw_value in [true, false] {
             let main_keys = children
                 .iter()
@@ -4459,10 +4388,6 @@ pub(crate) mod tests {
                 )),
                 StateVersion::V1,
             );
-            assert_eq!(
-                transaction.raw(&root, (&namespace, None)).unwrap().1,
-                if raw_value { 0 } else { -1 }
-            );
             let header = Header {
                 number: chain.headers[0].number + 1,
                 parent_hash: chain.headers[0].hash(),
@@ -4492,27 +4417,6 @@ pub(crate) mod tests {
                 state
             };
             let changes = {
-                let journal = crate::store::tests::journal(
-                    &store,
-                    &crate::block::Key { number: header.number, hash: header.hash().0 },
-                )
-                .unwrap();
-                if raw_value {
-                    let node =
-                        journal.nodes().find(|node| node.key() == record_key.as_slice()).unwrap();
-                    assert_eq!(
-                        journal.counts(&node),
-                        (0, 1),
-                        "one raw-value reference becomes a branch reference"
-                    );
-                } else {
-                    let reference = journal
-                        .references()
-                        .find(|(key, ..)| *key == record_key.as_slice())
-                        .map(|(_, count, branch)| (count, branch))
-                        .unwrap();
-                    assert_eq!(reference, (-1, -1), "one of two branch contexts is removed");
-                }
                 let tree = store.tree.read();
                 let (block, _) = tree.get(&header.hash()).unwrap().state.as_ref().unwrap();
                 Arc::downgrade(&block.changes)
@@ -4525,19 +4429,6 @@ pub(crate) mod tests {
             finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
             drop(check(&store));
             crate::store::tests::drain(&store);
-            let branches = |store: &Store| {
-                let read = store.core.state.begin_read().unwrap();
-                let table = read.open_table(crate::nodes::branches::BRANCHES).unwrap();
-                table.get(record_key.as_slice()).unwrap().map(|row| {
-                    let (count, node) = row.value();
-                    (count, node.to_vec())
-                })
-            };
-            assert_eq!(
-                branches(&store),
-                (!raw_value).then(|| (2, branch.clone())),
-                "the drain leaves the branch rows to the range's close"
-            );
             drop(check(&store));
             crate::nodes::tests::clear(&store.nodes);
             assert_eq!(
@@ -4549,9 +4440,9 @@ pub(crate) mod tests {
             finalize(&store, &[&next], chain.justify(&next), Vec::new()).unwrap();
             store.close_all().unwrap();
             assert_eq!(
-                branches(&store),
-                Some((1, branch.clone())),
-                "the range's close applies the branch reference"
+                store.state().unwrap().as_trie_backend().child_storage(&child, &[0x10]).unwrap(),
+                Some(vec![1; 40]),
+                "the range's close keeps the child readable"
             );
         }
     }
@@ -4747,9 +4638,10 @@ pub(crate) mod tests {
         assert_eq!(held.merkle().unwrap().root(), headers[2].state_root);
     }
 
-    /// Open compares the root of the merkle values it publishes with the finalized header's
-    /// state root: a well-formed altered value in the merkle table of a store drained through
-    /// its finalized head, which no replay covers, refuses the open.
+    /// Open compares the root of the tries it rebuilds from the drained state's rows with the
+    /// root of the merkle values it publishes: a well-formed altered value in the merkle table of
+    /// a store drained through its finalized head, which no replay covers, refuses the open at
+    /// the drained block.
     #[test]
     fn an_open_refuses_merkle_values_whose_root_is_not_the_finalized_header() {
         let chain = Signed::new();
@@ -4804,7 +4696,10 @@ pub(crate) mod tests {
             panic!("an open over altered merkle values succeeded");
         };
         assert_eq!(refused.kind(), crate::ErrorKind::Backend, "{refused}");
-        assert!(matches!(refused, StoreError::RecordMismatch), "{refused}");
+        assert!(
+            matches!(refused, StoreError::RebuiltRootMismatch { block, roots: _ } if block == headers[1].number),
+            "{refused}"
+        );
     }
 
     /// Each frozen generation records in its own transaction and releases before the next one.
@@ -6735,73 +6630,6 @@ pub(crate) mod tests {
         drop(store);
         let store = reopen(&chain, &directory);
         check(&store);
-    }
-
-    #[test]
-    fn finality_keeps_shared_sdk_records() {
-        let chain = Signed::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), None);
-        let (header, changes) =
-            chain.child(&store, &chain.headers[0], (b"owned", vec![7; 1024]), &[]);
-        let parent =
-            Backend::state_at(&*store, header.parent_hash, TrieCacheContext::Untrusted).unwrap();
-        let held = Materialized::new(
-            &parent,
-            Unfinalized::new(
-                header.clone(),
-                changes,
-                Vec::new(),
-                StateVersion::V1,
-                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-            ),
-        )
-        .unwrap();
-        drop(parent);
-        let expected = held
-            .overlay
-            .journal()
-            .unwrap()
-            .nodes()
-            .map(|node| (node.key().to_vec(), node.node().to_vec()))
-            .collect::<Vec<_>>();
-        assert_ne!(expected, []);
-        let mut authorities = store.authority_set();
-        let finalized = authorities
-            .follow(
-                &header,
-                Some(&chain.justify(&header)),
-                authorities.set_id(),
-                &authorities.voters(),
-            )
-            .unwrap();
-        crate::nodes::tests::clear(&store.nodes);
-        store
-            .write_blocks(
-                &crate::store::Finalization {
-                    disposition: FinalityDisposition::Head,
-                    last: Finalizing {
-                        held: Arc::new(held),
-                        body: Some((Arc::new(Vec::new()), StateVersion::V0)),
-                        blob: Some(StateVersion::V0),
-                        finalized,
-                    },
-                    prefix: Vec::new(),
-                },
-                &[],
-                None,
-                None,
-                crate::store::AuthorityRecords {
-                    authorities,
-                    step: crate::store::Step::Client,
-                    recorded: &[],
-                },
-                None,
-            )
-            .unwrap();
-        for (key, bytes) in expected {
-            assert_eq!(crate::store::tests::journal_node(&store, &key), Some(bytes));
-        }
     }
 
     /// The SDK hands a received body decoded; the store encodes it once, as the network encodes

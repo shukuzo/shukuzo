@@ -361,14 +361,9 @@ fn import_and_close_recover_at_every_sync() {
     let calls = power.calls();
     let paths = paths.lock();
     assert_eq!(paths.values().sum::<u64>(), calls);
-    for (path, directory) in [
-        ("store.redb", false),
-        (crate::store::view::FILE, false),
-        ("pending", false),
-        (crate::nodes::file::DIRECTORY, false),
-        (crate::nodes::file::DIRECTORY, true),
-        ("", true),
-    ] {
+    for (path, directory) in
+        [("store.redb", false), (crate::store::view::FILE, false), ("pending", false), ("", true)]
+    {
         assert!(paths.contains_key(&(Path::new(path).to_owned(), directory)), "syncs: {paths:?}");
     }
     assert_eq!(store.boundary().unwrap(), None);
@@ -1029,13 +1024,12 @@ fn history_sites_survive_power_loss() {
         sites,
         // reason: every closing and an open's removal of unreferenced files sync their
         // directory through `close::synced`, one site; both databases sync through one backend,
-        // the state database's creation and each node file through their own. Closing's fill of
-        // index files it lacks syncs in `import::index::publish`, which this workload never
-        // needs; `process_stop_between_index_file_sync_and_catalogue_commit` cuts there.
+        // the state database's creation through its own. Closing's fill of index files it lacks
+        // syncs in `import::index::publish`, which this workload never needs;
+        // `process_stop_between_index_file_sync_and_catalogue_commit` cuts there.
         BTreeMap::from([
             ("crates/store/src/close.rs", 2),
-            ("crates/store/src/nodes/file.rs", 1),
-            ("crates/store/src/store.rs", 5),
+            ("crates/store/src/store.rs", 4),
             ("crates/store/src/store/admission.rs", 1),
             ("crates/store/src/store/view.rs", 1),
         ]),
@@ -1220,15 +1214,6 @@ fn drain_publications_are_atomic() {
                 (headers.last().unwrap().number - drained) as usize,
                 "the unrecorded prefix remains held"
             );
-            // reason: a node file named but never recorded leaves at open with its segment.
-            let (indexed, named) = crate::nodes::file::tests::held(
-                &recovered.core.directory,
-                &recovered.core.published.load().published.nodes,
-            );
-            assert_eq!(
-                indexed, named,
-                "segment {at} sync cut {call}: node names match the recorded prefix"
-            );
             let _ = checked.fetch_add(1, Ordering::SeqCst);
         })
     };
@@ -1265,10 +1250,9 @@ fn drain_publications_are_atomic() {
         *paths.entry(*path).or_insert(0) += calls;
         paths
     });
-    assert_eq!(paths.len(), 3, "drain synchronization census: {sites:?}");
-    // reason: each segment synchronizes both files and both directories before recording.
-    assert_eq!(paths.get("crates/store/src/close.rs"), Some(&(4 * u64::from(GENERATIONS))));
-    assert_eq!(paths.get("crates/store/src/nodes/file.rs"), Some(&u64::from(GENERATIONS)));
+    assert_eq!(paths.len(), 2, "drain synchronization census: {sites:?}");
+    // reason: each segment synchronizes both files and their directory before recording.
+    assert_eq!(paths.get("crates/store/src/close.rs"), Some(&(3 * u64::from(GENERATIONS))));
     let database_calls =
         paths.get("crates/store/src/store.rs").copied().expect("drain database synchronization");
     assert!(
@@ -1490,11 +1474,6 @@ fn closing_cuts(
     let source = shukuzo_test_utils::directory::scratch();
     let store = prepare(source.path());
     assert_eq!(project(&store), *before);
-    let (_, closing) = crate::nodes::file::tests::held(
-        &store.core.directory,
-        &store.core.published.load().published.nodes,
-    );
-    assert!(!closing.is_empty(), "the closing range's generations have node files");
     let mut power = PowerLoss::new(source.path());
     let checked = Arc::new(AtomicU64::new(0));
     let databases = Arc::new(Mutex::new(Vec::new()));
@@ -1524,11 +1503,6 @@ fn closing_cuts(
                 actual == *before || actual == *after,
                 "closing database sync cut {call} recovered a partial publication"
             );
-            let (indexed, named) = crate::nodes::file::tests::held(
-                &recovered.core.directory,
-                &recovered.core.published.load().published.nodes,
-            );
-            assert_eq!(indexed, named, "closing database sync cut {call}");
             history_state(&chain, &recovered, headers.last().unwrap());
             let _ = checked.fetch_add(1, Ordering::SeqCst);
         })
@@ -1549,23 +1523,7 @@ fn closing_cuts(
     let completed = image(&power.disk, (namespace + 1) * SITE_SEED);
     let restored = shukuzo_test_utils::directory::scratch();
     restore(restored.path(), &completed);
-    // reason: the close deletes its range's node files after its record without synchronizing
-    // the node directory, so a power loss may keep their names: the image keeps every one.
-    for first in &closing {
-        let path = crate::nodes::file::path(restored.path(), *first);
-        if !path.try_exists().unwrap() {
-            fs::write(path, b"").unwrap();
-        }
-    }
     let recovered = open_gap(chain.chain(), restored.path());
-    let (indexed, named) = crate::nodes::file::tests::held(
-        &recovered.core.directory,
-        &recovered.core.published.load().published.nodes,
-    );
-    assert!(
-        indexed == named && named.is_disjoint(&closing),
-        "a node file of a closed range leaves at open"
-    );
     intact(&recovered, (namespace + 1) * SITE_SEED);
     history_state(chain, &recovered, headers.last().unwrap());
     assert_eq!(project(&recovered), *after, "completed closing must be durable");

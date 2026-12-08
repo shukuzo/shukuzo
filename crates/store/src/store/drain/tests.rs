@@ -45,7 +45,7 @@ fn segment_rows_drop_sdk_records_at_drain() {
         ),
     )
     .unwrap();
-    assert!(block.overlay.journal().unwrap().node_count() > 0);
+    assert_eq!(*block.overlay.head().unwrap().main.root(), block.header.state_root);
     let rows = crate::close::segment::entries(
         core::slice::from_ref(&block.changes),
         0,
@@ -665,10 +665,9 @@ fn small_close_writes_kept_segments() {
     history.verify(&[first, second], &[(child, b"k".to_vec())]);
 }
 
-/// A drain writes its generations' kept segments and node files only: no flat row, branch
-/// row or other page of the state database, which keeps the state after the last applied
-/// range. The range's close writes each key's newest version, its block and the range to the
-/// key's flat row once, in one commit, and deletes the range's node files.
+/// A drain writes its generations' kept segments only: no flat row or other page of the state
+/// database, which keeps the state after the last applied range. The range's close writes each
+/// key's newest version, its block and the range to the key's flat row once, in one commit.
 #[test]
 fn drain_writes_only_its_segment() {
     let blocks_per_file = 64;
@@ -688,36 +687,16 @@ fn drain_writes_only_its_segment() {
                 .map(|fact| (fact.value.map(|value| value.bytes), fact.block, fact.runs))
         })
     };
-    let branches = || {
-        let published = store.core.published.load();
-        published
-            .branches()
-            .unwrap()
-            .iter()
-            .unwrap()
-            .map(|row| {
-                let (key, value) = row.unwrap();
-                let (count, node) = value.value();
-                (key.value().to_vec(), count, node.to_vec())
-            })
-            .collect::<Vec<_>>()
-    };
-    let nodes =
-        |first: u32| store.core.directory.join("nodes").join(format!("{first:010}")).exists();
     let state = store.core.writes.database("state");
-    let before = (branches(), state.database_bytes.get(), state.flushed.get());
+    let before = (state.database_bytes.get(), state.flushed.get());
     crate::store::tests::drain(store);
     crate::store::tests::drain(store);
     assert_eq!(store.core.published.load().published.drained(), 2 * blocks_per_file - 1);
     assert_eq!(rows(), [None, None], "the drain wrote flat rows");
     assert_eq!(
-        (branches(), state.database_bytes.get(), state.flushed.get()),
+        (state.database_bytes.get(), state.flushed.get()),
         before,
         "the drain wrote the state database"
-    );
-    assert!(
-        nodes(blocks_per_file) && nodes(blocks_per_file + 32),
-        "each generation has its node file"
     );
     store.close_all().unwrap();
     let range = |key: &[u8]| {
@@ -744,12 +723,7 @@ fn drain_writes_only_its_segment() {
         ))),
         "the close writes each key's newest version"
     );
-    assert_ne!(branches(), before.0, "the close applies the branch rows");
-    assert_eq!(state.flushed.get(), before.2 + 1, "the range applies in one commit");
-    assert!(
-        !nodes(blocks_per_file) && !nodes(blocks_per_file + 32),
-        "the close deletes the node files"
-    );
+    assert_eq!(state.flushed.get(), before.1 + 1, "the range applies in one commit");
     history.verify(&[first, second], &[]);
 }
 

@@ -177,10 +177,10 @@ fn seed(store: &Store) {
     .unwrap();
     crate::store::tests::overlay(store, merkle);
     let mut published = store.core().facts();
-    published.held = crate::state::held::HeldBlocks::new(&crate::block::Key {
-        number: finalized.header().number,
-        hash: finalized.hash().0,
-    });
+    published.held = crate::state::held::HeldBlocks::new(
+        &crate::block::Key { number: finalized.header().number, hash: finalized.hash().0 },
+        None,
+    );
     store.core().install(store.core().opened(published).unwrap());
 }
 

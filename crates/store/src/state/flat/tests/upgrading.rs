@@ -1,5 +1,5 @@
-//! The upgrade of a layout 1 state database: every key's facts, the state roots and every block's
-//! reads survive it, and an upgrade killed before its commit is finished by the next open.
+//! The upgrade of a layout 1 or 2 state database: every key's facts, the state roots and every
+//! block's reads survive it, and an upgrade killed before its commit is finished by the next open.
 
 use super::reads::{N, Writes, commit, value};
 use crate::state::flat::tests::{Fact, facts};
@@ -110,17 +110,20 @@ fn at_layout_one(directory: &Path) {
     let (layout, names) = tables(&db.begin_read().unwrap());
     assert_eq!(layout, Some(upgrade::FROM));
     assert!(names.contains("state") && names.contains("children"), "{names:?}");
+    assert!(names.contains(upgrade::BRANCHES.name()), "{names:?}");
     assert!(
         !names.contains(MAIN.head.name()) && !names.contains(CHILDREN.head.name()),
         "{names:?}"
     );
 }
 
-/// Asserts `store`'s state database is at the current layout, without layout 1's tables.
+/// Asserts `store`'s state database is at the current layout, without the tables of layouts 1
+/// and 2.
 fn upgraded(store: &crate::Store) {
     let (layout, names) = tables(&store.core().state.begin_read().unwrap());
     assert_eq!(layout, Some(LAYOUT));
     assert!(!names.contains("state") && !names.contains("children"), "{names:?}");
+    assert!(!names.contains(upgrade::BRANCHES.name()), "{names:?}");
 }
 
 /// Rewrites the closed state database in `directory` as a layout 1 store holds the same facts.
@@ -130,9 +133,19 @@ fn downgrade(directory: &Path) {
     old(&write, &MAIN, upgrade::STATE);
     old(&write, &CHILDREN, upgrade::CHILDREN);
     flat::delete(&write).unwrap();
-    let _ =
-        write.open_table(view::METADATA).unwrap().insert(view::FLAT_LAYOUT, upgrade::FROM).unwrap();
+    branch_nodes(&write, upgrade::FROM);
     write.commit().unwrap();
+}
+
+/// Records `layout` in the state database written by `write`, with a branch node in the table
+/// layouts 1 and 2 keep them in.
+fn branch_nodes(write: &redb::WriteTransaction, layout: u32) {
+    let _ = write
+        .open_table(upgrade::BRANCHES)
+        .unwrap()
+        .insert([0x10_u8].as_slice(), (0_i32, [0x80_u8, 0].as_slice()))
+        .unwrap();
+    let _ = write.open_table(view::METADATA).unwrap().insert(view::FLAT_LAYOUT, layout).unwrap();
 }
 
 /// Writes the layout 1 row of each key of `tables` into `rows`.
@@ -199,6 +212,24 @@ fn an_upgraded_store_keeps_every_key_its_roots_and_its_reads() {
     history.store.close_all().unwrap();
     let _ = roots(&history, &child);
     history.verify(&main, &children);
+}
+
+/// A layout 2 store, whose rows are the current layout's, opens without its branch nodes and with
+/// every key's facts and its state roots unchanged.
+#[test]
+fn a_layout_two_store_opens_without_its_branch_nodes() {
+    let (history, child) = written();
+    let expected = all(&history.store);
+    let expected_roots = roots(&history, &child);
+    let history = history.reopened_over(|directory| {
+        let db = redb::Database::open(directory.join(view::FILE)).unwrap();
+        let write = db.begin_write().unwrap();
+        branch_nodes(&write, upgrade::BRANCHED);
+        write.commit().unwrap();
+    });
+    upgraded(&history.store);
+    assert_eq!(all(&history.store), expected);
+    assert_eq!(roots(&history, &child), expected_roots);
 }
 
 /// An upgrade killed with its rows written and layout 1's tables deleted, before its commit,

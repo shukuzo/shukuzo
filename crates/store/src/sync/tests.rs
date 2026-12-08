@@ -274,14 +274,11 @@ fn closing_a_range_syncs_its_files_and_publishes_before_releasing_storage() {
             // bytes.
             file("pending"),
             file("pending"),
-            // The generation's node file, synced likewise.
-            file("nodes"),
-            // The names the segment files and the node file take: without these, the record
-            // names files that are gone after a power loss.
+            // The names the segment files take: without it, the record names files that are gone
+            // after a power loss.
             directory(""),
-            directory("nodes"),
-            // The drain's record of the drained generation, its segment files and its node file:
-            // without it, recovery drains the generation again.
+            // The drain's record of the drained generation and its segment files: without it,
+            // recovery drains the generation again.
             Synced::Chain,
             Synced::Chain,
             // The close applies the range's rows to the state database first: without it, the

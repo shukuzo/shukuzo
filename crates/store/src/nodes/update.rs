@@ -2,6 +2,7 @@ mod successors;
 
 use crate::StoreError;
 use crate::nodes::delta::Delta;
+use crate::nodes::head::{Head, Rows as _, Source, Write};
 use crate::nodes::stored::Form;
 use crate::unfinalized::normalize;
 use hash_db::{HashDB as _, Prefix};
@@ -25,6 +26,10 @@ impl Key {
     pub(crate) const fn new(parent: &H256, version: StateVersion) -> Self {
         Self { parent: *parent, version }
     }
+
+    pub(crate) const fn version(&self) -> StateVersion {
+        self.version
+    }
 }
 
 /// Whether the writes an update reports are kept beside the transition they made.
@@ -40,7 +45,6 @@ pub(crate) struct TrieUpdate {
     pub transaction: BackendTransaction<BlakeTwo256>,
     pub main: StorageCollection,
     pub children: ChildStorageCollection,
-    pub references: crate::changes::References,
     pub old: (crate::nodes::delta::Values, Vec<crate::nodes::delta::Values>),
     /// The values the trie's removals took from keys other than the removed ones, of the main
     /// rows and of each child's.
@@ -49,6 +53,8 @@ pub(crate) struct TrieUpdate {
     /// reads a child through its root, so the committed state holds none of its rows, though the
     /// trie changed none of its nodes. `finish` derives their removed rows and retired records.
     pub lost: Vec<(Vec<u8>, H256)>,
+    /// The tries of the updated state, where the update was computed over its parent's in memory.
+    pub head: Option<Head>,
 }
 
 /// Each removed absent key's row index with the key whose value its removal took: trie-db 0.30
@@ -111,8 +117,8 @@ impl TrieUpdate {
         self.finish(version, Writes::Dropped, read, &mut changed)
     }
 
-    /// The update's effective change over the parent `read` serves: its rows, value references
-    /// and records, with each lost child's derived.
+    /// The update's effective change over the parent `read` serves: its rows and records, with
+    /// each lost child's derived.
     fn finish<
         F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
     >(
@@ -133,11 +139,9 @@ impl TrieUpdate {
             self.children.iter_mut().zip(children).zip(children_taken)
         {
             transition(
-                child,
                 rows,
                 PriorRows { old, taken: child_taken },
                 version,
-                &mut self.references,
                 writes,
                 &mut |key, was, value| changed(Some(child), key, was, value),
             )?;
@@ -148,14 +152,7 @@ impl TrieUpdate {
         for (child, root) in &self.lost {
             let rows = lost(read, &ChildInfo::new_default(child), root, &mut self.transaction)?;
             let mut removed = Vec::with_capacity(rows.len());
-            for (key, hashed) in rows {
-                if let Some(hash) = hashed {
-                    let prefix = [child.as_slice(), key.as_slice()].concat();
-                    self.references.push((
-                        sp_trie::prefixed_key::<BlakeTwo256>(&hash, (&prefix, None)),
-                        -1_i32,
-                    ));
-                }
+            for key in rows {
                 changed(Some(child), &key, true, None);
                 removed.push((key, None));
             }
@@ -163,11 +160,9 @@ impl TrieUpdate {
         }
         self.children.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         transition(
-            &[],
             &mut self.main,
             PriorRows { old: main, taken },
             version,
-            &mut self.references,
             writes,
             &mut |key, was, value| changed(None, key, was, value),
         )?;
@@ -217,14 +212,83 @@ impl TrieUpdate {
         read: &F,
     ) -> Result<Self, StoreError> {
         crate::probe::count(crate::probe::Site::TrieUpdated, 1);
+        let mut successors = successors::Successors::new(parent, &read);
         let previous = match previous {
-            Some(previous) if previous.continued_by(parent, &main, &children, read)? => {
+            Some(previous)
+                if previous.continued_by(&main, &children, |key| {
+                    Ok(successors
+                        .first_from(key)?
+                        .is_some_and(|found| found != key && found.starts_with(key)))
+                })? =>
+            {
                 crate::probe::count(crate::probe::Site::ContinuedUpdate, 1);
                 previous
             }
-            Some(_) | None => Self::unchanged(parent),
+            Some(_) | None => Self::unchanged(parent, None),
         };
         previous.extend(main, children, version, read)
+    }
+
+    /// The update by `main` and `children`, normalized, of the state whose tries are `parent` and
+    /// whose rows `source` reads, computed in memory: it keeps the updated tries and records no
+    /// node. A `previous` update computed in memory, of the same parent under the same version, is
+    /// continued as `compute` continues one. A child changes only through its own rows, so a main
+    /// write of a child root other than the child's is refused, as `extend` refuses it.
+    pub(crate) fn over<S: Source>(
+        parent: &Head,
+        previous: Option<Self>,
+        source: &S,
+        main: StorageCollection,
+        children: ChildStorageCollection,
+        version: StateVersion,
+    ) -> Result<Self, StoreError> {
+        crate::probe::count(crate::probe::Site::TrieUpdated, 1);
+        let rows = source.rows(None);
+        let previous = match previous {
+            Some(previous)
+                if previous.head.is_some()
+                    && previous
+                        .continued_by(&main, &children, |key| rows.extends_absent(key))? =>
+            {
+                crate::probe::count(crate::probe::Site::ContinuedUpdate, 1);
+                previous
+            }
+            Some(_) | None => Self::unchanged(parent.main.root(), Some(parent.clone())),
+        };
+        previous.extend_over(source, main, children, version)
+    }
+
+    /// The merkle delta of an update computed in memory, whose parent's rows `source` reads.
+    pub(crate) fn merkle_over<S: Source>(
+        &self,
+        version: StateVersion,
+        source: &S,
+    ) -> Result<crate::unfinalized::MerkleDelta, StoreError> {
+        let Some(head) = &self.head else { return Err(StoreError::MissingRecord) };
+        let parent = source.rows(None);
+        let rows = crate::nodes::head::Written { writes: &self.main, version, rows: &parent };
+        let mut delta = Vec::new();
+        for group in self.main.chunk_by(|row, next| Entry::of(&row.0) == Entry::of(&next.0)) {
+            let (Some(first), Some(last)) = (group.first(), group.last()) else {
+                unreachable!("chunk_by yields only nonempty groups");
+            };
+            let entry = Entry::of(&first.0).into_owned();
+            let value = if matches!(entry, merkle::Key::Short(_)) {
+                last.1.as_deref().map(|value| short_value(version, value))
+            } else {
+                let key = entry.bytes();
+                match head.main.closest(key, &rows)? {
+                    Some((encoded, start)) => {
+                        let (value, _) =
+                            merkle::closest_descendant(key, start, key.len() * 2, &encoded)?;
+                        Some(StorageBytes::inline(value))
+                    }
+                    None => None,
+                }
+            };
+            delta.push((entry, value));
+        }
+        Ok(delta)
     }
 
     /// Whether this update was computed for the normalized `main` and `children`: its child
@@ -264,17 +328,17 @@ impl TrieUpdate {
         asked.next().is_none()
     }
 
-    /// The update of no key over `parent`.
-    fn unchanged(parent: &H256) -> Self {
+    /// The update of no key over `parent`, whose tries in memory are `head` where it has them.
+    fn unchanged(parent: &H256, head: Option<Head>) -> Self {
         Self {
             root: *parent,
             transaction: BackendTransaction::default(),
             main: Vec::new(),
             children: Vec::new(),
-            references: Vec::new(),
             old: (Vec::new(), Vec::new()),
             taken: (Vec::new(), Vec::new()),
             lost: Vec::new(),
+            head,
         }
     }
 
@@ -282,18 +346,14 @@ impl TrieUpdate {
     /// update removes an absent key as the SDK's does (`Taken`): which value such a removal takes
     /// depends on every key written before it. So a delta continues one whose removals took no
     /// other key's value, and only when no removal of it can take one: each main key it removes
-    /// the parent holds, or neither the parent, this update's delta nor the new one holds a key
-    /// extending it; each child
-    /// it changes, and each key it removes there, the parent holds, as this update's old values
-    /// show.
-    fn continued_by<
-        F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
-    >(
+    /// the parent holds, or neither this update's delta nor the new one holds a key extending it,
+    /// nor the parent while it lacks the key (`extends_absent`); each child it changes, and each
+    /// key it removes there, the parent holds, as this update's old values show.
+    fn continued_by(
         &self,
-        parent: &H256,
         main: &StorageCollection,
         children: &ChildStorageCollection,
-        read: &F,
+        mut extends_absent: impl FnMut(&[u8]) -> Result<bool, StoreError>,
     ) -> Result<bool, StoreError> {
         if !self.taken.0.is_empty() || !self.taken.1.iter().all(Vec::is_empty) {
             return Ok(false);
@@ -312,17 +372,12 @@ impl TrieUpdate {
                 return Ok(false);
             }
         }
-        let mut successors = successors::Successors::new(parent, &read);
         for (key, value) in main {
             if value.is_some() || held(&self.main, &self.old.0, key) {
                 continue;
             }
-            if extended(main, key) || extended(&self.main, key) {
+            if extended(main, key) || extended(&self.main, key) || extends_absent(key)? {
                 return Ok(false);
-            }
-            match successors.first_from(key)? {
-                Some(found) if found != key && found.starts_with(key) => return Ok(false),
-                Some(_) | None => {}
             }
         }
         Ok(true)
@@ -343,13 +398,13 @@ impl TrieUpdate {
             main: previous_main,
             children: previous_children,
             old: (previous_old, previous_captured),
-            references: _,
             taken: _,
             lost: _,
+            head: _,
         } = self;
         // reason: a count-0 record is no node of the previous trie, and memory-db keeps its
         // payload where a later removal would record none (a hashed value rewritten alike, then
-        // deleted), so the journal would read a node in place of a reference.
+        // deleted), so a read through the transaction would find a node in place of a reference.
         transaction.purge();
         let mut nodes = Delta::continuing(read, transaction);
         let mut captured = Vec::with_capacity(children.len());
@@ -405,10 +460,93 @@ impl TrieUpdate {
             transaction: nodes.into_table(),
             main,
             children: kept_children,
-            references: Vec::new(),
             old: (old, captured),
             taken: (taken, captured_taken),
             lost,
+            head: None,
+        })
+    }
+
+    /// This update, computed in memory, continued to `main` and `children` over the state whose
+    /// rows `source` reads: each of its tries takes only the difference of the two deltas
+    /// (`continued`).
+    fn extend_over<S: Source>(
+        self,
+        source: &S,
+        mut main: StorageCollection,
+        children: ChildStorageCollection,
+        version: StateVersion,
+    ) -> Result<Self, StoreError> {
+        let Self {
+            root: _,
+            transaction: _,
+            main: previous_main,
+            children: previous_children,
+            old: (previous_old, previous_captured),
+            taken: _,
+            lost: _,
+            head,
+        } = self;
+        let Some(head) = head else { return Err(StoreError::MissingRecord) };
+        let mut tries = (*head.children).clone();
+        let mut captured = Vec::with_capacity(children.len());
+        let mut captured_taken = Vec::with_capacity(children.len());
+        let mut kept_children = Vec::with_capacity(children.len());
+        let mut roots = Vec::with_capacity(children.len());
+        // reason: every update holds one captured old-values entry per child it holds.
+        let previous_children = previous_children
+            .into_iter()
+            .zip(previous_captured)
+            .map(|((child, rows), old)| (child, (rows, old)));
+        for joined in joined(previous_children, children) {
+            let (child, (child_rows, child_old), rows) = match joined {
+                Joined::Before { key, before } => (key, before, None),
+                Joined::After { key, after } => (key, (Vec::new(), Vec::new()), Some(after)),
+                Joined::Both { key, before, after } => (key, before, Some(after)),
+            };
+            let info = ChildInfo::new_default(&child);
+            let (root, old, taken) = continued_child(
+                &mut tries,
+                &info,
+                &child_rows,
+                child_old,
+                rows.as_deref().unwrap_or(&[]),
+                version,
+                source,
+            )?;
+            // A child only the previous delta changed is restored to the parent's trie, whose
+            // root the main trie's difference restores with its old value.
+            if let Some(rows) = rows {
+                captured.push(old);
+                captured_taken.push(taken);
+                kept_children.push((child, rows));
+                roots.push((info.prefixed_storage_key().into_inner(), root));
+            }
+        }
+        main.extend(roots);
+        normalize(&mut main, core::mem::swap);
+        let (next, old, taken) = continued(
+            &head.main,
+            &previous_main,
+            previous_old,
+            &main,
+            version,
+            &source.rows(None),
+        )?;
+        check_child_roots(&main, &old, &kept_children)?;
+        let lost = lost_roots(&taken, &old, &kept_children)?;
+        for (child, _) in &lost {
+            let _ = tries.remove(child);
+        }
+        Ok(Self {
+            root: *next.root(),
+            transaction: BackendTransaction::default(),
+            main,
+            children: kept_children,
+            old: (old, captured),
+            taken: (taken, captured_taken),
+            lost,
+            head: Some(Head { main: next, children: std::sync::Arc::new(tries) }),
         })
     }
 }
@@ -508,6 +646,132 @@ fn short_value(version: StateVersion, value: &[u8]) -> StorageBytes<Vec<u8>> {
     } else {
         StorageBytes::inline(Vec::from(value))
     }
+}
+
+/// The trie of the child `info` among `tries`, continued from `previous` (whose old values are
+/// `previous_old`) to `rows` over the parent's rows `source` reads (`continued`), kept in `tries`
+/// where it holds a key. Returns its root where it holds one, its old values and the values its
+/// removals took.
+fn continued_child<S: Source>(
+    tries: &mut std::collections::BTreeMap<Vec<u8>, crate::nodes::head::Trie>,
+    info: &ChildInfo,
+    previous: &StorageCollection,
+    previous_old: crate::nodes::delta::Values,
+    rows: &[(Vec<u8>, Option<Vec<u8>>)],
+    version: StateVersion,
+    source: &S,
+) -> Result<(Option<Vec<u8>>, crate::nodes::delta::Values, Taken), StoreError> {
+    let child = info.storage_key();
+    let trie = tries.remove(child).unwrap_or(crate::nodes::head::Trie::EMPTY);
+    let (next, old, taken) =
+        continued(&trie, previous, previous_old, rows, version, &source.rows(Some(info)))?;
+    let root = *next.root();
+    let stored = if root == EMPTY_TRIE_ROOT {
+        None
+    } else {
+        let _ = tries.insert(Vec::from(child), next);
+        Some(Vec::from(root.as_bytes()))
+    };
+    Ok((stored, old, taken))
+}
+
+/// The trie `trie`, which the `previous` rows with their old values over the parent left, after
+/// the writes that take it to the trie of `rows`: each row the previous rows did not write alike,
+/// and each key only the previous rows wrote, restored to its old value in its stored form.
+/// `parent` reads the parent's rows. Returns the trie, the old values of `rows` over the parent
+/// and the values its removals took from other keys.
+fn continued<R: crate::nodes::head::Rows>(
+    trie: &crate::nodes::head::Trie,
+    previous: &StorageCollection,
+    previous_old: crate::nodes::delta::Values,
+    rows: &[(Vec<u8>, Option<Vec<u8>>)],
+    version: StateVersion,
+    parent: &R,
+) -> Result<(crate::nodes::head::Trie, crate::nodes::delta::Values, Taken), StoreError> {
+    let mut writes = Vec::with_capacity(rows.len());
+    let mut old = Vec::with_capacity(rows.len());
+    // reason: the previous rows' old values hold one entry per row.
+    let previous_rows = previous
+        .iter()
+        .zip(previous_old)
+        .map(|((key, value), captured)| (key.as_slice(), (value, captured)));
+    for joined in joined(previous_rows, rows.iter().map(|(key, value)| (key.as_slice(), value))) {
+        match joined {
+            Joined::Both { key, before: (was, before_old), after: value } => {
+                if was != value {
+                    writes.push(Write {
+                        key,
+                        value: value
+                            .as_deref()
+                            .map(|value| crate::nodes::head::form(version, value)),
+                    });
+                }
+                old.push(Old::Previous(before_old));
+            }
+            Joined::After { key, after: value } => {
+                old.push(Old::Written(writes.len()));
+                writes.push(Write {
+                    key,
+                    value: value.as_deref().map(|value| crate::nodes::head::form(version, value)),
+                });
+            }
+            // An absent key the previous rows deleted is absent in both tries.
+            Joined::Before { before: (None, None), key: _ } => {}
+            Joined::Before { key, before: (_, before_old) } => {
+                writes.push(Write { key, value: before_old.map(payload) });
+            }
+        }
+    }
+    let state = crate::nodes::head::Written { writes: previous, version, rows: parent };
+    let (next, replaced) = trie.update(&writes, &state)?;
+    let taken = replaced.taken.into_iter().map(|(index, key)| (row(&old, index), key)).collect();
+    let mut replaced = old_values(replaced.old);
+    let old = old
+        .into_iter()
+        .map(|old| match old {
+            Old::Previous(old) => old,
+            Old::Written(index) => {
+                replaced.get_mut(index).expect("every write has a replaced value").take()
+            }
+        })
+        .collect();
+    Ok((next, old, taken))
+}
+
+/// The row of the delta whose write is `index` among `old`'s writes.
+fn row(old: &[Old], index: usize) -> usize {
+    // reason: only a removal of an absent key takes a value, and every key a restoring write
+    // removes is one the previous rows wrote.
+    old.iter()
+        .position(|old| matches!(old, Old::Written(at) if *at == index))
+        .expect("a removal that takes a value is a row of the delta")
+}
+
+/// An old value in the form the trie stores it.
+fn payload(old: Value<LayoutV1<BlakeTwo256>>) -> crate::nodes::head::Payload {
+    match old {
+        Value::Inline(bytes) => crate::nodes::head::Payload::Inline(Box::from(&bytes[..])),
+        Value::Node(hash) | Value::NewNode(Some(hash), _) => {
+            crate::nodes::head::Payload::Hashed(hash)
+        }
+        Value::NewNode(None, bytes) => {
+            crate::nodes::head::Payload::Hashed(BlakeTwo256::hash(&bytes))
+        }
+    }
+}
+
+/// Values an in-memory update replaced, as trie-db returns them.
+fn old_values(old: Vec<Option<crate::nodes::head::Payload>>) -> crate::nodes::delta::Values {
+    old.into_iter()
+        .map(|old| {
+            old.map(|old| match old {
+                crate::nodes::head::Payload::Inline(bytes) => {
+                    Value::Inline(trie_db::Bytes::from(&*bytes))
+                }
+                crate::nodes::head::Payload::Hashed(hash) => Value::Node(hash),
+            })
+        })
+        .collect()
 }
 
 /// The root a child root row's value names.
@@ -717,8 +981,8 @@ fn retire<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send
     }
 }
 
-/// A lost child's keys, each with its value's hash where the value is a node.
-type Lost = Vec<(Vec<u8>, Option<H256>)>;
+/// A lost child's keys.
+type Lost = Vec<Vec<u8>>;
 
 /// The rows and records of a child the committed state no longer reaches, from one walk of its
 /// trie at `root` over `read`: each of its keys with its value's hash where the value is a node,
@@ -745,7 +1009,7 @@ fn lost<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send +
 }
 
 /// Walks the trie at `root` in `db`, retiring each node and value node in `retired` and pushing
-/// each key with its value's hash to `rows`.
+/// each key to `rows`.
 fn walk(
     db: &dyn hash_db::HashDBRef<BlakeTwo256, Vec<u8>>,
     root: &H256,
@@ -774,15 +1038,10 @@ fn walk(
         };
         let Some(value) = value else { continue };
         let key = Vec::from(path.as_prefix().0);
-        let hashed = match value {
-            node::Value::Inline(_) => None,
-            node::Value::Node(bytes) => {
-                let value_hash = H256::from_slice(bytes);
-                retired.remove(&value_hash, (&key, None));
-                Some(value_hash)
-            }
-        };
-        rows.push((key, hashed));
+        if let node::Value::Node(bytes) = value {
+            retired.remove(&H256::from_slice(bytes), (&key, None));
+        }
+        rows.push(key);
     }
     Ok(())
 }
@@ -860,18 +1119,6 @@ fn form(old: Option<&Value<LayoutV1<BlakeTwo256>>>) -> Option<Form<'_>> {
     }
 }
 
-/// Counts one more reference, or `count` fewer, to a hashed value stored under `prefix`.
-fn reference(
-    references: &mut crate::changes::References,
-    prefix: &[u8],
-    form: &Form<'_>,
-    count: i32,
-) {
-    if let Form::Hashed(hash) = form {
-        references.push((sp_trie::prefixed_key::<BlakeTwo256>(hash, (prefix, None)), count));
-    }
-}
-
 /// What a trie's difference captured of the rows it was asked to write.
 struct PriorRows {
     /// The old values the trie returned for the rows.
@@ -881,16 +1128,13 @@ struct PriorRows {
 }
 
 /// The rows the trie changed, from the requested `rows` and what the trie `captured` of them.
-/// The rows and value references follow the
-/// state the trie committed: a taken value's key is a removed row whose value is retired under it,
-/// and the removed absent key is unchanged (`retire` moves the trie's record alike).
+/// The rows follow the state the trie committed: a taken value's key is a removed row, and the
+/// removed absent key is unchanged.
 /// A captured absence is an element; a missing capture refuses before any changes are written.
 fn transition(
-    namespace: &[u8],
     rows: &mut StorageCollection,
     captured: PriorRows,
     version: StateVersion,
-    references: &mut crate::changes::References,
     writes: Writes,
     changed: &mut impl FnMut(&[u8], bool, Option<&[u8]>),
 ) -> Result<(), StoreError> {
@@ -917,14 +1161,6 @@ fn transition(
             Some(bytes) => Some(Form::Inline(bytes)),
             None => None,
         };
-        if was != new {
-            let prefix = [namespace, key.as_slice()].concat();
-            for (form, count) in
-                was.into_iter().map(|form| (form, -1_i32)).chain(new.map(|form| (form, 1_i32)))
-            {
-                reference(references, &prefix, &form, count);
-            }
-        }
         if was == new {
             if writes == Writes::Kept {
                 kept.push((key, value));
@@ -936,10 +1172,6 @@ fn transition(
     }
     if !below.is_empty() {
         for (key, was) in below {
-            if let Some(form) = was {
-                let prefix = [namespace, key.as_slice()].concat();
-                reference(references, &prefix, &form, -1);
-            }
             changed(&key, was.is_some(), None);
             kept.push((key, None));
         }

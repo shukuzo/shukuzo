@@ -159,12 +159,11 @@ impl<F: FnMut(Prefix<'_>, Vec<u8>, Position) -> Result<ChildReference<H256>, Sto
     }
 }
 
-/// A node the visitor emitted, restored: its partial key, its value in its stored form, whether
-/// it is a branch, and its encoding.
+/// A node the visitor emitted, restored: its partial key, its value in its stored form and its
+/// encoding.
 pub(crate) struct Restored<'visited> {
     pub partial: NibbleSlice<'visited>,
     pub value: Option<Form<'visited>>,
-    pub branch: bool,
     pub encoded: Vec<u8>,
 }
 
@@ -208,7 +207,6 @@ pub(crate) fn restore<'visited>(
         Form::Inline(bytes) => Value::Inline(bytes),
         Form::Hashed(hash) => Value::Node(hash.as_bytes()),
     });
-    let branch = children.is_some();
     let encoded = match children {
         Some(children) => {
             let mut references = [None; CHILDREN];
@@ -233,7 +231,7 @@ pub(crate) fn restore<'visited>(
             stored.expect("a leaf the visitor emits has a value"),
         ),
     };
-    Ok(Some(Restored { partial, value, branch, encoded }))
+    Ok(Some(Restored { partial, value, encoded }))
 }
 
 /// The full path of a node at `prefix` with the `partial` key: the key of its value.

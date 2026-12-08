@@ -101,15 +101,6 @@ impl Generation {
         self.map.load_full().map(|root| Arc::clone(&root.source))
     }
 
-    /// The held handles this generation keeps, in block order, each owning its block's journal;
-    /// none once cleared.
-    pub(crate) fn handles(&self) -> Vec<crate::state::BlockOverlay> {
-        match self.map.load_full().as_deref() {
-            Some(root) => Vec::from(root.sources().overlays()),
-            None => Vec::new(),
-        }
-    }
-
     /// The caller installs the matching open-file owner before clearing this slot. A reader of
     /// the root keeps the writer token; selected sources retain their payloads independently.
     #[expect(
@@ -621,7 +612,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn append(&self, blocks: &[Arc<Changes>]) -> Result<(), StoreError> {
-            // reason: a generation's blocks use one journal owner.
+            // reason: a generation's blocks share one pause point.
             let rows = match self
                 .map
                 .load_full()
@@ -629,19 +620,19 @@ pub(crate) mod tests {
                 .and_then(|root| root.sources().overlays().last())
             {
                 Some(block) => Arc::clone(block.rows()),
-                None => Arc::new(crate::state::NonCanonicalOverlay::unbounded()),
+                None => Arc::new(crate::state::NonCanonicalOverlay::default()),
             };
-            let blocks: Result<Vec<_>, StoreError> = blocks
+            let blocks: Vec<_> = blocks
                 .iter()
                 .map(|changes| {
                     crate::state::BlockOverlay::new(
                         Arc::clone(&rows),
                         Arc::clone(changes),
-                        crate::changes::Journal::default(),
+                        Some(crate::nodes::head::Head::default()),
                     )
                 })
                 .collect();
-            let next = self.prepare(&blocks?);
+            let next = self.prepare(&blocks);
             self.install(&next);
             Ok(())
         }
@@ -652,17 +643,20 @@ pub(crate) mod tests {
             self.map.load_full().map(|root| -> Box<dyn core::any::Any> { Box::new(root) })
         }
 
-        /// The changes this generation holds, in block order.
-        pub(crate) fn blocks(&self) -> Vec<Arc<Changes>> {
+        /// The held handles this generation keeps, in block order; none once cleared.
+        pub(crate) fn handles(&self) -> Vec<crate::state::BlockOverlay> {
             match self.map.load_full().as_deref() {
-                Some(root) => root
-                    .sources()
-                    .overlays()
-                    .iter()
-                    .map(|block| block.payload().expect("a loaded generation keeps its payloads"))
-                    .collect(),
+                Some(root) => Vec::from(root.sources().overlays()),
                 None => Vec::new(),
             }
+        }
+
+        /// The changes this generation holds, in block order.
+        pub(crate) fn blocks(&self) -> Vec<Arc<Changes>> {
+            self.handles()
+                .iter()
+                .map(|block| block.payload().expect("a loaded generation keeps its payloads"))
+                .collect()
         }
     }
 
@@ -1055,9 +1049,8 @@ pub(crate) mod tests {
         let next = generation.prepare(&[crate::state::BlockOverlay::new(
             held,
             later,
-            crate::changes::Journal::default(),
-        )
-        .unwrap()]);
+            Some(crate::nodes::head::Head::default()),
+        )]);
         let rows = |generation: &Generation| {
             generation.payloads().unwrap().iter().map(|changes| changes.items()).sum::<u32>()
         };

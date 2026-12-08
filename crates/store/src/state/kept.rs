@@ -10,11 +10,9 @@ use redb::{ReadableTable as _, TableHandle as _};
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Element, Entry, Key, MerkleValues, Row, StorageBytes};
 use sp_core::H256;
-use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::ChildInfo;
 use std::borrow::Cow;
 use std::sync::Arc;
-use trie_db::NodeCodec as _;
 
 mod holding;
 
@@ -827,154 +825,6 @@ pub(crate) fn get(
     Ok(value.map(|value| Charged { value, charge }))
 }
 
-/// The node at `hash` and `prefix` in the base of `block`, the finalized block a State reads
-/// beneath any held chain: its flat rows and branch nodes, or its historical reconstruction. The
-/// journals above DRAINED are the held index's, which the caller probes first with the same
-/// prefixed `key`. The SDK alone turns
-/// a missing covered node into `InvalidStateRoot` at the root and `IncompleteDatabase` below it.
-pub(crate) fn node(
-    publication: &Publication,
-    block: Option<u32>,
-    key: &[u8],
-    hash: &H256,
-    prefix: &hash_db::Prefix<'_>,
-    cache: &crate::nodes::SharedCache,
-    historical: impl FnOnce() -> Result<Option<Vec<u8>>, StoreError>,
-) -> Result<Option<Vec<u8>>, StoreError> {
-    crate::probe::count(crate::probe::Site::NodeRead, 1);
-    let Some(block) = block else { return Ok(None) };
-    let tables = publication.at(block)?;
-    if !flat_available(&tables.published, block) {
-        return historical();
-    }
-    // reason: below the held journals, the node files of the drained generations after the
-    // applied range hold the nodes their updates inserted; the flat rows and branch rows hold
-    // the applied state's.
-    if let Some(node) = crate::nodes::file::node(&tables.published.nodes, key)? {
-        cache.insert_copy(hash, &node);
-        return Ok(Some(node));
-    }
-    if let Some(row) = tables.branches()?.get(key)? {
-        let node = Vec::from(row.value().1);
-        cache.insert_copy(hash, &node);
-        return Ok(Some(node));
-    }
-    if prefix.1.is_none() {
-        crate::probe::count(crate::probe::Site::ExactFlatGet, 1);
-    }
-    let view = &tables.published.view;
-    if prefix.1.is_none()
-        && let Some(row) = view.head()?.get(prefix.0)?
-        && let Some(node) =
-            leaf(hash, prefix, prefix.0, &row.value(), view.values()?, &prefix.0, cache)?
-    {
-        return Ok(Some(node));
-    }
-    let (from, to) = super::node_bounds(prefix);
-    crate::probe::count(crate::probe::Site::RangeFlatRead, 1);
-    let mut main = view.head()?.range::<&[u8]>((
-        Bound::Included(from.as_slice()),
-        match &to {
-            Bound::Included(end) => Bound::Included(end.as_slice()),
-            Bound::Excluded(end) => Bound::Excluded(end.as_slice()),
-            Bound::Unbounded => Bound::Unbounded,
-        },
-    ))?;
-    if let Some((found, row)) = main.next().transpose()?
-        && let found = found.value()
-        && let Some(node) = leaf(hash, prefix, found, &row.value(), view.values()?, &found, cache)?
-    {
-        return Ok(Some(node));
-    }
-    child_node(tables, hash, prefix, cache)
-}
-
-/// The node at `hash` and `prefix` below a child trie. The SDK concatenates a child keyspace and
-/// its node prefix without a delimiter, so every split naming a present child root is a
-/// candidate; the requested hash selects its bytes.
-fn child_node(
-    tables: &Committed,
-    hash: &H256,
-    prefix: &hash_db::Prefix<'_>,
-    cache: &crate::nodes::SharedCache,
-) -> Result<Option<Vec<u8>>, StoreError> {
-    let root_prefix = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
-    let view = &tables.published.view;
-    let roots = view.head()?;
-    let mut child = [root_prefix, prefix.0].concat();
-    for length in (0..=prefix.0.len()).rev() {
-        child.truncate(root_prefix.len() + length);
-        crate::probe::count(crate::probe::Site::ExactFlatGet, 1);
-        if roots.get(child.as_slice())?.is_none() {
-            continue;
-        }
-        let child = child.as_slice();
-        let rest = prefix.0.get(length..).expect("the split length stays within the prefix");
-        let position = (rest, prefix.1);
-        let (child_from, child_to) = super::node_bounds(&position);
-        let upper = match &child_to {
-            Bound::Included(end) => Bound::Included((child, end.as_slice())),
-            Bound::Excluded(end) => Bound::Excluded((child, end.as_slice())),
-            Bound::Unbounded => Bound::Unbounded,
-        };
-        crate::probe::count(crate::probe::Site::RangeFlatRead, 1);
-        let mut rows = view
-            .child_head()?
-            .range::<(&[u8], &[u8])>((Bound::Included((child, child_from.as_slice())), upper))?;
-        if let Some((found, row)) = rows.next().transpose()?
-            && let key = found.value()
-            && key.0 == child
-            && let Some(node) =
-                leaf(hash, &position, key.1, &row.value(), view.child_values()?, &key, cache)?
-        {
-            return Ok(Some(node));
-        }
-    }
-    Ok(None)
-}
-
-/// The node at `hash` that `key`'s head row `row`, stored at `stored`, makes at `prefix`: its
-/// value node where `hash` is the value's, else its leaf. The leaf is the row's: a long hashed
-/// value's hash is in the row, so only a value node, or a long value the trie keeps inline,
-/// reads `values`.
-fn leaf<K: redb::Key + 'static>(
-    hash: &H256,
-    prefix: &hash_db::Prefix<'_>,
-    key: &[u8],
-    row: &crate::state::flat::Row<'_>,
-    values: &redb::ReadOnlyTable<K, &'static [u8]>,
-    stored: &K::SelfType<'_>,
-    cache: &crate::nodes::SharedCache,
-) -> Result<Option<Vec<u8>>, StoreError> {
-    use crate::state::flat::Held;
-    let value_hash = match row.held {
-        Held::Out(out) if row.hashed => Some(H256(*out)),
-        Held::Inline(value) if row.hashed => Some(BlakeTwo256::hash(value)),
-        Held::Out(_) | Held::Inline(_) => None,
-    };
-    if prefix.1.is_none() && key == prefix.0 && value_hash == Some(*hash) {
-        let value = crate::state::flat::value(values, stored, row)?;
-        return Ok(Some(Vec::from(value.get().bytes)));
-    }
-    let partial = trie_db::NibbleSlice::new_offset(key, super::nibbles(prefix));
-    let long;
-    let value = match (&value_hash, row.held) {
-        (Some(value_hash), _) => trie_db::node::Value::Node(value_hash.as_bytes()),
-        (None, Held::Inline(value)) => trie_db::node::Value::Inline(value),
-        (None, Held::Out(_)) => {
-            long = crate::state::flat::value(values, stored, row)?;
-            trie_db::node::Value::Inline(long.get().bytes)
-        }
-    };
-    let node =
-        sp_trie::NodeCodec::<BlakeTwo256>::leaf_node(partial.right_iter(), partial.len(), value);
-    if BlakeTwo256::hash(&node) != *hash {
-        return Ok(None);
-    }
-    cache.insert_copy(hash, &node);
-    Ok(Some(node))
-}
-
 /// The merkle values after `block`, reconstructed and checked against its header's `root`.
 pub(crate) fn reconstructed(
     publication: &Publication,
@@ -1710,9 +1560,12 @@ pub(crate) mod tests {
     use sc_client_api::Backend as _;
     use sc_client_api::backend::NewBlockState;
     use sp_blockchain::HeaderBackend as _;
+    use sp_runtime::traits::{BlakeTwo256, Hash as _};
     use sp_state_machine::backend::AsTrieBackend as _;
     use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
     use std::collections::BTreeMap;
+
+    use trie_db::NodeCodec as _;
 
     use crate::probe::Site;
     use crate::probe::tests::{Hooked, Watch};
@@ -2693,10 +2546,10 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    /// With the node cache disabled, captured journal ownership answers a node before any value
+    /// With the node cache disabled, the captured state's tries answer a node before any value
     /// read, even after the writer drains the generation.
     #[test]
-    fn captured_nodes_keep_their_journals_through_drain() {
+    fn captured_nodes_keep_their_tries_through_drain() {
         let key = |byte: u8| [&[0x71; 32][..], &[byte; 8]].concat();
         let (_directory, chain, store, headers) =
             imported(&[(key(1), vec![1; 40]), (key(2), vec![2; 40])]);
@@ -2710,11 +2563,6 @@ pub(crate) mod tests {
         assert!(expected.is_some());
         crate::store::tests::drain(&store);
         assert!(store.core().published.load().published.drained() > block.number);
-        let root = sp_trie::prefixed_key::<BlakeTwo256>(&block.state_root, hash_db::EMPTY_PREFIX);
-        assert!(
-            crate::store::tests::journal_node(&store, &root).is_some(),
-            "the captured source keeps the drained block's journal indexed"
-        );
         crate::nodes::tests::clear(store.nodes());
         let acquired = watch_acquired();
         assert_eq!(captured.closest_merkle_value(&key(1)).unwrap(), expected);

@@ -1,12 +1,9 @@
 pub(crate) mod bootstrap;
-pub(crate) mod branches;
 pub(crate) mod delta;
-pub(crate) mod file;
+pub(crate) mod head;
 pub(crate) mod read;
 pub(crate) mod stored;
 pub(crate) mod update;
-
-use core::num::NonZero;
 
 use parking_lot::Mutex;
 use schnellru::LruMap;
@@ -41,18 +38,13 @@ pub(crate) fn materialize(
 type Map = LruMap<H256, Vec<u8>, crate::cache::Bytes, crate::SeedableRandomState>;
 type Shard = Mutex<Map>;
 
-/// The store's trie nodes in memory, within one share of its cache budget: held blocks' journals
-/// take the share first. The hash-addressed node cache uses the remainder through independent
-/// shard locks. The journal byte counter couples them without a lock spanning both.
+/// Rebuilt subtrees of historical states, within one share of the store's cache budget, keyed by
+/// hash in independently locked shards. A historical node is derived from that state's rows, so a
+/// proof walking down from a root would rebuild each subtree again without them. The head's
+/// nodes are its tries' in memory and never enter it.
 pub(crate) struct SharedCache {
     hasher: crate::SeedableRandomState,
     nodes: Vec<Shard>,
-    /// The bytes of the held blocks' journals in memory.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "journals charge and release the count from any thread while others read it"
-    )]
-    journals: core::sync::atomic::AtomicU64,
 }
 
 impl SharedCache {
@@ -74,12 +66,7 @@ impl SharedCache {
                 .collect(),
             None => Vec::new(),
         };
-        #[expect(
-            clippy::disallowed_types,
-            reason = "the counter that the `journals` field declares"
-        )]
-        let journals = core::sync::atomic::AtomicU64::default();
-        Self { hasher, nodes, journals }
+        Self { hasher, nodes }
     }
 
     pub(crate) fn hasher(&self) -> &crate::SeedableRandomState {
@@ -89,59 +76,6 @@ impl SharedCache {
     fn shard(&self, hash: &H256) -> Option<&Shard> {
         let position = usize::from(hash.0[0]).checked_rem(self.nodes.len())?;
         self.nodes.get(position)
-    }
-
-    /// The bytes journals in memory may take: the share less the shards' own
-    /// structs.
-    pub(crate) fn capacity(&self) -> u64 {
-        self.nodes.iter().map(|shard| shard.lock().limiter().capacity()).sum()
-    }
-
-    /// The bytes of the held blocks' journals in memory.
-    pub(crate) fn journals(&self) -> u64 {
-        // reason: the count is a standalone statistic; no other memory is published through it.
-        self.journals.load(core::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Charges a journal now in memory to the share.
-    pub(crate) fn hold(&self, bytes: u64) {
-        // reason: the count is a standalone statistic; no other memory is published through it.
-        let _ = self.journals.fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Every shard yields its part of the journals' bytes at once.
-    pub(crate) fn yield_to_journals(&self) {
-        for shard in &self.nodes {
-            self.fit(&mut shard.lock());
-        }
-    }
-
-    /// Returns a journal's bytes to the share; each shard takes its part back at its next insert.
-    pub(crate) fn release(&self, bytes: u64) {
-        // reason: the count is a standalone statistic; no other memory is published through it.
-        let _ = self.journals.fetch_sub(bytes, core::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Sets the shard's yielded part to its even part of the bytes taken, rounded up so the
-    /// parts cover them, and evicts its oldest nodes until it fits. schnellru keeps its table
-    /// when it evicts, so a shard whose table outgrows what the journals leave starts an empty
-    /// one.
-    fn fit(&self, shard: &mut Map) {
-        let shards = u64::try_from(self.nodes.len()).expect("the shard count fits in 64 bits");
-        let shards = NonZero::new(shards).expect("a shard is fitted only in a cache with shards");
-        let yielded = self.journals().div_ceil(shards.get());
-        shard.limiter_mut().yield_to(yielded);
-        // reason: an empty shard holds no payload, so it is never over its limit.
-        while schnellru::Limiter::<H256, Vec<u8>>::is_over_the_limit(shard.limiter(), shard.len()) {
-            let _ = shard.pop_oldest();
-        }
-        // The growth charge `cache::Bytes` takes for a table: three times its allocation.
-        let table = u64::try_from(shard.memory_usage()).expect("a table size fits in 64 bits");
-        if 3 * table > shard.limiter().limit() {
-            let mut limiter = crate::cache::Bytes::new(shard.limiter().capacity());
-            limiter.yield_to(yielded);
-            *shard = LruMap::with_hasher(limiter, self.hasher);
-        }
     }
 
     pub(crate) fn get(&self, hash: &H256) -> Option<Vec<u8>> {
@@ -157,17 +91,9 @@ impl SharedCache {
         !self.nodes.is_empty()
     }
 
-    /// Keeps a copy of `node` under `hash`, where the cache holds anything.
-    pub(crate) fn insert_copy(&self, hash: &H256, node: &[u8]) {
-        if self.enabled() {
-            self.insert(hash, Vec::from(node));
-        }
-    }
-
     pub(crate) fn insert(&self, hash: &H256, value: Vec<u8>) {
         if let Some(shard) = self.shard(hash) {
             let mut shard = shard.lock();
-            self.fit(&mut shard);
             if !shard.insert(*hash, value) {
                 // schnellru can refuse its first table allocation without calling on_removed.
                 let table = shard.memory_usage();

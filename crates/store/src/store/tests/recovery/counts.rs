@@ -166,12 +166,9 @@ fn finality_preserves_transition_owners() {
         let route = headers.iter().collect::<Vec<_>>();
         let proof = chain.justify(headers.last().unwrap());
         let flushes = store.core.writes.flushed.get();
-        let reading = crate::tests::journals::Reading::new();
         let (_, peak) = crate::tests::allocated(|| {
             finalize(&store, &route, proof, Vec::new()).unwrap();
         });
-        let journals = reading.counts();
-        drop(reading);
         let committed = store.core.published.load_full();
         let generations = store.overlay.read().generations.len();
         let handles = store
@@ -187,16 +184,15 @@ fn finality_preserves_transition_owners() {
             != committed.published.merkle.elements().as_ptr();
         writeln!(
             io::stdout().lock(),
-            "finality blocks={blocks} payloads={} generations={generations} handles={} inventory_rows={} inventory_replaced={inventory_replaced} publications={} root_updates={} flushes={} reloads={} reload_bytes={} call_peak={peak}",
+            "finality blocks={blocks} payloads={} generations={generations} handles={} inventory_rows={} inventory_replaced={inventory_replaced} publications={} root_updates={} flushes={} call_peak={peak}",
             payloads.len(), handles.len(), committed.published.merkle.elements().len(),
             committed.commit - published.commit,
             crate::sync::testing::counts(&store).root_updates - updates,
-            store.core.writes.flushed.get() - flushes, journals.peak, journals.peak_bytes,
+            store.core.writes.flushed.get() - flushes,
         )
         .unwrap();
         assert_eq!(committed.commit, published.commit + 1);
         assert_eq!(store.core.writes.flushed.get(), flushes + 1);
-        assert_eq!(journals.peak, 0);
         assert_eq!(handles.len(), payloads.len());
         assert_eq!(store.tree.read().len(), 0);
         assert_eq!(crate::sync::testing::counts(&store).root_updates, updates);

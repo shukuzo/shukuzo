@@ -1,10 +1,14 @@
-//! The state database: `state.redb`, holding the flat state, `branches/1` and the live counts after
+//! The state database: `state.redb`, holding the flat state and the live counts after
 //! the last applied file range, and the row naming that range's last block. It changes once per
 //! range, at the close, and at the state import and pruning, so the per-block commits of
 //! the chain database never pay for it.
 
 use crate::StoreError;
-use redb::{Database, ReadOnlyTable, ReadTransaction, ReadableDatabase as _, TableDefinition};
+use crate::state::flat::upgrade;
+use redb::{
+    Database, ReadOnlyTable, ReadTransaction, ReadableDatabase as _, ReadableTable as _,
+    TableDefinition,
+};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -22,9 +26,6 @@ pub(crate) const FLAT_LAYOUT: u8 = 1;
 
 /// The state database's file name in the store directory.
 pub(crate) const FILE: &str = "state.redb";
-
-/// The branch rows by SDK prefixed key.
-pub(crate) type BranchTable = ReadOnlyTable<&'static [u8], (i32, &'static [u8])>;
 
 /// A trie kind's head rows.
 pub(crate) type HeadTable<K> = ReadOnlyTable<K, crate::state::flat::Row<'static>>;
@@ -46,7 +47,6 @@ pub(crate) type GraveTable<K> = ReadOnlyTable<K, crate::state::flat::History<'st
 pub(crate) struct View {
     pub applied: u32,
     pub read: ReadTransaction,
-    pub branches: OnceLock<BranchTable>,
     pub head: OnceLock<HeadTable<crate::state::flat::MainKey>>,
     pub values: OnceLock<ValueTable<crate::state::flat::MainKey>>,
     pub graves: OnceLock<GraveTable<crate::state::flat::MainKey>>,
@@ -86,7 +86,6 @@ impl View {
         Self {
             applied,
             read,
-            branches: OnceLock::new(),
             head: OnceLock::new(),
             values: OnceLock::new(),
             graves: OnceLock::new(),
@@ -95,12 +94,6 @@ impl View {
             child_graves: OnceLock::new(),
             _db: Arc::clone(db),
         }
-    }
-
-    pub(crate) fn branches(&self) -> Result<&BranchTable, StoreError> {
-        super::opened(&self.branches, || {
-            Ok(self.read.open_table(crate::nodes::branches::BRANCHES)?)
-        })
     }
 
     pub(crate) fn head(&self) -> Result<&HeadTable<crate::state::flat::MainKey>, StoreError> {
@@ -156,8 +149,8 @@ pub(crate) fn open(
         }
         opened => opened?,
     };
-    if layout(&db.begin_read()?)? == Some(crate::state::flat::upgrade::FROM) {
-        crate::state::flat::upgrade::upgrade(&db, &writes)?;
+    if matches!(layout(&db.begin_read()?)?, Some(upgrade::FROM | upgrade::BRANCHED)) {
+        upgrade::upgrade(&db, &writes)?;
     }
     Ok(db)
 }
@@ -165,6 +158,11 @@ pub(crate) fn open(
 /// The flat layout the state database read by `read` records.
 pub(crate) fn layout(read: &ReadTransaction) -> Result<Option<u32>, StoreError> {
     Ok(read.open_table(METADATA)?.get(FLAT_LAYOUT)?.map(|row| row.value()))
+}
+
+/// The flat layout the state database written by `write` records.
+pub(crate) fn layout_in(write: &redb::WriteTransaction) -> Result<Option<u32>, StoreError> {
+    Ok(write.open_table(METADATA)?.get(FLAT_LAYOUT)?.map(|row| row.value()))
 }
 
 /// Creates the empty state database of a store being created in `directory`, synchronized

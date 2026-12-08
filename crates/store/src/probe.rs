@@ -12,8 +12,6 @@ pub(crate) enum Site<'at> {
     AbsentAnswer,
     /// A read that acquired the publication of a commit, before it reads through it.
     Acquired(u64),
-    /// A node file reader about to allocate its buffer of this many bytes.
-    Allocating(usize),
     /// A point read answered by a file of this kind.
     Answered(crate::import::history::point::Answering),
     /// An `ArrayIndex` parsed.
@@ -68,16 +66,12 @@ pub(crate) enum Site<'at> {
     Displaced(Seen<'at, Vec<std::sync::Arc<crate::unfinalized::Imported>>>),
     /// The blocks a drain prepared, counted in blocks.
     DrainBlocks,
-    /// The journals a drain loaded, counted in journals.
-    DrainLoaded,
     /// The outputs a drain prepared, counted in outputs.
     DrainOutputs,
     /// A drain that prepared its blocks and outputs, before it synchronizes them.
     DrainPreparing,
     /// The generations a drain selected, counted in generations.
     DrainSelected,
-    /// An exact flat get of a node read.
-    ExactFlatGet,
     /// An old value read by a runtime call.
     ExecutionOldValueRead,
     /// A point of store work where a test runs its fault.
@@ -120,13 +114,6 @@ pub(crate) enum Site<'at> {
     IndexStepped,
     /// A close joining a file's keys to their flat rows, alive while it joins.
     Joining,
-    /// A journal cursor, alive while it reads.
-    JournalCursor,
-    /// A spilled journal a test read whole, alive while the test holds it, counted in bytes.
-    #[cfg(test)]
-    JournalLoaded,
-    /// A journal record, alive while it is held, counted in bytes.
-    JournalRecord,
     /// A key-order run decoded.
     KeyRunDecoded,
     /// A version a key-order reader walked.
@@ -153,12 +140,6 @@ pub(crate) enum Site<'at> {
     MerkleViewed,
     /// The reads of a batch of range reads from files.
     NativeReads(Seen<'at, crate::import::history::point::Reads>),
-    /// A node file encoded, counted in bytes.
-    NodeFileEncoded,
-    /// Payload bytes a node file read materialized, counted in bytes.
-    NodePayloadBytes,
-    /// A node read.
-    NodeRead,
     /// A pause point of the held blocks' index.
     Overlay(crate::state::OverlayEvent),
     /// A page a reader decompressed, with the part it holds.
@@ -192,16 +173,12 @@ pub(crate) enum Site<'at> {
     PruneSelection,
     /// A calculation of the prune window.
     PruneWindowCalculated,
-    /// A flat range read of a node read.
-    RangeFlatRead,
     /// A range of files a point read probed.
     RangeProbe,
     /// A row a range read examined.
     RangeRowVisited,
     /// A read transaction begun by a runtime lookup.
     ReadBegun,
-    /// A node file reader's buffer, alive while the reader reads, counted in bytes.
-    ReaderBuffer,
     /// A reader a point read opened.
     ReaderOpen,
     /// A reconstruction of a value from its history.
@@ -246,8 +223,6 @@ pub(crate) enum Site<'at> {
     Walked(Seen<'at, crate::file::raw::paged::Pages<'at>>),
     /// A diff's workspace moved between files.
     WorkspaceMoved,
-    /// A node file writer's buffer, alive while the writer writes, counted in bytes.
-    WriterBuffer,
 }
 
 /// A value a hook at a site inspects. A site renders it as `Seen` whatever it holds, so the tests

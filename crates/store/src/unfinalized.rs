@@ -136,23 +136,16 @@ impl Unfinalized {
         &mut self,
         state: &BlockTrie<FlatStorage>,
     ) -> Result<crate::nodes::update::TrieUpdate, StoreError> {
-        let parents =
-            core::mem::replace(&mut self.parents, Parents::seeded(state.flat().core().hasher));
-        crate::nodes::update::TrieUpdate::compute(
-            state.root(),
-            None,
-            core::mem::take(&mut self.changes),
-            core::mem::take(&mut self.children),
-            self.version,
-            // reason: an unchanged write keeps a node's hash, so a supplied node that were not its
-            // hash's preimage could pass the root check yet write values the parent lacks;
-            // `Parents` holds every node under the hash of its bytes.
-            &|hash, prefix| match parents.get(hash) {
-                Some(value) => Ok(Some(value)),
-                None => state.flat().node(None, hash, &prefix),
-            },
-        )?
-        .recorded(self.version, &|hash, prefix| state.flat().node(None, hash, &prefix))
+        // The parent's tries hold every node the update reads, so the supplied ones are not read.
+        self.parents = Parents::seeded(state.flat().core().hasher);
+        state
+            .compute_root(
+                None,
+                core::mem::take(&mut self.changes),
+                core::mem::take(&mut self.children),
+                self.version,
+            )?
+            .recorded(self.version, &|hash, prefix| state.flat().node(None, hash, &prefix))
     }
 }
 
@@ -271,7 +264,7 @@ pub(crate) struct Materialized {
 
 impl Materialized {
     /// The block of `header` and `hash` whose transition over `parent` is `update`, refused unless
-    /// its root is the header's: its merkle delta, payload and journal, held above `parent`, with
+    /// its root is the header's: its merkle delta, payload and tries, held above `parent`, with
     /// the code its state holds prepared where it is not `parent`'s.
     pub(crate) fn build(
         parent: &BlockTrie<FlatStorage>,
@@ -283,8 +276,15 @@ impl Materialized {
         if update.root != header.state_root {
             return Err(StoreError::StateRootMismatch { block: header.number, found: update.root });
         }
-        let delta =
-            update.merkle(version, &|node, prefix| parent.flat().node(None, node, &prefix))?;
+        // reason: a parent without tries lies below the drained block, so its child is displaced
+        // at once and holds none either; its values come from the parent's nodes.
+        let delta = match &update.head {
+            Some(_) => update.merkle_over(version, parent.flat())?,
+            None => {
+                update.merkle(version, &|node, prefix| parent.flat().node(None, node, &prefix))?
+            }
+        };
+        let head = update.head.take();
         let (main, children) =
             (core::mem::take(&mut update.main), core::mem::take(&mut update.children));
         let changes = Arc::new(Changes::new(header.number, version, main, children, delta)?);
@@ -298,12 +298,11 @@ impl Materialized {
         {
             parent.prepare_written(&changes, identity)?;
         }
-        let journal = crate::changes::journal(update.transaction, update.references)?;
         let overlay = crate::state::BlockOverlay::new(
             Arc::clone(parent.flat().overlay()),
             Arc::clone(&changes),
-            journal,
-        )?;
+            head,
+        );
         let before_ethereum = !crate::ethereum::has_digest(&header) && parent.before_ethereum();
         Ok(Self { before_ethereum, header, hash: *hash, overlay, changes, code })
     }
@@ -312,7 +311,7 @@ impl Materialized {
     /// The root is computed over the supplied changes; they then keep only the transition: a
     /// write of the value and form the parent holds and a removal of a key it lacks change no
     /// state, so they are dropped, and the rows a block keeps are those a state diff gives,
-    /// whichever client wrote them. Its handle owns the update's journal.
+    /// whichever client wrote them. Its handle owns the update's tries.
     pub(crate) fn new(
         state: &BlockTrie<FlatStorage>,
         mut block: Unfinalized,
@@ -334,17 +333,16 @@ impl Materialized {
         state: &BlockTrie<FlatStorage>,
         header: Header,
         hash: &H256,
-        version: StateVersion,
         result: crate::prepare::Prepared,
     ) -> Result<Self, StoreError> {
-        let update = result
-            .into_update()
+        let (update, version) = result.into_parts();
+        let update = update
             .canonicalized(version, &|node, prefix| state.flat().node(None, node, &prefix))?;
         Self::build(state, header, hash, version, update)
     }
 
     /// Replays the recorded storage rows of `changes` over `parent`, checks the header root and
-    /// derives the merkle delta and journal from that update, as import built them from the same
+    /// derives the merkle delta and tries from that update, as import built them from the same
     /// transition: no block's nodes are stored, and the recorded merkle rows are not read. The
     /// storage rows stay as recorded: they are the rows import wrote, which the root binds. They
     /// keep every write, as import recorded them: rows SDK import canonicalized hold no write of
@@ -376,7 +374,9 @@ impl Materialized {
     /// `held` with this block, which extends the finalized head or a block with state that the
     /// tree keeps.
     pub(crate) fn committed(&self, held: &HeldBlocks) -> HeldBlocks {
-        held.commit(&self.header.parent_hash, &self.hash, &self.changes)
+        // reason: a held parent has tries, so its child's update kept them.
+        let head = self.overlay.head().cloned().expect("a held parent's child has tries");
+        held.commit(&self.header.parent_hash, &self.hash, &self.changes, head)
             .expect("the finalized head and each block with state that the tree keeps are held")
     }
 }
@@ -435,7 +435,7 @@ pub(crate) enum Finality<'blocks> {
 
 /// What one operation changes among the unfinalized blocks, written to their rows and then applied to
 /// the tree, so the rows and the tree change together. Only the tree builds one. A block it
-/// removes, reverts or displaces keeps its journal in every handle, so a reader that captured the
+/// removes, reverts or displaces keeps its tries in every handle, so a reader that captured the
 /// tree before the update reads the block's nodes from its own chain.
 pub(crate) struct TreeUpdate {
     /// Unfinalized blocks removed whole, pinned or not, as `sc-client-db` deletes the lookup key of a
@@ -1105,8 +1105,8 @@ mod tests {
 
     use crate::state::{BlockTrie, FlatStorage, hashed};
     impl crate::unfinalized::Tree {
-        /// The handles of the blocks the tree keeps, unfinalized or displaced, each owning its
-        /// journal.
+        /// The handles of the blocks the tree keeps, unfinalized or displaced, each owning the
+        /// tries of its state.
         pub(crate) fn handles(&self) -> Vec<crate::state::BlockOverlay> {
             self.blocks
                 .values()
@@ -1128,7 +1128,6 @@ mod tests {
     }
 
     use crate::chain::tests::chain;
-    use crate::nodes::branches::tests::Position;
     use crate::nodes::delta::Delta;
     use crate::state::backend::tests::{bytes, choice, value};
     use crate::unfinalized::Materialized;
@@ -1137,11 +1136,11 @@ mod tests {
     use rayon::ThreadPoolBuilder;
     use sc_client_api::backend::TrieCacheContext;
     use shukuzo_core::block::Header;
-    use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, Entry, Key, RawRow, StorageBytes};
+    use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, StorageBytes};
     use shukuzo_test_support::spec;
 
     use sp_core::H256;
-    use sp_runtime::traits::{BlakeTwo256, Hash as _};
+    use sp_runtime::traits::BlakeTwo256;
     use sp_state_machine::{
         Backend as _, ChildStorageCollection, InMemoryBackend, IterArgs, StorageCollection,
     };
@@ -1159,9 +1158,7 @@ mod tests {
     ) -> shukuzo_core::merkle::MerkleValues {
         let version = block.version;
         let updated = block.materialize(state).unwrap();
-        let delta = updated
-            .merkle(version, &|hash, prefix| state.flat().node(None, hash, &prefix))
-            .unwrap();
+        let delta = updated.delta(version, state.flat()).unwrap();
         (block.changes, block.children) = (updated.main, updated.children);
         crate::state::successor(state.merkle().unwrap(), delta).unwrap()
     }
@@ -1174,62 +1171,8 @@ mod tests {
         delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())).collect()
     }
 
-    fn references(
-        model: &Model,
-        main: &StorageCollection,
-        children: &ChildStorageCollection,
-        version: StateVersion,
-    ) -> crate::changes::References {
-        let mut expected_references = Vec::new();
-        for (child, rows) in core::iter::once((None, main))
-            .chain(children.iter().map(|(child, rows)| (Some(child.as_slice()), rows)))
-        {
-            for (key, value) in rows {
-                let stored = model.get(&(child.map(<[u8]>::to_vec), key.clone()));
-                let same = match (stored, value) {
-                    (None, None) => true,
-                    (Some(stored), Some(value)) => {
-                        *stored
-                            == StorageBytes {
-                                hashed: hashed(version, value.len()),
-                                bytes: value.clone(),
-                            }
-                    }
-                    _ => false,
-                };
-                if same {
-                    continue;
-                }
-                let before = stored
-                    .into_iter()
-                    .filter(|StorageBytes { hashed, bytes: _ }| *hashed)
-                    .map(|value| (&value.bytes, -1));
-                let after = value
-                    .as_ref()
-                    .filter(|value| hashed(version, value.len()))
-                    .map(|value| (value, 1));
-                for (value, count) in before.chain(after) {
-                    let namespace = match child {
-                        Some(child) => child,
-                        None => &[],
-                    };
-                    expected_references.push((
-                        sp_trie::prefixed_key::<BlakeTwo256>(
-                            &BlakeTwo256::hash(value),
-                            (&[namespace, key].concat(), None),
-                        ),
-                        count,
-                    ));
-                }
-            }
-        }
-        expected_references.sort_unstable();
-        expected_references
-    }
-
-    // The branch-node table holds every branch of every prefix entry of the main trie. Of
-    // the entries here, one keeps its keys, one falls towards empty and one rises from
-    // empty, so SDK transactions change, retire and create rows.
+    // Of the prefix entries here, one keeps its keys, one falls towards empty and one rises from
+    // empty, so updates change, retire and create branches.
     const KEPT_KEYS: usize = 64;
 
     /// Commit normalization, differential against the SDK's `full_storage_root` over every case of
@@ -1280,26 +1223,13 @@ mod tests {
         let big = |entry: &[u8; 32], index: u32| [&entry[..], &index.to_be_bytes()].concat();
         let big_value =
             |index: u32, salt: u8| vec![(index % 251) as u8 ^ salt; 8 + (index % 48) as usize];
-        let table = |model: &Model| {
-            let mut entries = BTreeMap::<[u8; 32], Vec<RawRow>>::new();
-            for ((child, key), StorageBytes { hashed, bytes: value }) in model {
-                if let (None, Key::Prefix(entry)) = (child, Entry::of(key)) {
-                    entries.entry(entry).or_default().push(RawRow {
-                        key: key[32..].to_vec(),
-                        value: StorageBytes { hashed: *hashed, bytes: value.clone() },
-                    });
-                }
-            }
-            let mut table = BTreeMap::<Position, Vec<u8>>::new();
-            for (entry, rows) in &entries {
-                table.extend(
-                    crate::nodes::branches::tests::entry(entry, rows)
-                        .unwrap()
-                        .into_iter()
-                        .map(|(position, _, node)| (position, node)),
-                );
-            }
-            table
+        // Two keys under one entry meet in a branch of that entry.
+        let branched = |model: &Model, entry: &[u8; 32]| {
+            model
+                .keys()
+                .filter(|(child, key)| child.is_none() && key.starts_with(entry))
+                .nth(1)
+                .is_some()
         };
         let mut seen = BTreeSet::new();
         for base in versions {
@@ -1436,10 +1366,10 @@ mod tests {
                             )
                         })),
                 );
-                let before_parent = model.clone();
                 sdk.insert(parent_writes.clone(), block);
                 record(&sdk, &mut model, &parent_writes, block);
-                let parent_table = table(&model);
+                let parent_falling = branched(&model, &falling);
+                let parent_rising = branched(&model, &rising);
                 assert!(sdk.storage(&prefixed(&children[2])).unwrap().is_none());
                 let second = Header {
                     number: 2,
@@ -1464,27 +1394,7 @@ mod tests {
                     ),
                 )
                 .unwrap();
-                let journal = held.overlay.journal().unwrap();
-                assert!(journal.node_count() > 0);
-                let (held_main, held_children, _) = held.changes.parts();
-                let expected_references =
-                    references(&before_parent, &held_main, &held_children, block);
-                let mut probe = Unfinalized::new(
-                    second.clone(),
-                    parent_writes[0].1.clone(),
-                    parent_writes[1..]
-                        .iter()
-                        .map(|(child, delta)| {
-                            (child.as_ref().unwrap().storage_key().to_vec(), delta.clone())
-                        })
-                        .collect(),
-                    block,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-                );
-                let mut actual_references =
-                    probe.materialize(&store.state().unwrap()).unwrap().references;
-                actual_references.sort_unstable();
-                assert_eq!(actual_references, expected_references, "parent raw references");
+                assert_eq!(*held.overlay.head().unwrap().main.root(), second.state_root);
 
                 for seed in 0u8..32 {
                     for requested in versions {
@@ -1631,7 +1541,7 @@ mod tests {
                                 .iter()
                                 .map(|(child, delta, _, _)| (child, borrowed(delta).into_iter()))
                         };
-                        let (expected, mut expected_transaction) = sdk.full_storage_root(
+                        let (expected, _) = sdk.full_storage_root(
                             borrowed(&main).into_iter(),
                             child_iter(),
                             requested,
@@ -1645,59 +1555,6 @@ mod tests {
                         };
                         let parent = store.state().unwrap().above(&[&held]).unwrap();
                         let context = format!("{base:?} {block:?} {requested:?} seed {seed}");
-                        let mut transactions = (!uncomputed_mismatch).then(|| {
-                            let mut probe = Unfinalized::new(
-                                header.clone(),
-                                main.clone(),
-                                groups.clone(),
-                                requested,
-                                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-                            );
-                            let applied = probe.materialize(&parent).unwrap();
-                            let expected_references =
-                                references(&model, &applied.main, &applied.children, requested);
-                            let mut actual_references = applied.references.clone();
-                            actual_references.sort_unstable();
-                            assert_eq!(
-                                actual_references, expected_references,
-                                "raw references {context}"
-                            );
-                            applied.transaction
-                        });
-                        let compare = |actual: std::collections::HashMap<
-                            Vec<u8>,
-                            (Vec<u8>, i32),
-                        >,
-                                       expected: std::collections::HashMap<
-                            Vec<u8>,
-                            (Vec<u8>, i32),
-                        >| {
-                            let differences = actual
-                                .keys()
-                                .chain(expected.keys())
-                                .collect::<BTreeSet<_>>()
-                                .into_iter()
-                                .filter_map(|key| {
-                                    let before = actual.get(key);
-                                    let after = expected.get(key);
-                                    if before != after { Some((key, before, after)) } else { None }
-                                })
-                                .collect::<Vec<_>>();
-                            let unobservable = |value: Option<&(Vec<u8>, i32)>| {
-                                value.is_none_or(|(_, count)| *count == 0)
-                            };
-                            let observable = differences
-                                .iter()
-                                .filter(|(_, before, after)| {
-                                    !(unobservable(*before) && unobservable(*after))
-                                })
-                                .collect::<Vec<_>>();
-                            eprintln!("transaction differences {context}: {differences:?}");
-                            assert!(observable.is_empty(), "{context}: {observable:?}");
-                        };
-                        if let Some(actual) = &mut transactions {
-                            compare(actual.drain(), expected_transaction.drain());
-                        }
                         let result = Materialized::new(
                             &parent,
                             Unfinalized::new(
@@ -1724,7 +1581,6 @@ mod tests {
                             Ok(case) => case,
                             Err(error) => panic!("{context}: {error:?}"),
                         };
-                        drop(transactions);
                         let (case_main, case_children, case_merkle) = case.changes.parts();
 
                         let unchanged =
@@ -1833,15 +1689,10 @@ mod tests {
                                 None => child_model.remove(&row),
                             };
                         }
-                        let expected_table = table(&child_model);
-                        let has_rows = |table: &BTreeMap<Position, Vec<u8>>, entry: &[u8; 32]| {
-                            table.keys().any(|(bytes, _)| bytes.starts_with(entry))
-                        };
-                        if has_rows(&parent_table, &falling) && !has_rows(&expected_table, &falling)
-                        {
+                        if parent_falling && !branched(&child_model, &falling) {
                             let _ = seen.insert("retired entry");
                         }
-                        if !has_rows(&parent_table, &rising) && has_rows(&expected_table, &rising) {
+                        if !parent_rising && branched(&child_model, &rising) {
                             let _ = seen.insert("risen entry");
                         }
                         assert_eq!(case.changes.version(), requested, "{context}");
@@ -2173,9 +2024,7 @@ mod tests {
                     crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 );
                 let updated = block.materialize(&state).unwrap();
-                let delta = updated
-                    .merkle(version, &|hash, prefix| state.flat().node(None, hash, &prefix))
-                    .unwrap();
+                let delta = updated.delta(version, state.flat()).unwrap();
                 let nodes = updated.transaction;
                 let merkle = crate::state::successor(state.merkle().unwrap(), delta).unwrap();
                 assert_eq!(merkle.root(), *after.root(), "{threads} threads");
@@ -2321,7 +2170,7 @@ mod tests {
     }
 
     #[test]
-    fn recreated_node_keeps_signed_transaction_records() {
+    fn recreated_value_matches_the_sdk_root() {
         let chain = crate::store::tests::Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), None);
@@ -2355,14 +2204,6 @@ mod tests {
                 StateVersion::V1,
                 crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             );
-            let mut actual = block.clone().materialize(&state).unwrap().transaction;
-            let mut expected = sdk
-                .storage_root(
-                    changes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
-                    StateVersion::V1,
-                )
-                .1;
-            assert_eq!(actual.drain(), expected.drain());
             let held = Materialized::new(&state, block).unwrap();
             state = state.above(&[&held]).unwrap();
             sdk.insert(vec![(None, changes)], StateVersion::V1);
@@ -2639,10 +2480,14 @@ mod tests {
         crate::probe::tests::clear(crate::probe::Site::StateOldValueRead);
         drop(transaction);
         let held = Materialized::new(&state, block).unwrap();
+        // At each leaf a write reaches, the update reads the written keys in order until the
+        // rows hold one, whose row is the leaf's and the old value: `inline`, `kept` and the
+        // child's root, then in the child trie, whose one leaf is `value`, `gone`, which it
+        // lacks, and `value`. `absent` and `new` reach no leaf.
         assert_eq!(
             crate::probe::tests::counted(crate::probe::Site::StateOldValueRead),
-            0,
-            "the update must supply old values without flat reads"
+            5,
+            "the update reads no old value apart from its leaves"
         );
         assert_eq!(
             held.changes.main().to_vec(),
@@ -2679,11 +2524,10 @@ mod tests {
                 header: header(1),
                 hash: header(1).hash(),
                 overlay: crate::state::BlockOverlay::new(
-                    Arc::new(crate::state::NonCanonicalOverlay::unbounded()),
+                    Arc::new(crate::state::NonCanonicalOverlay::default()),
                     Arc::clone(&changes),
-                    crate::changes::Journal::default(),
-                )
-                .unwrap(),
+                    Some(crate::nodes::head::Head::default()),
+                ),
                 changes,
                 code: None,
             })

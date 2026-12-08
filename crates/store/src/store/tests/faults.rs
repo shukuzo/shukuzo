@@ -635,7 +635,7 @@ fn assert_snapshot(actual: &[Vec<u8>], expected: &[Vec<u8>], seed: u64) {
         "blocks",
         "changes",
         "import order",
-        "journals",
+        "heads",
         "merkle",
         "drained",
         "files",

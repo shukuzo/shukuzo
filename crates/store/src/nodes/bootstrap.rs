@@ -1,7 +1,5 @@
-use core::num::NonZeroU64;
-
 use hash_db::Prefix;
-use redb::{ReadableTable as _, WriteTransaction};
+use redb::ReadableTable as _;
 use shukuzo_core::merkle::{Entry, Key, MerkleValues, Row, StorageBytes};
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -9,23 +7,20 @@ use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 use trie_db::ChildReference;
 
 use crate::StoreError;
-use crate::nodes::branches;
 use crate::nodes::stored::{self, Form, Position};
 
 type Elements = Vec<Row>;
 
-/// The caller's adoption transaction owns every flat row and positioned branch until root checking.
-pub(crate) fn write(
-    transaction: &WriteTransaction,
-    flat: &crate::state::flat::Tables<'_>,
-) -> Result<MerkleValues, StoreError> {
-    let mut table = transaction.open_table(branches::BRANCHES)?;
+/// The merkle values of the state `flat` holds, each child root checked against its child's rows.
+pub(crate) fn merkle(flat: &crate::state::flat::Tables<'_>) -> Result<MerkleValues, StoreError> {
     let (main, children) = (&flat.main, &flat.children);
     let mut child_rows = children.head.iter()?.peekable();
     for main_row in main.head.range(DEFAULT_CHILD_STORAGE_KEY_PREFIX..)? {
         let (main_key, main_value) = main_row?;
         let child = main_key.value();
-        let Some(namespace) = child.strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX) else { break };
+        if !child.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
+            break;
+        }
         if let Some(Ok((orphan_key, _))) = child_rows.peek()
             && orphan_key.value().0 < child
         {
@@ -44,7 +39,7 @@ pub(crate) fn write(
                     Ok(row(key.1, &value.get()))
                 })
         });
-        let actual = build(&mut table, namespace, rows, None)?;
+        let actual = build(rows, None)?;
         let expected = crate::state::flat::value(&main.values, child, &main_value.value())?;
         if expected.get().bytes != actual.as_bytes() {
             return Err(StoreError::ChildRootMismatch);
@@ -61,7 +56,7 @@ pub(crate) fn write(
         Ok(row(key, &value.get()))
     });
     let mut elements = Vec::new();
-    let _ = build(&mut table, &[], rows, Some(&mut elements))?;
+    let _ = build(rows, Some(&mut elements))?;
     Ok(MerkleValues::new(elements)?)
 }
 
@@ -70,29 +65,25 @@ pub(crate) fn row(key: &[u8], stored_value: &StorageBytes<&[u8]>) -> (Vec<u8>, V
 }
 
 pub(crate) fn build<Tagged: AsRef<[u8]>>(
-    table: &mut redb::Table<'_, &'static [u8], (i32, &'static [u8])>,
-    namespace: &[u8],
     rows: impl Iterator<Item = Result<(Vec<u8>, Tagged), StoreError>>,
     elements: Option<&mut Elements>,
 ) -> Result<H256, StoreError> {
-    let mut writer = Writer { table, namespace, elements };
+    let mut writer = Writer { elements };
     stored::visit(rows, |prefix, visited, position| writer.node(&prefix, &visited, position))
 }
 
-struct Writer<'borrow, 'table> {
-    table: &'borrow mut redb::Table<'table, &'static [u8], (i32, &'static [u8])>,
-    namespace: &'borrow [u8],
+struct Writer<'borrow> {
     elements: Option<&'borrow mut Elements>,
 }
 
-impl Writer<'_, '_> {
+impl Writer<'_> {
     fn node(
         &mut self,
         prefix: &Prefix<'_>,
         visited: &[u8],
         position: Position,
     ) -> Result<ChildReference<H256>, StoreError> {
-        let Some(stored::Restored { partial, value, branch, encoded }) =
+        let Some(stored::Restored { partial, value, encoded }) =
             stored::restore(visited, |_, value| BlakeTwo256::hash(value))?
         else {
             // The visitor emits the empty node only as the empty trie's root.
@@ -102,16 +93,6 @@ impl Writer<'_, '_> {
             Some(inline) => inline,
             None => ChildReference::Hash(BlakeTwo256::hash(&encoded)),
         };
-        if branch && let ChildReference::Hash(hash) = &reference {
-            let mut absolute = Vec::from(self.namespace);
-            absolute.extend_from_slice(prefix.0);
-            let key = sp_trie::prefixed_key::<BlakeTwo256>(hash, (&absolute, prefix.1));
-            branches::apply(
-                self.table,
-                &key,
-                &branches::Delta::Positive { count: NonZeroU64::MIN, node: &encoded },
-            )?;
-        }
         if let Some(elements) = &mut self.elements {
             let full = stored::path(prefix, &partial);
             let depth = full.len() - partial.len();
@@ -139,26 +120,11 @@ impl Writer<'_, '_> {
 #[cfg(test)]
 mod tests {
     use crate::StoreError;
-    use redb::{ReadableTable as _, WriteTransaction};
     use shukuzo_core::merkle::StorageBytes;
     use sp_runtime::traits::BlakeTwo256;
     use sp_storage::ChildInfo;
 
-    use crate::nodes::{bootstrap, branches};
-
-    fn rows(transaction: &WriteTransaction) -> Vec<(Vec<u8>, i32, Vec<u8>)> {
-        transaction
-            .open_table(branches::BRANCHES)
-            .unwrap()
-            .iter()
-            .unwrap()
-            .map(|row| {
-                let (key, value) = row.unwrap();
-                let (count, node) = value.value();
-                (key.value().to_vec(), count, node.to_vec())
-            })
-            .collect()
-    }
+    use crate::nodes::bootstrap;
 
     #[test]
     fn streamed_empty_state_has_the_sdk_empty_root() {
@@ -166,23 +132,18 @@ mod tests {
         let database = redb::Database::create(directory.path().join("state.redb")).unwrap();
         let transaction = database.begin_write().unwrap();
         let flat = crate::state::flat::Tables::open(&transaction).unwrap();
-        let actual = bootstrap::write(&transaction, &flat).unwrap();
+        let actual = bootstrap::merkle(&flat).unwrap();
         assert_eq!(actual.root(), shukuzo_core::merkle::EMPTY_TRIE_ROOT);
         assert_eq!(actual.elements(), []);
-        assert_eq!(rows(&transaction), []);
     }
 
     #[test]
     fn streamed_input_error_never_returns_a_partial_root() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let database = redb::Database::create(directory.path().join("state.redb")).unwrap();
-        let transaction = database.begin_write().unwrap();
-        let mut table = transaction.open_table(branches::BRANCHES).unwrap();
         let input = [
             Ok(bootstrap::row(&[1; 32], &StorageBytes::inline(&[7; 64]))),
             Err(StoreError::MalformedRecord),
         ];
-        let error = bootstrap::build(&mut table, &[], input.into_iter(), None).unwrap_err();
+        let error = bootstrap::build(input.into_iter(), None).unwrap_err();
         assert!(matches!(error, StoreError::MalformedRecord), "{error:?}");
     }
 
@@ -254,24 +215,18 @@ mod tests {
                         crate::state::flat::History::at(0),
                     );
                 }
-                branches::tests::child(&transaction, child.keyspace(), root, &nodes).unwrap();
             }
-            let (expected, nodes) = crate::state::tests::merkle(state).unwrap();
-            branches::tests::bootstrap(&transaction, &expected, &nodes).unwrap();
-            let expected_rows = rows(&transaction);
-            transaction.open_table(branches::BRANCHES).unwrap().retain(|_, _| false).unwrap();
-            let actual = bootstrap::write(&transaction, &flat).unwrap();
+            let (expected, _) = crate::state::tests::merkle(state).unwrap();
+            let actual = bootstrap::merkle(&flat).unwrap();
             assert_eq!(actual.root(), expected.root(), "layout {layout}");
             assert_eq!(actual.encode(), expected.encode(), "layout {layout}");
             for index in 0..actual.elements().len() {
                 assert_eq!(actual.depth(index), expected.depth(index));
             }
-            assert_eq!(rows(&transaction), expected_rows, "layout {layout}");
             eprintln!(
-                "bootstrap layout={layout} root={:?} entries={} branch_rows={}",
+                "bootstrap layout={layout} root={:?} entries={}",
                 actual.root(),
                 actual.elements().len(),
-                expected_rows.len(),
             );
         }
     }

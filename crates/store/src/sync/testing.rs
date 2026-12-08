@@ -1,5 +1,5 @@
-//! The effects the tests pass to the stores and node files they build: the observers of
-//! synchronizations they register, and the counts of each store's events.
+//! The effects the tests pass to the stores they build: the observers of synchronizations they
+//! register, and the counts of each store's events.
 
 use core::panic::Location;
 use std::collections::BTreeMap;

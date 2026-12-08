@@ -72,7 +72,7 @@ fn awaiting() -> (Scratch, Arc<Store>, Run) {
         assert_eq!(root, pair[1].state_root);
         let prepared = scope.finish().unwrap();
         drop(state);
-        run.apply(&pair[1].hash(), prepared, StateVersion::V1).unwrap();
+        run.apply(&pair[1].hash(), prepared).unwrap();
     }
     assert_eq!((run.parent(), run.number()), (31, 62));
     (directory, store, run)

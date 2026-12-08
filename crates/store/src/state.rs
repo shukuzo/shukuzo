@@ -4,8 +4,10 @@ pub(crate) mod flat;
 pub(crate) mod held;
 pub(crate) mod index;
 pub(crate) mod kept;
+pub(crate) mod tries;
 pub(crate) mod versions;
 
+use crate::nodes::head::Source as _;
 use core::cmp::Ordering;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use std::borrow::Cow;
@@ -31,7 +33,6 @@ use trie_db::DBValue;
 
 use crate::chain::Chain;
 use crate::changes::Changes;
-use crate::changes::journal::{Input, JournalCursor};
 use crate::code::Selection;
 use crate::nodes::SharedCache;
 use crate::nodes::delta::Delta;
@@ -103,168 +104,10 @@ fn widen(slot: u32) -> usize {
     usize::try_from(slot).expect("a slot fits in a pointer width")
 }
 
-/// A length in memory as a length in a file.
-fn wide(length: usize) -> u64 {
-    u64::try_from(length).expect("a length fits in 64 bits")
-}
-
-/// A journal node's index entry: the journal's slot, the node record's offset in it and its SDK
-/// prefixed key's hash, which a resize or a miss reads instead of the journal.
-#[derive(Debug, Clone, Copy)]
-struct NodeEntry {
-    slot: u32,
-    offset: u32,
-    hash: u64,
-}
-
-/// Where a held block's journal lies: in memory, or in a scratch file once the journals in memory
-/// exceeded the store's share of trie nodes in memory. A journal in memory is a cache of the
-/// scratch file it would spill to. A block keeps it in an `ArcSwap`, which a reader loads for one
-/// read, so a journal that spills during the read frees its buffer when the read ends.
-pub(crate) enum BlockJournal {
-    Memory(crate::changes::Journal),
-    File(Box<JournalFile>),
-}
-
-/// A journal written to an unnamed scratch file under `pending`, which the journal keeps open
-/// and the system frees with its last owner. Only the process that wrote the file reads it, so a
-/// read trusts its bytes as it trusts the journal it wrote them from; open derives every journal
-/// again. Held blocks bound the spilled journals, so they bound the descriptors.
-pub(crate) struct JournalFile {
-    file: std::fs::File,
-    length: u64,
-    /// Where the reference records start.
-    reference: u64,
-    nodes: u32,
-    references: u32,
-    /// Each node record's offset and key hash, which un-indexing reads instead of the file.
-    offsets: Box<[u32]>,
-    hashes: Box<[u64]>,
-}
-
-impl JournalFile {
-    /// The node of the record at `offset` when its key is `key`, read with one read: records
-    /// lie in offset order, so the next record's offset ends this one.
-    fn node(&self, offset: u32, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        use std::os::unix::fs::FileExt as _;
-        // reason: index entries name records of this journal, whose offsets it lists.
-        let at = self.offsets.binary_search(&offset).expect("an indexed offset starts a record");
-        let end = self.offsets.get(at + 1).map(|next| u64::from(*next)).unwrap_or(self.reference);
-        let start = u64::from(offset);
-        let mut record =
-            vec![0; usize::try_from(end - start).expect("a journal's records fit in memory")];
-        self.file.read_exact_at(&mut record, start).map_err(StoreError::Read)?;
-        let (key_length, _) = crate::changes::node_lengths(
-            *record.first_chunk().expect("a node record holds its header"),
-        );
-        let keyed = crate::changes::NODE_HEADER + key_length;
-        if record.get(crate::changes::NODE_HEADER..keyed) != Some(key) {
-            return Ok(None);
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the key comparison above found keyed bytes in the record"
-        )]
-        let _ = record.drain(..keyed);
-        Ok(Some(record))
-    }
-}
-
-impl BlockJournal {
-    /// Each node record's offset and key hash.
-    fn entries(&self, held: &NonCanonicalOverlay) -> Vec<(u32, u64)> {
-        match self {
-            Self::Memory(journal) => {
-                journal.nodes().map(|node| (node.offset(), held.hash(node.key()))).collect()
-            }
-            Self::File(spilled) => {
-                // reason: a spilled journal keeps one hash for each offset.
-                spilled.offsets.iter().copied().zip(spilled.hashes.iter().copied()).collect()
-            }
-        }
-    }
-
-    /// The bytes of the node record at `offset` when its key is `key`.
-    fn node(&self, offset: u32, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        match self {
-            Self::Memory(journal) => {
-                let node = journal.node_at(offset);
-                Ok(if node.key() == key { Some(Vec::from(node.node())) } else { None })
-            }
-            Self::File(spilled) => spilled.node(offset, key),
-        }
-    }
-
-    /// One captured journal's ordered streams.
-    pub(crate) fn cursor(&self) -> Result<JournalCursor<'_>, StoreError> {
-        match self {
-            Self::Memory(journal) => JournalCursor::new(
-                Input::Memory(journal.bytes()),
-                journal.node_count(),
-                journal.reference_count(),
-                wide(journal.reference_offset()),
-                wide(journal.bytes().len()),
-            ),
-            Self::File(spilled) => JournalCursor::new(
-                Input::File(&spilled.file),
-                spilled.nodes,
-                spilled.references,
-                spilled.reference,
-                spilled.length,
-            ),
-        }
-    }
-}
-
-/// The index's node entries and the journals they lie in, by slot.
+/// The store's held blocks, as the point the tests pause their reads at.
 #[derive(Default)]
-struct NodeIndex {
-    table: hashbrown::HashTable<NodeEntry>,
-    /// Each slot's journal with its creation order, which tells a reused slot apart.
-    slots: Vec<Option<(u64, Arc<arc_swap::ArcSwap<BlockJournal>>)>>,
-    free: Vec<u32>,
-}
-
-/// The journals in memory by creation order, each with its bytes.
-type MemoryJournals = std::collections::BTreeMap<u64, (Arc<arc_swap::ArcSwap<BlockJournal>>, u64)>;
-
-/// The store's index of the held block journals.
 pub(crate) struct NonCanonicalOverlay {
-    /// One entry per node an indexed block's journal inserted; journals sharing a node each keep
-    /// their own entry, as the SDK's noncanonical overlay keeps each block's insertions
-    /// (`noncanonical.rs:39`).
-    nodes: parking_lot::RwLock<NodeIndex>,
-    /// The journals in memory by creation with their bytes, which the entry's remover returns
-    /// to `cache` under this lock, so the bytes charged never exceed the entries'. The oldest
-    /// spill while the charged bytes exceed `capacity`: following the chain holds a few dozen
-    /// journals, and a stall or a catch-up across the justification cadence holds hundreds, the
-    /// oldest of which spill.
-    memory: parking_lot::Mutex<MemoryJournals>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "every importing thread takes the next creation number"
-    )]
-    created: core::sync::atomic::AtomicU64,
-    /// The bytes journals in memory may take: the trie nodes' share of the cache budget.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the spilling thread reads the limit that a test or an import lowers"
-    )]
-    capacity: core::sync::atomic::AtomicU64,
-    /// The store's trie nodes in memory, to which each journal in memory is charged.
-    cache: Arc<SharedCache>,
-    /// Held by the one spill writing journals, which leave `memory` once written.
-    spilling: parking_lot::Mutex<()>,
-    /// The store's `pending` scratch directory, which open empties under the store's exclusive
-    /// lock, so a name a killed spill left goes with the next open.
-    scratch: std::path::PathBuf,
-    /// The journals spilled and their bytes, since open.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the spilling thread counts what the metrics thread reads"
-    )]
-    spills: [core::sync::atomic::AtomicU64; 2],
-    /// The index's pause points, which the tests hook.
+    /// The pause points, which the tests hook.
     counts: crate::Counted,
 }
 
@@ -278,40 +121,10 @@ pub(crate) enum OverlayEvent {
     Displaced,
     /// A captured State is about to look up a key or node through its selected sources.
     Classified,
-    /// A node lookup took its candidates' slots, before taking any candidate's journal.
-    Candidates,
-    /// A node read loaded a journal's storage, before reading its record.
-    Read,
-    /// A spill took the oldest in-memory journal, before writing it.
-    Spilling,
 }
 
 impl NonCanonicalOverlay {
-    /// The index of a store whose scratch directory is `scratch`, keeping journals in memory
-    /// within `cache`'s share.
-    pub(crate) fn new(scratch: std::path::PathBuf, cache: Arc<SharedCache>) -> Self {
-        #[expect(
-            clippy::disallowed_types,
-            reason = "the counters that the `created` and `capacity` fields declare"
-        )]
-        let (created, capacity) = (
-            core::sync::atomic::AtomicU64::new(0),
-            core::sync::atomic::AtomicU64::new(cache.capacity()),
-        );
-        Self {
-            nodes: parking_lot::RwLock::default(),
-            memory: parking_lot::Mutex::default(),
-            created,
-            capacity,
-            cache,
-            spilling: parking_lot::Mutex::default(),
-            scratch,
-            spills: Default::default(),
-            counts: crate::Counted::default(),
-        }
-    }
-
-    /// Runs the hook a test set for `site`, one of the index's pause points.
+    /// Runs the hook a test set for `site`, one of the held blocks' pause points.
     pub(crate) fn reach(&self, site: crate::probe::Site<'_>) {
         cfg_select! {
             test => self.counts.reach(site),
@@ -320,171 +133,9 @@ impl NonCanonicalOverlay {
             }
         }
     }
-
-    /// The journals spilled since open and their bytes.
-    pub(crate) fn spills(&self) -> (u64, u64) {
-        let [journals, bytes] = &self.spills;
-        // reason: the counts are statistics; no other memory is published through them.
-        (
-            journals.load(core::sync::atomic::Ordering::Relaxed),
-            bytes.load(core::sync::atomic::Ordering::Relaxed),
-        )
-    }
-
-    /// The journals in memory.
-    pub(crate) fn in_memory(&self) -> usize {
-        self.memory.lock().len()
-    }
-
-    fn hash(&self, key: &[u8]) -> u64 {
-        core::hash::BuildHasher::hash_one(self.cache.hasher(), key)
-    }
-
-    /// Indexes `journal`'s nodes and returns the journal's slot.
-    fn insert(&self, created: u64, journal: &Arc<arc_swap::ArcSwap<BlockJournal>>) -> u32 {
-        let entries = journal.load().entries(self);
-        let mut nodes = self.nodes.write();
-        let owner = Some((created, Arc::clone(journal)));
-        let slot = match nodes.free.pop() {
-            Some(slot) => {
-                *nodes.slots.get_mut(widen(slot)).expect("a free slot is in the slot list") = owner;
-                slot
-            }
-            None => {
-                nodes.slots.push(owner);
-                u32::try_from(nodes.slots.len() - 1).expect("the slot count fits in 32 bits")
-            }
-        };
-        nodes.table.reserve(entries.len(), |entry| entry.hash);
-        for (offset, hash) in entries {
-            let _ = nodes
-                .table
-                .insert_unique(hash, NodeEntry { slot, offset, hash }, |entry| entry.hash);
-        }
-        slot
-    }
-
-    /// The bytes an indexed journal holds at SDK prefixed `key`. A node is its hash's bytes, so
-    /// any journal holding the key answers, whichever lineage wrote it. Each journal is taken for
-    /// its one read only, outside the index's lock.
-    pub(crate) fn node(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        let hash = self.hash(key);
-        self.reach(crate::probe::Site::Overlay(OverlayEvent::Candidates));
-        let mut skipped = 0;
-        loop {
-            let (kept, offset) = {
-                let nodes = self.nodes.read();
-                let Some(entry) =
-                    nodes.table.iter_hash(hash).filter(|entry| entry.hash == hash).nth(skipped)
-                else {
-                    return Ok(None);
-                };
-                // reason: an entry's slot holds its journal until un-indexing frees both.
-                let (_, journal) = nodes
-                    .slots
-                    .get(widen(entry.slot))
-                    .and_then(Option::as_ref)
-                    .expect("an indexed entry's slot holds its journal");
-                (journal.load_full(), entry.offset)
-            };
-            self.reach(crate::probe::Site::Overlay(OverlayEvent::Read));
-            if let Some(node) = kept.node(offset, key)? {
-                return Ok(Some(node));
-            }
-            skipped += 1;
-        }
-    }
-
-    /// Removes the entries of the journal in `slot`, then frees the slot. Called after the block
-    /// stopped being indexed; it reads no scratch file.
-    fn unindex(&self, slot: u32, journal: &arc_swap::ArcSwap<BlockJournal>) {
-        let entries = journal.load().entries(self);
-        let mut nodes = self.nodes.write();
-        for (offset, hash) in entries {
-            // reason: insert added one entry per node of this journal while it was indexed.
-            let _ = nodes
-                .table
-                .find_entry(hash, |entry| entry.slot == slot && entry.offset == offset)
-                .expect("an indexed journal lists each node")
-                .remove();
-        }
-        *nodes.slots.get_mut(widen(slot)).expect("an indexed journal has a slot") = None;
-        nodes.free.push(slot);
-    }
-
-    /// Writes the oldest in-memory journals to scratch while they and the derived sets alive
-    /// exceed `capacity`; a journal larger than `capacity` spills at once. Derived sets never
-    /// spill, so the walk ends once no journal is left in memory.
-    /// A journal leaves the map only once written, so a failed write leaves it counted while its
-    /// block lives, and a block that drops meanwhile takes its own entry.
-    pub(crate) fn spill(&self) -> Result<(), StoreError> {
-        let _spilling_guard = self.spilling.lock();
-        loop {
-            let (created, stored) = {
-                let memory = self.memory.lock();
-                // reason: the limit is a bound; no other memory depends on the value read.
-                if self.cache.journals()
-                    <= self.capacity.load(core::sync::atomic::Ordering::Relaxed)
-                {
-                    return Ok(());
-                }
-                let Some((created, (stored, _))) = memory.first_key_value() else { return Ok(()) };
-                (*created, Arc::clone(stored))
-            };
-            self.reach(crate::probe::Site::Overlay(OverlayEvent::Spilling));
-            let kept = stored.load_full();
-            // reason: only in-memory journals are in the map, and only a spill, which holds
-            // `spilling`, swaps one out.
-            let BlockJournal::Memory(journal) = &*kept else {
-                unreachable!("an in-memory journal")
-            };
-            let spilled = self.written(journal)?;
-            let [journals, bytes] = &self.spills;
-            // reason: the count is a statistic; no other memory is published through it.
-            let _ = journals.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            // reason: the count is a statistic; no other memory is published through it.
-            let _ = bytes.fetch_add(spilled.length, core::sync::atomic::Ordering::Relaxed);
-            stored.store(Arc::new(BlockJournal::File(spilled)));
-            self.forget(created);
-        }
-    }
-
-    /// Removes the in-memory entry created `created`, if still there, and returns its bytes to
-    /// the share under the map's lock.
-    fn forget(&self, created: u64) {
-        let mut memory = self.memory.lock();
-        if let Some((_, bytes)) = memory.remove(&created) {
-            self.cache.release(bytes);
-        }
-    }
-
-    /// `journal` in an unnamed scratch file.
-    fn written(&self, journal: &crate::changes::Journal) -> Result<Box<JournalFile>, StoreError> {
-        use std::io::Write as _;
-        // reason: open removes `pending` before it derives any journal, so a spill creates it as
-        // file writers do.
-        std::fs::create_dir_all(&self.scratch).map_err(StoreError::Create)?;
-        let mut file = tempfile::tempfile_in(&self.scratch).map_err(StoreError::Create)?;
-        file.write_all(journal.bytes()).map_err(StoreError::Write)?;
-        let (offsets, hashes) = journal
-            .nodes()
-            .map(|node| (node.offset(), self.hash(node.key())))
-            .unzip::<_, _, Vec<_>, Vec<_>>();
-        Ok(Box::new(JournalFile {
-            file,
-            length: wide(journal.bytes().len()),
-            reference: wide(journal.reference_offset()),
-            nodes: journal.node_count(),
-            references: journal.reference_count(),
-            offsets: offsets.into_boxed_slice(),
-            hashes: hashes.into_boxed_slice(),
-        }))
-    }
 }
 
-/// A held block's payload until the drain releases it and its indexed journal until
-/// the last handle drops.
-#[clippy::has_significant_drop]
+/// A held block's payload until the drain releases it, and the tries of its state.
 struct OverlayEntry {
     number: u32,
     /// Finds the payload when a previously captured source still owns it after drain.
@@ -494,24 +145,15 @@ struct OverlayEntry {
     )]
     slot: std::sync::Weak<Changes>,
     changes: arc_swap::ArcSwapOption<Changes>,
-    journal: Arc<arc_swap::ArcSwap<BlockJournal>>,
-    /// The journal's slot in the index and its creation order.
-    index: u32,
-    created: u64,
+    /// None for a block over a state the store keeps no tries of, which no branch holds.
+    head: Option<crate::nodes::head::Head>,
     rows: Arc<NonCanonicalOverlay>,
-}
-
-impl Drop for OverlayEntry {
-    fn drop(&mut self) {
-        self.rows.forget(self.created);
-        self.rows.unindex(self.index, &self.journal);
-    }
 }
 
 #[derive(Clone)]
 pub(crate) struct BlockOverlay(Arc<OverlayEntry>);
 
-/// A fixed lineage's payloads and journal owners. Each can outlive the writer.
+/// A fixed lineage's payloads and the blocks owning their tries. Each can outlive the writer.
 #[clippy::has_significant_drop]
 pub(crate) struct Lineage {
     blocks: Box<[BlockOverlay]>,
@@ -560,9 +202,9 @@ impl Lineage {
 }
 
 impl BlockOverlay {
-    /// Captures the journal's current owner for streams that outlive a concurrent spill.
-    pub(crate) fn journal_source(&self) -> Arc<BlockJournal> {
-        self.0.journal.load_full()
+    /// The tries of the block's state.
+    pub(crate) fn head(&self) -> Option<&crate::nodes::head::Head> {
+        self.0.head.as_ref()
     }
 
     pub(crate) fn number(&self) -> u32 {
@@ -579,36 +221,19 @@ impl BlockOverlay {
         drop(changes);
     }
 
-    /// A block with its payload and indexed journal. Spills the oldest journals above
-    /// the store's memory limit.
+    /// A block with its payload and the tries of its state.
     pub(crate) fn new(
         rows: Arc<NonCanonicalOverlay>,
         changes: Arc<Changes>,
-        journal: crate::changes::Journal,
-    ) -> Result<Self, StoreError> {
-        let bytes =
-            u64::try_from(journal.bytes().len()).expect("a journal's length fits in 64 bits");
-        let journal = Arc::new(arc_swap::ArcSwap::from_pointee(BlockJournal::Memory(journal)));
-        // reason: the number only orders journals; no other memory is published through it.
-        let created = rows.created.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let index = rows.insert(created, &journal);
-        {
-            let mut memory = rows.memory.lock();
-            let _ = memory.insert(created, (Arc::clone(&journal), bytes));
-            rows.cache.hold(bytes);
-        }
-        rows.cache.yield_to_journals();
-        let held = Arc::new(OverlayEntry {
+        head: Option<crate::nodes::head::Head>,
+    ) -> Self {
+        Self(Arc::new(OverlayEntry {
             number: changes.number(),
             slot: Arc::downgrade(&changes),
             changes: arc_swap::ArcSwapOption::from(Some(changes)),
-            journal,
-            index,
-            created,
+            head,
             rows,
-        });
-        held.rows.spill()?;
-        Ok(Self(held))
+        }))
     }
 }
 
@@ -1107,8 +732,11 @@ impl BlockTrie<FlatStorage> {
             None => 0,
         };
         let branch = match at {
-            Some(at) if at.number <= published.published.drained() => {
-                Arc::new(Branch::drained(Arc::new(at)))
+            Some(at) if at.number < published.published.drained() => {
+                Arc::new(Branch::drained(Arc::new(at), None))
+            }
+            Some(at) if at.number == published.published.drained() => {
+                Arc::clone(published.published.held.drained())
             }
             Some(at) => Arc::clone(published.branch_at(at.number)),
             None => Arc::clone(published.published.held.drained()),
@@ -1151,7 +779,8 @@ impl BlockTrie<FlatStorage> {
         let _ = self.following(blocks)?;
         let mut branch = Arc::clone(self.flat().branch());
         for block in blocks {
-            branch = Arc::new(branch.child(&block.hash, &block.changes));
+            branch =
+                Arc::new(branch.child(&block.hash, &block.changes, block.overlay.head().cloned()));
         }
         Ok(self.extended(blocks, branch))
     }
@@ -1186,7 +815,7 @@ impl BlockTrie<FlatStorage> {
 
     /// The state after `blocks`, whose last block's held part is `branch`. Each was materialized
     /// once at its import over the block before it, so no root is computed again. Their handles
-    /// own the journals of every held block this state reads.
+    /// own the tries of every held block this state reads.
     fn extended(self, blocks: &[&Materialized], branch: Arc<Branch>) -> Self {
         let Some(top) = blocks.last() else { return self };
         let mut flat = self.trie.into_storage();
@@ -1209,6 +838,47 @@ impl BlockTrie<FlatStorage> {
         };
         flat.unfinalized = Some(Arc::new(applied));
         Self::over(flat)
+    }
+}
+
+/// A state's rows of its main trie or of one child trie, as its tries read them.
+pub(crate) struct TrieRows<'state> {
+    state: &'state FlatStorage,
+    child: Option<&'state ChildInfo>,
+}
+
+impl crate::nodes::head::Rows for TrieRows<'_> {
+    fn first(
+        &self,
+        path: &[u8],
+        nibbles: usize,
+        after: Option<&[u8]>,
+    ) -> Result<Option<(Vec<u8>, crate::nodes::head::Payload)>, StoreError> {
+        let (start, end) = crate::nodes::head::bounds(path, nibbles, after);
+        let bounds = (start.as_ref().map(Vec::as_slice), end.as_ref().map(Vec::as_slice));
+        let mut rows = self.state.owned_rows(self.child, &bounds)?;
+        let Some((key, value)) = rows.next().transpose()? else { return Ok(None) };
+        Ok(Some((key, crate::nodes::head::stored(&value))))
+    }
+
+    fn value(&self, key: &[u8]) -> Result<Vec<u8>, StoreError> {
+        self.state.with_storage(self.child, key, &mut |value| {
+            value.map(|value| value.bytes.into_owned()).ok_or(StoreError::MissingRecord)
+        })
+    }
+
+    fn payload(&self, key: &[u8]) -> Result<Option<crate::nodes::head::Payload>, StoreError> {
+        self.state.with_storage(self.child, key, &mut |value| {
+            Ok(value.as_ref().map(crate::nodes::head::stored))
+        })
+    }
+}
+
+impl crate::nodes::head::Source for FlatStorage {
+    type Rows<'source> = TrieRows<'source>;
+
+    fn rows<'source>(&'source self, child: Option<&'source ChildInfo>) -> TrieRows<'source> {
+        TrieRows { state: self, child }
     }
 }
 
@@ -1359,16 +1029,15 @@ impl FlatStorage {
         Ok(*self.code.get_or_init(|| code))
     }
 
-    /// The node at `hash` and `prefix` in `child`, or in the main trie if absent.
+    /// The node at `hash` and `prefix` in `child`, or in the main trie if absent: from this
+    /// state's tries where the store keeps them, from drained up, else rebuilt from its rows.
     pub(crate) fn node(
         &self,
         child: Option<&ChildInfo>,
         hash: &H256,
         prefix: &Prefix<'_>,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        if let Some(value) = self.cache.get(hash) {
-            return Ok(Some(value));
-        }
+        self.overlay().reach(crate::probe::Site::Overlay(OverlayEvent::Classified));
         let position = match child {
             Some(child) => (
                 // reason: KeySpacedDBMut prepends child.keyspace() to every child node prefix.
@@ -1380,30 +1049,45 @@ impl FlatStorage {
             ),
             None => *prefix,
         };
-        let key = sp_trie::prefixed_key::<BlakeTwo256>(hash, *prefix);
-        let rows = &self.core().held;
-        rows.reach(crate::probe::Site::Overlay(OverlayEvent::Classified));
-        if let Some(node) = rows.node(&key)? {
-            self.cache.insert_copy(hash, &node);
-            return Ok(Some(node));
-        }
-        kept::node(
-            &self.publication,
-            self.at.map(|at| at.number),
-            &key,
-            hash,
-            prefix,
-            &self.cache,
-            || match child {
+        let Some(head) = self.head() else {
+            if let Some(value) = self.cache.get(hash) {
+                return Ok(Some(value));
+            }
+            return match child {
                 Some(child) => self.child_historical_node(child, hash, &position),
                 None => self.historical_node(hash, prefix),
-            },
-        )
+            };
+        };
+        if let Some(child) = child {
+            let Some(trie) = head.children.get(child.storage_key()) else { return Ok(None) };
+            return trie.node(hash, &position, &self.rows(Some(child)));
+        }
+        if let Some(node) = head.main.node(hash, prefix, &self.rows(None))? {
+            return Ok(Some(node));
+        }
+        // reason: the SDK reads a child's nodes under its keyspace with no delimiter, so each
+        // child whose keyspace begins the prefix is a candidate; the hash selects the node.
+        for (key, trie) in head.children.iter() {
+            let info = ChildInfo::new_default(key);
+            if let Some(rest) = prefix.0.strip_prefix(info.keyspace())
+                && let Some(node) = trie.node(hash, &(rest, prefix.1), &self.rows(Some(&info)))?
+            {
+                return Ok(Some(node));
+            }
+        }
+        Ok(None)
     }
 
-    /// Rebuilds a node of the finalized state at `at` from its own authenticated inputs, beneath
-    /// any held chain: a held chain's journals are the only source of the nodes it inserted, so
-    /// one missing from them fails the read with the SDK's error, never a reconstruction.
+    /// The tries of this state, where the store keeps them: at the drained block and above.
+    pub(crate) fn head(&self) -> Option<&crate::nodes::head::Head> {
+        match &self.unfinalized {
+            Some(applied) => applied.source.overlays().last().and_then(BlockOverlay::head),
+            None => self.branch.head(),
+        }
+    }
+
+    /// Rebuilds a node of a state the store keeps no tries of from its own authenticated inputs:
+    /// its merkle values and rows.
     fn historical_node(
         &self,
         hash: &H256,

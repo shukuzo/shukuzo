@@ -797,7 +797,6 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
         tables(&state),
         [
             "applied",
-            "branches/1",
             "child_graves",
             "child_head",
             "child_values",
@@ -925,9 +924,9 @@ fn check_store_refuses_an_empty_database() {
 #[test]
 fn check_store_refuses_damage_and_empty_files_in_both_databases() {
     // reason: each database holds only the tables its format declares, so the value goes in a
-    // declared table of each: the chain database's auxiliary rows and the state's branch rows.
+    // declared table of each: the chain database's auxiliary rows and the state's long values.
     const AUX: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("aux");
-    const BRANCHES: TableDefinition<'_, &[u8], (i32, &[u8])> = TableDefinition::new("branches/1");
+    const VALUES: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("values");
     let value = (0..64_u8).collect::<Vec<_>>();
     for damaged in ["store.redb", "state.redb"] {
         let directory = shukuzo_test_utils::directory::scratch();
@@ -944,9 +943,9 @@ fn check_store_refuses_damage_and_empty_files_in_both_databases() {
                     .unwrap();
             } else {
                 let _ = write
-                    .open_table(BRANCHES)
+                    .open_table(VALUES)
                     .unwrap()
-                    .insert(b"key".as_slice(), (0, value.as_slice()))
+                    .insert(b"key".as_slice(), value.as_slice())
                     .unwrap();
             }
             write.commit().unwrap();
@@ -997,8 +996,8 @@ fn check_store_refuses_damage_and_empty_files_in_both_databases() {
                 let table = read.open_table(AUX).unwrap();
                 assert_eq!(table.get(b"key".as_slice()).unwrap().unwrap().value(), value);
             } else {
-                let table = read.open_table(BRANCHES).unwrap();
-                assert_eq!(table.get(b"key".as_slice()).unwrap().unwrap().value().1, value);
+                let table = read.open_table(VALUES).unwrap();
+                assert_eq!(table.get(b"key".as_slice()).unwrap().unwrap().value(), value);
             }
         }
     }

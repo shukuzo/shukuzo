@@ -1,6 +1,6 @@
 //! The close's application of its range to the state database: one flushed transaction writes each
-//! key of the range's key index once, with its last version in the range, and each branch row the
-//! range's node files changed once, so the drain writes only its segment.
+//! key of the range's key index once, with its last version in the range, so the drain writes only
+//! its segment.
 
 use crate::file::{Kind, Storage};
 use crate::store::counts::Presence;
@@ -34,8 +34,7 @@ pub(crate) fn applied(
 
 /// Applies the range ending at `end` in one flushed transaction: each key its key index holds
 /// takes its last version in the range, written at that version's block with the range among its
-/// ranges, and the live counts follow the rows; the range's node files apply their branch
-/// deltas; `applied` names `end`.
+/// ranges, and the live counts follow the rows; `applied` names `end`.
 fn apply(
     store: &Store,
     published: &crate::store::Committed,
@@ -112,10 +111,6 @@ fn fill(
                 )?;
             }
         }
-    }
-    if let Some(nodes) = published.published.nodes.get(&first) {
-        let mut branches = write.open_table(crate::nodes::branches::BRANCHES)?;
-        crate::nodes::file::apply(nodes, &mut branches)?;
     }
     Ok(())
 }
@@ -278,12 +273,6 @@ mod tests {
             .map(<[u8]>::to_vec)
             .chain((0u8..32).map(|index| vec![0x77, index]))
             .collect::<Vec<_>>();
-        let nodes = |history: &History| {
-            [N, N + 32].map(|first| {
-                crate::nodes::file::path(&history.store.core().directory, first).exists()
-            })
-        };
-        assert_eq!(nodes(&history), [true; 2]);
         let steps = [Site::Close, Site::Applied, Site::Written, Site::Recorded];
         let (entered, reached) = mpsc::sync_channel(0);
         let (release, released) = mpsc::sync_channel::<()>(0);
@@ -319,7 +308,6 @@ mod tests {
                 expected,
                 "{site:?}: the installed and the state database's applied range"
             );
-            assert_eq!(nodes(&history), [true; 2], "{site:?}");
             check(&history, &keys, &child, &format!("{site:?}"));
             // reason: the import runs beside the waiting close; a wait holds it past the
             // deadline, which fails the test before the close is released.
@@ -343,7 +331,6 @@ mod tests {
             "the close closes the range"
         );
         assert_eq!(history.store.core().published.load().published.view.applied, 2 * N - 1);
-        assert_eq!(nodes(&history), [false; 2], "the close deletes its node files");
         check(&history, &keys, &child, "closed");
     }
 
@@ -496,15 +483,13 @@ mod tests {
 
     /// The writes of three file ranges whose blocks each rewrite 16 of 4096 keys with hashed
     /// values, a quarter of the keys per range, counted per range: a drain writes no page of the
-    /// state database and one node file per generation, synchronized once; the close commits the
-    /// state database once, flushed, as one two-phase commit, whose syncs are redb's two plus one
-    /// per file growth. The state database's allocated pages stay within twice its tables' pages;
-    /// its file length, which redb doubles below one full region, is printed beside them. The
-    /// bytes per block of each file kind, and of the node files by node kind, are printed against
-    /// a bound of 0.9 MB per block.
+    /// state database; the close commits the state database once, flushed, as one two-phase
+    /// commit, whose syncs are redb's two plus one per file growth. The state database's allocated
+    /// pages stay within twice its tables' pages; its file length, which redb doubles below one
+    /// full region, is printed beside them. The bytes per block of each file kind are printed
+    /// against a bound of 0.9 MB per block.
     #[test]
     fn ranges_write_the_state_database_once() {
-        use std::collections::BTreeMap;
         const KEYS: u32 = 4096;
         // reason: a range rewriting every key keeps the pages of its previous copy until the next
         // commit frees them, twice the tables by itself.
@@ -520,22 +505,19 @@ mod tests {
         let store = Arc::clone(&history.store);
         let blocks_per_file = store.chain().blocks_per_file();
         let (writes, state) = (&store.core().writes, &store.core().state_writes);
-        // State database bytes, flushed and unflushed commits and syncs; node file bytes and
-        // syncs; chain database bytes; history file bytes.
+        // State database bytes, flushed and unflushed commits and syncs; chain database bytes;
+        // history file bytes.
         let counted = || {
             [
                 state.database_bytes.get(),
                 state.flushed.get(),
                 state.unflushed.get(),
                 state.database_syncs.get(),
-                writes.node_bytes.get(),
-                writes.node_syncs.get(),
                 writes.database_bytes.get(),
                 writes.history_bytes.get(),
             ]
         };
-        let mut kinds = BTreeMap::<&str, u64>::new();
-        let mut totals = [0_u64; 8];
+        let mut totals = [0_u64; 6];
         let mut syncs = Vec::new();
         let mut number = N;
         for range in 1..=RANGES {
@@ -570,19 +552,6 @@ mod tests {
                 before[..4],
                 "range {range}: a drain writes no page of the state database"
             );
-            assert_eq!(
-                drained[5] - before[5],
-                2,
-                "range {range}: one synchronized node file per generation"
-            );
-            for generation in [first, first + 32] {
-                let bytes =
-                    std::fs::read(crate::nodes::file::path(&store.core().directory, generation))
-                        .unwrap();
-                for (kind, size) in crate::nodes::file::tests::kinds(&bytes) {
-                    *kinds.entry(kind).or_default() += size;
-                }
-            }
             // reason: the first range after the bootstrap starts after its history head.
             assert_eq!(store.close().unwrap().map(|blocks| *blocks.end()), Some(first + N - 1));
             let closed = counted();
@@ -607,22 +576,17 @@ mod tests {
         let blocks = u64::from(number - N);
         let per_block = |bytes: u64| bytes / blocks;
         println!(
-            "per block over {blocks} blocks: state database syncs per close {syncs:?}, state database {} B, node files {} B, chain database {} B, history files {} B; node files by kind per block {:?}; state database file {length} B, allocated pages {allocated} B, tables' pages {pages} B",
+            "per block over {blocks} blocks: state database syncs per close {syncs:?}, state database {} B, chain database {} B, history files {} B; state database file {length} B, allocated pages {allocated} B, tables' pages {pages} B",
             per_block(totals[0]),
             per_block(totals[4]),
-            per_block(totals[6]),
-            per_block(totals[7]),
-            kinds
-                .iter()
-                .map(|(kind, bytes)| (*kind, per_block(*bytes)))
-                .collect::<BTreeMap<_, _>>(),
+            per_block(totals[5]),
         );
         assert!(
             allocated <= 2 * pages,
             "state database pages {allocated} B beyond twice its tables' {pages} B"
         );
         assert!(
-            per_block(totals[0] + totals[4] + totals[6] + totals[7]) <= 900_000,
+            per_block(totals[0] + totals[4] + totals[5]) <= 900_000,
             "at most 0.9 MB per block"
         );
     }

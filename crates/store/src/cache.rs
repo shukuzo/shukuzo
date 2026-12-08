@@ -44,31 +44,20 @@ pub(crate) struct Bytes {
     capacity: u64,
     payload: u64,
     table: u64,
-    /// The part of `capacity` another owner of the same share holds, which this cache yields.
-    yielded: u64,
 }
 
 impl Bytes {
     pub(crate) fn new(capacity: u64) -> Self {
-        Self { capacity, payload: 0, table: 0, yielded: 0 }
-    }
-
-    pub(crate) fn capacity(&self) -> u64 {
-        self.capacity
+        Self { capacity, payload: 0, table: 0 }
     }
 
     pub(crate) fn payload(&self) -> u64 {
         self.payload
     }
 
-    /// Sets the part of the capacity another owner of the share holds.
-    pub(crate) fn yield_to(&mut self, yielded: u64) {
-        self.yielded = yielded;
-    }
-
     /// The bytes this cache may hold now.
     pub(crate) fn limit(&self) -> u64 {
-        self.capacity.saturating_sub(self.yielded)
+        self.capacity
     }
 
     pub(crate) fn reconcile(&mut self, table: usize, payload: u64) {
@@ -236,7 +225,7 @@ struct Shard {
     frames: Mutex<LruMap<Key, Frame, Bytes, BuildHasherDefault<DefaultHasher>>>,
 }
 
-const _: () = assert!(size_of::<Shard>() == 88, "a shard is two locks and the LRU map's header");
+const _: () = assert!(size_of::<Shard>() == 80, "a shard is two locks and the LRU map's header");
 
 pub(crate) struct Cache {
     shards: Vec<Shard>,
@@ -972,12 +961,6 @@ pub(crate) mod tests {
             let values = Values::new(values, crate::SeedableRandomState::fixed());
             let file = crate::File::import(&mut b"identity".as_slice()).unwrap();
             for number in 0_u32..1000 {
-                // Halfway, journals take half the node share from a full node cache, and then the
-                // whole of it.
-                if number == 500 || number == 750 {
-                    nodes.hold(nodes.capacity() / 2);
-                    nodes.yield_to_journals();
-                }
                 let value = number.to_le_bytes().repeat(64);
                 cache.insert(&file, Role::Payload, 0, value.len() as u32, number, &value);
                 let mut incoming = sp_trie::MemoryDB::<BlakeTwo256>::default();
@@ -987,7 +970,6 @@ pub(crate) mod tests {
                 values.insert(&block, None, &value[..4], Some(&StorageBytes::inline(&value)));
                 assert!(
                     redb + crate::nodes::tests::allocated(&nodes)
-                        + nodes.journals()
                         + cache.allocated()
                         + values.allocated()
                         <= bytes

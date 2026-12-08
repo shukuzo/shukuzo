@@ -47,8 +47,6 @@ pub enum VersionedArtifact {
     GrandpaAux,
     /// BABE's SDK auxiliary records.
     BabeAux,
-    /// A drained generation's node file.
-    NodeFile,
     /// The kind of an index file a catalogue records.
     IndexKind,
 }
@@ -60,7 +58,6 @@ impl fmt::Display for VersionedArtifact {
             Self::RequestLedger => "request ledger",
             Self::GrandpaAux => "GRANDPA aux record",
             Self::BabeAux => "BABE aux record",
-            Self::NodeFile => "node file",
             Self::IndexKind => "index file kind",
         })
     }
@@ -477,6 +474,14 @@ pub enum StoreError {
     ReadMetadata(Box<frame_decode::storage::StorageInfoError<'static>>),
     /// The SDK's state backend refused a read; it renders its cause as text, which is not kept.
     ReadState,
+    /// The tries rebuilt at open from the head state's rows at `block` have another root than
+    /// the one its records name: the rows or those records are damaged.
+    RebuiltRootMismatch {
+        /// The block number.
+        block: u32,
+        /// The root the records name, then the root the rows build.
+        roots: Box<(H256, H256)>,
+    },
     /// Two records of the database disagree.
     RecordMismatch,
     /// The metrics registry refused a metric.
@@ -522,6 +527,8 @@ pub enum StoreError {
     TooManyUnfinalizedBlocks,
     /// zstd refused to train a dictionary.
     TrainDictionary(io::Error),
+    /// A trie of the state holds a key below more branches than an update's walk enters.
+    TrieTooDeep,
     /// Bytes follow a value that must end its record.
     UnexpectedBytes,
     /// A record ends inside a value.
@@ -688,6 +695,7 @@ impl StoreError {
             | Self::OpenTable(_)
             | Self::Read(_)
             | Self::ReadState
+            | Self::RebuiltRootMismatch { block: _, roots: _ }
             | Self::RecordMismatch
             | Self::Remove(_)
             | Self::Rename(_)
@@ -710,6 +718,7 @@ impl StoreError {
             | Self::TooManyIndexNodes
             | Self::TooManyRows
             | Self::TooManyUnfinalizedBlocks
+            | Self::TrieTooDeep
             | Self::DescriptorLimit { files: _, limit: _ }
             | Self::MergeDescriptorLimit { threads: _, each: _, share: _ } => ErrorKind::Exhausted,
             Self::AncestryMismatch
@@ -1038,6 +1047,7 @@ impl StoreError {
             | Self::Read(_)
             | Self::ReadMetadata(_)
             | Self::ReadState
+            | Self::RebuiltRootMismatch { block: _, roots: _ }
             | Self::RecordMismatch
             | Self::RegisterMetrics(_)
             | Self::Remove(_)
@@ -1055,6 +1065,7 @@ impl StoreError {
             | Self::TooManyRows
             | Self::TooManyUnfinalizedBlocks
             | Self::TrainDictionary(_)
+            | Self::TrieTooDeep
             | Self::UnexpectedBytes
             | Self::UnexpectedEnd
             | Self::UnexpectedKey
@@ -1360,6 +1371,13 @@ impl fmt::Display for StoreError {
             Self::Read(_) => f.write_str("file read failed"),
             Self::ReadMetadata(_) => f.write_str("runtime metadata does not describe its storage"),
             Self::ReadState => f.write_str("state read failed"),
+            Self::RebuiltRootMismatch { block, roots } => write!(
+                f,
+                "the head state at block {block} disagrees with its records: its rows build the root \
+                 {:#x}, its records name {:#x}; the history files are intact; restore the store \
+                 from a backup or sync into a new base path",
+                roots.1, roots.0
+            ),
             Self::RecordMismatch => {
                 f.write_str("database records disagree; keep it and sync into a new base path")
             }
@@ -1389,6 +1407,11 @@ impl fmt::Display for StoreError {
                 f.write_str("too many unfinalized blocks while finality stalls")
             }
             Self::TrainDictionary(_) => f.write_str("zstd dictionary does not train"),
+            Self::TrieTooDeep => write!(
+                f,
+                "a trie of the state holds a key below more than {} branches",
+                crate::nodes::head::MAX_LEVELS
+            ),
             Self::UnexpectedBytes => f.write_str("bytes follow the value"),
             Self::UnexpectedEnd => f.write_str("record ends inside a value"),
             Self::MissingEntry { name } => {
@@ -1616,6 +1639,7 @@ impl error::Error for StoreError {
             | Self::PruningMismatch { stored: _ }
             | Self::QueryClosed
             | Self::ReadState
+            | Self::RebuiltRootMismatch { block: _, roots: _ }
             | Self::RecordMismatch
             | Self::SchemaMismatch { block: _ }
             | Self::SizeOverflow
@@ -1628,6 +1652,7 @@ impl error::Error for StoreError {
             | Self::TooManyIndexNodes
             | Self::TooManyRows
             | Self::TooManyUnfinalizedBlocks
+            | Self::TrieTooDeep
             | Self::UnexpectedBytes
             | Self::UnexpectedEnd
             | Self::UnexpectedKey

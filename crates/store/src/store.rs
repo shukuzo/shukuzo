@@ -172,7 +172,7 @@ pub struct Row {
 /// Auxiliary writes one step derives: each key with its value, or `None` to remove it.
 type Writes = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
-/// A finalized block's materialization, whose handle owns its journal, its body to write with
+/// A finalized block's materialization, whose handle owns its tries, its body to write with
 /// the state version of its extrinsics root, the state version of its changes row to write where
 /// the store holds no state for it, and its finality.
 pub(crate) struct Finalizing {
@@ -393,8 +393,6 @@ pub(crate) struct Published {
     /// The key indexes of the file ranges whose kept segments `catalogue` holds, those after
     /// `view.applied`.
     pub indexes: crate::state::index::Indexes,
-    /// The node indexes of the drained generations after `view.applied`, by file range.
-    pub nodes: crate::nodes::file::NodeRanges,
     /// The state database's snapshot after its last applied range, which only a close's record
     /// replaces.
     pub view: Arc<view::View>,
@@ -458,12 +456,14 @@ impl Published {
             authorities: Arc::new(chain.authority_set().with_hasher(hasher)),
             finalized: None,
             merkle: MerkleValues::new(Vec::new())?,
-            held: HeldBlocks::new(&crate::block::Key { number: 0, hash: chain.genesis_hash().0 }),
+            held: HeldBlocks::new(
+                &crate::block::Key { number: 0, hash: chain.genesis_hash().0 },
+                None,
+            ),
             revision,
             appended,
             catalogue: Catalogue::new_sync(),
             indexes: crate::state::index::Indexes::new_sync(),
-            nodes: crate::nodes::file::NodeRanges::new_sync(),
             view,
             validated: None,
             unvalidated: None,
@@ -703,7 +703,6 @@ impl Committed {
         let mut charge = import::charge(budget, 0)?;
         let mut facts = self.published.clone();
         facts.merkle = MerkleValues::new(Vec::new())?;
-        facts.nodes = crate::nodes::file::NodeRanges::new_sync();
         facts.catalogue = self.published.catalogue.history(entries, blocks);
         charge.grow(facts.catalogue.slice_bytes()?)?;
         let first_range = *blocks.start() / blocks_per_file * blocks_per_file;
@@ -839,10 +838,6 @@ impl Committed {
 
     pub(crate) fn holding(&self, block: u32) -> crate::state::kept::Holding<'_> {
         crate::state::kept::Holding { committed: self, block }
-    }
-
-    pub(crate) fn branches(&self) -> Result<&view::BranchTable, StoreError> {
-        self.published.view.branches()
     }
 
     pub(crate) fn blocks(
@@ -1197,8 +1192,6 @@ pub(crate) struct Core {
     pub checked: Arc<Mutex<pin::Checked>>,
     /// Leaf, after pins when nested. Pop releases this guard before an identity lookup or unlink.
     pub retired: Arc<Mutex<pin::Retired>>,
-    /// Leaf: applied generation journals waiting out older publications.
-    pub retired_nodes: Mutex<crate::nodes::file::Retired>,
     /// Leaf, taken before any other guard except `preparing`: the blocks reads lease, and the
     /// removal claim a fresh lease waits out. A claim is taken under `files` written and
     /// `writing`, so a lease taken under either never waits.
@@ -1644,8 +1637,7 @@ pub(crate) enum Site {
     /// A closing, after it writes and synchronizes its files and before the transaction that
     /// records them.
     Written,
-    /// A file range's close, after its record installs and before it deletes the range's node
-    /// files.
+    /// A file range's close, after its record installs.
     Recorded,
     /// A lookup's derive of an index file closing did not write, before it reads the closed
     /// history, which an armed fault fails as a failed read.
@@ -1677,7 +1669,6 @@ macro_rules! state_tables {
         $required($transaction, view::METADATA)?;
         $required($transaction, STORE_ID)?;
         $required($transaction, view::APPLIED)?;
-        $required($transaction, crate::nodes::branches::BRANCHES)?;
         $required($transaction, counts::LIVE)?;
     };
 }
@@ -2084,13 +2075,19 @@ fn open_state_tables(read: &ReadTransaction) -> Result<(), StoreError> {
             open_trie(held, &crate::state::flat::MAIN)?;
             open_trie(held, &crate::state::flat::CHILDREN)?;
         }
+        Some(crate::state::flat::upgrade::BRANCHED) => {
+            open_trie(held, &crate::state::flat::MAIN)?;
+            open_trie(held, &crate::state::flat::CHILDREN)?;
+            open_required(held, crate::state::flat::upgrade::BRANCHES)?;
+        }
         Some(crate::state::flat::upgrade::FROM) => {
             open_required(held, crate::state::flat::upgrade::STATE)?;
             open_required(held, crate::state::flat::upgrade::CHILDREN)?;
+            open_required(held, crate::state::flat::upgrade::BRANCHES)?;
         }
         layout => return Err(StoreError::UnsupportedFlatLayout { found: layout }),
     }
-    undeclared(read, &inventory.names, &[crate::nodes::branches::BRANCHES.name()])
+    undeclared(read, &inventory.names, &[crate::state::flat::upgrade::BRANCHES.name()])
 }
 
 /// Opens the store whose database file is `store_file`, checking it against `chain` and the
@@ -2107,7 +2104,7 @@ fn open_database(
 ) -> Result<Opened, StoreError> {
     let staged = matches!(admitted, Admitted::Staged(_));
     let (Admitted::Published(admitted) | Admitted::Staged(admitted)) = admitted;
-    let admission::Existing { read, chain: identity, pruning: stored, generations } = *admitted;
+    let admission::Existing { read, chain: identity, pruning: stored, dense: _ } = *admitted;
     let (chain, pruning, changed) = open_chain(&read, chain, pruning, stored, identity)?;
     drop(read);
     let pending = directory.join("pending");
@@ -2136,7 +2133,7 @@ fn open_database(
         let _ = write.open_table(METADATA)?.insert(FIRST_KEPT, first_kept)?;
         crate::sync::commit(write, writes)?;
     }
-    Ok(Opened { db, state, chain, pruning, generations })
+    Ok(Opened { db, state, chain, pruning })
 }
 
 /// The name a refusal gives the entry at `path`, a text only shown to the operator.
@@ -2273,7 +2270,7 @@ fn create_database(
     fs::hard_link(&creating, &store_file).map_err(StoreError::Create)?;
     crate::sync::directory(writes.effects, directory);
     writes.directory_syncs.inc();
-    Ok(Opened { db, state, chain, pruning, generations: BTreeSet::new() })
+    Ok(Opened { db, state, chain, pruning })
 }
 
 /// Removes the file at `path`, reporting whether there was one.
@@ -2826,6 +2823,8 @@ struct Undrained {
 /// The publication recovery settled on, with the read snapshot and tables it read it from.
 struct Reopened {
     published: Published,
+    /// DRAINED: the drained block's number and the next segment ordinal.
+    drained: (u32, u32),
     read: ReadTransaction,
     block_rows: ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
     body_rows: ReadOnlyTable<crate::block::Key, &'static [u8]>,
@@ -2909,7 +2908,6 @@ pub struct Budgets {
     pub cache_bytes: u64,
 }
 
-/// The descriptors the node holds beside one for each kept file: the databases, node journals,
 /// What the catalogue rows naming one file agree on: the tag of their kind, and the file's hash,
 /// range and footer checksum.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -2929,11 +2927,12 @@ struct FileRows {
     writes: Vec<(Entry, u64)>,
 }
 
-/// spilled segments, scratch merges, sockets and the SDK's own.
+/// The descriptors the node holds beside one for each kept file: the databases, spilled
+/// segments, scratch merges, sockets and the SDK's own.
 pub(crate) const DESCRIPTORS_BESIDE_FILES: u64 = 4096;
 
 /// The part of [`DESCRIPTORS_BESIDE_FILES`] the scratch merges share; the other half holds the
-/// databases, node journals, spilled segments, sockets and the SDK's own.
+/// databases, spilled segments, sockets and the SDK's own.
 pub(crate) const MERGE_DESCRIPTORS: u64 = DESCRIPTORS_BESIDE_FILES / 2;
 
 /// The fewest runs a scratch merge reads at once; a merge of one run only copies it.
@@ -3115,7 +3114,12 @@ impl<'open> Accepted<'open> {
             cache_bytes,
             writes,
         } = self;
-        let (directory, source) = admission.into_parts();
+        let (directory, mut source) = admission.into_parts();
+        let dense = match &mut source {
+            admission::Source::Existing { lock: _, admitted }
+            | admission::Source::Unnamed { lock: _, admitted } => admitted.dense.take(),
+            admission::Source::Absent | admission::Source::Fresh(_) => None,
+        };
         let cache = crate::cache::split(cache_bytes);
         let builder = builder(cache.redb / 2);
         let databases = Databases {
@@ -3127,25 +3131,23 @@ impl<'open> Accepted<'open> {
         let importing = randomness.is_some();
         let (lock, opened) =
             open_source(&directory, source, randomness, &databases, request, requested)?;
-        let Opened { db, state, chain, pruning, generations } = opened;
+        let Opened { db, state, chain, pruning } = opened;
+        // reason: admission built the head's tries; a flat state of the earlier layout is
+        // admitted by its upgrade, after which they are built.
+        let dense = match dense {
+            Some(dense) => Some(dense),
+            None if resume(&db.begin_read()?)?.is_some() => {
+                Some(crate::state::tries::dense(&state.begin_read()?)?)
+            }
+            None => None,
+        };
         let interpretation =
             Interpretation::new(overrides.iter().map(|(&version, code)| (version, code.hash())))?;
         // A new pair has just created empty catalogues.
         if !fresh {
             admission::retire_derived_records(&db, &interpretation, &writes)?;
         }
-        let nodes = directory.join(crate::nodes::file::DIRECTORY);
-        if !nodes.try_exists().map_err(StoreError::Inspect)? {
-            fs::create_dir_all(&nodes).map_err(StoreError::Create)?;
-            crate::sync::directory(writes.effects, &directory);
-            writes.directory_syncs.inc();
-        }
-        // reason: scratch is derived data a crashed process may leave; it goes before load derives
-        // the held journals, which may spill there.
-        let pending = directory.join("pending");
-        if pending.try_exists().map_err(StoreError::Inspect)? {
-            fs::remove_dir_all(pending).map_err(StoreError::Remove)?;
-        }
+        remove_leftovers(&directory)?;
         let store = Store::load(
             CoreParts {
                 hasher,
@@ -3159,11 +3161,11 @@ impl<'open> Accepted<'open> {
                 cache,
                 scratch_fan_in,
             },
+            dense,
             chain,
             overrides,
             pools,
             registry,
-            &generations,
         )?;
         // reason: only the importer runs the head's code; a reader's open compiles nothing.
         if importing {
@@ -3171,6 +3173,26 @@ impl<'open> Accepted<'open> {
         }
         store.finishing(registry)
     }
+}
+
+/// Removes from the store's `directory` what an earlier layout or a crashed process left there.
+fn remove_leftovers(directory: &Path) -> Result<(), StoreError> {
+    // reason: layouts 1 and 2 kept node files in the directory `nodes`, which the state
+    // database's upgrade made unread; an open after that upgrade's commit removes them. Any
+    // other file of that name is not the store's.
+    let nodes = directory.join("nodes");
+    match fs::symlink_metadata(&nodes) {
+        Ok(found) if found.is_dir() => fs::remove_dir_all(nodes).map_err(StoreError::Remove)?,
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(StoreError::Inspect(error)),
+    }
+    // reason: scratch is derived data a crashed process may leave.
+    let pending = directory.join("pending");
+    if pending.try_exists().map_err(StoreError::Inspect)? {
+        fs::remove_dir_all(pending).map_err(StoreError::Remove)?;
+    }
+    Ok(())
 }
 
 impl fmt::Debug for Accepted<'_> {
@@ -3217,8 +3239,6 @@ struct Opened {
     state: Database,
     chain: Arc<Chain>,
     pruning: Pruning,
-    /// The recorded generations whose node files recovery loads.
-    generations: BTreeSet<u32>,
 }
 
 #[expect(
@@ -3391,11 +3411,11 @@ impl Store {
 
     fn load(
         parts: CoreParts,
+        dense: Option<crate::nodes::head::Head>,
         chain: Arc<Chain>,
         overrides: BTreeMap<u32, Arc<runtime::Code>>,
         pools: Pools,
         registry: Option<&Registry>,
-        generations: &BTreeSet<u32>,
     ) -> Result<Arc<Self>, StoreError> {
         if cfg!(target_os = "linux") {
             parts.db.track_storage_releases();
@@ -3412,7 +3432,7 @@ impl Store {
         let store = Self::assemble(core, nodes, progress, chain, overrides, histograms, pools);
         let published = store.catalogued(&read)?;
         descriptor_limit(store.core.pins.lock().len())?;
-        store.recover(published, read, generations)?;
+        store.recover(published, read, dense)?;
         drop(recovery);
         Ok(store)
     }
@@ -3440,10 +3460,7 @@ impl Store {
         } = parts;
         let progress = progress::Progress::start();
         let nodes = Arc::new(SharedCache::new(cache.nodes, hasher));
-        let held = Arc::new(crate::state::NonCanonicalOverlay::new(
-            directory.join("pending"),
-            Arc::clone(&nodes),
-        ));
+        let held = Arc::new(crate::state::NonCanonicalOverlay::default());
         let lock = Arc::new(lock);
         let db = Arc::new(db);
         let state = Arc::new(state);
@@ -3484,7 +3501,6 @@ impl Store {
             counts: crate::Counted::default(),
             checked: Arc::new(Mutex::new(pin::Checked::default())),
             retired: Arc::new(Mutex::new(pin::Retired::default())),
-            retired_nodes: Mutex::default(),
             leases: Arc::default(),
             lock_guard: lock,
             closed: Closing::new(&progress),
@@ -3599,13 +3615,13 @@ impl Store {
         self: &Arc<Self>,
         published: Published,
         read: ReadTransaction,
-        generations: &BTreeSet<u32>,
+        dense: Option<crate::nodes::head::Head>,
     ) -> Result<(), StoreError> {
         // reason: the key index rebuild reads only the catalogue and the applied block, and the
-        // steps beside it read headers, trie nodes and the applied flat rows, never the key index;
-        // the join precedes the install of the first publication that holds the drained state's
-        // storage reads, and no other owner of the store exists before it returns, so no reader
-        // sees a publication without the index. A failed rebuild fails the open.
+        // steps beside it read headers and the applied flat rows, never the key index; the
+        // drained state's reads that need it follow the join, which precedes the install of the
+        // first publication, and no other owner of the store exists before it returns, so no
+        // reader sees a publication without the index. A failed rebuild fails the open.
         let (catalogue, applied) = (published.catalogue.clone(), published.view.applied);
         let (indexes, joined) = self.pool.join(
             || {
@@ -3616,18 +3632,39 @@ impl Store {
                     applied,
                 )
             },
-            || self.reopen(published, read, generations),
+            || self.reopen(published, read),
         );
         drop(catalogue);
         let Reopened {
             published: mut recovered,
+            drained: (drained, ordinal),
             read: snapshot,
             block_rows,
             body_rows,
             change_rows,
         } = joined?;
         recovered.indexes = indexes?;
-        // reason: reopen settled the catalogue and metadata before deriving the journals and
+        let Undrained { overlay: derived_overlay, merkle: derived_merkle, held } =
+            self.derived(&recovered, dense, drained, ordinal, &block_rows, &change_rows)?;
+        recovered.held = held;
+        if let Some((number, hash)) = recovered.finalized {
+            let Some(finality::Row { header, proof: _, encoded: _ }) = finality::header(
+                self,
+                finality::HeaderTables { blocks: &block_rows, published: &recovered },
+                number,
+                Some(number),
+            )?
+            .filter(|row| row.header.hash() == hash) else {
+                return Err(StoreError::MissingRecord);
+            };
+            if derived_merkle.root() != header.state_root {
+                return Err(StoreError::RecordMismatch);
+            }
+        }
+        recovered.merkle = derived_merkle;
+        recovered.generations = Arc::new(derived_overlay.generations.iter().cloned().collect());
+        *self.overlay.write() = derived_overlay;
+        // reason: reopen settled the catalogue and metadata before deriving the held blocks and
         // key indexes. Those derived values change neither the catalogue nor its persisted facts.
         let commit = self.core.identifier()?;
         let committed = self.core.publication(recovered, commit, self.core.db.begin_read()?)?;
@@ -3642,7 +3679,6 @@ impl Store {
         self: &Arc<Self>,
         mut published: Published,
         read: ReadTransaction,
-        generations: &BTreeSet<u32>,
     ) -> Result<Reopened, StoreError> {
         let block_rows = read.open_table(crate::block::BLOCKS)?;
         let body_rows = read.open_table(crate::block::BODIES)?;
@@ -3666,37 +3702,19 @@ impl Store {
         {
             return Err(StoreError::RecordMismatch);
         }
-        published.nodes = crate::nodes::file::load(
-            &self.core.directory,
-            generations,
-            self.chain().blocks_per_file(),
-        )?;
         let merkle = Self::merkle_values(&read)?;
         published.authorities = authorities;
         published.finalized = finalized;
         published.merkle = merkle;
         self.core.restore_facts(&mut published, &read)?;
-        let Undrained { overlay: derived_overlay, merkle: derived_merkle, held } =
-            self.derived(&published, drained, ordinal, &block_rows, &change_rows)?;
-        published.held = held;
-        if let Some((number, hash)) = finalized {
-            let Some(finality::Row { header, proof: _, encoded: _ }) = finality::header(
-                self,
-                finality::HeaderTables { blocks: &block_rows, published: &published },
-                number,
-                Some(number),
-            )?
-            .filter(|row| row.header.hash() == hash) else {
-                return Err(StoreError::MissingRecord);
-            };
-            if derived_merkle.root() != header.state_root {
-                return Err(StoreError::RecordMismatch);
-            }
-        }
-        published.merkle = derived_merkle;
-        published.generations = Arc::new(derived_overlay.generations.iter().cloned().collect());
-        *self.overlay.write() = derived_overlay;
-        Ok(Reopened { published, read, block_rows, body_rows, change_rows })
+        Ok(Reopened {
+            published,
+            drained: (drained, ordinal),
+            read,
+            block_rows,
+            body_rows,
+            change_rows,
+        })
     }
 
     fn restored_authorities(
@@ -3898,9 +3916,20 @@ impl Store {
             self.write_imported(&write, &mut update, rows, import, floor, body.as_ref())?;
         // reason: write_state verifies exactly one header and keeps its merkle values.
         next.merkle = proven.first().0.clone();
-        next.held = HeldBlocks::new(&crate::block::Key { number, hash: hash.0 });
+        let at = crate::block::Key { number, hash: hash.0 };
+        next.held = HeldBlocks::new(&at, None);
         next.view = Arc::new(view::View::new(&self.core.state)?);
         next.generations = Arc::default();
+        let tries = crate::state::tries::drained(
+            crate::state::tries::dense(&next.view.read)?,
+            &next.view,
+            &next.indexes,
+            self.imported_state(&next, finalized, &proven)?.flat(),
+        )?;
+        if *tries.main.root() != finalized.header().state_root {
+            return Err(StoreError::RecordMismatch);
+        }
+        next.held = HeldBlocks::new(&at, Some(tries));
         // reason: the state database already holds the imported state, so the block's BABE
         // epochs derive from it before the chain database records the block.
         let produced =
@@ -4743,12 +4772,11 @@ impl Store {
         let stated = self.core.state.begin_write()?;
         crate::state::flat::delete(&stated)?;
         let _ = stated.delete_table(counts::LIVE)?;
-        let _ = stated.delete_table(crate::nodes::branches::BRANCHES)?;
         let result = {
             let mut flat = crate::state::flat::Tables::open(&stated)?;
             let mut live = stated.open_table(counts::LIVE)?;
             import_rows(rows, finalized.header().number, &mut flat, &mut live)?;
-            let merkle = crate::nodes::bootstrap::write(&stated, &flat)?;
+            let merkle = crate::nodes::bootstrap::merkle(&flat)?;
             let header = finalized.header();
             let _ = stated
                 .open_table(view::APPLIED)?
@@ -4848,11 +4876,13 @@ impl Store {
         self.core.lease(number)
     }
 
-    /// Recomputes each finalized transition after DRAINED and checks its header root before
-    /// installing its journal for the next transition to read. Recorded Merkle rows are unused.
+    /// The drained state's tries, from `dense` and the segments after the applied block, then
+    /// each finalized transition after DRAINED recomputed over its parent's version, its header
+    /// root checked before it holds its own. Recorded Merkle rows are unused.
     fn derived(
         &self,
         published: &Published,
+        dense: Option<crate::nodes::head::Head>,
         drained: u32,
         ordinal: u32,
         blocks: &ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
@@ -4867,47 +4897,48 @@ impl Store {
         let Some((finalized, head)) = published.finalized else {
             return Ok(Undrained { overlay, merkle, held: published.held.clone() });
         };
+        // reason: the open builds the dense tries wherever a finalized block exists.
+        let Some(dense) = dense else { return Err(StoreError::MissingRecord) };
         let rows = changes
             .range((
                 Bound::Excluded(crate::block::Key { number: drained, hash: [u8::MAX; HASH_LEN] }),
                 Bound::Included(crate::block::Key { number: finalized, hash: [u8::MAX; HASH_LEN] }),
             ))?
             .map(|row| self.changed_row(blocks, published, finalized, row));
-        let mut rows = rows.filter_map(Result::transpose);
+        let mut rows = rows.filter_map(Result::transpose).peekable();
+        let base_hash = match rows.peek() {
+            Some(Ok(first)) => first.0.parent_hash,
+            Some(Err(_)) | None => head,
+        };
+        if rows.peek().is_none() && drained != finalized {
+            return Err(StoreError::RecordMismatch);
+        }
+        let at = crate::block::Key { number: drained, hash: base_hash.0 };
+        // reason: the tries are built from the applied rows and the changes up to the drained
+        // block; a root other than its header's is a damaged head, which refuses open.
+        let tries = crate::state::tries::drained(
+            dense,
+            &published.view,
+            &published.indexes,
+            self.drained_state(
+                published,
+                &merkle,
+                &(drained, base_hash),
+                &HeldBlocks::new(&at, None),
+            )?
+            .flat(),
+        )?;
+        if *tries.main.root() != merkle.root() {
+            return Err(StoreError::RebuiltRootMismatch {
+                block: drained,
+                roots: Box::new((merkle.root(), *tries.main.root())),
+            });
+        }
+        let mut held = HeldBlocks::new(&at, Some(tries));
         let Some(first) = rows.next().transpose()? else {
-            if drained != finalized {
-                return Err(StoreError::RecordMismatch);
-            }
-            let held = HeldBlocks::new(&crate::block::Key { number: drained, hash: head.0 });
             return Ok(Undrained { overlay, merkle, held });
         };
-        let parent = first.0.parent_hash;
-        let mut held = HeldBlocks::new(&crate::block::Key { number: drained, hash: parent.0 });
-        let mut state = {
-            let mut base = published.clone();
-            base.finalized = Some((drained, parent));
-            base.generations = Arc::default();
-            base.held = held.clone();
-            // reason: the base reads the drained state the recovered publication's facts
-            // describe, so it derives none of them again.
-            let base = self.core.executing(base)?;
-            // reason: deriving roots runs no call, so recovery selects no code.
-            BlockTrie::new(
-                crate::state::FinalizedView {
-                    core: Arc::clone(&self.core),
-                    published: Arc::clone(&base),
-                    hold: None,
-                    at: Some(crate::block::Key { number: drained, hash: parent.0 }),
-                    root: merkle.root(),
-                    merkle: Some(merkle.clone()),
-                    code: None,
-                },
-                Arc::clone(&self.chain),
-                Arc::clone(&self.nodes),
-                Arc::clone(&self.runtimes),
-                self.reads(|metrics| &metrics.head),
-            )?
-        };
+        let mut state = self.drained_state(published, &merkle, &(drained, base_hash), &held)?;
         for row in iter::once(Ok(first)).chain(rows) {
             let (header, row_changes) = row?;
             let number = header.number;
@@ -4922,6 +4953,41 @@ impl Store {
             merkle = next;
         }
         Ok(Undrained { overlay, merkle, held })
+    }
+
+    /// The state at `drained`, the drained block and its hash, of `published` with `merkle` and
+    /// with `held` above it.
+    fn drained_state(
+        &self,
+        published: &Published,
+        merkle: &MerkleValues,
+        drained: &(u32, H256),
+        held: &HeldBlocks,
+    ) -> Result<BlockTrie<FlatStorage>, StoreError> {
+        let (number, hash) = *drained;
+        let mut base = published.clone();
+        base.finalized = Some(*drained);
+        base.generations = Arc::default();
+        base.held = held.clone();
+        // reason: the base reads the drained state the recovered publication's facts
+        // describe, so it derives none of them again.
+        let base = self.core.executing(base)?;
+        // reason: deriving roots runs no call, so recovery selects no code.
+        BlockTrie::new(
+            crate::state::FinalizedView {
+                core: Arc::clone(&self.core),
+                published: Arc::clone(&base),
+                hold: None,
+                at: Some(crate::block::Key { number, hash: hash.0 }),
+                root: merkle.root(),
+                merkle: Some(merkle.clone()),
+                code: None,
+            },
+            Arc::clone(&self.chain),
+            Arc::clone(&self.nodes),
+            Arc::clone(&self.runtimes),
+            self.reads(|metrics| &metrics.head),
+        )
     }
 
     /// The header and changes of one row of the changes table that the drain has not applied, or

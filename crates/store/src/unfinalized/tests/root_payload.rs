@@ -169,9 +169,6 @@ fn later_stages(
     let state = Backend::state_at(store, header.hash(), TrieCacheContext::Trusted).unwrap();
     table.push(serde_json::json!({"stage":"A imported root","valid":state.as_trie_backend().root() == sdk.root(),"expected":sdk.root(),"actual":state.as_trie_backend().root()}));
     if let Some((hash, bytes, _)) = node {
-        let node_key = sp_trie::prefixed_key::<BlakeTwo256>(hash, (prefix, Some(0)));
-        let actual = crate::store::tests::journal_node(store, &node_key);
-        table.push(serde_json::json!({"stage":"A SDK record visible in Core","valid":actual.as_ref() == Some(bytes),"expected":hex::encode(bytes),"actual":actual.as_ref().map(hex::encode)}));
         let positioned = state.flat().node(None, hash, &(prefix, Some(0))).unwrap();
         table.push(serde_json::json!({"stage":"A positioned node read","valid":positioned.as_ref() == Some(bytes),"expected":hex::encode(bytes),"actual":positioned.as_ref().map(hex::encode)}));
     }

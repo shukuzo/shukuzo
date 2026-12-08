@@ -20,7 +20,7 @@ const GENESIS: block::Key = block::Key { number: 0, hash: [0; 32] };
 
 /// No block over a drained block at `number`.
 pub(crate) fn over(number: u32) -> HeldBlocks {
-    HeldBlocks::new(&block::Key { number, hash: [0; 32] })
+    HeldBlocks::new(&block::Key { number, hash: [0; 32] }, None)
 }
 
 /// The held blocks of a publication that has drained through `number` and whose finalized head is
@@ -41,7 +41,7 @@ pub(crate) fn undrained(
             Some(changes) => Arc::clone(changes),
             None => changes(above, &Writes::new()),
         };
-        held = held.commit(&parent, &hash, &changes).unwrap();
+        held = held.commit(&parent, &hash, &changes, Head::default()).unwrap();
         parent = hash;
     }
     held
@@ -154,8 +154,9 @@ impl Record {
     ) -> (HeldBlocks, block::Key) {
         let hash = sp_core::hashing::blake2_256(&self.made.len().to_le_bytes());
         let at = block::Key { number: parent.number + 1, hash };
-        let next =
-            held.commit(&H256(parent.hash), &H256(hash), &changes(at.number, writes)).unwrap();
+        let next = held
+            .commit(&H256(parent.hash), &H256(hash), &changes(at.number, writes), Head::default())
+            .unwrap();
         assert!(self.made.insert(at, (*parent, writes.clone())).is_none());
         (next, at)
     }
@@ -327,7 +328,7 @@ fn recorded(seed: u32) {
     let mut record = Record::new();
     let mut names: BTreeSet<Name> =
         core::iter::repeat_with(|| name(&mut random)).take(120).collect();
-    let mut held = HeldBlocks::new(&GENESIS);
+    let mut held = HeldBlocks::new(&GENESIS, None);
     let mut earlier = Vec::new();
     let (mut drains, mut displaced) = (0, 0);
     for _ in 0..160_u32 {
@@ -379,13 +380,18 @@ fn every_value_holds_the_newest_writers_above_each_base() {
 #[test]
 fn commit_refuses_a_parent_it_does_not_extend() {
     let mut record = Record::new();
-    let (held, shared) = record.commit(&HeldBlocks::new(&GENESIS), &GENESIS, &main(0, 2));
+    let (held, shared) = record.commit(&HeldBlocks::new(&GENESIS, None), &GENESIS, &main(0, 2));
     let (held, kept) = record.commit(&held, &shared, &main(0, 2));
     let (held, fork) = record.commit(&held, &shared, &main(1, 3));
     let held = record.drain(&held, &kept, kept.number);
     record.check(&held);
     let child = |parent: &block::Key, number| {
-        held.commit(&H256(parent.hash), &H256([9; 32]), &changes(number, &main(0, 1)))
+        held.commit(
+            &H256(parent.hash),
+            &H256([9; 32]),
+            &changes(number, &main(0, 1)),
+            Head::default(),
+        )
     };
     assert!(child(&kept, 3).is_some());
     assert!(child(&kept, 4).is_none(), "the parent lies one block below the changes");
@@ -396,8 +402,8 @@ fn commit_refuses_a_parent_it_does_not_extend() {
 #[test]
 #[should_panic(expected = "block 0 is no block's child")]
 fn block_0_is_no_child() {
-    let held = HeldBlocks::new(&GENESIS);
-    let _ = held.commit(&H256::zero(), &H256([9; 32]), &changes(0, &main(0, 1)));
+    let held = HeldBlocks::new(&GENESIS, None);
+    let _ = held.commit(&H256::zero(), &H256([9; 32]), &changes(0, &main(0, 1)), Head::default());
 }
 
 /// A block whose branch left below the new base keeps its own writes over the block its branch
@@ -405,7 +411,7 @@ fn block_0_is_no_child() {
 #[test]
 fn a_displaced_block_keeps_the_base_of_its_branch() {
     let mut record = Record::new();
-    let (held, shared) = record.commit(&HeldBlocks::new(&GENESIS), &GENESIS, &main(0, 40));
+    let (held, shared) = record.commit(&HeldBlocks::new(&GENESIS, None), &GENESIS, &main(0, 40));
     let (held, kept) = record.commit(&held, &shared, &main(0, 10));
     let (held, fork) = record.commit(&held, &shared, &main(5, 15));
     let (held, above) = record.commit(&held, &fork, &main(20, 25));
@@ -426,7 +432,7 @@ fn a_displaced_block_keeps_the_base_of_its_branch() {
 #[test]
 fn a_drain_keeps_what_maps_share() {
     let mut record = Record::new();
-    let (held, first) = record.commit(&HeldBlocks::new(&GENESIS), &GENESIS, &main(0, 4000));
+    let (held, first) = record.commit(&HeldBlocks::new(&GENESIS, None), &GENESIS, &main(0, 4000));
     let (held, second) = record.commit(&held, &first, &main(10, 4000));
     let (held, third) = record.commit(&held, &second, &Writes::new());
     let (held, fourth) = record.commit(&held, &third, &main(7, 8));
@@ -459,7 +465,7 @@ fn a_drain_keeps_what_maps_share() {
 #[test]
 fn a_path_finds_its_blocks_across_runs_and_drains() {
     let mut record = Record::new();
-    let mut held = HeldBlocks::new(&GENESIS);
+    let mut held = HeldBlocks::new(&GENESIS, None);
     let mut chain = vec![GENESIS];
     for _ in 0..100_u32 {
         let (next, at) = record.commit(&held, chain.last().unwrap(), &main(0, 1));
@@ -500,7 +506,7 @@ fn a_removed_key_keeps_its_history_above_the_base() {
     let at = |key: u8| (Some(Vec::from(CHILDREN[0])), vec![key]);
     let mut record = Record::new();
     let names = BTreeSet::from([at(1), at(2)]);
-    let mut held = HeldBlocks::new(&GENESIS);
+    let mut held = HeldBlocks::new(&GENESIS, None);
     let mut chain = vec![GENESIS];
     for writes in [
         Writes::from([(at(1), Some(vec![1]))]),
@@ -532,7 +538,7 @@ fn a_removed_key_keeps_its_history_above_the_base() {
 #[test]
 fn a_drained_payload_goes_with_the_last_value_that_held_it() {
     let mut record = Record::new();
-    let (one, first) = record.commit(&HeldBlocks::new(&GENESIS), &GENESIS, &main(0, 100));
+    let (one, first) = record.commit(&HeldBlocks::new(&GENESIS, None), &GENESIS, &main(0, 100));
     let (two, second) = record.commit(&one, &first, &main(0, 50));
     drop(one);
     let branch = two.branch(&second).unwrap();

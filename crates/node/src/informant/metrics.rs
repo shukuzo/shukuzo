@@ -7,7 +7,7 @@ use substrate_prometheus_endpoint::prometheus::proto::{self, Metric, MetricFamil
 use substrate_prometheus_endpoint::{Gauge, Opts, PrometheusError, Registry, U64};
 use tokio::sync::watch;
 
-const HEIGHT: &str = "The store's blocks by status: drained, changes written to history segments and trie node files; applied, flat rows applied through this block; first_kept, first served state; validated, the contiguous validated execution prefix";
+const HEIGHT: &str = "The store's blocks by status: drained, changes written to history segments; applied, flat rows applied through this block; first_kept, first served state; validated, the contiguous validated execution prefix";
 
 struct Metrics {
     status: watch::Receiver<Option<Arc<Status>>>,

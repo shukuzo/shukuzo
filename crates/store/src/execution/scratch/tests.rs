@@ -976,7 +976,7 @@ fn execution_accounts_for_entries_without_copying_changed_keys() {
                 .unwrap();
             let (result, [copies, names]) =
                 crate::tests::allocations_of_each([KEY_BYTES, CHILD_BYTES], || {
-                    run.apply(&point.header().hash(), prepared, StateVersion::V1)
+                    run.apply(&point.header().hash(), prepared)
                 });
             result.unwrap();
             let counts = match &child {
@@ -1351,7 +1351,7 @@ fn execution_refuses_a_changed_scratch_input_before_recording() {
         assert_eq!(changes.main_storage_changes, [(b"output".to_vec(), Some(expected))]);
         let prepared = scope.finish().unwrap();
         drop(state);
-        let result = run.apply(&header.hash(), prepared, StateVersion::V1);
+        let result = run.apply(&header.hash(), prepared);
         if damaged {
             let error = result.unwrap_err();
             assert_eq!(error.kind(), crate::ErrorKind::Source);

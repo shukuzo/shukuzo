@@ -104,7 +104,6 @@ fn refused_first_node_growth_releases_charge_for_later_insert() {
             crate::cache::Bytes::new(capacity),
             crate::SeedableRandomState::fixed(),
         ))],
-        journals: Default::default(),
     };
     for _ in 0..2 {
         let mut nodes = MemoryDB::with_hasher(crate::SeedableRandomState::fixed());
@@ -139,7 +138,6 @@ fn cache_read_refreshes_eviction_recency() {
             Bytes::new(3 * table as u64 + 8),
             SeedableRandomState::fixed(),
         ))],
-        journals: Default::default(),
     };
     let hashes = [b"aaaa", b"bbbb", b"cccc"].map(|value| BlakeTwo256::hash(value));
     cache.insert(&hashes[0], b"aaaa".to_vec());
@@ -170,7 +168,6 @@ fn cache_evicts_least_recent_bytes() {
             crate::cache::Bytes::new(3 * table as u64 + 8),
             crate::SeedableRandomState::fixed(),
         ))],
-        journals: Default::default(),
     };
     let mut hashes = Vec::new();
     for value in [b"aaaa", b"bbbb"] {
@@ -204,35 +201,4 @@ fn cache_evicts_least_recent_bytes() {
     assert_eq!(get(&cache, &hashes[0]), None);
     assert_eq!(get(&cache, &last), Some(b"cccc".to_vec()));
     assert_eq!(snapshot(&cache).1, 8);
-}
-
-/// Journals in memory take the share first: the node cache yields their bytes at once, holds
-/// within what they leave while they stay, and takes the whole share back once they go.
-#[test]
-fn journals_take_the_share_before_cached_nodes() {
-    let cache = SharedCache::new(1 << 20, crate::SeedableRandomState::fixed());
-    let share = cache.capacity();
-    let fill = |from: u32| {
-        for number in from..from + 4096 {
-            let node = number.to_le_bytes().repeat(256);
-            cache.insert(&BlakeTwo256::hash(&node), node);
-        }
-    };
-    fill(0);
-    let full = cache.payload();
-    assert!(full > share / 2);
-    cache.hold(share / 2);
-    cache.yield_to_journals();
-    assert!(cache.journals() + allocated(&cache) <= 1 << 20);
-    fill(4096);
-    assert!(cache.journals() + allocated(&cache) <= 1 << 20);
-    cache.hold(share - share / 2);
-    cache.yield_to_journals();
-    assert_eq!(cache.payload(), 0);
-    assert!(cache.journals() + allocated(&cache) <= 1 << 20);
-    cache.release(share - share / 2);
-    cache.release(share / 2);
-    assert_eq!(cache.journals(), 0);
-    fill(8192);
-    assert!(cache.payload() > share / 2);
 }

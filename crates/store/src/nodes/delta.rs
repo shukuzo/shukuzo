@@ -161,9 +161,12 @@ impl<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sy
         Self::new(read, hasher)
     }
 
-    /// The node the trie wrote at `hash` (`branches::held`).
+    /// The node the trie wrote at `hash`.
     pub(crate) fn node(&self, hash: &H256) -> Option<Vec<u8>> {
-        crate::nodes::branches::held(&self.nodes, hash).map(Vec::from)
+        self.nodes
+            .raw(hash, hash_db::EMPTY_PREFIX)
+            .map(|(node, _)| node.clone())
+            .filter(|node| !node.is_empty())
     }
 }
 

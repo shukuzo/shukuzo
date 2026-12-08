@@ -156,6 +156,16 @@ impl<S: FlatBacking> BlockTrie<S> {
         version: StateVersion,
     ) -> Result<crate::nodes::update::TrieUpdate, StoreError> {
         self.flat().core().report(&crate::sync::Event::RootUpdated);
+        if let Some(head) = self.flat().head() {
+            return crate::nodes::update::TrieUpdate::over(
+                head,
+                previous,
+                self.flat(),
+                main,
+                children,
+                version,
+            );
+        }
         crate::nodes::update::TrieUpdate::compute(
             self.trie.root(),
             previous,
@@ -597,7 +607,7 @@ pub(crate) mod tests {
     use hash_db::EMPTY_PREFIX;
     use parity_scale_codec::Encode as _;
     use parking_lot::Mutex;
-    use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
+    use redb::ReadableDatabase as _;
     use sc_client_api::backend::{BlockImportOperation as _, NewBlockState, TrieCacheContext};
     use sc_client_api::{Backend as _, HeaderBackend as _};
     use shukuzo_core::block::Header;
@@ -620,7 +630,7 @@ pub(crate) mod tests {
     use crate::unfinalized::Materialized;
 
     #[test]
-    fn root_transactions_are_sdk_records() {
+    fn full_storage_roots_match_the_sdk() {
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, sdk, child) = prefix_store(
             directory.path(),
@@ -636,14 +646,14 @@ pub(crate) mod tests {
             [([&[0x71; 32][..], &[0x20]].concat(), None), (b"new".to_vec(), Some(vec![4; 80]))],
         )];
         for version in [StateVersion::V0, StateVersion::V1] {
-            let (actual, mut transaction) = state.full_storage_root(
+            let (actual, _) = state.full_storage_root(
                 main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
                 children.iter().map(|(child, delta)| {
                     (child, delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())))
                 }),
                 version,
             );
-            let (expected, mut sdk_transaction) = sdk.full_storage_root(
+            let (expected, _) = sdk.full_storage_root(
                 main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
                 children.iter().map(|(child, delta)| {
                     (child, delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())))
@@ -651,73 +661,7 @@ pub(crate) mod tests {
                 version,
             );
             assert_eq!(actual, expected);
-            assert_eq!(
-                transaction.drain(),
-                sdk_transaction.drain(),
-                "actual SDK records, namespaces and counts"
-            );
         }
-    }
-
-    #[test]
-    fn covered_branch_miss_is_sdk_incomplete_database() {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let entry = [0x42; 32];
-        let key = |suffix| [entry.as_slice(), &[suffix]].concat();
-        let (store, sdk, _) = prefix_store(
-            directory.path(),
-            (0x10..=0x20).map(|suffix| (key(suffix), Some(vec![suffix; 40]))).collect(),
-        );
-        let probe = key(0x10);
-        let (missing_key, missing) = requested(&sdk, &[])
-            .into_iter()
-            .filter_map(|((hash, bytes, nibble), value)| {
-                let value = value?;
-                let under = probe.starts_with(&bytes)
-                    && match nibble {
-                        Some(nibble) => {
-                            probe.get(bytes.len()).is_some_and(|byte| byte & 0xF0 == nibble)
-                        }
-                        None => true,
-                    };
-                (under
-                    && bytes.len() >= 32
-                    && matches!(
-                        <sp_trie::NodeCodec<BlakeTwo256> as trie_db::NodeCodec>::decode_plan(
-                            &value
-                        ),
-                        Ok(trie_db::node::NodePlan::NibbledBranch { .. })
-                    ))
-                .then(|| {
-                    (
-                        bytes.len() * 2 + usize::from(nibble.is_some()),
-                        (sp_trie::prefixed_key::<BlakeTwo256>(&hash, (&bytes, nibble)), hash),
-                    )
-                })
-            })
-            .min_by_key(|(depth, _)| *depth)
-            .expect("an SDK branch at a declared position")
-            .1;
-        crate::store::tests::stated(&store, |write| {
-            assert!(
-                write
-                    .open_table(crate::nodes::branches::BRANCHES)
-                    .unwrap()
-                    .remove(missing_key.as_slice())
-                    .unwrap()
-                    .is_some()
-            );
-        });
-        crate::nodes::tests::clear(store.nodes());
-        let state = store.state().unwrap();
-        assert_eq!(
-            state.as_trie_backend().storage(&probe),
-            Err(format!(
-                "Trie lookup error: {}",
-                sp_trie::TrieError::<LayoutV1<BlakeTwo256>>::IncompleteDatabase(missing)
-            )),
-            "covered misses use the SDK missing-node error"
-        );
     }
 
     #[test]
@@ -1327,8 +1271,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// With unchanged entry nodes cached, a below-drain update reads no kept entry rows
-    /// and computes the same merkle delta as the head's update.
+    /// With unchanged entry nodes cached by an earlier below-drain update, a below-drain update
+    /// reads no kept entry rows and computes the same merkle delta as the head's update.
     #[test]
     fn update_below_the_drain_point_reads_no_entry_rows() {
         let (chain, _directory, store, key) = branched();
@@ -1399,12 +1343,12 @@ pub(crate) mod tests {
                     StateVersion::V1,
                 )
                 .unwrap();
-            let changes = computed
-                .merkle(StateVersion::V1, &|hash, prefix| flat.node(None, hash, &prefix))
-                .unwrap();
+            let changes = computed.delta(StateVersion::V1, flat).unwrap();
             (visited(), changes)
         };
         let (_, head) = update(&store.state().unwrap());
+        // reason: the head's update reads its tries, which leave the rebuild cache cold.
+        let _ = update(&at(&first));
         let (visited, below) = update(&at(&first));
         assert_eq!(visited, 0, "the update below the drain point read {visited} kept rows");
         assert_eq!(below, head);
@@ -2421,39 +2365,6 @@ pub(crate) mod tests {
                 expected_proof,
                 "capacity {capacity} before drain"
             );
-            let (cached, payload) = crate::nodes::tests::snapshot(&state.flat().cache);
-            if capacity == 0 {
-                assert_eq!(payload, 0);
-                continue;
-            }
-            let kept: Vec<_> = old_nodes
-                .keys()
-                .filter(|(hash, _, _)| cached.contains(hash, EMPTY_PREFIX))
-                .map(|(hash, _, _)| *hash)
-                .collect();
-            assert!(!kept.is_empty(), "the cache admits real proof nodes");
-            let mut pressure = sdk.clone();
-            pressure.insert(
-                vec![(
-                    None,
-                    (0..2000_u32)
-                        .map(|index| (key(2 * index + 1), Some(index.to_le_bytes().repeat(64))))
-                        .collect(),
-                )],
-                StateVersion::V1,
-            );
-            let mut incoming = sp_trie::MemoryDB::<BlakeTwo256>::default();
-            for ((hash, _, _), encoded) in requested(&pressure, &[]) {
-                if let Some(encoded) = encoded {
-                    incoming.emplace(hash, EMPTY_PREFIX, encoded);
-                }
-            }
-            state.flat().cache.consolidate(incoming);
-            let (cached, _) = crate::nodes::tests::snapshot(&state.flat().cache);
-            assert!(
-                kept.iter().any(|hash| !cached.contains(hash, EMPTY_PREFIX)),
-                "newer valid nodes evict an older proof node"
-            );
         }
 
         let across_entries =
@@ -2600,14 +2511,12 @@ pub(crate) mod tests {
     }
 
     /// The states the trie backend is read at, each with the SDK's backend over the same state
-    /// and the store that holds it: the closed head, whose branch-node table matches its flat
-    /// state; a committed, unclosed block over it, which leaves table rows the overlay replaced;
-    /// and an unfinalized block over that, under the other state version, applied as its import materialized it.
+    /// and the store that holds it: the closed head; a committed, unclosed block over it; and an
+    /// unfinalized block over that, under the other state version, applied as its import
+    /// materialized it.
     /// The main trie holds a prefix entry of 1,000 keys with values on both sides of the
     /// inline threshold; one child's keyspace begins with a main-trie entry.
     fn trie_states(capacity: u64) -> TrieStates {
-        use crate::nodes::branches::BRANCHES;
-
         let children = [ChildInfo::new_default(b"child"), ChildInfo::new_default(&[0x10; 40])];
         let entry = |indices: core::ops::Range<u32>, salt: Option<&[u8]>| {
             indices
@@ -2753,19 +2662,6 @@ pub(crate) mod tests {
             assert_eq!(store.close().unwrap(), Some(1..=1));
         }
         let closed = store.state().unwrap();
-        assert!(
-            !store
-                .core()
-                .published
-                .load()
-                .published
-                .view
-                .read
-                .open_table(BRANCHES)
-                .unwrap()
-                .is_empty()
-                .unwrap()
-        );
         let finalized =
             authority.advance(core::slice::from_ref(&headers[1]), None).unwrap().unwrap();
         let _ = {
@@ -2839,20 +2735,6 @@ pub(crate) mod tests {
         let (_unread_directory, unread, _) = trie_states(64 << 20);
         for (index, ((state, sdk), (unread, _))) in states.iter().zip(&unread).enumerate() {
             let requested = requested(sdk, &children);
-            // reason: the SDK's reads cover positions the branch-node table holds.
-            {
-                let published = state.flat().core().published.load_full();
-                let table = published.published.view.branches().unwrap();
-                assert!(
-                    requested.keys().any(|(hash, bytes, nibble)| table
-                        .get(
-                            sp_trie::prefixed_key::<BlakeTwo256>(hash, (bytes, *nibble)).as_slice()
-                        )
-                        .unwrap()
-                        .is_some()),
-                    "state {index}"
-                );
-            }
             let storage = state.as_trie_backend().backend_storage();
             for ((hash, bytes, nibble), expected) in &requested {
                 assert!(expected.is_some());
@@ -2908,37 +2790,6 @@ pub(crate) mod tests {
                 "state {index}"
             );
         }
-    }
-
-    #[test]
-    fn main_value_proof_reads_only_its_path_without_ranges() {
-        let prefix = vec![0x71; 32];
-        let writes = vec![
-            (prefix.clone(), Some(vec![1; 64])),
-            ([prefix.as_slice(), &[0x10]].concat(), Some(vec![2; 64])),
-            ([prefix.as_slice(), &[0x20]].concat(), Some(vec![3; 64])),
-        ];
-        let directory = shukuzo_test_utils::directory::scratch();
-        let (store, sdk, _child) = prefix_store(directory.path(), writes);
-        let state = store.state().unwrap().uncached();
-        let keys = [prefix];
-        let expected = prove_read_on_trie_backend(&sdk, &keys).unwrap();
-        crate::probe::tests::clear(crate::probe::Site::NodeRead);
-        crate::probe::tests::clear(crate::probe::Site::ExactFlatGet);
-        crate::probe::tests::clear(crate::probe::Site::RangeFlatRead);
-        let actual = prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap();
-        let reads = crate::probe::tests::counted(crate::probe::Site::NodeRead);
-        let probes = (
-            crate::probe::tests::counted(crate::probe::Site::ExactFlatGet),
-            crate::probe::tests::counted(crate::probe::Site::RangeFlatRead),
-        );
-        assert_eq!(actual.encode(), expected.encode());
-        assert!(
-            reads <= expected.iter_nodes().count(),
-            "{reads} reads for {} path nodes",
-            expected.iter_nodes().count()
-        );
-        assert_eq!(probes, (1, 0), "a main branch value needs one exact get");
     }
 
     #[test]
@@ -3045,7 +2896,16 @@ pub(crate) mod tests {
         let chain = crate::store::tests::Signed::bootstrapped(vec![(None, writes)]);
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), None);
-        let state = store.state().unwrap();
+        // reason: the head's nodes come from its tries; leaves are rebuilt for a state below the
+        // drain point.
+        let genesis = chain.headers[0].clone();
+        let (next, changes) = chain.child(&store, &genesis, (&b"next"[..], vec![1]), &[]);
+        crate::store::tests::import(&store, &next, changes, Vec::new(), NewBlockState::Best)
+            .unwrap();
+        crate::store::tests::finalize(&store, &[&next], chain.justify(&next), Vec::new()).unwrap();
+        crate::store::tests::drain(&store);
+        let historical = || store.state_at(genesis.hash(), TrieCacheContext::Untrusted).unwrap();
+        let state = historical();
         let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
         sdk.insert(
             vec![(
@@ -3083,7 +2943,7 @@ pub(crate) mod tests {
         let expected = prove_read_on_trie_backend(&sdk, &keys).unwrap();
         let prove = || prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap();
         assert_eq!(prove(), expected);
-        let cached_state = store.state().unwrap();
+        let cached_state = historical();
         let result = crate::store::tests::pool(&store).in_place_scope(|scope| {
             let files = store.files_lock().write();
             let (send, receive) = std::sync::mpsc::sync_channel(1);
@@ -3115,7 +2975,7 @@ pub(crate) mod tests {
         let mut captured = store.state().unwrap();
         captured.trie.backend_storage_mut().cache =
             Arc::new(crate::nodes::SharedCache::new(0, crate::SeedableRandomState::fixed()));
-        let root = captured.flat().child_root(&child).unwrap().unwrap();
+        assert!(captured.flat().child_root(&child).unwrap().is_some());
         let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
         sdk.insert(
             [
@@ -3161,8 +3021,6 @@ pub(crate) mod tests {
         crate::store::tests::drain(&store);
         assert_eq!(store.core().published.load().published.drained(), header.number);
         assert!(store.state().unwrap().flat().child_root(&child).unwrap().is_none());
-        let key = sp_trie::prefixed_key::<BlakeTwo256>(&root, (child.keyspace(), None));
-        assert!(crate::store::tests::journal_node(&store, &key).is_none());
         crate::nodes::tests::clear(store.nodes());
         let keys: Vec<_> = writes.into_iter().map(|(key, _)| key).collect();
         let actual: Vec<_> =
@@ -3241,66 +3099,23 @@ pub(crate) mod tests {
                 Arc::clone(&store.overlay().read().generations.back().unwrap().generation);
             let old_requests = requested(&sdk, &[]);
             let new_requests = requested(&next, &[]);
-            let (position, old, new) = {
-                let read = store.core().state.begin_read().unwrap();
-                let branches = read.open_table(crate::nodes::branches::BRANCHES).unwrap();
-                old_requests
-                    .iter()
-                    .find_map(|((old_hash, bytes, nibble), old)| {
-                        let old = old.as_ref()?;
-                        if !matches!(
-                            <sp_trie::NodeCodec<BlakeTwo256> as trie_db::NodeCodec>::decode_plan(
-                                old
-                            ),
-                            Ok(trie_db::node::NodePlan::NibbledBranch { .. })
-                        ) {
-                            return None;
-                        }
-                        let (new_hash, new) =
-                            new_requests.iter().find_map(|((hash, path, partial), value)| {
-                                if path != bytes || partial != nibble {
-                                    return None;
-                                }
-                                Some((hash, value.as_ref()?))
-                            })?;
-                        if old == new {
-                            return None;
-                        }
-                        let old_key =
-                            sp_trie::prefixed_key::<BlakeTwo256>(old_hash, (bytes, *nibble));
-                        assert_eq!(
-                            branches.get(old_key.as_slice()).unwrap().unwrap().value().1,
-                            old
-                        );
-                        let new_key =
-                            sp_trie::prefixed_key::<BlakeTwo256>(new_hash, (bytes, *nibble));
-                        assert_eq!(
-                            crate::store::tests::journal_node(&store, &new_key).as_ref(),
-                            Some(new)
-                        );
-                        Some((new_key, old.clone(), new.clone()))
+            assert!(
+                old_requests.iter().any(|((_, bytes, nibble), old)| {
+                    let Some(old) = old.as_ref() else { return false };
+                    matches!(
+                        <sp_trie::NodeCodec<BlakeTwo256> as trie_db::NodeCodec>::decode_plan(old),
+                        Ok(trie_db::node::NodePlan::NibbledBranch { .. })
+                    ) && new_requests.iter().any(|((_, path, partial), new)| {
+                        path == bytes
+                            && partial == nibble
+                            && new.as_ref().is_some_and(|new| new != old)
                     })
-                    .expect("the replacement changes a branch the SDK actually reads")
-            };
-            assert_ne!(old, new);
+                }),
+                "the replacement changes a branch the SDK actually reads"
+            );
             // The existing drain helper freezes the active generation before executing drain.
             crate::store::tests::drain(&store);
             assert!(generation.blocks().is_empty());
-            // reason: the drain moves the replacement into its segment's node file; the branch
-            // row keeps the applied state until the range's close.
-            {
-                let read = store.core().state.begin_read().unwrap();
-                let branches = read.open_table(crate::nodes::branches::BRANCHES).unwrap();
-                assert!(branches.get(position.as_slice()).unwrap().is_none());
-                assert_eq!(
-                    crate::nodes::file::node(
-                        &store.core().published.load().published.nodes,
-                        &position
-                    )
-                    .unwrap(),
-                    Some(new.clone())
-                );
-            }
             assert!(store.core().published.load().published.drained() >= header.number);
             check(&held, &sdk);
             check(&current, &next);
@@ -3338,24 +3153,18 @@ pub(crate) mod tests {
                     if values.contains(&hash) {
                         continue;
                     }
+                    // reason: a state's tries answer from memory, never from a rebuild.
                     assert!(
                         cached.contains(&hash, EMPTY_PREFIX)
-                            || requests.keys().any(|(candidate, prefix, nibble)| {
-                                if *candidate != hash {
-                                    return false;
-                                }
-                                let key = sp_trie::prefixed_key::<BlakeTwo256>(
-                                    candidate,
-                                    (prefix, *nibble),
-                                );
-                                state
-                                    .flat()
-                                    .core()
-                                    .held
-                                    .node(key.as_slice())
-                                    .unwrap()
-                                    .is_some_and(|held| held == *node)
-                            }),
+                            || state.flat().head().is_some()
+                                && requests.keys().any(|(candidate, prefix, nibble)| {
+                                    *candidate == hash
+                                        && state
+                                            .flat()
+                                            .node(None, candidate, &(prefix, *nibble))
+                                            .unwrap()
+                                            .is_some_and(|held| held == *node)
+                                }),
                         "state {index}: {hash:?} is not held"
                     );
                 }
@@ -3727,38 +3536,36 @@ pub(crate) mod tests {
             .map_err(StoreError::from)
     }
 
-    /// The rows of a store that its root updates read beside its merkle values: every positioned
-    /// branch, and every child trie row.
-    /// The branch rows, and each child row's value, block and ranges.
-    type RootRows =
-        (Vec<(Vec<u8>, (i32, Vec<u8>))>, Vec<(Vec<u8>, crate::state::flat::tests::Fact)>);
+    /// The rows of a store that its root updates read beside the tries of its state: the leaves
+    /// of `branched`'s prefix entry, and every child trie row.
+    /// Each main and child row's value, block and ranges.
+    type RootRows = (
+        Vec<(Vec<u8>, crate::state::flat::tests::Fact)>,
+        Vec<(Vec<u8>, crate::state::flat::tests::Fact)>,
+    );
 
     /// Removes `store`'s root rows and its cached nodes, and returns the removed rows.
     fn remove_root_rows(store: &crate::Store) -> RootRows {
+        let entry = [0x71; 32];
         let read = store.core().state.begin_read().unwrap();
+        let (main, _) = crate::state::flat::tests::facts(&read, crate::state::flat::MAIN);
         let (children, _) = crate::state::flat::tests::facts(&read, crate::state::flat::CHILDREN);
         drop(read);
-        let rows = crate::store::tests::stated(store, |write| {
-            let mut branches = write.open_table(crate::nodes::branches::BRANCHES).unwrap();
-            let rows: RootRows = (
-                branches
-                    .iter()
-                    .unwrap()
-                    .map(|row| {
-                        let (key, value) = row.unwrap();
-                        let (count, node) = value.value();
-                        (key.value().to_vec(), (count, node.to_vec()))
-                    })
-                    .collect(),
-                children.into_iter().collect(),
-            );
-            branches.retain(|_, _| false).unwrap();
+        let rows: RootRows = (
+            main.into_iter().filter(|(key, _)| key.starts_with(&entry)).collect(),
+            children.into_iter().collect(),
+        );
+        crate::store::tests::stated(store, |write| {
+            let mut main =
+                crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
+            main.head.retain(|key, _| !key.starts_with(&entry)).unwrap();
+            main.values.retain(|key, _| !key.starts_with(&entry)).unwrap();
+            main.graves.retain(|key, _| !key.starts_with(&entry)).unwrap();
             let mut children =
                 crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN).unwrap();
             children.head.retain(|_, _| false).unwrap();
             children.values.retain(|_, _| false).unwrap();
             children.graves.retain(|_, _| false).unwrap();
-            rows
         });
         crate::nodes::tests::clear(store.nodes());
         assert!(!rows.0.is_empty() && !rows.1.is_empty());
@@ -3766,11 +3573,18 @@ pub(crate) mod tests {
     }
 
     /// Writes the removed `rows` back into `store`.
-    fn repair_root_rows(store: &crate::Store, (branches, children): &RootRows) {
+    fn repair_root_rows(store: &crate::Store, (main, children): &RootRows) {
         crate::store::tests::stated(store, |write| {
-            let mut table = write.open_table(crate::nodes::branches::BRANCHES).unwrap();
-            for (key, (count, node)) in branches {
-                let _ = table.insert(key.as_slice(), (*count, node.as_slice())).unwrap();
+            let mut trie =
+                crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
+            for (key, fact) in main {
+                let ranges = crate::state::flat::Ranges::of(fact.runs.iter().cloned());
+                crate::state::flat::tests::set(
+                    &mut trie,
+                    &key.as_slice(),
+                    fact.value.as_ref().map(StorageBytes::as_slice),
+                    crate::state::flat::History::new(fact.block, &ranges),
+                );
             }
             let mut trie =
                 crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN).unwrap();
@@ -3788,8 +3602,7 @@ pub(crate) mod tests {
     }
 
     /// `method` of `code` over `state` is refused as the executor's `AbortedDueToTrap`, which
-    /// names the SDK root method `name` and the trie's missing node, instead of ending the
-    /// process.
+    /// names the SDK root method `name` and the missing row, instead of ending the process.
     fn assert_refused(state: &BlockTrie<FlatStorage>, code: &[u8], method: &str, name: &str) {
         let refused = execute(state, code, method);
         let Err(StoreError::CallRuntime(source)) = &refused else {
@@ -3801,7 +3614,7 @@ pub(crate) mod tests {
                     format!("host code panicked while being called by the runtime: {name}:");
                 assert!(error.message.starts_with(&prefix), "{method}: {error}");
                 assert!(
-                    error.message.contains("merkle values do not verify: trie traversal failed"),
+                    error.message.contains(&StoreError::MissingRecord.to_string()),
                     "{method}: {error}"
                 );
             }
@@ -3837,7 +3650,7 @@ pub(crate) mod tests {
     }
 
     /// A block that writes a key's current value expects its parent's root, and still refuses
-    /// when the branch its update reads is missing.
+    /// when the row its update reads is missing.
     #[test]
     fn failed_root_refuses_a_block_whose_expected_root_is_unchanged() {
         let (chain, _directory, store, key) = branched();
@@ -4039,32 +3852,6 @@ pub(crate) mod tests {
         assert_eq!(status.code(), Some(97), "{diagnostics}");
         assert!(stderr.contains(RETURNED), "{diagnostics}");
         assert!(stderr.contains("This is a bug. Please report it at:"), "{diagnostics}");
-    }
-
-    #[test]
-    fn positioned_entry_node_reads_return_the_branch_row() {
-        let (_directory, mut states, children) = trie_states(0);
-        let (state, sdk) = states.remove(0);
-        let requests = requested(&sdk, &children);
-        let published = state.flat().core().published.load_full();
-        let table = published.published.view.branches().unwrap();
-        let mut selected = None;
-        for ((hash, prefix, nibble), expected) in &requests {
-            if !prefix.starts_with(&[0xA0; 32]) || (prefix.len() == 32 && nibble.is_none()) {
-                continue;
-            }
-            let key = sp_trie::prefixed_key::<BlakeTwo256>(hash, (prefix, *nibble));
-            if let Some(row) = table.get(key.as_slice()).unwrap() {
-                assert_eq!(Some(row.value().1), expected.as_deref());
-                selected = Some((*hash, prefix.clone(), *nibble, row.value().1.to_vec()));
-                break;
-            }
-        }
-        let (hash, prefix, nibble, expected) = selected.unwrap();
-        drop(published);
-        crate::nodes::tests::clear(&state.flat().cache);
-        let node = state.flat().node(None, &hash, &(&prefix, nibble)).unwrap().unwrap();
-        assert_eq!(node, expected);
     }
 
     #[test]

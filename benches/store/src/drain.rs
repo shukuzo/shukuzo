@@ -1,9 +1,8 @@
 //! Drains one finalized batch of the slice over a deeper state: the 32 blocks of a segment,
 //! imported and finalized in one operation as a following node imports a batch and GRANDPA
 //! finalizes it, written by the closing owner as kept segments over the merkle values before them,
-//! with their node file, and recorded with the drained state. Each call drains another store built
-//! alike, whose batch awaits its drain; the batch lies inside a file range, so no range closes
-//! with it.
+//! and recorded with the drained state. Each call drains another store built alike, whose batch
+//! awaits its drain; the batch lies inside a file range, so no range closes with it.
 
 use crate::slice;
 

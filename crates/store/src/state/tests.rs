@@ -3,7 +3,6 @@ use parity_scale_codec::Encode as _;
 
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::FileExt as _;
 use std::sync::mpsc;
 
 use redb::{AccessGuard, ReadableTable as _, ReadableTableMetadata as _};
@@ -18,6 +17,7 @@ use sp_state_machine::{Backend, Ext, IterArgs, OverlayedChanges};
 use sp_trie::{LayoutV1, MemoryDB, TrieDBBuilder};
 use trie_db::TrieDBNodeIterator;
 
+use crate::nodes::head::Head;
 use crate::state::backend::tests::{child_keys, choice, compare, top, value};
 use crate::state::held::Trie;
 use crate::store::tests::open;
@@ -59,105 +59,14 @@ impl NonCanonicalOverlay {
     }
 }
 
-/// A held block's journal for one full read: its memory, or its scratch file's bytes read once.
-#[clippy::has_significant_drop]
-pub(crate) enum Loaded {
-    BlockJournal(Arc<BlockJournal>),
-    Read { journal: crate::changes::Journal, _loaded: crate::probe::tests::Held },
-}
-
-impl core::ops::Deref for Loaded {
-    type Target = crate::changes::Journal;
-
-    fn deref(&self) -> &crate::changes::Journal {
-        match self {
-            Self::BlockJournal(kept) => match &**kept {
-                BlockJournal::Memory(journal) => journal,
-                // reason: `BlockOverlay::journal` reads a spilled journal into `Read`.
-                BlockJournal::File(_) => unreachable!("a loaded spilled journal is read"),
-            },
-            Self::Read { journal, _loaded: _ } => journal,
-        }
-    }
-}
-
-impl JournalFile {
-    /// The whole journal, read once.
-    fn journal(&self) -> Result<crate::changes::Journal, StoreError> {
-        let mut bytes = vec![0; usize::try_from(self.length).unwrap()];
-        self.file.read_exact_at(&mut bytes, 0).map_err(StoreError::Read)?;
-        crate::changes::Journal::walked(bytes.into_boxed_slice(), self.nodes, self.references)
-    }
-}
-
-/// Builds a source for the tests of `nodes::file`, in memory or spilled.
-pub(crate) fn source(
-    held: &NonCanonicalOverlay,
-    journal: crate::changes::Journal,
-    spilled: bool,
-) -> Result<Arc<BlockJournal>, StoreError> {
-    Ok(Arc::new(if spilled {
-        BlockJournal::File(held.written(&journal)?)
-    } else {
-        BlockJournal::Memory(journal)
-    }))
-}
-
-impl NonCanonicalOverlay {
-    /// An index that never spills, for tests that build held blocks without a store.
-    pub(crate) fn unbounded() -> Self {
-        Self::new(
-            std::path::PathBuf::new(),
-            Arc::new(SharedCache::new(u64::MAX, crate::SeedableRandomState::fixed())),
-        )
-    }
-
-    pub(crate) fn nodes(&self) -> usize {
-        self.nodes.read().table.len()
-    }
-
-    /// Keeps at most `capacity` bytes of journals in memory from the next import on.
-    pub(crate) fn limit(&self, capacity: u64) {
-        // reason: the limit is read by the next spill; no other memory depends on it.
-        self.capacity.store(capacity, core::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 impl BlockOverlay {
-    /// The block's journal for one full read, its scratch file read once.
-    pub(crate) fn journal(&self) -> Result<Loaded, StoreError> {
-        let kept = self.0.journal.load_full();
-        Ok(match &*kept {
-            BlockJournal::Memory(_) => Loaded::BlockJournal(kept),
-            BlockJournal::File(spilled) => {
-                let journal = spilled.journal()?;
-                let held = crate::tests::journals::loaded(journal.bytes());
-                Loaded::Read { journal, _loaded: held }
-            }
-        })
-    }
-
-    /// Whether the block's journal lies in scratch.
-    pub(crate) fn spilled(&self) -> bool {
-        matches!(&**self.0.journal.load(), BlockJournal::File(_))
-    }
-
-    /// The block's journal storage as it is now, which a test watches drop.
+    /// Where the block keeps its payload and tries, which a test watches drop.
     #[expect(
         clippy::disallowed_types,
-        reason = "the test watches the journal's storage drop without keeping it alive"
+        reason = "the test watches the block's handle drop without keeping it alive"
     )]
-    pub(crate) fn kept(&self) -> std::sync::Weak<BlockJournal> {
-        Arc::downgrade(&self.0.journal.load_full())
-    }
-
-    /// Where the block keeps its journal, which a test watches drop.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the test watches the journal's slot drop without keeping it alive"
-    )]
-    pub(crate) fn stored(&self) -> std::sync::Weak<arc_swap::ArcSwap<BlockJournal>> {
-        Arc::downgrade(&self.0.journal)
+    pub(crate) fn stored(&self) -> std::sync::Weak<impl Sized + use<>> {
+        Arc::downgrade(&self.0)
     }
 
     /// Whether both are one block's one handle.
@@ -756,7 +665,7 @@ fn held_walk_takes_each_written_key_once_newest_first() {
         seed ^= seed << 5;
         seed
     };
-    let mut branch = Branch::drained(Arc::new(block::Key { number: 0, hash: [0; 32] }));
+    let mut branch = Branch::drained(Arc::new(block::Key { number: 0, hash: [0; 32] }), None);
     let mut applied = BTreeMap::new();
     for number in 1..=40_u32 {
         let mut main = BTreeMap::new();
@@ -774,7 +683,7 @@ fn held_walk_takes_each_written_key_once_newest_first() {
             Vec::new(),
         )
         .unwrap();
-        branch = branch.child(&H256::zero(), &Arc::new(changes));
+        branch = branch.child(&H256::zero(), &Arc::new(changes), Some(Head::default()));
     }
     let keys = applied.keys().cloned().collect::<Vec<_>>();
     let bounds = [Bound::Unbounded]
@@ -824,7 +733,8 @@ fn held_writes_share_payload_values_and_map_keys() {
     let key = [0x42; 36];
     for keep in [false, true] {
         for value_bytes in [64, 4096] {
-            let mut branch = Branch::drained(Arc::new(block::Key { number: 0, hash: [0; 32] }));
+            let mut branch =
+                Branch::drained(Arc::new(block::Key { number: 0, hash: [0; 32] }), None);
             let mut payloads = Vec::new();
             for number in 1..=128 {
                 let changes = Arc::new(
@@ -840,9 +750,9 @@ fn held_writes_share_payload_values_and_map_keys() {
                 payloads.push(Arc::downgrade(&changes));
                 if !keep {
                     let base = block::Key { number: number - 1, hash: [0; 32] };
-                    branch = Branch::drained(Arc::new(base));
+                    branch = Branch::drained(Arc::new(base), None);
                 }
-                let next = branch.child(&H256::zero(), &changes);
+                let next = branch.child(&H256::zero(), &changes, Some(Head::default()));
                 let place = next.get(Trie::Main, &key).unwrap();
                 assert_eq!(place.number(), number);
                 assert!(Arc::ptr_eq(next.changes(place), &changes));
@@ -882,41 +792,18 @@ fn cache_miss_rebuilds_path() {
             (key, vec![index as u8; 4])
         })
         .collect();
-    let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
-    sdk.insert(
-        vec![(None, rows.iter().map(|(key, value)| (key.clone(), Some(value.clone()))).collect())],
-        StateVersion::V1,
-    );
-    let header = Header {
-        number: 1,
-        parent_hash: H256::zero(),
-        state_root: *sdk.root(),
-        extrinsics_root: H256::zero(),
-        digest: Default::default(),
-    };
-    let hard_forks = [spec::fork(0, (header.hash(), header.number))];
-    let store = open(directory.path(), &hard_forks);
-    let finalized = store
-        .chain()
-        .authority_set()
-        .advance(core::slice::from_ref(&header), None)
-        .unwrap()
-        .unwrap();
-    let _ = {
-        let _import = store.import_lock().write();
-        store.bootstrap(
-            rows.iter().map(|(key, value)| {
-                Ok(crate::Row {
-                    child: None,
-                    key: key.clone(),
-                    value: StorageBytes::inline(value.clone()),
-                })
-            }),
-            &finalized,
-            None,
-        )
-    }
-    .unwrap();
+    let chain = crate::store::tests::Signed::bootstrapped(vec![(
+        None,
+        rows.iter().map(|(key, value)| (key.clone(), Some(value.clone()))).collect(),
+    )]);
+    let store = chain.open(directory.path(), None);
+    // reason: the head's nodes come from its tries; a state below the drain point rebuilds the
+    // nodes it misses.
+    let genesis = chain.headers[0].clone();
+    let (next, changes) = chain.child(&store, &genesis, (&b"next"[..], vec![1]), &[]);
+    crate::store::tests::import(&store, &next, changes, Vec::new(), NewBlockState::Best).unwrap();
+    crate::store::tests::finalize(&store, &[&next], chain.justify(&next), Vec::new()).unwrap();
+    crate::store::tests::drain(&store);
     // reason: the entry's standalone trie holds every node below the entry with its position.
     let mut reference = MemoryDB::<BlakeTwo256>::default();
     let relative: Vec<_> = rows
@@ -942,7 +829,12 @@ fn cache_miss_rebuilds_path() {
                 }
             })
             .unwrap();
-        let state = store.state().unwrap();
+        let state = sc_client_api::backend::Backend::state_at(
+            &*store,
+            genesis.hash(),
+            sc_client_api::backend::TrieCacheContext::Untrusted,
+        )
+        .unwrap();
         crate::nodes::tests::clear(&state.flat().cache);
         let (bytes, nibble) = path.as_prefix();
         let prefix = [&entry[..], bytes].concat();

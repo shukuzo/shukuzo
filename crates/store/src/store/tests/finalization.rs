@@ -51,25 +51,26 @@ fn open(
     .unwrap()
 }
 
-/// Every journal the store holds in memory, its held blocks' and its undrained generations',
-/// each with its block number, in a canonical order: the journals a store derives at open equal
-/// those its imports built.
-pub(crate) fn journals(store: &Store) -> Vec<u8> {
+/// The roots of the tries of every block the store holds in memory, its held blocks' and its
+/// undrained generations', each with its block number, in a canonical order: the tries a store
+/// derives at open equal those its imports built.
+pub(crate) fn heads(store: &Store) -> Vec<u8> {
     let generations = store.overlay.read().generations.clone();
-    let mut journals = generations
+    let mut heads = generations
         .iter()
         .flat_map(|crate::store::LiveGeneration { ordinal: _, blocks: _, generation }| {
             generation.handles()
         })
         .chain(store.tree.read().handles())
         .map(|handle| {
-            let journal = handle.journal().unwrap();
-            (handle.number(), journal.node_count(), journal.reference_count(), journal.bytes())
-                .encode()
+            let head = handle.head().expect("a block over a held parent has tries");
+            let children: Vec<_> =
+                head.children.iter().map(|(key, trie)| (key, trie.root())).collect();
+            (handle.number(), head.main.root(), children).encode()
         })
         .collect::<Vec<_>>();
-    journals.sort_unstable();
-    journals.encode()
+    heads.sort_unstable();
+    heads.encode()
 }
 
 /// The rows two stores holding the same history share.
@@ -106,7 +107,7 @@ pub(crate) fn snapshot(store: &Store) -> Vec<Vec<u8>> {
         rows!(BLOCKS),
         rows!(crate::changes::CHANGES),
         rows!(crate::changes::ORDER),
-        journals(store),
+        heads(store),
         rows!(crate::store::MERKLE),
         rows!(crate::store::DRAINED),
         rows!(FILES),
@@ -590,13 +591,6 @@ fn commits_in_one_transaction() {
         assert!(changes.main().is_empty());
         assert_eq!(changes.children_len(), 0);
         assert_eq!(changes.merkle_len(), 0);
-        assert!(
-            crate::store::tests::journal(
-                &store,
-                &crate::block::Key { number: header3.number, hash: header3.hash().0 }
-            )
-            .is_none_or(|journal| journal.node_count() == 0)
-        );
         let blocks = read.open_table(BLOCKS).unwrap();
         for header in [&header2, &header3] {
             assert!(

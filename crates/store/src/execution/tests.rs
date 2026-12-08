@@ -192,7 +192,7 @@ fn spills_only_state_transitions(check_reads: bool) {
             .unwrap();
         store.commit_operation(operation).unwrap();
         crate::probe::tests::clear(crate::probe::Site::ExecutionOldValueRead);
-        let applied = run.apply(&header.hash(), prepared, StateVersion::V1);
+        let applied = run.apply(&header.hash(), prepared);
         applied.unwrap();
         if check_reads {
             assert_eq!(crate::probe::tests::counted(crate::probe::Site::ExecutionOldValueRead), 0);

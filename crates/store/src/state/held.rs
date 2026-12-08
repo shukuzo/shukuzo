@@ -18,6 +18,7 @@ use rpds::RedBlackTreeMapSync;
 use sp_core::H256;
 
 use crate::changes::{Changes, StorageRows};
+use crate::nodes::head::Head;
 use crate::state::widen;
 use crate::store::SEGMENT_BLOCKS;
 use crate::{block, generation};
@@ -653,21 +654,29 @@ impl Path {
 pub(crate) struct Branch {
     path: Path,
     map: Map,
+    /// The tries of the state after the branch's block, where the store keeps them: from the
+    /// drained block up.
+    head: Option<Head>,
 }
 
 impl Branch {
     /// The held part of the state after `at`, which has drained.
-    pub(crate) fn drained(at: Arc<block::Key>) -> Self {
-        Self { path: Path { base: at, runs: Arc::from([]) }, map: Map::default() }
+    pub(crate) fn drained(at: Arc<block::Key>, head: Option<Head>) -> Self {
+        Self { path: Path { base: at, runs: Arc::from([]) }, map: Map::default(), head }
+    }
+
+    /// The tries of the state after this part's block, where the store keeps them.
+    pub(crate) const fn head(&self) -> Option<&Head> {
+        self.head.as_ref()
     }
 
     /// The held part of the state after `hash`, a child of this part's block that wrote `changes`.
-    pub(crate) fn child(&self, hash: &H256, changes: &Arc<Changes>) -> Self {
+    pub(crate) fn child(&self, hash: &H256, changes: &Arc<Changes>, head: Option<Head>) -> Self {
         let number = NonZeroU32::new(changes.number()).expect("block 0 is no block's child");
         let (map, links) = self.map.with(number, changes);
         let at = Arc::new(block::Key { number: number.get(), hash: hash.0 });
         let payload = Payload { at, changes: Arc::clone(changes), links };
-        Self { path: self.path.with(Arc::new(payload)), map }
+        Self { path: self.path.with(Arc::new(payload)), map, head }
     }
 
     /// The block whose state lies beneath this part.
@@ -734,10 +743,10 @@ pub(crate) struct HeldBlocks {
 }
 
 impl HeldBlocks {
-    /// No block over `base`.
-    pub(crate) fn new(base: &block::Key) -> Self {
+    /// No block over `base`, whose state's tries are `head` where the store keeps them.
+    pub(crate) fn new(base: &block::Key, head: Option<Head>) -> Self {
         let (tree, displaced) = (ByBlock::new_sync(), ByBlock::new_sync());
-        let base = Arc::new(Branch::drained(Arc::new(*base)));
+        let base = Arc::new(Branch::drained(Arc::new(*base), head));
         Self { base, tree, displaced }
     }
 
@@ -788,10 +797,11 @@ impl HeldBlocks {
         parent: &H256,
         hash: &H256,
         changes: &Arc<Changes>,
+        head: Head,
     ) -> Option<Self> {
         let number = changes.number().checked_sub(1).expect("block 0 is no block's child");
         let branch = self.extendable(&block::Key { number, hash: parent.0 })?;
-        let child = Arc::new(branch.child(hash, changes));
+        let child = Arc::new(branch.child(hash, changes, Some(head)));
         let at = Arc::clone(child.path.last());
         Some(Self {
             base: Arc::clone(&self.base),
@@ -823,12 +833,13 @@ impl HeldBlocks {
                     Entry::Vacant(first) => first.insert(Sweep::new(base.number)),
                 };
                 let path = held.path.over(base, sweep);
-                Arc::new(Branch { path, map: held.map.swept(sweep) })
+                Arc::new(Branch { path, map: held.map.swept(sweep), head: held.head.clone() })
             };
             let blocks = if base == drained { &mut tree } else { &mut displaced };
             blocks.insert_mut(Arc::clone(at), moved);
         }
-        let base = Arc::new(Branch::drained(Arc::clone(drained)));
+        let tries = self.extendable(drained).and_then(|extended| extended.head.clone());
+        let base = Arc::new(Branch::drained(Arc::clone(drained), tries));
         Self { base, tree, displaced }
     }
 

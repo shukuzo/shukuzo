@@ -140,22 +140,17 @@ pub(crate) fn execute<C: CallApiAt<Block> + Sync + 'static>(
     block: Block,
     scope: prepare::Scope<'_>,
 ) -> Result<
-    (
-        sp_state_machine::StorageChanges<sp_runtime::traits::BlakeTwo256>,
-        sp_storage::StateVersion,
-        prepare::Prepared,
-    ),
+    (sp_state_machine::StorageChanges<sp_runtime::traits::BlakeTwo256>, prepare::Prepared),
     PrepareError,
 > {
     let parent = block.header.parent_hash;
     let mut api = <RuntimeApi as ConstructRuntimeApi<Block, C>>::construct_runtime_api(call);
     api.set_call_context(CallContext::Onchain);
-    let version = call.runtime_version_at(parent).map_err(Box::new)?.state_version();
     api.execute_block(parent, block).map_err(Box::new)?;
     let state = call.state_at(parent).map_err(Box::new)?;
     let changes = api.into_storage_changes(&state, parent).map_err(PrepareError::ReadChanges)?;
     let result = scope.finish().map_err(PrepareError::Finish)?;
-    Ok((changes, version, result))
+    Ok((changes, result))
 }
 /// Refuses a reception that completed another block than `hash`.
 fn check_received(
@@ -258,7 +253,7 @@ impl BlockImport<Block> for Import {
             BlockStatus::InChainWithState | BlockStatus::Queued => {}
         }
         let Some(body) = &block.body else { return self.inner.import_block(block).await };
-        let (changes, _version, result) = execute(
+        let (changes, result) = execute(
             &*self.context,
             Block { header: block.header.clone(), extrinsics: body.clone() },
             self.context.backend.scope(),

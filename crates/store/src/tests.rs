@@ -4,7 +4,6 @@ use std::alloc::System;
 use shukuzo_test_utils::allocations::{Counting, Hooked, Hooks};
 
 mod held_oracle;
-pub(crate) mod journals;
 pub(crate) mod merkle;
 pub(crate) mod prepared;
 

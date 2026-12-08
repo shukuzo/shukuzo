@@ -42,7 +42,7 @@ fn drained(store: &crate::Store) -> f64 {
 }
 
 /// What `crate::sync` observes under a directory while installed: each synchronization by the file it
-/// synchronizes, each history and node file's bytes as it is synchronized, and each directory.
+/// synchronizes, each history file's bytes as it is synchronized, and each directory.
 struct Observed {
     _observing: crate::sync::testing::Observing,
     counts: Arc<parking_lot::Mutex<Counts>>,
@@ -63,32 +63,25 @@ impl Observed {
                 "database"
             } else if path.file_name() == Some(crate::store::view::FILE.as_ref()) {
                 "state"
-            } else if path.parent().and_then(Path::file_name)
-                == Some(crate::nodes::file::DIRECTORY.as_ref())
-            {
-                "nodes"
             } else {
                 "history"
             };
             let mut seen = seen.lock();
             *seen.entry(("syncs", file.to_owned())).or_default() += 1;
-            if matches!(file, "history" | "nodes") {
+            if file == "history" {
                 *seen.entry(("bytes", file.to_owned())).or_default() += metadata.len();
             }
         });
         Self { _observing: crate::sync::testing::observe(root, observer), counts, directories }
     }
 
-    /// The observed counts, each file's synchronizations and the history and node bytes
-    /// present.
+    /// The observed counts, each file's synchronizations and the history bytes present.
     fn counts(&self) -> Counts {
         let mut counts = self.counts.lock().clone();
-        for file in ["database", "state", "history", "nodes", "directory"] {
+        for file in ["database", "state", "history", "directory"] {
             let _ = counts.entry(("syncs", file.to_owned())).or_default();
         }
-        for file in ["history", "nodes"] {
-            let _ = counts.entry(("bytes", file.to_owned())).or_default();
-        }
+        let _ = counts.entry(("bytes", "history".to_owned())).or_default();
         counts
     }
 }
@@ -113,14 +106,13 @@ fn open(
     )
 }
 
-/// The store counts each synchronization where it calls the owner and each history and node
-/// file's bytes as it synchronizes it: through creation and bootstrap, two imported and
-/// finalized blocks, a read, their drain into kept segments and their range's closing, the
-/// counts equal what `crate::sync` observed at each synchronization, by the file it
-/// synchronized. Import and finality write no history file, a read writes nothing, and the drain
-/// writes a Changes and a Merkle segment of the bytes its catalogue records and one node file,
-/// syncs the store's and the node directory once each and flushes the chain database, leaving the
-/// state database to the range's close. The drained watermark the registry reports is the
+/// The store counts each synchronization where it calls the owner and each history file's bytes
+/// as it synchronizes it: through creation and bootstrap, two imported and finalized blocks, a
+/// read, their drain into kept segments and their range's closing, the counts equal what
+/// `crate::sync` observed at each synchronization, by the file it synchronized. Import and
+/// finality write no history file, a read writes nothing, and the drain writes a Changes and a
+/// Merkle segment of the bytes its catalogue records, syncs the store's directory once and
+/// flushes the chain database, leaving the state database to the range's close. The drained watermark the registry reports is the
 /// store's at each step.
 #[test]
 fn are_counted_where_their_files_are_written() {
@@ -134,10 +126,7 @@ fn are_counted_where_their_files_are_written() {
     chain.bootstrap(&store);
     let bootstrapped = counted(&registry);
     assert_eq!(synchronized(bootstrapped.clone()), observed.counts());
-    assert!(
-        bootstrapped.iter().all(|((_, file), count)| (*count > 0) == (file != "nodes")),
-        "{bootstrapped:?}"
-    );
+    assert!(bootstrapped.values().all(|count| *count > 0), "{bootstrapped:?}");
     let bootstrap = chain.headers[0].number;
     assert_eq!(store.core.published.load().published.drained(), bootstrap);
     assert_eq!(drained(&store), f64::from(bootstrap));
@@ -193,9 +182,7 @@ fn are_counted_where_their_files_are_written() {
     assert_eq!(written.len(), 2, "the drain records one Changes and one Merkle segment");
     assert_eq!(delta(("bytes", "history")), written.values().sum::<u64>());
     assert_eq!(delta(("syncs", "history")), 2);
-    assert_eq!(delta(("syncs", "nodes")), 1);
-    assert!(delta(("bytes", "nodes")) > 0);
-    assert_eq!(delta(("syncs", "directory")), 2);
+    assert_eq!(delta(("syncs", "directory")), 1);
     assert!(delta(("syncs", "database")) > 0 && delta(("bytes", "database")) > 0);
     assert_eq!((delta(("syncs", "state")), delta(("bytes", "state"))), (0, 0));
     assert_eq!(store.core.published.load().published.drained(), parent.number);

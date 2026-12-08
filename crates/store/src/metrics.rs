@@ -305,8 +305,6 @@ pub(crate) struct Writes {
     pub database_syncs: Counter<U64>,
     pub history_bytes: Counter<U64>,
     pub history_syncs: Counter<U64>,
-    pub node_bytes: Counter<U64>,
-    pub node_syncs: Counter<U64>,
     pub directory_syncs: Counter<U64>,
 }
 
@@ -356,8 +354,6 @@ impl Writes {
             database_syncs: syncs.with_label_values(&["database"]),
             history_bytes: bytes.with_label_values(&["history"]),
             history_syncs: syncs.with_label_values(&["history"]),
-            node_bytes: bytes.with_label_values(&["nodes"]),
-            node_syncs: syncs.with_label_values(&["nodes"]),
             directory_syncs: syncs.with_label_values(&["directory"]),
             reads,
             bytes,
@@ -405,9 +401,6 @@ pub fn cache_bytes(cache: &str) -> Result<Gauge<U64>, PrometheusError> {
 /// The statuses a generation has, each with its own gauge: active, frozen and borrowed.
 const GENERATION_STATUSES: usize = 3;
 
-/// The held-journal gauges: journals in memory, spilled journals, spilled bytes and import waits.
-const HELD_GAUGES: usize = 4;
-
 struct Occupancy {
     #[expect(
         clippy::disallowed_types,
@@ -418,9 +411,8 @@ struct Occupancy {
     generations: [Gauge<U64>; GENERATION_STATUSES],
     bytes: [Gauge<U64>; 2],
     entries: Vec<Gauge<U64>>,
-    /// The held journals in memory, the journals spilled since open and their bytes, and the held
-    /// imports that waited for the drain since open.
-    held: [Gauge<U64>; HELD_GAUGES],
+    /// The held imports that waited for the drain since open.
+    waits: Gauge<U64>,
 }
 
 pub(crate) fn occupancy(
@@ -451,30 +443,10 @@ pub(crate) fn occupancy(
                 )
             })
             .collect::<Result<_, _>>()?,
-        held: [
-            Gauge::new(
-                "shukuzo_held_journals",
-                "Held block journals in memory; beyond their bound the oldest spill to scratch",
-            )?,
-            Gauge::with_opts(
-                Opts::new(
-                    "shukuzo_journal_spills",
-                    "Held block journals spilled to scratch since open, as journals and as bytes [B]",
-                )
-                .const_label("unit", "journals"),
-            )?,
-            Gauge::with_opts(
-                Opts::new(
-                    "shukuzo_journal_spills",
-                    "Held block journals spilled to scratch since open, as journals and as bytes [B]",
-                )
-                .const_label("unit", "bytes"),
-            )?,
-            Gauge::new(
-                "shukuzo_import_waits",
-                "Held imports that waited for the drain since open",
-            )?,
-        ],
+        waits: Gauge::new(
+            "shukuzo_import_waits",
+            "Held imports that waited for the drain since open",
+        )?,
     }))
 }
 
@@ -494,7 +466,7 @@ impl Occupancy {
             .chain(&self.generations)
             .chain(&self.bytes)
             .chain(&self.entries)
-            .chain(&self.held)
+            .chain(core::iter::once(&self.waits))
     }
 }
 
@@ -522,15 +494,7 @@ impl Collector for Occupancy {
         for (gauge, count) in self.entries.iter().zip(store.runtimes().entries()) {
             gauge.set(u64::try_from(count).expect("an entry count fits in 64 bits"));
         }
-        let (journals, bytes) = store.core().held.spills();
-        let in_memory =
-            u64::try_from(store.core().held.in_memory()).expect("a journal count fits in 64 bits");
-        // reason: both sides are four-element arrays.
-        for (gauge, value) in
-            self.held.iter().zip([in_memory, journals, bytes, store.import_waits()])
-        {
-            gauge.set(value);
-        }
+        self.waits.set(store.import_waits());
         self.gauges().flat_map(Collector::collect).collect()
     }
 }
@@ -720,7 +684,6 @@ mod tests {
                 "shukuzo_generations",
                 "shukuzo_cache_bytes",
                 "shukuzo_cache_entries",
-                "shukuzo_journal_spills",
             ]
             .contains(&name)
             {
@@ -736,14 +699,6 @@ mod tests {
             }
         }
         series
-    }
-
-    impl crate::Store {
-        pub(crate) fn spilled_journals(self: &std::sync::Arc<Self>) -> u64 {
-            let registry = Registry::new();
-            super::occupancy(&registry, self).unwrap();
-            occupancy(&registry)["shukuzo_journal_spills{unit=journals}"]
-        }
     }
 
     /// Asserts that one gather of `registry` reads `expected` for each series it names, so each

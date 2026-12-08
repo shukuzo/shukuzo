@@ -7,7 +7,7 @@ use crate::nodes::SharedCache;
 use crate::nodes::delta::Delta;
 use crate::nodes::tests::snapshot;
 
-fn referenced_short_key(key: &[u8]) {
+fn short_key_update(key: &[u8]) {
     let mut sdk = sp_state_machine::BackendTransaction::<BlakeTwo256>::default();
     let old = vec![1; 64];
     let new = vec![2; 64];
@@ -35,7 +35,6 @@ fn referenced_short_key(key: &[u8]) {
     .canonicalized(sp_storage::StateVersion::V1, &read)
     .unwrap();
     let actual = updated.root;
-    let mut references = updated.references;
     let expected = sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
         &mut independent,
         root,
@@ -45,24 +44,16 @@ fn referenced_short_key(key: &[u8]) {
     )
     .unwrap();
     assert_eq!(actual, expected, "key {key:?}");
-    let mut expected = [(&old, -1), (&new, 1)]
-        .map(|(value, count)| {
-            (sp_trie::prefixed_key::<BlakeTwo256>(&BlakeTwo256::hash(value), (key, None)), count)
-        })
-        .to_vec();
-    expected.sort_unstable();
-    references.sort_unstable();
-    assert_eq!(references, expected, "key {key:?}");
 }
 
 #[test]
-fn referenced_empty_key_matches_sdk() {
-    referenced_short_key(b"");
+fn empty_key_update_matches_sdk() {
+    short_key_update(b"");
 }
 
 #[test]
-fn referenced_one_byte_key_matches_sdk() {
-    referenced_short_key(b"k");
+fn one_byte_key_update_matches_sdk() {
+    short_key_update(b"k");
 }
 
 #[test]

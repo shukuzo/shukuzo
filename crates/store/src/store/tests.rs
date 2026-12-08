@@ -15,7 +15,7 @@ impl GenerationQueue {
 
 thread_local! {
     static HELD: Arc<crate::state::NonCanonicalOverlay> =
-        Arc::new(crate::state::NonCanonicalOverlay::unbounded());
+        Arc::new(crate::state::NonCanonicalOverlay::default());
 }
 
 /// Each block's held handle in this thread's one held index, as a store's finality hands
@@ -28,9 +28,8 @@ fn held(blocks: &[Arc<crate::changes::Changes>]) -> Vec<crate::state::BlockOverl
             crate::state::BlockOverlay::new(
                 Arc::clone(&rows),
                 Arc::clone(changes),
-                crate::changes::Journal::default(),
+                Some(crate::nodes::head::Head::default()),
             )
-            .unwrap()
         })
         .collect()
 }
@@ -324,12 +323,6 @@ pub(crate) fn freeze(store: &Store) {
     store.overlay.write().active = None;
 }
 
-/// The journal of block `key` the store holds in memory: a held or displaced block's, or a
-/// finalized one's in a generation not yet drained.
-pub(crate) fn journal(store: &Store, key: &crate::block::Key) -> Option<crate::changes::Journal> {
-    handle(store, key).map(|handle| handle.journal().unwrap().clone())
-}
-
 /// The held handle of block `key`: a held or displaced block's, or a finalized one's in a
 /// generation not yet drained.
 pub(crate) fn handle(store: &Store, key: &crate::block::Key) -> Option<crate::state::BlockOverlay> {
@@ -342,11 +335,6 @@ pub(crate) fn handle(store: &Store, key: &crate::block::Key) -> Option<crate::st
         .iter()
         .flat_map(|LiveGeneration { ordinal: _, blocks: _, generation }| generation.handles())
         .find(|handle| handle.number() == number)
-}
-
-/// The node bytes an indexed journal holds at SDK prefixed `key`.
-pub(crate) fn journal_node(store: &Store, key: &[u8]) -> Option<Vec<u8>> {
-    store.core.held.node(key).unwrap()
 }
 
 /// Freezes the active generation, then drains the oldest frozen one alone.
@@ -1436,18 +1424,16 @@ fn head_point_read_performs_one_btree_get() {
 }
 
 /// Work an open's recovery removes, seeded in the store at `directory`: scratch in `pending`, an
-/// unreferenced file and a node writer's temporary, each with its bytes.
+/// unreferenced file and an earlier layout's node file, each with its bytes.
 fn disposable(directory: &Path) -> [(PathBuf, &'static [u8]); 3] {
     let pending = directory.join("pending");
     fs::create_dir_all(&pending).unwrap();
-    let nodes = directory.join(crate::nodes::file::DIRECTORY);
+    let nodes = directory.join("nodes");
+    fs::create_dir_all(&nodes).unwrap();
     let seeded = [
         (pending.join("sentinel"), b"pending bytes".as_slice()),
         (directory.join("a".repeat(64)), b"unreferenced bytes".as_slice()),
-        (
-            nodes.join(format!("{}aB3dE6", crate::nodes::file::TEMPORARY)),
-            b"temporary bytes".as_slice(),
-        ),
+        (nodes.join("32"), b"node file bytes".as_slice()),
     ];
     for (path, bytes) in &seeded {
         fs::write(path, bytes).unwrap();
@@ -2005,7 +1991,7 @@ pub(crate) fn state(store: &Store) -> Result<BlockTrie<FlatStorage>, StoreError>
     if facts.generations.is_empty()
         && let Some((number, hash)) = facts.finalized
     {
-        facts.held = HeldBlocks::new(&crate::block::Key { number, hash: hash.0 });
+        facts.held = HeldBlocks::new(&crate::block::Key { number, hash: hash.0 }, None);
     }
     let published = Arc::new(store.core.opened(facts)?);
     BlockTrie::new(
@@ -2079,26 +2065,6 @@ fn scratch_fan_in_splits_the_merges_share_among_the_pool_threads() {
         matches!(refused, StoreError::MergeDescriptorLimit { threads: 2, each: 4, share: 7 }),
         "{refused:?}"
     );
-}
-
-/// The reader budget and directory lock of a fixture that creates only store files.
-/// The descriptors of this process that name a file under `root`.
-#[cfg(target_os = "linux")]
-pub(crate) fn open_descriptors(root: &Path) -> usize {
-    let mut open = 0;
-    for entry in fs::read_dir("/proc/self/fd").unwrap() {
-        let target = match fs::read_link(entry.unwrap().path()) {
-            Ok(target) => target,
-            // reason: a descriptor another test's thread closes leaves the listing before its
-            // link is read.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => panic!("{error}"),
-        };
-        if target.starts_with(root) {
-            open += 1;
-        }
-    }
-    open
 }
 
 /// A store over the test chain with `forks`, keeping all history.
@@ -2231,74 +2197,57 @@ fn state_owns_snapshot_resources() {
     });
 }
 
+/// A state below the drain point rebuilds the nodes its reads miss into the shared cache, within
+/// the store's budget, and a later state of the same block reads them without promoting more.
 #[test]
 fn cache_misses_promote_bounded_hash_shared_nodes() {
-    let (rows, finalized, forks) = bootstrap_rows();
+    let child = ChildInfo::new_default(b"child");
+    let chain = Signed::bootstrapped(vec![
+        (None, vec![(vec![1; 32], Some(vec![7; 16]))]),
+        (Some(child), vec![(Vec::from(b"key"), Some(vec![8; 64]))]),
+    ]);
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
-        directory.path(),
-        chain(&forks),
-        Vec::new(),
-        Some(Pruning::default()),
-        Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            pools: Pools {
-                state: pool_of(2),
-                closing: pool_of(2),
-                effects: crate::sync::testing::observed,
-            },
-            budgets: Budgets { cache_bytes: 64 << 20_u32 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
-    {
-        let _import_guard = store.import_lock().write();
-        let _ = store.bootstrap(rows.iter().cloned().map(Ok), &finalized, None).unwrap();
-    }
+    let store = chain.open_within(directory.path(), 64 << 20_u32);
+    // reason: the head's nodes come from its tries, so its import and finality promote none.
+    let genesis = chain.headers[0].clone();
+    let (next, changes) = chain.child(&store, &genesis, (&b"next"[..], vec![1]), &[]);
+    import(&store, &next, changes, Vec::new(), NewBlockState::Best).unwrap();
+    finalize(&store, &[&next], chain.justify(&next), Vec::new()).unwrap();
+    drain(&store);
     assert_eq!(snapshot(&store.nodes).1, 0);
-    let state = store.state().unwrap();
-    let nodes = Nodes(&state);
-    for Row { key, value: StorageBytes { hashed: _, bytes: value }, .. } in
-        rows.iter().filter(|row| row.child.is_none())
-    {
-        assert_eq!(
-            sp_trie::read_trie_value::<LayoutV1<BlakeTwo256>, _>(
-                &nodes,
-                &finalized.header().state_root,
-                key,
-                None,
-                None,
-            )
-            .unwrap(),
-            Some(value.clone())
-        );
-    }
+    let top = chain.storage().top;
+    let read = |state: &BlockTrie<FlatStorage>| {
+        let nodes = Nodes(state);
+        for (key, value) in &top {
+            assert_eq!(
+                sp_trie::read_trie_value::<LayoutV1<BlakeTwo256>, _>(
+                    &nodes,
+                    &genesis.state_root,
+                    key,
+                    None,
+                    None,
+                )
+                .unwrap(),
+                Some(value.clone())
+            );
+        }
+    };
+    let state = store
+        .state_at(genesis.hash(), sc_client_api::backend::TrieCacheContext::Untrusted)
+        .unwrap();
+    read(&state);
     let (root, _) = state.storage_root(iter::empty(), StateVersion::V1);
-    assert_eq!(root, finalized.header().state_root);
+    assert_eq!(root, genesis.state_root);
     let promoted = snapshot(&store.nodes);
     assert!(promoted.1 > 0 && promoted.1 <= 64 << 20_u32);
-    assert!(store.nodes.get(&finalized.header().state_root).is_some());
+    assert!(store.nodes.get(&genesis.state_root).is_some());
     drop(state);
     assert!(promoted == snapshot(&store.nodes));
-    let second_state = store.state().unwrap();
-    let second_nodes = Nodes(&second_state);
-    for Row { key, value: StorageBytes { hashed: _, bytes: value }, .. } in
-        rows.iter().filter(|row| row.child.is_none())
-    {
-        assert_eq!(
-            sp_trie::read_trie_value::<LayoutV1<BlakeTwo256>, _>(
-                &second_nodes,
-                &finalized.header().state_root,
-                key,
-                None,
-                None,
-            )
+    read(
+        &store
+            .state_at(genesis.hash(), sc_client_api::backend::TrieCacheContext::Untrusted)
             .unwrap(),
-            Some(value.clone()),
-        );
-    }
+    );
     assert!(promoted == snapshot(&store.nodes));
 }
 
@@ -3120,9 +3069,6 @@ fn bootstrap_wrong_roots_roll_back() {
                 .0
                 .is_empty()
         );
-        assert!(
-            state_read.open_table(crate::nodes::branches::BRANCHES).unwrap().is_empty().unwrap()
-        );
         drop(state_read);
         let _ = bootstrap_vec(&store, rows, &finalized).unwrap();
         assert_eq!(store.head(), Some((finalized.header().number, finalized.hash())));
@@ -3214,12 +3160,6 @@ fn materialize_resolves_by_hash() {
                 assert_eq!(merkle.root(), root);
                 merkle
             };
-            crate::nodes::branches::tests::bootstrap(write, &merkle, &expected).unwrap();
-            // reason: one root was pushed for each of the children above.
-            for (child, root) in children.iter().zip(&child_roots) {
-                crate::nodes::branches::tests::child(write, child.keyspace(), *root, &expected)
-                    .unwrap();
-            }
             (root, merkle)
         });
         let write = store.core.db.begin_write().unwrap();
@@ -3282,43 +3222,27 @@ fn materialize_resolves_by_hash() {
 
 fn write_rows(store: &Store, rows: &[Row]) -> MerkleValues {
     let merkle = stated(store, |write| {
-        let mut child_rows = BTreeMap::<&ChildInfo, Vec<_>>::new();
-        let merkle = {
-            let mut state =
-                crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
-            let mut children =
-                crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN).unwrap();
-            for Row { child, key, value: StorageBytes { hashed, bytes: value } } in rows {
-                if let Some(child) = child {
-                    child_rows.entry(child).or_insert(Vec::new()).push(RawRow {
-                        key: key.clone(),
-                        value: StorageBytes { hashed: *hashed, bytes: value.clone() },
-                    });
-                    crate::state::flat::tests::set(
-                        &mut children,
-                        &(child.prefixed_storage_key().as_slice(), key.as_slice()),
-                        Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
-                        crate::state::flat::History::at(0),
-                    );
-                } else {
-                    crate::state::flat::tests::set(
-                        &mut state,
-                        &key.as_slice(),
-                        Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
-                        crate::state::flat::History::at(0),
-                    );
-                }
+        let mut state = crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
+        let mut children =
+            crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN).unwrap();
+        for Row { child, key, value: StorageBytes { hashed, bytes: value } } in rows {
+            if let Some(child) = child {
+                crate::state::flat::tests::set(
+                    &mut children,
+                    &(child.prefixed_storage_key().as_slice(), key.as_slice()),
+                    Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
+                    crate::state::flat::History::at(0),
+                );
+            } else {
+                crate::state::flat::tests::set(
+                    &mut state,
+                    &key.as_slice(),
+                    Some(StorageBytes { hashed: *hashed, bytes: value.as_slice() }),
+                    crate::state::flat::History::at(0),
+                );
             }
-            let (merkle, nodes) = crate::state::tests::merkle(&state).unwrap();
-            crate::nodes::branches::tests::bootstrap(write, &merkle, &nodes).unwrap();
-            merkle
-        };
-        for (child, mut group) in child_rows {
-            group.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-            let mut nodes = MemoryDB::<BlakeTwo256>::default();
-            let root = shukuzo_core::merkle::rebuild(&mut nodes, &group).unwrap();
-            crate::nodes::branches::tests::child(write, child.keyspace(), root, &nodes).unwrap();
         }
+        let (merkle, _) = crate::state::tests::merkle(&state).unwrap();
         merkle
     });
     let write = store.core.db.begin_write().unwrap();
@@ -3604,10 +3528,10 @@ fn storage_root_matches_delta_trie_root() {
                         transaction,
                         main: normalized,
                         children: Vec::new(),
-                        references: Vec::new(),
                         old: (old, Vec::new()),
                         taken: (Vec::new(), Vec::new()),
                         lost: Vec::new(),
+                        head: None,
                     };
                     let merkle = computed
                         .merkle(version, &|hash, prefix| state.flat().node(None, hash, &prefix))
@@ -4001,107 +3925,6 @@ fn admission_refuses_a_consensus_version_without_its_record() {
             before
         );
     }
-}
-
-#[test]
-fn admission_refuses_a_retained_node_file_from_another_version_before_recovery() {
-    refuse_node_file(false);
-}
-
-#[test]
-fn admission_refuses_a_missing_retained_node_file_before_recovery() {
-    refuse_node_file(true);
-}
-
-fn refuse_node_file(missing: bool) {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), Some(100));
-    store.close_all().unwrap();
-    let headers = held_chain(&chain, &store, 3);
-    finalize(&store, &headers.iter().collect::<Vec<_>>(), chain.justify(&headers[2]), Vec::new())
-        .unwrap();
-    drain(&store);
-    let node = crate::nodes::file::path(directory.path(), headers[0].number);
-    let original = fs::read(&node).unwrap();
-    assert!(original.ends_with(b"SZNODE02"));
-    drop(store);
-
-    if missing {
-        fs::remove_file(node).unwrap();
-    } else {
-        let mut future = original;
-        let version = future.len() - 1;
-        future[version] = b'9';
-        fs::write(node, future).unwrap();
-    }
-    refuse_before_recovery(directory.path(), &chain);
-}
-
-/// A node file named `name` of the drained generation's first block, holding that generation's
-/// bytes as `mutate` leaves them, is refused with `expected` before recovery.
-fn refuse_extra_node_file(
-    name: fn(u32) -> String,
-    mutate: fn(&mut [u8]),
-    expected: fn(&StoreError) -> bool,
-) {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), Some(100));
-    store.close_all().unwrap();
-    let headers = held_chain(&chain, &store, 3);
-    finalize(&store, &headers.iter().collect::<Vec<_>>(), chain.justify(&headers[2]), Vec::new())
-        .unwrap();
-    drain(&store);
-    let first = headers[0].number;
-    let mut extra = fs::read(crate::nodes::file::path(directory.path(), first)).unwrap();
-    drop(store);
-    mutate(&mut extra);
-    let nodes = directory.path().join(crate::nodes::file::DIRECTORY);
-    fs::write(nodes.join(name(first)), extra).unwrap();
-
-    let admitted = Store::admit_directory(directory.path(), 64 << 20);
-    assert!(admitted.as_ref().is_err_and(expected), "{:?}", admitted.err());
-    refuse_before_recovery(directory.path(), &chain);
-}
-
-/// Leaves a node file's bytes as its writer wrote them.
-fn unchanged(_: &mut [u8]) {}
-
-/// Gives a node file the trailer of a later version.
-fn later_version(bytes: &mut [u8]) {
-    let version = bytes.len() - 1;
-    bytes[version] = b'9';
-}
-
-/// Whether `error` names an entry of the node directory as unexpected.
-fn unexpected_node(error: &StoreError) -> bool {
-    matches!(error, StoreError::UnexpectedEntry { name } if Path::new(name).parent().and_then(Path::file_name) == Some(crate::nodes::file::DIRECTORY.as_ref()))
-}
-
-#[test]
-fn admission_refuses_a_current_node_file_inside_a_recorded_generation() {
-    refuse_extra_node_file(|first| format!("{:010}", first + 1), unchanged, unexpected_node);
-}
-
-#[test]
-fn admission_refuses_a_foreign_node_file_inside_a_recorded_generation() {
-    refuse_extra_node_file(|first| format!("{:010}", first + 1), later_version, unexpected_node);
-}
-
-/// A name with the writers' temporary prefix that no writer makes is refused, not removed.
-#[test]
-fn admission_refuses_a_temporary_prefix_no_writer_names() {
-    refuse_extra_node_file(
-        |_| String::from(crate::nodes::file::TEMPORARY),
-        unchanged,
-        unexpected_node,
-    );
-}
-
-#[test]
-fn admission_refuses_another_spelling_of_a_node_file_name() {
-    refuse_extra_node_file(|first| format!("{first}"), unchanged, unexpected_node);
 }
 
 #[test]
@@ -4547,30 +4370,6 @@ fn admission_refuses_a_linked_packed_file_by_its_open() {
     assert_eq!(fs::read(&target).unwrap(), bytes);
 }
 
-#[test]
-fn admission_refuses_a_linked_retained_node_file_by_its_open() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), Some(100));
-    store.close_all().unwrap();
-    let headers = held_chain(&chain, &store, 3);
-    finalize(&store, &headers.iter().collect::<Vec<_>>(), chain.justify(&headers[2]), Vec::new())
-        .unwrap();
-    drain(&store);
-    let node = crate::nodes::file::path(directory.path(), headers[0].number);
-    drop(store);
-    let outside = shukuzo_test_utils::directory::scratch();
-    let (target, bytes) = link_outside(&node, outside.path());
-
-    let refused = Store::admit_directory(directory.path(), 64 << 20).map(drop);
-    assert!(
-        matches!(&refused, Err(StoreError::MistypedEntry { name }) if Path::new(name) == node),
-        "{refused:?}"
-    );
-    refuse_before_recovery(directory.path(), &chain);
-    assert_eq!(fs::read(&target).unwrap(), bytes);
-}
-
 /// Admission refuses a linked database name before this open, which refuses one by itself
 /// should the name become a link after admission.
 #[test]
@@ -4591,28 +4390,6 @@ fn the_writable_database_open_refuses_a_linked_name() {
         "{refused:?}"
     );
     assert_eq!(fs::read(&target).unwrap(), bytes);
-}
-
-#[test]
-fn admission_refuses_a_linked_nodes_directory() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), Some(100));
-    store.close_all().unwrap();
-    drop(store);
-    let outside = shukuzo_test_utils::directory::scratch();
-    let sentinel = outside.path().join("sentinel");
-    fs::write(&sentinel, b"unchanged").unwrap();
-    let nodes = directory.path().join(crate::nodes::file::DIRECTORY);
-    fs::remove_dir_all(&nodes).unwrap();
-    std::os::unix::fs::symlink(outside.path(), &nodes).unwrap();
-
-    assert!(matches!(
-        Store::admit_directory(directory.path(), 64 << 20),
-        Err(StoreError::Open(ref error)) if error.kind() == std::io::ErrorKind::NotADirectory
-    ));
-    refuse_before_recovery(directory.path(), &chain);
-    assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
 }
 
 #[test]
@@ -4704,15 +4481,13 @@ fn only_a_creating_open_reports_a_file_root_as_taken() {
 /// before admission looks through it, as in an existing store.
 #[test]
 fn an_unfinished_root_refuses_an_owned_name_that_is_not_a_directory() {
-    for name in ["pending", crate::nodes::file::DIRECTORY] {
-        let directory = shukuzo_test_utils::directory::scratch();
-        let root = directory.path().join("store");
-        fs::create_dir(&root).unwrap();
-        fs::write(root.join(name), b"file").unwrap();
-        let refused = Store::admit_directory(&root, 64 << 20).map(drop);
-        assert!(refused.as_ref().is_err_and(not_a_directory), "{name}: {refused:?}");
-        assert_eq!(fs::read(root.join(name)).unwrap(), b"file");
-    }
+    let directory = shukuzo_test_utils::directory::scratch();
+    let root = directory.path().join("store");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("pending"), b"file").unwrap();
+    let refused = Store::admit_directory(&root, 64 << 20).map(drop);
+    assert!(refused.as_ref().is_err_and(not_a_directory), "{refused:?}");
+    assert_eq!(fs::read(root.join("pending")).unwrap(), b"file");
 }
 
 /// A dangling link at the main's name beside a published state is reported as that name with
@@ -4740,7 +4515,7 @@ fn admission_reports_a_dangling_main_link_by_its_type() {
 #[test]
 fn admission_refuses_an_owned_name_that_is_not_a_directory() {
     let chain = Signed::new();
-    for name in [crate::nodes::file::DIRECTORY, "pending", "executions"] {
+    for name in ["pending", "executions"] {
         for link in [false, true] {
             let directory = shukuzo_test_utils::directory::scratch();
             let store = chain.open(directory.path(), Some(100));
@@ -5015,9 +4790,9 @@ fn admission_refuses_a_family_named_multimap_as_undeclared() {
 /// A family the state database declares, held by the chain database, is not that family there.
 #[test]
 fn admission_refuses_the_other_databases_family_as_undeclared() {
-    let refused = refuse_table_family(crate::nodes::branches::BRANCHES.name());
+    let refused = refuse_table_family(crate::state::flat::upgrade::BRANCHES.name());
     assert!(
-        matches!(refused, StoreError::UnexpectedEntry { ref name } if name == crate::nodes::branches::BRANCHES.name()),
+        matches!(refused, StoreError::UnexpectedEntry { ref name } if name == crate::state::flat::upgrade::BRANCHES.name()),
         "{refused:?}"
     );
 }
@@ -5163,34 +4938,6 @@ fn a_linked_name_in_scratch_is_removed_with_it() {
     assert!(!pending.exists());
 }
 
-/// A required node file that is a socket, which does not open as a file, is reported as that
-/// name with another type.
-#[test]
-fn admission_refuses_a_required_node_socket_by_its_type() {
-    let chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open(directory.path(), Some(100));
-    store.close_all().unwrap();
-    let headers = held_chain(&chain, &store, 3);
-    finalize(&store, &headers.iter().collect::<Vec<_>>(), chain.justify(&headers[2]), Vec::new())
-        .unwrap();
-    drain(&store);
-    let node = crate::nodes::file::path(directory.path(), headers[0].number);
-    drop(store);
-    fs::remove_file(&node).unwrap();
-    // reason: a socket's address holds at most 104 bytes of path on macOS, which a node file's path
-    // under the temporary directory exceeds; the socket is bound at a short path and linked in.
-    let short = tempfile::Builder::new().prefix("s").tempdir().unwrap();
-    let bound = short.path().join("s");
-    let _socket = std::os::unix::net::UnixListener::bind(&bound).unwrap();
-    fs::hard_link(&bound, &node).unwrap();
-    let refused = Store::admit_directory(directory.path(), 64 << 20).map(drop);
-    assert!(
-        matches!(&refused, Err(StoreError::MistypedEntry { name }) if Path::new(name) == node),
-        "{refused:?}"
-    );
-}
-
 /// In an unfinished creation, a directory at the published state's name is that name with
 /// another type.
 #[test]
@@ -5238,7 +4985,6 @@ fn admission_requires_every_current_table_family() {
         ("store.redb", <HeapPages as code::history::Family>::TABLE.name()),
         ("store.redb", runtime::PREPARED.name()),
         ("store.redb", runtime::METADATA_IDENTITIES.name()),
-        ("state.redb", crate::nodes::branches::BRANCHES.name()),
     ] {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
@@ -5472,12 +5218,6 @@ pub(crate) fn derived(store: &Store) -> BTreeMap<String, Vec<String>> {
     });
     let _ = derived.insert(runtime::PREPARED.name().to_owned(), rows.collect());
     let stated = store.core().state.begin_read().unwrap();
-    let rows = stated.open_table(crate::nodes::branches::BRANCHES).unwrap();
-    let rows = rows.iter().unwrap().map(|row| {
-        let (key, value) = row.unwrap();
-        format!("{:?} {:?}", key.value(), value.value())
-    });
-    let _ = derived.insert(crate::nodes::branches::BRANCHES.name().to_owned(), rows.collect());
     let (main, _) = crate::state::flat::tests::facts(&stated, crate::state::flat::MAIN);
     let rows = main.iter().map(|(key, fact)| format!("{key:?} {fact:?}"));
     let _ = derived.insert(crate::state::flat::MAIN.head.name().to_owned(), rows.collect());

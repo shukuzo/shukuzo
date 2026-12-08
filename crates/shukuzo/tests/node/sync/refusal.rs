@@ -143,7 +143,7 @@ async fn babe_header_under_a_runtime_without_babe_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn altered_parent_state_is_refused_by_sdk_root_check() {
+async fn altered_head_state_is_refused_at_open() {
     const INPUT: &[u8] = b"input";
     const OUTPUT: &[u8] = b"output";
     let code = generated::copying(INPUT, OUTPUT);
@@ -153,7 +153,7 @@ async fn altered_parent_state_is_refused_by_sdk_root_check() {
         &genesis,
         BlakeTwo256::trie_root(
             vec![
-                (CODE.to_vec(), code),
+                (CODE.to_vec(), code.clone()),
                 (INPUT.to_vec(), b"good".to_vec()),
                 (OUTPUT.to_vec(), b"good".to_vec()),
             ],
@@ -184,59 +184,29 @@ async fn altered_parent_state_is_refused_by_sdk_root_check() {
         drop(state);
         write.commit().unwrap();
     };
-    // reason: as in a stock node, GRANDPA's import wraps the client's refusal of the root.
-    let root_error =
-        sp_consensus::Error::ClientImport(sp_blockchain::Error::InvalidStateRoot.to_string())
-            .to_string();
     replace(b"evil");
-    let (_, mut partial) = open(directory.path(), &document, &["--sync=full"]);
-    assert_eq!(
-        sp_state_machine::Backend::storage(&partial.parts.backend.state().unwrap(), INPUT).unwrap(),
-        Some(b"evil".to_vec())
+    let built = BlakeTwo256::trie_root(
+        vec![(CODE.to_vec(), code), (INPUT.to_vec(), b"evil".to_vec())],
+        StateVersion::V1,
     );
-    let result = queue::import(
-        &mut partial.task_manager,
-        &mut partial.parts.import_queue,
-        BlockOrigin::NetworkInitialSync,
-        incoming(&[(target.clone(), None)]),
-    )
-    .await;
-    assert!(
-        matches!(result.as_slice(),
-        [(Err(BlockImportError::Other(sp_consensus::Error::ClientImport(cause))), hash)]
-            if *hash == target.hash() && cause == &root_error),
-        "{result:?}"
-    );
-    assert_eq!(partial.parts.client.info().best_hash, genesis.hash());
-    assert_eq!(partial.parts.client.info().finalized_hash, genesis.hash());
-    assert!(partial.parts.client.header(target.hash()).unwrap().is_none());
-    assert!(!partial.parts.backend.have_state_at(target.hash(), target.number));
-    close(partial).await;
-
-    let (_, mut partial) = open(directory.path(), &document, &["--sync=full"]);
-    assert_eq!(
-        sp_state_machine::Backend::storage(&partial.parts.backend.state().unwrap(), INPUT).unwrap(),
-        Some(b"evil".to_vec())
-    );
-    let result = queue::import(
-        &mut partial.task_manager,
-        &mut partial.parts.import_queue,
-        BlockOrigin::NetworkInitialSync,
-        incoming(&[(target.clone(), None)]),
-    )
-    .await;
-    assert!(
-        matches!(result.as_slice(),
-        [(Err(BlockImportError::Other(sp_consensus::Error::ClientImport(cause))), hash)]
-            if *hash == target.hash() && cause == &root_error),
-        "{result:?}"
-    );
-    assert_eq!(partial.parts.client.info().best_hash, genesis.hash());
-    assert_eq!(partial.parts.client.info().finalized_hash, genesis.hash());
-    assert!(partial.parts.client.header(target.hash()).unwrap().is_none());
-    assert!(!partial.parts.backend.have_state_at(target.hash(), target.number));
-    close(partial).await;
-
+    // reason: each open rebuilds the head's tries from its rows before it writes, so a damaged
+    // head is refused, and refused again, before any block imports over it.
+    for _ in 0..2 {
+        let (config, command) =
+            crate::node::configuration(&document, directory.path(), &["--sync=full"], 32);
+        let Err(refused) = crate::node::store(&config, &command, &document, 1) else {
+            panic!("the open yielded a store over a damaged head state")
+        };
+        assert_eq!(
+            shukuzo_core::error::report(&*refused),
+            format!(
+                "the head state at block 0 disagrees with its records: its rows build the root \
+                 {built:#x}, its records name {:#x}; the history files are intact; restore the \
+                 store from a backup or sync into a new base path",
+                genesis.state_root
+            )
+        );
+    }
     replace(b"good");
     let (_, mut partial) = open(directory.path(), &document, &["--sync=full"]);
     assert_eq!(
@@ -364,18 +334,11 @@ async fn opening_a_head_that_runs_code_this_binary_cannot_prepare_is_refused() {
         let path = service::store_directory(&config.data_path);
         close(partial).await;
         // reason: the store a newer Shukuzo leaves when the chain's code needs a host function
-        // this one lacks: the head's `:code` row and its code identity name that code.
+        // this one lacks: its code value and code identity name that code. The `:code` head row
+        // keeps the hash its header's root commits to, so the tries the open rebuilds match.
         {
             let database = redb::Database::open(path.join("state.redb")).unwrap();
             let write = database.begin_write().unwrap();
-            let mut state =
-                write.open_table(redb::TableDefinition::<&[u8], FlatRow>::new("head")).unwrap();
-            // reason: the code's head row ends with its hash, its bytes being in `values`.
-            let row = state.get(CODE).unwrap().unwrap().value().to_vec();
-            let hash = BlakeTwo256::hash(&missing);
-            let replaced = [&row[..row.len() - 32], hash.as_bytes()].concat();
-            let _ = state.insert(CODE, replaced.as_slice()).unwrap();
-            drop(state);
             let mut values =
                 write.open_table(redb::TableDefinition::<&[u8], &[u8]>::new("values")).unwrap();
             let _ = values.insert(CODE, missing.as_slice()).unwrap();

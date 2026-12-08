@@ -18,8 +18,8 @@ fn route(headers: &[Header], range: core::ops::RangeInclusive<usize>) -> Vec<&He
     headers[range].iter().collect()
 }
 
-/// Imports the child of the last of `headers` and records it, checking the backlog and the
-/// in-memory journals the import leaves.
+/// Imports the child of the last of `headers` and records it, checking the backlog the import
+/// leaves.
 fn next(chain: &Signed, store: &Store, headers: &mut Vec<Header>) -> Result<(), StoreError> {
     let parent = headers.last().unwrap();
     let (header, changes) =
@@ -27,7 +27,6 @@ fn next(chain: &Signed, store: &Store, headers: &mut Vec<Header>) -> Result<(), 
     import(store, &header, changes, Vec::new(), NewBlockState::Best)?;
     headers.push(header);
     assert!(backlog(store) <= BACKLOG_BLOCKS);
-    assert!(store.nodes.journals() <= store.nodes.capacity());
     Ok(())
 }
 

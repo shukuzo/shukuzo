@@ -10,6 +10,7 @@ use sp_core::offchain::storage::InMemOffchainStorage;
 use sp_runtime::Justification;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::BackendTransaction;
+use sp_storage::StateVersion;
 
 use crate::nodes::update::{Key, TrieUpdate};
 use crate::state::FlatStorage;
@@ -127,10 +128,10 @@ impl<'active> Scope<'active> {
     /// Takes the result of the execution's last root request: the SDK drains its changes over
     /// that root, recomputing it through this scope whenever a write followed the request.
     pub fn finish(self) -> Result<Prepared, StoreError> {
-        let Some((_, update)) = self.results.take() else {
+        let Some((key, update)) = self.results.take() else {
             return Err(StoreError::ChangesMismatch);
         };
-        Ok(Prepared { update })
+        Ok(Prepared { update, version: key.version() })
     }
 }
 impl Drop for Scope<'_> {
@@ -158,9 +159,10 @@ pub(crate) enum Handoff {
 }
 
 /// The update an execution computed its root with, the one owner of the block's change rows,
-/// moved through execution and commit.
+/// moved through execution and commit, and the state version that root was computed under.
 pub struct Prepared {
     update: TrieUpdate,
+    version: StateVersion,
 }
 impl fmt::Debug for Prepared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -168,8 +170,8 @@ impl fmt::Debug for Prepared {
     }
 }
 impl Prepared {
-    pub(crate) fn into_update(self) -> TrieUpdate {
-        self.update
+    pub(crate) fn into_parts(self) -> (TrieUpdate, StateVersion) {
+        (self.update, self.version)
     }
 }
 
@@ -358,10 +360,10 @@ mod tests {
             transaction: Default::default(),
             main,
             children,
-            references: Vec::new(),
             old: (Vec::new(), Vec::new()),
             taken: (Vec::new(), Vec::new()),
             lost: Vec::new(),
+            head: None,
         }
     }
 

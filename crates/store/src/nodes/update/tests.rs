@@ -1,9 +1,26 @@
+use crate::nodes::head::Payload;
+use crate::nodes::head::tests::Table;
 use crate::nodes::update::{Key, PriorRows, TrieUpdate, Writes, normalized, transition};
 use core::assert_matches;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, backend::AsTrieBackend as _};
 use sp_storage::{ChildInfo, StateVersion};
+
+impl TrieUpdate {
+    /// The update's merkle delta over the state `parent`: from its tries where it computed them
+    /// in memory, else from the nodes `parent` reads.
+    pub(crate) fn delta(
+        &self,
+        version: StateVersion,
+        parent: &crate::state::FlatStorage,
+    ) -> Result<crate::unfinalized::MerkleDelta, crate::StoreError> {
+        match self.head {
+            Some(_) => self.merkle_over(version, parent),
+            None => self.merkle(version, &|hash, prefix| parent.node(None, hash, &prefix)),
+        }
+    }
+}
 
 #[test]
 fn root_result_key_binds_parent_version_main_and_children() {
@@ -13,7 +30,7 @@ fn root_result_key_binds_parent_version_main_and_children() {
     let key = Key::new(&parent, StateVersion::V1);
     assert!(key != Key::new(&H256::repeat_byte(3), StateVersion::V1));
     assert!(key != Key::new(&parent, StateVersion::V0));
-    let mut update = TrieUpdate::unchanged(&parent);
+    let mut update = TrieUpdate::unchanged(&parent, None);
     update.main = vec![
         (ChildInfo::new_default(b"child").prefixed_storage_key().into_inner(), Some(vec![7; 32])),
         main[0].clone(),
@@ -121,7 +138,6 @@ fn archive_writes_and_sdk_transitions_share_native_records() {
         } else {
             assert_eq!(computed.main, []);
         }
-        assert_eq!(computed.references, []);
     }
 }
 
@@ -130,11 +146,9 @@ fn missing_old_capture_is_not_authenticated_absence() {
     let mut rows = vec![(b"missing".to_vec(), None)];
     assert!(
         transition(
-            &[],
             &mut rows,
             PriorRows { old: Vec::new(), taken: Vec::new() },
             StateVersion::V1,
-            &mut Vec::new(),
             Writes::Dropped,
             &mut |_, _, _| {},
         )
@@ -142,11 +156,9 @@ fn missing_old_capture_is_not_authenticated_absence() {
     );
     assert_eq!(rows.len(), 1);
     transition(
-        &[],
         &mut rows,
         PriorRows { old: vec![None], taken: Vec::new() },
         StateVersion::V1,
-        &mut Vec::new(),
         Writes::Dropped,
         &mut |_, _, _| {},
     )
@@ -167,7 +179,10 @@ fn continued(
     let read = |hash: &H256, prefix: hash_db::Prefix<'_>| {
         Ok(hash_db::HashDB::get(parent.as_trie_backend().backend_storage(), hash, prefix))
     };
-    let mut previous = None;
+    let stored = Stored::of(parent);
+    let head = stored.head();
+    let mut previous: Option<TrieUpdate> = None;
+    let mut previous_over: Option<TrieUpdate> = None;
     for (main, children) in deltas {
         let (main, children) = normalized(main.clone(), children.clone());
         let infos =
@@ -190,11 +205,153 @@ fn continued(
         .unwrap();
         assert_eq!(direct.root, expected);
         assert_eq!(direct.transaction.clone().drain(), records.drain());
+        let direct_over =
+            TrieUpdate::over(&head, None, &stored, main.clone(), children.clone(), version)
+                .unwrap();
+        assert_eq!(direct_over.root, expected);
+        assert!(direct_over.main == direct.main, "rows over the head");
+        assert_eq!(direct_over.taken, direct.taken, "taken values over the head");
+        assert_eq!(direct_over.lost, direct.lost, "lost children over the head");
+        if let (Some(node), Some(over)) = (&previous, &previous_over) {
+            let mut successors =
+                crate::nodes::update::successors::Successors::new(parent.root(), &read);
+            let by_nodes = node
+                .continued_by(&main, &children, |key| {
+                    Ok(successors
+                        .first_from(key)?
+                        .is_some_and(|found| found != key && found.starts_with(key)))
+                })
+                .unwrap();
+            let by_rows = over
+                .continued_by(&main, &children, |key| {
+                    crate::nodes::head::Rows::extends_absent(&stored.main, key)
+                })
+                .unwrap();
+            assert_eq!(by_nodes, by_rows, "continuation by nodes and by rows");
+        }
+        let over = TrieUpdate::over(
+            &head,
+            previous_over,
+            &stored,
+            main.clone(),
+            children.clone(),
+            version,
+        )
+        .unwrap();
+        same_over(&over, &direct_over);
+        previous_over = Some(over);
         let update =
             TrieUpdate::compute(parent.root(), previous, main, children, version, &read).unwrap();
         compare(&update, direct, version, &read).unwrap();
         previous = Some(update);
     }
+}
+
+/// Asserts that a continued update computed in memory equals the direct one: its root, rows, old
+/// values, taken values, lost children and tries.
+fn same_over(continued: &TrieUpdate, direct: &TrieUpdate) {
+    let roots = |update: &TrieUpdate| {
+        let head = update.head.as_ref().expect("an update over a head keeps its tries");
+        let children = head.children.iter().map(|(child, trie)| (child.clone(), *trie.root()));
+        (*head.main.root(), children.collect::<Vec<_>>())
+    };
+    assert_eq!(continued.root, direct.root, "continued root over the head");
+    assert!(continued.main == direct.main, "continued rows over the head");
+    assert!(continued.children == direct.children, "continued child rows over the head");
+    assert!(continued.old == direct.old, "continued old values over the head");
+    assert_eq!(continued.taken, direct.taken, "continued taken values over the head");
+    assert_eq!(continued.lost, direct.lost, "continued lost children over the head");
+    assert_eq!(roots(continued), roots(direct), "continued tries over the head");
+}
+
+/// A parent's rows with their stored forms: the main trie's and each child's by its unprefixed
+/// storage key.
+struct Stored {
+    main: Table,
+    children: std::collections::BTreeMap<Vec<u8>, Table>,
+}
+
+impl crate::nodes::head::Source for Stored {
+    type Rows<'source> = Table;
+
+    fn rows<'source>(&'source self, child: Option<&'source ChildInfo>) -> Table {
+        match child {
+            None => self.main.clone(),
+            Some(info) => self.children.get(info.storage_key()).cloned().unwrap_or_default(),
+        }
+    }
+}
+
+impl Stored {
+    fn of(parent: &sp_state_machine::InMemoryBackend<BlakeTwo256>) -> Self {
+        let main = table(parent, parent.root(), None);
+        let children = main
+            .held()
+            .iter()
+            .filter_map(|(key, (bytes, _))| {
+                let child = key
+                    .strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)?;
+                let info = ChildInfo::new_default(child);
+                Some((Vec::from(child), table(parent, &H256::from_slice(bytes), Some(&info))))
+            })
+            .collect();
+        Self { main, children }
+    }
+
+    fn head(&self) -> crate::nodes::head::Head {
+        let trie = |table: &Table| {
+            let rows =
+                table.held().iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone())));
+            crate::nodes::head::Trie::build(rows).unwrap()
+        };
+        let children = self.children.iter().map(|(child, rows)| (child.clone(), trie(rows)));
+        crate::nodes::head::Head {
+            main: trie(&self.main),
+            children: std::sync::Arc::new(children.collect()),
+        }
+    }
+}
+
+/// The rows of the trie at `root`, the main trie or the child `child`, each with its bytes and its
+/// stored form.
+fn table(
+    parent: &sp_state_machine::InMemoryBackend<BlakeTwo256>,
+    root: &H256,
+    child: Option<&ChildInfo>,
+) -> Table {
+    use trie_db::node::{Node, Value};
+    let storage = parent.backend_storage();
+    let spaced;
+    let db: &dyn hash_db::HashDBRef<BlakeTwo256, Vec<u8>> = match child {
+        None => storage,
+        Some(info) => {
+            spaced = sp_trie::KeySpacedDB::new(storage, info.keyspace());
+            &spaced
+        }
+    };
+    let trie = sp_trie::TrieDBBuilder::<sp_trie::LayoutV1<BlakeTwo256>>::new(db, root).build();
+    let mut rows = std::collections::BTreeMap::new();
+    for item in trie_db::TrieDBNodeIterator::new(&trie).unwrap() {
+        let (mut key, _, node) = item.unwrap();
+        let (partial, value) = match node.node() {
+            Node::Leaf(partial, value) => (partial, Some(value)),
+            Node::NibbledBranch(partial, _, value) => (partial, value),
+            Node::Empty | Node::Extension(..) | Node::Branch(..) => continue,
+        };
+        let Some(value) = value else { continue };
+        key.append_partial(partial.right());
+        let key = Vec::from(key.inner());
+        let bytes = match child {
+            None => parent.storage(&key),
+            Some(info) => parent.child_storage(info, &key),
+        };
+        let stored = match value {
+            Value::Inline(bytes) => Payload::Inline(Box::from(bytes)),
+            Value::Node(hash) => Payload::Hashed(H256::from_slice(hash)),
+        };
+        let _ = rows.insert(key, (bytes.unwrap().expect("a trie's value is stored"), stored));
+    }
+    Table::new(rows)
 }
 
 /// Whether deleting `key` stays inside trie-db 0.30's domain on any trie of these tests: a key
@@ -903,8 +1060,8 @@ fn a_removal_the_previous_writes_extend_is_updated_directly() {
 }
 
 /// Asserts that a continued update equals the direct update of its delta over the parent: its
-/// root, rows, old values and references, every record with a non-zero count, and the journal's
-/// bytes.
+/// root, rows, old values and references, and every record with a non-zero count, before and
+/// after canonicalization.
 fn compare<
     F: Fn(&H256, hash_db::Prefix<'_>) -> Result<Option<Vec<u8>>, crate::StoreError>
         + Send
@@ -921,10 +1078,10 @@ fn compare<
         transaction: continued.transaction.clone(),
         main: continued.main.clone(),
         children: continued.children.clone(),
-        references: Vec::new(),
         old: (copied(&continued.old.0), continued.old.1.iter().map(copied).collect()),
         taken: continued.taken.clone(),
         lost: continued.lost.clone(),
+        head: None,
     };
     assert_eq!(continued.root, direct.root, "continued root");
     assert!(continued.main == direct.main, "continued rows");
@@ -935,12 +1092,7 @@ fn compare<
     assert_eq!(records(&continued), records(&direct), "continued records");
     let (continued, direct) =
         (continued.canonicalized(version, read)?, direct.canonicalized(version, read)?);
-    assert_eq!(continued.references, direct.references, "continued references");
-    assert!(
-        crate::changes::journal(continued.transaction, continued.references)?
-            == crate::changes::journal(direct.transaction, direct.references)?,
-        "continued journal"
-    );
+    assert_eq!(records(&continued), records(&direct), "continued canonical records");
     Ok(())
 }
 

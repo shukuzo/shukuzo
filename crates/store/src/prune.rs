@@ -1163,14 +1163,12 @@ pub(crate) fn unlink(
 }
 
 /// Drains only retired identities, unlinking through [`unlink`] each whose owner row no longer
-/// names it and that no live identity holds. Also unlinks applied node journals no publication
-/// pins. Startup separately scans for crash-created orphans.
+/// names it and that no live identity holds. Startup separately scans for crash-created orphans.
 pub(crate) fn retired(
     store: &Store,
     _files: &parking_lot::RwLockWriteGuard<'_, ()>,
 ) -> Result<(), StoreError> {
     let core = store.core();
-    crate::nodes::file::reap(&core.directory, &core.retired_nodes)?;
     let queued = core.retired.lock().take();
     if queued.is_empty() {
         return Ok(());

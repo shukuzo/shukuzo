@@ -783,14 +783,6 @@ pub(crate) fn seed(store: &Store) {
         change(KeyRef::Merkle(commitment.key()), 30, Some(StorageBytes::inline(&changed))).unwrap(),
     );
     segment_rows(store, rows).unwrap();
-    let journal = crate::changes::Journal::default();
-    let _ = crate::nodes::file::write(
-        &store.core().directory,
-        &store.core().writes,
-        29,
-        [journal.cursor()],
-    )
-    .unwrap();
     install_drained(store, 31, &values(31, Some(&31u32.to_le_bytes())), &headers[3]);
 }
 
@@ -1273,6 +1265,23 @@ fn advance(
     changes: &[(u32, Option<&[u8]>)],
     reverse: bool,
 ) -> Vec<Header> {
+    advance_with(store, end, changes, reverse, &|_| Vec::new())
+}
+
+/// [`advance`] whose states also hold the rows `extra` gives at each block, which the caller's
+/// segments write.
+fn advance_with(
+    store: &Store,
+    end: u32,
+    changes: &[(u32, Option<&[u8]>)],
+    reverse: bool,
+    extra: &dyn Fn(u32) -> Vec<RawRow>,
+) -> Vec<Header> {
+    let committed = |number: u32, value: Option<&[u8]>| {
+        let mut rows = values(number, value);
+        rows.extend(extra(number));
+        rows
+    };
     let state = store.state().unwrap();
     let mut value = state.storage(b"a").unwrap();
     drop(state);
@@ -1288,7 +1297,7 @@ fn advance(
         let header = Header {
             number,
             parent_hash: parent,
-            state_root: merkle(&values(number, value.as_deref())).root(),
+            state_root: merkle(&committed(number, value.as_deref())).root(),
             extrinsics_root: BlakeTwo256::ordered_trie_root(
                 body.iter().map(Encode::encode).collect(),
                 StateVersion::V0,
@@ -1319,7 +1328,7 @@ fn advance(
         rows.reverse();
     }
     segments(store, rows, Some(end)).unwrap();
-    install_drained(store, end, &values(end, value.as_deref()), headers.last().unwrap());
+    install_drained(store, end, &committed(end, value.as_deref()), headers.last().unwrap());
     headers
 }
 fn snapshot_rows(store: &Store, entry: &Entry) -> Vec<(u32, i64)> {
@@ -2005,8 +2014,17 @@ fn head_closing_packs_entries_by_kind() {
         }
         segment_rows(&store, rows).unwrap();
     }
-    // reason: the rows' segments cover the range, so the headers' advance adds none.
-    let headers = advance(&store, end, &[], false);
+    // reason: the rows' segments cover the range, so the headers' advance adds none; its states
+    // hold the entries the segments write.
+    let headers = advance_with(&store, end, &[], false, &|number| {
+        (0..)
+            .zip(&keys)
+            .filter_map(|(member, key)| {
+                expected(member, number)
+                    .map(|value| RawRow { key: key.clone(), value: StorageBytes::inline(value) })
+            })
+            .collect()
+    });
     let mut authorities = store.authority_set();
     let _ = authorities
         .follow(headers.last().unwrap(), None, authorities.set_id(), &authorities.voters())

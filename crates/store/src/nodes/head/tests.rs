@@ -1,0 +1,465 @@
+use std::collections::BTreeMap;
+
+use hash_db::HashDB as _;
+use sp_core::H256;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
+use sp_storage::StateVersion;
+use sp_trie::{LayoutV0, LayoutV1, MemoryDB, TrieDBMutBuilder, TrieMut as _};
+use trie_db::triedbmut;
+
+use super::{Payload, Rows, Trie, Write};
+use crate::StoreError;
+
+/// xorshift64 test values.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+/// The state's rows: each key's bytes and its stored form.
+#[derive(Clone, Default)]
+pub(crate) struct Table(BTreeMap<Vec<u8>, (Vec<u8>, Payload)>);
+
+impl Table {
+    /// The table of `rows`.
+    pub(crate) const fn new(rows: BTreeMap<Vec<u8>, (Vec<u8>, Payload)>) -> Self {
+        Self(rows)
+    }
+
+    /// Each key with its bytes and its stored form, in key order.
+    pub(crate) const fn held(&self) -> &BTreeMap<Vec<u8>, (Vec<u8>, Payload)> {
+        &self.0
+    }
+}
+
+fn form(version: StateVersion, bytes: &[u8]) -> Payload {
+    if crate::state::hashed(version, bytes.len()) {
+        Payload::Hashed(BlakeTwo256::hash(bytes))
+    } else {
+        Payload::Inline(Box::from(bytes))
+    }
+}
+
+fn begins(key: &[u8], path: &[u8], nibbles: usize) -> bool {
+    (0..nibbles).all(|at| super::nibble(key, at) == super::nibble(path, at))
+}
+
+impl Rows for Table {
+    fn first(
+        &self,
+        path: &[u8],
+        nibbles: usize,
+        after: Option<&[u8]>,
+    ) -> Result<Option<(Vec<u8>, Payload)>, StoreError> {
+        assert_eq!(
+            self.0.keys().any(|key| begins(key, path, nibbles)),
+            self.0.keys().any(|key| super::begins(key, path, nibbles)),
+        );
+        Ok(self
+            .0
+            .iter()
+            .filter(|(key, _)| after.is_none_or(|after| key.as_slice() > after))
+            .find(|(key, _)| begins(key, path, nibbles))
+            .map(|(key, (_, value))| (key.clone(), value.clone())))
+    }
+
+    fn only(&self, path: &[u8], nibbles: usize) -> Result<(Vec<u8>, Payload), StoreError> {
+        let mut found = self.0.iter().filter(|(key, _)| begins(key, path, nibbles));
+        let (key, (_, value)) = found.next().expect("a leaf's key is held");
+        assert!(found.next().is_none(), "a leaf's prefix holds one key");
+        Ok((key.clone(), value.clone()))
+    }
+
+    fn value(&self, key: &[u8]) -> Result<Vec<u8>, StoreError> {
+        Ok(self.0.get(key).expect("a hashed value's key is held").0.clone())
+    }
+}
+
+/// The SDK's trie over `db` at `root`, after `writes` under `version`, with the values its
+/// insertions and removals returned.
+fn sdk(
+    db: &mut MemoryDB<BlakeTwo256>,
+    root: &mut H256,
+    writes: &[(Vec<u8>, Option<Vec<u8>>)],
+    version: StateVersion,
+) -> Vec<Option<Payload>> {
+    fn apply<L: sp_trie::TrieLayout<Hash = BlakeTwo256>>(
+        db: &mut MemoryDB<BlakeTwo256>,
+        root: &mut H256,
+        writes: &[(Vec<u8>, Option<Vec<u8>>)],
+    ) -> Vec<Option<Payload>> {
+        let mut trie = TrieDBMutBuilder::<L>::from_existing(db, root).build();
+        let old = writes
+            .iter()
+            .map(|(key, value)| match value {
+                Some(value) => trie.insert(key, value).unwrap(),
+                None => trie.remove(key).unwrap(),
+            })
+            .map(|old| {
+                old.map(|old| match old {
+                    triedbmut::Value::Inline(bytes) => Payload::Inline(Box::from(&bytes[..])),
+                    triedbmut::Value::Node(hash) => Payload::Hashed(hash),
+                    triedbmut::Value::NewNode(..) => {
+                        panic!("a fresh update replaces stored values only")
+                    }
+                })
+            })
+            .collect();
+        drop(trie);
+        old
+    }
+    match version {
+        StateVersion::V0 => apply::<LayoutV0<BlakeTwo256>>(db, root, writes),
+        StateVersion::V1 => apply::<LayoutV1<BlakeTwo256>>(db, root, writes),
+    }
+}
+
+fn key(random: &mut Random) -> Vec<u8> {
+    // Few distinct bytes and lengths make shared prefixes, keys that prefix others and splits
+    // inside partials common.
+    let length = random.below(5);
+    (0..length).map(|_| [0x00, 0x01, 0x10, 0x11, 0xF0][random.below(5) as usize]).collect()
+}
+
+fn value(random: &mut Random) -> Vec<u8> {
+    let length = [0, 1, 2, 31, 32, 33, 40][random.below(7) as usize];
+    (0..length).map(|_| random.below(256) as u8).collect()
+}
+
+fn version(random: &mut Random) -> StateVersion {
+    if random.below(2) == 0 { StateVersion::V0 } else { StateVersion::V1 }
+}
+
+/// Every node and hashed value of the SDK's trie at `root`, read from `trie` by its hash and
+/// prefix, and the closest node to each key.
+fn reads(db: &MemoryDB<BlakeTwo256>, root: &H256, trie: &Trie, state: &Table, keys: &[Vec<u8>]) {
+    let sdk = sp_trie::TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(db, root).build();
+    for item in trie_db::TrieDBNodeIterator::new(&sdk).unwrap() {
+        let (prefix, hash, node) = item.unwrap();
+        if let Some(hash) = hash {
+            let read = trie.node(&hash, &prefix.as_prefix(), state).unwrap();
+            assert_eq!(read.as_deref(), Some(node.data()), "node at {prefix:?}");
+        }
+    }
+    for (key, (bytes, stored)) in &state.0 {
+        if let Payload::Hashed(hash) = stored {
+            let read = trie.node(hash, &(key, None), state).unwrap();
+            assert_eq!(read.as_ref(), Some(bytes), "value of {key:?}");
+            assert_eq!(db.get(hash, (key, None)).as_ref(), Some(bytes));
+        }
+    }
+    for key in keys {
+        let transaction = sp_state_machine::BackendTransaction::<BlakeTwo256>::default();
+        let read = |hash: &H256, prefix: hash_db::Prefix<'_>| Ok(db.get(hash, prefix));
+        let expected = crate::state::FlatStorage::closest_merkle_value::<LayoutV1<BlakeTwo256>, _>(
+            &transaction,
+            &read,
+            root,
+            key,
+        )
+        .unwrap();
+        let actual = trie.closest(key, state).unwrap().map(|(encoded, start)| {
+            shukuzo_core::merkle::closest_descendant(key, start, key.len() * 2, &encoded).unwrap().0
+        });
+        assert_eq!(actual, expected, "closest to {key:?}");
+    }
+}
+
+#[test]
+fn updates_match_sdk_roots_old_values_and_reads() {
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    for round in 0..400 {
+        let mut db = MemoryDB::<BlakeTwo256>::default();
+        let mut root = shukuzo_core::merkle::EMPTY_TRIE_ROOT;
+        let mut state = Table::default();
+        let built = version(&mut random);
+        let mut rows = Vec::new();
+        for _ in 0..random.below(24) {
+            rows.push((key(&mut random), Some(value(&mut random))));
+        }
+        let (rows, _) = crate::nodes::update::normalized(rows, Vec::new());
+        let _ = sdk(&mut db, &mut root, &rows, built);
+        for (key, value) in &rows {
+            let value = value.clone().unwrap();
+            let stored = form(built, &value);
+            let _ = state.0.insert(key.clone(), (value, stored));
+        }
+        let built_rows = state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone())));
+        let mut trie = Trie::build(built_rows).unwrap();
+        assert_eq!(*trie.root(), root, "round {round}: built root");
+        for _ in 0..6 {
+            let version = version(&mut random);
+            let mut writes = Vec::new();
+            for _ in 0..random.below(8) {
+                let value = match random.below(3) {
+                    0 => None,
+                    _ => Some(value(&mut random)),
+                };
+                writes.push((key(&mut random), value));
+            }
+            let (writes, _) = crate::nodes::update::normalized(writes, Vec::new());
+            // trie-db panics where an absent key's removal takes the value of a branch left with
+            // one child; no SDK node can produce such a block, so the round ends there.
+            let Some(next) = block(&mut db, &mut root, &trie, &mut state, &writes, version) else {
+                break;
+            };
+            trie = next;
+        }
+    }
+}
+
+/// Applies `writes` under `version` to the SDK's trie and to `trie` over `state`, checking the
+/// root, the old values, the values the removals took, the written rows' first keys and every
+/// read against the SDK's; `state` becomes the rows after it. None where trie-db panics.
+fn block(
+    db: &mut MemoryDB<BlakeTwo256>,
+    root: &mut H256,
+    trie: &Trie,
+    state: &mut Table,
+    writes: &[(Vec<u8>, Option<Vec<u8>>)],
+    version: StateVersion,
+) -> Option<Trie> {
+    let expected_old = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || sdk(db, root, writes, version))
+            .unwrap()
+            .join()
+            .ok()
+    })?;
+    let ours: Vec<_> = writes
+        .iter()
+        .map(|(key, value)| Write {
+            key,
+            value: value.as_deref().map(|value| form(version, value)),
+        })
+        .collect();
+    let (next, replaced) = trie.update(&ours, state).unwrap();
+    let parent = state.clone();
+    assert_eq!(
+        *next.root(),
+        *root,
+        "root of {:?} after {writes:?} under {version:?}",
+        state.0.iter().map(|(key, (value, _))| (key, value.len())).collect::<Vec<_>>()
+    );
+    assert_eq!(replaced.old, expected_old, "old values after {writes:?}");
+    for (index, taken) in &replaced.taken {
+        assert!(!state.0.contains_key(&writes[*index].0), "a taking removal is absent");
+        let _ = state.0.remove(taken).expect("a taken value was held");
+    }
+    for (key, value) in writes {
+        match value {
+            Some(value) => {
+                let stored = form(version, value);
+                let _ = state.0.insert(key.clone(), (value.clone(), stored));
+            }
+            None => {
+                let _ = state.0.remove(key);
+            }
+        }
+    }
+    let keys: Vec<_> = writes.iter().map(|(key, _)| key.clone()).collect();
+    let mut effective = writes.to_vec();
+    effective.extend(replaced.taken.iter().map(|(_, key)| (key.clone(), None)));
+    effective.sort();
+    let written = super::Written { writes: &effective, version, rows: &parent };
+    for key in &keys {
+        for nibbles in 0..=key.len() * 2 {
+            assert_eq!(
+                written.first(key, nibbles, None).unwrap(),
+                state.first(key, nibbles, None).unwrap(),
+                "first after {key:?} at {nibbles}"
+            );
+        }
+    }
+    reads(db, root, &next, state, &keys);
+    Some(next)
+}
+
+/// A trie built under `version` from `rows`, with the SDK's trie over the same rows.
+fn built(
+    rows: &[(Vec<u8>, Vec<u8>)],
+    version: StateVersion,
+) -> (MemoryDB<BlakeTwo256>, H256, Table, Trie) {
+    let mut db = MemoryDB::<BlakeTwo256>::default();
+    let mut root = shukuzo_core::merkle::EMPTY_TRIE_ROOT;
+    let writes: Vec<_> =
+        rows.iter().map(|(key, value)| (key.clone(), Some(value.clone()))).collect();
+    let _ = sdk(&mut db, &mut root, &writes, version);
+    let mut state = Table::default();
+    for (key, value) in rows {
+        let _ = state.0.insert(key.clone(), (value.clone(), form(version, value)));
+    }
+    let trie =
+        Trie::build(state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))))
+            .unwrap();
+    assert_eq!(*trie.root(), root, "built root under {version:?}");
+    (db, root, state, trie)
+}
+
+/// Branch values at nibble 64 and beyond, a branch value over 32 bytes, which V0 keeps inside its
+/// branch, partials over 255 nibbles, which take a second length byte, and branches under 32
+/// bytes, which their parents hold inline, match the SDK across both versions and a change of
+/// version over surviving rows.
+#[test]
+fn long_keys_branch_values_and_partials_match_sdk() {
+    let entry = [0xAB_u8; 32];
+    let at = |suffix: &[u8]| [&entry[..], suffix].concat();
+    let long = [0x11_u8; 140];
+    let beyond = |suffix: &[u8]| [&long[..], suffix].concat();
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (at(&[]), vec![1; 40]),
+        (at(&[0x01]), vec![2; 40]),
+        (at(&[0x02]), vec![3]),
+        ([&[0xAB_u8; 31][..], &[0xAC]].concat(), vec![4; 33]),
+        (long.to_vec(), vec![5; 40]),
+        (beyond(&[0x01]), vec![6; 32]),
+        (beyond(&[0x02]), vec![7; 31]),
+        (vec![0x22; 200], vec![8; 40]),
+        (vec![0x30], vec![9]),
+        (vec![0x30, 0x01], vec![10]),
+        (vec![0x30, 0x02], vec![11]),
+    ];
+    let blocks: Vec<sp_state_machine::StorageCollection> = vec![
+        // The branch at nibble 64 loses its value, then a child; the 280-nibble branch a child.
+        vec![(at(&[]), None), (beyond(&[0x01]), None), (vec![0x30, 0x02], None)],
+        vec![(at(&[0x01]), None), (at(&[]), Some(vec![12; 40]))],
+        // Leaves split inside partials over 255 nibbles, at and past a branch value.
+        vec![
+            (vec![0x22; 199], Some(vec![13; 40])),
+            ([&[0x22_u8; 150][..], &[0x23]].concat(), Some(vec![14])),
+            (beyond(&[0x01, 0x02]), Some(vec![15; 40])),
+            (vec![0x30, 0x01], Some(vec![16; 40])),
+        ],
+        // Removals that merge a branch value's node with its one child, and absent removals.
+        vec![
+            (long.to_vec(), None),
+            (at(&[0x03]), None),
+            (vec![0x22; 199], None),
+            ([&[0x11_u8; 139][..], &[0x12]].concat(), None),
+        ],
+        // Rewrites of every surviving row under the block's version.
+        vec![
+            (at(&[]), Some(vec![17; 40])),
+            (at(&[0x02]), Some(vec![18; 40])),
+            (vec![0x22; 200], Some(vec![19; 40])),
+            (beyond(&[0x02]), Some(vec![20; 40])),
+        ],
+    ];
+    for base in [StateVersion::V0, StateVersion::V1] {
+        for next in [StateVersion::V0, StateVersion::V1] {
+            let (mut db, mut root, mut state, mut trie) = built(&rows, base);
+            for writes in &blocks {
+                let (writes, _) = crate::nodes::update::normalized(writes.clone(), Vec::new());
+                trie = block(&mut db, &mut root, &trie, &mut state, &writes, next)
+                    .unwrap_or_else(|| panic!("trie-db applies {writes:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn absent_removal_takes_the_value_below_as_trie_db_does() {
+    // [0x10, 0x11] holds its value at a branch whose partial starts where [0x10] ends, below
+    // the branch [0x1F] makes; removing the absent [0x10] takes that value.
+    let rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = vec![
+        (vec![0x00], Some(vec![1])),
+        (vec![0x10, 0x11], Some(vec![2])),
+        (vec![0x1F], Some(vec![5])),
+        (vec![0x10, 0x11, 0x00], Some(vec![3])),
+        (vec![0x10, 0x11, 0x10], Some(vec![4])),
+    ];
+    let mut db = MemoryDB::<BlakeTwo256>::default();
+    let mut root = shukuzo_core::merkle::EMPTY_TRIE_ROOT;
+    let _ = sdk(&mut db, &mut root, &rows, StateVersion::V1);
+    let mut state = Table::default();
+    for (key, value) in &rows {
+        let value = value.clone().unwrap();
+        let _ = state.0.insert(key.clone(), (value.clone(), form(StateVersion::V1, &value)));
+    }
+    let trie =
+        Trie::build(state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))))
+            .unwrap();
+    let removal = vec![(vec![0x10], None)];
+    let expected = sdk(&mut db, &mut root, &removal, StateVersion::V1);
+    let (next, replaced) = trie.update(&[Write { key: &[0x10], value: None }], &state).unwrap();
+    assert_eq!(*next.root(), root);
+    assert_eq!(replaced.old, expected);
+    assert_eq!(replaced.old, vec![Some(Payload::Inline(Box::from([2_u8].as_slice())))]);
+    assert_eq!(replaced.taken, vec![(0, vec![0x10, 0x11])]);
+}
+
+/// Updates the deepest of keys that lie under `branches` branches, one below the other.
+fn deepest_update(branches: usize) -> Result<(Trie, super::Replaced), StoreError> {
+    // Key `index` is `index` zero bytes, then 0x10: it leaves every longer key at a branch.
+    let keys: Vec<Vec<u8>> =
+        (0..=branches).map(|index| [vec![0; index], vec![0x10]].concat()).collect();
+    let mut state = Table::default();
+    for key in &keys {
+        let _ = state.0.insert(key.clone(), (vec![1], form(StateVersion::V1, &[1])));
+    }
+    let trie =
+        Trie::build(state.0.iter().map(|(key, (_, stored))| Ok((key.clone(), stored.clone()))))
+            .unwrap();
+    let deepest = keys.last().expect("a key lies below every branch");
+    trie.update(&[Write { key: deepest, value: Some(form(StateVersion::V1, &[2])) }], &state)
+}
+
+#[test]
+fn update_refuses_a_key_below_more_branches_than_it_enters() {
+    let most = usize::from(super::MAX_LEVELS);
+    let (_, replaced) = deepest_update(most).unwrap();
+    assert_eq!(replaced.old, vec![Some(form(StateVersion::V1, &[1]))]);
+    assert!(matches!(deepest_update(most + 1), Err(StoreError::TrieTooDeep)));
+}
+
+#[test]
+fn unchanged_writes_keep_their_subtrees() {
+    let mut random = Random(0xD1B5_4A32_D192_ED03);
+    let mut kept = 0;
+    for _ in 0..400 {
+        let version = version(&mut random);
+        let mut rows = Vec::new();
+        for _ in 0..random.below(24) {
+            rows.push((key(&mut random), Some(value(&mut random))));
+        }
+        let (rows, _) = crate::nodes::update::normalized(rows, Vec::new());
+        let rows: Vec<_> = rows.into_iter().map(|(key, value)| (key, value.unwrap())).collect();
+        let (mut db, mut root, mut state, trie) = built(&rows, version);
+        let mut writes = Vec::new();
+        for (key, value) in &rows {
+            match random.below(8) {
+                0..4 => writes.push((key.clone(), Some(value.clone()))),
+                4 => writes.push((key.clone(), Some(self::value(&mut random)))),
+                _ => {}
+            }
+        }
+        for _ in 0..random.below(4) {
+            let key = key(&mut random);
+            if !state.0.contains_key(&key) {
+                writes.push((key, None));
+            }
+        }
+        let (writes, _) = crate::nodes::update::normalized(writes, Vec::new());
+        let Some(next) = block(&mut db, &mut root, &trie, &mut state, &writes, version) else {
+            continue;
+        };
+        if next.root() == trie.root()
+            && let (Some(super::Node::Branch(old)), Some(super::Node::Branch(new))) =
+                (&trie.top, &next.top)
+        {
+            assert!(std::sync::Arc::ptr_eq(old, new), "an unchanged trie after {writes:?}");
+            kept += 1;
+        }
+    }
+    assert!(kept > 0, "some rounds change nothing");
+}

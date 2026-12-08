@@ -387,11 +387,10 @@ pub(crate) fn close(
     }
 }
 
-/// The state a closing reads, with the view and the node files its range applied.
+/// The state a closing reads, with the view its range applied.
 struct Opened {
     state: BlockTrie<FlatStorage>,
     view: Arc<crate::store::view::View>,
-    nodes: Option<crate::nodes::file::NodeRange>,
 }
 
 /// The files a closing wrote, with what their recording needs from the work before.
@@ -399,7 +398,6 @@ struct Outputs {
     written: Vec<Written>,
     segmented: BTreeSet<Entry>,
     view: Arc<crate::store::view::View>,
-    nodes: Option<crate::nodes::file::NodeRange>,
     revisions: Revisions,
 }
 
@@ -448,7 +446,7 @@ fn write_files(
         since(closing)..=end,
     )?;
     entries.extend(schemas.keys().cloned());
-    let Opened { state, view, nodes } = opened;
+    let Opened { state, view } = opened;
     let written = written_files(
         store,
         pool,
@@ -458,7 +456,7 @@ fn write_files(
         Typed { state, captured, entries, schemas, indices },
     )?;
     synced(&store.core().directory, &store.core().writes);
-    Ok(Outputs { written, segmented, view, nodes, revisions })
+    Ok(Outputs { written, segmented, view, revisions })
 }
 
 /// The first unclosed point, the head to close through and the range to close, when one awaits.
@@ -497,7 +495,6 @@ fn applied_state(
     closing: &file::Range,
     head: u32,
 ) -> Result<Opened, StoreError> {
-    let blocks_per_file = store.chain().blocks_per_file();
     let end = *closing.blocks().end();
     let block_rows = published.read.open_table(crate::block::BLOCKS)?;
     let Some(crate::finality::Row { header, proof: _, encoded: _ }) = crate::finality::header(
@@ -513,15 +510,9 @@ fn applied_state(
     // reason: a range's files are written from its applied rows, which the close reads
     // through its own view; readers keep theirs, and the range's key index, until the record
     // installs it.
-    // reason: only a changes range's close applies, and deletes, its range's node files.
-    let (viewed, applied_nodes) = match closing {
-        file::Range::Changes(_) => {
-            let viewed = apply::applied(store, published, end, &hash)?;
-            let nodes =
-                viewed.published.nodes.get(&(end / blocks_per_file * blocks_per_file)).cloned();
-            (viewed, nodes)
-        }
-        file::Range::Snapshot(_) | file::Range::Segment(_) => (Arc::clone(published), None),
+    let viewed = match closing {
+        file::Range::Changes(_) => apply::applied(store, published, end, &hash)?,
+        file::Range::Snapshot(_) | file::Range::Segment(_) => Arc::clone(published),
     };
     if matches!(closing, file::Range::Changes(_)) {
         store.core().reach(crate::probe::Site::Fault(crate::store::Site::Applied));
@@ -534,7 +525,7 @@ fn applied_state(
         crate::store::Hold::Work(store.core().lease(end)),
         |metrics| &metrics.head,
     )?;
-    Ok(Opened { state, view, nodes: applied_nodes })
+    Ok(Opened { state, view })
 }
 
 /// What a closing captures from the published state before it writes.
@@ -929,7 +920,7 @@ fn record_files(
     closing: &file::Range,
     outputs: Outputs,
 ) -> Result<bool, StoreError> {
-    let Outputs { written, segmented, view, nodes: applied_nodes, revisions } = outputs;
+    let Outputs { written, segmented, view, revisions } = outputs;
     let end = *closing.blocks().end();
     let latest = store.core().published.load_full();
     let (mut dropped, leaving) =
@@ -965,9 +956,6 @@ fn record_files(
     drop(files_guard);
     if matches!(closing, file::Range::Changes(_)) {
         store.core().reach(crate::probe::Site::Fault(crate::store::Site::Recorded));
-    }
-    if let Some(nodes) = &applied_nodes {
-        store.core().retired_nodes.lock().queue(nodes);
     }
     Ok(true)
 }
@@ -1709,7 +1697,7 @@ impl Replacement {
 /// The shared recording transaction; callers add only their own progress inside it. A range's
 /// close passes the range's first block, the view its apply committed, which the publication
 /// takes before the range's files are recorded, and its leaving entries: the range leaves the
-/// key indexes and node files, and its files index nothing.
+/// key indexes, and its files index nothing.
 pub(crate) fn record(
     store: &Store,
     transaction: redb::WriteTransaction,
@@ -1740,7 +1728,6 @@ pub(crate) fn record(
     let leaving = match applied {
         Some((range, view, leaving)) => {
             let _ = next.indexes.remove_mut(&range);
-            let _ = next.nodes.remove_mut(&range);
             next.view = view;
             leaving
         }

@@ -17,7 +17,7 @@ use redb::{ReadableTable, TableDefinition};
 use crate::StoreError;
 
 /// The encoding of the flat state in the state database.
-pub(crate) const LAYOUT: u32 = 2;
+pub(crate) const LAYOUT: u32 = 3;
 
 /// The version of the fields kept files derive, [`crate::store::FLAT_ROWS`]'s value.
 pub(crate) const VERSION: u32 = 1;
@@ -336,10 +336,11 @@ impl redb::Value for History<'_> {
     }
 }
 
-/// Validates a stored head row before the typed tables can be read.
-pub(crate) fn admit_head(data: &[u8]) -> Result<(), StoreError> {
-    let Ok(_) = Row::decode::<true>(data) else { return Err(StoreError::MalformedRecord) };
-    Ok(())
+/// A stored head row, checked: the open's build of the head tries reads every row through this
+/// before any typed read of the table.
+pub(crate) fn admitted(data: &[u8]) -> Result<Row<'_>, StoreError> {
+    let Ok(row) = Row::decode::<true>(data) else { return Err(StoreError::MalformedRecord) };
+    Ok(row)
 }
 
 /// Validates a stored grave before the typed tables can be read.
@@ -812,26 +813,6 @@ pub(crate) mod tests {
         (facts, stray)
     }
 
-    /// The live keys of `tables` in `read`, in key order, each as `owned` makes it, with its value.
-    pub(crate) fn live<K: redb::Key + 'static, T>(
-        read: &redb::ReadTransaction,
-        tables: super::Definitions<K>,
-        owned: impl Fn(K::SelfType<'_>) -> T,
-    ) -> Vec<(T, StorageBytes<Vec<u8>>)> {
-        let values = read.open_table(tables.values).unwrap();
-        read.open_table(tables.head)
-            .unwrap()
-            .iter()
-            .unwrap()
-            .map(|row| {
-                let (key, row) = row.unwrap();
-                let value = super::value(&values, key.value(), &row.value()).unwrap();
-                let StorageBytes { hashed, bytes } = value.get();
-                (owned(key.value()), StorageBytes { hashed, bytes: bytes.to_vec() })
-            })
-            .collect()
-    }
-
     fn history(ranges: &Ranges) -> History<'_> {
         History::new(7, ranges)
     }
@@ -849,7 +830,7 @@ pub(crate) mod tests {
             let written = Row { hashed, held, history: History::new(8_874_495, &ranges) };
             let bytes = Row::as_bytes(&written);
             assert_eq!(Row::from_bytes(&bytes), written);
-            super::admit_head(&bytes).unwrap();
+            assert_eq!(super::admitted(&bytes).unwrap(), written);
         }
         let grave = History::new(8_874_495, &ranges);
         let bytes = History::as_bytes(&grave);
@@ -888,14 +869,17 @@ pub(crate) mod tests {
             held: super::Held::Inline(&long),
             history: History::new(1, &ranges),
         };
-        assert!(super::admit_head(&Row::as_bytes(&row)).is_err());
+        assert!(matches!(
+            super::admitted(&Row::as_bytes(&row)),
+            Err(crate::StoreError::MalformedRecord)
+        ));
         let mut short = Row::as_bytes(&Row {
             hashed: true,
             held: super::Held::Out(&[1; 32]),
             history: History::new(1, &ranges),
         });
         let _ = short.pop();
-        assert!(super::admit_head(&short).is_err());
+        assert!(matches!(super::admitted(&short), Err(crate::StoreError::MalformedRecord)));
         let mut grave = History::as_bytes(&History::new(1, &ranges));
         grave.push(0);
         assert!(super::admit_grave(&grave).is_err());

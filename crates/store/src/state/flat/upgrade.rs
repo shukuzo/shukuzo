@@ -1,5 +1,7 @@
-//! The upgrade of a layout 1 state database, whose `state` and `children` tables hold one row per
-//! key, a dead key's without a value, to the tables of the current layout.
+//! The upgrade of an earlier state database to the current layout: a layout 1 database's `state`
+//! and `children` tables, which hold one row per key, a dead key's without a value, are rewritten
+//! to the current tables; layouts 1 and 2 kept the head's branch nodes in `branches/1`, which the
+//! head's tries in memory replace.
 
 use redb::{ReadableTable as _, TableDefinition};
 use shukuzo_core::merkle::StorageBytes;
@@ -8,8 +10,15 @@ use crate::StoreError;
 use crate::state::flat::{History, LAYOUT, Tables, Trie};
 use crate::store::view;
 
-/// The layout this module upgrades.
+/// The layout with the old flat tables, which this module rewrites.
 pub(crate) const FROM: u32 = 1;
+
+/// The layout with the current flat tables and the head's branch nodes.
+pub(crate) const BRANCHED: u32 = 2;
+
+/// Layouts 1 and 2's branch nodes by SDK prefixed key, with their reference counts.
+pub(crate) const BRANCHES: TableDefinition<'_, &'static [u8], (i32, &'static [u8])> =
+    TableDefinition::new("branches/1");
 
 const PRESENT: u8 = 1;
 const HASHED: u8 = 2;
@@ -50,10 +59,11 @@ pub(crate) const STATE: TableDefinition<'_, &'static [u8], Old> = TableDefinitio
 pub(crate) const CHILDREN: TableDefinition<'_, (&'static [u8], &'static [u8]), Old> =
     TableDefinition::new("children");
 
-/// Rewrites the flat rows of the layout 1 state database `db` into the current tables, removes
-/// the old ones and records the layout, all in one flushed transaction: an upgrade stopped before
-/// its commit leaves layout 1 whole, and the next open repeats it. Each row is checked as it is
-/// read, which admits it.
+/// Upgrades the state database `db` of layout 1 or 2 in one flushed transaction: rewrites a
+/// layout 1 database's flat rows into the current tables and removes the old ones, removes the
+/// branch nodes and records the layout. An upgrade stopped before its commit leaves the earlier
+/// layout whole, and the next open repeats it. Each rewritten row is checked as it is read, which
+/// admits it.
 pub(crate) fn upgrade(
     db: &redb::Database,
     writes: &crate::metrics::Writes,
@@ -64,13 +74,16 @@ pub(crate) fn upgrade(
 /// The uncommitted transaction holding `db`'s upgrade.
 pub(crate) fn upgraded(db: &redb::Database) -> Result<redb::WriteTransaction, StoreError> {
     let write = db.begin_write()?;
-    {
-        let mut tables = Tables::open(&write)?;
-        rows(&write.open_table(STATE)?, &mut tables.main)?;
-        rows(&write.open_table(CHILDREN)?, &mut tables.children)?;
+    if view::layout_in(&write)? == Some(FROM) {
+        {
+            let mut tables = Tables::open(&write)?;
+            rows(&write.open_table(STATE)?, &mut tables.main)?;
+            rows(&write.open_table(CHILDREN)?, &mut tables.children)?;
+        }
+        let _ = write.delete_table(STATE)?;
+        let _ = write.delete_table(CHILDREN)?;
     }
-    let _ = write.delete_table(STATE)?;
-    let _ = write.delete_table(CHILDREN)?;
+    let _ = write.delete_table(BRANCHES)?;
     let _ = write.open_table(view::METADATA)?.insert(view::FLAT_LAYOUT, LAYOUT)?;
     Ok(write)
 }

@@ -46,10 +46,6 @@ const SITES: usize = 1024;
 struct Live {
     /// The mark the guards counted here were taken after.
     mark: u64,
-    /// The amount alive now.
-    now: usize,
-    /// The most alive at once since the mark or the last clear.
-    peak: usize,
     /// The guards alive now.
     guards: usize,
     /// The most guards alive at once since the mark or the last clear.
@@ -79,8 +75,6 @@ struct Tally {
     counts: HashMap<u64, usize>,
     /// The amount alive of each site, by its key.
     live: HashMap<u64, Live>,
-    /// The largest amount counted at once of each site since the last mark, by its key.
-    largest: HashMap<u64, usize>,
     /// The hooks, shared whole with the sites that run them.
     hooks: Arc<Vec<Added>>,
     /// The number of the next hook.
@@ -104,7 +98,6 @@ impl Tally {
         Self {
             counts: HashMap::with_capacity(sites),
             live: HashMap::with_capacity(sites),
-            largest: HashMap::with_capacity(sites),
             hooks: Arc::new(Vec::new()),
             next: 0,
             mark: 0,
@@ -155,8 +148,6 @@ impl Table {
         {
             let key = key(site);
             let mut tally = self.0.lock();
-            let largest = tally.largest.entry(key).or_default();
-            *largest = (*largest).max(amount);
             *tally.counts.entry(key).or_default() += amount;
         }
         self.run(site, amount);
@@ -195,8 +186,6 @@ impl Table {
             if live.mark != mark {
                 *live = Live { mark, ..Live::default() };
             }
-            live.now += amount;
-            live.peak = live.peak.max(live.now);
             live.guards += 1;
             live.peak_guards = live.peak_guards.max(live.guards);
             *live.of(thread) += amount;
@@ -207,11 +196,9 @@ impl Table {
     }
 
     /// Starts a measurement: from here on, the live amounts and guards count only the guards
-    /// taken after this call, and the largest amounts only the counts made after it.
+    /// taken after this call.
     pub(crate) fn mark(&self) {
-        let mut tally = self.0.lock();
-        tally.mark += 1;
-        tally.largest.clear();
+        self.0.lock().mark += 1;
     }
 
     /// Reads the live entry of `site` since the last mark.
@@ -224,16 +211,6 @@ impl Table {
     /// The count of `site`.
     pub(crate) fn counted(&self, site: Site<'_>) -> usize {
         self.0.lock().counts.get(&key(site)).copied().unwrap_or(0)
-    }
-
-    /// The amount of `site` alive now.
-    pub(crate) fn live(&self, site: Site<'_>) -> usize {
-        self.live_of(site, |live| live.now).unwrap_or(0)
-    }
-
-    /// The most of `site` alive at once since the mark or the last clear.
-    pub(crate) fn peak(&self, site: Site<'_>) -> usize {
-        self.live_of(site, |live| live.peak).unwrap_or(0)
     }
 
     /// The guards of `site` alive now.
@@ -252,18 +229,12 @@ impl Table {
         self.live_of(site, |live| *live.of(thread)).unwrap_or(0)
     }
 
-    /// The largest amount counted at once of `site` since the last mark.
-    pub(crate) fn largest(&self, site: Site<'_>) -> usize {
-        self.0.lock().largest.get(&key(site)).copied().unwrap_or(0)
-    }
-
-    /// Sets the count of `site` to zero and its peaks to what is alive now.
+    /// Sets the count of `site` to zero and its peak of guards to the guards alive now.
     pub(crate) fn clear(&self, site: Site<'_>) {
         let key = key(site);
         let mut tally = self.0.lock();
         let _ = tally.counts.remove(&key);
         if let Some(live) = tally.live.get_mut(&key) {
-            live.peak = live.now;
             live.peak_guards = live.guards;
         }
     }
@@ -352,12 +323,6 @@ impl Table {
     /// Removes the hooks added by [`Table::once`] that still wait at `site`.
     pub(crate) fn forget(&self, site: Site<'_>) {
         let wanted = key(site);
-        self.remove(|(_, at, _)| *at == Some(wanted));
-    }
-
-    /// Removes the hooks added by [`Table::once_at`] that still wait under `name`.
-    pub(crate) fn forget_named(&self, name: &str) {
-        let wanted = named(name);
         self.remove(|(_, at, _)| *at == Some(wanted));
     }
 }
@@ -508,7 +473,6 @@ impl Drop for Guard {
         if let Some(live) = tally.live.get_mut(&self.key)
             && live.mark == self.mark
         {
-            live.now -= self.amount;
             live.guards -= 1;
             *live.of(self.thread) -= self.amount;
         }
@@ -609,10 +573,4 @@ pub(crate) fn waiting_named(name: &str) -> bool {
 /// Removes the hooks added by [`once`] that still wait at `site` in the calling thread's table.
 pub(crate) fn forget(site: Site<'_>) {
     here().forget(site);
-}
-
-/// Removes the hooks added by [`once_at`] that still wait under `name` in the calling thread's
-/// table.
-pub(crate) fn forget_named(name: &str) {
-    here().forget_named(name);
 }
