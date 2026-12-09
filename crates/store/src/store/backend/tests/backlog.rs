@@ -30,8 +30,9 @@ fn next(chain: &Signed, store: &Store, headers: &mut Vec<Header>) -> Result<(), 
     Ok(())
 }
 
-/// With nothing frozen, the held limit refuses an import at once; with a generation frozen and
-/// the backlog at `BACKLOG_BLOCKS`, the import waits, and the drain resumes it.
+/// With nothing frozen, an import past the held limit commits the rest of the segment above the
+/// committed head, which GRANDPA's head does not follow; with a generation frozen and the backlog
+/// at `BACKLOG_BLOCKS`, the import waits, and the drain resumes it.
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -48,15 +49,16 @@ fn held_import_waits_for_the_drain() {
     for _ in 0..UNFINALIZED_BLOCKS {
         next(&chain, &store, &mut headers).unwrap();
     }
-    let refused =
-        sp_blockchain::Error::from(next(&chain, &store, &mut headers).unwrap_err()).to_string();
-    assert!(refused.contains(&StoreError::TooManyUnfinalizedBlocks.to_string()), "{refused}");
-    assert_eq!(store.import_waits(), 0);
-
-    // The first batch ends its segment and drains; the second spans two whole segments, which
-    // freeze, and five blocks of the next.
+    next(&chain, &store, &mut headers).unwrap();
     let segment = crate::store::SEGMENT_BLOCKS;
     let first = usize::try_from(segment - 1 - headers[0].number % segment).unwrap();
+    assert_eq!(store.head(), Some((headers[first].number, headers[first].hash())));
+    assert_eq!(store.finalized_head(), Some((headers[0].number, headers[0].hash())));
+    assert_eq!(store.tree.read().len(), UNFINALIZED_BLOCKS + 1 - first);
+    assert_eq!(store.import_waits(), 0);
+
+    // The first batch finalizes the committed segment, which drains; the second spans two whole
+    // segments, which freeze, and five blocks of the next.
     finalize(&store, &route(&headers, 1..=first), chain.justify(&headers[first]), Vec::new())
         .unwrap();
     crate::store::tests::drain(&store);

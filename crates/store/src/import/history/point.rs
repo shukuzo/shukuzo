@@ -3069,9 +3069,9 @@ pub(crate) mod tests {
         )];
         generation.append(&changes).unwrap();
         let mut published = store.core().facts();
-        published.finalized = Some((1, H256([1; 32])));
+        published.committed = Some(crate::store::CommittedHead::new(1, H256([1; 32])));
         published.held =
-            crate::state::held::tests::undrained(0, published.finalized.as_ref(), &changes);
+            crate::state::held::tests::undrained(0, published.committed.as_ref(), &changes);
         published.generations =
             Arc::new(vec![crate::store::LiveGeneration { ordinal: 0, blocks: 1..=1, generation }]);
         store.core().install(store.core().opened(published).unwrap());
@@ -4796,7 +4796,7 @@ pub(crate) mod tests {
         let code = crate::import::tests::kept::runtime(false);
         let (_directory, store, _) =
             crate::import::tests::kept::history([code.clone(), code.clone(), code.clone(), code]);
-        let head = store.core().published.load().published.finalized.unwrap().0;
+        let head = store.core().published.load().published.committed.unwrap().number();
         assert!(crate::state::kept::flat_available(&store.core().published.load().published, head));
         let prefix = storage::encode_storage_key_prefix("Kept", "Second");
         let key = [prefix.as_slice(), &[9; 32]].concat();
@@ -4898,7 +4898,7 @@ pub(crate) mod tests {
                 }
             }
         };
-        let head = store.core().published.load().published.finalized.unwrap().0;
+        let head = store.core().published.load().published.committed.unwrap().number();
         agree(head);
         agree(head - 1);
         let _ = store.close().unwrap();
@@ -4964,7 +4964,7 @@ pub(crate) mod tests {
             write.commit().unwrap();
             let empty = crate::File::import(&mut &[][..]).unwrap();
             let mut published = store.core().facts();
-            published.finalized = Some((1, H256([1; 32])));
+            published.committed = Some(crate::store::CommittedHead::new(1, H256([1; 32])));
             published.held = crate::state::held::tests::over(1);
             for number in 0..unrelated {
                 let mut other = [0_u8; 32];

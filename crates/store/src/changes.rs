@@ -944,11 +944,6 @@ impl Changes {
         self.merkle_and_version & !VERSION_BIT
     }
 
-    /// Every item: the storage rows, then the merkle rows.
-    pub(crate) fn items(&self) -> u32 {
-        narrow(self.ends.len())
-    }
-
     /// The owned merkle delta, for `MerkleValues::apply`, which consumes one.
     pub(crate) fn merkle_delta(&self) -> crate::unfinalized::MerkleDelta {
         self.merkle_rows()
@@ -1022,6 +1017,11 @@ pub(crate) mod tests {
     use super::*;
 
     impl Changes {
+        /// Every item: the storage rows, then the merkle rows.
+        pub(crate) fn items(&self) -> u32 {
+            narrow(self.ends.len())
+        }
+
         /// The exact byte length of the flat values buffer.
         pub(crate) fn values_len(&self) -> usize {
             self.values.len()

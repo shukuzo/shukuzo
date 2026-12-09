@@ -991,7 +991,7 @@ impl Rows {
             clippy::disallowed_methods,
             reason = "without a finalized head the body source has no blocks beyond genesis"
         )]
-        let finalized = published.published.finalized.map_or(0, |(number, _)| number);
+        let finalized = published.published.committed.map_or(0, |head| head.number());
         // reason: the cursor keeps a copy of a body's four-byte key.
         let held = self.retained() + call.rollback_bytes + call.cursor_bytes + 4;
         let (output, visit) = (call.output, &mut call.visit);

@@ -14,6 +14,7 @@ use std::sync::Arc;
 type Executor =
     LocalCallExecutor<Block, prepare::Backend, shukuzo_executor::Executor<HostFunctions>>;
 pub(crate) struct RuntimeCalls {
+    store: Arc<Store>,
     backend: Arc<prepare::Backend>,
     executor: Executor,
     client: Arc<Client>,
@@ -54,9 +55,6 @@ impl CallApiAt<Block> for RuntimeCalls {
     }
 }
 
-/// A verified first successor handed from the bound's proof task to the prepared import.
-pub(crate) const PROVEN_SUCCESSOR: &[u8] = b"shukuzo-proven-successor";
-
 /// The live import keeps one private execution context; all clones serialize on the Store.
 #[derive(Clone)]
 pub struct Import {
@@ -90,7 +88,7 @@ impl Import {
             ExecutionExtensions::new(None, Arc::new(wasm)),
         )?;
         Ok(Self {
-            context: Arc::new(RuntimeCalls { backend, executor, client }),
+            context: Arc::new(RuntimeCalls { store: Arc::clone(store), backend, executor, client }),
             inner,
             received: None,
         })
@@ -166,33 +164,25 @@ fn check_received(
     Ok(())
 }
 
-/// Hands `result` to the import of `hash`, as the proven first successor when the bound's proof
-/// task handed one.
-fn publish<'backend>(
-    backend: &'backend prepare::Backend,
-    block: &mut BlockImportParams<Block>,
-    hash: &H256,
-    result: prepare::Prepared,
-) -> Result<prepare::Handed<'backend>, sp_consensus::Error> {
-    if !block.intermediates.contains_key(PROVEN_SUCCESSOR) {
-        return Ok(backend.publish(hash, result));
-    }
-    let target =
-        block.remove_intermediate::<shukuzo_store::finality::Finalized>(PROVEN_SUCCESSOR)?;
-    if target.hash() != *hash {
-        return Err(sp_consensus::Error::InvalidIntermediate);
-    }
-    Ok(backend.publish_successor(result, target))
-}
-
 #[jsonrpsee::core::async_trait]
 impl BlockImport<Block> for Import {
     type Error = sp_consensus::Error;
+    /// The Client's check, then missing state for a block branching below the committed head,
+    /// which sync drops without penalty where import would fail.
     async fn check_block(
         &self,
         block: BlockCheckParams<Block>,
     ) -> Result<ImportResult, Self::Error> {
-        self.context.client.check_block(block).await
+        let (parent, number) = (block.parent_hash, block.number);
+        let checked = self.context.client.check_block(block).await?;
+        if !matches!(checked, ImportResult::Imported(_)) {
+            return Ok(checked);
+        }
+        match self.context.store.below_committed(&parent, number) {
+            Ok(Some(_)) => Ok(ImportResult::MissingState),
+            Ok(None) => Ok(checked),
+            Err(failure) => Err(sp_consensus::Error::ClientImport(format!("{failure}"))),
+        }
     }
     #[expect(
         clippy::await_holding_lock,
@@ -218,8 +208,6 @@ impl BlockImport<Block> for Import {
         }
         let hash = block.post_hash();
         let checked = self
-            .context
-            .client
             .check_block(BlockCheckParams {
                 hash,
                 number: block.header.number,
@@ -259,7 +247,7 @@ impl BlockImport<Block> for Import {
             self.context.backend.scope(),
         )
         .map_err(|failure| sp_consensus::Error::ClientImport(format!("{}", api_error(failure))))?;
-        let _published_guard = publish(&self.context.backend, &mut block, &hash, result)?;
+        let _published_guard = self.context.backend.publish(&hash, result);
         block.state_action =
             StateAction::ApplyChanges(sc_consensus::StorageChanges::Changes(changes));
         self.inner.import_block(block).await

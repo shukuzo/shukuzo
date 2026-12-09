@@ -111,10 +111,10 @@ impl Pruning {
         }
     }
 
-    /// The first of the blocks through `head` whose body the declaration keeps.
-    pub(crate) fn first_body(&self, head: u32) -> u32 {
+    /// The first of the blocks through the finalized `head` whose body the declaration keeps.
+    pub(crate) fn first_body(&self, head: &crate::store::FinalHead) -> u32 {
         match self.blocks {
-            Some(count) => head.saturating_sub(count.get() - 1),
+            Some(count) => head.number().saturating_sub(count.get() - 1),
             None => 0,
         }
     }

@@ -48,6 +48,14 @@ pub(crate) fn authority_set_at(
     AuthoritySet::with_checkpoint(&forks, checkpoint.as_ref())
 }
 
+/// `authorities` with its finalized head at `header`, where a fixture places the head without
+/// folding the chain to it.
+pub(crate) fn finalized_at(mut authorities: AuthoritySet, header: &Header) -> AuthoritySet {
+    let finalized = Finalized::retained(header, &header.hash(), None, None).unwrap();
+    authorities.head = crate::finality::Head::Finalized(finalized);
+    authorities
+}
+
 #[test]
 fn warp_finality_retains_verified_bytes_without_decoding_justifications() {
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
@@ -1169,11 +1177,13 @@ fn captured_finalized_reads_keep_their_head_and_justification() {
     let proof = justification::justification(expected.header(), &[key], 1, 0).encode();
     store.append_justification(expected.hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
     assert_eq!(store.authority_set().head().unwrap().justification(), Some(proof.as_slice()),);
-    let finalized = captured.published.finalized.map(|(number, _)| number);
+    let finalized = captured.published.committed.map(|head| head.number());
+    let committed = finalized.expect("the capture has a committed head");
     for observed in [
-        super::committed(
+        super::at(
             &store,
             crate::finality::HeaderTables { blocks: &blocks, published: &captured.published },
+            committed,
             finalized,
         )
         .unwrap()
@@ -1190,9 +1200,10 @@ fn captured_finalized_reads_keep_their_head_and_justification() {
         assert_eq!(observed, *expected, "the captured proof belongs to its publication");
     }
     append(&store, &states[1..=10]);
-    let observed = super::committed(
+    let observed = super::at(
         &store,
         crate::finality::HeaderTables { blocks: &blocks, published: &captured.published },
+        committed,
         finalized,
     )
     .unwrap()
@@ -1662,7 +1673,7 @@ fn closed_point_headers_read_their_payloads() {
     let (_directory, store, states) = closed_headers();
     let expected = states.iter().find(|state| state.header().number == 4090).unwrap();
     let published = store.core().published.load_full();
-    let finalized = published.published.finalized.map(|(number, _)| number);
+    let finalized = published.published.committed.map(|head| head.number());
     let super::Row { header, proof, encoded } = super::header_from_at(
         &store.chain().genesis_hash(),
         super::HeaderTables {
@@ -1692,7 +1703,7 @@ fn closed_header_workspace_is_released_between_reads() {
     let budget = Arc::new(shukuzo_core::memory::Budget::new(2 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let published = store.core().published.load_full();
-    let finalized = published.published.finalized.map(|(number, _)| number);
+    let finalized = published.published.committed.map(|head| head.number());
     let tables = super::HeaderTables {
         blocks: published.blocks().unwrap(),
         published: &published.published,

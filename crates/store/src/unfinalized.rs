@@ -177,19 +177,18 @@ fn folded<K: PartialEq, V>(
     same
 }
 
-/// Blocks a store holds above its finalized head.
+/// The depth of the best chain a store holds above its committed head.
 ///
-/// Import refuses another while it holds this many, so a stall of finality bounds their memory.
-/// The refusal holds them until a peer proves a descendant final, however far beyond them, and
-/// that proof finalizes them by ancestry; import goes on once finality passes them. A single
-/// finality transaction may cross several file ranges.
+/// Past it the store commits the lowest `SEGMENT_BLOCKS` of its best chain, as `sc-client-db`
+/// canonicalizes the best chain's blocks below its pruning delay (`lib.rs:1438-1459`), so a stall
+/// of finality holds at most this many blocks on each branch and import goes on. Before its first
+/// state it has no state to commit, and import refuses another block held without state once it
+/// holds this many.
 pub const UNFINALIZED_BLOCKS: usize = 1024;
 
-/// The change rows the held blocks can hand to one finality commit, as
-/// `generation::change_count` counts them. Import refuses a block past either this count or
-/// `UNFINALIZED_BLOCKS`. The bound is the power of two above twice the 3,387,423 rows of
-/// 1,024 consecutive recorded Finney blocks.
-pub(crate) const UNFINALIZED_INDICES: usize = 1 << 23;
+/// The blocks with state a store holds at one height, as `sc-state-db` holds at most this many
+/// at one level of its non-canonical overlay (`noncanonical.rs:32, 298-305`).
+const SIBLING_BLOCKS: usize = 32;
 
 /// The SCALE header of each block finality or a revert displaced, by hash, as `sc-client-db`
 /// keeps the header of a displaced block.
@@ -459,6 +458,11 @@ pub(crate) struct TreeUpdate {
 }
 
 impl TreeUpdate {
+    /// Removes the leaves a finality displaces from the leaf set afterwards.
+    pub(crate) fn displace_leaves(&mut self, displaced: Vec<(u32, H256)>) {
+        self.leaves.remove_displaced_leaves(FinalizationOutcome::new(displaced.into_iter()));
+    }
+
     /// The update to `leaves` and `best` that changes no block.
     fn new(leaves: Leaves, best: Option<&H256>) -> Self {
         Self {
@@ -628,7 +632,7 @@ impl Tree {
     }
 
     /// The update an operation makes over the finalized `head`: `imported` held under the next
-    /// import order and refused once `UNFINALIZED_BLOCKS` are held, or replacing a unfinalized block of
+    /// import order, or replacing a unfinalized block of
     /// its hash in its place, as `sc-client-db` writes a block imported again, unless only the
     /// unfinalized block has state; the blocks `finality` finalizes committed and those it displaces
     /// kept as headers, an imported block not descending from the head displaced with them; and
@@ -693,48 +697,9 @@ impl Tree {
         Ok(update)
     }
 
-    /// Admits the verified child of the finalized head while GRANDPA still owns its finalization.
-    /// Every held block is on a different fork when the child itself is absent. The executed
-    /// child and the displacement of those forks are written in the same transaction.
-    pub(crate) fn proven_successor(
-        &self,
-        mut block: Imported,
-        proof: &[u8],
-    ) -> Result<TreeUpdate, StoreError> {
-        let hash = block.hash;
-        if self.blocks.contains_key(&hash)
-            || !self.children(&hash).is_empty()
-            || block.state.is_none()
-        {
-            return Err(StoreError::InvalidBlock { hash });
-        }
-        if indexed(&block) > UNFINALIZED_INDICES {
-            return Err(StoreError::TooManyIndexNodes);
-        }
-        let justification = (sp_consensus_grandpa::GRANDPA_ENGINE_ID, Vec::from(proof));
-        if let Some(proofs) = &mut block.justifications {
-            if !proofs.append(justification)
-                && proofs.get(sp_consensus_grandpa::GRANDPA_ENGINE_ID).map(Vec::as_slice)
-                    != Some(proof)
-            {
-                return Err(StoreError::InvalidHeaderPath);
-            }
-        } else {
-            block.justifications = Some(Justifications::from(justification));
-        }
-        let mut leaves = Leaves::new();
-        let _ = leaves.import(hash, block.header.number, block.header.parent_hash);
-        let mut update = TreeUpdate::new(leaves, Some(&hash));
-        block.order = self.imported + 1;
-        let child = Arc::new(block);
-        update.changes = Some(Arc::clone(&child));
-        update.imported = Some(child);
-        update.displaced.extend(self.blocks.values().cloned());
-        Ok(update)
-    }
-
     /// The imported block and the block with new or upgraded state as the tree holds them
-    /// afterwards, refused beyond the bounds on held blocks and index nodes.
+    /// afterwards; a new block without state is refused past `UNFINALIZED_BLOCKS`, and a block
+    /// gaining state past `SIBLING_BLOCKS` at its height.
     fn admitted(&self, imported: Option<Imported>) -> Result<Admitted, StoreError> {
         let (imported, changes) = match imported {
             Some(mut block) => match self.blocks.get(&block.hash) {
@@ -749,16 +714,22 @@ impl Tree {
                 Some(held) => {
                     block.order = held.order;
                     let upgraded = held.state.is_none() && block.state.is_some();
+                    if upgraded {
+                        self.admits_sibling(block.header.number)?;
+                    }
                     if held.state.is_some() {
                         block.state.clone_from(&held.state);
                     }
                     let block = Arc::new(block);
                     (Some(Arc::clone(&block)), if upgraded { Some(block) } else { None })
                 }
-                None if self.blocks.len() >= UNFINALIZED_BLOCKS => {
+                None if block.state.is_none() && self.blocks.len() >= UNFINALIZED_BLOCKS => {
                     return Err(StoreError::TooManyUnfinalizedBlocks);
                 }
                 None => {
+                    if block.state.is_some() {
+                        self.admits_sibling(block.header.number)?;
+                    }
                     block.order = self.imported + 1;
                     let block = Arc::new(block);
                     (Some(Arc::clone(&block)), Some(block))
@@ -766,17 +737,6 @@ impl Tree {
             },
             None => (None, None),
         };
-        if let Some(block) = &imported {
-            let others = self
-                .blocks
-                .values()
-                .filter(|held| held.hash != block.hash)
-                .map(|held| indexed(held.as_ref()))
-                .sum::<usize>();
-            if others.saturating_add(indexed(block)) > UNFINALIZED_INDICES {
-                return Err(StoreError::TooManyIndexNodes);
-            }
-        }
         Ok(Admitted { imported, changes })
     }
 
@@ -859,14 +819,22 @@ impl Tree {
     ) -> Result<(u32, TreeUpdate), StoreError> {
         #[expect(
             clippy::disallowed_methods,
-            reason = "with no held best block the best is the finalized head, as `sc-client-db`'s revert counts from it"
+            reason = "with no held best block the best is the tree's base, the head `sc-client-db`'s revert counts from"
         )]
         let best = self.best().map_or(*head, |best| (best.header.number, best.hash));
-        // reason: the leaf set of a store with a finalized head holds the head or a block above it.
+        // reason: the leaf set of a store with a finalized head holds the head or a block above
+        // it; a leaf a bound commit cut has no held block to revert, so the highest leaf held or
+        // at the head counts, the last of its height as `LeafSet::highest_leaf` takes it.
         let Some(highest) = self
             .leaves
-            .highest_leaf()
-            .and_then(|(number, hashes)| hashes.last().map(|last| (number, *last)))
+            .hashes()
+            .into_iter()
+            .filter_map(|hash| match self.unfinalized(&hash) {
+                Some(block) => Some((block.header.number, hash)),
+                None if hash == head.1 => Some(*head),
+                None => None,
+            })
+            .max_by_key(|(number, _)| *number)
         else {
             return Err(StoreError::MissingRecord);
         };
@@ -1029,6 +997,28 @@ impl Tree {
         self.blocks.values()
     }
 
+    /// Refuses a block gaining state at `number` where `SIBLING_BLOCKS` held blocks have state.
+    fn admits_sibling(&self, number: u32) -> Result<(), StoreError> {
+        let siblings = self
+            .blocks
+            .values()
+            .filter(|block| block.header.number == number && block.state.is_some())
+            .count();
+        if siblings >= SIBLING_BLOCKS {
+            return Err(StoreError::TooManySiblingBlocks { number });
+        }
+        Ok(())
+    }
+
+    /// Whether the best block is more than `UNFINALIZED_BLOCKS` above the committed head
+    /// `committed`.
+    pub(crate) fn over_bound(&self, committed: u32) -> bool {
+        self.best().is_some_and(|best| {
+            usize::try_from(best.header.number - committed)
+                .is_ok_and(|depth| depth > UNFINALIZED_BLOCKS)
+        })
+    }
+
     pub(crate) fn canonical_blocks(&self) -> impl Iterator<Item = &Arc<Imported>> {
         core::iter::successors(self.best(), |block| self.blocks.get(&block.header.parent_hash))
     }
@@ -1088,14 +1078,6 @@ impl Tree {
     /// The lowest pinned block, below which pruning may remove history.
     pub(crate) fn lowest_pin(&self) -> Option<u32> {
         self.pins.values().map(|(number, _, _)| *number).min()
-    }
-}
-
-/// The change rows `block` brings to finality, zero without state.
-fn indexed(block: &Imported) -> usize {
-    match &block.state {
-        Some((materialized, _)) => crate::generation::change_count(&materialized.changes),
-        None => 0,
     }
 }
 
@@ -2496,76 +2478,91 @@ mod tests {
         assert_eq!(held.changes.children_len(), 0);
     }
 
+    /// The held blocks pass their bound by the best chain's depth above the committed head alone,
+    /// whatever their change rows or their forks, and import refuses a block gaining state past
+    /// `SIBLING_BLOCKS` at its height while it admits one without state.
     #[test]
-    fn held_index_nodes_are_bounded() {
-        let per = crate::unfinalized::UNFINALIZED_INDICES / crate::unfinalized::UNFINALIZED_BLOCKS;
-        let changes = |rows: usize| {
-            Arc::new(
-                crate::changes::Changes::new(
-                    1,
-                    StateVersion::V1,
-                    vec![(Vec::new(), None); rows],
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .unwrap(),
+    fn held_blocks_pass_their_bound_by_depth() {
+        let bound = crate::unfinalized::UNFINALIZED_BLOCKS as u32;
+        // Rows enough that 1,024 blocks hold more than 2^23 of them; rows do not bound the tree.
+        let rows = (1 << 23) / crate::unfinalized::UNFINALIZED_BLOCKS + 1;
+        let changes = Arc::new(
+            crate::changes::Changes::new(
+                1,
+                StateVersion::V1,
+                vec![(Vec::new(), None); rows],
+                Vec::new(),
+                Vec::new(),
             )
-        };
-        let header = |number: u32| Header {
+            .unwrap(),
+        );
+        let header = |number: u32, fork: u8| Header {
             number,
             parent_hash: H256::zero(),
-            state_root: H256::zero(),
+            state_root: H256::repeat_byte(fork),
             extrinsics_root: H256::zero(),
             digest: Default::default(),
         };
-        let materialized = |changes: Arc<crate::changes::Changes>| {
-            Arc::new(Materialized {
-                before_ethereum: false,
-                header: header(1),
-                hash: header(1).hash(),
-                overlay: crate::state::BlockOverlay::new(
-                    Arc::new(crate::state::NonCanonicalOverlay::default()),
-                    Arc::clone(&changes),
-                    Some(crate::nodes::head::Head::default()),
-                ),
-                changes,
-                code: None,
-            })
-        };
-        let block = |number: u32, state: &Arc<Materialized>| crate::unfinalized::Imported {
-            header: header(number),
-            hash: header(number).hash(),
+        let shared = Arc::new(Materialized {
+            before_ethereum: false,
+            header: header(1, 0),
+            hash: header(1, 0).hash(),
+            overlay: crate::state::BlockOverlay::new(
+                Arc::new(crate::state::NonCanonicalOverlay::default()),
+                Arc::clone(&changes),
+                Some(crate::nodes::head::Head::default()),
+            ),
+            changes,
+            code: None,
+        });
+        let block = |number: u32, fork: u8, state: bool| crate::unfinalized::Imported {
+            header: header(number, fork),
+            hash: header(number, fork).hash(),
             body: None,
             justifications: None,
-            state: Some((Arc::clone(state), StateVersion::V1)),
+            state: state.then(|| (Arc::clone(&shared), StateVersion::V1)),
             order: u64::from(number),
         };
-        // Each held block shares one materialization whose rows make `per` key-index nodes.
-        let shared = materialized(changes(per));
-        assert_eq!(crate::generation::change_count(&shared.changes), per);
         let mut tree = crate::unfinalized::Tree::new(
             crate::unfinalized::Leaves::new(),
             None,
             crate::SeedableRandomState::fixed(),
         );
-        for number in 1..crate::unfinalized::UNFINALIZED_BLOCKS as u32 {
-            let held = block(number, &shared);
-            let _ = tree.blocks.insert(held.hash, Arc::new(held));
-        }
-        let number = crate::unfinalized::UNFINALIZED_BLOCKS as u32;
-        let Err(refused) = tree.update(
-            Some(block(number, &materialized(changes(per + 1)))),
-            crate::unfinalized::Finality::None,
-            None,
-            None,
-        ) else {
-            panic!("a block beyond the held change count is refused");
+        // Every test block's parent is the zero hash, which stands as the finalized head.
+        let root = H256::zero();
+        let import = |tree: &mut crate::unfinalized::Tree, held: crate::unfinalized::Imported| {
+            let best = held.hash;
+            let rows = tree.update(
+                Some(held),
+                crate::unfinalized::Finality::None,
+                Some(&best),
+                Some(&root),
+            )?;
+            let _ = tree.apply(rows);
+            Ok::<_, StoreError>(())
         };
-        assert_eq!(refused.kind(), crate::ErrorKind::Exhausted);
-        assert!(matches!(refused, StoreError::TooManyIndexNodes), "{refused}");
-        let _ = tree
-            .update(Some(block(number, &shared)), crate::unfinalized::Finality::None, None, None)
-            .unwrap();
+        for number in 1..=bound {
+            import(&mut tree, block(number, 1, true)).unwrap();
+            import(&mut tree, block(number, 0, true)).unwrap();
+        }
+        assert!(!tree.over_bound(0), "1,024 blocks deep within the bound, whatever their rows");
+        import(&mut tree, block(bound + 1, 0, true)).unwrap();
+        assert!(tree.over_bound(0), "the best chain passes its depth");
+        assert!(!tree.over_bound(1), "the depth counts from the committed head");
+        // Height 7 holds the two forks with state already.
+        for fork in 2..crate::unfinalized::SIBLING_BLOCKS as u8 {
+            import(&mut tree, block(7, fork, true)).unwrap();
+        }
+        let sibling = crate::unfinalized::SIBLING_BLOCKS as u8;
+        assert!(matches!(
+            import(&mut tree, block(7, sibling, true)),
+            Err(StoreError::TooManySiblingBlocks { number: 7 })
+        ));
+        import(&mut tree, block(7, sibling, false)).unwrap();
+        assert!(matches!(
+            import(&mut tree, block(7, sibling, true)),
+            Err(StoreError::TooManySiblingBlocks { number: 7 })
+        ));
     }
 
     /// `Parents` holds a node only under the hash of its bytes, so a node supplied under another

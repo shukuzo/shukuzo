@@ -266,12 +266,12 @@ fn resolve_in(
     let metadata = read.open_table(crate::store::METADATA)?;
     let start = crate::close::start_at(
         read,
-        current.published.finalized.map(|(number, _)| number),
+        current.published.committed.map(|head| head.number()),
         &metadata,
         store.chain().blocks_per_file(),
     )?
     .map(crate::close::HistoryStart::flat);
-    let head = current.published.finalized.map(|(number, _)| number);
+    let head = current.published.committed.map(|head| head.number());
     // reason: both are options; a pair exists only once the store has a start and a head.
     let available =
         if start.zip(head).is_some_and(|(from, to)| from <= *states.start() && *states.end() <= to)
@@ -473,7 +473,7 @@ fn holds_header(
         current.blocks()?,
         &current.published.catalogue,
         number,
-        current.published.finalized.map(|(head, _)| head),
+        current.published.committed.map(|head| head.number()),
     )?
     .is_some())
 }

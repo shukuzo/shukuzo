@@ -323,13 +323,15 @@ fn commits_in_one_transaction() {
         store.replace_authorities(authorities);
         let published = store.core.published.load_full();
         let read = &published.read;
-        let committed = crate::finality::committed(
+        let committed_number = published.published.committed.map(|head| head.number());
+        let committed = crate::finality::at(
             &store,
             crate::finality::HeaderTables {
                 blocks: &read.open_table(BLOCKS).unwrap(),
                 published: &published.published,
             },
-            published.published.finalized.map(|(number, _)| number),
+            committed_number.unwrap(),
+            committed_number,
         )
         .unwrap()
         .unwrap();

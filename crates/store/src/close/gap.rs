@@ -322,8 +322,11 @@ impl Snapshots {
         let mut result = Self { revision: current.revision, complete: None, awaits: None };
         let Some(target) = target else { return result };
         let point = crate::state::kept::history(&next.catalogue, target);
-        let through =
-            if next.finalized.is_some_and(|(head, _)| head > target) { target + 1 } else { target };
+        let through = if next.committed.is_some_and(|head| head.number() > target) {
+            target + 1
+        } else {
+            target
+        };
         let window = crate::prune::window(store, next).map(|window| *window.start());
         let first = point.map(|point| window.into_iter().fold(point, u32::max));
         result.complete = first.filter(|first| *first < target);

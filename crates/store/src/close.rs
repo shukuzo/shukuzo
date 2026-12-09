@@ -467,7 +467,9 @@ fn awaiting(
     let blocks_per_file = store.chain().blocks_per_file();
     let read = &published.read;
     let store_metadata = read.open_table(crate::store::METADATA)?;
-    let Some((head, _)) = published.published.finalized else { return Ok(None) };
+    let Some(head) = published.published.committed.map(|head| head.number()) else {
+        return Ok(None);
+    };
     let Some(origin) = start_at(read, Some(head), &store_metadata, blocks_per_file)? else {
         return Ok(None);
     };
@@ -543,19 +545,18 @@ fn captures(
 ) -> Result<Captured, StoreError> {
     let end = *closing.blocks().end();
     let captured = store.core().published.load_full();
-    let finalized = captured.published.finalized.map(|(number, _)| number);
+    let finalized = captured.published.committed.map(|head| head.number());
     let (revisions, committed_head) = {
         let captured_rows = captured.read.open_table(crate::block::BLOCKS)?;
         let revisions = Revisions::capture(&captured_rows, origin.headers()..=end, finalized)?;
-        let committed_head = crate::finality::committed(
-            store,
-            crate::finality::HeaderTables {
-                blocks: &captured_rows,
-                published: &captured.published,
-            },
-            finalized,
-        )?
-        .expect("closing has a finalized head");
+        let head = finalized.expect("closing has a committed head");
+        let tables = crate::finality::HeaderTables {
+            blocks: &captured_rows,
+            published: &captured.published,
+        };
+        let Some(committed_head) = crate::finality::at(store, tables, head, finalized)? else {
+            return Err(StoreError::MissingHeader { block: head });
+        };
         (revisions, committed_head)
     };
     let from = since(closing);
@@ -1053,7 +1054,7 @@ fn extrinsics_changes(
     origin: HistoryStart,
 ) -> Result<Vec<Written>, StoreError> {
     let read = &context.published.read;
-    let finalized = context.published.published.finalized.map(|(number, _)| number);
+    let finalized = context.published.published.committed.map(|head| head.number());
     if origin.flat != 0
         && *context.range == file::Range::Snapshot(origin.flat)
         && crate::block::at(&read.open_table(crate::block::BLOCKS)?, origin.flat, finalized)?
@@ -2617,7 +2618,7 @@ impl<
             clippy::disallowed_methods,
             reason = "Before the first committed state, the block-row reader can include only genesis."
         )]
-        let finalized = published.published.finalized.map_or(0, |(number, _)| number);
+        let finalized = published.published.committed.map_or(0, |head| head.number());
         let pins = file_pins(writing, published, kind, &range);
         let segments = merged_segments(writing, published, spilled, kind, &range)?;
         let kept = kept_segments(writing, published, spilled, kind, &range);

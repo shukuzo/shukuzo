@@ -199,10 +199,13 @@ fn an_upgraded_store_keeps_every_key_its_roots_and_its_reads() {
     let (history, child) = written();
     let expected = all(&history.store);
     let expected_roots = roots(&history, &child);
-    let mut history = history.reopened_over(|directory| {
-        downgrade(directory);
-        at_layout_one(directory);
+    let (mut history, lines) = crate::store::tests::logged(|| {
+        history.reopened_over(|directory| {
+            downgrade(directory);
+            at_layout_one(directory);
+        })
     });
+    assert_eq!(lines, ["INFO Upgrading state database flat layout from 1 to 3"]);
     upgraded(&history.store);
     assert_eq!(all(&history.store), expected);
     assert_eq!(roots(&history, &child), expected_roots);
@@ -215,18 +218,21 @@ fn an_upgraded_store_keeps_every_key_its_roots_and_its_reads() {
 }
 
 /// A layout 2 store, whose rows are the current layout's, opens without its branch nodes and with
-/// every key's facts and its state roots unchanged.
+/// every key's facts and its state roots unchanged, logging its upgrade in one line.
 #[test]
 fn a_layout_two_store_opens_without_its_branch_nodes() {
     let (history, child) = written();
     let expected = all(&history.store);
     let expected_roots = roots(&history, &child);
-    let history = history.reopened_over(|directory| {
-        let db = redb::Database::open(directory.join(view::FILE)).unwrap();
-        let write = db.begin_write().unwrap();
-        branch_nodes(&write, upgrade::BRANCHED);
-        write.commit().unwrap();
+    let (history, lines) = crate::store::tests::logged(|| {
+        history.reopened_over(|directory| {
+            let db = redb::Database::open(directory.join(view::FILE)).unwrap();
+            let write = db.begin_write().unwrap();
+            branch_nodes(&write, upgrade::BRANCHED);
+            write.commit().unwrap();
+        })
     });
+    assert_eq!(lines, ["INFO Upgrading state database flat layout from 2 to 3"]);
     upgraded(&history.store);
     assert_eq!(all(&history.store), expected);
     assert_eq!(roots(&history, &child), expected_roots);

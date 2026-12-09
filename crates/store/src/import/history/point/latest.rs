@@ -1574,7 +1574,7 @@ mod tests {
         let prefix = encode_storage_key_prefix("Kept", "Second").to_vec();
         let entry = Entry::Main(Entry::of(&prefix).into_owned());
         let published = store.core().published.load_full();
-        let point = published.published.finalized.unwrap().0;
+        let point = published.published.committed.unwrap().number();
         assert!(crate::state::kept::flat_available(&published.published, point));
         // reason: with no snapshot catalogued at the point, the selection reads it from the
         // flat rows.
@@ -1764,10 +1764,10 @@ mod tests {
         let generation = crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
         generation.append(&changes).unwrap();
         let mut published = store.core().facts();
-        published.finalized = Some((4, sp_core::H256::zero()));
+        published.committed = Some(crate::store::CommittedHead::new(4, sp_core::H256::zero()));
         published.held = crate::state::held::tests::undrained(
             published.drained(),
-            published.finalized.as_ref(),
+            published.committed.as_ref(),
             &changes,
         );
         published.generations =

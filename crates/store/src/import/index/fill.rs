@@ -70,7 +70,10 @@ fn discover(
     else {
         return Ok(None);
     };
-    let (first, closed) = (history.max(*span.start()), (origin.changes() - 1).min(*span.end()));
+    // reason: closing reaches the committed head, and a fill reads up to the finalized one.
+    let Some(finalized) = published.published.finalized() else { return Ok(None) };
+    let closed = (origin.changes() - 1).min(*span.end()).min(finalized.number());
+    let first = history.max(*span.start());
     if closed < first {
         return Ok(Some((Indices::new(), Vec::new())));
     }

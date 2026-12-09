@@ -588,7 +588,7 @@ fn ensure(
 fn producer<'store>(
     store: &'store Store,
     active: &dyn Fn() -> bool,
-) -> Result<parking_lot::MutexGuard<'store, Option<(u32, sp_core::H256)>>, StoreError> {
+) -> Result<parking_lot::MutexGuard<'store, Option<crate::store::CommittedHead>>, StoreError> {
     loop {
         require_active(Some(active))?;
         if let Some(slot) = store.closing().try_lock_for(CLOSING_POLL) {

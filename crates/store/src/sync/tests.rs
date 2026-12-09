@@ -16,25 +16,6 @@ const CHILD: &str = "SHUKUZO_TEST_FAILED_SYNCHRONIZATION_CHILD";
 const TEST: &str = "sync::tests::failed_synchronization_aborts_after_its_error";
 const PATH: &str = "/store/chains/finney/store.redb";
 
-struct StderrLogger;
-
-impl log::Log for StderrLogger {
-    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        eprintln!("{} {}", record.level(), record.args());
-    }
-
-    fn flush(&self) {}
-}
-
-fn log_to_stderr() {
-    log::set_logger(&StderrLogger).unwrap();
-    log::set_max_level(log::LevelFilter::Trace);
-}
-
 /// A pipe, which no file system synchronizes, stands in for a disk whose synchronization fails.
 fn unsynchronizable() -> std::fs::File {
     let (_, writer) = std::io::pipe().unwrap();
@@ -51,7 +32,7 @@ fn failed_synchronization_aborts_after_its_error() {
     )]
     let child = std::env::var_os(CHILD).is_some();
     if child {
-        log_to_stderr();
+        crate::store::tests::log_to_stderr();
         // reason: no test registered the path, so the synchronization is issued and fails.
         super::file(super::testing::observed, &unsynchronizable(), Path::new(PATH));
         eprintln!("synchronization returned");
@@ -321,7 +302,7 @@ fn failed_data_sync_and_directory_open_abort_after_their_error() {
     )]
     let role = std::env::var_os(CHILD);
     if let Some(operation) = role {
-        log_to_stderr();
+        crate::store::tests::log_to_stderr();
         if operation == "data" {
             crate::sync::data(crate::sync::testing::observed, &unsynchronizable(), Path::new(PATH));
         } else {

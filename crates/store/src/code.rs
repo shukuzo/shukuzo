@@ -527,7 +527,7 @@ fn header_in(
         &core.chain.genesis_hash(),
         published,
         number,
-        published.published.finalized.map(|(finalized, _)| finalized),
+        published.published.committed.map(|head| head.number()),
     )
 }
 

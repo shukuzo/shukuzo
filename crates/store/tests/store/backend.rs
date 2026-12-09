@@ -726,14 +726,16 @@ fn client_finality_trusts_sdk_grandpa() {
     );
 }
 
-/// Import refuses a block once `UNFINALIZED_BLOCKS` are held while finality stalls, so the
-/// unfinalized blocks' memory is bounded; finality frees the bound, and import continues.
+/// A finality stall holds the best chain at most `UNFINALIZED_BLOCKS` above the committed head:
+/// past that depth, import commits the held best chain through its first segment end without
+/// finality, and refuses another block held without state, which it cannot commit. GRANDPA then finalizes below the committed head and
+/// past it, and import continues.
 #[test]
 fn finality_stall_is_bounded() {
     let history = History::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = history.open_with_blocks_per_file(directory.path(), 2048);
-    assert!(store.chain().blocks_per_file() as usize > UNFINALIZED_BLOCKS);
+    assert!(store.chain().blocks_per_file() as usize > UNFINALIZED_BLOCKS + 32);
     let _ = bootstrap(&*store, &history.headers[0], &history.states[0]);
     let mut states = vec![history.states[0].clone()];
     let mut headers = vec![history.headers[0].clone()];
@@ -743,8 +745,8 @@ fn finality_stall_is_bounded() {
         headers.push(child(&headers[headers.len() - 1], &state, &[]));
         states.push(state);
     };
-    for _ in 0..UNFINALIZED_BLOCKS {
-        next(&mut headers, &mut states);
+    let executed = |headers: &mut Vec<Header>, states: &mut Vec<Entries>| {
+        next(headers, states);
         let index = headers.len() - 1;
         import(
             &*store,
@@ -755,63 +757,70 @@ fn finality_stall_is_bounded() {
             NewBlockState::Best,
             &[],
         )
-        .unwrap();
+    };
+    let at = |header: &Header| Some((header.number, header.hash()));
+    for _ in 0..UNFINALIZED_BLOCKS {
+        executed(&mut headers, &mut states).unwrap();
     }
+    assert_eq!(store.head(), at(&headers[0]));
+
+    executed(&mut headers, &mut states).unwrap();
+    let end = 2;
+    assert_eq!(headers[end].number, shukuzo_store::SEGMENT_BLOCKS - 1);
+    assert_eq!((store.head(), store.finalized_head()), (at(&headers[end]), at(&headers[0])));
+    assert_eq!(store.info().finalized_hash, headers[0].hash());
+    assert_eq!(store.info().best_hash, headers[UNFINALIZED_BLOCKS + 1].hash());
+    for _ in 1..end {
+        executed(&mut headers, &mut states).unwrap();
+    }
+    assert_eq!(store.head(), at(&headers[end]), "the held blocks are back at their bound");
+
     next(&mut headers, &mut states);
     let index = headers.len() - 1;
-    let refused = sp_blockchain::Error::from(
-        import(
-            &*store,
-            &headers[index],
-            &[],
-            &states[index - 1],
-            &states[index],
+    let unexecuted = || -> Result<(), StoreError> {
+        let mut operation = store.begin_operation()?;
+        operation.set_block_data(
+            headers[index].clone(),
+            Some(Vec::new()),
+            None,
+            None,
             NewBlockState::Best,
-            &[],
-        )
-        .unwrap_err(),
-    )
-    .to_string();
+        )?;
+        Ok(store.commit_operation(operation)?)
+    };
+    let refused = sp_blockchain::Error::from(unexecuted().unwrap_err()).to_string();
     assert!(refused.contains(&StoreError::TooManyUnfinalizedBlocks.to_string()), "{refused}");
     assert_eq!(store.info().best_number, headers[index - 1].number);
     assert_eq!(store.leaves().unwrap(), [headers[index - 1].hash()]);
+    assert_eq!(store.head(), at(&headers[end]));
 
-    let target = &headers[4];
+    let below = &headers[end - 1];
     finalize(
         &*store,
-        &headers[1..=4].iter().map(Header::hash).collect::<Vec<_>>(),
-        justification(target, core::slice::from_ref(&history.key), 1, 0).encode(),
+        &[below.hash()],
+        justification(below, core::slice::from_ref(&history.key), 1, 0).encode(),
         &[],
     )
     .unwrap();
-    assert_eq!(store.info().finalized_hash, target.hash());
-    import(
-        &*store,
-        &headers[index],
-        &[],
-        &states[index - 1],
-        &states[index],
-        NewBlockState::Best,
-        &[],
-    )
-    .unwrap();
-    assert_eq!(store.info().best_hash, headers[index].hash());
-    let finalized = headers[index].clone();
+    assert_eq!((store.head(), store.finalized_head()), (at(&headers[end]), at(below)));
+    let finalized = headers[index - 1].clone();
     finalize(
         &*store,
-        &headers[5..=index].iter().map(Header::hash).collect::<Vec<_>>(),
+        &headers[end..index].iter().map(Header::hash).collect::<Vec<_>>(),
         justification(&finalized, core::slice::from_ref(&history.key), 1, 0).encode(),
         &[],
     )
     .unwrap();
-    assert_eq!(store.info().finalized_hash, finalized.hash());
+    assert_eq!((store.head(), store.finalized_head()), (at(&finalized), at(&finalized)));
+    unexecuted().unwrap();
+    assert_eq!(store.info().best_hash, headers[index].hash());
     assert_eq!(
         store
             .state_at(finalized.hash(), TrieCacheContext::Untrusted)
             .unwrap()
             .storage(b"a")
             .unwrap(),
-        states[index].get(&b"a"[..]).cloned()
+        states[index - 1].get(&b"a"[..]).cloned()
     );
     settle(&store);
 }

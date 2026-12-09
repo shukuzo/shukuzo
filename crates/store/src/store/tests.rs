@@ -1,5 +1,6 @@
 mod faults;
 pub(crate) mod finalization;
+mod format;
 mod overlay;
 pub(crate) mod recovery;
 mod writes;
@@ -11,6 +12,62 @@ impl GenerationQueue {
     pub(crate) fn frozen_generations(&self) -> impl Iterator<Item = &LiveGeneration> {
         self.generations.iter().filter(|generation| self.active != Some(generation.ordinal))
     }
+}
+
+/// Whether the tests' logger writes the records no [`logged`] keeps to stderr.
+static STDERR: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The lines [`logged`] keeps while it runs on this thread.
+    static KEPT: core::cell::RefCell<Option<Vec<String>>> = const { core::cell::RefCell::new(None) };
+}
+
+/// The tests' logger: each record as one line, `LEVEL message`.
+struct Lines;
+
+impl log::Log for Lines {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let line = || format!("{} {}", record.level(), record.args());
+        KEPT.with_borrow_mut(|kept| match kept {
+            Some(lines) => {
+                if record.level() <= log::Level::Info {
+                    lines.push(line());
+                }
+            }
+            None => {
+                if STDERR.load(Ordering::Relaxed) {
+                    eprintln!("{}", line());
+                }
+            }
+        });
+    }
+
+    fn flush(&self) {}
+}
+
+/// Installs the tests' logger once per process and enables `level`.
+fn install(level: log::LevelFilter) {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| log::set_logger(&Lines).unwrap());
+    log::set_max_level(log::max_level().max(level));
+}
+
+/// Writes every record at every level to stderr.
+pub(crate) fn log_to_stderr() {
+    STDERR.store(true, Ordering::Relaxed);
+    install(log::LevelFilter::Trace);
+}
+
+/// `run`'s result and the lines this thread logged at Info and above while it ran.
+pub(crate) fn logged<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    install(log::LevelFilter::Info);
+    KEPT.set(Some(Vec::new()));
+    let result = run();
+    (result, KEPT.take().expect("only logged takes the lines it keeps"))
 }
 
 thread_local! {
@@ -468,7 +525,11 @@ fn file_range_length_is_fixed_before_existing_store_recovery() {
             .unwrap()
             .unwrap()
             .value();
-        assert_eq!(version, 3, "a file range length does not change format identity");
+        assert_eq!(
+            version,
+            crate::format::STORE,
+            "a file range length does not change format identity"
+        );
         let encoded = Vec::from(
             store
                 .core
@@ -1281,7 +1342,7 @@ fn poisoned_commit_rolls_back_and_continues() {
 fn unreadable_code_history_refuses_the_commit_it_would_publish() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Signed::new().open(directory.path(), None);
-    assert!(store.core.published.load().published.finalized.is_some());
+    assert!(store.core.published.load().published.committed.is_some());
     let replaced = store.core.db.begin_write().unwrap();
     let name = code::history::IDENTITIES.name().to_owned();
     let _recorded = replaced.delete_table(code::history::IDENTITIES).unwrap();
@@ -1540,7 +1601,10 @@ fn opening_the_fold_layout_preserves_the_recorded_policy() {
         &crate::testing::RANDOMNESS,
     )
     .expect_err("layout 1 must be refused");
-    assert!(matches!(error, StoreError::UnsupportedVersion { found: Some(1) }));
+    assert!(matches!(
+        error,
+        StoreError::UnsupportedVersion { found: Some(1), opens: crate::format::STORE }
+    ));
     assert_eq!(recorded_policy(directory.path()), before);
 
     let db = Database::open(directory.path().join("store.redb")).unwrap();
@@ -1989,9 +2053,10 @@ pub(crate) fn state(store: &Store) -> Result<BlockTrie<FlatStorage>, StoreError>
     let mut facts = store.core.facts();
     // reason: directly written rows describe the head, so without a generation it has drained.
     if facts.generations.is_empty()
-        && let Some((number, hash)) = facts.finalized
+        && let Some(head) = facts.committed
     {
-        facts.held = HeldBlocks::new(&crate::block::Key { number, hash: hash.0 }, None);
+        let head = crate::block::Key { number: head.number(), hash: head.hash().0 };
+        facts.held = HeldBlocks::new(&head, None);
     }
     let published = Arc::new(store.core.opened(facts)?);
     BlockTrie::new(
@@ -2001,8 +2066,8 @@ pub(crate) fn state(store: &Store) -> Result<BlockTrie<FlatStorage>, StoreError>
             hold: Some(hold),
             at: published
                 .published
-                .finalized
-                .map(|(number, hash)| crate::block::Key { number, hash: hash.0 }),
+                .committed
+                .map(|head| crate::block::Key { number: head.number(), hash: head.hash().0 }),
             root: published.published.merkle.root(),
             merkle: Some(published.published.merkle.clone()),
             code: None,
@@ -3381,8 +3446,8 @@ fn capture_state(store: &Store, root: H256) -> BlockTrie<FlatStorage> {
             hold: None,
             at: published
                 .published
-                .finalized
-                .map(|(number, hash)| crate::block::Key { number, hash: hash.0 }),
+                .committed
+                .map(|head| crate::block::Key { number: head.number(), hash: head.hash().0 }),
             root,
             merkle: Some(published.published.merkle.clone()),
             code: None,
@@ -4139,7 +4204,7 @@ fn writable_open_retires_old_index_records_in_all_catalogues() {
     let revision = store.revision();
     let code = {
         let published = store.core().published.load_full();
-        published.published.finalized
+        published.published.committed
     };
     drop(store);
 
@@ -4199,7 +4264,7 @@ fn writable_open_retires_old_index_records_in_all_catalogues() {
         assert!(read.open_table(RAW_PENDING).unwrap().get(key).unwrap().is_none());
         assert!(read.open_table(RAW_REPLAY_FILES).unwrap().get(key).unwrap().is_none());
     }
-    assert_eq!(store.core().published.load().published.finalized, code);
+    assert_eq!(store.core().published.load().published.committed, code);
     drop((read, store));
     let store = open(directory.path(), &forks);
     assert_eq!(store.revision(), revision + 1);

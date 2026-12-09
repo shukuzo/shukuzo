@@ -158,7 +158,7 @@ impl<'wanted> Preparation<'wanted> {
             &block_rows,
             &published.published.catalogue,
             base,
-            published.published.finalized.map(|(number, _)| number),
+            published.published.committed.map(|head| head.number()),
         )?;
         if base_header.is_none() {
             return Err(StoreError::MissingHeader { block: base });

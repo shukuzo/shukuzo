@@ -1570,17 +1570,11 @@ fn status_names_the_stores_hold_at_every_interval() {
             "env:ext_probe_missing_version_1",
         )])),
     });
-    let unproven = |awaiting| shukuzo_store::Unproven {
-        finalized: (H256::repeat_byte(1), 8_867_448),
-        best: 8_868_472,
-        limit: shukuzo_store::Limit::Blocks,
-        awaiting,
-    };
-    let limit = shukuzo_store::ImportHold::Limit(unproven(shukuzo_store::Awaiting::Proof));
-    let undeclared =
-        shukuzo_store::ImportHold::Limit(unproven(shukuzo_store::Awaiting::Declaration {
-            block: 8_867_500,
-        }));
+    let branch = shukuzo_store::ImportHold::Branch(shukuzo_store::BelowCommitted {
+        block: 8_867_400,
+        branch: 8_867_399,
+        committed: 8_867_448,
+    });
     for (hold, reason) in [
         (
             code,
@@ -1588,14 +1582,9 @@ fn status_names_the_stores_hold_at_every_interval() {
              which this Shukuzo lacks; a newer Shukuzo runs it",
         ),
         (
-            limit,
-            "holds #8,867,449 to #8,868,472 at its block limit until a peer proves a later \
-             block final",
-        ),
-        (
-            undeclared,
-            "#8,867,500 forces a GRANDPA authority change, which this Shukuzo lacks; a newer \
-             Shukuzo declares it",
+            branch,
+            "#8,867,400 branches at #8,867,399 below committed #8,867,448; if the network \
+             finalized that chain, sync into a new base path",
         ),
     ] {
         let mut informant = Informant::new(started);

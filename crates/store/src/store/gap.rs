@@ -2,7 +2,7 @@ use core::fmt;
 use std::sync::Arc;
 
 use finality_grandpa::voter_set::VoterSet;
-use parity_scale_codec::{Compact, Decode, DecodeAll as _, Encode as _};
+use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
 use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use shukuzo_core::block::Header;
@@ -304,20 +304,25 @@ pub struct Window {
 impl crate::store::Published {
     /// The [`Window`] through this publication's head.
     pub(crate) fn window(&self, store: &Store) -> Window {
-        let head = match self.finalized {
-            Some((number, _)) => Some(number),
-            None => self.authorities.head().map(|head| head.header().number),
-        };
         let start = match crate::prune::committed(self, store.pruning().states) {
             Some(window) => *crate::prune::pinned(store, window).start(),
             None => 0,
         };
-        let bodies = match (head, store.pin_floor()) {
-            (Some(head), Some(pinned)) => store.pruning().first_body(head).min(pinned),
-            (Some(head), None) => store.pruning().first_body(head),
-            (None, _) => 0,
-        };
-        Window { start, bodies, head }
+        let bodies = self.first_body(store.pruning(), store.pin_floor());
+        Window { start, bodies, head: self.finalized().map(|head| head.number()) }
+    }
+
+    /// The first block whose body the history keeps, the one body floor every body read and
+    /// pruning take: the declared count of bodies through the finalized head, no higher than
+    /// `pin`, the lowest block the SDK client pins; genesis before the store's first finalized
+    /// head.
+    pub(crate) fn first_body(&self, pruning: &crate::pruning::Pruning, pin: Option<u32>) -> u32 {
+        let Some(head) = self.finalized() else { return 0 };
+        let first = pruning.first_body(&head);
+        match pin {
+            Some(pinned) => first.min(pinned),
+            None => first,
+        }
     }
 }
 
@@ -354,11 +359,12 @@ impl Store {
     ) -> Result<Option<Ancestry>, StoreError> {
         let committed = self.core.published.load_full();
         let published = &committed.published;
-        let (Some((head, _)), Some(lowest)) = (published.finalized, published.lowest) else {
+        let (Some(head), Some(lowest)) = (published.committed, published.lowest) else {
             return Ok(None);
         };
+        let head = head.number();
         let mut top = through.unwrap_or(head).min(head);
-        let floor = self.pruning().first_body(head).max(lowest).max(1);
+        let floor = published.first_body(self.pruning(), self.pin_floor()).max(lowest).max(1);
         let per_file = self.chain().blocks_per_file();
         while top >= floor {
             let holding = committed.holding(top);
@@ -795,7 +801,7 @@ impl Store {
             self.chain().checkpoint().as_ref(),
         )?
         .with_hasher(*self.hasher());
-        let (events, until) = signal_events(&signals, first, last, fork_list)?;
+        let (events, until) = crate::finality::signal_events(&signals, first, last, fork_list)?;
         drop(signals);
         let mut spans =
             vec![Span { first, set_id: fold.set_id(), voters: fold.voters(), enacted: false }];
@@ -846,51 +852,6 @@ impl Store {
         let sets = Arc::new(Sets { first, signal, fork, until, spans });
         Ok(Derived::Complete { sets, kept })
     }
-}
-
-/// Collects the block numbers where a hard fork, a signal or an enactment can change the set, and
-/// the lowest enactment past `last`, from the signals from `first` through `last`.
-fn signal_events(
-    signals: &redb::ReadOnlyTable<(u32, [u8; size_of::<H256>()]), &[u8]>,
-    first: u32,
-    last: u32,
-    fork_list: &[crate::chain::AuthoritySetHardFork],
-) -> Result<(std::collections::BTreeSet<u32>, Option<u32>), StoreError> {
-    let mut events = std::collections::BTreeSet::from([first]);
-    events.extend(
-        fork_list.iter().map(|hard_fork| hard_fork.block.1).filter(|number| *number <= last),
-    );
-    let mut until: Option<u32> = None;
-    for row in
-        signals.range((first, [0; size_of::<H256>()])..=(last, [u8::MAX; size_of::<H256>()]))?
-    {
-        let (key, value) = row?;
-        let number = key.value().0;
-        let _ = events.insert(number);
-        let logs: Vec<sp_consensus_grandpa::ConsensusLog<u32>> =
-            Decode::decode(&mut value.value())?;
-        for log in logs {
-            let delay = match log {
-                sp_consensus_grandpa::ConsensusLog::ScheduledChange(change)
-                | sp_consensus_grandpa::ConsensusLog::ForcedChange(_, change) => change.delay,
-                sp_consensus_grandpa::ConsensusLog::OnDisabled(_)
-                | sp_consensus_grandpa::ConsensusLog::Pause(_)
-                | sp_consensus_grandpa::ConsensusLog::Resume(_) => continue,
-            };
-            let Some(enact) = number.checked_add(delay) else {
-                return Err(StoreError::BlockNumberOverflow);
-            };
-            if enact <= last {
-                let _ = events.insert(enact);
-            } else {
-                until = Some(match until {
-                    Some(previous) => previous.min(enact),
-                    None => enact,
-                });
-            }
-        }
-    }
-    Ok((events, until))
 }
 
 /// Where spans begin at a block.
@@ -1012,9 +973,9 @@ impl Store {
 
     fn record_body_repair(&self, ancestors: &[Ancestor]) -> Result<(), StoreError> {
         let _closing_guard = self.closing.lock();
-        let window = self.window();
-        let Some(head) = window.head else { return Err(StoreError::MissingHead) };
-        let floor = self.pruning().first_body(head);
+        let Window { start: _, bodies: floor, head: Some(_) } = self.window() else {
+            return Err(StoreError::MissingHead);
+        };
         let ordered: Vec<_> =
             ancestors.iter().rev().filter(|ancestor| ancestor.header.number >= floor).collect();
         let Some(first) = ordered.first() else { return Ok(()) };

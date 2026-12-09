@@ -148,9 +148,10 @@ impl Store {
         None
     }
 
-    /// The hash of block `number`: genesis's, an unfinalized canonical block's from the tree, or
-    /// else `finalized`'s. One tree guard decides and reads the tree, as finality installs its head
-    /// under the tree's write guard: a block the guard's head leaves unfinalized is in its tree.
+    /// The hash of block `number`: genesis's, a held canonical block's from the tree, or else
+    /// `finalized`'s, the committed block's. One tree guard decides and reads the tree, as a commit
+    /// installs its head under the tree's write guard: a block above the guard's base is in its
+    /// tree.
     fn hash_by(
         &self,
         number: u32,
@@ -160,10 +161,11 @@ impl Store {
             return Ok(self.genesis().map(|_| self.chain().genesis_hash()));
         }
         let tree = self.tree.read();
-        if number > self.info_in(&tree, &self.core.published.load()).finalized_number {
+        let published = self.core.published.load();
+        if published.published.base().is_none_or(|(base, _)| number > base) {
             return Ok(tree.canonical(number));
         }
-        drop(tree);
+        drop((tree, published));
         finalized()
     }
 
@@ -176,9 +178,11 @@ impl Store {
 
     /// `chain_info`'s answer from `tree`, read under its guard.
     pub(crate) fn info_in(&self, tree: &Tree, published: &Committed) -> Info<Block> {
-        let finalized_state = published.published.finalized.map(|(number, hash)| (hash, number));
         let head =
             published.published.authorities.head().map(|head| (head.hash(), head.header().number));
+        // reason: the pruning window starts at the finalized head, so its state is kept once
+        // the store has committed state.
+        let finalized_state = published.published.committed.and(head);
         let Some((finalized_hash, finalized_number)) = head else {
             if tree.genesis() {
                 let genesis = self.chain().genesis_hash();
@@ -204,7 +208,8 @@ impl Store {
                 block_gap: None,
             };
         };
-        let (best_number, best_hash) = Self::best_above(tree, &(finalized_number, finalized_hash));
+        let base = published.published.base().unwrap_or((finalized_number, finalized_hash));
+        let (best_number, best_hash) = Self::best_above(tree, &base);
         let number_leaves = tree.leaves().count();
         Info {
             best_hash,
@@ -222,8 +227,8 @@ impl Store {
 
     /// The best-head identity from the same inputs and precedence as SDK chain info.
     pub(crate) fn best_in(&self, tree: &Tree, published: &Committed) -> (u32, H256) {
-        if let Some(head) = published.published.authorities.head() {
-            Self::best_above(tree, &(head.header().number, head.hash()))
+        if let Some(base) = published.published.base() {
+            Self::best_above(tree, &base)
         } else if tree.genesis() {
             (0, self.chain().genesis_hash())
         } else {
@@ -231,12 +236,12 @@ impl Store {
         }
     }
 
-    fn best_above(tree: &Tree, finalized: &(u32, H256)) -> (u32, H256) {
+    fn best_above(tree: &Tree, base: &(u32, H256)) -> (u32, H256) {
         #[expect(
             clippy::disallowed_methods,
-            reason = "with no held best block, `sp_blockchain::Info`'s best is the finalized head, as `sc-client-db`'s meta starts it"
+            reason = "with no held best block, `sp_blockchain::Info`'s best is the tree's base, as `sc-client-db`'s meta starts it at the last canonical block"
         )]
-        tree.best().map_or(*finalized, |best| (best.header.number, best.hash))
+        tree.best().map_or(*base, |best| (best.header.number, best.hash))
     }
 
     /// The header of block `hash`, which finality displaced.
@@ -287,7 +292,7 @@ impl<'read> Read<'read> {
             published.blocks()?,
             &published.published.catalogue,
             number,
-            published.published.finalized.map(|(finalized, _)| finalized),
+            published.published.committed.map(|head| head.number()),
         )?;
         source.map(|source| self.unlocked(|| source.header(number))).transpose()
     }
@@ -372,11 +377,7 @@ impl<'read> Read<'read> {
         let genesis = self.store.chain().genesis_hash() == *hash && self.store.genesis().is_some();
         let number = if genesis { Some(0) } else { published.finalized_number(hash)? };
         let Some(number) = number else { return Ok(None) };
-        let finalized = published.published.finalized.map(|(finalized, _)| finalized);
-        // reason: before the store's first finalized head pruning has removed nothing.
-        if let Some(head) = finalized
-            && !crate::availability::holds_body(self.store, number, head)
-        {
+        if !crate::availability::holds_body(self.store, &published.published, number) {
             return Ok(None);
         }
         self.body_at(&published, number, Some(hash), read)
@@ -462,7 +463,7 @@ impl<'read> Read<'read> {
                 .insert(hash, Arc::new(Decoded { header: Arc::new(header), proofs, appended }));
             return Ok(Some(hash));
         }
-        let finalized = published.published.finalized.map(|(finalized, _)| finalized);
+        let finalized = published.published.committed.map(|head| head.number());
         Ok(crate::block::at(published.blocks()?, number, finalized)?.map(|(hash, _)| hash))
     }
 }
@@ -731,7 +732,7 @@ impl AuxStore for Store {
             .chain(delete.into_iter().map(|key| (Vec::from(*key), None)))
             .collect();
         Ok(self
-            .write_held(&writes, None, |tree, head| {
+            .write_held(&writes, None, None, |tree, head| {
                 tree.update(None, Finality::None, None, head.as_ref().map(|(_, hash)| hash))
             })
             .map_err(|error| self.core.failed(error))?)
@@ -1094,10 +1095,13 @@ mod tests {
         let observed_hash = hash.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(blocked, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
         assert!(matches!(hash_blocked, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
-        assert_eq!(captured.published.finalized, Some((old.finalized_number, old.finalized_hash)));
         assert_eq!(
-            store.core.published.load().published.finalized,
-            Some((left.number, left.hash()))
+            captured.published.committed,
+            Some(crate::store::CommittedHead::new(old.finalized_number, old.finalized_hash))
+        );
+        assert_eq!(
+            store.core.published.load().published.committed,
+            Some(crate::store::CommittedHead::new(left.number, left.hash()))
         );
         assert!(paired, "finalized head is exposed before its tree update");
         let new = store.info();

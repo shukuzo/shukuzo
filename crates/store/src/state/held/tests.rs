@@ -28,11 +28,11 @@ pub(crate) fn over(number: u32) -> HeldBlocks {
 /// generation's blocks, at most a segment.
 pub(crate) fn undrained(
     number: u32,
-    head: Option<&(u32, H256)>,
+    head: Option<&crate::store::CommittedHead>,
     written: &[Arc<Changes>],
 ) -> HeldBlocks {
     let mut held = over(number);
-    let Some(&(head, hash)) = head else { return held };
+    let Some((head, hash)) = head.map(|head| (head.number(), head.hash())) else { return held };
     assert!(head.saturating_sub(number) <= SEGMENT_BLOCKS, "{number} to {head} is no generation");
     let mut parent = H256::zero();
     for above in number + 1..=head {

@@ -76,7 +76,7 @@ fn read(
     )?;
     let origin = crate::close::start_at(
         &published.read,
-        published.published.finalized.map(|(number, _)| number),
+        published.published.committed.map(|head| head.number()),
         published.metadata()?,
         store.chain().blocks_per_file(),
     )?;
@@ -687,7 +687,7 @@ fn block_capture_ignores_unrelated_state_inventory() {
     }
     let _ = write.open_table(RESUME).unwrap().insert(0, (1, header.hash().0)).unwrap();
     let mut published = store.core().facts();
-    published.finalized = Some((1, header.hash()));
+    published.committed = Some(crate::store::CommittedHead::new(1, header.hash()));
     store.commit_flushed(write, published).unwrap();
     let finalized =
         store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
@@ -1034,7 +1034,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
 /// Verifies visible states and interval proofs at the recorded cuts.
 pub(crate) fn assert_intervals(store: &Store) {
     let published = store.core().published.load_full();
-    let Some((head, _)) = published.published.finalized else { return };
+    let Some(head) = published.published.committed.map(|head| head.number()) else { return };
     let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
     let code = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
     let entries = BTreeSet::from([code]);

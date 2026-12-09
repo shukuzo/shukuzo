@@ -65,7 +65,7 @@ impl HeaderSources {
         Ok(Self {
             files,
             rows: Arc::clone(published.block_rows()?),
-            finalized: published.published.finalized.map(|(head, _)| head),
+            finalized: published.published.committed.map(|head| head.number()),
         })
     }
 }
@@ -258,7 +258,7 @@ impl Blocks {
             block_rows,
             &published.published.catalogue,
             self.at.0,
-            published.published.finalized.map(|(number, _)| number),
+            published.published.committed.map(|head| head.number()),
         )?
         .map(|source| {
             source.row(self.at.0, Some(self.appended), self.budget.as_ref(), &mut charge, None)
@@ -893,7 +893,7 @@ pub(crate) fn capture_view(
     crate::availability::requested(&blocks, head_number)?;
     let store = view.store();
     let published = view.committed();
-    let requested = view.body_floor(head_number);
+    let requested = published.published.first_body(store.pruning(), view.pin_floor());
     let body_floor = match &hold {
         crate::store::Hold::Work(lease) => requested.min(lease.number()),
         crate::store::Hold::Read(_) | crate::store::Hold::Captured(_) => requested,

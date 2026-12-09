@@ -562,11 +562,13 @@ impl Downloader {
         if request.direction == Direction::Descending
             && request.fields.contains(BlockAttributes::BODY)
         {
-            // reason: a store that holds import refuses every new block until its hold ends, at
-            // its bound once a proof finalizes held blocks and for code this binary cannot
-            // prepare never, so the send waits before it spends its peer's budget.
+            // reason: a store that holds import for code this binary cannot prepare refuses every
+            // new block for the rest of the process, so the send waits before it spends its
+            // peer's budget; a branch's hold ends with the next block, which this send may bring.
             let mut held = self.store.holding().watch();
-            let released = held.wait_for(Option::is_none).await;
+            let released = held
+                .wait_for(|hold| !matches!(hold, Some(shukuzo_store::ImportHold::Code(_))))
+                .await;
             drop(released.expect("the store holds the sender"));
         }
         if self.admit(peer, &request).await? {

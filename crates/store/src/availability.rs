@@ -452,18 +452,13 @@ pub(crate) fn sources_in(
     })
 }
 
-/// The first body kept by policy or the SDK client's pin floor.
-pub(crate) fn body_floor(store: &Store, head: u32) -> u32 {
-    let first = store.pruning().first_body(head);
-    match store.pin_floor() {
-        Some(pinned) => first.min(pinned),
-        None => first,
-    }
-}
-
-/// Whether the store serves the chain's empty genesis body or a stored body at `block`.
-pub(crate) fn holds_body(store: &Store, block: u32, head: u32) -> bool {
-    block == 0 || (body_floor(store, head)..=head).contains(&block)
+/// Whether `published` serves the chain's empty genesis body or a stored body at `block`: one from
+/// its body floor through its committed head, or any before the store's first finalized head,
+/// when pruning has removed nothing.
+pub(crate) fn holds_body(store: &Store, published: &Published, block: u32) -> bool {
+    let Some(head) = published.committed else { return true };
+    let floor = published.first_body(store.pruning(), store.pin_floor());
+    block == 0 || (floor..=head.number()).contains(&block)
 }
 
 /// Refuses the first captured row where a requested entry is unavailable.
@@ -587,7 +582,8 @@ pub(crate) fn states(
 ) -> Result<(), StoreError> {
     bound(rows, published, through)?;
     if let Some(kept) = crate::prune::window(store, published) {
-        window(rows, *kept.start(), body_floor(store, *kept.end()), through)?;
+        let bodies = published.first_body(store.pruning(), store.pin_floor());
+        window(rows, *kept.start(), bodies, through)?;
     }
     Ok(())
 }
@@ -601,14 +597,16 @@ pub(crate) fn held(
     blocks: &RangeInclusive<u32>,
     entry: &Entry,
 ) -> Result<(), StoreError> {
-    let head = match published.finalized {
-        Some((number, _)) => number,
+    let head = match published.finalized() {
+        Some(head) => head.number(),
         None => *blocks.end(),
     };
     match entry {
         Entry::Extrinsics => {
             let first = (*blocks.start()).max(1);
-            if first <= *blocks.end() && first < body_floor(store, head) {
+            if first <= *blocks.end()
+                && first < published.first_body(store.pruning(), store.pin_floor())
+            {
                 Err(StoreError::MissingBody { block: first })
             } else {
                 requested(blocks, head)
@@ -786,7 +784,7 @@ fn closed(
 ) -> Result<Option<u32>, StoreError> {
     Ok(crate::close::start_at(
         &published.read,
-        published.published.finalized.map(|(number, _)| number),
+        published.published.committed.map(|head| head.number()),
         &published.read.open_table(crate::store::METADATA)?,
         chain.blocks_per_file(),
     )?

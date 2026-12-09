@@ -31,26 +31,29 @@ pub(crate) fn window(
     committed(published, store.pruning().states).map(|window| pinned(store, window))
 }
 
-/// The window's committed part, from no lower than its first kept block.
+/// The window's committed part: from the finalized head's first kept block, so every finalized
+/// reader keeps its states, through the committed head.
 pub(crate) fn committed(
     published: &crate::store::Published,
     states: Option<core::num::NonZeroU32>,
 ) -> Option<RangeInclusive<u32>> {
-    let head = published
-        .finalized
-        .map(|(number, _)| number)
-        .or_else(|| published.authorities.head().map(|head| head.header().number));
-    head.map(|head| first(head, states, published.first_kept)..=head)
+    let head = published.finalized()?;
+    let end = match published.committed {
+        Some(committed) => committed.number(),
+        None => head.number(),
+    };
+    Some(first(&head, states, published.first_kept)..=end)
 }
 
-/// The first block through `head` whose body pruning keeps: the first of the declared count of
-/// bodies, no higher than the lowest block the SDK client pins and the lowest leased block. A
-/// body is kept apart from its block's state, so this is above or below the window's first block.
-fn first_body(store: &Store, head: u32) -> u32 {
-    [store.pin_floor(), store.core().leased()]
-        .into_iter()
-        .flatten()
-        .fold(store.pruning().first_body(head), u32::min)
+/// The first block whose body pruning keeps: the publication's body floor, no higher than the
+/// lowest leased block. A body is kept apart from its block's state, so this is above or below
+/// the window's first block.
+fn first_body(store: &Store, published: &crate::store::Published) -> u32 {
+    let bodies = published.first_body(store.pruning(), store.pin_floor());
+    match store.core().leased() {
+        Some(leased) => bodies.min(leased),
+        None => bodies,
+    }
 }
 
 /// The blocks from `start`, the window's first, that validation has yet to execute, as the range
@@ -77,8 +80,17 @@ fn pin_window(floor: Option<u32>, window: RangeInclusive<u32>) -> RangeInclusive
     }
 }
 
-/// Widening grows from the first kept block; it never restores removed history.
-pub(crate) fn first(head: u32, states: Option<core::num::NonZeroU32>, first_kept: u32) -> u32 {
+/// The window's first block below the finalized `head`. Widening grows from the first kept
+/// block; it never restores removed history.
+pub(crate) fn first(
+    head: &crate::store::FinalHead,
+    states: Option<core::num::NonZeroU32>,
+    first_kept: u32,
+) -> u32 {
+    kept_from(head.number(), states, first_kept)
+}
+
+fn kept_from(head: u32, states: Option<core::num::NonZeroU32>, first_kept: u32) -> u32 {
     crate::probe::count(crate::probe::Site::PruneWindowCalculated, 1);
     match states {
         Some(count) => head.saturating_sub(count.get() - 1),
@@ -606,12 +618,12 @@ fn selected(
         drop(published);
         return settled(store, revision, start);
     }
-    let bodies = first_body(store, head);
+    let bodies = first_body(store, &published.published);
     let unexecuted = unexecuted(&published.published, start);
     let read = &published.read;
     let closing = crate::close::start_at(
         read,
-        published.published.finalized.map(|(number, _)| number),
+        published.published.committed.map(|head| head.number()),
         &read.open_table(crate::store::METADATA)?,
         store.chain().blocks_per_file(),
     )?

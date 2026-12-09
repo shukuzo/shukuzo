@@ -279,7 +279,7 @@ impl Head {
     ) -> Result<Option<Arc<Declaration>>, DataFusionError> {
         let held = match at {
             None => {
-                let published = self.store.head();
+                let published = self.store.finalized_head();
                 match published {
                     Some((_, hash)) => self.held(|head| head.hash() == hash),
                     None => None,
@@ -347,7 +347,7 @@ impl Head {
     /// Holds `declared` when it reads the store's published head, however the caller named that
     /// head, in place of one read at an older catalogue revision or head.
     fn hold(&self, declared: &Arc<Declaration>) {
-        let published = self.store.head();
+        let published = self.store.finalized_head();
         if published.is_none_or(|(_, hash)| hash != declared.tables.head.hash()) {
             return;
         }

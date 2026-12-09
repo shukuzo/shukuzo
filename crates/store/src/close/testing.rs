@@ -341,7 +341,7 @@ fn advance_applied(
         let blocks = published.read.open_table(crate::block::BLOCKS)?;
         let tables =
             crate::finality::HeaderTables { blocks: &blocks, published: &published.published };
-        let head = published.published.finalized.map(|(number, _)| number);
+        let head = published.published.committed.map(|head| head.number());
         let Some(row) = crate::finality::header(store, tables, end, head)? else {
             return Err(StoreError::MissingHeader { block: end });
         };

@@ -25,7 +25,7 @@ fn held(store: &Store) -> BTreeSet<block::Key> {
     let published = store.core.published.load_full();
     let facts = &published.published;
     assert_eq!(*facts.held.base(), finalized(store, facts.drained()));
-    let (head, _) = facts.finalized.unwrap();
+    let head = facts.committed.unwrap().number();
     let mut expected: BTreeSet<_> =
         (facts.drained() + 1..=head).map(|number| finalized(store, number)).collect();
     expected.extend(store.tree.read().stateful());

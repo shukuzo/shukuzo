@@ -149,7 +149,8 @@ pub(crate) fn open(
         }
         opened => opened?,
     };
-    if matches!(layout(&db.begin_read()?)?, Some(upgrade::FROM | upgrade::BRANCHED)) {
+    if let Some(from @ (upgrade::FROM | upgrade::BRANCHED)) = layout(&db.begin_read()?)? {
+        crate::format::upgrading("state database flat layout", from, crate::state::flat::LAYOUT);
         upgrade::upgrade(&db, &writes)?;
     }
     Ok(db)
@@ -182,7 +183,7 @@ pub(crate) fn create(
     let write = db.begin_write()?;
     super::create_state_tables(&write)?;
     let mut metadata = write.open_table(METADATA)?;
-    let _ = metadata.insert(0, crate::format::STORE)?;
+    let _ = metadata.insert(0, crate::format::STATE)?;
     let _ = metadata.insert(FLAT_LAYOUT, crate::state::flat::LAYOUT)?;
     drop(metadata);
     let _ = write.open_table(super::STORE_ID)?.insert((), *identity)?;

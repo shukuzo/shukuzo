@@ -41,7 +41,7 @@ impl Holding<'_> {
     /// The complete state component before applying the public retention bound.
     pub(crate) fn component(&self) -> Option<u32> {
         let published = &self.committed.published;
-        let (head, _) = published.finalized?;
+        let head = published.committed?.number();
         if self.block > head {
             return None;
         }
@@ -92,7 +92,7 @@ impl Holding<'_> {
         if let Some(record) = record {
             return Ok(Some(either::Either::Left(FiledBody::Snapshot(record))));
         }
-        if published.finalized.is_none_or(|(head, _)| number > head) {
+        if published.committed.is_none_or(|head| number > head.number()) {
             return Ok(None);
         }
         let bodies = self.committed.bodies()?;
@@ -213,7 +213,7 @@ pub(crate) fn merkle_source(published: &Published, at: u32) -> Option<MerkleSour
 }
 
 pub(crate) fn flat_available(published: &Published, block: u32) -> bool {
-    published.finalized.is_some_and(|(head, _)| published.drained() <= block && block <= head)
+    published.committed.is_some_and(|head| published.drained() <= block && block <= head.number())
 }
 
 /// The block from which a store keeping every entry keeps every entry's history at `block`: W

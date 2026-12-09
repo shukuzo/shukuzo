@@ -418,11 +418,6 @@ pub(crate) fn written(changes: &Changes, child: Option<&[u8]>, key: &[u8]) -> Op
     if changes.storage_key(index) == key { Some(index) } else { None }
 }
 
-/// The number of change rows counted against finality admission.
-pub(crate) fn change_count(changes: &Changes) -> usize {
-    usize::try_from(changes.items()).expect("a row count fits the address space")
-}
-
 pub(crate) fn storage_indices(changes: &Changes) -> core::ops::Range<u32> {
     0..changes.merkle_item()
 }

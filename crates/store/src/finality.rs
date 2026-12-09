@@ -164,19 +164,6 @@ impl Finalized {
     }
 }
 
-/// The head of `read`, or the authority head when no state has committed.
-pub(crate) fn committed(
-    store: &Store,
-    source: HeaderTables<'_>,
-    finalized: Option<u32>,
-) -> Result<Option<Finalized>, StoreError> {
-    let Some(number) = finalized else { return Ok(source.published.authorities.head().cloned()) };
-    let Some(head) = at(store, source, number, finalized)? else {
-        return Err(StoreError::MissingHeader { block: number });
-    };
-    Ok(Some(head))
-}
-
 /// The authenticated header at one kept number, keeping only its admitted encoding and proof.
 pub(crate) fn at(
     store: &Store,
@@ -201,6 +188,41 @@ pub(crate) fn at(
     capture(&store.chain().genesis_hash(), blocks, &published.catalogue, number, finalized)?
         .map(|held| held.finalized(number, u64::from(published.appended)))
         .transpose()
+}
+
+/// The headers of `published`'s committed blocks after `authorities`' head through `target`
+/// where its set can change, ascending and ending at `target`'s: each signal, enactment and
+/// configured hard fork there, and the enactment the fold awaits. Between them the fold changes
+/// nothing, so folding these alone folds the whole range.
+pub(crate) fn committed_events(
+    store: &Store,
+    published: &crate::store::Committed,
+    authorities: &AuthoritySet,
+    target: u32,
+) -> Result<Vec<Header>, StoreError> {
+    let Some(first) = authorities.head().and_then(|head| head.header().number.checked_add(1))
+    else {
+        return Err(StoreError::InvalidHeaderPath);
+    };
+    let read = &published.read;
+    let forks = store.chain().extension().hard_forks();
+    let (mut events, _) = signal_events(&read.open_table(SIGNALS)?, first, target, forks)?;
+    events.extend(authorities.enacting());
+    let _ = events.insert(target);
+    let blocks = read.open_table(crate::block::BLOCKS)?;
+    let tables = HeaderTables { blocks: &blocks, published: &published.published };
+    let committed = published.published.committed.map(|head| head.number());
+    let mut headers = Vec::with_capacity(events.len());
+    for number in events {
+        if !(first..=target).contains(&number) {
+            continue;
+        }
+        let Some(header) = at(store, tables, number, committed)? else {
+            return Err(StoreError::MissingHeader { block: number });
+        };
+        headers.push(header.header().clone());
+    }
+    Ok(headers)
 }
 
 /// One call's reader of the headers of one store's closed blocks, which `Store::headers` makes.
@@ -434,7 +456,7 @@ pub(crate) fn read_at(
                     &blocks,
                     &catalogue,
                     number,
-                    published.published.finalized.map(|(height, _)| height),
+                    published.published.committed.map(|head| head.number()),
                 )?,
             }
         };
@@ -685,6 +707,11 @@ impl AuthoritySet {
         &self.hasher
     }
 
+    /// The block where the standard change the fold awaits enacts.
+    pub(crate) fn enacting(&self) -> Option<u32> {
+        self.pending.as_ref().map(|(at, ..)| *at)
+    }
+
     /// The last header this set finalized, `None` while it stands at a hard fork.
     pub fn head(&self) -> Option<&Finalized> {
         match &self.head {
@@ -820,8 +847,37 @@ impl AuthoritySet {
         self.set_id == other.set_id && self.voters.set == other.voters.set
     }
 
-    /// Writes this fold as the finalized authority set, in the transaction recording its head,
-    /// and, where the store verified the step, GRANDPA's own record of it: then no block is held
+    /// Keeps in `record` the changes `previous`, GRANDPA's record, holds signalled above this
+    /// fold's head: GRANDPA keeps every pending change over a hard fork, replacing only the set
+    /// (`sc-consensus-grandpa` `import.rs:771-809`), and the fold holds those at or below its
+    /// head. A pending change of the fold precedes them on its chain, which is theirs, so they
+    /// become its children.
+    fn keep_above(&self, record: &mut record::Record, previous: record::Record) {
+        let head = match &self.head {
+            Head::Finalized(head) => head.header().number,
+            Head::HardFork { hash: _, number } => *number,
+        };
+        let mut above = Vec::new();
+        let mut nodes = previous.pending_standard_changes.roots;
+        nodes.reverse();
+        while let Some(node) = nodes.pop() {
+            if node.number > head {
+                above.push(node);
+            } else {
+                nodes.extend(node.children.into_iter().rev());
+            }
+        }
+        match record.pending_standard_changes.roots.first_mut() {
+            Some(pending) => pending.children.extend(above),
+            None => record.pending_standard_changes.roots.extend(above),
+        }
+        record.pending_forced_changes.extend(
+            previous.pending_forced_changes.into_iter().filter(|change| change.canon_height > head),
+        );
+    }
+
+    /// Writes this fold as the finalized authority set with its head, the finalized head, and,
+    /// where the store verified the step, GRANDPA's own record of it: then no block is held
     /// above the head, so GRANDPA's live state is this set, with the earlier sets' ends the store
     /// recorded in `AUTHORITY_SET_CHANGES` as its history. The voter rounds of another set, by id
     /// or authorities, are removed with that record.
@@ -831,6 +887,11 @@ impl AuthoritySet {
         recorder: crate::store::Recorder,
     ) -> Result<(), StoreError> {
         let _ = write.open_table(AUTHORITY_SET)?.insert((), self.recorded().encode().as_slice())?;
+        if let Head::Finalized(head) = &self.head {
+            let _ = write
+                .open_table(crate::store::RESUME)?
+                .insert(crate::store::FINALIZED, (head.header().number, head.hash().0))?;
+        }
         if recorder == crate::store::Recorder::Client {
             return Ok(());
         }
@@ -844,13 +905,16 @@ impl AuthoritySet {
             .get(record::GRANDPA_AUTHORITY_SET)?
             .map(|row| record::Record::read(row.value()))
             .transpose()?;
-        if previous.is_none_or(|previous| {
+        if previous.as_ref().is_none_or(|previous| {
             previous.set_id != self.set_id || previous.current_authorities != self.voters.list
         }) {
             let _ = aux.remove(record::GRANDPA_VOTER_ROUNDS)?;
         }
         let mut record = self.recorded();
         record.authority_set_changes = history;
+        if let (crate::store::Recorder::Fork, Some(previous)) = (recorder, previous) {
+            self.keep_above(&mut record, previous);
+        }
         let _ = aux.insert(record::GRANDPA_AUTHORITY_SET, record.encode().as_slice())?;
         let _ = aux
             .insert(record::GRANDPA_VERSION, record::GRANDPA_CURRENT_VERSION.encode().as_slice())?;
@@ -1553,7 +1617,7 @@ pub(crate) fn scheduled_change(header: &Header) -> Option<ScheduledChange<u32>> 
 
 /// The first forced change `header`'s digest signals and its median, as the SDK's
 /// `find_forced_change` reads it (`import.rs:224-237`).
-fn forced_change(header: &Header) -> Option<(u32, ScheduledChange<u32>)> {
+pub(crate) fn forced_change(header: &Header) -> Option<(u32, ScheduledChange<u32>)> {
     header.digest.convert_first(|log| {
         log.try_to(OpaqueDigestItemId::Consensus(&GRANDPA_ENGINE_ID))
             .and_then(ConsensusLog::try_into_forced_change)
@@ -1638,6 +1702,51 @@ pub(crate) const AUTHORITY_SET_CHANGES: TableDefinition<'_, u64, u32> =
 /// Pruning retires gap rows only after block files keep their headers; signals stay with them.
 pub(crate) const SIGNALS: TableDefinition<'_, (u32, [u8; 32]), &[u8]> =
     TableDefinition::new("grandpa_signals");
+
+/// Collects the block numbers where a hard fork, a signal or an enactment can change the set, and
+/// the lowest enactment past `last`, from the signals from `first` through `last`.
+pub(crate) fn signal_events(
+    signals: &redb::ReadOnlyTable<(u32, [u8; size_of::<H256>()]), &[u8]>,
+    first: u32,
+    last: u32,
+    fork_list: &[AuthoritySetHardFork],
+) -> Result<(std::collections::BTreeSet<u32>, Option<u32>), StoreError> {
+    let mut events = std::collections::BTreeSet::from([first]);
+    events.extend(
+        fork_list.iter().map(|hard_fork| hard_fork.block.1).filter(|number| *number <= last),
+    );
+    let mut until: Option<u32> = None;
+    for row in
+        signals.range((first, [0; size_of::<H256>()])..=(last, [u8::MAX; size_of::<H256>()]))?
+    {
+        let (key, value) = row?;
+        let number = key.value().0;
+        let _ = events.insert(number);
+        let logs: Vec<ConsensusLog<u32>> = parity_scale_codec::Decode::decode(&mut value.value())?;
+        for log in logs {
+            let delay = match log {
+                ConsensusLog::ScheduledChange(change) | ConsensusLog::ForcedChange(_, change) => {
+                    change.delay
+                }
+                ConsensusLog::OnDisabled(_) | ConsensusLog::Pause(_) | ConsensusLog::Resume(_) => {
+                    continue;
+                }
+            };
+            let Some(enact) = number.checked_add(delay) else {
+                return Err(StoreError::BlockNumberOverflow);
+            };
+            if enact <= last {
+                let _ = events.insert(enact);
+            } else {
+                until = Some(match until {
+                    Some(previous) => previous.min(enact),
+                    None => enact,
+                });
+            }
+        }
+    }
+    Ok((events, until))
+}
 
 pub(crate) fn record_signals(write: &WriteTransaction, header: &Header) -> Result<(), StoreError> {
     let mut signals = Vec::new();

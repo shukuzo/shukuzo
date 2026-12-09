@@ -66,11 +66,9 @@ impl ReadView {
         &self.published
     }
 
-    /// The earliest body the publication and its captured SDK pin floor serve.
-    pub(crate) fn body_floor(&self, head: u32) -> u32 {
-        let at = self.head().map(|(number, _)| number).unwrap_or(head);
-        let first = self.store.pruning().first_body(at);
-        self.pin_floor.map(|pinned| first.min(pinned)).unwrap_or(first)
+    /// The SDK client's pin floor at capture.
+    pub(crate) const fn pin_floor(&self) -> Option<u32> {
+        self.pin_floor
     }
 
     /// The state pruning window at capture, including the SDK pin floor.
@@ -80,7 +78,7 @@ impl ReadView {
 
     /// The finalized number and hash in this publication.
     pub fn head(&self) -> Option<(u32, H256)> {
-        self.published.published.finalized
+        self.published.published.finalized().map(|head| (head.number(), head.hash()))
     }
 
     /// The catalogue revision of this publication.
@@ -97,9 +95,9 @@ impl ReadView {
     pub fn finalized(&self, at: Option<&BlockId<Block>>) -> Result<Option<Finalized>, StoreError> {
         let store = &self.store;
         let published = &self.published;
-        let finalized = published.published.finalized.map(|(number, _)| number);
+        let committed = published.published.committed.map(|head| head.number());
         let authorities = Arc::clone(&published.published.authorities);
-        let head = finalized.or_else(|| authorities.head().map(|head| head.header().number));
+        let head = published.published.finalized().map(|head| head.number());
         // reason: KEY_LOOKUP keeps every authenticated header, including closed blocks.
         let number = match at {
             None => head,
@@ -134,7 +132,7 @@ impl ReadView {
             published.blocks()?,
             &published.published.catalogue,
             number,
-            finalized,
+            committed,
         )?;
         let header = source
             .map(|source| source.finalized(number, u64::from(appended)))

@@ -36,6 +36,8 @@ fn code() -> Vec<u8> {
     let authorities = put(&vec![(authority, 1_u64)].encode());
     let key = put(MARKER);
     let unrelated = put(b"unrelated");
+    // The refused block is the second with a one-byte digest, whose number encodes as 8.
+    let refused = unrooted(H256::zero(), 2, 1).encoded_size();
     let data: String = data.iter().map(|byte| format!("\\{byte:02x}")).collect();
     wat::parse_str(format!(r#"(module
         (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
@@ -50,7 +52,10 @@ fn code() -> Vec<u8> {
             (i32.store (i32.const 65500) (local.get $length))
             (call $set (i64.const {key}) (i64.const {written}))
             (drop (call $root (i32.const 1)))
-            (if (i32.eq (i32.load8_u offset=32 (local.get $input)) (i32.const 8)) (then unreachable))
+            (if (i32.and
+                    (i32.eq (i32.load8_u offset=32 (local.get $input)) (i32.const 8))
+                    (i32.eq (local.get $length) (i32.const {refused})))
+                (then unreachable))
             i64.const 0)
         (func (export "Test_root") (param i32 i32) (result i64)
             (call $set (i64.const {key}) (i64.const {unrelated}))
@@ -74,10 +79,14 @@ fn start(path: &std::path::Path) -> (sc_service::Configuration, Arc<Store>, serv
     (config, store, service)
 }
 
-fn block(parent: &Header, number: u32, digest_bytes: usize) -> Block {
-    let mut header = history::header(number, parent.hash(), H256::zero());
+fn unrooted(parent: H256, number: u32, digest_bytes: usize) -> Block {
+    let mut header = history::header(number, parent, H256::zero());
     header.digest.push(DigestItem::Other(vec![9; digest_bytes]));
-    let mut block = Block { header, extrinsics: Vec::new() };
+    Block { header, extrinsics: Vec::new() }
+}
+
+fn block(parent: &Header, number: u32, digest_bytes: usize) -> Block {
+    let mut block = unrooted(parent.hash(), number, digest_bytes);
     let written = u32::try_from(block.encoded_size()).unwrap().to_le_bytes().to_vec();
     block.header.state_root = BlakeTwo256::trie_root(
         vec![(CODE.to_vec(), code()), (MARKER.to_vec(), written)],
@@ -344,6 +353,83 @@ fn prepared_import_reexecutes_existing_block_without_commit_update() {
         assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates, before);
         assert_eq!(shukuzo_store::sync::testing::counts(&store).root_results_held, 0);
         assert_eq!(shukuzo_store::sync::testing::counts(&store).active_preparations, 0);
+        shutdown(service).await;
+    });
+}
+
+/// A block branching below the committed head, whose parent's state the Client still holds, is
+/// answered at the check with missing state, which SDK sync drops without restarting or
+/// penalizing the peer (`chain_sync.rs:762-767`); import then goes on.
+#[test]
+fn a_branch_below_the_committed_head_is_missing_state() {
+    run(async {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (_config, store, mut service) = start(directory.path());
+        let import = service.parts.consensus.clone();
+        let mut headers = vec![store.chain().genesis().clone()];
+        for number in 1..=shukuzo_store::UNFINALIZED_BLOCKS as u32 + 1 {
+            let next = block(headers.last().unwrap(), number, 2);
+            let imported = wait(
+                &mut service,
+                "the block import returns",
+                import.import_block(params(&next, false)),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(imported, ImportResult::Imported(_)));
+            headers.push(next.header);
+        }
+        let committed = shukuzo_store::SEGMENT_BLOCKS - 1;
+        assert_eq!(store.head(), Some((committed, headers[committed as usize].hash())));
+        let parent = &headers[committed as usize - 1];
+        assert_eq!(
+            service.parts.client.block_status(parent.hash()).unwrap(),
+            sp_consensus::BlockStatus::InChainWithState
+        );
+        let branch = block(parent, committed, 3);
+        let incoming = sc_consensus::IncomingBlock {
+            hash: branch.header.hash(),
+            header: Some(branch.header.clone()),
+            body: Some(branch.extrinsics.clone()),
+            indexed_body: None,
+            justifications: None,
+            origin: None,
+            allow_missing_state: false,
+            skip_execution: false,
+            import_existing: false,
+            state: None,
+        };
+        let processed = crate::queue::import(
+            &mut service.task_manager,
+            &mut service.parts.import_queue,
+            sp_consensus::BlockOrigin::NetworkBroadcast,
+            vec![incoming],
+        )
+        .await;
+        assert!(
+            matches!(
+                processed.as_slice(),
+                [(Err(sc_consensus::BlockImportError::MissingState), _)]
+            ),
+            "{processed:?}"
+        );
+        let refused =
+            shukuzo_store::BelowCommitted { block: committed, branch: committed - 1, committed };
+        let holding = store.holding().watch();
+        assert_eq!(*holding.borrow(), Some(shukuzo_store::ImportHold::Branch(refused)));
+        let header =
+            sp_blockchain::HeaderBackend::header(&*service.parts.client, branch.header.hash());
+        assert!(header.unwrap().is_none());
+        let next = block(headers.last().unwrap(), headers.len() as u32, 2);
+        let imported = wait(
+            &mut service,
+            "the next block import returns",
+            import.import_block(params(&next, false)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(imported, ImportResult::Imported(_)));
+        assert!(holding.borrow().is_none());
         shutdown(service).await;
     });
 }

@@ -129,7 +129,7 @@ pub(crate) fn project(
         }
         open_names(published, blocks, &mut names, &mut working, None)?;
     }
-    let head = facts.finalized.map(|(head, _)| head);
+    let head = facts.committed.map(|head| head.number());
     let states = open_states(facts, end, origin);
     let open_code = match (origin, head) {
         (Some(origin), Some(head)) => Some(origin.flat()..=head.min(end)),
@@ -195,8 +195,8 @@ fn open_states(
     end: u32,
     origin: Option<crate::close::HistoryStart>,
 ) -> Ranges {
-    let (Some((head, _)), Some(origin)) = (published.finalized, origin) else { return Vec::new() };
-    let mut states = published.states(end.min(head));
+    let (Some(head), Some(origin)) = (published.committed, origin) else { return Vec::new() };
+    let mut states = published.states(end.min(head.number()));
     for range in &mut states {
         *range = (*range.start()).max(origin.flat())..=*range.end();
     }

@@ -1596,7 +1596,7 @@ fn closing_drops_the_key_index_atomically() {
         // The closing slot names the finalized block its closing reaches, as `Store::close` sets
         // it once the drain is done.
         let mut closing = store.closing.lock();
-        *closing = store.core.published.load().published.finalized;
+        *closing = store.core.published.load().published.committed;
         let last = headers.last().unwrap().number;
         assert_eq!(
             crate::close::close(store, &store.closing_pool).unwrap(),

@@ -352,7 +352,7 @@ fn removal_leaves_its_tries_with_its_readers() {
     ));
     let published = store.core.published.load_full();
     let held: Vec<_> = captured.iter().map(|block| &*block.state.as_ref().unwrap().0).collect();
-    let lease = store.core.lease(published.published.finalized.unwrap().0);
+    let lease = store.core.lease(published.published.committed.unwrap().number());
     let state = store
         .head_state(&published, crate::store::Hold::Read(lease))
         .unwrap()

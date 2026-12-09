@@ -99,7 +99,7 @@ fn messages_name_the_payload_and_not_the_cause() {
         format!("state root at block 3 is {found:?}, another than its header's")
     );
     assert_eq!(
-        StoreError::UnsupportedVersion { found: None }.to_string(),
+        StoreError::UnsupportedVersion { found: None, opens: crate::format::STORE }.to_string(),
         "the database records no store version; keep it and sync into a new base path"
     );
     assert_eq!(
@@ -119,19 +119,33 @@ fn messages_name_the_payload_and_not_the_cause() {
         "flat row derivation version 0 is unsupported; keep it and sync into a new base path"
     );
     assert_eq!(
-        StoreError::UnsupportedVersion { found: Some(crate::format::STORE + 1) }.to_string(),
+        StoreError::UnsupportedVersion {
+            found: Some(crate::format::STORE + 1),
+            opens: crate::format::STORE
+        }
+        .to_string(),
         format!(
-            "store version {} is newer than version {}, the only one this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it",
+            "store version {} is newer than version {}, the newest this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it",
             crate::format::STORE + 1,
             crate::format::STORE
         )
     );
     assert_eq!(
-        StoreError::UnsupportedVersion { found: Some(0) }.to_string(),
-        format!(
-            "store version 0 is older than version {}, the only one this binary opens; keep it and sync into a new base path",
-            crate::format::STORE
-        )
+        StoreError::UnsupportedVersion { found: Some(0), opens: crate::format::STORE }.to_string(),
+        "store version 0 is older than any this binary opens; keep it and sync into a new base path"
+    );
+    assert_eq!(
+        StoreError::MissingHardFork { block: 3_606_000 }.to_string(),
+        "#3,606,000 forces a GRANDPA authority change, which this Shukuzo lacks; a newer Shukuzo declares it"
+    );
+    assert_eq!(
+        StoreError::BranchBelowCommitted(crate::BelowCommitted {
+            block: 3_605_000,
+            branch: 3_604_999,
+            committed: 3_605_504
+        })
+        .to_string(),
+        "#3,605,000 branches at #3,604,999 below committed #3,605,504; if the network finalized that chain, sync into a new base path"
     );
     assert_eq!(
         StoreError::StoreClosed { cause: crate::Cause::Interrupt }.to_string(),

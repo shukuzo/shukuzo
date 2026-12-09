@@ -16,7 +16,7 @@ impl Store {
     /// for the range's close. The closing owner admits nothing.
     pub(crate) fn drain(
         &self,
-        _closing: &MutexGuard<'_, Option<(u32, sp_core::H256)>>,
+        _closing: &MutexGuard<'_, Option<crate::store::CommittedHead>>,
         through: Option<u32>,
     ) -> Result<bool, StoreError> {
         let frozen = self
@@ -58,9 +58,8 @@ impl Store {
                 if next.drained().checked_add(1) != Some(first) {
                     return Err(StoreError::CatalogueMismatch);
                 }
-                let (number, hash) =
-                    next.finalized.expect("a frozen generation holds only finalized blocks");
-                let head = crate::block::Key { number, hash: hash.0 };
+                let head = next.committed.expect("a frozen generation holds only finalized blocks");
+                let head = crate::block::Key { number: head.number(), hash: head.hash().0 };
                 next.held = next.held.drain(&head, *blocks.end());
                 next.generations = Arc::new(
                     next.generations

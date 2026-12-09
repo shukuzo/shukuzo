@@ -38,7 +38,7 @@ pub fn point(
             published: &published.published,
         },
         block..=block,
-        published.published.finalized.map(|(number, _)| number),
+        published.published.finalized().map(|head| head.number()),
     )?;
     // reason: a block whose state is not validated yet, or no longer kept, refuses each
     // requested entry as unavailable before the state is opened.
@@ -128,7 +128,7 @@ pub fn interval(
             published: &published.published,
         },
         from..=to,
-        published.published.finalized.map(|(number, _)| number),
+        published.published.finalized().map(|head| head.number()),
     );
     if let Err(StoreError::MissingHeader { block }) = finalized_path {
         return Err(StoreError::MissingHistory { block });
@@ -520,8 +520,8 @@ pub(crate) fn commitments(
     if publication
         .at(*blocks.end())?
         .published
-        .finalized
-        .is_none_or(|(head, _)| *blocks.end() > head)
+        .finalized()
+        .is_none_or(|head| *blocks.end() > head.number())
     {
         return Err(StoreError::MissingHistory { block: *blocks.start() });
     }

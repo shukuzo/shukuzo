@@ -1231,7 +1231,16 @@ fn reopen_refuses_drained_above_the_finalized_head() {
         if accepted {
             let store = reopened.unwrap();
             assert_eq!(store.core().published.load().published.drained(), drained);
-            assert_eq!(store.core().published.load().published.finalized, head);
+            assert_eq!(
+                store
+                    .core()
+                    .published
+                    .load()
+                    .published
+                    .committed
+                    .map(|head| (head.number(), head.hash())),
+                head
+            );
             assert_eq!(records(&store.core().db), before);
             drop(store);
         } else {

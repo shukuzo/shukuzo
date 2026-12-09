@@ -111,10 +111,21 @@ fn header(number: u32) -> shukuzo_core::block::Header {
     }
 }
 
+/// Moves `store`'s committed and finalized heads to the seeded header `number`.
 fn head(store: &Store, number: u32) {
     let write = store.core().db.begin_write().unwrap();
-    let _ = write.open_table(RESUME).unwrap().insert(0, (number, header(number).hash().0)).unwrap();
+    let mut resume = write.open_table(RESUME).unwrap();
+    for row in [crate::store::COMMITTED, crate::store::FINALIZED] {
+        let _ = resume.insert(row, (number, header(number).hash().0)).unwrap();
+    }
+    drop(resume);
     store.commit_flushed(write, store.core().facts()).unwrap();
+    store.replace_authorities(finalized_through(store, number));
+}
+
+/// `store`'s authority set with its finalized head at the seeded header `number`.
+fn finalized_through(store: &Store, number: u32) -> crate::finality::AuthoritySet {
+    crate::finality::tests::finalized_at(store.authority_set(), &header(number))
 }
 
 fn seed(store: &Store) {
@@ -1051,16 +1062,16 @@ fn availability_follows_pruning() {
 /// genesis and holds at the maximum height, where `head + 1` would overflow.
 #[test]
 fn window_start_holds_at_the_maximum_height() {
-    use crate::prune::first;
-    assert_eq!(first(u32::MAX, None, 0), 0);
-    assert_eq!(first(u32::MAX, recent(1), 0), u32::MAX);
-    assert_eq!(first(u32::MAX, recent(256), 0), u32::MAX - 255);
-    assert_eq!(first(u32::MAX, recent(u32::MAX), 0), 1);
-    assert_eq!(first(10, recent(256), 0), 0);
-    assert_eq!(first(255, recent(256), 0), 0);
-    assert_eq!(first(256, recent(256), 0), 1);
-    assert_eq!(first(256, recent(256), 100), 100);
-    assert_eq!(first(256, recent(16), 100), 241);
+    use crate::prune::kept_from;
+    assert_eq!(kept_from(u32::MAX, None, 0), 0);
+    assert_eq!(kept_from(u32::MAX, recent(1), 0), u32::MAX);
+    assert_eq!(kept_from(u32::MAX, recent(256), 0), u32::MAX - 255);
+    assert_eq!(kept_from(u32::MAX, recent(u32::MAX), 0), 1);
+    assert_eq!(kept_from(10, recent(256), 0), 0);
+    assert_eq!(kept_from(255, recent(256), 0), 0);
+    assert_eq!(kept_from(256, recent(256), 0), 1);
+    assert_eq!(kept_from(256, recent(256), 100), 100);
+    assert_eq!(kept_from(256, recent(16), 100), 241);
 }
 
 #[test]
@@ -1314,11 +1325,13 @@ fn removed_below(store: &Store, block: u32) {
     store.core().install(store.core().opened(published).unwrap());
 }
 
-/// Installs `store`'s publication with its finalized head at `number`, which moves its window.
+/// Installs `store`'s publication with its committed and finalized heads at `number`, which
+/// moves its window.
 fn finalized_at(store: &Store, number: u32) {
     let mut published = store.core().facts();
-    let (_, hash) = published.finalized.expect("the store has a finalized head");
-    published.finalized = Some((number, hash));
+    let hash = published.committed.expect("the store has a committed head").hash();
+    published.committed = Some(crate::store::CommittedHead::new(number, hash));
+    published.authorities = Arc::new(finalized_through(store, number));
     store.core().install(store.core().opened(published).unwrap());
 }
 

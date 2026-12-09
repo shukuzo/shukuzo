@@ -695,45 +695,6 @@ impl fmt::Display for Backfill {
     }
 }
 
-/// The finality of a held block.
-#[derive(Debug)]
-pub enum Finality {
-    /// Held block `block` was finalized on the proof of its descendant `target`.
-    Proven { block: u32, target: u32 },
-}
-
-impl Finality {
-    /// Sends the event's machine fields through tracing; the private operator field lets the
-    /// terminal render the borrowed value without reconstructing it from field names.
-    pub fn emit(&self) {
-        match self {
-            Self::Proven { block, target } => emit!(
-                "shukuzo.operator",
-                self,
-                Level::INFO,
-                "shukuzo::sync",
-                "Finality",
-                finalized = *block,
-                proof = *target
-            ),
-        }
-    }
-
-    fn line(&self) -> String {
-        match self {
-            Self::Proven { block: number, target } => {
-                format!("{} finalized on the proof of {}", block(*number), block(*target))
-            }
-        }
-    }
-}
-
-impl fmt::Display for Finality {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.line())
-    }
-}
-
 /// Historical execution.
 #[derive(Debug)]
 pub enum Execution<'text> {

@@ -59,8 +59,8 @@ impl Status {
             info: store.info_in(&tree, &published),
             commit: published.commit,
             window: published.published.window(store),
-            first_state: published.published.finalized.and_then(|(head, _)| {
-                published.published.states(head).first().map(|range| *range.start())
+            first_state: published.published.committed.and_then(|head| {
+                published.published.states(head.number()).first().map(|range| *range.start())
             }),
             first_complete_block: published.published.complete,
             lowest_block: published.published.lowest,

@@ -920,8 +920,9 @@ pub(crate) fn value_of<T>(
                 bytes: Cow::Borrowed(value.bytes),
             }));
         }
-        let finalized_merkle = published.published.finalized.is_some_and(|(head, _)| head == block)
-            && !published.published.merkle.elements().is_empty();
+        let finalized_merkle =
+            published.published.committed.is_some_and(|head| head.number() == block)
+                && !published.published.merkle.elements().is_empty();
         if merkle.is_none()
             && finalized_merkle
             && published.published.merkle.position(entry.bytes()).is_none()
@@ -2030,7 +2031,7 @@ pub(crate) mod tests {
             ])
             .unwrap();
         let mut published = store.core().facts();
-        published.finalized = Some((2, H256([2; 32])));
+        published.committed = Some(crate::store::CommittedHead::new(2, H256([2; 32])));
         published.generations =
             Arc::new(vec![crate::store::LiveGeneration { ordinal: 0, blocks: 1..=2, generation }]);
         store.core().install(store.core().opened(published).unwrap());
@@ -2088,9 +2089,9 @@ pub(crate) mod tests {
         )];
         generation.append(&changes).unwrap();
         let mut published = store.core().facts();
-        published.finalized = Some((1, H256([1; 32])));
+        published.committed = Some(crate::store::CommittedHead::new(1, H256([1; 32])));
         published.held =
-            crate::state::held::tests::undrained(0, published.finalized.as_ref(), &changes);
+            crate::state::held::tests::undrained(0, published.committed.as_ref(), &changes);
         published.generations =
             Arc::new(vec![crate::store::LiveGeneration { ordinal: 0, blocks: 1..=1, generation }]);
         store.core().install(store.core().opened(published).unwrap());
@@ -3648,7 +3649,7 @@ pub(crate) mod tests {
             crate::close::tests::segment_rows(&store, rows).unwrap();
         }
         let mut published = store.core().facts();
-        published.finalized = Some((2 * blocks - 1, H256::zero()));
+        published.committed = Some(crate::store::CommittedHead::new(2 * blocks - 1, H256::zero()));
         published.held = crate::state::held::tests::over(2 * blocks - 1);
         store.core().install(store.core().opened(published).unwrap());
         let merkle = Kind::Chain(file::Chain::Merkle);

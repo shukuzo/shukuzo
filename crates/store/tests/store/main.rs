@@ -138,7 +138,7 @@ fn store_refuses_unknown_version() {
         let _ = write.open_table(METADATA).unwrap().insert(0, 8).unwrap();
         write.commit().unwrap();
     }
-    let refused = |result: Result<Arc<Store>, StoreError>| matches!(result, Err(error) if error.kind() == ErrorKind::Request && matches!(error, StoreError::UnsupportedVersion { found: Some(8) }));
+    let refused = |result: Result<Arc<Store>, StoreError>| matches!(result, Err(error) if error.kind() == ErrorKind::Request && matches!(error, StoreError::UnsupportedVersion { found: Some(8), opens: shukuzo_store::format::STORE }));
     assert!(refused(open(&path)));
     assert!(refused(Store::open_existing(
         &path,
@@ -158,7 +158,7 @@ fn store_refuses_unknown_version() {
     }
     assert!(matches!(
         open(&path).err().unwrap(),
-        StoreError::UnsupportedVersion { found: Some(99) }
+        StoreError::UnsupportedVersion { found: Some(99), opens: shukuzo_store::format::STORE }
     ));
     {
         let db = Database::open(path.join("store.redb")).unwrap();
@@ -173,10 +173,16 @@ fn store_refuses_unknown_version() {
     }
     let older = open(&path).err().unwrap();
     assert_eq!(older.kind(), ErrorKind::Request);
-    assert!(matches!(older, StoreError::UnsupportedVersion { found: Some(0) }), "{older:?}");
+    assert!(
+        matches!(
+            older,
+            StoreError::UnsupportedVersion { found: Some(0), opens: shukuzo_store::format::STORE }
+        ),
+        "{older:?}"
+    );
     assert_eq!(
         older.to_string(),
-        "store version 0 is older than version 3, the only one this binary opens; keep it and sync into a new base path"
+        "store version 0 is older than any this binary opens; keep it and sync into a new base path"
     );
     let unversioned = root.path().join("unversioned");
     fs::create_dir(&unversioned).unwrap();
@@ -196,7 +202,7 @@ fn store_refuses_unknown_version() {
     }
     assert!(matches!(
         open(&unversioned).err().unwrap(),
-        StoreError::UnsupportedVersion { found: None }
+        StoreError::UnsupportedVersion { found: None, opens: shukuzo_store::format::STORE }
     ));
 }
 
@@ -731,7 +737,10 @@ fn admission_refuses_an_older_store_with_a_positive_pruning_floor() {
     fs::write(pending.join("untouched"), b"unchanged").unwrap();
     let before = store_image(path);
     let opened = open_input(path, &input);
-    assert!(matches!(opened, Err(StoreError::UnsupportedVersion { found: Some(2) })));
+    assert!(matches!(
+        opened,
+        Err(StoreError::UnsupportedVersion { found: Some(2), opens: shukuzo_store::format::STORE })
+    ));
     assert!(store_image(path) == before, "the older store changed before refusal");
 }
 
@@ -747,7 +756,9 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
     let metadata = main.open_table(METADATA).unwrap();
     let flat = metadata.get(14).unwrap().unwrap().value();
     assert_eq!(u32::as_bytes(&flat), [1, 0, 0, 0]);
-    assert_eq!(metadata.get(0).unwrap().unwrap().value(), 3);
+    assert_eq!(metadata.get(0).unwrap().unwrap().value(), 4);
+    let versions = TableDefinition::<u8, u32>::new("state_metadata");
+    assert_eq!(state.open_table(versions).unwrap().get(0).unwrap().unwrap().value(), 3);
     let identity = TableDefinition::<(), [u8; 32]>::new("store_identity");
     assert_eq!(
         main.open_table(identity).unwrap().get(()).unwrap().unwrap().value(),
@@ -857,7 +868,13 @@ fn admission_identifies_a_newer_store_before_open_repairs_it() {
     newer_store(path, true);
     let before = store_image(path);
     let opened = open(path);
-    assert!(matches!(opened, Err(StoreError::UnsupportedVersion { found: Some(99) })));
+    assert!(matches!(
+        opened,
+        Err(StoreError::UnsupportedVersion {
+            found: Some(99),
+            opens: shukuzo_store::format::STORE
+        })
+    ));
     assert!(store_image(path) == before, "ordinary open changed the refused store");
 }
 
@@ -870,7 +887,13 @@ fn admission_identifies_a_newer_store_before_check_repairs_it() {
         let before = store_image(path);
         let checked = Store::check(path, 64 << 20, shukuzo_store::sync::testing::observed);
         assert!(
-            matches!(checked, Err(StoreError::UnsupportedVersion { found: Some(99) })),
+            matches!(
+                checked,
+                Err(StoreError::UnsupportedVersion {
+                    found: Some(99),
+                    opens: shukuzo_store::format::STORE
+                })
+            ),
             "{checked:?}, dirty = {dirty}"
         );
         assert!(store_image(path) == before, "integrity check changed the refused store");

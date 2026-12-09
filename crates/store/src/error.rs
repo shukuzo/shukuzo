@@ -121,6 +121,8 @@ pub enum StoreError {
     BeginTransaction(redb::TransactionError),
     /// A kept file's declaration differs from its catalogue record or from its context.
     BindingMismatch,
+    /// A block's parent is a committed block below the committed head.
+    BranchBelowCommitted(crate::BelowCommitted),
     /// The block at `block` has hash `found`, another than the configuration names.
     BlockHashMismatch {
         /// The block number.
@@ -519,11 +521,15 @@ pub enum StoreError {
     TooManyBlocks,
     /// A body holds more extrinsics than the store records.
     TooManyExtrinsics,
-    /// The unfinalized blocks held while finality stalls would exceed their index nodes.
-    TooManyIndexNodes,
     /// A query exceeds its row limit.
     TooManyRows,
-    /// The unfinalized blocks held while finality stalls would exceed their bound.
+    /// A block with state at `number` would be the 33rd held there, past the siblings
+    /// `sc-state-db` holds at one height (`noncanonical.rs:32, 298-305`).
+    TooManySiblingBlocks {
+        /// The height.
+        number: u32,
+    },
+    /// The blocks held without state before the store's first state would exceed their bound.
     TooManyUnfinalizedBlocks,
     /// zstd refused to train a dictionary.
     TrainDictionary(io::Error),
@@ -639,11 +645,13 @@ pub enum StoreError {
     UnsupportedEventShape,
     /// The store serves no such request.
     UnsupportedRequest,
-    /// The database records store version `found`, or none, and not the version this release
-    /// opens.
+    /// The database records version `found`, or none, and not `opens`, the version this release
+    /// keeps in it.
     UnsupportedVersion {
         /// The recorded version.
         found: Option<u32>,
+        /// The version this release keeps in that database.
+        opens: u32,
     },
     /// The operating system refused a write.
     Write(io::Error),
@@ -715,8 +723,8 @@ impl StoreError {
             | Self::SizeOverflow
             | Self::TooManyBlocks
             | Self::TooManyExtrinsics
-            | Self::TooManyIndexNodes
             | Self::TooManyRows
+            | Self::TooManySiblingBlocks { number: _ }
             | Self::TooManyUnfinalizedBlocks
             | Self::TrieTooDeep
             | Self::DescriptorLimit { files: _, limit: _ }
@@ -761,11 +769,12 @@ impl StoreError {
             | Self::UnsupportedFlatRevision { found: _ }
             | Self::Unpreparable(_)
             | Self::Unsupported(_)
-            | Self::UnsupportedVersion { found: _ } => ErrorKind::Request,
+            | Self::UnsupportedVersion { found: _, opens: _ } => ErrorKind::Request,
             Self::AuthoritySetMismatch { block: _ }
             | Self::AuthoritySetOverflow
             | Self::BindingMismatch
             | Self::BlockHashMismatch { block: _, found: _ }
+            | Self::BranchBelowCommitted(_)
             | Self::BlockNumberOverflow
             | Self::CallRuntime(_)
             | Self::ChangesMismatch
@@ -935,6 +944,7 @@ impl StoreError {
             | Self::BlockHashMismatch { block: _, found: _ }
             | Self::BlockNumberOverflow
             | Self::BlocksPerFileMismatch { stored: _ }
+            | Self::BranchBelowCommitted(_)
             | Self::BuildBatch(_)
             | Self::CallClient(_)
             | Self::CallRuntime(_)
@@ -1061,8 +1071,8 @@ impl StoreError {
             | Self::StoreEmpty
             | Self::TooManyBlocks
             | Self::TooManyExtrinsics
-            | Self::TooManyIndexNodes
             | Self::TooManyRows
+            | Self::TooManySiblingBlocks { number: _ }
             | Self::TooManyUnfinalizedBlocks
             | Self::TrainDictionary(_)
             | Self::TrieTooDeep
@@ -1094,7 +1104,7 @@ impl StoreError {
             | Self::UnsupportedDerivedTable { name: _ }
             | Self::UnsupportedFlatLayout { found: _ }
             | Self::UnsupportedFlatRevision { found: _ }
-            | Self::UnsupportedVersion { found: _ }
+            | Self::UnsupportedVersion { found: _, opens: _ }
             | Self::Write(_) => None,
         }
     }
@@ -1121,8 +1131,12 @@ impl fmt::Display for StoreError {
                 "kept file declaration differs from its catalogue record; keep it and sync into a new base path",
             ),
             Self::BlockHashMismatch { block, found } => {
-                write!(f, "block {block} has hash {found:#x}, another than the configured one")
+                write!(
+                    f,
+                    "block {block} has hash {found:#x}, not the one the configured hard fork names; correct the hard fork, or sync this chain into a new base path"
+                )
             }
+            Self::BranchBelowCommitted(branch) => fmt::Display::fmt(branch, f),
             Self::BlockNumberOverflow => f.write_str("block number overflows"),
             Self::BlocksPerFileMismatch { stored } => {
                 write!(
@@ -1299,7 +1313,8 @@ impl fmt::Display for StoreError {
             ),
             Self::MissingHardFork { block } => write!(
                 f,
-                "adopt the configured hard fork or forced-change checkpoint at block {block} first"
+                "#{} forces a GRANDPA authority change, which this Shukuzo lacks; a newer Shukuzo declares it",
+                crate::store::unsupported::grouped(*block)
             ),
             Self::MissingHead => f.write_str("store holds no head"),
             Self::MissingHeader { block } => write!(f, "no header is kept at block {block}"),
@@ -1399,12 +1414,12 @@ impl fmt::Display for StoreError {
             }
             Self::TooManyBlocks => f.write_str("too many finalized blocks"),
             Self::TooManyExtrinsics => f.write_str("too many extrinsics"),
-            Self::TooManyIndexNodes => {
-                f.write_str("unfinalized blocks exceed their index nodes while finality stalls")
-            }
             Self::TooManyRows => f.write_str("row limit exhausted"),
+            Self::TooManySiblingBlocks { number } => {
+                write!(f, "too many sibling blocks at #{number}")
+            }
             Self::TooManyUnfinalizedBlocks => {
-                f.write_str("too many unfinalized blocks while finality stalls")
+                f.write_str("too many blocks held before the store's first state")
             }
             Self::TrainDictionary(_) => f.write_str("zstd dictionary does not train"),
             Self::TrieTooDeep => write!(
@@ -1482,18 +1497,17 @@ impl fmt::Display for StoreError {
             }
             Self::UnsupportedEventShape => f.write_str("the outer variant does not wrap one pallet event"),
             Self::UnsupportedRequest => f.write_str("the store serves no such request"),
-            Self::UnsupportedVersion { found: None } => {
+            Self::UnsupportedVersion { found: None, opens: _ } => {
                 f.write_str("the database records no store version; keep it and sync into a new base path")
             }
-            Self::UnsupportedVersion { found: Some(version) } => {
-                let relation = if *version < crate::format::STORE { "older" } else { "newer" };
-                let remedy = if *version < crate::format::STORE { "keep it and sync into a new base path" } else { "keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it" };
-                write!(
-                    f,
-                    "store version {version} is {relation} than version {}, the only one this binary opens; {remedy}",
-                    crate::format::STORE
-                )
-            }
+            Self::UnsupportedVersion { found: Some(version), opens } if version < opens => write!(
+                f,
+                "store version {version} is older than any this binary opens; keep it and sync into a new base path"
+            ),
+            Self::UnsupportedVersion { found: Some(version), opens } => write!(
+                f,
+                "store version {version} is newer than version {opens}, the newest this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
+            ),
             Self::Write(_) => f.write_str("file write failed"),
         }
     }
@@ -1551,6 +1565,7 @@ impl error::Error for StoreError {
             | Self::BlockHashMismatch { block: _, found: _ }
             | Self::BlockNumberOverflow
             | Self::BlocksPerFileMismatch { stored: _ }
+            | Self::BranchBelowCommitted(_)
             | Self::CatalogueMismatch
             | Self::ChainMismatch { genesis: _ }
             | Self::ChainSpecMismatch { block: _ }
@@ -1649,8 +1664,8 @@ impl error::Error for StoreError {
             | Self::StoreEmpty
             | Self::TooManyBlocks
             | Self::TooManyExtrinsics
-            | Self::TooManyIndexNodes
             | Self::TooManyRows
+            | Self::TooManySiblingBlocks { number: _ }
             | Self::TooManyUnfinalizedBlocks
             | Self::TrieTooDeep
             | Self::UnexpectedBytes
@@ -1681,7 +1696,7 @@ impl error::Error for StoreError {
             | Self::UnsupportedDerivedTable { name: _ }
             | Self::UnsupportedFlatLayout { found: _ }
             | Self::UnsupportedFlatRevision { found: _ }
-            | Self::UnsupportedVersion { found: _ } => None,
+            | Self::UnsupportedVersion { found: _, opens: _ } => None,
         }
     }
 }

@@ -85,7 +85,8 @@ impl Store {
     /// Prepares the code of the finalized head's state, refused as [`StoreError::Unsupported`]
     /// where this binary cannot: an importer's open yields no store whose head runs code it lacks.
     pub(crate) fn prepare_head(&self) -> Result<(), StoreError> {
-        let Some((number, _)) = self.core.published.load().published.finalized else {
+        let Some(number) = self.core.published.load().published.committed.map(|head| head.number())
+        else {
             return Ok(());
         };
         self.state()?.prepare_code().map_err(|error| refusal(number, error))

@@ -158,7 +158,9 @@ pub fn archive_history_complete(store: &Store) -> Result<bool, StoreError> {
     if published.published.complete != Some(0) || published.published.unvalidated.is_some() {
         return Ok(false);
     }
-    let Some((head, _)) = published.published.finalized else { return Ok(false) };
+    let Some(head) = published.published.committed.map(|head| head.number()) else {
+        return Ok(false);
+    };
     if head == 0 {
         return Ok(true);
     }
@@ -338,7 +340,7 @@ impl Store {
         )?;
         let origin = close::start_at(
             &published.read,
-            published.published.finalized.map(|(number, _)| number),
+            published.published.committed.map(|head| head.number()),
             published.metadata()?,
             self.chain().blocks_per_file(),
         )?;

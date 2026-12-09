@@ -93,7 +93,6 @@ struct VerifiedImport {
 struct Imports<'store> {
     recording: Option<FinalizedReimport<'store>>,
     imported: Option<Imported>,
-    successor: Option<crate::finality::Finalized>,
     pending: Option<(Imported, Option<Vec<u8>>)>,
     best: Option<H256>,
 }
@@ -498,12 +497,7 @@ struct Resolved {
 
 /// The number of the head when it is `hash`.
 fn head_number(published: &Committed, hash: &H256) -> Option<u32> {
-    published
-        .published
-        .finalized
-        .as_ref()
-        .filter(|(_, head)| head == hash)
-        .map(|(number, _)| *number)
+    published.published.committed.filter(|head| head.hash() == *hash).map(|head| head.number())
 }
 
 /// The answer for a state the store cannot construct after block `number`: `sc-client-db`'s
@@ -581,12 +575,33 @@ struct FinalizingInput {
     blob: Option<StateVersion>,
 }
 
-/// What `finalizing` folds: the authority set after the last block, the blocks to write, and the
-/// set changes the fold enacted.
+/// What `finalizing` folds: the authority set after the last block, the held blocks to write,
+/// the set changes the fold enacted, and the committed head it reached with the proof the client
+/// gave it.
 struct FinalizingFold {
     authorities: AuthoritySet,
-    blocks: crate::store::Finalization,
+    blocks: Vec<Finalizing>,
     changes: Vec<(u64, u32)>,
+    committed: Option<(Header, Option<Vec<u8>>)>,
+}
+
+/// The finality an operation marks: the last committed block it finalizes, with its proof, then
+/// the held blocks after it.
+struct Marked {
+    committed: Option<(u32, Option<Vec<u8>>)>,
+    held: Vec<FinalizingInput>,
+    disposition: FinalityDisposition,
+}
+
+const _: () =
+    assert!(size_of::<FinalizingInput>() == 48, "a held block, its proof, body and state version");
+
+/// A marked finality folded: the authority set it leaves, the set changes it enacted, and the
+/// held blocks it commits.
+struct MarkedFold {
+    authorities: AuthoritySet,
+    enacted: Vec<(u64, u32)>,
+    blocks: Option<crate::store::Finalization>,
 }
 
 /// `input` folded onto `authorities` as the client's GRANDPA finalized it under set `set_id` of
@@ -670,8 +685,9 @@ impl Store {
     /// The finalized number of a hash other than the head, and the floor for its lease.
     fn numbered(published: &Committed, hash: &H256) -> Result<(Option<u32>, u32), StoreError> {
         let number = published.finalized_number(hash)?;
-        let floor = match (number, published.published.finalized) {
-            (Some(number), _) | (None, Some((number, _))) => number,
+        let floor = match (number, published.published.committed) {
+            (Some(number), _) => number,
+            (None, Some(head)) => head.number(),
             (None, None) => 0,
         };
         Ok((number, floor))
@@ -783,7 +799,7 @@ impl Store {
         else {
             return Ok(None);
         };
-        let head = published.published.finalized.map(|(_, head)| head);
+        let head = published.published.committed.map(|head| head.hash());
         // reason: a block displaced while pinned extends a finalized block below the head, whose
         // state is a historical state like any other.
         if let Some(first) = held.first()
@@ -1070,7 +1086,7 @@ impl Store {
                 None => return Ok(None),
             },
         };
-        if published.published.finalized.is_none() {
+        if published.published.committed.is_none() {
             return Ok(None);
         }
         if published.holding(number).state().is_some() {
@@ -1095,27 +1111,21 @@ impl Store {
         justifications: Option<Justifications>,
         changes: Option<(StorageCollection, ChildStorageCollection)>,
         transaction: BackendTransaction<BlakeTwo256>,
-    ) -> Result<(Imported, Option<crate::finality::Finalized>), StoreError> {
+    ) -> Result<Imported, StoreError> {
         let hash = header.hash();
-        let mut successor = None;
         let state = match (changes, parent) {
             (Some((main, child)), Some(parent)) => {
                 let (version, extrinsics) = parent.execution_version()?;
                 let prepared = self.core.prepared.lock().take_if(|(prepared, handoff)| {
-                    *prepared == hash
-                        && matches!(
-                            handoff,
-                            crate::prepare::Handoff::Prepared { result: _, successor: _ }
-                        )
+                    *prepared == hash && matches!(handoff, crate::prepare::Handoff::Prepared(_))
                 });
                 if prepared.is_some() {
                     self.core.report(&crate::sync::Event::ResultReleased);
                 }
                 let built = match prepared {
-                    Some((_, crate::prepare::Handoff::Prepared { result, successor: proven })) => {
+                    Some((_, crate::prepare::Handoff::Prepared(result))) => {
                         // reason: the prepared update owns the rows its root was computed over.
                         drop((transaction, main, child));
-                        successor = proven;
                         // reason: the prepared execution stands in for the SDK client's, which
                         // refuses a block whose root differs from its header's as this error.
                         Materialized::from_prepared(parent, header.clone(), &hash, result)
@@ -1144,10 +1154,7 @@ impl Store {
             }
             (None, _) => None,
         };
-        Ok((
-            Imported { header, hash, body: body.map(Arc::new), justifications, state, order: 0 },
-            successor,
-        ))
+        Ok(Imported { header, hash, body: body.map(Arc::new), justifications, state, order: 0 })
     }
 
     /// Reloads authenticated block changes in import order without executing trie updates.
@@ -1216,11 +1223,13 @@ impl Store {
 
     /// Commits `aux` and the update `plan` makes from the unfinalized blocks and the finalized head in
     /// one transaction, then applies the update to the unfinalized blocks; with `recording`, the
-    /// transaction also records the finalized reimport it prepares under the closing slot.
+    /// transaction also records the finalized reimport it prepares under the closing slot, and
+    /// with `records`, the finality of committed blocks, which flushes before it returns.
     pub(crate) fn write_held(
         &self,
         aux: &[(Vec<u8>, Option<Vec<u8>>)],
         mut recording: Option<FinalizedReimport<'_>>,
+        records: Option<crate::store::AuthorityRecords<'_>>,
         plan: impl FnOnce(&Tree, Option<(u32, H256)>) -> Result<TreeUpdate, StoreError>,
     ) -> Result<(), StoreError> {
         let _closing_guard = recording.as_ref().map(|_| self.closing.lock());
@@ -1229,14 +1238,20 @@ impl Store {
         }
         let _files_guard = recording.as_ref().map(|_| self.core.files.write());
         let writing = self.core.writing.lock();
-        let head = self
-            .core
-            .published
-            .load()
-            .published
-            .authorities
-            .head()
-            .map(|head| (head.header().number, head.hash()));
+        // reason: a finality removes the leaves it displaces, as `sc-client-db` does
+        // (`lib.rs:1901-1903`); below the held blocks they are the forks a bound commit cut.
+        let displaced = match records.as_ref().and_then(|records| records.authorities.head()) {
+            Some(head) => {
+                sp_blockchain::Backend::displaced_leaves_after_finalizing(
+                    &crate::store::blockchain::Read::owned(self),
+                    head.hash(),
+                    head.header().number,
+                )?
+                .displaced_leaves
+            }
+            None => Vec::new(),
+        };
+        let head = self.core.published.load().published.base();
         let tree = self.tree.read();
         // reason: a store not yet bootstrapped holds the client's genesis as its finalized head.
         let head = match (head, tree.genesis()) {
@@ -1244,21 +1259,9 @@ impl Store {
             (None, true) => Some((0, self.chain().genesis_hash())),
             (None, false) => None,
         };
-        let planned = plan(&tree, head);
-        // reason: the refusal at the bound is where the held blocks start to wait for a proof.
-        let limit = if matches!(planned, Err(StoreError::TooManyUnfinalizedBlocks)) {
-            Some(crate::store::Limit::Blocks)
-        } else if matches!(planned, Err(StoreError::TooManyIndexNodes)) {
-            Some(crate::store::Limit::IndexNodes)
-        } else {
-            None
-        };
-        if let (Some(limit), Some((number, hash))) = (limit, head) {
-            let best = self.info_in(&tree, &self.core.published.load()).best_number;
-            self.holding.refused(&(hash, number), best, limit);
-        }
-        let mut update = planned?;
+        let mut update = plan(&tree, head)?;
         drop(tree);
+        update.displace_leaves(displaced);
         let write = self.core.db.begin_write()?;
         let next = match recording.as_mut() {
             Some(recording) => {
@@ -1275,10 +1278,16 @@ impl Store {
             &mut write.open_table(crate::block::BODIES)?,
             &mut write.open_table(crate::changes::CHANGES)?,
         )?;
-        let (mut next, durability) = match next {
+        let (mut next, mut durability) = match next {
             Some(next) => (next, crate::store::Durability::Flushed),
             None => (self.core.facts(), crate::store::Durability::Unflushed),
         };
+        if let Some(records) = records {
+            crate::finality::record_changes(&write, records.recorded.iter().copied())?;
+            records.authorities.write(&write, records.step.recorder())?;
+            next.authorities = Arc::new(records.authorities);
+            durability = crate::store::Durability::Flushed;
+        }
         if let Some(block) = update.extending_state() {
             next.held = block.committed(&next.held);
         }
@@ -1292,31 +1301,46 @@ impl Store {
         Ok(())
     }
 
-    /// The unfinalized blocks `marks` finalize, in order, then `pending`, the operation's own block
-    /// imported final, each folded onto the authority set as the client's GRANDPA finalized it:
-    /// `commit_operation` proved each extends the last, and a block the store does not hold
-    /// with its state and body, which it keeps for every finalized block, is refused.
+    /// The committed blocks up to `committed`, then the unfinalized blocks `held`, folded onto the
+    /// authority set as the client's GRANDPA finalized them: `commit_operation` proved each
+    /// extends the last, and a held block the store does not hold with its state and body, which
+    /// it keeps for every finalized block, is refused. Of the committed blocks the fold reads
+    /// only those where the set can change, as each block between leaves it as it is.
     fn finalizing(
         &self,
-        disposition: FinalityDisposition,
-        last: FinalizingInput,
-        prefix: Vec<FinalizingInput>,
+        committed: Option<(u32, Option<Vec<u8>>)>,
+        held: Vec<FinalizingInput>,
     ) -> Result<FinalizingFold, StoreError> {
         let mut authorities = self.authority_set();
         // reason: a forced change is already persisted at import, whereas this operation's
         // standard-change writes describe the set after its finalizing set.
         let (set_id, voters) = self.grandpa_set()?;
         let mut changes = Vec::new();
-        let mut folded = Vec::with_capacity(prefix.len());
-        for input in prefix {
-            folded.push(fold_input(&mut authorities, set_id, &voters, &mut changes, input)?);
+        let committed = match committed {
+            Some((target, proof)) => {
+                let published = self.core.published.load_full();
+                let events =
+                    crate::finality::committed_events(self, &published, &authorities, target)?;
+                drop(published);
+                let mut last = None;
+                for header in events {
+                    let previous = authorities.set_id();
+                    let given = proof.as_deref().filter(|_| header.number == target);
+                    let _ = authorities.follow(&header, given, set_id, &voters)?;
+                    if authorities.set_id() != previous {
+                        changes.push((previous, header.number));
+                    }
+                    last = Some(header);
+                }
+                last.map(|header| (header, proof))
+            }
+            None => None,
+        };
+        let mut blocks = Vec::with_capacity(held.len());
+        for input in held {
+            blocks.push(fold_input(&mut authorities, set_id, &voters, &mut changes, input)?);
         }
-        let last = fold_input(&mut authorities, set_id, &voters, &mut changes, last)?;
-        Ok(FinalizingFold {
-            authorities,
-            blocks: crate::store::Finalization { disposition, last, prefix: folded },
-            changes,
-        })
+        Ok(FinalizingFold { authorities, blocks, changes, committed })
     }
 
     /// Commits operation `operation`: a state import bootstraps the store, a block with changes
@@ -1335,8 +1359,7 @@ impl Store {
             finalized,
             head,
         } = operation;
-        let mut imports =
-            Imports { recording: None, imported: None, successor: None, pending: None, best: head };
+        let mut imports = Imports { recording: None, imported: None, pending: None, best: head };
         if let Some(submission) = block {
             self.import_block(
                 submission,
@@ -1345,82 +1368,134 @@ impl Store {
                 &mut imports,
             )?;
         }
-        let Imports { recording, imported, successor, pending, best } = imports;
-        let (mut chain, disposition) = self.finalizing_chain(finalized, pending)?;
-        if let Some(last) = chain.pop() {
-            let FinalizingFold { authorities, blocks, changes: enacted } =
-                self.finalizing(disposition, last, chain)?;
-            // reason: commit refuses a block ending a file range while the one before it awaits
-            // closing, so the operation waits for the node's closing task to close it, or ends
-            // with that task's failure. It waits
-            // holding only the import lock, which neither closing nor any writer queued for the
-            // closing slot takes, so the order import, closing, files has no exception.
-            if core::iter::once(&blocks.last)
-                .chain(blocks.prefix.iter())
-                .any(|step| self.chain.is_file_range_end(step.finalized.header().number))
-            {
-                self.until_closing(|| Ok(self.unclosed()?.is_none()))?;
+        let Imports { mut recording, imported, pending, best } = imports;
+        let admitted = imported.is_some() || pending.is_some();
+        let marked = self.finalizing_chain(finalized, pending)?;
+        let folded = self.fold_marked(marked, &mut recording)?;
+        let (set, enacted, finalization) = match folded {
+            Some(MarkedFold { authorities, enacted, blocks }) => {
+                (Some(authorities), enacted, blocks)
             }
-            self.write_blocks(
-                &blocks,
-                &aux,
-                imported,
-                best.as_ref(),
-                crate::store::AuthorityRecords {
-                    authorities,
-                    step: crate::store::Step::Client,
-                    recorded: &enacted,
-                },
-                recording,
-            )?;
-        } else {
-            self.write_held(&aux, recording, |unfinalized, finalized_head| {
-                match (imported, successor) {
-                    (Some(child), Some(target)) => {
-                        self.admit_successor(unfinalized, finalized_head.as_ref(), child, &target)
-                    }
-                    (child, None) => unfinalized.update(
-                        child,
+            None => (None, Vec::new(), None),
+        };
+        let records = set.map(|authorities| crate::store::AuthorityRecords {
+            authorities,
+            step: crate::store::Step::Client,
+            recorded: &enacted,
+        });
+        match (records, finalization) {
+            (Some(proven), Some(blocks)) => {
+                self.until_closable(&blocks)?;
+                self.write_blocks(&blocks, &aux, imported, best.as_ref(), Some(proven), recording)?;
+            }
+            (held, _) => {
+                self.write_held(&aux, recording, held, |unfinalized, finalized_head| {
+                    unfinalized.update(
+                        imported,
                         Finality::None,
                         best.as_ref(),
                         finalized_head.as_ref().map(|(_, hash)| hash),
-                    ),
-                    (None, Some(_)) => Err(StoreError::InvalidHeaderPath),
-                }
-            })?;
+                    )
+                })?;
+            }
+        }
+        if admitted {
+            self.holding.imported();
+        }
+        loop {
+            let Some(blocks) = self.over_bound()? else { break };
+            self.until_closable(&blocks)?;
+            self.write_blocks(&blocks, &[], None, None, None, None)?;
         }
         Ok(())
     }
 
-    /// Rechecks the proof at the head the commit lock protects. The ordinary GRANDPA import
-    /// still owns finality and its auxiliary writes after this transaction admits the child.
-    fn admit_successor(
-        &self,
-        tree: &Tree,
-        head: Option<&(u32, H256)>,
-        block: Imported,
-        target: &crate::finality::Finalized,
-    ) -> Result<TreeUpdate, StoreError> {
-        let Some(&(number, hash)) = head else { return Err(StoreError::InvalidHeaderPath) };
-        let waiting = self.holding.watch();
-        let awaiting = matches!(waiting.borrow().as_ref(), Some(crate::ImportHold::Limit(held))
-            if held.awaiting == crate::Awaiting::Proof && held.finalized == (hash, number));
-        if !awaiting
-            || block.header.parent_hash != hash
-            || number.checked_add(1) != Some(block.header.number)
-            || block.hash != target.hash()
+    /// The fold of the finality `marked` marks, or `None` where it marks none: the authority set
+    /// it leaves, the set changes it enacted and the held blocks it commits. The client's proof of
+    /// a committed block becomes `recording`, appended to that block in the transaction that
+    /// finalizes it as a later proof is.
+    fn fold_marked<'store>(
+        &'store self,
+        marked: Marked,
+        recording: &mut Option<FinalizedReimport<'store>>,
+    ) -> Result<Option<MarkedFold>, StoreError> {
+        let Marked { committed, held, disposition } = marked;
+        if committed.is_none() && held.is_empty() {
+            return Ok(None);
+        }
+        let folded = self.finalizing(committed, held);
+        // reason: GRANDPA drops a failed justification of a block that enacts nothing, and every
+        // later finality crosses the same change, so only an upgrade lets the node on.
+        if let Err(StoreError::MissingHardFork { block: forced }) = folded {
+            let _ = self
+                .end(crate::End::Failed(Arc::new(StoreError::MissingHardFork { block: forced })));
+        }
+        let FinalizingFold { authorities, mut blocks, changes, committed: proven } = folded?;
+        if let Some((header, Some(proof))) = proven {
+            if recording.is_some() {
+                return Err(StoreError::UnsupportedRequest);
+            }
+            let proofs = Justifications::from((GRANDPA_ENGINE_ID, proof));
+            *recording = Some(self.prepare_finalized_reimport(header, None, Some(&proofs))?);
+        }
+        let last = blocks.pop();
+        let finalization =
+            last.map(|last| crate::store::Finalization { disposition, last, prefix: blocks });
+        Ok(Some(MarkedFold { authorities, enacted: changes, blocks: finalization }))
+    }
+
+    /// Waits until committing `blocks` is admissible: commit refuses a block ending a file range
+    /// while the one before it awaits closing, so the operation waits for the node's closing task
+    /// to close it, or ends with that task's failure. It waits holding only the import lock, which
+    /// neither closing nor any writer queued for the closing slot takes, so the order import,
+    /// closing, files has no exception.
+    fn until_closable(&self, blocks: &crate::store::Finalization) -> Result<(), StoreError> {
+        if core::iter::once(&blocks.last)
+            .chain(blocks.prefix.iter())
+            .any(|step| self.chain.is_file_range_end(step.finalized.header().number))
         {
-            return Err(StoreError::InvalidHeaderPath);
+            self.until_closing(|| Ok(self.unclosed()?.is_none()))?;
         }
-        let Some(proof) = target.justification() else {
-            return Err(StoreError::MissingJustification { block: block.header.number });
+        Ok(())
+    }
+
+    /// The held blocks of the best chain from the committed head through the end of its segment,
+    /// or up to the first held without state, while the held blocks pass their bound: committed,
+    /// they leave the tree and are one segment for the drain, and the authority set stays where
+    /// GRANDPA left it.
+    fn over_bound(&self) -> Result<Option<crate::store::Finalization>, StoreError> {
+        let tree = self.tree.read();
+        // Before the first state no held block has state, and admission bounds them.
+        let Some(committed) =
+            self.core.published.load().published.committed.map(|head| head.number())
+        else {
+            return Ok(None);
         };
-        let verified =
-            self.authority_set().advance(core::slice::from_ref(&block.header), Some(proof))?;
-        if verified.as_ref().is_none_or(|child| child.hash() != block.hash) {
-            return Err(StoreError::InvalidHeaderPath);
+        if !tree.over_bound(committed) {
+            return Ok(None);
         }
-        tree.proven_successor(block, proof)
+        let segment = crate::store::SEGMENT_BLOCKS;
+        let count = match segment - 1 - committed % segment {
+            0 => segment,
+            count => count,
+        };
+        let chain: Vec<_> = tree.canonical_blocks().collect();
+        let Ok(count) = usize::try_from(count) else { return Err(StoreError::SizeOverflow) };
+        let mut blocks = Vec::with_capacity(count);
+        for block in chain.iter().rev().take(count) {
+            // reason: `sc-client-db` stops canonicalizing at the first block without state
+            // (`lib.rs:1453-1459`); the bound commits up to a block held without state or body.
+            let (Some((held, _)), Some(_)) = (&block.state, &block.body) else { break };
+            let finalized =
+                crate::finality::Finalized::retained(&block.header, &block.hash, None, None)?;
+            blocks.push(Finalizing { held: Arc::clone(held), body: None, blob: None, finalized });
+        }
+        let Some(last) = blocks.pop() else { return Ok(None) };
+        Ok(Some(crate::store::Finalization {
+            disposition: FinalityDisposition::Held,
+            last,
+            prefix: blocks,
+        }))
     }
 
     /// Imports the genesis block of an operation: the store bootstraps from it where the first
@@ -1596,15 +1671,13 @@ impl Store {
                 imports.best = imports.best.or(Some(hash));
             }
         } else {
-            let has_successor = matches!(
-                self.core.prepared.lock().as_ref(),
-                Some((prepared, crate::prepare::Handoff::Prepared { result: _, successor: Some(_) }))
-                    if *prepared == hash
-            );
-            if !leaf.is_final() && !has_successor {
+            if let Some(refused) = self.below_committed(&header.parent_hash, header.number)? {
+                return Err(StoreError::BranchBelowCommitted(refused));
+            }
+            if !leaf.is_final() {
                 self.held_admission()?;
             }
-            let (admitted, successor) =
+            let admitted =
                 self.hold(parent.as_ref(), header, body, justifications, changes, transaction)?;
             drop(parent.take());
             // reason: a marked head wins over the block's own leaf state, as
@@ -1616,36 +1689,65 @@ impl Store {
                 imports.pending = Some((admitted, justification));
             } else {
                 imports.imported = Some(admitted);
-                imports.successor = successor;
             }
         }
         Ok(())
+    }
+
+    /// The block at `number` on `parent` that branches at a committed block from the finalized
+    /// head up to the committed head, which GRANDPA may still finalize on a chain the store no
+    /// longer holds, and the hold it sets. Import refuses it, as `sc-client-db` refuses a block
+    /// below its canonical front (`state-db/src/noncanonical.rs:264-285`), and the import check
+    /// answers it with missing state, which sync drops without penalty
+    /// (`chain_sync.rs:762-767`). A branch below the finalized head is displaced as one beside
+    /// it is.
+    pub fn below_committed(
+        &self,
+        parent: &H256,
+        number: u32,
+    ) -> Result<Option<crate::BelowCommitted>, StoreError> {
+        let published = self.core.published.load();
+        let Some(committed) = published.published.committed.map(|head| head.number()) else {
+            return Ok(None);
+        };
+        if number > committed {
+            return Ok(None);
+        }
+        let Some(branch) = published.finalized_number(parent)? else { return Ok(None) };
+        if published.published.finalized().is_some_and(|head| branch < head.number()) {
+            return Ok(None);
+        }
+        let refused = crate::BelowCommitted { block: number, branch, committed };
+        self.holding.branched(refused);
+        Ok(Some(refused))
     }
 
     /// Whether the block `hash` at `number` is one the store already finalized, as its
     /// `KEY_LOOKUP` row records.
     fn is_closed_import(&self, number: u32, hash: &H256) -> Result<bool, StoreError> {
         let published = self.core.published.load();
-        if published.published.finalized.is_none_or(|(finalized, _)| number > finalized) {
+        if published.published.committed.is_none_or(|head| number > head.number()) {
             return Ok(false);
         }
         let found = published.key_lookup()?.get(hash.0)?.map(|found| found.value());
         Ok(found == Some(number))
     }
 
-    /// The finalizing inputs of an operation: each block its marks finalize, then the block it
-    /// imported final, and how the last of them disposes of the tree's held block.
+    /// The finality an operation marks: the last committed block its marks finalize, whose
+    /// committed predecessors carry no proof, each unfinalized block they finalize, then the
+    /// block it imported final, and how the last of them disposes of the tree's held block.
+    /// `commit_operation` proved the marks a chain from the finalized head, so the committed
+    /// blocks, all at or below the root of the held tree, come first.
     fn finalizing_chain(
         &self,
         finalized: Vec<(H256, Option<Justification>)>,
         pending: Option<(Imported, Option<Vec<u8>>)>,
-    ) -> Result<(Vec<FinalizingInput>, FinalityDisposition), StoreError> {
+    ) -> Result<Marked, StoreError> {
         let mut chain = Vec::with_capacity(finalized.len() + usize::from(pending.is_some()));
+        let mut committed: Option<(u32, Option<Vec<u8>>)> = None;
+        let published = self.core.published.load_full();
         let tree = self.tree.read();
         for (hash, justification) in finalized {
-            let Some(held) = tree.unfinalized(&hash).cloned() else {
-                return Err(StoreError::InvalidBlock { hash });
-            };
             let proof = match justification {
                 Some((GRANDPA_ENGINE_ID, proof)) => Some(proof),
                 Some((_, _)) => {
@@ -1653,7 +1755,17 @@ impl Store {
                 }
                 None => None,
             };
-            chain.push(FinalizingInput { block: held, proof, body: None, blob: None });
+            if let Some(held) = tree.unfinalized(&hash).cloned() {
+                chain.push(FinalizingInput { block: held, proof, body: None, blob: None });
+                continue;
+            }
+            let Some(number) = published.finalized_number(&hash)? else {
+                return Err(StoreError::InvalidBlock { hash });
+            };
+            if committed.as_ref().is_some_and(|(_, kept)| kept.is_some()) {
+                return Err(StoreError::UnsupportedRequest);
+            }
+            committed = Some((number, proof));
         }
         let disposition = match pending {
             Some((mut closing, proof)) => {
@@ -1683,8 +1795,8 @@ impl Store {
             }
             None => FinalityDisposition::Held,
         };
-        drop(tree);
-        Ok((chain, disposition))
+        drop((tree, published));
+        Ok(Marked { committed, held: chain, disposition })
     }
 
     /// Prepares later facts under closing without changing any logical row or catalogue entry.
@@ -1699,10 +1811,7 @@ impl Store {
         // re-supply: a pruned range has no future closing that could retire an open body row.
         if body.is_some() {
             let published = self.core.published.load_full();
-            // reason: before the store's first finalized head pruning has removed nothing.
-            if let Some((head, _)) = published.published.finalized
-                && !crate::availability::holds_body(self, header.number, head)
-            {
+            if !crate::availability::holds_body(self, &published.published, header.number) {
                 return Err(StoreError::MissingHistory { block: header.number });
             }
         }
@@ -1777,7 +1886,7 @@ impl backend::Backend<Block> for Store {
             Some((hash, crate::prepare::Handoff::Received(completed))) => {
                 Some((*hash, Arc::clone(completed)))
             }
-            Some((_, crate::prepare::Handoff::Prepared { result: _, successor: _ })) | None => None,
+            Some((_, crate::prepare::Handoff::Prepared(_))) | None => None,
         };
         Ok(BlockImportOperation { received, ..BlockImportOperation::default() })
     }
@@ -1995,15 +2104,20 @@ impl backend::Backend<Block> for Store {
         n: u32,
         revert_finalized: bool,
     ) -> sp_blockchain::Result<(u32, HashSet<H256>)> {
+        // reason: the tree holds the blocks above the committed head, which no revert removes;
+        // it is loaded first, and best never falls below a later committed head.
+        let committed = self.core.published.load().published.committed;
         let info = self.info();
-        let revertible = info.best_number - info.finalized_number;
+        let base = match committed {
+            Some(head) => (head.number(), head.hash()),
+            None => (info.finalized_number, info.finalized_hash),
+        };
+        let revertible = info.best_number - base.0;
         if revert_finalized && n > revertible {
-            return Err(sp_blockchain::Error::from(StoreError::InvalidBlock {
-                hash: info.finalized_hash,
-            }));
+            return Err(sp_blockchain::Error::from(StoreError::InvalidBlock { hash: base.1 }));
         }
         let mut reverted = 0;
-        self.write_held(&[], None, |tree, head| {
+        self.write_held(&[], None, None, |tree, head| {
             let Some(head) = head else { return tree.update(None, Finality::None, None, None) };
             let update;
             (reverted, update) = tree.revert(n.min(revertible), &head)?;
@@ -2032,7 +2146,7 @@ impl backend::Backend<Block> for Store {
                 "State already discarded for {hash:?}"
             )));
         }
-        self.write_held(&[], None, |tree, _| {
+        self.write_held(&[], None, None, |tree, _| {
             let Some(update) = tree.remove(&hash) else {
                 let reason = format!("Can't remove non-leaf block {hash:?}");
                 return Err(StoreError::from(sp_blockchain::Error::Backend(reason)));
@@ -2060,6 +2174,7 @@ impl LocalBackend<Block> for Store {}
 #[cfg(test)]
 pub(crate) mod tests {
     mod backlog;
+    mod committed;
     mod head_tries;
     mod held_blocks;
     mod held_nodes;
@@ -2232,7 +2347,7 @@ pub(crate) mod tests {
                 panic!("{case}: {error}");
             }
             assert!(
-                store.core.published.load().published.finalized.unwrap().0 > pinned.number,
+                store.core.published.load().published.committed.unwrap().number() > pinned.number,
                 "{case}: finality moved below the head meanwhile"
             );
             assert!(store.have_state_at(pinned.hash(), pinned.number), "{case}");
@@ -2770,7 +2885,7 @@ pub(crate) mod tests {
             let read = &published.read;
             let finalized =
                 read.open_table(crate::store::RESUME).unwrap().get(0).unwrap().unwrap().value();
-            answered.send((finalized, published.published.finalized)).unwrap();
+            answered.send((finalized, published.published.committed)).unwrap();
         });
         let entered = entering.recv_timeout(Duration::from_secs(5));
         let committed = finalize(&store, &[&header], signed.justify(&header), Vec::new());
@@ -2779,11 +2894,11 @@ pub(crate) mod tests {
         entered.unwrap();
         let (finalized, published) = answer.recv_timeout(Duration::from_secs(5)).unwrap();
         let parent = &signed.headers[0];
-        assert_eq!(published, Some((parent.number, parent.hash())));
+        assert_eq!(published, Some(crate::store::CommittedHead::new(parent.number, parent.hash())));
         assert_eq!(finalized, (parent.number, parent.hash().0));
         assert_eq!(
-            store.core.published.load().published.finalized,
-            Some((header.number, header.hash()))
+            store.core.published.load().published.committed,
+            Some(crate::store::CommittedHead::new(header.number, header.hash()))
         );
         assert_eq!(store.core.published.load().published.revision, revision);
     }
@@ -5096,7 +5211,7 @@ pub(crate) mod tests {
         let window = store.window();
         let child = store.finalized(Some(&sp_runtime::generic::BlockId::Number(window.start + 1)));
         store.core.published.store(installed);
-        assert_eq!(window.head, published.published.finalized.map(|(head, _)| head));
+        assert_eq!(window.head, published.published.committed.map(|head| head.number()));
         assert!(child.is_ok(), "window {window:?}: {:?}", child.err());
     }
 
@@ -5734,7 +5849,7 @@ pub(crate) mod tests {
                 .unwrap();
             recording.body = Some((StateVersion::V0, bytes.clone()));
             let refused = store
-                .write_held(&[], Some(recording), |tree, head| {
+                .write_held(&[], Some(recording), None, |tree, head| {
                     tree.update(None, Finality::None, None, head.as_ref().map(|(_, hash)| hash))
                 })
                 .unwrap_err();
@@ -6449,11 +6564,14 @@ pub(crate) mod tests {
         finalizer.join().unwrap();
         pruner.join().unwrap();
 
-        assert_eq!(latest.published.finalized, Some((child.number, child.hash())));
+        assert_eq!(
+            latest.published.committed,
+            Some(crate::store::CommittedHead::new(child.number, child.hash()))
+        );
         assert_ne!(latest.published.merkle, before.published.merkle);
         assert!(!latest.published.generations.is_empty());
         let after = store.core.published.load_full();
-        assert_eq!(after.published.finalized, latest.published.finalized);
+        assert_eq!(after.published.committed, latest.published.committed);
         assert_eq!(after.published.merkle, latest.published.merkle);
         assert_eq!(after.published.drained(), latest.published.drained());
         assert_eq!(after.published.generations.len(), latest.published.generations.len());

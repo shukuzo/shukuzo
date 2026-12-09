@@ -125,14 +125,11 @@ pub(crate) fn current(
 /// The check of one publication at the pin floor `pin`, which together key the cache.
 fn derive(store: &Store, published: &Committed, pin: u64) -> Result<Check, StoreError> {
     let (read, inputs) = (&published.read, (published.commit, pin));
-    let head = crate::store::resume(read)?
-        .map(|(number, _)| number)
-        .or_else(|| published.published.authorities.head().map(|head| head.header().number));
-    let floor = match head {
+    let floor = match published.published.finalized() {
         None => 0,
         Some(head) => {
             let first =
-                crate::prune::first(head, store.pruning().states, published.published.first_kept);
+                crate::prune::first(&head, store.pruning().states, published.published.first_kept);
             if inputs.1 == u64::MAX {
                 first
             } else {

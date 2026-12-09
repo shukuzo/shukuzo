@@ -409,7 +409,9 @@ fn a_wider_body_window_cannot_restore_a_retired_file() {
     let recovered = chain.reopen_pruned(restored.path(), wide.clone());
     assert_eq!(catalogue_counters(&recovered), cut);
     assert_eq!(cut, (before.0 + 1, before.1 + 1));
-    assert!(crate::availability::holds_body(&recovered, changed.number, head.number));
+    let published = recovered.core().published.load_full();
+    assert!(crate::availability::holds_body(&recovered, &published.published, changed.number));
+    drop(published);
     let kind = Kind::Storage(Storage::Changes(Entry::Extrinsics));
     assert!(matches!(
         recovered.changes(&kind, changed.number),

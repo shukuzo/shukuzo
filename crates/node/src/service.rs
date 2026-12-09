@@ -89,7 +89,6 @@ use crate::service::proof::WarpProvider;
 pub(crate) mod consensus;
 pub(crate) mod engines;
 mod proof;
-mod proven;
 
 pub type ClientOf<B, E> =
     sc_service::client::Client<B, LocalCallExecutor<Block, B, E>, Block, RuntimeApi>;
@@ -1166,26 +1165,6 @@ fn new_full(
         .protocol_name()
         .clone()
     };
-    spawn.spawn(
-        "proven",
-        Some("networking"),
-        supervised(
-            Arc::downgrade(&store),
-            "proven",
-            proven::prove(
-                Arc::clone(&store),
-                proven::Peers::new(
-                    warp_handle.clone(),
-                    warp_protocol.clone(),
-                    Arc::clone(&downloader),
-                    engines.clone(),
-                    blocks_per_request,
-                ),
-                announced.clone(),
-            ),
-        )
-        .boxed(),
-    );
     if warping {
         let (begin, checkpoint) = store.chain().warp_start();
         let (set_id, authorities) = match checkpoint {
