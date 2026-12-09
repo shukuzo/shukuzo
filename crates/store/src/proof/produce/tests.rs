@@ -113,7 +113,7 @@ fn point_proof_finality_reads_closed_blocks_on_a_partly_settled_backfill() {
             published: &published.published,
         },
         headers[1].number..=headers[1].number,
-        crate::store::resume(read).unwrap().map(|(number, _)| number),
+        crate::store::resume(read).unwrap().committed.map(|head| head.number()),
     );
     assert!(
         result.is_ok(),
@@ -131,7 +131,7 @@ fn point_proof_finality_reads_closed_blocks_on_a_partly_settled_backfill() {
             published: &published.published,
         },
         headers[0].number..=headers[0].number,
-        crate::store::resume(read).unwrap().map(|(number, _)| number),
+        crate::store::resume(read).unwrap().committed.map(|head| head.number()),
     )
     .unwrap();
     assert_eq!(
@@ -215,7 +215,7 @@ fn interval_proof_path_holds_every_header_of_its_range_after_one_jump() {
             published: &published.published,
         },
         70..=80,
-        crate::store::resume(read).unwrap().map(|(number, _)| number),
+        crate::store::resume(read).unwrap().committed.map(|head| head.number()),
     )
     .unwrap();
     let numbers: Vec<u32> = rows.iter().map(|row| row.header.number).collect();

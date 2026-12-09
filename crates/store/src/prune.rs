@@ -623,7 +623,7 @@ fn selected(
     let read = &published.read;
     let closing = crate::close::start_at(
         read,
-        published.published.committed.map(|head| head.number()),
+        published.published.committed.as_ref(),
         &read.open_table(crate::store::METADATA)?,
         store.chain().blocks_per_file(),
     )?

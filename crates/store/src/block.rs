@@ -376,13 +376,15 @@ pub(crate) fn justifications(
     Ok(kept)
 }
 
+/// The row at `number`, none above `through`, the highest block the caller reads: the finalized
+/// head for client reads, the committed head for extents.
 pub(crate) fn at(
     table: &redb::ReadOnlyTable<Key, Row<'static>>,
     number: u32,
-    finalized: Option<u32>,
+    through: Option<u32>,
 ) -> Result<Option<(H256, AccessGuard<'static, Row<'static>>)>, StoreError> {
-    let Some(finalized) = finalized else { return Ok(None) };
-    if number > finalized {
+    let Some(through) = through else { return Ok(None) };
+    if number > through {
         return Ok(None);
     }
     Ok(table
@@ -392,22 +394,24 @@ pub(crate) fn at(
         .map(|(key, row)| (H256::from(key.value().hash), row)))
 }
 
-/// Finality removes displaced forks in its transaction, leaving one row per finalized number.
+/// A commit removes displaced forks in its transaction, leaving one row per committed number.
 pub(crate) fn rows(
     read: &ReadTransaction,
     blocks: RangeInclusive<u32>,
-    finalized: u32,
+    committed: u32,
 ) -> Result<redb::Range<'static, Key, Row<'static>>, StoreError> {
-    rows_in(&read.open_table(BLOCKS)?, blocks, finalized)
+    rows_in(&read.open_table(BLOCKS)?, blocks, committed)
 }
 
+/// The rows of `blocks` through `through`, the highest block the caller reads: the finalized head
+/// for client reads, the committed head for extents.
 pub(crate) fn rows_in(
     table: &redb::ReadOnlyTable<Key, Row<'static>>,
     blocks: RangeInclusive<u32>,
-    finalized: u32,
+    through: u32,
 ) -> Result<redb::Range<'static, Key, Row<'static>>, StoreError> {
     let start = Key { number: *blocks.start(), hash: [0; HASH_LEN] };
-    let end = (*blocks.end()).min(finalized);
+    let end = (*blocks.end()).min(through);
     let end = if *blocks.start() > end {
         Bound::Excluded(start)
     } else {

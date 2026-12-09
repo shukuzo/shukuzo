@@ -389,7 +389,7 @@ fn bodies_refresh_later_proofs_before_removing_rows() {
             crate::block::at(
                 &read.open_table(crate::block::BLOCKS).unwrap(),
                 header.number,
-                crate::store::resume(&read).unwrap().map(|(number, _)| number)
+                crate::store::resume(&read).unwrap().committed.map(|head| head.number())
             )
             .unwrap()
             .is_none()
@@ -563,7 +563,7 @@ fn pruning_preserves_closed_proofs_without_header_rows() {
         assert_eq!(crate::prune::prune(&store).unwrap(), Some(headers[0].number));
         let read = store.core().db.begin_read().unwrap();
         let rows = read.open_table(crate::block::BLOCKS).unwrap();
-        let head = crate::store::resume(&read).unwrap().map(|(number, _)| number);
+        let head = crate::store::resume(&read).unwrap().committed.map(|head| head.number());
         for header in &headers {
             assert!(crate::block::at(&rows, header.number, head).unwrap().is_none());
         }
@@ -661,17 +661,17 @@ pub(crate) fn warped_later_proof()
     {
         let read = store.core().db.begin_read().unwrap();
         let rows = read.open_table(crate::block::BLOCKS).unwrap();
-        let finalized = crate::store::resume(&read).unwrap().map(|(number, _)| number);
+        let committed = crate::store::resume(&read).unwrap().committed.map(|head| head.number());
         assert!(
-            crate::block::at(&rows, first.number, finalized).unwrap().is_none(),
+            crate::block::at(&rows, first.number, committed).unwrap().is_none(),
             "unsettled ancestors have only their file record"
         );
         assert!(
-            crate::block::at(&rows, last.number, finalized).unwrap().is_none(),
+            crate::block::at(&rows, last.number, committed).unwrap().is_none(),
             "settled historical target must read its closed Block file"
         );
         assert!(
-            crate::block::at(&rows, target.number, finalized).unwrap().is_some(),
+            crate::block::at(&rows, target.number, committed).unwrap().is_some(),
             "the live bootstrap target keeps its pending snapshot row"
         );
     }
@@ -697,8 +697,8 @@ pub(crate) fn warped_later_proof()
     {
         let read = store.core().db.begin_read().unwrap();
         let rows = read.open_table(crate::block::BLOCKS).unwrap();
-        let finalized = crate::store::resume(&read).unwrap().map(|(number, _)| number);
-        assert!(crate::block::at(&rows, first.number, finalized).unwrap().is_none());
+        let committed = crate::store::resume(&read).unwrap().committed.map(|head| head.number());
+        assert!(crate::block::at(&rows, first.number, committed).unwrap().is_none());
         assert_eq!(
             sp_blockchain::Backend::justifications(&*store, first.hash())
                 .unwrap()
@@ -707,7 +707,7 @@ pub(crate) fn warped_later_proof()
                 .as_deref(),
             Some(proof.as_slice())
         );
-        assert!(crate::block::at(&rows, last.number, finalized).unwrap().is_none());
+        assert!(crate::block::at(&rows, last.number, committed).unwrap().is_none());
     }
     (directory, store, [first, last], proof)
 }
@@ -837,7 +837,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
         crate::block::at(
             &read.open_table(crate::block::BLOCKS).unwrap(),
             number,
-            crate::store::resume(&read).unwrap().map(|(number, _)| number),
+            crate::store::resume(&read).unwrap().committed.map(|head| head.number()),
         )
         .unwrap()
         .is_some()

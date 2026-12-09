@@ -818,7 +818,7 @@ fn unchanged(store: &Store) {
         2,
         "closing records nothing beside the prerequisites and segments"
     );
-    assert_eq!(crate::store::resume(&read).unwrap().unwrap().0, 31);
+    assert_eq!(crate::store::resume(&read).unwrap().committed.unwrap().number(), 31);
     assert_eq!(store.state().unwrap().storage(b"a").unwrap(), Some(31_u32.to_le_bytes().to_vec()));
 }
 fn closed(store: &Store) {
@@ -869,7 +869,7 @@ fn closed(store: &Store) {
     }
     let read = store.core().db.begin_read().unwrap();
     assert_eq!(read.open_table(BLOCKS).unwrap().len().unwrap(), 0);
-    assert_eq!(crate::store::resume(&read).unwrap().unwrap().0, 31);
+    assert_eq!(crate::store::resume(&read).unwrap().committed.unwrap().number(), 31);
     assert!(match fs::read_dir(store.core().directory.join("pending")) {
         Ok(mut entries) => entries.next().is_none(),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
@@ -1096,7 +1096,7 @@ fn closing_frontier_survives_late_headers_and_an_empty_interval() {
         crate::block::at(
             &read.open_table(BLOCKS).unwrap(),
             31,
-            crate::store::resume(&read).unwrap().map(|(number, _)| number)
+            crate::store::resume(&read).unwrap().committed.map(|head| head.number())
         )
         .unwrap()
         .is_some()
@@ -1520,7 +1520,7 @@ fn closing_keeps_head_readers() {
                     published: &store.core().published.load_full().published
                 },
                 32,
-                crate::store::resume(&current).unwrap().map(|(number, _)| number)
+                crate::store::resume(&current).unwrap().committed.map(|head| head.number())
             )
             .unwrap()
             .unwrap()

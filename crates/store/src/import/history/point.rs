@@ -3069,7 +3069,7 @@ pub(crate) mod tests {
         )];
         generation.append(&changes).unwrap();
         let mut published = store.core().facts();
-        published.committed = Some(crate::store::CommittedHead::new(1, H256([1; 32])));
+        published.committed = Some(crate::store::CommittedHead::new(1, &H256([1; 32])));
         published.held =
             crate::state::held::tests::undrained(0, published.committed.as_ref(), &changes);
         published.generations =
@@ -4964,7 +4964,7 @@ pub(crate) mod tests {
             write.commit().unwrap();
             let empty = crate::File::import(&mut &[][..]).unwrap();
             let mut published = store.core().facts();
-            published.committed = Some(crate::store::CommittedHead::new(1, H256([1; 32])));
+            published.committed = Some(crate::store::CommittedHead::new(1, &H256([1; 32])));
             published.held = crate::state::held::tests::over(1);
             for number in 0..unrelated {
                 let mut other = [0_u8; 32];

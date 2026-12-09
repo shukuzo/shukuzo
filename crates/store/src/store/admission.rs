@@ -109,7 +109,9 @@ impl Admission {
     /// The read of the head record in the admitted databases.
     pub fn has_head(&self) -> Result<bool, StoreError> {
         match &self.source {
-            Source::Existing { lock: _, admitted } => Ok(resume(&admitted.read)?.is_some()),
+            Source::Existing { lock: _, admitted } => {
+                Ok(resume(&admitted.read)?.committed.is_some())
+            }
             Source::Absent | Source::Fresh(_) | Source::Unnamed { lock: _, admitted: _ } => {
                 Ok(false)
             }
@@ -347,7 +349,7 @@ fn flat_rows(chain: &ReadTransaction, state: &ReadTransaction) -> Result<Option<
     }
     check_flat(state, flat::MAIN.graves, flat::admit_grave)?;
     check_flat(state, flat::CHILDREN.graves, flat::admit_grave)?;
-    match resume(chain)? {
+    match resume(chain)?.committed {
         Some(_) => tries::dense(state).map(Some),
         None => Ok(None),
     }
@@ -372,7 +374,7 @@ fn check_applied(
     state: &ReadTransaction,
 ) -> Result<Option<u32>, StoreError> {
     let drained = chain.open_table(DRAINED)?.get(())?.map(|row| row.value().0);
-    let head = resume(chain)?;
+    let head = resume(chain)?.committed;
     let frontier = state.open_table(view::APPLIED)?.get(())?.map(|row| row.value());
     let (Some(drained), Some(head), Some((number, hash))) = (drained, head, frontier) else {
         if drained.is_none() && head.is_none() {
@@ -380,11 +382,11 @@ fn check_applied(
         }
         return Err(StoreError::RecordMismatch);
     };
-    if number > drained || drained > head.0 {
+    if number > drained || drained > head.number() {
         return Err(StoreError::RecordMismatch);
     }
-    let canonical = if number == head.0 {
-        head.1 == hash
+    let canonical = if number == head.number() {
+        head.hash().0 == hash
     } else {
         chain.open_table(KEY_LOOKUP)?.get(hash)?.is_some_and(|row| row.value() == number)
     };

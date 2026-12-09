@@ -14,7 +14,6 @@ use std::sync::Arc;
 /// runtime is selected only for the runs a statement reads.
 pub(crate) struct Preparation {
     view: ReadView,
-    head: u32,
     finalized: Finalized,
     states: RangeInclusive<u32>,
     query: Option<Arc<shukuzo_core::memory::Budget>>,
@@ -24,9 +23,9 @@ pub(crate) struct Preparation {
 }
 
 impl Preparation {
-    /// The block the capture ends with.
-    pub(crate) const fn head(&self) -> u32 {
-        self.head
+    /// The finalized header the capture ends with.
+    pub(crate) const fn head(&self) -> &Finalized {
+        &self.finalized
     }
 
     /// The statement's capture, shared by its readers.
@@ -50,7 +49,6 @@ impl Preparation {
         )?);
         Ok(Self {
             view,
-            head: head.header().number,
             finalized: head.clone(),
             states,
             query,
@@ -85,7 +83,7 @@ impl Preparation {
         if blocks.is_empty() {
             return Err(SqlError::InvalidRange);
         }
-        let head = self.head;
+        let head = self.finalized.header().number;
         if *blocks.end() > head {
             return Err(SqlError::MissingHistory { head });
         }

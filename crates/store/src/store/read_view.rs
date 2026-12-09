@@ -113,7 +113,7 @@ impl ReadView {
             }
         };
         let (Some(number), Some(head)) = (number, head) else { return Ok(None) };
-        availability::requested(&(number..=number), head)?;
+        availability::through(&(number..=number), head)?;
         if number == 0 {
             return Finalized::retained(
                 store.chain().genesis(),
@@ -150,7 +150,7 @@ impl ReadView {
         query: Option<&Arc<Budget>>,
         block_times: BlockTimes,
     ) -> Result<import::Blocks, StoreError> {
-        availability::requested(&blocks, head.header().number)?;
+        availability::requested(&blocks, head)?;
         let lease = Hold::Read(self.store.core.lease(*blocks.start()));
         let mut captured =
             import::blocks::capture_view(self, head, blocks, lease, query, block_times)?;
@@ -208,7 +208,7 @@ impl ReadView {
         head: &Finalized,
         blocks: &RangeInclusive<u32>,
     ) -> Result<(), StoreError> {
-        self.published.published.require_states(blocks, head.header().number)
+        self.published.published.require_states(blocks, head)
     }
 
     /// A point's availability and sources in this publication.
@@ -218,7 +218,7 @@ impl ReadView {
         entry: &Entry,
         block: u32,
     ) -> Result<availability::Sources, StoreError> {
-        availability::sources_in(&self.store, entry, block, head.header().number, &self.published)
+        availability::sources_in(&self.store, entry, block, head, &self.published)
     }
 }
 

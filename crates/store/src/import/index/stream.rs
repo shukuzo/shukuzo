@@ -945,7 +945,7 @@ mod tests {
         // reason: `resume` names the head it finalizes by a zero hash.
         published.held = crate::state::held::tests::undrained(
             published.drained(),
-            Some(&(*blocks.end(), H256::zero())),
+            Some(&crate::store::CommittedHead::new(*blocks.end(), &H256::zero())),
             &changes,
         );
         published.generations = Arc::new(vec![crate::store::LiveGeneration {

@@ -1177,14 +1177,14 @@ fn captured_finalized_reads_keep_their_head_and_justification() {
     let proof = justification::justification(expected.header(), &[key], 1, 0).encode();
     store.append_justification(expected.hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
     assert_eq!(store.authority_set().head().unwrap().justification(), Some(proof.as_slice()),);
-    let finalized = captured.published.committed.map(|head| head.number());
-    let committed = finalized.expect("the capture has a committed head");
+    let committed = captured.published.committed.map(|head| head.number());
+    let head = committed.expect("the capture has a committed head");
     for observed in [
         super::at(
             &store,
             crate::finality::HeaderTables { blocks: &blocks, published: &captured.published },
+            head,
             committed,
-            finalized,
         )
         .unwrap()
         .unwrap(),
@@ -1192,7 +1192,7 @@ fn captured_finalized_reads_keep_their_head_and_justification() {
             &store,
             crate::finality::HeaderTables { blocks: &blocks, published: &captured.published },
             expected.header().number,
-            finalized,
+            committed,
         )
         .unwrap()
         .unwrap(),
@@ -1203,8 +1203,8 @@ fn captured_finalized_reads_keep_their_head_and_justification() {
     let observed = super::at(
         &store,
         crate::finality::HeaderTables { blocks: &blocks, published: &captured.published },
+        head,
         committed,
-        finalized,
     )
     .unwrap()
     .unwrap();
@@ -1673,7 +1673,7 @@ fn closed_point_headers_read_their_payloads() {
     let (_directory, store, states) = closed_headers();
     let expected = states.iter().find(|state| state.header().number == 4090).unwrap();
     let published = store.core().published.load_full();
-    let finalized = published.published.committed.map(|head| head.number());
+    let committed = published.published.committed.map(|head| head.number());
     let super::Row { header, proof, encoded } = super::header_from_at(
         &store.chain().genesis_hash(),
         super::HeaderTables {
@@ -1682,7 +1682,7 @@ fn closed_point_headers_read_their_payloads() {
         },
         4090,
         u64::from(published.published.appended),
-        finalized,
+        committed,
         None,
         &mut Charge::default(),
     )
@@ -1703,7 +1703,7 @@ fn closed_header_workspace_is_released_between_reads() {
     let budget = Arc::new(shukuzo_core::memory::Budget::new(2 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
     let published = store.core().published.load_full();
-    let finalized = published.published.committed.map(|head| head.number());
+    let committed = published.published.committed.map(|head| head.number());
     let tables = super::HeaderTables {
         blocks: published.blocks().unwrap(),
         published: &published.published,
@@ -1716,7 +1716,7 @@ fn closed_header_workspace_is_released_between_reads() {
             tables,
             expected.header().number,
             appended,
-            finalized,
+            committed,
             Some(&refused),
             &mut charge,
         )
@@ -1735,7 +1735,7 @@ fn closed_header_workspace_is_released_between_reads() {
             tables,
             expected.header().number,
             appended,
-            finalized,
+            committed,
             Some(&budget),
             &mut charge,
         )

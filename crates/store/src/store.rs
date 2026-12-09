@@ -261,19 +261,15 @@ pub(crate) enum Step {
     /// live state at the head it finalizes. The live path never takes it; fixtures do.
     Archive,
     /// The store's crossing of a configured hard fork declaring another set, which writes that
-    /// set as GRANDPA's record; BABE's state at the fork stays the one its import wrote.
+    /// set as GRANDPA's record, keeping the changes GRANDPA holds above the fork; BABE's state at
+    /// the fork stays the one its import wrote.
     HardFork,
-    /// The store's crossing of a configured hard fork at or below its committed head, which
-    /// finalizes no block and writes the declared set as GRANDPA's record, keeping the changes
-    /// GRANDPA holds above the fork.
-    CommittedFork,
 }
 
 impl Step {
     pub(crate) fn recorder(self) -> Recorder {
         match self {
             Self::Archive | Self::HardFork => Recorder::Store,
-            Self::CommittedFork => Recorder::Fork,
             Self::Client => Recorder::Client,
         }
     }
@@ -284,9 +280,6 @@ impl Step {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Recorder {
     Store,
-    /// The store, keeping the changes GRANDPA's record holds above the head, as GRANDPA keeps
-    /// its pending changes over a hard fork (`sc-consensus-grandpa` `import.rs:771-809`).
-    Fork,
     Client,
 }
 
@@ -406,15 +399,26 @@ pub(crate) struct Reconstructed {
 /// GRANDPA's finalized head, from which every pruning and read window is built. The store alone
 /// builds one, from its authority fold or the rows recording it, so no window can be built from
 /// the committed head above it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FinalHead {
     number: u32,
     hash: H256,
 }
 
 impl FinalHead {
-    const fn at(number: u32, hash: H256) -> Self {
-        Self { number, hash }
+    const fn at(number: u32, hash: &H256) -> Self {
+        Self { number, hash: *hash }
+    }
+
+    /// The header `authorities`' fold finalized, none while it stands at a hard fork.
+    pub(crate) fn of(authorities: &AuthoritySet) -> Option<Self> {
+        authorities.head().map(|head| Self::at(head.header().number, &head.hash()))
+    }
+
+    /// The committed head standing as the finalized one: while GRANDPA's fold stands at a hard
+    /// fork with no header, and where an upgraded store's one head was both.
+    const fn at_fork(committed: &CommittedHead) -> Self {
+        Self::at(committed.number, &committed.hash)
     }
 
     pub(crate) const fn number(&self) -> u32 {
@@ -428,15 +432,15 @@ impl FinalHead {
 
 /// The last block whose data the store committed, at or above the [`FinalHead`]: the extent
 /// closing, execution and import work over.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CommittedHead {
     number: u32,
     hash: H256,
 }
 
 impl CommittedHead {
-    pub(crate) const fn new(number: u32, hash: H256) -> Self {
-        Self { number, hash }
+    pub(crate) const fn new(number: u32, hash: &H256) -> Self {
+        Self { number, hash: *hash }
     }
 
     pub(crate) const fn number(&self) -> u32 {
@@ -445,6 +449,23 @@ impl CommittedHead {
 
     pub(crate) const fn hash(&self) -> H256 {
         self.hash
+    }
+}
+
+/// The store's two heads as its [`RESUME`] rows record them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Heads {
+    /// The [`COMMITTED`] row, none before the store's first state.
+    pub committed: Option<CommittedHead>,
+    /// The [`FINALIZED`] row, none while GRANDPA's fold stands at its first hard fork.
+    pub finalized: Option<FinalHead>,
+}
+
+impl Heads {
+    /// GRANDPA's finalized head as [`Published::finalized`] reads it: the [`FINALIZED`] row, or
+    /// the committed head while the fold stands at its first hard fork.
+    pub(crate) fn final_head(&self) -> Option<FinalHead> {
+        self.finalized.or_else(|| self.committed.as_ref().map(FinalHead::at_fork))
     }
 }
 
@@ -556,10 +577,7 @@ impl Published {
     /// The head every finalized reader and the pruning window take: GRANDPA's, or the committed
     /// head while its fold stands at a hard fork with no header.
     pub(crate) fn finalized(&self) -> Option<FinalHead> {
-        match self.authorities.head() {
-            Some(head) => Some(FinalHead::at(head.header().number, head.hash())),
-            None => self.committed.map(|head| FinalHead::at(head.number, head.hash)),
-        }
+        FinalHead::of(&self.authorities).or_else(|| self.committed.as_ref().map(FinalHead::at_fork))
     }
 
     /// The block the held blocks extend: the committed head, or GRANDPA's before the first commit.
@@ -618,13 +636,14 @@ impl Published {
         self.first_kept.max(first)
     }
 
-    /// Refuses `blocks` unless [`Self::states`] through `head` holds every one of them.
+    /// Refuses `blocks` unless [`Self::states`] through the finalized `head` holds every one of
+    /// them.
     pub(crate) fn require_states(
         &self,
         blocks: &RangeInclusive<u32>,
-        head: u32,
+        head: &Finalized,
     ) -> Result<(), StoreError> {
-        require_kept(&self.states(head), blocks)
+        require_kept(&self.states(head.header().number), blocks)
     }
 
     /// Records `record` at `key` with its identity; the caller holds the files lock.
@@ -963,7 +982,7 @@ impl Committed {
         opened(&self.history_start, || {
             close::start_at(
                 &self.read,
-                self.published.committed.map(|head| head.number()),
+                self.published.committed.as_ref(),
                 self.metadata()?,
                 blocks_per_file,
             )
@@ -1144,17 +1163,6 @@ pub(crate) type Pins = BTreeMap<H256, Weak<pin::Identity>>;
 
 /// Each index entry's candidate entries and their key positions.
 type Candidates = BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>;
-
-/// The finalized number and hash a `resume` row holds.
-fn finalized_position(row: &redb::AccessGuard<'_, (u32, [u8; HASH_LEN])>) -> (u32, H256) {
-    let (number, hash) = row.value();
-    (number, H256::from(hash))
-}
-
-fn committed_head(row: &redb::AccessGuard<'_, (u32, [u8; HASH_LEN])>) -> CommittedHead {
-    let (number, hash) = row.value();
-    CommittedHead::new(number, H256::from(hash))
-}
 
 #[expect(
     clippy::disallowed_types,
@@ -1430,9 +1438,7 @@ impl Core {
 
     /// The finalized position committed with the committed open rows.
     fn head(&self) -> Result<Option<(u32, H256)>, StoreError> {
-        let read = self.db.begin_read()?;
-        let resume = read.open_table(RESUME)?;
-        Ok(resume.get(COMMITTED)?.map(|row| finalized_position(&row)))
+        Ok(resume(&self.db.begin_read()?)?.committed.map(|head| (head.number, head.hash)))
     }
 
     /// Leases `number`, waiting out a claimed removal until it installs or fails; the caller then
@@ -1573,9 +1579,8 @@ impl Core {
         mut published: Published,
         write: &WriteTransaction,
     ) -> Result<Published, StoreError> {
-        let resume = write.open_table(RESUME)?;
         published.revision = catalogue_revision(&write.open_table(CATALOGUE_REVISION)?)?;
-        published.committed = resume.get(COMMITTED)?.map(|row| committed_head(&row));
+        published.committed = heads(&write.open_table(RESUME)?)?.committed;
         let metadata = write.open_table(METADATA)?;
         self.read_facts(&mut published, &metadata)?;
         Ok(published)
@@ -1925,19 +1930,19 @@ fn open_chain(
     identity: crate::chain::Persisted,
 ) -> Result<(Arc<Chain>, Pruning, Option<u32>), StoreError> {
     let (blocks_per_file, pruning, changed) = {
-        let head = resume(read)?;
+        let heads = resume(read)?;
         // reason: the inputs bind at GRANDPA's head, so a hard fork declared above it is
         // crossed at the next finality, as the window's first block is counted from it.
-        let finalized = final_head(read)?;
+        let finalized = heads.final_head();
         #[expect(clippy::disallowed_methods, reason = "an empty store binds its inputs at genesis")]
-        let at = finalized.map_or(0, |head| head.number());
+        let at = finalized.as_ref().map_or(0, FinalHead::number);
         let (blocks_per_file, checkpoint_changed) = request.check(identity, at)?;
         // reason: KEY_LOOKUP keeps every authenticated finalized header's hash, so a changed
         // checkpoint at or below the head names the kept canonical block only when it maps its
         // hash to its number.
         if checkpoint_changed
             && let Some((hash, number)) = request.checkpoint()
-            && head.is_some_and(|(head, _)| number <= head)
+            && heads.committed.is_some_and(|head| number <= head.number)
             && read.open_table(KEY_LOOKUP)?.get(hash.0)?.map(|row| row.value()) != Some(number)
         {
             return Err(StoreError::CheckpointMismatch);
@@ -1948,7 +1953,7 @@ fn open_chain(
         } else {
             let first_kept = metadata(&read.open_table(METADATA)?, FIRST_KEPT)?;
             let first_kept = match &finalized {
-                Some(head) => prune::first(head, requested.states, first_kept),
+                Some(finalized_head) => prune::first(finalized_head, requested.states, first_kept),
                 None => first_kept,
             };
             (blocks_per_file, requested, Some(first_kept))
@@ -2197,9 +2202,8 @@ pub(crate) fn upgraded(db: &Database) -> Result<WriteTransaction, StoreError> {
     let write = db.begin_write()?;
     {
         let mut resume = write.open_table(RESUME)?;
-        let head = resume.get(COMMITTED)?.map(|row| row.value());
-        if let Some(head) = head {
-            let _ = resume.insert(FINALIZED, head)?;
+        if let Some(head) = heads(&resume)?.committed {
+            record_finalized(&mut resume, &FinalHead::at_fork(&head))?;
         }
     }
     let _ = write.open_table(METADATA)?.insert(0, crate::format::STORE)?;
@@ -2529,23 +2533,37 @@ pub(crate) fn catalogue_revision(
     Ok(revision.value())
 }
 
-/// The finalized head in `read` as [`Published::finalized`] reads it: [`RESUME`]'s
-/// [`FINALIZED`] row, or its committed head while GRANDPA's fold stands at its first hard fork.
-fn final_head(read: &ReadTransaction) -> Result<Option<FinalHead>, StoreError> {
-    let rows = read.open_table(RESUME)?;
-    let row = match rows.get(FINALIZED)? {
-        Some(row) => Some(row),
-        None => rows.get(COMMITTED)?,
-    };
-    Ok(row.map(|row| {
-        let (number, hash) = finalized_position(&row);
-        FinalHead::at(number, hash)
-    }))
+/// The heads `rows`, a [`RESUME`] table, records.
+fn heads(rows: &impl ReadableTable<u8, (u32, [u8; HASH_LEN])>) -> Result<Heads, StoreError> {
+    let committed = rows.get(COMMITTED)?.map(|row| row.value());
+    let finalized = rows.get(FINALIZED)?.map(|row| row.value());
+    Ok(Heads {
+        committed: committed.map(|(number, hash)| CommittedHead::new(number, &H256(hash))),
+        finalized: finalized.map(|(number, hash)| FinalHead::at(number, &H256(hash))),
+    })
 }
 
-/// The committed head `(number, hash)` in `read`, or none before the store's first state.
-pub(crate) fn resume(read: &ReadTransaction) -> Result<Option<(u32, [u8; HASH_LEN])>, StoreError> {
-    Ok(read.open_table(RESUME)?.get(COMMITTED)?.map(|row| row.value()))
+/// The heads `read` records.
+pub(crate) fn resume(read: &ReadTransaction) -> Result<Heads, StoreError> {
+    heads(&read.open_table(RESUME)?)
+}
+
+/// Records `head` as [`RESUME`]'s [`COMMITTED`] row.
+fn record_committed(
+    rows: &mut Table<'_, u8, (u32, [u8; HASH_LEN])>,
+    head: &CommittedHead,
+) -> Result<(), StoreError> {
+    let _ = rows.insert(COMMITTED, (head.number, head.hash.0))?;
+    Ok(())
+}
+
+/// Records `head` as [`RESUME`]'s [`FINALIZED`] row.
+pub(crate) fn record_finalized(
+    rows: &mut Table<'_, u8, (u32, [u8; HASH_LEN])>,
+    head: &FinalHead,
+) -> Result<(), StoreError> {
+    let _ = rows.insert(FINALIZED, (head.number, head.hash.0))?;
+    Ok(())
 }
 
 /// The `metadata` row `key` of `table`, none while it is absent.
@@ -3322,7 +3340,7 @@ impl<'open> Accepted<'open> {
         // admitted by its upgrade, after which they are built.
         let dense = match dense {
             Some(dense) => Some(dense),
-            None if resume(&db.begin_read()?)?.is_some() => {
+            None if resume(&db.begin_read()?)?.committed.is_some() => {
                 Some(crate::state::tries::dense(&state.begin_read()?)?)
             }
             None => None,
@@ -3869,11 +3887,9 @@ impl Store {
         let block_rows = read.open_table(crate::block::BLOCKS)?;
         let body_rows = read.open_table(crate::block::BODIES)?;
         let change_rows = read.open_table(crate::changes::CHANGES)?;
-        let resume_rows = read.open_table(RESUME)?;
-        let committed = resume_rows.get(COMMITTED)?.map(|row| committed_head(&row));
-        let finalized = resume_rows.get(FINALIZED)?.map(|row| finalized_position(&row));
+        let Heads { committed, finalized } = resume(&read)?;
         if finalized
-            .is_some_and(|(head, _)| committed.is_none_or(|committed| head > committed.number()))
+            .is_some_and(|head| committed.is_none_or(|committed| head.number > committed.number))
         {
             return Err(StoreError::RecordMismatch);
         }
@@ -3916,11 +3932,11 @@ impl Store {
         store: &Self,
         read: &ReadTransaction,
         source: finality::HeaderTables<'_>,
-        finalized: Option<&(u32, H256)>,
+        finalized: Option<&FinalHead>,
         committed: Option<u32>,
     ) -> Result<Arc<AuthoritySet>, StoreError> {
         let head = match finalized {
-            Some(&(number, hash)) => {
+            Some(&FinalHead { number, hash }) => {
                 let Some(head) = finality::at(store, source, number, committed)? else {
                     return Err(StoreError::MissingHeader { block: number });
                 };
@@ -4111,7 +4127,7 @@ impl Store {
         }
         let number = finalized.header().number;
         let mut next = self.core.facts();
-        let received = FinalHead::at(number, hash);
+        let received = FinalHead::at(number, &hash);
         let floor = Some(if number == 0 { 1 } else { number }).filter(|floor| {
             prune::first(&received, self.pruning().states, next.first_kept) <= *floor
         });
@@ -4161,7 +4177,7 @@ impl Store {
         let number = finalized.header().number;
         let hash = finalized.hash();
         let mut head = next.clone();
-        head.committed = Some(CommittedHead::new(number, hash));
+        head.committed = Some(CommittedHead::new(number, &hash));
         BlockTrie::new(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
@@ -4319,7 +4335,7 @@ impl Store {
             ),
             None => {
                 let records =
-                    AuthorityRecords { authorities, step: Step::CommittedFork, recorded: &enacted };
+                    AuthorityRecords { authorities, step: Step::HardFork, recorded: &enacted };
                 self.write_held(&[], None, Some(records), |tree, head| {
                     tree.update(None, Finality::None, None, head.as_ref().map(|(_, hash)| hash))
                 })
@@ -4458,33 +4474,22 @@ impl Store {
                 self.head_state(&published, Hold::Work(self.head_lease()))?
                     .above(&blocks.blocks().map(|block| &*block.held).collect::<Vec<_>>())
             })?,
-            Some(Step::Client | Step::HardFork | Step::CommittedFork) | None => Vec::new(),
+            Some(Step::Client | Step::HardFork) | None => Vec::new(),
         };
         let WriteGuards { closing: _closing_guard, files: _files_guard, writing } =
             self.admit(blocks.prefix.len() + 1, &mut recording)?;
         let finality = match blocks.disposition {
-            FinalityDisposition::Held => {
-                let mut displaced = sp_blockchain::Backend::displaced_leaves_after_finalizing(
-                    &blockchain::Read::owned(self),
-                    last.finalized.hash(),
-                    last.finalized.header().number,
-                )?;
-                // reason: a bound commit finalizes nothing: the forks it cuts lose their held
-                // blocks but keep their leaves, which GRANDPA's next finality displaces and the
-                // client reports as stale heads, as `sc-client-db` keeps a leaf until finality
-                // removes it (`lib.rs:1901-1903`).
-                if step.is_none() {
-                    displaced.displaced_leaves.clear();
-                }
-                Finality::Held { finalized: &hashes, displaced }
-            }
+            FinalityDisposition::Held => Finality::Held {
+                finalized: &hashes,
+                displaced: self.displacing(&last.finalized, step)?,
+            },
             FinalityDisposition::Head => {
                 Finality::Head { finalized: &hashes, header: last.finalized.header() }
             }
         };
         let head = last.finalized.hash();
         let mut update = self.tree.read().update(imported, finality, best, Some(&head))?;
-        if matches!(step, Some(Step::Archive | Step::HardFork)) {
+        if step == Some(Step::Archive) {
             alone_above(&update, &head)?;
         }
         let write = self.core.db.begin_write()?;
@@ -4506,6 +4511,29 @@ impl Store {
             records.map(|records| (records.authorities, records.step.recorder())),
             recording,
         )
+    }
+
+    /// What GRANDPA's finality of `head` displaces, as `sc-client-db` removes it
+    /// (`lib.rs:1901-1903`). Without a `step`, a bound commit's, the forks it cuts lose their
+    /// held blocks but keep their leaves, which GRANDPA's next finality displaces and the client
+    /// reports as stale heads, as `sc-client-db` keeps a leaf until finality removes it.
+    pub(crate) fn displacing(
+        &self,
+        head: &Finalized,
+        step: Option<Step>,
+    ) -> Result<
+        sp_blockchain::DisplacedLeavesAfterFinalization<shukuzo_core::block::Block>,
+        StoreError,
+    > {
+        let mut displaced = sp_blockchain::Backend::displaced_leaves_after_finalizing(
+            &blockchain::Read::owned(self),
+            head.hash(),
+            head.header().number,
+        )?;
+        if step.is_none() {
+            displaced.displaced_leaves.clear();
+        }
+        Ok(displaced)
     }
 
     fn write_finalized<'aux>(
@@ -4555,7 +4583,10 @@ impl Store {
                     crate::block::Key { number: held.header.number, hash: finalized.hash().0 };
                 crate::changes::insert(&mut changes, &key, Some((*version, &held.changes)))?;
             }
-            let _ = resume.insert(COMMITTED, (held.header.number, finalized.hash().0))?;
+            record_committed(
+                &mut resume,
+                &CommittedHead::new(held.header.number, &finalized.hash()),
+            )?;
         }
         blockchain::aux(write, aux)?;
         update.write(write, &mut rows, &mut bodies, &mut changes)?;
@@ -4565,24 +4596,17 @@ impl Store {
         let mut metadata = write.open_table(METADATA)?;
         let previous = metadata.get(JUSTIFICATION_FLOOR)?.map(|value| value.value());
         let lowest = metadata.get(LOWEST)?.map(|value| value.value());
-        let last_number = blocks.last.finalized.header().number;
-        let published = self.core.published.load();
-        let authorities = match records {
-            Some(records) => &records.authorities,
-            None => &*published.published.authorities,
+        let anchor = match records {
+            Some(records) => FinalHead::of(&records.authorities),
+            None => self.core.published.load().published.finalized(),
         };
-        let anchor = match authorities.head() {
-            Some(head) => FinalHead::at(head.header().number, head.hash()),
-            None => FinalHead::at(last_number, blocks.last.finalized.hash()),
-        };
+        let Some(anchor) = anchor else { return Err(StoreError::MissingRecord) };
         let start = prune::first(&anchor, self.pruning().states, first_kept);
-        let start = match self.pin_floor() {
-            Some(pin) => start.min(pin),
-            None => start,
-        };
-        let floor = gap::advanced_justification_floor(self, previous, lowest, start, last_number);
+        let start = self.pin_floor().map(|pin| start.min(pin)).unwrap_or(start);
+        let floor = gap::advanced_justification_floor(self, previous, lowest, start, anchor.number);
         write_metadata(&mut metadata, JUSTIFICATION_FLOOR, floor)?;
         if records.is_some_and(|records| records.step == Step::Archive) {
+            let last_number = blocks.last.finalized.header().number;
             write_metadata(&mut metadata, IMPORT_HEAD, Some(last_number))?;
         }
         Ok(())
@@ -5049,7 +5073,7 @@ impl Store {
                     .map(|proof| (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)),
                 crate::block::FINALIZED,
             )?;
-            let _ = resume.insert(COMMITTED, (header.number, finalized.hash().to_fixed_bytes()))?;
+            record_committed(resume, &CommittedHead::new(header.number, &finalized.hash()))?;
             write.open_table(crate::execution::EXECUTED)?.retain(|_, _| false)?;
             begin(metadata, header.number, floor)?;
             proven
@@ -5109,7 +5133,7 @@ impl Store {
     }
 
     /// The drained state's tries, from `dense` and the segments after the applied block, then
-    /// each finalized transition after DRAINED recomputed over its parent's version, its header
+    /// each committed transition after DRAINED recomputed over its parent's version, its header
     /// root checked before it holds its own. Recorded Merkle rows are unused.
     fn derived(
         &self,
@@ -5126,24 +5150,24 @@ impl Store {
         );
         overlay.next = ordinal;
         let mut merkle = published.merkle.clone();
-        let Some((finalized, head)) = published.committed.map(|head| (head.number(), head.hash()))
+        let Some((committed, head)) = published.committed.map(|head| (head.number(), head.hash()))
         else {
             return Ok(Undrained { overlay, merkle, held: published.held.clone() });
         };
-        // reason: the open builds the dense tries wherever a finalized block exists.
+        // reason: the open builds the dense tries wherever a committed block exists.
         let Some(dense) = dense else { return Err(StoreError::MissingRecord) };
         let rows = changes
             .range((
                 Bound::Excluded(crate::block::Key { number: drained, hash: [u8::MAX; HASH_LEN] }),
-                Bound::Included(crate::block::Key { number: finalized, hash: [u8::MAX; HASH_LEN] }),
+                Bound::Included(crate::block::Key { number: committed, hash: [u8::MAX; HASH_LEN] }),
             ))?
-            .map(|row| self.changed_row(blocks, published, finalized, row));
+            .map(|row| self.changed_row(blocks, published, committed, row));
         let mut rows = rows.filter_map(Result::transpose).peekable();
         let base_hash = match rows.peek() {
             Some(Ok(first)) => first.0.parent_hash,
             Some(Err(_)) | None => head,
         };
-        if rows.peek().is_none() && drained != finalized {
+        if rows.peek().is_none() && drained != committed {
             return Err(StoreError::RecordMismatch);
         }
         let at = crate::block::Key { number: drained, hash: base_hash.0 };
@@ -5199,7 +5223,7 @@ impl Store {
     ) -> Result<BlockTrie<FlatStorage>, StoreError> {
         let (number, hash) = *drained;
         let mut base = published.clone();
-        base.committed = Some(CommittedHead::new(number, hash));
+        base.committed = Some(CommittedHead::new(number, &hash));
         base.generations = Arc::default();
         base.held = held.clone();
         // reason: the base reads the drained state the recovered publication's facts
@@ -5229,19 +5253,19 @@ impl Store {
         &self,
         blocks: &ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
         published: &Published,
-        finalized: u32,
+        committed: u32,
         row: ChangesEntry<'_>,
     ) -> Result<Option<(Header, crate::changes::Changes)>, StoreError> {
         let (key, stored) = row?;
         let key = key.value();
         let Some(bytes) = stored.value() else { return Ok(None) };
         let (_, changes) = crate::changes::Changes::read(bytes)?;
-        // reason: an undrained finalized header is in its row or its closed block file.
+        // reason: an undrained committed header is in its row or its closed block file.
         let Some(finality::Row { header, proof: _, encoded: _ }) = finality::header(
             self,
             finality::HeaderTables { blocks, published },
             key.number,
-            Some(finalized),
+            Some(committed),
         )?
         .filter(|found| found.header.hash().0 == key.hash) else {
             return Err(StoreError::MissingRecord);
@@ -5309,7 +5333,7 @@ impl Store {
         reads: fn(&Metrics) -> &Histogram,
     ) -> Result<BlockTrie<FlatStorage>, StoreError> {
         let merkle =
-            if published.published.committed == Some(CommittedHead::new(header.number, *hash)) {
+            if published.published.committed == Some(CommittedHead::new(header.number, hash)) {
                 Some(published.published.merkle.clone())
             } else {
                 None
@@ -5527,7 +5551,7 @@ impl Store {
         entry: &Entry,
         block: u32,
     ) -> Result<availability::Sources, StoreError> {
-        availability::sources(self, entry, block, head.header().number)
+        availability::sources(self, entry, block, head)
     }
 
     /// The store's import head (`IMPORT_HEAD`): the finalized head its own import set last, the

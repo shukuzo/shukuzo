@@ -266,7 +266,7 @@ fn resolve_in(
     let metadata = read.open_table(crate::store::METADATA)?;
     let start = crate::close::start_at(
         read,
-        current.published.committed.map(|head| head.number()),
+        current.published.committed.as_ref(),
         &metadata,
         store.chain().blocks_per_file(),
     )?
@@ -707,7 +707,7 @@ pub(crate) fn header(
     chain: &H256,
     published: &crate::store::Committed,
     number: u32,
-    finalized: Option<u32>,
+    committed: Option<u32>,
 ) -> Result<Option<H256>, StoreError> {
     let tables = crate::finality::HeaderTables {
         blocks: published.blocks()?,
@@ -718,7 +718,7 @@ pub(crate) fn header(
         tables,
         number,
         u64::from(published.published.appended),
-        finalized,
+        committed,
         None,
         &mut Charge::default(),
     )?;

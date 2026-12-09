@@ -1012,9 +1012,9 @@ impl Tree {
 
     /// Whether the best block is more than `UNFINALIZED_BLOCKS` above the committed head
     /// `committed`.
-    pub(crate) fn over_bound(&self, committed: u32) -> bool {
+    pub(crate) fn over_bound(&self, committed: &crate::store::CommittedHead) -> bool {
         self.best().is_some_and(|best| {
-            usize::try_from(best.header.number - committed)
+            usize::try_from(best.header.number - committed.number())
                 .is_ok_and(|depth| depth > UNFINALIZED_BLOCKS)
         })
     }
@@ -2479,8 +2479,10 @@ mod tests {
     }
 
     /// The held blocks pass their bound by the best chain's depth above the committed head alone,
-    /// whatever their change rows or their forks, and import refuses a block gaining state past
-    /// `SIBLING_BLOCKS` at its height while it admits one without state.
+    /// whatever their change rows or their forks, and a one-block reorg at the best height
+    /// imports under them; import refuses a block gaining state past
+    /// `SIBLING_BLOCKS` at its height while it admits one without state within the bound, and
+    /// refuses a stateless block past it.
     #[test]
     fn held_blocks_pass_their_bound_by_depth() {
         let bound = crate::unfinalized::UNFINALIZED_BLOCKS as u32;
@@ -2523,11 +2525,14 @@ mod tests {
             state: state.then(|| (Arc::clone(&shared), StateVersion::V1)),
             order: u64::from(number),
         };
-        let mut tree = crate::unfinalized::Tree::new(
-            crate::unfinalized::Leaves::new(),
-            None,
-            crate::SeedableRandomState::fixed(),
-        );
+        let fresh = || {
+            crate::unfinalized::Tree::new(
+                crate::unfinalized::Leaves::new(),
+                None,
+                crate::SeedableRandomState::fixed(),
+            )
+        };
+        let mut tree = fresh();
         // Every test block's parent is the zero hash, which stands as the finalized head.
         let root = H256::zero();
         let import = |tree: &mut crate::unfinalized::Tree, held: crate::unfinalized::Imported| {
@@ -2545,22 +2550,34 @@ mod tests {
             import(&mut tree, block(number, 1, true)).unwrap();
             import(&mut tree, block(number, 0, true)).unwrap();
         }
-        assert!(!tree.over_bound(0), "1,024 blocks deep within the bound, whatever their rows");
+        // A one-block reorg at the best height imports within the bound.
+        import(&mut tree, block(bound, 2, true)).unwrap();
+        let genesis = crate::store::CommittedHead::new(0, &H256::zero());
+        assert!(
+            !tree.over_bound(&genesis),
+            "1,024 blocks deep within the bound, whatever their rows"
+        );
         import(&mut tree, block(bound + 1, 0, true)).unwrap();
-        assert!(tree.over_bound(0), "the best chain passes its depth");
-        assert!(!tree.over_bound(1), "the depth counts from the committed head");
-        // Height 7 holds the two forks with state already.
-        for fork in 2..crate::unfinalized::SIBLING_BLOCKS as u8 {
-            import(&mut tree, block(7, fork, true)).unwrap();
+        assert!(tree.over_bound(&genesis), "the best chain passes its depth");
+        let first = crate::store::CommittedHead::new(1, &H256::zero());
+        assert!(!tree.over_bound(&first), "the depth counts from the committed head");
+        assert!(matches!(
+            import(&mut tree, block(7, crate::unfinalized::SIBLING_BLOCKS as u8, false)),
+            Err(StoreError::TooManyUnfinalizedBlocks)
+        ));
+        // Siblings are counted within the bound, where a stateless block is admitted.
+        let mut siblings = fresh();
+        for fork in 0..crate::unfinalized::SIBLING_BLOCKS as u8 {
+            import(&mut siblings, block(7, fork, true)).unwrap();
         }
         let sibling = crate::unfinalized::SIBLING_BLOCKS as u8;
         assert!(matches!(
-            import(&mut tree, block(7, sibling, true)),
+            import(&mut siblings, block(7, sibling, true)),
             Err(StoreError::TooManySiblingBlocks { number: 7 })
         ));
-        import(&mut tree, block(7, sibling, false)).unwrap();
+        import(&mut siblings, block(7, sibling, false)).unwrap();
         assert!(matches!(
-            import(&mut tree, block(7, sibling, true)),
+            import(&mut siblings, block(7, sibling, true)),
             Err(StoreError::TooManySiblingBlocks { number: 7 })
         ));
     }

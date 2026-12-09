@@ -260,7 +260,9 @@ fn unindexed(statement: &Statement, entry: &Entry, block: u32) -> Result<DataFus
     let store = &statement.tables.store;
     let query = history::query(&statement.pool)?;
     let selected = BTreeSet::from([entry.clone()]);
-    let runs = preparation.typed(block..=preparation.head()).map_err(external("lookup"))?;
+    let runs = preparation
+        .typed(block..=preparation.head().header().number)
+        .map_err(external("lookup"))?;
     let mut start = None;
     for (run, state, context) in runs {
         let Some(metadata) = preparation.metadata(state, context).map_err(external("lookup"))?

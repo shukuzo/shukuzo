@@ -1,3 +1,6 @@
+use crate::store::backend::tests::{Signed, committed::past_the_bound, finalize, settle};
+use sp_storage::well_known_keys::CODE;
+
 #[test]
 fn index_gaps_end_at_the_configured_last_file_range() {
     let first = u32::MAX - 4;
@@ -16,4 +19,25 @@ fn index_gaps_end_at_the_configured_last_file_range() {
         }
         assert_eq!(scheduled, expected, "blocks per file {blocks_per_file}");
     }
+}
+
+/// A fill reads through GRANDPA's head while the bound commit has closed history up to the
+/// committed head above it: every index file a fill finds missing ends at the finalized head or
+/// below, and the last reaches it.
+#[test]
+fn a_fill_ends_at_the_finalized_head_below_the_closed_history() {
+    let code = crate::import::tests::kept::runtime(false);
+    let chain = Signed::bootstrapped(vec![(None, vec![(CODE.to_vec(), Some(code))])]);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, headers) = past_the_bound(&chain, chain.open(directory.path(), None), &[]);
+    finalize(&store, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
+    settle(&store).unwrap();
+    let finalized = headers[1].number;
+    let origin =
+        store.core().published.load_full().history_start(chain.blocks_per_file).unwrap().unwrap();
+    assert_eq!(origin.changes() - 1, headers[2].number);
+    let (_, missing) =
+        super::discover(&store, &(0..=chain.blocks_per_file - 1), None).unwrap().unwrap();
+    let ends: Vec<_> = missing.iter().map(|one| *one.blocks.end()).collect();
+    assert_eq!(ends.iter().max(), Some(&finalized), "{ends:?}");
 }

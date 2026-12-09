@@ -178,8 +178,7 @@ impl Store {
 
     /// `chain_info`'s answer from `tree`, read under its guard.
     pub(crate) fn info_in(&self, tree: &Tree, published: &Committed) -> Info<Block> {
-        let head =
-            published.published.authorities.head().map(|head| (head.hash(), head.header().number));
+        let head = published.published.finalized().map(|head| (head.hash(), head.number()));
         // reason: the pruning window starts at the finalized head, so its state is kept once
         // the store has committed state.
         let finalized_state = published.published.committed.and(head);
@@ -463,8 +462,8 @@ impl<'read> Read<'read> {
                 .insert(hash, Arc::new(Decoded { header: Arc::new(header), proofs, appended }));
             return Ok(Some(hash));
         }
-        let finalized = published.published.committed.map(|head| head.number());
-        Ok(crate::block::at(published.blocks()?, number, finalized)?.map(|(hash, _)| hash))
+        let committed = published.published.committed.map(|head| head.number());
+        Ok(crate::block::at(published.blocks()?, number, committed)?.map(|(hash, _)| hash))
     }
 }
 
@@ -1097,11 +1096,11 @@ mod tests {
         assert!(matches!(hash_blocked, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
         assert_eq!(
             captured.published.committed,
-            Some(crate::store::CommittedHead::new(old.finalized_number, old.finalized_hash))
+            Some(crate::store::CommittedHead::new(old.finalized_number, &old.finalized_hash))
         );
         assert_eq!(
             store.core.published.load().published.committed,
-            Some(crate::store::CommittedHead::new(left.number, left.hash()))
+            Some(crate::store::CommittedHead::new(left.number, &left.hash()))
         );
         assert!(paired, "finalized head is exposed before its tree update");
         let new = store.info();

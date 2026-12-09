@@ -378,7 +378,8 @@ impl Tables {
                 if blocks.is_empty() {
                     return Ok(None);
                 }
-                shukuzo_store::availability::requested(blocks, last).map_err(external("blocks"))?;
+                shukuzo_store::availability::requested(blocks, &self.head)
+                    .map_err(external("blocks"))?;
                 let entries = if columns.uses("body") {
                     BTreeSet::from([Entry::Extrinsics])
                 } else {

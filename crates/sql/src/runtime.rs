@@ -97,7 +97,7 @@ fn versions(
         context,
         blocks: blocks.clone(),
         schema: history_fields(),
-        specification: preparation.source().chain().identity(preparation.head()).1,
+        specification: preparation.source().chain().identity(preparation.head().header().number).1,
     };
     let mut charge = preparation.source().charge().map_err(external("runtime_history"))?;
     let rows = version.runs(&mut charge)?;

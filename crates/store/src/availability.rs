@@ -5,6 +5,7 @@ use std::sync::Arc;
 use shukuzo_core::merkle::{Entry, Key};
 
 use crate::file::Kind;
+use crate::finality::Finalized;
 use crate::store::{Core, Published};
 use crate::{Store, StoreError, file};
 use shukuzo_core::memory::{Budget, Charge};
@@ -327,13 +328,18 @@ pub(crate) fn nonempty(blocks: &RangeInclusive<u32>) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Refuses an empty requested block range or one past the imported `head`.
-pub fn requested(blocks: &RangeInclusive<u32>, head: u32) -> Result<(), StoreError> {
+/// Refuses an empty requested block range or one past `last`.
+pub(crate) fn through(blocks: &RangeInclusive<u32>, last: u32) -> Result<(), StoreError> {
     nonempty(blocks)?;
-    if *blocks.end() > head {
-        return Err(StoreError::MissingHistory { block: (*blocks.start()).max(head + 1) });
+    if *blocks.end() > last {
+        return Err(StoreError::MissingHistory { block: (*blocks.start()).max(last + 1) });
     }
     Ok(())
+}
+
+/// Refuses an empty requested block range or one past `head`, the finalized header a read is at.
+pub fn requested(blocks: &RangeInclusive<u32>, head: &Finalized) -> Result<(), StoreError> {
+    through(blocks, head.header().number)
 }
 
 /// The proof that the store keeps one entry's history at one block, and the read of a key there.
@@ -413,8 +419,8 @@ impl Sources {
 }
 
 /// The sources of a read of `entry` at `block`, refused where the current publication keeps no
-/// state at `block` ([`crate::store::Published::states`] through `head`): there every entry is
-/// kept, and one holding no value is absent.
+/// state at `block` ([`crate::store::Published::states`] through the finalized `head`): there
+/// every entry is kept, and one holding no value is absent.
 ///
 /// It takes the files guard as a recursive read, so a caller may already hold that guard for
 /// reading, as code captures and per-call readers do; no caller may hold it for writing, which
@@ -423,7 +429,7 @@ pub(crate) fn sources(
     store: &Store,
     entry: &Entry,
     block: u32,
-    head: u32,
+    head: &Finalized,
 ) -> Result<Sources, StoreError> {
     // reason: as a capture does, the read leases its block before the files lock.
     let _lease_guard = store.core().lease(block);
@@ -439,7 +445,7 @@ pub(crate) fn sources_in(
     store: &Store,
     entry: &Entry,
     block: u32,
-    head: u32,
+    head: &Finalized,
     published: &Arc<crate::store::Committed>,
 ) -> Result<Sources, StoreError> {
     published.published.require_states(&(block..=block), head)?;
@@ -609,11 +615,11 @@ pub(crate) fn held(
             {
                 Err(StoreError::MissingBody { block: first })
             } else {
-                requested(blocks, head)
+                through(blocks, head)
             }
         }
         Entry::Main(_) | Entry::Child(_) | Entry::Index(_) => {
-            Ok(published.require_states(blocks, head)?)
+            crate::store::require_kept(&published.states(head), blocks)
         }
     }
 }
@@ -784,7 +790,7 @@ fn closed(
 ) -> Result<Option<u32>, StoreError> {
     Ok(crate::close::start_at(
         &published.read,
-        published.published.committed.map(|head| head.number()),
+        published.published.committed.as_ref(),
         &published.read.open_table(crate::store::METADATA)?,
         chain.blocks_per_file(),
     )?

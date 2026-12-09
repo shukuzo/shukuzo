@@ -699,11 +699,10 @@ fn a_declared_hard_fork_is_crossed_after_import_stops() {
     );
 }
 
-/// The crossing of a hard fork's block is refused, naming the block, where a block the SDK
-/// imported sits above it: the store writes GRANDPA's record at the fork only where no SDK
-/// verifier holds state above it.
+/// The crossing of a hard fork's block keeps a block the SDK imported above it, as GRANDPA keeps
+/// its pending changes over a hard fork: the fork is finalized and the block stays held.
 #[test]
-fn crossing_refuses_a_live_block_above_the_fork() {
+fn crossing_keeps_a_live_block_above_the_fork() {
     let history = History::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = declared_at_second(&history, directory.path());
@@ -713,11 +712,7 @@ fn crossing_refuses_a_live_block_above_the_fork() {
     import(&store, &history, 3, false).unwrap();
     assert_eq!(store.info().finalized_number, history.headers[0].number);
     import(&store, &history, 2, true).unwrap();
-    let error = store.cross().unwrap_err();
-    assert_eq!(error.kind(), shukuzo_store::ErrorKind::Request);
-    assert!(
-        matches!(error, StoreError::InvalidBlock { hash } if hash == history.headers[3].hash()),
-        "{error:?}"
-    );
-    assert_eq!(store.info().finalized_number, history.headers[0].number);
+    store.cross().unwrap();
+    assert_eq!(store.info().finalized_hash, history.headers[2].hash());
+    assert!(store.header(history.headers[3].hash()).unwrap().is_some());
 }

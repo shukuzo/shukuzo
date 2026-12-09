@@ -1238,17 +1238,13 @@ impl Store {
         }
         let _files_guard = recording.as_ref().map(|_| self.core.files.write());
         let writing = self.core.writing.lock();
-        // reason: a finality removes the leaves it displaces, as `sc-client-db` does
-        // (`lib.rs:1901-1903`); below the held blocks they are the forks a bound commit cut.
-        let displaced = match records.as_ref().and_then(|records| records.authorities.head()) {
-            Some(head) => {
-                sp_blockchain::Backend::displaced_leaves_after_finalizing(
-                    &crate::store::blockchain::Read::owned(self),
-                    head.hash(),
-                    head.header().number,
-                )?
-                .displaced_leaves
-            }
+        // reason: below the held blocks the leaves a finality displaces are the forks a bound
+        // commit cut.
+        let finalizing = records
+            .as_ref()
+            .and_then(|records| records.authorities.head().map(|head| (head, records.step)));
+        let displaced = match finalizing {
+            Some((head, step)) => self.displacing(head, Some(step))?.displaced_leaves,
             None => Vec::new(),
         };
         let head = self.core.published.load().published.base();
@@ -1466,14 +1462,11 @@ impl Store {
     fn over_bound(&self) -> Result<Option<crate::store::Finalization>, StoreError> {
         let tree = self.tree.read();
         // Before the first state no held block has state, and admission bounds them.
-        let Some(committed) =
-            self.core.published.load().published.committed.map(|head| head.number())
-        else {
-            return Ok(None);
-        };
-        if !tree.over_bound(committed) {
+        let Some(head) = self.core.published.load().published.committed else { return Ok(None) };
+        if !tree.over_bound(&head) {
             return Ok(None);
         }
+        let committed = head.number();
         let segment = crate::store::SEGMENT_BLOCKS;
         let count = match segment - 1 - committed % segment {
             0 => segment,
@@ -2174,7 +2167,7 @@ impl LocalBackend<Block> for Store {}
 #[cfg(test)]
 pub(crate) mod tests {
     mod backlog;
-    mod committed;
+    pub(crate) mod committed;
     mod head_tries;
     mod held_blocks;
     mod held_nodes;
@@ -2894,11 +2887,14 @@ pub(crate) mod tests {
         entered.unwrap();
         let (finalized, published) = answer.recv_timeout(Duration::from_secs(5)).unwrap();
         let parent = &signed.headers[0];
-        assert_eq!(published, Some(crate::store::CommittedHead::new(parent.number, parent.hash())));
+        assert_eq!(
+            published,
+            Some(crate::store::CommittedHead::new(parent.number, &parent.hash()))
+        );
         assert_eq!(finalized, (parent.number, parent.hash().0));
         assert_eq!(
             store.core.published.load().published.committed,
-            Some(crate::store::CommittedHead::new(header.number, header.hash()))
+            Some(crate::store::CommittedHead::new(header.number, &header.hash()))
         );
         assert_eq!(store.core.published.load().published.revision, revision);
     }
@@ -6566,7 +6562,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             latest.published.committed,
-            Some(crate::store::CommittedHead::new(child.number, child.hash()))
+            Some(crate::store::CommittedHead::new(child.number, &child.hash()))
         );
         assert_ne!(latest.published.merkle, before.published.merkle);
         assert!(!latest.published.generations.is_empty());

@@ -2,22 +2,31 @@
 //! finalized, readers stay at the finalized head, a reopen restores both heads, GRANDPA then
 //! finalizes at or below the committed head, a block branching below it is refused, a forced
 //! change the chain lacks ends the store at the finality that crosses it, and a configured hard
-//! fork among the committed blocks keeps GRANDPA's changes above it.
+//! fork among the committed blocks keeps GRANDPA's changes above it. Held forks bound by depth
+//! alone; reads, proofs, kept bodies and a reopen's inputs and pruning count from the finalized
+//! head; a revert stops at the committed head.
 
-use crate::store::backend::tests::{Signed, finalize, import};
+use crate::finality::record::{DelayKind, Node, PendingChange, Record};
+use crate::store::backend::tests::{Signed, finalize, import, settle};
 use crate::unfinalized::UNFINALIZED_BLOCKS;
-use crate::{BelowCommitted, End, ImportHold, Store, StoreError};
+use crate::{BelowCommitted, BlockTimes, End, ImportHold, Store, StoreError};
+use core::num::NonZeroU32;
+use core::ops::ControlFlow;
 use parity_scale_codec::Encode as _;
-use sc_client_api::backend::NewBlockState;
+use sc_client_api::backend::{AuxStore as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::Header;
+use shukuzo_core::merkle::Entry;
+use sp_consensus_grandpa::{AuthorityList, GRANDPA_ENGINE_ID};
 use sp_core::H256;
 use sp_runtime::DigestItem;
 use sp_runtime::generic::BlockId;
+use sp_storage::well_known_keys::CODE;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// `store`, opened over `chain`, and its headers from its first: one block past the held bound
 /// imported over it, none finalized, the first imported carrying `digest`.
-fn past_the_bound(
+pub(crate) fn past_the_bound(
     chain: &Signed,
     store: Arc<Store>,
     digest: &[DigestItem],
@@ -49,6 +58,15 @@ fn through_client(error: &StoreError, refusal: &StoreError) -> bool {
 /// The head `header` names.
 fn at(header: &Header) -> (u32, H256) {
     (header.number, header.hash())
+}
+
+/// The block `read` refused as missing history, or `None` where it served.
+fn refused_at<T>(read: Result<T, StoreError>) -> Option<u32> {
+    match read {
+        Ok(_) => None,
+        Err(StoreError::MissingHistory { block }) => Some(block),
+        Err(error) => panic!("refused otherwise: {error:?}"),
+    }
 }
 
 /// The bound commits through the first segment end, and readers stay at the finalized head
@@ -160,9 +178,10 @@ fn a_fork_the_bound_commit_cuts_keeps_its_leaf_until_finality() {
         import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
         headers.push(header);
         if index == 0 {
-            let (header, changes) = chain.child(&store, &headers[1], (b"fork", vec![1]), &[]);
-            import(&store, &header, changes, Vec::new(), NewBlockState::Normal).unwrap();
-            fork = Some(header);
+            let (branch, branch_changes) =
+                chain.child(&store, &headers[1], (b"fork", vec![1]), &[]);
+            import(&store, &branch, branch_changes, Vec::new(), NewBlockState::Normal).unwrap();
+            fork = Some(branch);
         }
     }
     let fork = fork.unwrap();
@@ -202,7 +221,7 @@ fn an_undeclared_forced_change_ends_the_store_at_finality() {
             delay: 0,
         },
     );
-    let signal = DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, forced.encode());
+    let signal = DigestItem::Consensus(GRANDPA_ENGINE_ID, forced.encode());
     let (store, headers) = past_the_bound(&chain, chain.open(directory.path(), None), &[signal]);
     let heads = (store.head(), store.finalized_head());
     let error =
@@ -269,26 +288,242 @@ fn a_configured_fork_off_the_committed_blocks_refuses_its_crossing() {
     );
 }
 
-/// A configured hard fork among the committed blocks above the finalized head finalizes no
-/// block and writes its set as GRANDPA's record, keeping the changes GRANDPA holds above the
+/// A configured hard fork among the committed blocks above the finalized head is finalized and
+/// writes its set as GRANDPA's record, keeping the changes GRANDPA holds above the
 /// fork as GRANDPA keeps its pending changes over a hard fork (`sc-consensus-grandpa`
 /// `import.rs:771-809`): the scheduled change GRANDPA's own set still enacts at finality and the
-/// forced change, while those at or below the fork are the fold's.
+/// forced changes in GRANDPA's order, while those at or below the fork are the fold's and those
+/// signalled on another fork are gone with it.
 #[test]
 fn a_committed_hard_fork_keeps_the_changes_above_it() {
-    use crate::finality::record::{DelayKind, Node, PendingChange, Record};
-    use sc_client_api::backend::AuxStore as _;
     let mut chain = Signed::new();
     chain.blocks_per_file = 4096;
-    let unforked = shukuzo_test_utils::directory::scratch();
-    let (_, headers) = past_the_bound(&chain, chain.open(unforked.path(), None), &[]);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, headers) = forked_past_the_bound(&chain, directory.path(), 2, &[]);
+    let first = &chain.headers[0];
+    assert_eq!(store.finalized_head(), Some(at(first)));
+    let authorities = vec![(sp_core::Pair::public(&chain.key), 1)];
+    let key = crate::finality::record::GRANDPA_AUTHORITY_SET;
+    let mut record = Record::read(&store.get_aux(key).unwrap().unwrap()).unwrap();
+    assert_eq!(record.set_id, 0);
+    let above = signal(&authorities, &headers[5], vec![elsewhere(&authorities, &headers[6], 6)]);
+    let mut cut = elsewhere(&authorities, &headers[1], 1);
+    cut.children = vec![elsewhere(&authorities, &headers[4], 4)];
+    record.pending_standard_changes.roots = vec![
+        signal(
+            &authorities,
+            &headers[1],
+            vec![
+                signal(&authorities, &headers[2], vec![above]),
+                elsewhere(&authorities, &headers[3], 3),
+            ],
+        ),
+        cut,
+    ];
+    let mut late = forced(&authorities, &headers[3], first);
+    late.delay = 8;
+    let mut other = forced(&authorities, &headers[4], first);
+    other.canon_hash = H256::repeat_byte(4);
+    record.pending_forced_changes = vec![
+        forced(&authorities, &headers[1], first),
+        other,
+        forced(&authorities, &headers[6], first),
+        late.clone(),
+    ];
+    store.insert_aux(&[(key, record.encode().as_slice())], &[]).unwrap();
+    {
+        let _import_guard = store.import_lock().write();
+        store.cross().unwrap();
+    }
+    assert_eq!(store.finalized_head(), Some(at(&headers[2])));
+    let bytes = store.get_aux(key).unwrap().unwrap();
+    let crossed = Record::read(&bytes).unwrap();
+    assert_eq!((crossed.set_id, &crossed.current_authorities), (1, &authorities));
+    assert_eq!(
+        crossed.pending_standard_changes.roots,
+        vec![signal(&authorities, &headers[5], Vec::new())]
+    );
+    assert_eq!(
+        crossed.pending_forced_changes,
+        vec![forced(&authorities, &headers[6], first), late]
+    );
+    let sdk =
+        <sc_consensus_grandpa::AuthoritySet<H256, u32> as parity_scale_codec::Decode>::decode(
+            &mut bytes.as_slice(),
+        )
+        .unwrap();
+    assert_eq!(
+        sdk.enacts_standard_change(headers[5].hash(), headers[5].number, &|_: &H256, _: &H256| {
+            Ok::<_, core::convert::Infallible>(true)
+        })
+        .unwrap(),
+        Some(true)
+    );
+}
+
+/// A configured hard fork among the committed blocks that schedules a change of its own keeps the
+/// changes GRANDPA holds above it as that change's children, which descend from the fork as a
+/// child in GRANDPA's tree of pending changes descends from its parent.
+#[test]
+fn a_committed_hard_fork_signal_parents_the_changes_above_it() {
+    let mut chain = Signed::new();
+    chain.blocks_per_file = 4096;
+    let authorities = vec![(sp_core::Pair::public(&chain.key), 1)];
+    let scheduled = sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
+        sp_consensus_grandpa::ScheduledChange { next_authorities: authorities.clone(), delay: 16 },
+    );
+    let digest = [DigestItem::Consensus(GRANDPA_ENGINE_ID, scheduled.encode())];
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, headers) = forked_past_the_bound(&chain, directory.path(), 1, &digest);
+    let key = crate::finality::record::GRANDPA_AUTHORITY_SET;
+    let mut record = Record::read(&store.get_aux(key).unwrap().unwrap()).unwrap();
+    record.pending_standard_changes.roots = vec![
+        signal(&authorities, &headers[3], Vec::new()),
+        elsewhere(&authorities, &headers[4], 4),
+    ];
+    store.insert_aux(&[(key, record.encode().as_slice())], &[]).unwrap();
+    {
+        let _import_guard = store.import_lock().write();
+        store.cross().unwrap();
+    }
+    assert_eq!(store.finalized_head(), Some(at(&headers[1])));
+    let crossed = Record::read(&store.get_aux(key).unwrap().unwrap()).unwrap();
+    let mut fork_signal =
+        signal(&authorities, &headers[1], vec![signal(&authorities, &headers[3], Vec::new())]);
+    fork_signal.data.delay = 16;
+    assert_eq!(crossed.pending_standard_changes.roots, vec![fork_signal]);
+}
+
+/// Two branches from the committed head hold more blocks than the bound, each within it by
+/// depth along best, and commit nothing; GRANDPA then finalizes the branch that is not best, which
+/// becomes best, and import goes on over it.
+#[test]
+fn held_branches_past_the_bound_in_count_commit_nothing() {
+    let mut chain = Signed::new();
+    chain.blocks_per_file = 4096;
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let first = Some(at(&chain.headers[0]));
+    let length = UNFINALIZED_BLOCKS / 2 + 3;
+    let mut branches = Vec::new();
+    for (key, leaf) in [(&b"best"[..], NewBlockState::Best), (&b"other"[..], NewBlockState::Normal)]
+    {
+        let mut branch = vec![chain.headers[0].clone()];
+        for _ in 0..length {
+            let parent = branch.last().unwrap();
+            let (header, changes) =
+                chain.child(&store, parent, (key, Vec::from(parent.number.to_le_bytes())), &[]);
+            import(&store, &header, changes, Vec::new(), leaf).unwrap();
+            branch.push(header);
+        }
+        branches.push(branch);
+    }
+    assert_eq!(store.tree.read().len(), 2 * length);
+    assert_eq!((store.head(), store.finalized_head()), (first, first));
+
+    let other = &branches[1];
+    let (tip, route) = other[1..].split_last().unwrap();
+    // reason: finality off the best chain marks its block best, as the client's `apply_finality`
+    // does.
+    let mut operation = sc_client_api::backend::Backend::begin_operation(&*store).unwrap();
+    for header in route {
+        operation.mark_finalized(header.hash(), None).unwrap();
+    }
+    operation.mark_finalized(tip.hash(), Some((GRANDPA_ENGINE_ID, chain.justify(tip)))).unwrap();
+    operation.mark_head(tip.hash()).unwrap();
+    sc_client_api::backend::Backend::commit_operation(&*store, operation).unwrap();
+    assert_eq!((store.head(), store.finalized_head()), (Some(at(tip)), Some(at(tip))));
+    let (header, changes) =
+        chain.child(&store, tip, (b"other", Vec::from(tip.number.to_le_bytes())), &[]);
+    import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+    assert_eq!(sp_blockchain::HeaderBackend::info(&*store).best_hash, header.hash());
+}
+
+/// A stall longer than the count of kept bodies keeps GRANDPA's head its body: a read by hash
+/// serves it after the bound commits a file past that count, and so does a prune pass.
+#[test]
+fn a_stall_past_blocks_pruning_keeps_the_finalized_body() {
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let pruning = crate::pruning::Pruning { states: None, blocks: Some(NonZeroU32::MIN) };
+    let (store, mut headers) =
+        past_the_bound(&chain, chain.open_pruned(directory.path(), pruning), &[]);
+    finalize(&store, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
+    settle(&store).unwrap();
+    for _ in 0_u32..2 {
+        let parent = headers.last().unwrap();
+        let (header, changes) = chain.child(
+            &store,
+            parent,
+            (b"committed", Vec::from(parent.number.to_le_bytes())),
+            &[],
+        );
+        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+        headers.push(header);
+    }
+    settle(&store).unwrap();
+    assert_eq!(store.head().map(|(number, _)| number), Some(2 * chain.blocks_per_file - 1));
+    assert_eq!(store.finalized_head(), Some(at(&headers[1])));
+    let finalized = headers[1].hash();
+    assert_eq!(sp_blockchain::Backend::body(&*store, finalized).unwrap(), Some(Vec::new()));
+    let _ = store.prune().unwrap();
+    assert_eq!(sp_blockchain::Backend::body(&*store, finalized).unwrap(), Some(Vec::new()));
+}
+
+/// Where the bound commit closes a file above GRANDPA's head, a captured history, its states and
+/// the point and interval proofs serve the finalized head and refuse the committed block above
+/// it as missing history.
+#[test]
+fn a_file_the_bound_commit_closes_serves_reads_through_the_finalized_head() {
+    let chain = Signed::new();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, headers) = past_the_bound(&chain, chain.open(directory.path(), None), &[]);
+    finalize(&store, &[&headers[1]], chain.justify(&headers[1]), Vec::new()).unwrap();
+    settle(&store).unwrap();
+    let (finalized, committed) = (headers[1].number, headers[2].number);
+    assert_eq!(committed, chain.blocks_per_file - 1);
+    assert_eq!(store.head(), Some(at(&headers[2])));
+    let entries = BTreeSet::from([Entry::Main(Entry::of(CODE).into_owned())]);
+    let keys = BTreeSet::from([Vec::from(CODE)]);
+    let view = store.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
+    assert_eq!(head.header(), &headers[1]);
+    for (blocks, refused) in
+        [(finalized..=finalized, None), (finalized..=committed, Some(committed))]
+    {
+        let requested =
+            crate::import::Requested { entries: Some(entries.clone()), blocks: blocks.clone() };
+        // reason: a capture clamps its blocks at the head it reads at, and the reads it serves
+        // refuse what lies above.
+        let history = view.history(&head, &[requested], None, BlockTimes::Omitted).unwrap();
+        assert_eq!(
+            refused_at(history.require(&entries, blocks.clone(), None)),
+            refused,
+            "{blocks:?}"
+        );
+        assert_eq!(refused_at(view.require_state_range(&head, &blocks)), refused, "{blocks:?}");
+        let point = crate::proof::produce::point(&store, *blocks.end(), None, &keys, None);
+        assert_eq!(refused_at(point), refused, "{blocks:?}");
+        let interval = crate::proof::produce::interval(&store, blocks.clone(), &entries, None);
+        assert_eq!(refused_at(interval), refused, "{blocks:?}");
+    }
+}
+
+/// A reopen declaring a hard fork among the committed blocks above GRANDPA's head opens, as the
+/// chain's inputs bind at the finalized head, and crosses the fork.
+#[test]
+fn a_reopen_declaring_a_fork_above_the_finalized_head_crosses_it() {
+    let mut chain = Signed::new();
+    chain.blocks_per_file = 4096;
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, headers) = past_the_bound(&chain, chain.open(directory.path(), None), &[]);
+    drop(store);
     let first = &chain.headers[0];
     let request = crate::chain::tests::chain_with_blocks_per_file(
-        &[fork(&chain, 0, &(first.hash(), first.number)), fork(&chain, 1, &at_hash(&headers[2]))],
+        &[fork(&chain, 0, &at_hash(first)), fork(&chain, 1, &at_hash(&headers[2]))],
         chain.blocks_per_file,
     );
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
+    let reopened = Store::open(
         directory.path(),
         request,
         Vec::new(),
@@ -298,51 +533,121 @@ fn a_committed_hard_fork_keeps_the_changes_above_it() {
         &crate::testing::RANDOMNESS,
     )
     .unwrap();
-    chain.bootstrap(&store);
-    let (store, held) = past_the_bound(&chain, store, &[]);
-    assert_eq!(held, headers);
-    assert_eq!(store.finalized_head(), Some(at(first)));
-    let authorities = vec![(sp_core::Pair::public(&chain.key), 1)];
-    let change = |header: &Header, delay_kind| PendingChange {
+    assert_eq!(reopened.finalized_head(), Some(at(first)));
+    assert_eq!(reopened.crossing().unwrap(), Some(ControlFlow::Continue((1, headers[2].number))));
+    {
+        let _import_guard = reopened.import_lock().write();
+        reopened.cross().unwrap();
+    }
+    let crossed = Some(at(&headers[2]));
+    assert_eq!((reopened.head(), reopened.finalized_head()), (crossed, crossed));
+}
+
+/// A reopen narrowing state pruning while the committed head stands above GRANDPA's keeps the
+/// finalized head's state, as the window counts from it.
+#[test]
+fn a_reopen_narrowing_state_pruning_keeps_the_finalized_state() {
+    let mut chain = Signed::new();
+    chain.blocks_per_file = 4096;
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, headers) = past_the_bound(&chain, chain.open(directory.path(), Some(4)), &[]);
+    drop(store);
+    let narrowed =
+        crate::pruning::Pruning { states: Some(NonZeroU32::MIN), blocks: NonZeroU32::new(4) };
+    let reopened = chain.reopen_pruned(directory.path(), narrowed);
+    assert_eq!(reopened.head(), Some(at(&headers[2])));
+    let view = reopened.read_view();
+    let head = view.finalized(None).unwrap().unwrap();
+    assert_eq!(head.header(), &headers[0]);
+    view.require_state_range(&head, &(headers[0].number..=headers[0].number)).unwrap();
+}
+
+/// A revert reaches down to the committed head and no further: reverting finalized blocks past
+/// it is refused before anything changes, and otherwise the revert stops at it and counts the
+/// blocks it reverted.
+#[test]
+fn a_revert_stops_at_the_committed_head() {
+    let mut chain = Signed::new();
+    chain.blocks_per_file = 4096;
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, headers) = past_the_bound(&chain, chain.open(directory.path(), None), &[]);
+    let best = headers.last().unwrap();
+    let held = best.number - headers[2].number;
+    let _ = sc_client_api::backend::Backend::revert(&*store, held + 1, true).unwrap_err();
+    assert_eq!(sp_blockchain::HeaderBackend::info(&*store).best_hash, best.hash());
+    let (reverted, _) = sc_client_api::backend::Backend::revert(&*store, held + 2, false).unwrap();
+    assert_eq!(reverted, held);
+    assert_eq!(sp_blockchain::HeaderBackend::info(&*store).best_hash, headers[2].hash());
+    assert_eq!(store.head(), Some(at(&headers[2])));
+}
+
+/// GRANDPA's pending change to `authorities` that `header` signals with no delay.
+fn change(authorities: &AuthorityList, header: &Header, delay_kind: DelayKind) -> PendingChange {
+    PendingChange {
         next_authorities: authorities.clone(),
         delay: 0,
         canon_height: header.number,
         canon_hash: header.hash(),
         delay_kind,
-    };
-    let node = |header: &Header, children| Node {
+    }
+}
+
+/// GRANDPA's pending standard change `header` signals, with the ones its descendants signal.
+fn signal(authorities: &AuthorityList, header: &Header, children: Vec<Node>) -> Node {
+    Node {
         hash: header.hash(),
         number: header.number,
-        data: change(header, DelayKind::Finalized),
+        data: change(authorities, header, DelayKind::Finalized),
         children,
-    };
-    let forced = |header| change(header, DelayKind::Best { median_last_finalized: first.number });
-    let key = crate::finality::record::GRANDPA_AUTHORITY_SET;
-    let mut record = Record::read(&store.get_aux(key).unwrap().unwrap()).unwrap();
-    assert_eq!(record.set_id, 0);
-    record.pending_standard_changes.roots =
-        vec![node(&headers[1], vec![node(&headers[5], Vec::new())])];
-    record.pending_forced_changes = vec![forced(&headers[1]), forced(&headers[6])];
-    store.insert_aux(&[(key, record.encode().as_slice())], &[]).unwrap();
-    {
-        let _import = store.import_lock().write();
-        store.cross().unwrap();
     }
-    assert_eq!(store.finalized_head(), Some(at(first)));
-    let bytes = store.get_aux(key).unwrap().unwrap();
-    let crossed = Record::read(&bytes).unwrap();
-    assert_eq!((crossed.set_id, &crossed.current_authorities), (1, &authorities));
-    assert_eq!(crossed.pending_standard_changes.roots, vec![node(&headers[5], Vec::new())]);
-    assert_eq!(crossed.pending_forced_changes, vec![forced(&headers[6])]);
-    let sdk = <sc_consensus_grandpa::AuthoritySet<H256, u32> as parity_scale_codec::Decode>::decode(
-        &mut bytes.as_slice(),
+}
+
+/// GRANDPA's pending standard change signalled at `header`'s number on a block of another fork,
+/// named by `byte`.
+fn elsewhere(authorities: &AuthorityList, header: &Header, byte: u8) -> Node {
+    let hash = H256::repeat_byte(byte);
+    let mut data = change(authorities, header, DelayKind::Finalized);
+    data.canon_hash = hash;
+    Node { hash, number: header.number, data, children: Vec::new() }
+}
+
+/// A store at `path` over `chain` with a hard fork to set 1 at the block `fork_at` of its headers
+/// from its first, which it holds past the bound with `digest` on the first imported.
+fn forked_past_the_bound(
+    chain: &Signed,
+    path: &std::path::Path,
+    fork_at: usize,
+    digest: &[DigestItem],
+) -> (Arc<Store>, Vec<Header>) {
+    let unforked = shukuzo_test_utils::directory::scratch();
+    let (_, headers) = past_the_bound(chain, chain.open(unforked.path(), None), digest);
+    let first = &chain.headers[0];
+    let request = crate::chain::tests::chain_with_blocks_per_file(
+        &[
+            fork(chain, 0, &(first.hash(), first.number)),
+            fork(chain, 1, &at_hash(&headers[fork_at])),
+        ],
+        chain.blocks_per_file,
+    );
+    let store = Store::open(
+        path,
+        request,
+        Vec::new(),
+        Some(crate::pruning::Pruning::default()),
+        Signed::resources(64 << 20, crate::SeedableRandomState::fixed()),
+        None,
+        &crate::testing::RANDOMNESS,
     )
     .unwrap();
-    let descends = |_: &H256, _: &H256| Ok::<_, std::convert::Infallible>(true);
-    assert_eq!(
-        sdk.enacts_standard_change(headers[5].hash(), headers[5].number, &descends).unwrap(),
-        Some(true)
-    );
+    chain.bootstrap(&store);
+    let (store, held) = past_the_bound(chain, store, digest);
+    assert_eq!(held, headers);
+    (store, held)
+}
+
+/// GRANDPA's forced change `header` signals while `finalized` is the last finalized block.
+fn forced(authorities: &AuthorityList, header: &Header, finalized: &Header) -> PendingChange {
+    change(authorities, header, DelayKind::Best { median_last_finalized: finalized.number })
 }
 
 /// The hash and number `header` names, as a hard fork configures its block.

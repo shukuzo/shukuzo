@@ -8,11 +8,11 @@ pub(crate) fn rows(
     table: &redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
     bodies: &redb::ReadOnlyTable<crate::block::Key, &'static [u8]>,
     blocks: RangeInclusive<u32>,
-    finalized: u32,
+    committed: u32,
     pins: &[(u32, crate::pin::Pin<'_>)],
     allowance: usize,
 ) -> Result<impl Iterator<Item = Result<crate::file::raw::Row, StoreError>>, StoreError> {
-    let rows = crate::block::rows_in(table, blocks, finalized)?;
+    let rows = crate::block::rows_in(table, blocks, committed)?;
     Ok(rows.filter_map(move |row| body_row(row, bodies, pins, allowance).transpose()))
 }
 

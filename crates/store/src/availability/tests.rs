@@ -76,7 +76,7 @@ fn read(
     )?;
     let origin = crate::close::start_at(
         &published.read,
-        published.published.committed.map(|head| head.number()),
+        published.published.committed.as_ref(),
         published.metadata()?,
         store.chain().blocks_per_file(),
     )?;
@@ -687,7 +687,7 @@ fn block_capture_ignores_unrelated_state_inventory() {
     }
     let _ = write.open_table(RESUME).unwrap().insert(0, (1, header.hash().0)).unwrap();
     let mut published = store.core().facts();
-    published.committed = Some(crate::store::CommittedHead::new(1, header.hash()));
+    published.committed = Some(crate::store::CommittedHead::new(1, &header.hash()));
     store.commit_flushed(write, published).unwrap();
     let finalized =
         store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();

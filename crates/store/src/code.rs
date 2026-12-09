@@ -366,7 +366,7 @@ pub(crate) fn capture(
     context: CallContext,
     budget: Option<&Arc<Budget>>,
 ) -> Result<Unchecked, StoreError> {
-    crate::availability::requested(&states, head.header().number)?;
+    crate::availability::requested(&states, head)?;
     let lease = store.core().lease(*states.start());
     Ok(Unchecked {
         at: (head.header().number, head.hash()),

@@ -723,8 +723,8 @@ impl History {
             if source != entry {
                 return Err(StoreError::InvalidSource);
             }
-            availability::requested(range, self.head.header().number)?;
-            availability::requested(window, self.head.header().number)?;
+            availability::requested(range, &self.head)?;
+            availability::requested(window, &self.head)?;
             self.kept_at(entry, range, self.budget.as_ref())?;
             if matches!(kind, Storage::Snapshot(_)) && range.start() != range.end() {
                 return Err(StoreError::InvalidRange);
@@ -792,7 +792,7 @@ impl History {
         blocks: RangeInclusive<u32>,
     ) -> Result<cursor::Rows, StoreError> {
         let Kind::Storage(Storage::Changes(entry) | Storage::Snapshot(entry)) = kind else {
-            availability::requested(&blocks, self.head.header().number)?;
+            availability::requested(&blocks, &self.head)?;
             return Err(StoreError::InvalidSource);
         };
         self.kept_at(entry, &blocks, self.budget.as_ref())?;
@@ -914,12 +914,12 @@ impl History {
         let requested = BTreeSet::from([entry.clone()]);
         let first = self.open_blocks().map(|range| *range.start());
         let Some(first) = first.filter(|first| *first <= *blocks.end()) else {
-            availability::requested(&blocks, self.head.header().number)?;
+            availability::requested(&blocks, &self.head)?;
             let _ = self.select(&requested, blocks, &requested, self.budget.as_ref())?;
             return Ok(None);
         };
         let blocks = first.max(*blocks.start())..=*blocks.end();
-        availability::requested(&blocks, self.head.header().number)?;
+        availability::requested(&blocks, &self.head)?;
         availability::require(
             &self.select(&requested, blocks.clone(), &requested, self.budget.as_ref())?,
             &requested,
@@ -1092,7 +1092,7 @@ impl History {
         entry: &Entry,
         blocks: &RangeInclusive<u32>,
     ) -> Result<(), StoreError> {
-        availability::requested(blocks, self.head.header().number)?;
+        availability::requested(blocks, &self.head)?;
         let selected = self.all || self.entries.binary_search(entry).is_ok();
         if blocks.start() < self.blocks.start() || blocks.end() > self.blocks.end() || !selected {
             return Err(StoreError::MissingHistory { block: *blocks.start() });
@@ -1384,7 +1384,7 @@ impl History {
         blocks: RangeInclusive<u32>,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<Rows, StoreError> {
-        availability::requested(&blocks, self.head.header().number)?;
+        availability::requested(&blocks, &self.head)?;
         let budget = budget.or(self.budget.as_ref());
         let mut working = crate::import::charge(budget, 0)?;
         let kept = self.reported(requested, &blocks, &mut working)?;
@@ -1399,7 +1399,7 @@ impl History {
         blocks: RangeInclusive<u32>,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<(), StoreError> {
-        availability::requested(&blocks, self.head.header().number)?;
+        availability::requested(&blocks, &self.head)?;
         let budget = budget.or(self.budget.as_ref());
         for entry in requested {
             self.kept_at(entry, &blocks, budget)?;
@@ -1409,7 +1409,7 @@ impl History {
 
     /// Checks the complete raw state of every requested block on this capture.
     pub fn require_states(&self, blocks: &RangeInclusive<u32>) -> Result<(), StoreError> {
-        availability::requested(blocks, self.head.header().number)?;
+        availability::requested(blocks, &self.head)?;
         crate::store::require_kept(&self.states, blocks)
     }
 
@@ -1432,7 +1432,7 @@ impl History {
         entry: &Entry,
         blocks: RangeInclusive<u32>,
     ) -> Result<Vec<RangeInclusive<u32>>, StoreError> {
-        availability::requested(&blocks, self.head.header().number)?;
+        availability::requested(&blocks, &self.head)?;
         if !matches!(entry, Entry::Extrinsics) {
             return Ok(self
                 .states
@@ -1476,7 +1476,7 @@ impl History {
         blocks: &RangeInclusive<u32>,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<(), StoreError> {
-        availability::requested(blocks, self.head.header().number)?;
+        availability::requested(blocks, &self.head)?;
         let beyond = *blocks.start() < *self.blocks.start() || *blocks.end() > *self.blocks.end();
         let outside = beyond || (!self.all && self.entries.binary_search(entry).is_err());
         if outside {
@@ -1527,7 +1527,7 @@ impl History {
         &self,
         blocks: &RangeInclusive<u32>,
     ) -> Result<(BTreeSet<Entry>, shukuzo_core::memory::Charge), StoreError> {
-        availability::requested(blocks, self.head.header().number)?;
+        availability::requested(blocks, &self.head)?;
         let mut working = crate::import::charge(self.budget.as_ref(), 0)?;
         let mut entries = BTreeSet::new();
         self.filed_names(&mut entries, *blocks.end(), &mut working)?;

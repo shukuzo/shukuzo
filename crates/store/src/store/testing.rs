@@ -340,7 +340,7 @@ impl Store {
         )?;
         let origin = close::start_at(
             &published.read,
-            published.published.committed.map(|head| head.number()),
+            published.published.committed.as_ref(),
             published.metadata()?,
             self.chain().blocks_per_file(),
         )?;

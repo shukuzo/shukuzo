@@ -33,11 +33,11 @@ pub(crate) fn blocks(store: &Store, blocks: RangeInclusive<u32>) -> Result<bool,
         return Ok(false);
     }
     // Authenticated ancestors can span current rows and a previously closed partial file.
-    let finalized = crate::store::resume(read)?.map(|(number, _)| number);
+    let committed = crate::store::resume(read)?.committed.map(|head| head.number());
     let block_rows = read.open_table(crate::block::BLOCKS)?;
     let tables =
         crate::finality::HeaderTables { blocks: &block_rows, published: &published.published };
-    let header = crate::finality::header(store, tables, *blocks.end(), finalized)?;
+    let header = crate::finality::header(store, tables, *blocks.end(), committed)?;
     if header.is_none() {
         return Ok(false);
     }
@@ -62,14 +62,14 @@ pub(crate) fn prune(store: &Store, start: u32) -> Result<(), StoreError> {
             clippy::disallowed_methods,
             reason = "Before the first committed state, the block-row reader can include only genesis."
         )]
-        let finalized = crate::store::resume(&read)?.map_or(0, |(head, _)| head);
+        let committed = crate::store::resume(&read)?.committed.map_or(0, |head| head.number());
         let files = read.open_table(FILES)?;
         let settled = store.settled_from()?;
         let kind = Kind::Chain(file::Chain::Block);
         let block_rows = read.open_table(crate::block::BLOCKS)?;
         let mut ranges = Vec::new();
         let mut end = None;
-        for row in crate::block::rows_in(&block_rows, 0..=start.saturating_sub(1), finalized)? {
+        for row in crate::block::rows_in(&block_rows, 0..=start.saturating_sub(1), committed)? {
             let (key, _) = row?;
             let number = key.value().number;
             if number != 0 && settled.is_some_and(|from| number < from) {
@@ -95,7 +95,7 @@ pub(crate) fn prune(store: &Store, start: u32) -> Result<(), StoreError> {
         let Some(end) = end else { return Ok(()) };
         // reason: end is assigned only after the covering range is present in ranges.
         let through = *ranges.last().expect("gap end has a covering range").end();
-        let revisions = Revisions::capture(&block_rows, 0..=through, Some(finalized))?;
+        let revisions = Revisions::capture(&block_rows, 0..=through, Some(committed))?;
         drop((block_rows, files, read));
         let state = store.state()?;
         let mut written = Vec::with_capacity(ranges.len());
@@ -130,11 +130,11 @@ pub(crate) fn bodies(store: &Store, blocks: RangeInclusive<u32>) -> Result<(), S
             clippy::disallowed_methods,
             reason = "Before the first committed state, the block-row reader can include only genesis."
         )]
-        let finalized = crate::store::resume(&read)?.map_or(0, |(head, _)| head);
+        let committed = crate::store::resume(&read)?.committed.map_or(0, |head| head.number());
         let mut first = None;
         let mut end = None;
         let block_rows = read.open_table(crate::block::BLOCKS)?;
-        for row in crate::block::rows_in(&block_rows, blocks.clone(), finalized)? {
+        for row in crate::block::rows_in(&block_rows, blocks.clone(), committed)? {
             let (key, row) = row?;
             let key = key.value();
             let row = row.value();
@@ -158,7 +158,7 @@ pub(crate) fn bodies(store: &Store, blocks: RangeInclusive<u32>) -> Result<(), S
         };
         let header_blocks = header_span(store, &files, &blocks)?;
         drop(files);
-        let revisions = Revisions::capture(&block_rows, header_blocks.clone(), Some(finalized))?;
+        let revisions = Revisions::capture(&block_rows, header_blocks.clone(), Some(committed))?;
         drop((block_rows, read));
         if revisions.rows.is_empty() {
             return Ok(());

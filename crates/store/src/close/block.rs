@@ -1,15 +1,15 @@
 use crate::StoreError;
 use core::ops::RangeInclusive;
 
-/// Streams authenticated headers and justifications in finalized block order.
+/// Streams authenticated headers and justifications in committed block order.
 pub(crate) fn rows(
     table: &redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
     pins: &[(u32, crate::pin::Pin<'_>)],
     blocks: RangeInclusive<u32>,
-    finalized: u32,
+    committed: u32,
     allowance: usize,
 ) -> Result<impl Iterator<Item = Result<crate::file::raw::Row, StoreError>>, StoreError> {
-    let live = crate::block::rows_in(table, blocks.clone(), finalized)?
+    let live = crate::block::rows_in(table, blocks.clone(), committed)?
         .map(move |row| live_row(row, allowance));
     Ok(merge(live, pins, blocks, allowance))
 }

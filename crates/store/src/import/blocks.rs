@@ -50,7 +50,7 @@ pub enum HeaderProof {
 struct HeaderSources {
     files: crate::store::Catalogue,
     rows: Arc<redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>>,
-    finalized: Option<u32>,
+    committed: Option<u32>,
 }
 
 impl HeaderSources {
@@ -65,7 +65,7 @@ impl HeaderSources {
         Ok(Self {
             files,
             rows: Arc::clone(published.block_rows()?),
-            finalized: published.published.committed.map(|head| head.number()),
+            committed: published.published.committed.map(|head| head.number()),
         })
     }
 }
@@ -288,7 +288,7 @@ impl Blocks {
             next = match closed {
                 Some(end) => u64::from(end) + 1,
                 None => {
-                    if crate::block::at(&at.rows, number, at.finalized)?.is_none() {
+                    if crate::block::at(&at.rows, number, at.committed)?.is_none() {
                         return Err(StoreError::MissingHeader { block: number });
                     }
                     next + 1
@@ -416,7 +416,7 @@ impl Blocks {
             Some((_, record)) => {
                 Some(finality::Source::File(record.held(&self.chain.genesis_hash(), &kind)))
             }
-            None => crate::block::at(&headers.rows, number, headers.finalized)?
+            None => crate::block::at(&headers.rows, number, headers.committed)?
                 .map(|(_, row)| finality::Source::Row(row)),
         };
         let Some(row) = source
@@ -890,7 +890,7 @@ pub(crate) fn capture_view(
     block_times: BlockTimes,
 ) -> Result<Blocks, StoreError> {
     let head_number = head.header().number;
-    crate::availability::requested(&blocks, head_number)?;
+    crate::availability::requested(&blocks, head)?;
     let store = view.store();
     let published = view.committed();
     let requested = published.published.first_body(store.pruning(), view.pin_floor());

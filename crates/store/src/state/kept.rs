@@ -2031,7 +2031,7 @@ pub(crate) mod tests {
             ])
             .unwrap();
         let mut published = store.core().facts();
-        published.committed = Some(crate::store::CommittedHead::new(2, H256([2; 32])));
+        published.committed = Some(crate::store::CommittedHead::new(2, &H256([2; 32])));
         published.generations =
             Arc::new(vec![crate::store::LiveGeneration { ordinal: 0, blocks: 1..=2, generation }]);
         store.core().install(store.core().opened(published).unwrap());
@@ -2089,7 +2089,7 @@ pub(crate) mod tests {
         )];
         generation.append(&changes).unwrap();
         let mut published = store.core().facts();
-        published.committed = Some(crate::store::CommittedHead::new(1, H256([1; 32])));
+        published.committed = Some(crate::store::CommittedHead::new(1, &H256([1; 32])));
         published.held =
             crate::state::held::tests::undrained(0, published.committed.as_ref(), &changes);
         published.generations =
@@ -3649,7 +3649,7 @@ pub(crate) mod tests {
             crate::close::tests::segment_rows(&store, rows).unwrap();
         }
         let mut published = store.core().facts();
-        published.committed = Some(crate::store::CommittedHead::new(2 * blocks - 1, H256::zero()));
+        published.committed = Some(crate::store::CommittedHead::new(2 * blocks - 1, &H256::zero()));
         published.held = crate::state::held::tests::over(2 * blocks - 1);
         store.core().install(store.core().opened(published).unwrap());
         let merkle = Kind::Chain(file::Chain::Merkle);

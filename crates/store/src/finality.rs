@@ -80,6 +80,9 @@ impl PartialEq for Finalized {
 impl Eq for Finalized {}
 
 impl Finalized {
+    /// `header`, named `hash`, with `justification`, charged to `budget`. A bound commit carries
+    /// the held blocks it commits as these without GRANDPA's finality; a reader's `&Finalized`
+    /// is GRANDPA's head by construction, the authority fold's.
     pub(crate) fn retained(
         header: &Header,
         hash: &H256,
@@ -169,7 +172,7 @@ pub(crate) fn at(
     store: &Store,
     source: HeaderTables<'_>,
     number: u32,
-    finalized: Option<u32>,
+    committed: Option<u32>,
 ) -> Result<Option<Finalized>, StoreError> {
     if number == 0 {
         return Finalized::retained(
@@ -185,7 +188,7 @@ pub(crate) fn at(
     if let Some(head) = published.authorities.head().filter(|head| head.header().number == number) {
         return Ok(Some(head.clone()));
     }
-    capture(&store.chain().genesis_hash(), blocks, &published.catalogue, number, finalized)?
+    capture(&store.chain().genesis_hash(), blocks, &published.catalogue, number, committed)?
         .map(|held| held.finalized(number, u64::from(published.appended)))
         .transpose()
 }
@@ -375,17 +378,18 @@ impl Source<'_> {
 }
 
 /// The block file of `catalogue` holding `number`, borrowing its identity, or else the row of
-/// `blocks`.
+/// `blocks` through `through`, the highest block the caller reads: the finalized head for client
+/// reads, the committed head for extents.
 pub(crate) fn capture<'catalogue>(
     chain: &H256,
     blocks: &redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
     catalogue: &'catalogue crate::store::Catalogue,
     number: u32,
-    finalized: Option<u32>,
+    through: Option<u32>,
 ) -> Result<Option<Source<'catalogue>>, StoreError> {
     match file_source(chain, catalogue, number) {
         Some(held) => Ok(Some(Source::File(held))),
-        None => Ok(crate::block::at(blocks, number, finalized)?.map(|(_, row)| Source::Row(row))),
+        None => Ok(crate::block::at(blocks, number, through)?.map(|(_, row)| Source::Row(row))),
     }
 }
 
@@ -508,36 +512,38 @@ pub(crate) struct HeaderTables<'tables> {
 
 /// The kept header at `number` with its justification, from the current block rows or native block
 /// file, whose rows the store decodes once. The store's own rows are read as written; they were
-/// verified before they were.
+/// verified before they were. `through` is the highest block the caller reads: the finalized head
+/// for client reads, the committed head for extents.
 pub(crate) fn header(
     store: &Store,
     tables: HeaderTables<'_>,
     number: u32,
-    finalized: Option<u32>,
+    through: Option<u32>,
 ) -> Result<Option<Row>, StoreError> {
     header_from_at(
         &store.chain().genesis_hash(),
         tables,
         number,
         u64::from(tables.published.appended),
-        finalized,
+        through,
         None,
         &mut shukuzo_core::memory::Charge::default(),
     )
 }
 
-/// `finalized` is the committed upper bound of this same read snapshot, and `appended` the
-/// appended count whose proofs the read holds.
+/// `through` is the highest block the caller reads in this same read snapshot: the finalized head
+/// for client reads, the committed head for extents. `appended` is the appended count whose proofs
+/// the read holds.
 pub(crate) fn header_from_at(
     chain: &H256,
     tables: HeaderTables<'_>,
     number: u32,
     appended: u64,
-    finalized: Option<u32>,
+    through: Option<u32>,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Option<Row>, StoreError> {
-    capture(chain, tables.blocks, &tables.published.catalogue, number, finalized)?
+    capture(chain, tables.blocks, &tables.published.catalogue, number, through)?
         .map(|held| held.row(number, Some(appended), budget, admit, None))
         .transpose()
 }
@@ -848,49 +854,57 @@ impl AuthoritySet {
     }
 
     /// Keeps in `record` the changes `previous`, GRANDPA's record, holds signalled above this
-    /// fold's head: GRANDPA keeps every pending change over a hard fork, replacing only the set
-    /// (`sc-consensus-grandpa` `import.rs:771-809`), and the fold holds those at or below its
-    /// head. A pending change of the fold precedes them on its chain, which is theirs, so they
-    /// become its children.
-    fn keep_above(&self, record: &mut record::Record, previous: record::Record) {
+    /// fold's head on the chain `write` keeps: GRANDPA keeps every pending change over a hard fork,
+    /// replacing only the set (`sc-consensus-grandpa` `import.rs:771-809`), and the fold holds
+    /// those at or below its head. A block above the head that the store committed, as
+    /// `KEY_LOOKUP` records it, or holds, as its import order records it, descends from the head;
+    /// a pending change of the fold precedes the changes signalled there on that chain, so they
+    /// become its children. Forced changes stay in GRANDPA's order (`authorities.rs:394-401`).
+    fn keep_above(
+        &self,
+        write: &WriteTransaction,
+        record: &mut record::Record,
+        previous: record::Record,
+    ) -> Result<(), StoreError> {
         let head = match &self.head {
             Head::Finalized(head) => head.header().number,
             Head::HardFork { hash: _, number } => *number,
         };
-        let mut above = Vec::new();
-        let mut nodes = previous.pending_standard_changes.roots;
-        nodes.reverse();
-        while let Some(node) = nodes.pop() {
-            if node.number > head {
-                above.push(node);
-            } else {
-                nodes.extend(node.children.into_iter().rev());
-            }
-        }
+        let chain = Kept {
+            head,
+            numbers: write.open_table(crate::store::KEY_LOOKUP)?,
+            order: write.open_table(crate::changes::ORDER)?,
+        };
+        let above = chain.nodes(previous.pending_standard_changes.roots)?;
         match record.pending_standard_changes.roots.first_mut() {
             Some(pending) => pending.children.extend(above),
             None => record.pending_standard_changes.roots.extend(above),
         }
-        record.pending_forced_changes.extend(
-            previous.pending_forced_changes.into_iter().filter(|change| change.canon_height > head),
-        );
+        let mut forced = Vec::new();
+        for change in previous.pending_forced_changes {
+            if chain.keeps(change.canon_height, &change.canon_hash)? {
+                forced.push(change);
+            }
+        }
+        forced.append(&mut record.pending_forced_changes);
+        forced.sort_unstable_by_key(|change| (change.effective(), change.canon_height));
+        record.pending_forced_changes = forced;
+        Ok(())
     }
 
     /// Writes this fold as the finalized authority set with its head, the finalized head, and,
-    /// where the store verified the step, GRANDPA's own record of it: then no block is held
-    /// above the head, so GRANDPA's live state is this set, with the earlier sets' ends the store
-    /// recorded in `AUTHORITY_SET_CHANGES` as its history. The voter rounds of another set, by id
-    /// or authorities, are removed with that record.
+    /// where the store verified the step, GRANDPA's own record of it: this set, with the earlier
+    /// sets' ends the store recorded in `AUTHORITY_SET_CHANGES` as its history and the changes
+    /// GRANDPA holds above the head that `keep_above` keeps. The voter rounds of another set, by
+    /// id or authorities, are removed with that record.
     pub(crate) fn write(
         &self,
         write: &WriteTransaction,
         recorder: crate::store::Recorder,
     ) -> Result<(), StoreError> {
         let _ = write.open_table(AUTHORITY_SET)?.insert((), self.recorded().encode().as_slice())?;
-        if let Head::Finalized(head) = &self.head {
-            let _ = write
-                .open_table(crate::store::RESUME)?
-                .insert(crate::store::FINALIZED, (head.header().number, head.hash().0))?;
+        if let Some(head) = crate::store::FinalHead::of(self) {
+            crate::store::record_finalized(&mut write.open_table(crate::store::RESUME)?, &head)?;
         }
         if recorder == crate::store::Recorder::Client {
             return Ok(());
@@ -912,8 +926,8 @@ impl AuthoritySet {
         }
         let mut record = self.recorded();
         record.authority_set_changes = history;
-        if let (crate::store::Recorder::Fork, Some(previous)) = (recorder, previous) {
-            self.keep_above(&mut record, previous);
+        if let Some(previous) = previous {
+            self.keep_above(write, &mut record, previous)?;
         }
         let _ = aux.insert(record::GRANDPA_AUTHORITY_SET, record.encode().as_slice())?;
         let _ = aux
@@ -1367,6 +1381,55 @@ impl AuthoritySet {
             self.pending = Some(pending(header, change, record::DelayKind::Finalized)?);
         }
         Ok(forced)
+    }
+}
+
+/// The chain a write keeps above `head`: the blocks it committed, as `KEY_LOOKUP` records them,
+/// and those it holds, as their import order records them.
+struct Kept<'write> {
+    head: u32,
+    numbers: redb::Table<'write, [u8; crate::store::blockchain::HASH_LEN], u32>,
+    order: redb::Table<'write, crate::block::Key, u64>,
+}
+
+impl Kept<'_> {
+    /// Whether this chain keeps the block `number` named `hash` above its head.
+    fn keeps(&self, number: u32, hash: &H256) -> Result<bool, StoreError> {
+        Ok(number > self.head
+            && (self.numbers.get(hash.0)?.is_some_and(|at| at.value() == number)
+                || self.order.get(crate::block::Key { number, hash: hash.0 })?.is_some()))
+    }
+
+    /// The nodes of `nodes`, GRANDPA's pending changes, that this chain keeps, each with its kept
+    /// descendants, and as roots the kept descendants of those at or below the head.
+    fn nodes(&self, nodes: Vec<record::Node>) -> Result<Vec<record::Node>, StoreError> {
+        // reason: a node's descendants follow it in this walk's order, so building in reverse
+        // completes each node's children before it joins its parent.
+        let mut found: Vec<(record::Node, Option<usize>)> = Vec::new();
+        let mut walk: Vec<_> = nodes.into_iter().rev().map(|node| (node, None)).collect();
+        while let Some((mut node, parent)) = walk.pop() {
+            let children = core::mem::take(&mut node.children);
+            let parent = if node.number <= self.head {
+                parent
+            } else if self.keeps(node.number, &node.hash)? {
+                let at = found.len();
+                found.push((node, parent));
+                Some(at)
+            } else {
+                continue;
+            };
+            walk.extend(children.into_iter().rev().map(|child| (child, parent)));
+        }
+        let mut roots = Vec::new();
+        while let Some((mut node, parent)) = found.pop() {
+            node.children.reverse();
+            match parent.and_then(|at| found.get_mut(at)) {
+                Some((above, _)) => above.children.push(node),
+                None => roots.push(node),
+            }
+        }
+        roots.reverse();
+        Ok(roots)
     }
 }
 

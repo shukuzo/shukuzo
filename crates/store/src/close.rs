@@ -265,19 +265,18 @@ pub(crate) fn start(
 
 /// The closing frontier and committed head with their operation-owned metadata handle.
 fn frontier(read: &ReadTransaction, blocks_per_file: u32) -> Result<Option<Frontier>, StoreError> {
-    let finalized = crate::store::resume(read)?;
+    let Some(head) = crate::store::resume(read)?.committed else { return Ok(None) };
     let metadata = read.open_table(crate::store::METADATA)?;
-    let Some((head, _)) = finalized else { return Ok(None) };
-    Ok(start_at(read, Some(head), &metadata, blocks_per_file)?.map(|start| Frontier {
+    Ok(start_at(read, Some(&head), &metadata, blocks_per_file)?.map(|start| Frontier {
         start,
-        head,
+        head: head.number(),
         metadata,
     }))
 }
 
 pub(crate) fn start_at(
     read: &ReadTransaction,
-    head: Option<u32>,
+    head: Option<&crate::store::CommittedHead>,
     metadata: &redb::ReadOnlyTable<u8, u32>,
     blocks_per_file: u32,
 ) -> Result<Option<HistoryStart>, StoreError> {
@@ -467,10 +466,9 @@ fn awaiting(
     let blocks_per_file = store.chain().blocks_per_file();
     let read = &published.read;
     let store_metadata = read.open_table(crate::store::METADATA)?;
-    let Some(head) = published.published.committed.map(|head| head.number()) else {
-        return Ok(None);
-    };
-    let Some(origin) = start_at(read, Some(head), &store_metadata, blocks_per_file)? else {
+    let Some(committed) = published.published.committed else { return Ok(None) };
+    let head = committed.number();
+    let Some(origin) = start_at(read, Some(&committed), &store_metadata, blocks_per_file)? else {
         return Ok(None);
     };
     let Some(closing) =
@@ -545,16 +543,16 @@ fn captures(
 ) -> Result<Captured, StoreError> {
     let end = *closing.blocks().end();
     let captured = store.core().published.load_full();
-    let finalized = captured.published.committed.map(|head| head.number());
+    let committed = captured.published.committed.map(|head| head.number());
     let (revisions, committed_head) = {
         let captured_rows = captured.read.open_table(crate::block::BLOCKS)?;
-        let revisions = Revisions::capture(&captured_rows, origin.headers()..=end, finalized)?;
-        let head = finalized.expect("closing has a committed head");
+        let revisions = Revisions::capture(&captured_rows, origin.headers()..=end, committed)?;
+        let head = committed.expect("closing has a committed head");
         let tables = crate::finality::HeaderTables {
             blocks: &captured_rows,
             published: &captured.published,
         };
-        let Some(committed_head) = crate::finality::at(store, tables, head, finalized)? else {
+        let Some(committed_head) = crate::finality::at(store, tables, head, committed)? else {
             return Err(StoreError::MissingHeader { block: head });
         };
         (revisions, committed_head)
@@ -1054,10 +1052,10 @@ fn extrinsics_changes(
     origin: HistoryStart,
 ) -> Result<Vec<Written>, StoreError> {
     let read = &context.published.read;
-    let finalized = context.published.published.committed.map(|head| head.number());
+    let committed = context.published.published.committed.map(|head| head.number());
     if origin.flat != 0
         && *context.range == file::Range::Snapshot(origin.flat)
-        && crate::block::at(&read.open_table(crate::block::BLOCKS)?, origin.flat, finalized)?
+        && crate::block::at(&read.open_table(crate::block::BLOCKS)?, origin.flat, committed)?
             .is_some_and(|(_, row)| row.value().body.is_some())
     {
         return context
@@ -2054,11 +2052,11 @@ impl Revisions {
     pub(crate) fn capture(
         table: &redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
         blocks: RangeInclusive<u32>,
-        finalized: Option<u32>,
+        committed: Option<u32>,
     ) -> Result<Self, StoreError> {
-        let finalized = finalized.unwrap_or(0);
+        let committed = committed.unwrap_or(0);
         let mut rows = BTreeMap::new();
-        for row in crate::block::rows_in(table, blocks.clone(), finalized)? {
+        for row in crate::block::rows_in(table, blocks.clone(), committed)? {
             let (key, row) = row?;
             let _ = rows.insert(key.value(), row.value().revision);
         }
@@ -2587,7 +2585,7 @@ struct Writer<'writer, B> {
     range: file::Range,
     block_rows: Option<redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>>,
     body_rows: Option<redb::ReadOnlyTable<crate::block::Key, &'static [u8]>>,
-    finalized: u32,
+    committed: u32,
     pins: Vec<(u32, crate::pin::Pin<'static>)>,
     /// A Merkle file range's segments, each with the window its merge reads.
     segments: Vec<(RangeInclusive<u32>, crate::pin::Pin<'static>)>,
@@ -2618,7 +2616,7 @@ impl<
             clippy::disallowed_methods,
             reason = "Before the first committed state, the block-row reader can include only genesis."
         )]
-        let finalized = published.published.committed.map_or(0, |head| head.number());
+        let committed = published.published.committed.map_or(0, |head| head.number());
         let pins = file_pins(writing, published, kind, &range);
         let segments = merged_segments(writing, published, spilled, kind, &range)?;
         let kept = kept_segments(writing, published, spilled, kind, &range);
@@ -2632,7 +2630,7 @@ impl<
             range,
             block_rows,
             body_rows,
-            finalized,
+            committed,
             pins,
             segments,
             kept,
@@ -2746,7 +2744,7 @@ impl<
                 self.block_rows.as_ref().expect("the block writer table is open"),
                 &self.pins,
                 restricted,
-                self.finalized,
+                self.committed,
                 allowance,
             )?)),
             Kind::Storage(
@@ -2758,7 +2756,7 @@ impl<
                     self.block_rows.as_ref().expect("body writer block table"),
                     self.body_rows.as_ref().expect("the body writer table is open"),
                     restricted.clone(),
-                    self.finalized,
+                    self.committed,
                     &self.pins,
                     allowance,
                 )?,

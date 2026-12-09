@@ -1764,7 +1764,7 @@ mod tests {
         let generation = crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
         generation.append(&changes).unwrap();
         let mut published = store.core().facts();
-        published.committed = Some(crate::store::CommittedHead::new(4, sp_core::H256::zero()));
+        published.committed = Some(crate::store::CommittedHead::new(4, &sp_core::H256::zero()));
         published.held = crate::state::held::tests::undrained(
             published.drained(),
             published.committed.as_ref(),

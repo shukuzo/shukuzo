@@ -90,7 +90,7 @@ fn setup(timestamp: Option<H256>, end: u32) -> (Scratch, Arc<Store>, Finalized) 
     let _ = write.open_table(RESUME).unwrap().insert(0, (end, header.hash().0)).unwrap();
     write.commit().unwrap();
     let mut published = store.core().facts();
-    published.committed = Some(crate::store::CommittedHead::new(end, header.hash()));
+    published.committed = Some(crate::store::CommittedHead::new(end, &header.hash()));
     store.core().install(store.core().opened(published).unwrap());
     (directory, store, finalized)
 }
@@ -268,7 +268,7 @@ fn captured_timestamps_keep_their_flat_merkle_rows() {
         write.commit().unwrap();
         let mut published = store.core().facts();
         published.held = crate::state::held::tests::over(1);
-        published.committed = Some(crate::store::CommittedHead::new(1, header.hash()));
+        published.committed = Some(crate::store::CommittedHead::new(1, &header.hash()));
         store.core().install(store.core().opened(published).unwrap());
     };
     put(key.as_bytes(), Some(StorageBytes::inline(&node)));

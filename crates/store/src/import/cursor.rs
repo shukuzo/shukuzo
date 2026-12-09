@@ -989,15 +989,15 @@ impl Rows {
     ) -> Result<Turn, StoreError> {
         #[expect(
             clippy::disallowed_methods,
-            reason = "without a finalized head the body source has no blocks beyond genesis"
+            reason = "without a committed head the body source has no blocks beyond genesis"
         )]
-        let finalized = published.published.committed.map_or(0, |head| head.number());
+        let committed = published.published.committed.map_or(0, |head| head.number());
         // reason: the cursor keeps a copy of a body's four-byte key.
         let held = self.retained() + call.rollback_bytes + call.cursor_bytes + 4;
         let (output, visit) = (call.output, &mut call.visit);
         let walk = BodyWalk {
             blocks: blocks.clone(),
-            finalized,
+            committed,
             direction: self.direction,
             after: self.after.as_ref().map(|(block, _)| *block),
             rows: visit.rows,
@@ -1101,11 +1101,11 @@ fn reserve_counter(
     Ok(())
 }
 
-/// Where a body walk goes: its blocks and their finalized end, its direction, the block it
+/// Where a body walk goes: its blocks and their committed end, its direction, the block it
 /// resumes after and the most bodies it delivers.
 struct BodyWalk {
     blocks: RangeInclusive<u32>,
-    finalized: u32,
+    committed: u32,
     direction: Direction,
     after: Option<u32>,
     rows: NonZeroUsize,
@@ -1119,7 +1119,7 @@ fn bodies_next(
     walk: BodyWalk,
     receive: impl FnOnce(&mut Versions<'_>, usize, usize) -> Result<(), StoreError>,
 ) -> Result<Option<u32>, StoreError> {
-    let BodyWalk { blocks, finalized, direction, after, rows } = walk;
+    let BodyWalk { blocks, committed, direction, after, rows } = walk;
     let blocks = match (after, direction) {
         (None, _) => blocks,
         (Some(block), Direction::Forward) => match block.checked_add(1) {
@@ -1137,7 +1137,7 @@ fn bodies_next(
     let bodies = read.open_table(crate::block::BODIES)?;
     let mut held = Vec::new();
     let mut bytes = 0_usize;
-    for row in ordered(crate::block::rows(read, blocks, finalized)?, direction) {
+    for row in ordered(crate::block::rows(read, blocks, committed)?, direction) {
         let full = held.len() >= rows.get();
         if full || bytes >= BATCH_BYTES {
             break;

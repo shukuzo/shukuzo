@@ -672,7 +672,7 @@ impl Store {
         }
         match self.derive_sets_from(&std::collections::BTreeMap::new(), published, floor)? {
             Derived::Complete { sets, kept: _ } => {
-                Ok((crate::store::resume(read)?.map(|(number, _)| number), Some(sets)))
+                Ok((crate::store::resume(read)?.committed.map(|head| head.number()), Some(sets)))
             }
             Derived::Required { number, kept: _, changes: _ } => {
                 Ok((number.checked_sub(1).filter(|number| *number >= first), None))
@@ -712,7 +712,7 @@ impl Store {
         read: &redb::ReadTransaction,
         floor: u32,
     ) -> Result<(u32, u32, usize), StoreError> {
-        let Some((last, _)) = crate::store::resume(read)? else {
+        let Some(last) = crate::store::resume(read)?.committed.map(|head| head.number()) else {
             return Err(StoreError::MissingHead);
         };
         let Some(lowest) = crate::store::metadata_row(
@@ -908,7 +908,7 @@ impl Store {
         let _closing_guard = self.closing.lock();
         let ordered: Vec<_> = ancestors.iter().rev().collect();
         let read = self.core.db.begin_read()?;
-        let finalized = crate::store::resume(&read)?.map(|(number, _)| number);
+        let committed = crate::store::resume(&read)?.committed.map(|head| head.number());
         let table = read.open_table(crate::block::BLOCKS)?;
         let files = read.open_table(crate::store::FILES)?;
         let mut written = Vec::new();
@@ -920,14 +920,14 @@ impl Store {
             let first =
                 group.first().expect("chunk_by yields nonempty ancestor groups").header.number;
             let ceiling = first / blocks_per_file * blocks_per_file + blocks_per_file - 1;
-            let (end, rows) = self.write_block_rows(&files, &table, group, finalized, ceiling)?;
+            let (end, rows) = self.write_block_rows(&files, &table, group, committed, ceiling)?;
             written.push(rows);
             last = last.max(end);
             written.extend(self.write_body_rows(&files, group, ceiling)?);
         }
         // reason: the empty range returned at the top, so ordered holds an ancestor.
         let first = ordered.first().expect("a nonempty range has a first ancestor").header.number;
-        let revisions = crate::close::Revisions::capture(&table, first..=last, finalized)?;
+        let revisions = crate::close::Revisions::capture(&table, first..=last, committed)?;
         drop((table, files, read));
         let recorded = crate::close::gap::record(
             self,
@@ -1001,8 +1001,10 @@ impl Store {
     ) -> Result<(u32, u32), StoreError> {
         // reason: finality commits beside the closing slot, so the floor follows the
         // finalized head this transaction holds.
-        let current =
-            transaction.open_table(crate::store::RESUME)?.get(0)?.map(|row| row.value().0);
+        let current = super::heads(&transaction.open_table(crate::store::RESUME)?)?
+            .final_head()
+            .as_ref()
+            .map(crate::store::FinalHead::number);
         let head = match current {
             Some(head) => head,
             None => origin,
@@ -1021,7 +1023,7 @@ impl Store {
         files: &redb::ReadOnlyTable<(Kind, u32), crate::file::Record>,
         table: &redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
         group: &[&Ancestor],
-        finalized: Option<u32>,
+        committed: Option<u32>,
         ceiling: u32,
     ) -> Result<(u32, crate::close::Replacement), StoreError> {
         // reason: chunk_by emits only nonempty slices.
@@ -1031,7 +1033,7 @@ impl Store {
         let mut maximum = 0;
         for Ancestor { hash: _, header, body: _ } in group.iter().copied() {
             let encoded = header.encode();
-            let previous = crate::block::at(table, header.number, finalized)?;
+            let previous = crate::block::at(table, header.number, committed)?;
             let proof = previous.as_ref().and_then(|(_, row)| row.value().proofs);
             let bytes = encoded.len() + proof.iter().map(|bytes| bytes.len()).sum::<usize>() + 64;
             rows.push(crate::file::raw::block(header.number, &encoded, proof, bytes)?);
@@ -1793,10 +1795,10 @@ mod tests {
         assert_eq!((syncs, files.len(), reported), ([1, 2 + growths, 2], 2, written));
         let read = store.core.db.begin_read().unwrap();
         let rows = read.open_table(crate::block::BLOCKS).unwrap();
-        let finalized = crate::store::resume(&read).unwrap().map(|(number, _)| number);
+        let committed = crate::store::resume(&read).unwrap().committed.map(|head| head.number());
         for header in [&parent, &child] {
             assert!(
-                crate::block::at(&rows, header.number, finalized).unwrap().is_none(),
+                crate::block::at(&rows, header.number, committed).unwrap().is_none(),
                 "a recorded ancestor lives only in its file"
             );
         }

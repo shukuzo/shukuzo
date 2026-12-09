@@ -342,7 +342,10 @@ pub fn lookup(
         let fork_marker = ((tag + FORK_GAP, [0; PREFIX]), (0, &[][..]));
         let canonical_marker = ((tag + CANONICAL_GAP, [0; PREFIX]), (0, &[][..]));
         let forks = scope == Scope::Retained && table.get(fork_marker)?.is_some();
-        if numbers.len()? < u64::from(info.finalized_number) + genesis
+        // reason: the number rows run through the committed head, which a bound commit raises
+        // above GRANDPA's.
+        let committed = published.published.committed.map(|head| head.number()).unwrap_or(0);
+        if numbers.len()? < u64::from(committed) + genesis
             || table.get(canonical_marker)?.is_some()
             || forks
         {
@@ -568,6 +571,34 @@ mod tests {
         for scope in [Scope::Canonical, Scope::Retained] {
             assert_miss(&store, scope, Lookup::Incomplete);
         }
+    }
+
+    /// A bound commit writes number rows above GRANDPA's head that outnumber the blocks a bootstrap
+    /// lacks below it, and coverage stays incomplete.
+    #[test]
+    fn a_bound_commit_leaves_coverage_below_a_bootstrap_incomplete() {
+        let mut chain = tests::Signed::new();
+        chain.blocks_per_file = 4096;
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (store, mut headers) =
+            tests::committed::past_the_bound(&chain, chain.open(directory.path(), None), &[]);
+        // One segment more commits the second segment and keeps the blocks above GRANDPA's head
+        // below `BACKLOG_BLOCKS`, where an import waits for a drain these tests run themselves.
+        for _ in 0..crate::store::SEGMENT_BLOCKS {
+            let parent = headers.last().unwrap();
+            let (header, changes) = chain.child(
+                &store,
+                parent,
+                (b"stalled", Vec::from(parent.number.to_le_bytes())),
+                &[],
+            );
+            tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+            headers.push(header);
+        }
+        let (committed, _) = store.head().unwrap();
+        let (finalized, _) = store.finalized_head().unwrap();
+        assert!(committed >= 2 * finalized, "{committed} {finalized}");
+        assert_miss(&store, Scope::Canonical, Lookup::Incomplete);
     }
 
     #[test]

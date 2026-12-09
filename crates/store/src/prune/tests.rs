@@ -1330,7 +1330,7 @@ fn removed_below(store: &Store, block: u32) {
 fn finalized_at(store: &Store, number: u32) {
     let mut published = store.core().facts();
     let hash = published.committed.expect("the store has a committed head").hash();
-    published.committed = Some(crate::store::CommittedHead::new(number, hash));
+    published.committed = Some(crate::store::CommittedHead::new(number, &hash));
     published.authorities = Arc::new(finalized_through(store, number));
     store.core().install(store.core().opened(published).unwrap());
 }

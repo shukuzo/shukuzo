@@ -560,7 +560,7 @@ fn finalized_ranges_do_not_choose_unfinalized_forks() {
         block::at(
             &read.open_table(BLOCKS).unwrap(),
             2,
-            crate::store::resume(&read).unwrap().map(|(number, _)| number)
+            crate::store::resume(&read).unwrap().committed.map(|head| head.number())
         )
         .unwrap()
         .is_none()

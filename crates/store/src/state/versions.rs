@@ -181,7 +181,7 @@ pub(crate) fn read<'read, F: FnMut() -> bool>(
     )]
     let cancelled = core::cell::RefCell::new(cancelled);
     let flat = state.flat();
-    crate::availability::requested(&blocks, flat.position()?.number)?;
+    crate::availability::through(&blocks, flat.position()?.number)?;
     if (cancelled.borrow_mut())() {
         return Ok(ControlFlow::Continue(None));
     }
