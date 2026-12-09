@@ -96,11 +96,13 @@ impl HeapAllocator {
         let total = order_size(order) + HEADER_SIZE;
         let slot = self.free_lists.get_mut(to_usize(order)).expect("an order is below ORDERS");
         let head = *slot;
+        let occupied = (u64::from(order) | OCCUPIED_BIT).to_le_bytes();
         let header_ptr = if head != NIL {
             if u64::from(head) + u64::from(total) > slice_len(memory) {
                 return Err(Error::Other(INVALID_HEADER_PTR));
             }
-            let raw = read_u64(memory, head)?;
+            let header = header_mut(memory, head, READ_OUT_OF_BOUNDS)?;
+            let raw = u64::from_le_bytes(*header);
             let data = low_u32(raw);
             if raw & OCCUPIED_BIT != 0 {
                 return Err(if data < ORDERS_U32 {
@@ -110,16 +112,17 @@ impl HeapAllocator {
                 });
             }
             *slot = data;
+            *header = occupied;
             head
         } else {
             if u64::from(self.bumper) + u64::from(total) > slice_len(memory) {
                 return Err(Error::AllocatorOutOfSpace);
             }
             let pointer = self.bumper;
+            *header_mut(memory, pointer, WRITE_OUT_OF_BOUNDS)? = occupied;
             self.bumper += total;
             pointer
         };
-        write_u64(memory, header_ptr, u64::from(order) | OCCUPIED_BIT)?;
         self.bytes_allocated += total;
         Ok(Pointer::new(header_ptr + HEADER_SIZE))
     }
@@ -129,7 +132,8 @@ impl HeapAllocator {
         let Some(header_ptr) = u32::from(pointer).checked_sub(HEADER_SIZE) else {
             return Err(Error::Other(INVALID_DEALLOC_PTR));
         };
-        let raw = read_u64(memory, header_ptr)?;
+        let header = header_mut(memory, header_ptr, READ_OUT_OF_BOUNDS)?;
+        let raw = u64::from_le_bytes(*header);
         if raw & OCCUPIED_BIT == 0 {
             return Err(Error::Other(EMPTY_HEADER));
         }
@@ -140,7 +144,7 @@ impl HeapAllocator {
         let slot =
             self.free_lists.get_mut(to_usize(order)).expect("a validated order is below ORDERS");
         let previous = core::mem::replace(slot, header_ptr);
-        write_u64(memory, header_ptr, u64::from(previous))?;
+        *header = u64::from(previous).to_le_bytes();
         let total = order_size(order) + HEADER_SIZE;
         let Some(remaining) = self.bytes_allocated.checked_sub(total) else {
             return Err(Error::Other(ALLOCATED_UNDERFLOW));
@@ -181,29 +185,20 @@ fn slice_len(memory: &[u8]) -> u64 {
 }
 
 #[inline]
-fn read_u64(memory: &[u8], offset: u32) -> Result<u64, Error> {
+fn header_mut<'memory>(
+    memory: &'memory mut [u8],
+    offset: u32,
+    out_of_bounds: &'static str,
+) -> Result<&'memory mut [u8; HEADER_BYTES], Error> {
     if offset.checked_add(HEADER_SIZE).is_none() {
-        return Err(Error::Other(READ_OUT_OF_BOUNDS));
-    }
-    let Some(bytes) = memory.get(to_usize(offset)..).and_then(<[u8]>::first_chunk::<HEADER_BYTES>)
-    else {
-        return Err(Error::Other(READ_OUT_OF_BOUNDS));
-    };
-    Ok(u64::from_le_bytes(*bytes))
-}
-
-#[inline]
-fn write_u64(memory: &mut [u8], offset: u32, value: u64) -> Result<(), Error> {
-    if offset.checked_add(HEADER_SIZE).is_none() {
-        return Err(Error::Other(WRITE_OUT_OF_BOUNDS));
+        return Err(Error::Other(out_of_bounds));
     }
     let Some(slot) =
         memory.get_mut(to_usize(offset)..).and_then(<[u8]>::first_chunk_mut::<HEADER_BYTES>)
     else {
-        return Err(Error::Other(WRITE_OUT_OF_BOUNDS));
+        return Err(Error::Other(out_of_bounds));
     };
-    *slot = value.to_le_bytes();
-    Ok(())
+    Ok(slot)
 }
 
 #[cfg(test)]

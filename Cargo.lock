@@ -9693,7 +9693,6 @@ dependencies = [
  "blake2b_simd",
  "crc",
  "crc32c",
- "crossbeam-utils",
  "cumulus-primitives-proof-size-hostfunction",
  "either",
  "event-listener",

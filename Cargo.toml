@@ -38,7 +38,6 @@ signal-hook = { version = "=0.3.18", default-features = false }
 nix = { version = "=0.31.3", default-features = false }
 rpds = { version = "=1.2.1" }
 arc-swap = { version = "=1.9.0" }
-crossbeam-utils = { version = "=0.8.21" }
 zstd = { version = "=0.13.4", default-features = false, features = ["zdict_builder"] }
 crc = { version = "=3.2.1", default-features = false }
 crc32c = { version = "=0.6.9" }

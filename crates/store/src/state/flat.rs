@@ -231,6 +231,12 @@ impl<'bytes> Row<'bytes> {
 
     fn decode<const CHECK: bool>(data: &'bytes [u8]) -> Result<Self, parity_scale_codec::Error> {
         let (&flags, rest) = data.split_first().ok_or("a flat row's flags")?;
+        if !CHECK && flags & OUT != 0 {
+            let (block, rest) = rest.split_first_chunk::<4>().ok_or("a flat row's block")?;
+            let (ranges, hash) = rest.split_last_chunk::<HASH>().ok_or("a long value's hash")?;
+            let history = History { block: u32::from_le_bytes(*block), ranges };
+            return Ok(Self { hashed: flags & HASHED != 0, held: Held::Out(hash), history });
+        }
         let (history, payload) = History::decode::<CHECK>(rest)?;
         let held = if flags & OUT != 0 {
             let Ok(hash) = <&[u8; HASH]>::try_from(payload) else {
@@ -317,9 +323,8 @@ impl redb::Value for History<'_> {
         Self: 'bytes,
     {
         // reason: redb Value receives only bytes produced by this type's as_bytes.
-        let (history, _) = History::decode::<false>(data)
-            .expect("redb stores only admitted or locally encoded graves");
-        history
+        let (block, ranges) = data.split_first_chunk::<4>().expect("admitted or encoded grave");
+        History { block: u32::from_le_bytes(*block), ranges }
     }
 
     fn as_bytes<'value, 'bytes: 'value>(value: &'value History<'bytes>) -> Vec<u8>
@@ -945,5 +950,37 @@ pub(crate) mod tests {
             history(&Ranges::without(&history(&three), 5)).runs().collect::<Vec<_>>(),
             [4..=4, 6..=6]
         );
+    }
+
+    #[test]
+    fn unchecked_decode_matches_checked_across_row_kinds() {
+        let hash = [0xAB; super::HASH];
+        let cases = [
+            Ranges::ascending([]),
+            Ranges::ascending([0]),
+            Ranges::ascending([1, 3, 5, 100, 20_000, 1_100_000_000]),
+        ];
+        for ranges in &cases {
+            let grave = History::new(42, ranges);
+            let encoded_grave = History::as_bytes(&grave);
+            let (checked_grave, trailing) =
+                History::decode::<true>(&encoded_grave).expect("valid grave");
+            assert_eq!(trailing, b"");
+            assert_eq!(History::from_bytes(&encoded_grave), checked_grave);
+            for hashed in [false, true] {
+                for held in [
+                    super::Held::Inline(&[][..]),
+                    super::Held::Inline(&[0x5A; super::BOUND][..]),
+                    super::Held::Out(&hash),
+                ] {
+                    let row = Row { hashed, held, history: grave };
+                    let encoded = Row::as_bytes(&row);
+                    let checked = Row::decode::<true>(&encoded).expect("valid row");
+                    let unchecked = Row::decode::<false>(&encoded).expect("unchecked row");
+                    assert_eq!(unchecked, checked);
+                    assert_eq!(Row::from_bytes(&encoded), checked);
+                }
+            }
+        }
     }
 }

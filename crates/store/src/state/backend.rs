@@ -1153,7 +1153,13 @@ pub(crate) mod tests {
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    assert!(state.flat().with_position(None, &keys[34], &mut |_| Ok(())).is_none());
+                    if let Some(hit) = state.flat().with_position(None, &keys[34], &mut |found| {
+                        Ok(found.map(|bytes| bytes.bytes.into_owned()))
+                    }) {
+                        assert_eq!(hit.unwrap(), Some(value(&keys[34], b"map")));
+                    }
+                    assert!(state.flat().with_position(None, &keys[33], &mut |_| Ok(())).is_none());
+                    assert_eq!(state.storage(&keys[34]).unwrap(), Some(value(&keys[34], b"map")));
                 })
                 .join()
                 .unwrap();

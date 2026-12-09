@@ -12,9 +12,7 @@ use core::cmp::Ordering;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
-use std::thread::ThreadId;
 
-use crossbeam_utils::atomic::AtomicCell;
 use hash_db::{EMPTY_PREFIX, HashDB as _, Prefix};
 use shukuzo_core::error::report;
 use shukuzo_core::merkle;
@@ -316,14 +314,12 @@ enum CursorStatus {
 #[derive(Default)]
 #[expect(
     clippy::disallowed_types,
-    reason = "the copy status belongs to one reader thread and keeps a nested step's position"
+    reason = "each slot belongs to one reader thread inside ThreadLocal and keeps a nested step's position"
 )]
 struct CursorSlot {
-    cursor: AtomicCell<Option<Box<ReadCursor>>>,
+    cursor: core::cell::Cell<Option<Box<ReadCursor>>>,
     status: core::cell::Cell<CursorStatus>,
 }
-
-const _: () = assert!(AtomicCell::<Option<Box<ReadCursor>>>::is_lock_free());
 
 impl CursorSlot {
     fn withdraw(&self) -> Option<Box<ReadCursor>> {
@@ -332,7 +328,7 @@ impl CursorSlot {
     }
 
     fn store(&self, cursor: Box<ReadCursor>) {
-        self.cursor.store(Some(cursor));
+        self.cursor.set(Some(cursor));
         self.status.set(CursorStatus::Positioned);
     }
 
@@ -363,7 +359,6 @@ impl Drop for CursorLoan<'_> {
 }
 
 struct ReadCursor {
-    owner: ThreadId,
     child: Option<ChildInfo>,
     rows: kept::HistoryRows<crate::file::raw::Row>,
     position: Option<kept::PositionedRow<StorageBytes<StorageValue>>>,
@@ -376,10 +371,7 @@ impl ReadCursor {
         key: &[u8],
     ) -> Option<&kept::PositionedRow<StorageBytes<StorageValue>>> {
         let row = self.position.as_ref()?;
-        if self.child.as_ref() == child
-            && self.rows.position_key(row) == key
-            && std::thread::current().id() == self.owner
-        {
+        if self.child.as_ref() == child && self.rows.position_key(row) == key {
             Some(row)
         } else {
             None
@@ -434,10 +426,10 @@ pub(crate) fn entries(
     })
 }
 
-// reason: the SDK client's backend state is Send (`sc_client_api::Backend::State`).
+// reason: the SDK client's backend state is Send + Sync (`sc_client_api::Backend::State`).
 const _: fn() = || {
-    fn send<T: Send>() {}
-    send::<BlockTrie<FlatStorage>>();
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<BlockTrie<FlatStorage>>();
 };
 
 /// The nibbles of an SDK node prefix.
@@ -1345,12 +1337,7 @@ impl FlatStorage {
             _ => entries(child, &bounds, listed)?,
         };
         let rows = self.history_rows(entries, &bounds, self.branch())?;
-        let mut cursor = ReadCursor {
-            owner: std::thread::current().id(),
-            child: child.cloned(),
-            rows,
-            position: None,
-        };
+        let mut cursor = ReadCursor { child: child.cloned(), rows, position: None };
         let next = cursor.advance(listed)?;
         if next.is_some() {
             slot.store(Box::new(cursor));

@@ -283,7 +283,21 @@ enum Node {
     Branch(Arc<Branch>),
 }
 
+/// A borrowed child of a branch, or the top of a trie.
+#[derive(Clone, Copy)]
+enum NodeRef<'node> {
+    Leaf(&'node Reference),
+    Branch(&'node Branch),
+}
+
 impl Node {
+    fn as_ref(&self) -> NodeRef<'_> {
+        match self {
+            Self::Leaf(reference) => NodeRef::Leaf(reference),
+            Self::Branch(branch) => NodeRef::Branch(branch),
+        }
+    }
+
     fn reference(&self) -> Reference {
         match self {
             Self::Leaf(reference) => *reference,
@@ -309,52 +323,46 @@ fn above(at: u8) -> u16 {
 }
 
 impl Branch {
-    fn slot(bits: u16, nibble: u8) -> usize {
-        let before = bits & below(nibble);
-        usize::try_from(before.count_ones()).expect("a count of sixteen bits fits in usize")
+    fn count(bits: u16) -> usize {
+        usize::try_from(bits.count_ones()).expect("a count of sixteen bits fits in usize")
     }
 
-    fn child(&self, nibble: u8) -> Option<Node> {
+    fn slot(bits: u16, nibble: u8) -> usize {
+        Self::count(bits & below(nibble))
+    }
+
+    fn child(&self, nibble: u8) -> Option<NodeRef<'_>> {
         if self.nested & bit(nibble) != 0 {
             let branch = self
                 .branches
                 .get(Self::slot(self.nested, nibble))
                 .expect("a nested child has its branch");
-            return Some(Node::Branch(Arc::clone(branch)));
+            return Some(NodeRef::Branch(branch));
         }
         if self.present & bit(nibble) == 0 {
             return None;
         }
-        let reference = *self
+        let reference = self
             .leaves
             .get(Self::slot(self.present & !self.nested, nibble))
             .expect("a present child that is no branch has its reference");
-        Some(Node::Leaf(reference))
+        Some(NodeRef::Leaf(reference))
     }
 
-    /// The branch of `partial`, `value` and `children`, by nibble, at `position`.
+    /// The branch of `partial`, `value` and the children `child` yields by nibble, at `position`.
     fn sealed(
         partial: Box<[u8]>,
         value: Option<Box<Payload>>,
-        children: &mut [Option<Node>; CHILDREN],
+        capacities: (usize, usize),
+        mut child: impl FnMut(u8) -> Option<Node>,
         position: Position,
     ) -> Arc<Self> {
-        let mut leaf_count = 0_usize;
-        let mut branch_count = 0_usize;
-        for child in children.iter().flatten() {
-            match child {
-                Node::Leaf(_) => leaf_count += 1,
-                Node::Branch(_) => branch_count += 1,
-            }
-        }
         let mut references = [None; CHILDREN];
         let (mut present, mut nested) = (0_u16, 0_u16);
-        let mut leaves = Vec::with_capacity(leaf_count);
-        let mut branches = Vec::with_capacity(branch_count);
-        // reason: references and children both have CHILDREN slots.
-        for (nibble, (slot, child)) in (0_u8..).zip(references.iter_mut().zip(children.iter_mut()))
-        {
-            let Some(node) = child.take() else { continue };
+        let mut leaves = Vec::with_capacity(capacities.0);
+        let mut branches = Vec::with_capacity(capacities.1);
+        for (nibble, slot) in (0_u8..).zip(references.iter_mut()) {
+            let Some(node) = child(nibble) else { continue };
             present |= bit(nibble);
             *slot = Some(node.reference());
             match node {
@@ -495,13 +503,6 @@ impl Made {
             Self::Branch(branch) => Some(Node::Branch(branch)),
         }
     }
-
-    fn of(node: Node) -> Self {
-        match node {
-            Node::Leaf(_) => unreachable!("a leaf is made with its row"),
-            Node::Branch(branch) => Self::Branch(branch),
-        }
-    }
 }
 
 /// A branch a build has opened: the nibble that selects its children, a key below it, its value
@@ -521,9 +522,17 @@ impl Frame {
         }
     }
 
-    fn sealed(mut self, start: usize, position: Position) -> Node {
-        let partial = span(&self.path, start, self.depth);
-        Node::Branch(Branch::sealed(partial, self.value, &mut self.children, position))
+    fn sealed(mut self, start: usize, position: Position) -> Arc<Branch> {
+        let branches =
+            self.children.iter().flatten().filter(|node| matches!(node, Node::Branch(_))).count();
+        let leaves = self.children.iter().flatten().count() - branches;
+        Branch::sealed(
+            span(&self.path, start, self.depth),
+            self.value,
+            (leaves, branches),
+            |at| self.children.get_mut(usize::from(at)).and_then(Option::take),
+            position,
+        )
     }
 }
 
@@ -568,10 +577,10 @@ fn subtrie(
     let mut frame = stack.pop().expect("a frame took the last key");
     while let Some(parent) = stack.last_mut() {
         let path = frame.path.clone();
-        parent.adopt(&path, frame.sealed(parent.depth + 1, Position::Inner));
+        parent.adopt(&path, Node::Branch(frame.sealed(parent.depth + 1, Position::Inner)));
         frame = stack.pop().expect("the loop saw a frame");
     }
-    Ok(Made::of(frame.sealed(start, position)))
+    Ok(Made::Branch(frame.sealed(start, position)))
 }
 
 /// The frame on top of `stack` where it is `depth` or more deep, else one opened there at `depth`
@@ -590,7 +599,7 @@ fn close(stack: &mut Vec<Frame>, depth: usize) {
         let frame = stack.pop().expect("the loop saw a frame");
         let parent = open(stack, depth, &frame.path);
         let path = frame.path.clone();
-        let node = frame.sealed(parent.depth + 1, Position::Inner);
+        let node = Node::Branch(frame.sealed(parent.depth + 1, Position::Inner));
         parent.adopt(&path, node);
     }
 }
@@ -607,21 +616,6 @@ pub(crate) struct Write<'key> {
 pub(crate) struct Replaced {
     pub old: Vec<Option<Payload>>,
     pub taken: Vec<(usize, Vec<u8>)>,
-}
-
-/// A branch's child as an update leaves it: untouched, or made by the update.
-enum Child {
-    Kept(Node),
-    Made(Made),
-}
-
-impl Child {
-    fn node(self) -> Option<Node> {
-        match self {
-            Self::Kept(kept) => Some(kept),
-            Self::Made(made) => made.node(),
-        }
-    }
 }
 
 /// The nibbles of `key` from `start` that begin `partial`.
@@ -683,15 +677,15 @@ impl<R: Rows> Walk<'_, R> {
     /// whose first is the update's write `at.first`; `None` where it is unchanged.
     fn update(
         &mut self,
-        old: Option<&Node>,
+        old: Option<NodeRef<'_>>,
         writes: &[Write<'_>],
         at: &Place,
     ) -> Result<Option<Made>, StoreError> {
         match old {
             None if writes.iter().all(|write| write.value.is_none()) => Ok(None),
             None => Ok(Some(subtrie(inserted(writes), at.start, at.position)?)),
-            Some(Node::Leaf(_)) => self.at_leaf(writes, at),
-            Some(Node::Branch(branch)) => self.at_branch(branch, writes, at),
+            Some(NodeRef::Leaf(_)) => self.at_leaf(writes, at),
+            Some(NodeRef::Branch(branch)) => self.at_branch(branch, writes, at),
         }
     }
 
@@ -740,49 +734,47 @@ impl<R: Rows> Walk<'_, R> {
 
     fn at_branch(
         &mut self,
-        branch: &Arc<Branch>,
+        branch: &Branch,
         mut writes: &[Write<'_>],
         at: &Place,
     ) -> Result<Option<Made>, StoreError> {
         let depth = at.depth.descend().ok_or(StoreError::TrieTooDeep)?;
         let base = writes.first().expect("an update has a write").key;
         let mut first = at.first;
-        let mut node = Arc::clone(branch);
-        let mut changed = false;
+        let mut owned: Option<Arc<Branch>> = None;
         // trie-db's removal of an absent key ending where a branch with a non-empty partial
         // starts takes that branch's value. Every other write extends the key, so comes after it.
-        if let Some((removal, rest)) = writes.split_first()
+        if !branch.partial.is_empty()
+            && let Some((removal, after)) = writes.split_first()
             && removal.value.is_none()
             && nibbles(removal.key) == at.start
-            && !node.partial.is_empty()
         {
             if at.boundary
-                && let Some(held) = &node.value
+                && let Some(held) = &branch.value
             {
                 if let Some(old) = self.replaced.old.get_mut(first) {
                     *old = Some(Payload::clone(held));
                 }
-                let (taken, _) = path(base, at.start, &node.partial, None);
+                let (taken, _) = path(base, at.start, &branch.partial, None);
                 self.replaced.taken.push((first, taken));
-                node = node.reshaped(node.partial.clone(), None, at.position);
-                changed = true;
+                owned = Some(branch.reshaped(branch.partial.clone(), None, at.position));
             }
-            writes = rest;
+            writes = after;
             first += 1;
         }
-        // Every insertion shares the partial up to the first that leaves it, so one split there
-        // leaves every insertion below the partial.
-        let diverged = writes
-            .iter()
-            .filter(|write| write.value.is_some())
-            .map(|write| shared(write.key, at.start, &node.partial))
-            .min()
-            .filter(|shared| *shared < node.partial.len());
-        if let Some(diverged) = diverged {
-            node = split(&node, diverged, at.position);
+        if !branch.partial.is_empty()
+            && let Some(diverged) = writes
+                .iter()
+                .filter(|write| write.value.is_some())
+                .map(|write| shared(write.key, at.start, &branch.partial))
+                .min()
+                .filter(|shared| *shared < branch.partial.len())
+        {
+            owned = Some(split(owned.as_deref().unwrap_or(branch), diverged, at.position));
         }
+        let node = owned.as_deref().unwrap_or(branch);
         let (offset, mut rest) = below_partial(writes, at.start, &node.partial);
-        if rest.is_empty() && !changed {
+        if rest.is_empty() && owned.is_none() {
             return Ok(None);
         }
         let end = at.start + node.partial.len();
@@ -806,26 +798,23 @@ impl<R: Rows> Walk<'_, R> {
             position: Position::Inner,
             depth,
         };
-        let made_mask = self.children(&node, rest, &below, &mut made)?;
-        let same_children = made_mask == 0 && diverged.is_none();
-        if same_children && !changed && value == node.value {
+        let deltas = self.children(node, rest, &below, &mut made)?;
+        if (deltas.0 | deltas.1 | deltas.2) == 0 && owned.is_none() && value == node.value {
             return Ok(None);
         }
-        self.rebuilt(&node, value, &mut made, base, at).map(Some)
+        self.rebuilt(node, value, deltas, &mut made, base, at).map(Some)
     }
 
     /// Updates the children that `writes` reach below `node`, placing each changed child in `made`
-    /// and returning the mask of changed nibbles. `below.start` is the nibble at the end of
-    /// `node`'s partial, `below.first` is the index of `writes[0]`, and `below.boundary` is
-    /// whether `node` holds a value after the update.
+    /// and returning `(emptied, made_leaves, made_branches)`.
     fn children(
         &mut self,
         node: &Branch,
         mut writes: &[Write<'_>],
         below: &Place,
         made: &mut [Option<Made>; CHILDREN],
-    ) -> Result<u16, StoreError> {
-        let (mut emptied, mut filled) = (0_u16, 0_u16);
+    ) -> Result<(u16, u16, u16), StoreError> {
+        let (mut emptied, mut leaves, mut branches) = (0_u16, 0_u16, 0_u16);
         let mut first = below.first;
         while let Some(lead) = writes.first() {
             let nibble =
@@ -839,11 +828,10 @@ impl<R: Rows> Walk<'_, R> {
             let index = first;
             writes = after;
             first += count;
-            let present = (node.present & !emptied) | filled;
+            let present = (node.present & !emptied) | leaves | branches;
             let boundary = below.boundary
                 || present & self::below(nibble) != 0
                 || node.present & above(nibble) != 0;
-            let old = node.child(nibble);
             let at = Place {
                 start: below.start + 1,
                 first: index,
@@ -851,18 +839,17 @@ impl<R: Rows> Walk<'_, R> {
                 position: Position::Inner,
                 depth: below.depth,
             };
-            let Some(child) = self.update(old.as_ref(), group, &at)? else { continue };
+            let Some(child) = self.update(node.child(nibble), group, &at)? else { continue };
             match child {
                 Made::Empty => emptied |= bit(nibble),
-                Made::Leaf(_) | Made::Branch(_) => {
-                    filled |= bit(nibble);
-                }
+                Made::Leaf(_) => leaves |= bit(nibble),
+                Made::Branch(_) => branches |= bit(nibble),
             }
             if let Some(slot) = made.get_mut(usize::from(nibble)) {
                 *slot = Some(child);
             }
         }
-        Ok(emptied | filled)
+        Ok((emptied, leaves, branches))
     }
 
     /// The branch `node` at `at` with `value` and the children `made` replacing its own.
@@ -870,27 +857,15 @@ impl<R: Rows> Walk<'_, R> {
         &self,
         node: &Branch,
         value: Option<Box<Payload>>,
+        deltas: (u16, u16, u16),
         made: &mut [Option<Made>; CHILDREN],
         base: &[u8],
         at: &Place,
     ) -> Result<Made, StoreError> {
-        let mut slots = [const { None }; CHILDREN];
-        let mut count = 0_usize;
-        let mut only = 0_u8;
-        // reason: slots and made both have CHILDREN slots.
-        for (nibble, (slot, entry)) in (0_u8..).zip(slots.iter_mut().zip(made.iter_mut())) {
-            let child = match entry.take() {
-                Some(Made::Empty) => None,
-                Some(created) => Some(Child::Made(created)),
-                None => node.child(nibble).map(Child::Kept),
-            };
-            if let Some(placed) = child {
-                *slot = Some(placed);
-                count += 1;
-                only = nibble;
-            }
-        }
-        match (count, value) {
+        let (emptied, made_leaves, made_branches) = deltas;
+        let present = (node.present & !emptied) | made_leaves | made_branches;
+        let nested = (node.nested & !(emptied | made_leaves)) | made_branches;
+        match (present.count_ones(), value) {
             (0, None) => Ok(Made::Empty),
             (0, Some(value)) => {
                 let (key, _) = path(base, at.start, &node.partial, None);
@@ -898,52 +873,74 @@ impl<R: Rows> Walk<'_, R> {
                 Ok(Made::Leaf(Box::new(LeafRow { reference, key, value: *value })))
             }
             (1, None) => {
-                let child = slots
-                    .get_mut(usize::from(only))
-                    .and_then(Option::take)
-                    .expect("the count matched one child");
+                let only = u8::try_from(present.trailing_zeros())
+                    .expect("a nibble mask holds at most sixteen bits");
+                let child = made.get_mut(usize::from(only)).and_then(Option::take);
                 self.merged(node, only, child, base, at)
             }
             (_, value) => {
-                let mut nodes = slots.map(|slot| slot.and_then(Child::node));
+                let capacities = (Branch::count(present & !nested), Branch::count(nested));
+                let (mut old_leaves, mut old_branches) = (node.leaves.iter(), node.branches.iter());
                 Ok(Made::Branch(Branch::sealed(
                     node.partial.clone(),
                     value,
-                    &mut nodes,
+                    capacities,
+                    |nibble| {
+                        let mask = bit(nibble);
+                        let old_branch =
+                            if node.nested & mask != 0 { old_branches.next() } else { None };
+                        let old_leaf = if node.present & !node.nested & mask != 0 {
+                            old_leaves.next()
+                        } else {
+                            None
+                        };
+                        match made.get_mut(usize::from(nibble)).and_then(Option::take) {
+                            Some(created) => created.node(),
+                            None => old_branch
+                                .map(|branch| Node::Branch(Arc::clone(branch)))
+                                .or_else(|| old_leaf.copied().map(Node::Leaf)),
+                        }
+                    },
                     at.position,
                 )))
             }
         }
     }
 
-    /// The one `child` at `nibble` of the branch `node` at `at`, which goes with its value, moved
-    /// up into its place.
+    /// The one child at `nibble` of the branch `node` at `at`, moved up into its place.
     fn merged(
         &self,
         node: &Branch,
         nibble: u8,
-        child: Child,
+        made: Option<Made>,
         base: &[u8],
         at: &Place,
     ) -> Result<Made, StoreError> {
-        let (key, held) = match child {
-            Child::Kept(Node::Branch(lower)) | Child::Made(Made::Branch(lower)) => {
-                let mut partial = Vec::from(&*node.partial);
-                partial.push(nibble);
-                partial.extend_from_slice(&lower.partial);
-                let value = lower.value.clone();
-                return Ok(Made::Branch(lower.reshaped(
-                    partial.into_boxed_slice(),
-                    value,
-                    at.position,
-                )));
-            }
-            Child::Made(Made::Leaf(leaf)) => (leaf.key, leaf.value),
-            Child::Kept(Node::Leaf(_)) => {
+        let lower: Option<&Branch> = match &made {
+            Some(Made::Branch(lower)) => Some(lower),
+            None => match node.child(nibble) {
+                Some(NodeRef::Branch(lower)) => Some(lower),
+                Some(NodeRef::Leaf(_)) | None => None,
+            },
+            Some(Made::Empty | Made::Leaf(_)) => None,
+        };
+        if let Some(lower) = lower {
+            let mut partial = Vec::from(&*node.partial);
+            partial.push(nibble);
+            partial.extend_from_slice(&lower.partial);
+            return Ok(Made::Branch(lower.reshaped(
+                partial.into_boxed_slice(),
+                lower.value.clone(),
+                at.position,
+            )));
+        }
+        let (key, held) = match made {
+            Some(Made::Leaf(leaf)) => (leaf.key, leaf.value),
+            None => {
                 let (prefix, count) = path(base, at.start, &node.partial, Some(nibble));
                 self.rows.only(&prefix, count)?
             }
-            Child::Made(Made::Empty) => unreachable!("an emptied child is no child"),
+            Some(Made::Empty | Made::Branch(_)) => unreachable!("an emptied child is no child"),
         };
         let reference = leaf(&key, at.start, &held, at.position);
         Ok(Made::Leaf(Box::new(LeafRow { reference, key, value: held })))
@@ -983,16 +980,18 @@ fn inserted(writes: &[Write<'_>]) -> impl Iterator<Item = Result<(Vec<u8>, Paylo
 /// below it.
 fn split(node: &Branch, at: usize, position: Position) -> Arc<Branch> {
     let nibble = *node.partial.get(at).expect("a split lies within the partial");
-    let lower = node.reshaped(
+    let mut lower = Some(Node::Branch(node.reshaped(
         Box::from(node.partial.get(at + 1..).unwrap_or(&[])),
         node.value.clone(),
         Position::Inner,
-    );
-    let mut children = EMPTY_NODES;
-    if let Some(slot) = children.get_mut(usize::from(nibble)) {
-        *slot = Some(Node::Branch(lower));
-    }
-    Branch::sealed(Box::from(node.partial.get(..at).unwrap_or(&[])), None, &mut children, position)
+    )));
+    Branch::sealed(
+        Box::from(node.partial.get(..at).unwrap_or(&[])),
+        None,
+        (0, 1),
+        |slot| if slot == nibble { lower.take() } else { None },
+        position,
+    )
 }
 
 /// A trie at one version: its root, and its top node unless it is empty.
@@ -1044,7 +1043,7 @@ impl Trie {
         let trie = if writes.is_empty() {
             None
         } else {
-            walk.update(self.top.as_ref(), writes, &Place::ROOT)?
+            walk.update(self.top.as_ref().map(Node::as_ref), writes, &Place::ROOT)?
         };
         let trie = match trie {
             Some(made) => Self::of(made),
@@ -1068,11 +1067,11 @@ impl Trie {
         }
         let count = nibbles(bytes) + usize::from(odd.is_some());
         let path = [bytes, odd.as_slice()].concat();
-        let mut node = self.top.clone();
+        let mut node = self.top.as_ref().map(Node::as_ref);
         let mut start = 0;
         while let Some(current) = node {
             let branch = match current {
-                Node::Leaf(reference) => {
+                NodeRef::Leaf(reference) => {
                     let (key, value) = rows.only(&path, start)?;
                     if start == count && reference.hash() == Some(*hash) {
                         let partial = trie_db::NibbleSlice::new_offset(&key, start);
@@ -1085,7 +1084,7 @@ impl Trie {
                     }
                     return Ok(None);
                 }
-                Node::Branch(branch) => {
+                NodeRef::Branch(branch) => {
                     if start == count && branch.reference.hash() == Some(*hash) {
                         return Ok(Some(branch.encode()));
                     }
@@ -1117,11 +1116,11 @@ impl Trie {
         rows: &R,
     ) -> Result<Option<(Vec<u8>, usize)>, StoreError> {
         let count = nibbles(key);
-        let mut node = self.top.clone();
+        let mut node = self.top.as_ref().map(Node::as_ref);
         let mut start = 0;
         while let Some(current) = node {
             let branch = match current {
-                Node::Leaf(_) => {
+                NodeRef::Leaf(_) => {
                     let (found, value) = rows.only(key, start)?;
                     if !found.starts_with(key) {
                         return Ok(None);
@@ -1131,7 +1130,7 @@ impl Trie {
                         Codec::leaf_node(partial.right_iter(), partial.len(), value.node());
                     return Ok(Some((encoded, start)));
                 }
-                Node::Branch(branch) => branch,
+                NodeRef::Branch(branch) => branch,
             };
             let matched = shared(key, start, &branch.partial);
             if start + matched == count {
