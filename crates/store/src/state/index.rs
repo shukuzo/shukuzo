@@ -11,6 +11,7 @@ use sp_core::H256;
 use crate::StoreError;
 use crate::file::raw::paged;
 use crate::file::{Kind, Range, Storage};
+use crate::import::Direction;
 
 /// One key's versions in one kept changes file: a segment's array, or the key's entry, whose
 /// inline run and arrays walks read through.
@@ -148,7 +149,17 @@ fn each_place(
 /// Whether a range of `indexes` holds a version of `key` in `entry` at or before `block`: a
 /// version the flat rows, which hold the state after the ranges before them, do not.
 pub(crate) fn holds(indexes: &Indexes, entry: &Entry, key: &[u8], block: u32) -> bool {
-    indexes.range(..=block).any(|(_, index)| index.place(entry, key, block).is_some())
+    let mut upper = Some(block);
+    while let Some(ceiling) = upper {
+        let Some((&first, index)) = indexes.nearest(&(..=ceiling), Direction::Reverse) else {
+            return false;
+        };
+        if index.place(entry, key, block).is_some() {
+            return true;
+        }
+        upper = first.checked_sub(1);
+    }
+    false
 }
 
 /// Adds `place` to `held` in first-block order, which `latest` searches: an execution's range
@@ -202,8 +213,7 @@ pub(crate) fn extend(
 /// The index of the file range holding `block`, if that range's segments are indexed.
 pub(crate) fn covering(indexes: &Indexes, block: u32) -> Option<&Index> {
     indexes
-        .range(..=block)
-        .next_back()
+        .nearest(&(..=block), Direction::Reverse)
         .map(|(_, index)| index)
         .filter(|index| index.blocks.1 >= block)
 }

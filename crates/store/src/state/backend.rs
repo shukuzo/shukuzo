@@ -222,11 +222,13 @@ impl FlatStorage {
         // reason: a client's state exists only where its publication keeps its block, and its
         // lease keeps every removal from passing that block; a cached answer is the block's
         // immutable value.
-        if let Some(outcome) = values.get(at, child_key, key) {
-            return receive(outcome.map(|StorageBytes { hashed, bytes: value }| StorageBytes {
+        if let Some(result) = values.with(at, child_key, key, &mut |outcome| {
+            receive(outcome.map(|StorageBytes { hashed, bytes }| StorageBytes {
                 hashed,
-                bytes: Cow::Owned(value),
-            }));
+                bytes: Cow::Borrowed(bytes),
+            }))
+        }) {
+            return result;
         }
         source.resolve(child, key, &mut |outcome| {
             values.insert(
