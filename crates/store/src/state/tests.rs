@@ -17,7 +17,7 @@ use sp_state_machine::{Backend, Ext, IterArgs, OverlayedChanges};
 use sp_trie::{LayoutV1, MemoryDB, TrieDBBuilder};
 use trie_db::TrieDBNodeIterator;
 
-use crate::nodes::head::Head;
+use crate::nodes::head::{Head, Payload, Rows as _};
 use crate::state::backend::tests::{child_keys, choice, compare, top, value};
 use crate::state::held::Trie;
 use crate::store::tests::open;
@@ -1386,4 +1386,82 @@ fn unfinalized_merge_matches_ext() {
         compare(&state, reference, &children, &keys);
     }
     let _ = store.state().unwrap().above(&[&blocks[3]]).unwrap_err();
+}
+
+fn flat_first_payload(version: StateVersion, fill: u8) -> (Option<(Vec<u8>, Payload)>, u64) {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let key = [[fill; 32].as_slice(), &[1_u8; 8]].concat();
+    let bytes = vec![fill; 64];
+    let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
+    sdk.insert(
+        vec![(
+            None,
+            vec![
+                (key.clone(), Some(bytes)),
+                (
+                    Vec::from(sp_storage::well_known_keys::CODE),
+                    Some(crate::store::tests::runtime_code()),
+                ),
+            ],
+        )],
+        version,
+    );
+    let first = Header {
+        number: 1,
+        parent_hash: H256::zero(),
+        state_root: *sdk.root(),
+        extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), version),
+        digest: Default::default(),
+    };
+    let store = Store::open(
+        directory.path(),
+        crate::chain::tests::chain(&[spec::fork(0, (first.hash(), first.number))]),
+        Vec::new(),
+        Some(crate::pruning::Pruning::default()),
+        crate::Resources {
+            hasher: crate::SeedableRandomState::fixed(),
+            pools: crate::store::tests::pools(),
+            budgets: crate::Budgets { cache_bytes: 64 << 20 },
+        },
+        None,
+        &crate::testing::RANDOMNESS,
+    )
+    .unwrap();
+    let finalized = store
+        .chain()
+        .authority_set()
+        .advance(core::slice::from_ref(&first), None)
+        .unwrap()
+        .unwrap();
+    let _ = {
+        let _import_guard = store.import_lock().write();
+        store.bootstrap(rows!(crate, &sdk, &[], version).into_iter(), &finalized, None)
+    }
+    .unwrap();
+    let state = store.state().unwrap();
+    let tables = crate::probe::tests::Watch::new(|count: &mut u64, site, _| {
+        if matches!(site, crate::probe::Site::TableOpened) {
+            *count += 1;
+        }
+    });
+    let found = state.flat().rows(None).first(&key, key.len() * 2, None).unwrap();
+    (found, tables.get())
+}
+
+#[test]
+fn trie_rows_first_uses_stored_hash_for_v1_and_reads_values_for_v0() {
+    let v1_key = [[0x11_u8; 32].as_slice(), &[1_u8; 8]].concat();
+    let v1_bytes = vec![0x11_u8; 64];
+    let (v1_found, v1_tables) = flat_first_payload(StateVersion::V1, 0x11);
+    assert_eq!(v1_found, Some((v1_key, Payload::Hashed(BlakeTwo256::hash(&v1_bytes)))));
+    assert_eq!(
+        v1_tables, 1,
+        "V1 >32 B row should use head's Held::Out hash without opening values"
+    );
+
+    let v0_key = [[0x22_u8; 32].as_slice(), &[1_u8; 8]].concat();
+    let v0_bytes = vec![0x22_u8; 64];
+    let (v0_found, v0_tables) = flat_first_payload(StateVersion::V0, 0x22);
+    assert_eq!(v0_found, Some((v0_key, Payload::Inline(Box::from(v0_bytes.as_slice())))));
+    assert_eq!(v0_tables, 2, "V0 >32 B row should read values through tries::stored");
 }

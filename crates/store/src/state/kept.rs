@@ -430,6 +430,45 @@ impl<R: StorageRow> HistoryRows<R> {
         R::value(StorageBytes::inline(Vec::new()))
     }
 
+    /// Steps to the next present row as the trie holds it: a flat row's stored value hash is
+    /// returned without reading `values` or re-hashing, and `values` is read only for a long value
+    /// the trie keeps inline.
+    pub(crate) fn next_payload(
+        &mut self,
+    ) -> Option<Result<(Vec<u8>, crate::nodes::head::Payload), StoreError>>
+    where
+        R: StorageRow<Value = StorageBytes<Vec<u8>>>,
+    {
+        self.next_position().map(|row| row.and_then(|positioned| self.payload(positioned)))
+    }
+
+    fn payload(
+        &self,
+        row: PositionedRow<R::Value>,
+    ) -> Result<(Vec<u8>, crate::nodes::head::Payload), StoreError>
+    where
+        R: StorageRow<Value = StorageBytes<Vec<u8>>>,
+    {
+        Ok(match row {
+            PositionedRow::Ready { key, value } => (key, crate::nodes::head::stored(&value)),
+            PositionedRow::File { key, value } => {
+                let stored = match &value {
+                    Some(walked) => walked.value(),
+                    None => StorageBytes::default(),
+                };
+                (Vec::from(key.key()), crate::nodes::head::stored(&stored))
+            }
+            PositionedRow::Flat => {
+                let position = self.flat_position();
+                (Vec::from(position.key()), position.payload()?)
+            }
+            PositionedRow::Held(place) => {
+                let key = Vec::from(self.position_key(&row));
+                (key, crate::nodes::head::stored(&self.held_value(place)))
+            }
+        })
+    }
+
     fn buffered_position(&mut self) -> Option<Result<PositionedRow<R::Value>, StoreError>> {
         self.flat = None;
         if self.ended {

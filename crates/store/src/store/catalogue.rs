@@ -50,6 +50,14 @@ impl Catalogue {
         self.public.row(key).or_else(|| self.replay.row(key)).map(|(key, row)| (key, row.kept()))
     }
 
+    pub(crate) fn changes(&self, key: &(Kind, u32)) -> Option<&Arc<RangeFile>> {
+        let row = self.public.get(key).or_else(|| self.replay.get(key))?;
+        match row {
+            FileRow::Changes(file) => Some(file),
+            FileRow::File(_) => None,
+        }
+    }
+
     pub(crate) fn get(&self, key: &(Kind, u32)) -> Option<&Kept> {
         self.row(key).map(|(_, row)| row)
     }

@@ -182,6 +182,23 @@ impl FlatPosition {
     pub(crate) fn value(&self) -> Result<crate::state::flat::Value<'_>, StoreError> {
         flat_bytes(&self.view, &self.row)
     }
+
+    /// The row's value as the trie holds it: a stored value hash is the trie's, and `values` is
+    /// read only for a long value the trie keeps inline.
+    pub(crate) fn payload(&self) -> Result<crate::nodes::head::Payload, StoreError> {
+        let row = flat_value(&self.row);
+        if let Some(payload) = crate::state::tries::row_payload(&row) {
+            return Ok(payload);
+        }
+        match &self.row {
+            Either::Left((key, _)) => {
+                crate::state::tries::stored(self.view.values()?, key.value(), &row)
+            }
+            Either::Right((key, _)) => {
+                crate::state::tries::stored(self.view.child_values()?, key.value(), &row)
+            }
+        }
+    }
 }
 
 /// One source of a batch's merge and whether it has ended.
@@ -817,8 +834,9 @@ fn open_sources<'frame>(
             )?),
             ended: false,
         });
+    } else {
+        open_files(frame, inputs, snapshot, from_bytes, seen, reserve)?;
     }
-    open_files(frame, inputs, snapshot, from_bytes, seen, reserve)?;
     open_held(frame, inputs, held, reserve)?;
     open_indexed(frame, inputs, from_bytes, reserve)
 }
@@ -1467,6 +1485,36 @@ fn held_row<R: StorageRow>(
 }
 
 impl Indexed {
+    /// Opens the indexed changes segment starting at `segment`, reusing its cached region.
+    fn open_segment(
+        &mut self,
+        frame: &Frame<'_>,
+        segment: u32,
+        reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let key = (Kind::Storage(Storage::Changes(frame.entry.clone())), segment);
+        let Some(range_file) = frame.published.published.catalogue.changes(&key) else {
+            return Err(StoreError::MissingSegment { block: segment });
+        };
+        if let Some((_, file, pages)) = self.reader.take() {
+            add(&mut self.reads, &file, pages.reads(), reserve)?;
+        }
+        let chain = frame.core.chain.genesis_hash();
+        let ((kind, _), kept) = range_file.row();
+        let (region, opening) = match range_file.region() {
+            Some(region) => (Arc::clone(region), file::raw::Reads::default()),
+            None => range_file.find(&chain)?,
+        };
+        // reason: the source outlives this call's borrow of the publication, so its reader keeps
+        // a clone of the segment's identity.
+        let pin = kept.held(&chain, kind).owned();
+        let bytes = pin.region_bytes(&region)?;
+        grow(&mut self.workspace, bytes, reserve)?;
+        let file = pin.file();
+        self.reader = Some((segment, file, pin.into_region(&region, opening, bytes)?));
+        Ok(())
+    }
+
     /// Steps to the next key whose latest version at or before the block this source serves,
     /// read from the segment its place names.
     fn advance(
@@ -1474,7 +1522,7 @@ impl Indexed {
         frame: &Frame<'_>,
         reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        let (entry, block) = (frame.entry, frame.block);
+        let block = frame.block;
         let (prefix, to) = (frame.prefix, frame.to);
         let boundary = frame.boundary;
         self.head = loop {
@@ -1513,25 +1561,12 @@ impl Indexed {
             }
             let Some(place) = crate::state::index::latest(places, block)
                 .filter(|place| boundary.is_none_or(|at| place.last > at))
+                .copied()
             else {
                 continue;
             };
             if self.reader.as_ref().is_none_or(|(held, _, _)| *held != place.segment) {
-                let segment = (Kind::Storage(Storage::Changes(entry.clone())), place.segment);
-                let found = frame.published.published.catalogue.row(&segment);
-                let Some(((kind, _), kept)) = found else {
-                    return Err(StoreError::MissingSegment { block: place.segment });
-                };
-                if let Some((_, file, pages)) = self.reader.take() {
-                    add(&mut self.reads, &file, pages.reads(), reserve)?;
-                }
-                // reason: the source outlives this call's borrow of the publication, so its
-                // reader keeps a clone of the segment's identity.
-                let pin = kept.held(&frame.core.chain.genesis_hash(), kind).owned();
-                let bytes = pin.read_bytes()?;
-                grow(&mut self.workspace, bytes, reserve)?;
-                let file = pin.file();
-                self.reader = Some((place.segment, file, pin.into_raw(bytes)?));
+                self.open_segment(frame, place.segment, reserve)?;
             }
             // reason: opened above for this place's segment.
             let (_, _, pages) = self.reader.as_mut().expect("the place's segment reader");
@@ -4931,6 +4966,111 @@ pub(crate) mod tests {
         assert!(published.view.applied > 4092);
         store.core().install(store.core().opened(published).unwrap());
         agree(head);
+    }
+
+    fn assert_flat_scan_matches_exact(
+        history: &crate::store::drain::tests::History,
+        prefix: &[u8; 32],
+    ) {
+        let published = history.store.core().published.load_full();
+        let head = published.published.committed.unwrap().number();
+        assert!(crate::state::kept::flat_available(&published.published, head));
+        let state = history.store.state().unwrap();
+        let bounds = (Bound::Included(prefix.as_slice()), Bound::Unbounded);
+        let scanned: Vec<_> = state
+            .flat()
+            .owned_rows(None, &bounds)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|(row, _)| row.starts_with(prefix))
+            .map(|(row, value)| (row, value.bytes))
+            .collect();
+        let entry = Entry::Main(Entry::of(prefix).into_owned());
+        let mut admit = shukuzo_core::memory::Charge::default();
+        let genesis = history.store.chain().genesis_hash();
+        let mut expected = Vec::new();
+        for id in 0..8_u8 {
+            let candidate = [prefix.as_slice(), &[id; 8]].concat();
+            let point = exact(
+                history.store.core(),
+                &genesis,
+                &entry,
+                &candidate,
+                head,
+                &crate::store::Hold::Work(history.store.core().lease(head)),
+                Absent::Captured(None),
+                Provenance::Applied,
+                &mut admit,
+            )
+            .0
+            .unwrap()
+            .and_then(|row| row.into_stored().unwrap())
+            .map(|stored| (candidate, stored.bytes));
+            if let Some(pair) = point {
+                expected.push(pair);
+            }
+        }
+        assert_eq!(scanned, expected);
+    }
+
+    #[test]
+    fn flat_rows_match_full_history_across_close_and_reopen() {
+        let blocks_per_file = 64_u32;
+        let prefix = [0x42_u8; 32];
+        let key = |id: u8| [prefix.as_slice(), &[id; 8]].concat();
+        let mut history = crate::store::drain::tests::History::new(
+            blocks_per_file,
+            vec![(
+                None,
+                vec![
+                    (key(0), Some(Vec::from(b"seed-0"))),
+                    (key(1), Some(Vec::from(b"seed-1"))),
+                    (key(2), Some(Vec::from(b"r0-k2"))),
+                    (key(3), Some(Vec::from(b"r0-k3"))),
+                ],
+            )],
+        );
+        // Range 1 (`64..=127`): drain segments, verify mixed flat + indexed + held, then close.
+        for number in blocks_per_file..2 * blocks_per_file {
+            let writes = match number {
+                65 => vec![(key(1), None), (key(4), Some(Vec::from(b"r1-k4")))],
+                80 => {
+                    vec![(key(2), Some(Vec::from(b"r1-k2"))), (key(5), Some(Vec::from(b"r1-k5")))]
+                }
+                95 => vec![(key(3), None), (key(6), Some(Vec::from(b"r1-k6")))],
+                127 => vec![(key(0), Some(Vec::from(b"r1-end"))), (key(4), None)],
+                _ => vec![(key(7), Some(Vec::from(number.to_le_bytes())))],
+            };
+            let _ = history.commit(writes, Vec::new());
+            if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
+                crate::store::tests::drain(&history.store);
+            }
+            if number == 96 {
+                assert!(!history.store.core().published.load_full().published.indexes.is_empty());
+                assert_flat_scan_matches_exact(&history, &prefix);
+            }
+        }
+        history.store.close_all().unwrap();
+        assert!(history.store.core().published.load_full().published.indexes.is_empty());
+        assert_flat_scan_matches_exact(&history, &prefix);
+        // Range 2: drain one full segment past `applied` (127), then verify before and after reopen.
+        for number in 2 * blocks_per_file..2 * blocks_per_file + crate::store::SEGMENT_BLOCKS + 6 {
+            let writes = match number {
+                135 => {
+                    vec![(key(5), Some(Vec::from(b"r2-k5"))), (key(6), Some(Vec::from(b"r2-k6")))]
+                }
+                _ => vec![(key(7), Some(Vec::from(number.to_le_bytes())))],
+            };
+            let _ = history.commit(writes, Vec::new());
+            if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
+                crate::store::tests::drain(&history.store);
+            }
+        }
+        assert!(!history.store.core().published.load_full().published.indexes.is_empty());
+        assert_flat_scan_matches_exact(&history, &prefix);
+        let reopened = history.reopened();
+        assert!(!reopened.store.core().published.load_full().published.indexes.is_empty());
+        assert_flat_scan_matches_exact(&reopened, &prefix);
     }
 
     #[test]

@@ -73,13 +73,17 @@ impl sp_externalities::Extension for OutputAdmission {
 const PAGE_SIZE: usize = 65536;
 
 /// sc-executor-wasmtime's engine values for a static heap (`runtime.rs:232-330`): the native stack
-/// it restores, and the pooling allocator's warm slots, instance bytes, table elements and memory
-/// pages.
+/// it restores, and the pooling allocator's warm slots, table elements and memory pages.
 const NATIVE_STACK: usize = 1024 * 1024;
 const WARM_SLOTS: u32 = 4;
-const INSTANCE_BYTES: usize = 128 * 1024;
 const TABLE_ELEMENTS: usize = 8192;
 const MEMORY_BYTES: usize = 0x10000 * PAGE_SIZE;
+
+/// Wasmtime 50's limit on an instance's bytes. It only checks, and must not refuse what the SDK's
+/// 128 KiB admits: Wasmtime 50 lays out an entity in at most four times the bytes Wasmtime 8 counts
+/// (an imported function: 64 against 16), so an instance within that limit takes at most 523,504
+/// bytes here, as 8,177 imported functions. Above it the SDK refuses and Shukuzo accepts.
+const POOL_INSTANCE_BYTES: usize = 1024 * 1024;
 
 /// The WebAssembly features `sc-executor-wasmtime` at the pinned SDK revision keeps enabled after
 /// disabling reference types, SIMD, bulk memory, multi-value, multi-memory, threads and memory64
@@ -1960,7 +1964,7 @@ fn pooling(count: u32) -> InstanceAllocationStrategy {
     let mut pooling = PoolingAllocationConfig::default();
     let _ = pooling
         .max_unused_warm_slots(WARM_SLOTS)
-        .max_core_instance_size(INSTANCE_BYTES)
+        .max_core_instance_size(POOL_INSTANCE_BYTES)
         .table_elements(TABLE_ELEMENTS)
         .max_memory_size(MEMORY_BYTES);
     let _ = pooling.max_tables_per_module(1).max_memories_per_module(1);

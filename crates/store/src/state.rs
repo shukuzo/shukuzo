@@ -856,9 +856,10 @@ impl crate::nodes::head::Rows for TrieRows<'_> {
     ) -> Result<Option<(Vec<u8>, crate::nodes::head::Payload)>, StoreError> {
         let (start, end) = crate::nodes::head::bounds(path, nibbles, after);
         let bounds = (start.as_ref().map(Vec::as_slice), end.as_ref().map(Vec::as_slice));
-        let mut rows = self.state.owned_rows(self.child, &bounds)?;
-        let Some((key, value)) = rows.next().transpose()? else { return Ok(None) };
-        Ok(Some((key, crate::nodes::head::stored(&value))))
+        if inverted(&bounds.0, &bounds.1) {
+            return Ok(None);
+        }
+        self.state.pair_rows(self.child, &bounds, self.state.branch())?.next_payload().transpose()
     }
 
     fn value(&self, key: &[u8]) -> Result<Vec<u8>, StoreError> {

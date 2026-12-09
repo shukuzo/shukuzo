@@ -19,22 +19,30 @@ use crate::state::flat::{self, ChildKey, Held, MainKey, Row};
 use crate::store::Stored;
 use crate::store::view::{ValueTable, View};
 
+/// The row's value as the trie holds it when the head row answers alone: a stored value hash for
+/// a hashed long value, or an inline value. Returns `None` only for a long value the trie keeps
+/// inline, whose bytes live in `values`.
+pub(crate) fn row_payload(row: &Row<'_>) -> Option<Payload> {
+    match row.held {
+        Held::Out(hash) if row.hashed => Some(Payload::Hashed(H256(*hash))),
+        Held::Inline(bytes) if row.hashed => Some(Payload::Hashed(BlakeTwo256::hash(bytes))),
+        Held::Inline(bytes) => Some(Payload::Inline(Box::from(bytes))),
+        Held::Out(_) => None,
+    }
+}
+
 /// A head row's value as the trie holds it: a stored value hash is the trie's, and `values` is
 /// read only for a long value the trie keeps inline.
-fn stored<K: redb::Key + 'static>(
+pub(crate) fn stored<K: redb::Key + 'static>(
     values: &ValueTable<K>,
     key: K::SelfType<'_>,
     row: &Row<'_>,
 ) -> Result<Payload, StoreError> {
-    Ok(match row.held {
-        Held::Out(hash) if row.hashed => Payload::Hashed(H256(*hash)),
-        Held::Inline(bytes) if row.hashed => Payload::Hashed(BlakeTwo256::hash(bytes)),
-        Held::Inline(bytes) => Payload::Inline(Box::from(bytes)),
-        Held::Out(_) => {
-            let value = flat::value(values, key, row)?;
-            Payload::Inline(Box::from(value.get().bytes))
-        }
-    })
+    if let Some(payload) = row_payload(row) {
+        return Ok(payload);
+    }
+    let value = flat::value(values, key, row)?;
+    Ok(Payload::Inline(Box::from(value.get().bytes)))
 }
 
 /// One row of the dense head's main table as its iterator yields it.

@@ -770,6 +770,9 @@ fn uncached_calls_answer_as_the_sdk() {
     }
 }
 
+/// The SDK's `parity-wasm` parse refuses these before any compile, on the `set_code`
+/// (`read_runtime_version`) path too; it must hold for any opcode the executor lowers, and a
+/// dependency bump that unifies `sign_ext` or `multi_value` must fail this test.
 #[test]
 fn disabled_wasm_features_are_refused_as_the_sdk() {
     let pair = Pair::new();
@@ -782,12 +785,30 @@ fn disabled_wasm_features_are_refused_as_the_sdk() {
             "bulk memory",
             MEMORY,
             "(func (memory.copy (i32.const 0) (i32.const 0) (i32.const 0)))",
-            "cannot deserialize module",
+            "cannot deserialize module: UnknownOpcode(252)",
+        ),
+        (
+            "wide arithmetic",
+            MEMORY,
+            "(func i64.const 1 i64.const 2 i64.mul_wide_u drop drop)",
+            "cannot deserialize module: UnknownOpcode(252)",
+        ),
+        (
+            "sign extension",
+            MEMORY,
+            "(func (drop (i32.extend8_s (i32.const 0))))",
+            "cannot deserialize module: UnknownOpcode(192)",
         ),
         (
             "multi value",
             MEMORY,
             "(func (result i32 i32) (i32.const 0) (i32.const 0))",
+            "cannot deserialize module",
+        ),
+        (
+            "multi value block",
+            MEMORY,
+            "(func (i32.const 0) (block (param i32) (result i32)) drop)",
             "cannot deserialize module",
         ),
         ("multi memory", MEMORY, "(memory 1)", "cannot create module"),
@@ -798,8 +819,49 @@ fn disabled_wasm_features_are_refused_as_the_sdk() {
         let refused =
             assert_refusals(pair.onchain(&wasm, "echo", b"ok"), "Err(RuntimeConstruction(");
         assert!(refused.contains(refusal), "{feature}: {refused}");
+        if refusal.starts_with("cannot deserialize module") {
+            let [sdk_ver, our_ver, sdk_read, our_read] = pair.versions(&wasm);
+            assert_eq!(our_ver, sdk_ver, "{feature} runtime_version");
+            assert_eq!(our_read, sdk_read, "{feature} read_runtime_version");
+            assert!(
+                our_read.starts_with("Err(\"Failed to create runtime blob: ")
+                    && our_read.contains(refusal),
+                "{feature} read_runtime_version: {our_read}",
+            );
+        }
     }
     assert_answers(pair.onchain(&allowed, "echo", b"ok"), "Ok([111, 107])");
+}
+
+/// Shukuzo accepts every instance the SDK's pool admits, up to the SDK's largest; one import more
+/// the SDK refuses and Shukuzo, whose pool limit only checks, still accepts.
+#[test]
+fn instance_size_is_bounded_as_the_sdk() {
+    let pair = Pair::new();
+    let with = |imports: usize| runtime(&[&imported(imports), MEMORY, HEAP_BASE, ECHO]);
+    let sdk_accepts = |imports| pair.onchain(&with(imports), "echo", b"ok")[0].is_ok();
+    // 8,192 imported functions take 128 KiB alone.
+    let (mut fits, mut over) = (0, 8_192);
+    assert!(sdk_accepts(fits) && !sdk_accepts(over));
+    while over - fits > 1 {
+        let middle = (fits + over) / 2;
+        if sdk_accepts(middle) {
+            fits = middle;
+        } else {
+            over = middle;
+        }
+    }
+    for imports in [fits - 1, fits] {
+        assert_answers(pair.onchain(&with(imports), "echo", b"ok"), "Ok([111, 107])");
+    }
+    let [sdk, ours] = pair.onchain(&with(over), "echo", b"ok").map(|answer| format!("{answer:?}"));
+    assert!(sdk.contains("instance allocation for this module requires"), "{over} imports: {sdk}");
+    assert_eq!(ours, "Ok([111, 107])", "{over} imports");
+}
+
+/// `count` imports of one host function.
+fn imported(count: usize) -> String {
+    r#"(import "env" "ext_allocator_free_version_1" (func (param i32)))"#.repeat(count)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
