@@ -46,10 +46,10 @@ pub(crate) fn with_cache(cache_bytes: u64) -> Places {
     );
     let mut blocks = blocks.into_iter();
     for block in blocks.by_ref().take(FINALIZED) {
-        slice.store.close_each(|| (), |(), _| {}).unwrap();
+        slice.store.close_all().unwrap();
         slice.commit(block);
     }
-    slice.store.close_each(|| (), |(), _| {}).unwrap();
+    slice.store.close_all().unwrap();
     let preparation = prepare::Backend::new(Arc::clone(&slice.store));
     for block in blocks {
         let _ = slice.hold(&preparation, block.followed());

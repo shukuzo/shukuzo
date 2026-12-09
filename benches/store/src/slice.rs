@@ -120,7 +120,7 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
         let _import = store.import_lock().write();
         let _ = store.bootstrap(rows, &finalized, None).unwrap();
     }
-    store.close_each(|| (), |(), _| {}).unwrap();
+    store.close_all().unwrap();
     // A justification finalizes its block and every unjustified block below it.
     let (mut finalized, mut unjustified) = (Vec::new(), Vec::new());
     for block in &slice.blocks {

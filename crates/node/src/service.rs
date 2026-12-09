@@ -1143,7 +1143,7 @@ fn new_full(
     if !requested.is_empty() && network.listen_addresses().is_empty() {
         let addresses: Vec<String> = requested.iter().map(|address| format!("{address}")).collect();
         return Err(sc_service::Error::Other(format!(
-            "bind the P2P listener at {}",
+            "bind the P2P listener at {}; free it or set another with --port",
             addresses.join(", ")
         )));
     }
@@ -1402,7 +1402,7 @@ fn closing(store: std::sync::Weak<Store>) -> impl Future<Output = ()> {
             let Ok(committed) = store.changed() else { break };
             // reason: `Store::close` records its own failure; the pruning after each closing
             // fails as this worker.
-            if let Err(error) = crate::closing::close_all(&store) {
+            if let Err(error) = store.close_all() {
                 let _ = store.end(End::Failed(Arc::new(error)));
                 break;
             }

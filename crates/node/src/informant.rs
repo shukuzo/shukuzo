@@ -27,9 +27,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-/// How often the informant reads the sync status, as sc-informant reads it every five seconds
-/// (`informant/src/lib.rs:55`); the status line it redraws moves at this rate.
+/// How often the informant reads the sync status.
 const TICK: Duration = Duration::from_secs(1);
+
+/// How often the status line is written, as sc-informant writes its own
+/// (`informant/src/lib.rs:55`).
+const STATUS: Duration = Duration::from_secs(5);
 
 /// How long without best-block progress before the node warns that it has stalled: five of
 /// Subtensor's twelve-second slots.
@@ -279,6 +282,8 @@ struct Informant {
     catchup: Option<Catchup>,
     download: Option<Download>,
     previous: Option<Sample>,
+    /// When the last status line was written.
+    stated: Option<Instant>,
     backfill: Option<(Instant, u32)>,
     counts: Option<(Instant, crate::backfill::Counts)>,
     execution: Option<Arc<crate::execution::worker::Status>>,
@@ -304,6 +309,7 @@ impl Informant {
             catchup: None,
             download: None,
             previous: None,
+            stated: None,
             backfill: None,
             counts: None,
             execution: None,
@@ -334,7 +340,6 @@ impl Informant {
         };
         let major = status.sync.state.is_major_syncing();
         let (store, waiting) = (&status.store, status.waiting);
-        let counts = status.counts;
         self.connection(at, wall, peers);
         let warping = warping(warp);
         self.waited_for_warp(warp);
@@ -362,10 +367,9 @@ impl Informant {
             (Some(_), false) => self.catchup = None,
             (None, false) => {}
         }
-        let connected = !syncing && peers > 0;
+        let following = !syncing && peers > 0 && warping.is_none();
         let hold = store.held.as_ref();
-        let held = waiting.is_some() || hold.is_some();
-        let live = connected && warping.is_none() && !held;
+        let live = following && waiting.is_none() && hold.is_none();
         if live && !self.was_live {
             event::Network::Live { best: info.best_number, finalized: info.finalized_number }
                 .emit();
@@ -378,10 +382,19 @@ impl Informant {
             stalled(peers, last_peer_left, info.best_number, last_block_at, &external, &listen);
         }
         self.waited(at, waiting, peers);
-        self.counts(at, &counts);
+        self.counts(at, &status.counts);
         let backfill = self.backfill(at, store);
         self.sampled(at, info.best_number);
-        self.status(&View { target, warp, syncing, held: hold }, info, peers, &sample, backfill);
+        if self.stated.is_none_or(|stated| at.saturating_duration_since(stated) >= STATUS) {
+            self.status(
+                &View { target, warp, syncing, held: hold },
+                info,
+                peers,
+                &sample,
+                backfill,
+            );
+            self.stated = Some(at);
+        }
         self.previous = Some(sample);
     }
 
@@ -598,8 +611,7 @@ impl Informant {
             self.execution = None;
             return;
         };
-        let previous = self.execution.as_deref();
-        if previous == Some(status.as_ref()) {
+        if self.execution.as_deref() == Some(status.as_ref()) {
             return;
         }
         event::Execution::Status {
@@ -609,10 +621,6 @@ impl Informant {
             receiving: status.slots.receiving,
             running: status.slots.running,
             waiting: status.slots.waiting,
-            progress: previous.is_none_or(|previous| {
-                (previous.validated, previous.trust, previous.paused)
-                    != (status.validated, status.trust, status.paused)
-            }),
         }
         .emit();
         self.execution = Some(Arc::clone(status));

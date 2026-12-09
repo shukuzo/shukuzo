@@ -29,7 +29,7 @@ fn followed(deep: &Slice, cache_bytes: u64, suffix: &str) {
     let mut blocks = blocks.into_iter();
     // The first block above the bootstrap is history's first point, which closes alone.
     slice.follow(&preparation, blocks.next().unwrap());
-    slice.store.close_each(|| (), |(), _| {}).unwrap();
+    slice.store.close_all().unwrap();
     bench(&format!("import a followed block{suffix}"), 40, || {
         slice.follow(&preparation, blocks.next().unwrap())
     });

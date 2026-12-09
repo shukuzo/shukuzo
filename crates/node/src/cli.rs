@@ -150,11 +150,10 @@ pub enum Command {
     Version,
 }
 
-/// What the node logs: `--log` directives and `--log-format`, which every command takes.
+/// What the node logs: `--log` directives, which every command takes.
 #[derive(Debug, Default)]
 pub struct Log {
     pub directives: Vec<String>,
-    pub format: Option<logging::LogFormat>,
 }
 
 /// The chain a command follows or reads.

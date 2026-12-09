@@ -163,7 +163,7 @@ fn build() -> (Scratch, Arc<Store>, BTreeMap<Vec<u8>, Vec<u8>>) {
             .unwrap();
     }
     for ((header, changes), finalized) in headers[1..].iter().zip(changes).zip(finalized) {
-        store.close_each(|| (), |(), _| {}).unwrap();
+        store.close_all().unwrap();
         let _import = store.import_lock().write();
         let _ = store
             .commit(

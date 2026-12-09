@@ -171,6 +171,7 @@ pub(crate) fn closing_commit(
 async fn wildcard_listeners_share_their_port() {
     let ipv4 = crate::listener::listen(
         "IPv4",
+        "--port",
         &"0.0.0.0:0".parse().unwrap(),
         crate::listener::Presence::Required,
     )
@@ -179,7 +180,7 @@ async fn wildcard_listeners_share_their_port() {
     let mut ipv6: core::net::SocketAddr = "[::]:0".parse().unwrap();
     ipv6.set_port(ipv4.local_addr().unwrap().port());
     assert!(
-        crate::listener::listen("IPv6", &ipv6, crate::listener::Presence::Required)
+        crate::listener::listen("IPv6", "--port", &ipv6, crate::listener::Presence::Required)
             .unwrap()
             .is_some()
     );

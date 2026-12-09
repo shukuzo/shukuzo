@@ -3804,7 +3804,7 @@ pub(crate) mod tests {
             .unwrap();
         commit_files(&store, store.core().db.begin_write().unwrap(), published);
         let (row, reads) = point();
-        assert_eq!(row.unwrap_err().kind(), crate::ErrorKind::Backend);
+        assert_eq!(row.unwrap_err().kind(), crate::ErrorKind::Damaged);
         assert_eq!(
             reads.iter().map(|read| read.file).collect::<Vec<_>>(),
             [files[2]],
@@ -3880,7 +3880,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn missing_native_point_source_is_a_backend_error() {
+    fn missing_native_point_source_is_damage() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
             directory.path(),
@@ -3914,7 +3914,7 @@ pub(crate) mod tests {
             Provenance::Reported,
             &mut shukuzo_core::memory::Charge::default(),
         );
-        assert_eq!(row.unwrap_err().kind(), crate::ErrorKind::Backend);
+        assert_eq!(row.unwrap_err().kind(), crate::ErrorKind::Damaged);
         assert!(!store.core().directory.join(file.name()).exists());
     }
 

@@ -1042,7 +1042,7 @@ pub(crate) mod tests {
         fs::write(store.core().directory.join(file.name()), b"other length").unwrap();
         for _ in 0..2 {
             let error = pin.reader().err().unwrap();
-            assert_eq!(error.kind(), crate::ErrorKind::Backend);
+            assert_eq!(error.kind(), crate::ErrorKind::Damaged);
             assert!(
                 matches!(error, StoreError::FileLengthMismatch { file: found } if found == file),
                 "{error:?}"
@@ -1135,7 +1135,7 @@ pub(crate) mod tests {
                 );
             } else {
                 let error = result.err().unwrap();
-                assert_eq!(error.kind(), crate::ErrorKind::Backend, "case {case}");
+                assert_eq!(error.kind(), crate::ErrorKind::Damaged, "case {case}");
                 assert!(
                     store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged
                 );
@@ -1217,7 +1217,7 @@ pub(crate) mod tests {
         assert!(file.region().is_none(), "damage drops the range file's region");
         assert!(store.core().checked.lock().rows().get(&hash).unwrap().regions.is_empty());
         let error = reader().err().unwrap();
-        assert_eq!(error.kind(), crate::ErrorKind::Backend);
+        assert_eq!(error.kind(), crate::ErrorKind::Damaged);
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(&path, &bytes).unwrap();
         assert!(point(reader().unwrap()) > 0);
@@ -1578,13 +1578,13 @@ pub(crate) mod tests {
         fs::write(directory.path().join(file.name()), b"different bytes").unwrap();
         assert_eq!(
             store.pin(&Kind::Chain(crate::file::Chain::Block), 1).err().unwrap().kind(),
-            crate::ErrorKind::Backend
+            crate::ErrorKind::Damaged
         );
         assert!(crate::store::tests::only_published(&store));
         fs::remove_file(directory.path().join(file.name())).unwrap();
         assert_eq!(
             store.pin(&Kind::Chain(crate::file::Chain::Block), 1).err().unwrap().kind(),
-            crate::ErrorKind::Backend
+            crate::ErrorKind::Damaged
         );
         assert!(crate::store::tests::only_published(&store));
     }
@@ -1709,7 +1709,7 @@ pub(crate) mod tests {
         let key = (Kind::Chain(crate::file::Chain::Block), 1);
         let path = directory.path().join(file.name());
         fs::remove_file(&path).unwrap();
-        assert_eq!(store.pin(&key.0, key.1).err().unwrap().kind(), crate::ErrorKind::Backend);
+        assert_eq!(store.pin(&key.0, key.1).err().unwrap().kind(), crate::ErrorKind::Damaged);
         assert_eq!(measured().0, 0.0, "a failed open keeps no descriptor");
         fs::write(&path, expected).unwrap();
         let pin = store.pin(&key.0, key.1).unwrap();

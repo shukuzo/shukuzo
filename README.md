@@ -84,27 +84,28 @@ A pruning flag left out of the command line leaves its stored value. Another pos
 
 ### What a first run prints
 
-Logs go to standard error and command results to standard output. This example shows logfmt for a fresh start with `--base-path /srv/shukuzo --db-cache 4096` and the default ports. The first line names the options that have no effect. Timestamps and the peer ID are illustrative.
+Logs go to standard error and command results to standard output. This example shows a fresh start with `--base-path /srv/shukuzo --db-cache 4096` and the default ports. The first line names the options that have no effect. Timestamps and the peer ID are illustrative.
 
 ```text
-2026-11-13T03:22:21.474Z INFO  Options no_effect=--db-cache
-2026-11-13T03:22:21.486Z INFO  Shukuzo version=0.1.0 chain=Bittensor
-2026-11-13T03:22:22.558Z INFO  Genesis hash=0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03
-2026-11-13T03:22:23.630Z INFO  Data path=/srv/shukuzo/chains/bittensor/store new=true
-2026-11-13T03:22:23.630Z INFO  Sync mode=warp
-2026-11-13T03:22:23.751Z INFO  Status phase=warp step="waiting for peers" peers=0
-2026-11-13T03:22:23.920Z INFO  P2P addresses=/ip6/::/tcp/30333/ws,/ip4/0.0.0.0/tcp/30333/ws peer_id=12D3KooW…
-2026-11-13T03:22:23.920Z INFO  RPC addresses=127.0.0.1:9944,[::1]:9944
-2026-11-13T03:22:23.920Z INFO  Flight SQL addresses=127.0.0.1:8815,[::1]:8815
+2026-11-13T03:22:21.474102Z  INFO shukuzo::node: Options no_effect="--db-cache"
+2026-11-13T03:22:21.486311Z  INFO shukuzo::node: Shukuzo version="0.1.0" chain="Bittensor"
+2026-11-13T03:22:22.558920Z  INFO shukuzo::node: Genesis hash="0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03"
+2026-11-13T03:22:23.630117Z  INFO shukuzo::store: Data path="/srv/shukuzo/chains/bittensor/store" new=true
+2026-11-13T03:22:23.630402Z  INFO shukuzo::sync: Sync mode="warp"
+2026-11-13T03:22:23.751846Z  INFO shukuzo::status: Status phase="warp" step="waiting for peers" peers=0
+2026-11-13T03:22:23.920231Z  INFO shukuzo::network: P2P addresses="/ip6/::/tcp/30333/ws,/ip4/0.0.0.0/tcp/30333/ws" peer_id="12D3KooW…"
+2026-11-13T03:22:23.920518Z  INFO shukuzo::serve: RPC addresses="127.0.0.1:9944,[::1]:9944"
+2026-11-13T03:22:23.920740Z  INFO shukuzo::serve: Flight SQL addresses="127.0.0.1:8815,[::1]:8815"
+2026-11-13T03:22:23.920802Z  INFO shukuzo::serve: Prometheus addresses="127.0.0.1:9615"
 ```
 
-The events you see depend on the log filter, sync progress and available peers. `Connected` reports the first peer. Under warp, `Warp` reports verified finality proofs and imported state. `Live` reports that the node is following the head. `Backfill`, `Execution` and `Closed` report historical fetches, execution and written file ranges. On a terminal one `Status` line is redrawn at the bottom. Elsewhere it is written once a minute.
+The events you see depend on the log filter, sync progress and available peers. `Connected` reports the first peer. Under warp, `Warp` reports verified finality proofs and imported state. `Live` reports that the node is following the head. `Backfill` reports historical fetches; `--log shukuzo=debug` adds execution and peer detail. `Status` is written every 5 seconds.
 
 The `P2P` line lists configured addresses. The node reports the Flight SQL addresses before starting the serving task. Check readiness with the RPC and SQL requests in [Status](docs/OPERATING.md#status).
 
-When a restarted store holds finalized state, the node reports `mode=full`. A warp start interrupted before importing finalized state resumes in warp mode. On reopen `Data.bytes` counts the apparent length of `store.redb` and the sizes of distinct referenced immutable files. See [disk use](docs/OPERATING.md#disk-use) for allocated space.
+When a restarted store holds finalized state, the node reports `mode="full"`. A warp start interrupted before importing finalized state resumes in warp mode. On reopen `Data.bytes` counts the apparent length of `store.redb` and the sizes of distinct referenced immutable files. See [disk use](docs/OPERATING.md#disk-use) for allocated space.
 
-On a terminal lines have local times and colour; elsewhere they are logfmt with a UTC time, or carry the journald priority prefix under systemd. `--log-format json` writes one JSON object per line. A nonempty `NO_COLOR` turns colour off. `--log target=level` and `RUST_LOG` filter as on the SDK's node: by default Shukuzo's events are shown with the SDK's warnings and errors, and `--log sync=info` restores an SDK target's information. The events and their fields are listed in [SHUKUZO section 10.1](SHUKUZO.md#101-operator-output).
+Each line is a UTC time, the level, the target, the event word and its fields as `name=value`. Colour is on when standard error is a terminal and `NO_COLOR` is unset or empty. `--log target=level` and `RUST_LOG` filter as on the SDK's node: by default Shukuzo's events are shown with the SDK's warnings and errors, and `--log sync=info` restores an SDK target's information. The events and their fields are listed in [SHUKUZO section 10.1](SHUKUZO.md#101-operator-output).
 
 Stop the node with SIGINT (Ctrl-C) or SIGTERM. It prints `Stopping`, waits at most 60 seconds for its tasks, closes the store and prints `Stopped` with the block the store closed at. Store closure has no time bound. A second signal skips the remaining ordinary task and runtime-join waits. The node still waits for the voter acknowledgement until the shutdown deadline and for the store to close, then exits with status 130.
 

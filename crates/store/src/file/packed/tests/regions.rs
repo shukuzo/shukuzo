@@ -371,12 +371,12 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
         let error =
             Directory::check(&input, claim.file, crc, binding, BUDGET, &store.core().checked)
                 .unwrap_err();
-        assert_eq!(error.kind(), crate::ErrorKind::Backend);
+        assert_eq!(error.kind(), crate::ErrorKind::Damaged);
         assert_eq!(error.file(), Some(claim.file));
         assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
     }
     for ((first, last), budget, kind) in [
-        ((2, 7), BUDGET, crate::ErrorKind::Backend),
+        ((2, 7), BUDGET, crate::ErrorKind::Damaged),
         ((1, 7), PACKED_FOOTER - 1, crate::ErrorKind::Exhausted),
     ] {
         store.core().checked.lock().remove(&claim.file.hash());
@@ -402,8 +402,8 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
         .err()
         .unwrap();
         assert_eq!(error.kind(), kind);
-        assert_eq!(error.file(), (kind == crate::ErrorKind::Backend).then_some(claim.file));
-        if kind == crate::ErrorKind::Backend {
+        assert_eq!(error.file(), (kind == crate::ErrorKind::Damaged).then_some(claim.file));
+        if kind == crate::ErrorKind::Damaged {
             assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
         } else {
             assert!(
@@ -425,7 +425,7 @@ fn packed_region_reads_keep_domain_resource_and_damage_errors_distinct() {
     let _ = file.seek(SeekFrom::Start(BINDING.len() as u64)).unwrap();
     file.write_all(&[bytes[BINDING.len()] ^ 128]).unwrap();
     let error = reader.point_at(b"", 1, |_| Ok(())).unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::Backend);
+    assert_eq!(error.kind(), crate::ErrorKind::Damaged);
     assert_eq!(error.file(), Some(claim.file));
     assert!(store.core().checked.lock().rows().get(&claim.file.hash()).unwrap().damaged());
 }
@@ -493,7 +493,7 @@ fn packed_directory_facts_require_full_validation() {
         &store.core().checked,
     )
     .unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::Backend);
+    assert_eq!(error.kind(), crate::ErrorKind::Damaged);
     assert_eq!(error.file(), Some(claim.file));
     let checked = store.core().checked.lock();
     let facts = checked.rows().get(&claim.file.hash()).unwrap();

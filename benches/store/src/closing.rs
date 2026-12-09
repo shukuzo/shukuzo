@@ -46,7 +46,7 @@ pub(crate) fn run() {
 fn awaiting(inputs: &Inputs) -> Held {
     let held = finalization::held(inputs, 1);
     finalization::finalize_held(&held, inputs, 1..=1);
-    held.store.close_each(|| (), |(), _| {}).unwrap();
+    held.store.close_all().unwrap();
     let last = inputs.finalized.len() - 1;
     finalization::hold(&held, inputs, 2..=last);
     finalization::finalize_held(&held, inputs, 2..=last);

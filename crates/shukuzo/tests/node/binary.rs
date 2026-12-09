@@ -51,16 +51,17 @@ fn limited(
         &format!("ulimit -n {limit}; exec \"$0\" \"$@\""),
         env!("CARGO_BIN_EXE_shukuzo"),
         // reason: an accept failure is a debug line, as sc-rpc-server's is
-        // (`rpc-servers/src/lib.rs:201`), and a descriptor-limited run watches for it.
+        // (`rpc-servers/src/lib.rs:201`), and so is the execution worker's status; a
+        // descriptor-limited run watches for both.
         "--log",
-        "shukuzo_node::listener=debug",
+        "shukuzo_node::listener=debug,shukuzo::sync=debug",
     ]);
     started(shell, chain, Some(base), &["--no-prometheus"])
 }
 
 /// The first address after an announcement's `prefix`.
 fn announcement<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    line.split_once(prefix).and_then(|(_, addresses)| addresses.split([',', ' ']).next())
+    line.split_once(prefix).and_then(|(_, addresses)| addresses.split([',', ' ', '"']).next())
 }
 
 /// The values a shell's table output shows, without its headers and row counts, which carry
@@ -142,27 +143,22 @@ fn binary_commands() {
         base.to_str().unwrap(),
         "--format",
         "json",
-        "--log-format",
-        "json",
         "SELECT value FROM \"Public\".\"Item\"",
     ]);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::json!([{"value":30}])
     );
-    let events: Vec<serde_json::Value> = String::from_utf8(output.stderr)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let [query] = &events[..] else {
-        panic!("one event: {events:?}");
+    let errors = String::from_utf8(output.stderr).unwrap();
+    let [query] = &errors.lines().collect::<Vec<_>>()[..] else {
+        panic!("one event: {errors}");
     };
-    assert_eq!(query["message"], "Query");
-    let status: serde_json::Value =
-        serde_json::from_str(query["status"].as_str().unwrap()).unwrap();
-    assert_eq!(status["head"]["number"], 31);
-    assert_eq!(status["head"]["hash"], format!("{:x}", headers[2].hash()));
+    assert!(query.contains(" INFO shukuzo::query: Query status=\""), "{query}");
+    assert!(
+        query
+            .contains(&format!(r#"\"head\":{{\"number\":31,\"hash\":\"{:x}\""#, headers[2].hash())),
+        "{query}"
+    );
     let input = format!(
         "\\at 29\nSELECT value FROM \"Public\".\"Item\";\n\\at {:#x}\nSELECT value FROM \"Public\".\"Item\";\n\\head\nSELECT value FROM \"Public\".\"Item\";\n\\quit\n",
         headers[1].hash()
@@ -236,7 +232,10 @@ fn accept_errors_do_not_end_service() {
         let (_refused, lines) = limited(&chain, &base, REFUSED);
         let deadline = wait::Deadline::new(wait::START);
         let mut seen = Vec::new();
-        while !seen.last().is_some_and(|line: &String| line.contains(" ERROR Failed")) {
+        while !seen
+            .last()
+            .is_some_and(|line: &String| line.contains(" ERROR shukuzo::node: Failed"))
+        {
             seen.push(line(&lines, &deadline, "the descriptor refusal", &seen));
         }
         let refusal = seen.last().unwrap();
@@ -254,7 +253,11 @@ fn accept_errors_do_not_end_service() {
     // counts, whose directory synchronization aborts the process when no descriptor is left.
     let [rpc, flight_address, _] = announcements(
         &lines,
-        [" INFO  RPC addresses=", " INFO  Flight SQL addresses=", " INFO  Execution "],
+        [
+            " INFO shukuzo::serve: RPC addresses=\"",
+            " INFO shukuzo::serve: Flight SQL addresses=\"",
+            "DEBUG shukuzo::sync: Execution ",
+        ],
     );
     let flight = format!("http://{flight_address}");
     let idle = descriptors(process.id());
@@ -727,8 +730,10 @@ pub(crate) fn line(
 
 /// The JSON-RPC and Flight SQL addresses `lines` announce within `wait::START`.
 fn announced(lines: &mpsc::Receiver<std::io::Result<String>>) -> [String; 2] {
-    let [rpc, flight] =
-        announcements(lines, [" INFO  RPC addresses=", " INFO  Flight SQL addresses="]);
+    let [rpc, flight] = announcements(
+        lines,
+        [" INFO shukuzo::serve: RPC addresses=\"", " INFO shukuzo::serve: Flight SQL addresses=\""],
+    );
     [rpc, format!("http://{flight}")]
 }
 
@@ -773,7 +778,7 @@ fn every_address_before<const N: usize>(
         let line = line(lines, &deadline, "server announcement", &seen);
         for (prefix, found) in prefixes.iter().zip(&mut found) {
             if let Some((_, addresses)) = line.split_once(prefix)
-                && let Some(addresses) = addresses.split(' ').next()
+                && let Some(addresses) = addresses.split([' ', '"']).next()
             {
                 *found = Some(addresses.split(',').map(str::to_owned).collect());
             }
@@ -926,7 +931,7 @@ fn a_second_node_on_a_listening_p2p_port_is_refused() {
         &["--no-prometheus", "--listen-addr", &p2p],
         32,
     );
-    let _ = announcements(&lines, [" INFO  P2P addresses="]);
+    let _ = announcements(&lines, [" INFO shukuzo::network: P2P addresses=\""]);
     let second = directory.path().join("second");
     let stderr = directory.path().join("stderr");
     let mut child = Command::new(env!("CARGO_BIN_EXE_shukuzo"))
@@ -955,14 +960,14 @@ fn a_restart_within_a_second_binds_its_p2p_port() {
     let base = directory.path().join("base");
     let arguments = ["--no-prometheus", "--listen-addr", p2p.as_str()];
     let (first, lines) = node_with(&chain, Some(&base), &arguments, 32);
-    let _ = announcements(&lines, [" INFO  P2P addresses="]);
+    let _ = announcements(&lines, [" INFO shukuzo::network: P2P addresses=\""]);
     let accepted = TcpStream::connect(("127.0.0.1", port)).unwrap();
     assert!(first.stop("-INT", wait::STOP).success());
     drop(accepted);
     let restart = wait::Deadline::new(Duration::from_secs(1));
     let (second, lines) = node_with(&chain, Some(&base), &arguments, 32);
     assert!(!restart.remaining().is_zero(), "the restart took over a second");
-    let _ = announcements(&lines, [" INFO  P2P addresses="]);
+    let _ = announcements(&lines, [" INFO shukuzo::network: P2P addresses=\""]);
     assert!(second.stop("-INT", wait::STOP).success());
 }
 
@@ -1217,7 +1222,7 @@ fn execution_format_refusal(artifact: ForeignExecution, check: bool) {
     let before = data_image(&base);
     let key = path.join("configured-key");
     let expected = format!(
-        "{name} version {newer} is newer than version {opened}, the newest this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
+        "{name} version {newer} is not version {opened}, the one this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
     );
     let admitted = shukuzo_store::Store::admit_directory(&path, shukuzo_node::service::CACHE_BYTES);
     let mut cli = if check { command(&["check-store"]) } else { command(&[]) };
@@ -1311,13 +1316,13 @@ fn a_damaged_checkpoint_is_reported_by_check_store_and_discarded_with_a_warning(
     let mut seen = Vec::new();
     let warning = loop {
         let line = line(&lines, &deadline, "the damaged checkpoint's warning", &seen);
-        if line.contains(" WARN  Checkpoint discarded=") {
+        if line.contains(" WARN shukuzo::sync: Checkpoint discarded=") {
             break line;
         }
         seen.push(line);
     };
-    assert!(warning.contains(&format!("discarded={}", accepted.display())), "{warning}");
-    assert!(warning.contains("cause=\"database file is empty\""), "{warning}");
+    assert!(warning.contains(&format!("discarded=\"{}\"", accepted.display())), "{warning}");
+    assert!(warning.ends_with(" cause=database file is empty"), "{warning}");
     let _ = running.stop("-INT", wait::START);
     assert!(!accepted.exists(), "the node removes the checkpoint it discards");
 }

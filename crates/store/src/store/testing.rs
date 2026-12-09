@@ -227,12 +227,6 @@ impl Store {
         KeptFile { kind, from: *range.blocks().start(), file }
     }
 
-    /// Closes every committed snapshot or complete file range awaiting closing, pruning after
-    /// each. Closing takes no import lock, so commits and readers continue through its file I/O.
-    pub fn close_all(self: &Arc<Self>) -> Result<(), StoreError> {
-        self.close_each(|| (), |(), _| {})
-    }
-
     /// Whether a recorded block file covers `blocks`. This reads the catalogue without waiting
     /// for closing; the publisher still authenticates and records the actual range.
     pub fn has_block_file(&self, blocks: RangeInclusive<u32>) -> Result<bool, StoreError> {

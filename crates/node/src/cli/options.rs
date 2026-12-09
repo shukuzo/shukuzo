@@ -7,7 +7,7 @@
 
 use crate::cli::{
     Chain, Cli, Command, Directory, Format, Interfaces, Location, Log, Metrics, NodeKey, Peers,
-    Run, logging, proof, pruning, query, status,
+    Run, proof, pruning, query, status,
 };
 use core::fmt;
 use core::str::FromStr;
@@ -193,7 +193,6 @@ Options:
                                   network/secret_ed25519 in the chain's data directory]
       --node-key <KEY>            The peer key, 32 bytes of hex
   -l, --log <DIRECTIVES>...       Log filter directives, as RUST_LOG takes them
-      --log-format <FORMAT>       json; otherwise logfmt
   -h, --help                      Print help
   -V, --version                   Print version
 
@@ -213,7 +212,6 @@ Options:
       --output <PATH>     The file the rows are written to (required for parquet); standard output
                           otherwise
   -l, --log <DIRECTIVES>...
-      --log-format <FORMAT>
   -h, --help              Print help";
 
 const PROVE: &str = "\
@@ -233,7 +231,6 @@ Options:
   -d, --base-path <PATH>  The stopped store's data directory
       --chain <CHAIN>     finney, or a raw chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
-      --log-format <FORMAT>
   -h, --help              Print help";
 
 const VERIFY: &str = "\
@@ -244,7 +241,6 @@ Usage: shukuzo verify [OPTIONS] <PROOF>
 Options:
       --chain <CHAIN>  finney, or a raw chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
-      --log-format <FORMAT>
   -h, --help           Print help";
 
 const STATUS: &str = "\
@@ -255,7 +251,6 @@ Usage: shukuzo status [OPTIONS]
 Options:
       --connect <URI>  The running node's HTTP JSON-RPC URI [default: http://127.0.0.1:9944]
   -l, --log <DIRECTIVES>...
-      --log-format <FORMAT>
   -h, --help           Print help";
 
 const CHECK_STORE: &str = "\
@@ -267,7 +262,6 @@ Options:
   -d, --base-path <PATH>  The stopped store's data directory
       --chain <CHAIN>     finney, or a raw chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
-      --log-format <FORMAT>
   -h, --help              Print help";
 
 /// A command line the node does not take, and the usage of the command it named.
@@ -568,14 +562,6 @@ fn common<'arguments>(
             for value in reader.values(&option, inline)? {
                 log.directives.push(String::from(reader.text(&option, value)?));
             }
-            Ok(Some(Common::Logged))
-        }
-        "log-format" => {
-            let value = reader.value(&option, inline)?;
-            if value != "json" {
-                return Err(reader.invalid(&option, value, "json"));
-            }
-            reader.once(&mut log.format, "--log-format", logging::LogFormat::Json)?;
             Ok(Some(Common::Logged))
         }
         _ => Ok(None),

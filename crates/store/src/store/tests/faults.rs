@@ -801,7 +801,7 @@ impl Reference {
         let Err(error) = refused else {
             panic!("seed {seed}: damaged native content was accepted");
         };
-        assert!(error.kind() == ErrorKind::Backend, "seed {seed}: {error:?}");
+        assert!(error.kind() == ErrorKind::Damaged, "seed {seed}: {error:?}");
 
         (random, lost)
     }
@@ -862,7 +862,7 @@ impl Reference {
             panic!("seed {seed}: kept reader accepted a damaged footer")
         };
         assert!(
-            error.kind() == ErrorKind::Backend && error.file() == Some(file),
+            error.kind() == ErrorKind::Damaged && error.file() == Some(file),
             "seed {seed}: {error:?}"
         );
         assert!(damaged.exists());

@@ -25,7 +25,7 @@ pub(crate) fn run() {
         slice.follow(&preparation, slice::Block::followed(block));
         // The first block above the bootstrap is history's first point, which closes alone.
         if index == 0 {
-            slice.store.close_each(|| (), |(), _| {}).unwrap();
+            slice.store.close_all().unwrap();
         }
     }
     let state = slice.store.state_at(head.unwrap(), TrieCacheContext::Trusted).unwrap();

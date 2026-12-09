@@ -188,7 +188,7 @@ fn refusal_is_reported_before_pruning_its_span() {
     ] {
         let scheduler = scheduler(1, 1);
         known(&scheduler, 1, end(1));
-        let written = crate::cli::logging::tests::capture(crate::cli::logging::Mode::Json, || {
+        let written = crate::cli::logging::tests::capture(|| {
             match completion {
                 Completion::Waiting => {
                     let parent = shukuzo_test_support::history::header(
@@ -217,14 +217,15 @@ fn refusal_is_reported_before_pruning_its_span() {
             let _ = published.send_replace(scheduler.status());
             assert_eq!(latest.borrow().refused, []);
         });
-        let warnings: Vec<serde_json::Value> =
-            written.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let warnings: Vec<&str> = written.lines().collect();
         assert_eq!(warnings.len(), 1, "{written}");
-        assert_eq!(warnings[0]["level"], "WARN");
-        assert_eq!(warnings[0]["refused"], block);
-        assert_eq!(warnings[0]["from"], 0);
-        assert_eq!(warnings[0]["to"], end(1));
-        assert_eq!(warnings[0]["cause"], cause);
+        assert!(
+            warnings[0].ends_with(&format!(
+                " WARN shukuzo::sync: Execution refused={block} from=0 to={} cause={cause:?}",
+                end(1)
+            )),
+            "{written}"
+        );
     }
 }
 

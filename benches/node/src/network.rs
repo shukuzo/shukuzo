@@ -246,7 +246,7 @@ fn build(
         .map(|header| justification(header, core::slice::from_ref(&signer), 1, 0).encode())
         .collect();
     for ((header, body), proof) in headers.iter().zip(&bodies).zip(&proofs) {
-        store.close_each(|| (), |(), _| {}).unwrap();
+        store.close_all().unwrap();
         let finalized =
             authorities.advance(core::slice::from_ref(header), Some(proof)).unwrap().unwrap();
         let _import = store.import_lock().write();
@@ -311,7 +311,7 @@ fn build(
                 .unwrap();
         }
     }
-    store.close_each(|| (), |(), _| {}).unwrap();
+    store.close_all().unwrap();
     let _ = store.prune().unwrap();
     assert_eq!(store.window().start, FIRST);
     let memory = Arc::new(sc_client_api::in_mem::Backend::<Block>::new());

@@ -91,7 +91,7 @@ pub(crate) fn complete(blocks_per_file: u32) -> (Scratch, Arc<Store>) {
         let _ = store.bootstrap(rows, &finalizations.next().unwrap(), Some(&body)).unwrap();
     }
     for finalized in finalizations {
-        store.close_each(|| (), |(), _| {}).unwrap();
+        store.close_all().unwrap();
         let header = finalized.header();
         let main = writes(header.number).map(|(key, value)| (key, Some(value))).collect();
         let _import = store.import_lock().write();

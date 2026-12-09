@@ -79,7 +79,11 @@ fn refuse(
             output.rows.clear();
             emit(at, Batch::Refused(error))
         }
-        ErrorKind::Backend | ErrorKind::Ended | ErrorKind::Exhausted => Err(error),
+        ErrorKind::Backend
+        | ErrorKind::Damaged
+        | ErrorKind::Newer
+        | ErrorKind::Ended
+        | ErrorKind::Exhausted => Err(error),
     }
 }
 

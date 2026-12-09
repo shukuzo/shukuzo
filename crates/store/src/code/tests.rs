@@ -1663,7 +1663,7 @@ fn historical_storage_hash_refuses_a_missing_code_identity() {
     let state =
         store.state_at(header.hash(), sc_client_api::backend::TrieCacheContext::Untrusted).unwrap();
     let error = state.storage_hash(CODE).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Backend, "{error}");
+    assert_eq!(error.kind(), ErrorKind::Damaged, "{error}");
 }
 
 /// Equal starting snapshots published in block order and a differing one joining between them

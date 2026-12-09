@@ -1809,7 +1809,7 @@ fn recorded_set_changes_refuse_a_different_end() {
     record(&[(0, 3), (1, 6)]).unwrap();
     record(&[(1, 6), (2, 9)]).unwrap();
     let error = record(&[(3, 12), (2, 10)]).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Backend, "{error}");
+    assert_eq!(error.kind(), ErrorKind::Damaged, "{error}");
     assert_eq!(store.set_changes().unwrap(), [(0, 3), (1, 6), (2, 9)]);
 }
 

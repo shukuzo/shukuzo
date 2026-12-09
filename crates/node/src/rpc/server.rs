@@ -365,7 +365,8 @@ pub(crate) fn bind(
     let mut bound = Vec::new();
     for (listen_addr, is_optional) in addresses {
         let presence = if is_optional { Presence::Optional } else { Presence::Required };
-        let Some(listener) = listener::listen("JSON-RPC", &listen_addr, presence)? else {
+        let Some(listener) = listener::listen("JSON-RPC", "--rpc-port", &listen_addr, presence)?
+        else {
             tracing::debug!(target: "rpc", "Optional RPC address {listen_addr} unavailable");
             continue;
         };

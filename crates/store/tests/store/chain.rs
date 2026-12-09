@@ -224,7 +224,7 @@ fn imports_are_chain_bound() {
     write.commit().unwrap();
     drop(db);
     assert!(
-        matches!(open(&documents[0]), Err(error) if error.kind() == ErrorKind::Backend && matches!(error, StoreError::MissingRecord))
+        matches!(open(&documents[0]), Err(error) if error.kind() == ErrorKind::Damaged && matches!(error, StoreError::MissingRecord))
     );
 
     let mut bad = document();

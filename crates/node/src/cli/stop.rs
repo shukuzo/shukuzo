@@ -330,13 +330,11 @@ pub struct Held {
 ///
 /// The failure is `error`, recorded as `store`'s end before any task is cancelled, or the end
 /// already in effect, as the command's Failed line at once, so the cause precedes the
-/// teardown, which may wait minutes for the database close; then the stop's `filter`, before
-/// `tasks` drop; then the bounded teardown of the start's `closed` store or the running `tasks`
-/// and `store`, with status 1. A failed filter change is returned after the teardown.
+/// teardown, which may wait minutes for the database close; then the bounded teardown of the
+/// start's `closed` store or the running `tasks` and `store`, with status 1.
 pub fn failed(
     runtime: tokio::runtime::Runtime,
     error: std::sync::Arc<dyn core::error::Error + Send + Sync>,
-    filter: &crate::cli::logging::Filter,
     tasks: Option<TaskManager>,
     held: Held,
     signals: &Signals,
@@ -351,7 +349,6 @@ pub fn failed(
         Some(End::Stopping(_) | End::Crossed { set: _, block: _ }) | None => error,
     };
     event::Ending::Failed { error: &shukuzo_core::error::report(&*error), status: 1 }.emit();
-    let filtered = crate::cli::logging::stopping(filter);
     let tasks = tasks.map(TaskManager::into_task_registry);
     let _ = teardown(
         runtime,
@@ -364,7 +361,6 @@ pub fn failed(
         deadline,
         Wait::Completed,
     )?;
-    filtered.map_err(Error::other)?;
     Ok(ExitCode::FAILURE)
 }
 

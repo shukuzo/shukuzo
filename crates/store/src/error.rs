@@ -14,6 +14,7 @@ use shukuzo_core::storage::StorageError;
 use sp_core::H256;
 
 use crate::file::File;
+use crate::state::flat;
 
 /// The classes callers act on differently, each with one transport status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,10 @@ pub enum ErrorKind {
     /// `sp_blockchain::Error::Backend` reports a database failure; the request was not at fault.
     /// Flight `Internal`.
     Backend,
+    /// The store holds files, records or a format this binary cannot use. Flight `Internal`.
+    Damaged,
+    /// A newer Shukuzo wrote the store. Flight `Internal`.
+    Newer,
     /// The store's progress ended in an orderly stop: the node is stopping. Flight `Unavailable`.
     Ended,
 }
@@ -678,6 +683,19 @@ impl StoreError {
     // claim(recursion-budget): the `kind()` calls below are those of the wrapped errors, other types' methods, and the loop in `innermost` ends at a failure that wraps none.
     pub fn kind(&self) -> ErrorKind {
         match self.innermost() {
+            Self::OpenTable(source) if !layout(source) => ErrorKind::Backend,
+            Self::UnsupportedArtifactVersion { artifact: _, found, expected: newest }
+            | Self::UnsupportedVersion { found, opens: newest }
+                if *found > Some(*newest) =>
+            {
+                ErrorKind::Newer
+            }
+            Self::UnsupportedFlatLayout { found } if *found > Some(flat::LAYOUT) => {
+                ErrorKind::Newer
+            }
+            Self::UnsupportedFlatRevision { found } if *found > Some(flat::VERSION) => {
+                ErrorKind::Newer
+            }
             Self::AccessDatabase(_)
             | Self::AccessTable(_)
             | Self::BeginTransaction(_)
@@ -686,25 +704,19 @@ impl StoreError {
             | Self::Create(_)
             | Self::DatabaseEmpty
             | Self::DuplicateScratch { block: _ }
-            | Self::FileLengthMismatch { file: _ }
             | Self::Inspect(_)
             | Self::Lock(_)
-            | Self::MalformedFile { file: _ }
             | Self::MalformedRecord
             | Self::MalformedScratch
-            | Self::MissingFile { file: _ }
             | Self::MissingNode { hash: _ }
-            | Self::MissingRecord
             | Self::MissingSegment { block: _ }
             | Self::MissingVersion { block: _ }
             | Self::MissingWorker
             | Self::Open(_)
             | Self::OpenDatabase(_)
-            | Self::OpenTable(_)
             | Self::Read(_)
             | Self::ReadState
             | Self::RebuiltRootMismatch { block: _, roots: _ }
-            | Self::RecordMismatch
             | Self::Remove(_)
             | Self::Rename(_)
             | Self::Write(_) => ErrorKind::Backend,
@@ -745,31 +757,37 @@ impl StoreError {
             | Self::MissingAdmission
             | Self::MissingStore
             | Self::MissingWarpTarget
-            | Self::ObsoleteLayout
             | Self::PruningMismatch { stored: _ }
             | Self::QueryClosed
             | Self::RegisterMetrics(_)
             | Self::SchemaMismatch { block: _ }
             | Self::StoreBusy
-            | Self::StoreEmpty
             | Self::UnexpectedState
             | Self::UnknownEntry { block: _ }
             | Self::UnknownIndex { block: _ }
             | Self::UnknownMetadata
             | Self::UnsupportedEntry
             | Self::UnsupportedJustification
-            | Self::UnsupportedPruning
             | Self::UnsupportedRequest
-            | Self::UnsupportedArtifactVersion { artifact: _, found: _, expected: _ }
+            | Self::Unpreparable(_)
+            | Self::Unsupported(_) => ErrorKind::Request,
+            Self::FileLengthMismatch { file: _ }
+            | Self::MalformedFile { file: _ }
             | Self::MissingEntry { name: _ }
-            | Self::UnexpectedEntry { name: _ }
+            | Self::MissingFile { file: _ }
+            | Self::MissingRecord
             | Self::MistypedEntry { name: _ }
+            | Self::ObsoleteLayout
+            | Self::RecordMismatch
+            | Self::StoreEmpty
+            | Self::UnexpectedEntry { name: _ }
+            | Self::UnsupportedArtifactVersion { artifact: _, found: _, expected: _ }
             | Self::UnsupportedDerivedTable { name: _ }
             | Self::UnsupportedFlatLayout { found: _ }
             | Self::UnsupportedFlatRevision { found: _ }
-            | Self::Unpreparable(_)
-            | Self::Unsupported(_)
-            | Self::UnsupportedVersion { found: _, opens: _ } => ErrorKind::Request,
+            | Self::OpenTable(_)
+            | Self::UnsupportedPruning
+            | Self::UnsupportedVersion { found: _, opens: _ } => ErrorKind::Damaged,
             Self::AuthoritySetMismatch { block: _ }
             | Self::AuthoritySetOverflow
             | Self::BindingMismatch
@@ -1113,7 +1131,7 @@ impl StoreError {
 impl fmt::Display for StoreError {
     #[expect(clippy::too_many_lines, reason = "one arm per variant of StoreError")]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+        let fact = match self {
             Self::AccessDatabase(_) => f.write_str("database operation failed"),
             Self::AccessTable(_) => f.write_str("database table read or write failed"),
             Self::AncestryMismatch => {
@@ -1127,9 +1145,7 @@ impl fmt::Display for StoreError {
             }
             Self::AuthoritySetOverflow => f.write_str("authority set id overflows"),
             Self::BeginTransaction(_) => f.write_str("database transaction does not begin"),
-            Self::BindingMismatch => f.write_str(
-                "kept file declaration differs from its catalogue record; keep it and sync into a new base path",
-            ),
+            Self::BindingMismatch => f.write_str("kept file declaration differs from its catalogue record"),
             Self::BlockHashMismatch { block, found } => {
                 write!(
                     f,
@@ -1163,9 +1179,7 @@ impl fmt::Display for StoreError {
             Self::CheckpointMismatch => {
                 f.write_str("warp sync checkpoint contradicts the stored canonical chain")
             }
-            Self::ChecksumMismatch => f.write_str(
-                "kept file region does not match its checksum; keep it and sync into a new base path",
-            ),
+            Self::ChecksumMismatch => f.write_str("kept file region does not match its checksum"),
             Self::ChildRootMismatch => {
                 f.write_str("child trie rebuilds to another root than the main state names")
             }
@@ -1217,13 +1231,7 @@ impl fmt::Display for StoreError {
             Self::ExtrinsicsRootMismatch { block, found } => {
                 write!(f, "extrinsics root at block {block} is {found:#x}, another than its header's")
             }
-            Self::FileLengthMismatch { file } => {
-                write!(
-                    f,
-                    "kept file {} has another length than catalogued; keep it and sync into a new base path",
-                    file.name()
-                )
-            }
+            Self::FileLengthMismatch { file } => write!(f, "kept file {} has another length than catalogued", file.name()),
             Self::FileTooLarge => f.write_str("file exceeds 32-bit offsets"),
             Self::GenesisMismatch { found } => {
                 write!(f, "genesis {found:#x} differs from the chain's")
@@ -1280,13 +1288,7 @@ impl fmt::Display for StoreError {
             Self::KeyTooLong => f.write_str("key exceeds its encoded length"),
             Self::Lock(_) => f.write_str("file is not locked"),
             Self::MalformedBody => f.write_str("block body does not decode"),
-            Self::MalformedFile { file } => {
-                write!(
-                    f,
-                    "kept file {} holds bytes other than the store wrote; keep it and sync into a new base path",
-                    file.name()
-                )
-            }
+            Self::MalformedFile { file } => write!(f, "kept file {} holds bytes other than the store wrote", file.name()),
             Self::MalformedFrame => f.write_str("zstd frame header is refused"),
             Self::MalformedPage => f.write_str("kept page or row does not decode"),
             Self::MalformedRecord => f.write_str("database record does not decode"),
@@ -1306,11 +1308,7 @@ impl fmt::Display for StoreError {
                 write!(f, "state at block {block} has no :code value")
             }
             Self::MissingEpoch => f.write_str("genesis carries no BABE epoch"),
-            Self::MissingFile { file } => write!(
-                f,
-                "kept file {} is absent; keep it and sync into a new base path",
-                file.name()
-            ),
+            Self::MissingFile { file } => write!(f, "kept file {} is absent", file.name()),
             Self::MissingHardFork { block } => write!(
                 f,
                 "#{} forces a GRANDPA authority change, which this Shukuzo lacks; a newer Shukuzo declares it",
@@ -1329,12 +1327,8 @@ impl fmt::Display for StoreError {
             Self::MissingParentState { block } => {
                 write!(f, "no state of block {block}'s parent is kept")
             }
-            Self::MissingRecord => {
-                f.write_str("database lacks a record; keep it and sync into a new base path")
-            }
-            Self::MissingRegion => f.write_str(
-                "kept file lacks its catalogued region; keep it and sync into a new base path",
-            ),
+            Self::MissingRecord => f.write_str("database lacks a record"),
+            Self::MissingRegion => f.write_str("kept file lacks its catalogued region"),
             Self::MissingSegment { block } => {
                 write!(f, "key index names the segment at {block}, which is not held")
             }
@@ -1348,21 +1342,13 @@ impl fmt::Display for StoreError {
             Self::NonCanonicalValue => {
                 f.write_str("value is stored hashed below the SDK's threshold")
             }
-            Self::ObsoleteLayout => f.write_str(
-                "store was written by an older Shukuzo; keep it and sync into a new base path",
-            ),
-            Self::UnsupportedPruning => f.write_str(
-                "the store's pruning record is not one this binary reads; keep it and sync into a new base path",
-            ),
+            Self::ObsoleteLayout => f.write_str("store was written by an older Shukuzo"),
+            Self::UnsupportedPruning => f.write_str("the store's pruning record is not one this binary reads"),
             Self::Open(_) => f.write_str("file or directory does not open"),
             Self::OpenDatabase(_) => f.write_str("database does not open"),
             Self::OpenTable(source) => {
-                if matches!(
-                    **source,
-                    redb::TableError::TableTypeMismatch { table: _, key: _, value: _ }
-                        | redb::TableError::TypeDefinitionChanged { name: _, alignment: _, width: _ }
-                ) {
-                    f.write_str("database table has another store layout; keep it and sync into a new base path")
+                if layout(source) {
+                    f.write_str("database table has another store layout")
                 } else {
                     f.write_str("database table does not open")
                 }
@@ -1393,9 +1379,7 @@ impl fmt::Display for StoreError {
                  from a backup or sync into a new base path",
                 roots.1, roots.0
             ),
-            Self::RecordMismatch => {
-                f.write_str("database records disagree; keep it and sync into a new base path")
-            }
+            Self::RecordMismatch => f.write_str("database records disagree"),
             Self::RegisterMetrics(_) => f.write_str("metric is not registered"),
             Self::Remove(_) => f.write_str("file or directory is not removed"),
             Self::Rename(_) => f.write_str("file or directory is not renamed"),
@@ -1409,9 +1393,7 @@ impl fmt::Display for StoreError {
             }
             Self::StoreBusy => f.write_str("another Shukuzo process has this store open"),
             Self::StoreClosed { cause } => write!(f, "the node is stopping: {cause}"),
-            Self::StoreEmpty => {
-                f.write_str("store database is empty; keep it and sync into a new base path")
-            }
+            Self::StoreEmpty => f.write_str("store database is empty"),
             Self::TooManyBlocks => f.write_str("too many finalized blocks"),
             Self::TooManyExtrinsics => f.write_str("too many extrinsics"),
             Self::TooManyRows => f.write_str("row limit exhausted"),
@@ -1430,16 +1412,13 @@ impl fmt::Display for StoreError {
             Self::UnexpectedBytes => f.write_str("bytes follow the value"),
             Self::UnexpectedEnd => f.write_str("record ends inside a value"),
             Self::MissingEntry { name } => {
-                write!(
-                f,
-                "the store lacks {name}, which its format names; keep it and sync into a new base path"
-            )
+                write!(f, "the store lacks {name}, which its format names")
             }
             Self::MistypedEntry { name } => {
-                write!(f, "the store holds {name} with another type than its format declares; keep it and sync into a new base path")
+                write!(f, "the store holds {name} with another type than its format declares")
             }
             Self::UnexpectedEntry { name } => {
-                write!(f, "the store holds {name}, which its format does not declare; keep it and sync into a new base path")
+                write!(f, "the store holds {name}, which its format does not declare")
             }
             Self::UnexpectedKey => f.write_str("key lies outside its entry"),
             Self::UnexpectedState => f.write_str("state is unexpected"),
@@ -1466,31 +1445,22 @@ impl fmt::Display for StoreError {
                 f.write_str("runtime supplies no supported metadata version")
             }
             Self::UnsupportedArtifactVersion { artifact, found, expected } => match found {
-                None => write!(f, "{artifact} records no readable version, expected {expected}; keep it and sync into a new base path"),
-                Some(version) if version < expected => write!(
-                    f,
-                    "{artifact} version {version} is older than version {expected}, the oldest this binary opens; keep it and sync into a new base path"
-                ),
-                Some(version) => write!(
-                    f,
-                    "{artifact} version {version} is newer than version {expected}, the newest this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
-                ),
+                None => write!(f, "{artifact} records no readable version, expected {expected}"),
+                Some(version) => {
+                    write!(f, "{artifact} version {version} is not version {expected}, the one this binary opens")
+                }
             },
             Self::UnsupportedDerivedTable { name } => write!(
                 f,
-                "derived table {name} is another version than the one this binary keeps; keep it and sync into a new base path"
+                "derived table {name} is another version than the one this binary keeps"
             ),
-            Self::UnsupportedFlatLayout { found: None } => f.write_str(
-                "the state database records no flat row format version; keep it and sync into a new base path",
-            ),
+            Self::UnsupportedFlatLayout { found: None } => f.write_str("the state database records no flat row format version"),
             Self::UnsupportedFlatLayout { found: Some(version) } => {
-                write!(f, "flat row format version {version} is unsupported; keep it and sync into a new base path")
+                write!(f, "flat row format version {version} is unsupported")
             }
-            Self::UnsupportedFlatRevision { found: None } => f.write_str(
-                "the chain database records no flat row derivation version; keep it and sync into a new base path",
-            ),
+            Self::UnsupportedFlatRevision { found: None } => f.write_str("the chain database records no flat row derivation version"),
             Self::UnsupportedFlatRevision { found: Some(version) } => {
-                write!(f, "flat row derivation version {version} is unsupported; keep it and sync into a new base path")
+                write!(f, "flat row derivation version {version} is unsupported")
             }
             Self::UnsupportedProofVersion { version } => {
                 write!(f, "proof version {version} is unsupported, expected {}", crate::proof::VERSION)
@@ -1498,18 +1468,30 @@ impl fmt::Display for StoreError {
             Self::UnsupportedEventShape => f.write_str("the outer variant does not wrap one pallet event"),
             Self::UnsupportedRequest => f.write_str("the store serves no such request"),
             Self::UnsupportedVersion { found: None, opens: _ } => {
-                f.write_str("the database records no store version; keep it and sync into a new base path")
+                f.write_str("the database records no store version")
             }
-            Self::UnsupportedVersion { found: Some(version), opens } if version < opens => write!(
-                f,
-                "store version {version} is older than any this binary opens; keep it and sync into a new base path"
-            ),
-            Self::UnsupportedVersion { found: Some(version), opens } => write!(
-                f,
-                "store version {version} is newer than version {opens}, the newest this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
-            ),
+            Self::UnsupportedVersion { found: Some(version), opens } => {
+                write!(f, "store version {version} is not one this binary opens, up to version {opens}")
+            }
             Self::Write(_) => f.write_str("file write failed"),
+        };
+        fact?;
+        // reason: a wrapper's text comes before its cause's, which names the action.
+        if !core::ptr::eq(self.innermost(), self) {
+            return Ok(());
         }
+        f.write_str(match self.kind() {
+            ErrorKind::Damaged => "; keep it and sync into a new base path",
+            ErrorKind::Newer => {
+                "; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
+            }
+            ErrorKind::Unavailable
+            | ErrorKind::Request
+            | ErrorKind::Source
+            | ErrorKind::Exhausted
+            | ErrorKind::Backend
+            | ErrorKind::Ended => "",
+        })
     }
 }
 
@@ -1882,6 +1864,15 @@ impl From<StoreError> for sp_blockchain::Error {
             Self::Backend(shukuzo_core::error::report(&error))
         }
     }
+}
+
+/// Whether a table refused to open because it has another layout than this binary declares.
+const fn layout(source: &redb::TableError) -> bool {
+    matches!(
+        source,
+        redb::TableError::TableTypeMismatch { table: _, key: _, value: _ }
+            | redb::TableError::TypeDefinitionChanged { name: _, alignment: _, width: _ }
+    )
 }
 
 /// The store's class of a core failure.

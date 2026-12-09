@@ -496,7 +496,7 @@ fn changes_refuse_an_incompatible_table() {
     let _ = write.open_table(TableDefinition::<u32, u32>::new("live_counts")).unwrap();
     write.commit().unwrap();
     assert!(
-        matches!(store.close(), Err(ref error) if error.kind() == crate::ErrorKind::Backend && (caused_by::<redb::Error>(error) || caused_by::<redb::StorageError>(error) || caused_by::<redb::TableError>(error) || caused_by::<redb::TransactionError>(error) || caused_by::<redb::CommitError>(error) || caused_by::<redb::DatabaseError>(error)))
+        matches!(store.close(), Err(ref error) if error.kind() == crate::ErrorKind::Damaged && (caused_by::<redb::Error>(error) || caused_by::<redb::StorageError>(error) || caused_by::<redb::TableError>(error) || caused_by::<redb::TransactionError>(error) || caused_by::<redb::CommitError>(error) || caused_by::<redb::DatabaseError>(error)))
     );
     assert!(records(&store).is_empty());
 }
@@ -1245,7 +1245,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
             drop(store);
         } else {
             let Err(error) = reopened else { panic!("an inconsistent frontier reopened") };
-            assert_eq!(error.kind(), crate::ErrorKind::Backend);
+            assert_eq!(error.kind(), crate::ErrorKind::Damaged);
             assert!(matches!(error, StoreError::RecordMismatch), "{error:?}");
         }
         let database = redb::Database::open(directory.path().join("store.redb")).unwrap();

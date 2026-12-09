@@ -8,7 +8,7 @@ use sc_service::TaskManager;
 use shukuzo_store::{Cause, End};
 use tokio::runtime::Handle;
 
-use crate::cli::logging::tests::{collecting, filtered, terminal};
+use crate::cli::logging::tests::{collecting, filtered};
 use crate::cli::stop::{Ended, Signals, Wait, status, until, wait};
 
 /// A stop's deadline starting now, on Tokio's clock, for tests of the waits.
@@ -218,7 +218,7 @@ async fn waiting_names_running_tasks() {
     });
     shukuzo_test_utils::wait::completed("the shutdown task starts", started).await.unwrap();
     let tasks = manager.into_task_registry();
-    let (_guard, written) = collecting(terminal());
+    let (_guard, written) = collecting();
     let mut registry = None;
     let waiting =
         wait(async { Ok(tasks.clone()) }, Some(9_280_800..=9_287_999), deadline(), &mut registry);
@@ -237,7 +237,9 @@ async fn waiting_names_running_tasks() {
     .await;
     let written = written();
     assert!(
-        written.ends_with("     Waiting  closing range #9,280,800 to #9,287,999  59 s left\n"),
+        written.ends_with(
+            "INFO shukuzo::node: Waiting tasks=\"closing\" from=9280800 to=9287999 seconds=59\n"
+        ),
         "{written:?}"
     );
     // reason: task completion runs on a real blocking thread, so its wait uses the real clock.
@@ -252,12 +254,16 @@ async fn waiting_names_running_tasks() {
 #[tokio::test(start_paused = true)]
 async fn waiting_for_the_voter_ends_at_the_stop_deadline() {
     const SPENT: Duration = Duration::from_secs(30);
-    let (_guard, written) = collecting(terminal());
+    let (_guard, written) = collecting();
     let deadline = deadline() - SPENT;
     let running = wait(core::future::pending(), None, deadline, &mut None).await.unwrap();
     assert_eq!(running, ["grandpa-voter"]);
     assert_eq!(self::deadline() - crate::cli::stop::SHUTDOWN, deadline);
-    assert!(written().ends_with("     Waiting  grandpa-voter  29 s left\n"), "{:?}", written());
+    assert!(
+        written().ends_with("INFO shukuzo::node: Waiting tasks=\"grandpa-voter\" seconds=29\n"),
+        "{:?}",
+        written()
+    );
 }
 
 /// The node's own clock for the stop's deadline.
@@ -342,7 +348,7 @@ fn teardown_waits_for_the_database_close_of_a_surviving_capture() {
         });
         let closed = store.closed();
         drop(store);
-        let (_guard, written) = collecting(terminal());
+        let (_guard, written) = collecting();
         let deadline = now() + Duration::from_millis(200);
         #[expect(
             clippy::disallowed_methods,
@@ -371,8 +377,7 @@ fn teardown_waits_for_the_database_close_of_a_surviving_capture() {
             "a signal delivered during teardown went unread"
         );
         assert!(
-            written()
-                .contains("     Waiting  store close, may be held by closing or a store capture\n"),
+            written().contains("INFO shukuzo::node: Waiting held=\"closing\"\n"),
             "{:?}",
             written()
         );
@@ -420,7 +425,7 @@ fn second_signal_names_a_stalled_voter_and_waits_for_the_close() {
         let signals = runtime.block_on(async { Signals::capture() }).unwrap();
         raise(Signal::SIGINT).unwrap();
         let closed = store.closed();
-        let (_guard, written) = collecting(terminal());
+        let (_guard, written) = collecting();
         #[expect(
             clippy::disallowed_methods,
             reason = "the test ends the stalled poll from its own thread while the stop waits"
@@ -443,9 +448,7 @@ fn second_signal_names_a_stalled_voter_and_waits_for_the_close() {
         assert_eq!(stopped.running, ["grandpa-voter"]);
         assert_eq!(stopped.head, Some(1));
         assert!(
-            written().contains(
-                "     Waiting  store close, may be held by grandpa-voter or a store capture\n"
-            ),
+            written().contains("INFO shukuzo::node: Waiting held=\"grandpa-voter\"\n"),
             "{:?}",
             written()
         );
@@ -570,7 +573,7 @@ fn stalled_database_close_is_named_at_the_deadline() {
     });
     let closed = store.closed();
     let registry = ended(&runtime);
-    let (_guard, written) = collecting(terminal());
+    let (_guard, written) = collecting();
     #[expect(
         clippy::disallowed_methods,
         reason = "the test resumes the close from its own thread while the stop waits"
@@ -591,11 +594,7 @@ fn stalled_database_close_is_named_at_the_deadline() {
     shukuzo_test_utils::wait::joined("the shutdown releaser returns", releaser).unwrap();
     assert_eq!(stopped.unwrap().head, Some(1));
     assert!(closed.wait(Duration::ZERO), "the stop returned before redb closed");
-    assert!(
-        written().contains("     Waiting  store close, may be held by a store capture\n"),
-        "{:?}",
-        written()
-    );
+    assert!(written().contains("INFO shukuzo::node: Waiting held=\"\"\n"), "{:?}", written());
 }
 
 /// A shutdown that fails still takes the bounded teardown: past the deadline it names what may
@@ -624,7 +623,7 @@ fn failed_shutdown_waits_for_the_database_close() {
             .unwrap_or_default();
     });
     let closed = store.closed();
-    let (_guard, written) = collecting(terminal());
+    let (_guard, written) = collecting();
     #[expect(
         clippy::disallowed_methods,
         reason = "the test releases the capture from its own thread while the stop waits"
@@ -645,9 +644,7 @@ fn failed_shutdown_waits_for_the_database_close() {
     assert!(closed.wait(Duration::ZERO), "the stop returned before redb closed");
     // reason: the voter that failed to acknowledge kept the registry, so it may hold the store.
     assert!(
-        written().contains(
-            "     Waiting  store close, may be held by grandpa-voter or a store capture\n"
-        ),
+        written().contains("INFO shukuzo::node: Waiting held=\"grandpa-voter\"\n"),
         "{:?}",
         written()
     );
@@ -663,7 +660,7 @@ const STEP: Duration = Duration::from_secs(10);
 #[test]
 fn essential_failure_reports_its_cause_before_the_teardown() {
     const CAUSE: &str = "close the file range 0 to 3599: disk full";
-    const WAITING: &str = "     Waiting  store close, may be held by closing or a store capture\n";
+    const WAITING: &str = "INFO shukuzo::node: Waiting held=\"closing\"\n";
     let (_directory, store, finalized) = crate::tests::closing_store();
     crate::tests::closing_commit(&store, &finalized).unwrap();
     let capture = store
@@ -673,8 +670,8 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
             None,
         )
         .unwrap();
-    let (dispatch, filter, written, [reported, wrapped]) =
-        filtered(terminal(), "sc_service::task_manager", "closing-task");
+    let (dispatch, written, [reported, wrapped]) =
+        filtered("sc_service::task_manager", "closing-task");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .on_thread_start({
@@ -741,7 +738,6 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
     let status = crate::cli::stop::failed(
         runtime,
         Arc::from(error),
-        &filter,
         Some(tasks),
         crate::cli::stop::Held { closed: Some(store.closed()), store: Some(store) },
         &signals,
@@ -758,12 +754,20 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
     assert!(closed.wait(Duration::ZERO), "the failure returned before redb closed");
     assert_eq!(written.matches(CAUSE).count(), 1, "{written:?}");
     assert!(
-        precedes(&written, &format!("       Error  {CAUSE}\n"), WAITING),
+        precedes(
+            &written,
+            &format!("ERROR shukuzo::node: Failed error=\"{CAUSE}\" status=1\n"),
+            WAITING
+        ),
         "the failure is reported before its teardown: {written:?}"
     );
     assert!(
-        !written.contains("Essential task"),
-        "no SDK essential-task report follows the cause: {written:?}"
+        precedes(
+            &written,
+            &format!("ERROR shukuzo::node: Failed error=\"{CAUSE}\" status=1\n"),
+            "Essential task"
+        ),
+        "the SDK's essential-task report follows the cause: {written:?}"
     );
 }
 
@@ -773,7 +777,7 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
 #[test]
 fn failed_start_reports_its_cause_before_the_teardown() {
     const CAUSE: &str = "the client did not build";
-    const WAITING: &str = "     Waiting  store close, may be held by a store capture\n";
+    const WAITING: &str = "INFO shukuzo::node: Waiting held=\"\"\n";
     let (_directory, store, finalized) = crate::tests::closing_store();
     crate::tests::closing_commit(&store, &finalized).unwrap();
     let runtime = runtime();
@@ -800,8 +804,7 @@ fn failed_start_reports_its_cause_before_the_teardown() {
     };
     let closed = store.closed();
     let error = prepared.err().unwrap();
-    let (dispatch, filter, written, _signals) =
-        filtered(terminal(), "sc_service::task_manager", "closing-task");
+    let (dispatch, written, _signals) = filtered("sc_service::task_manager", "closing-task");
     let _guard = shukuzo_test_support::capture::register(&dispatch);
     #[expect(
         clippy::disallowed_methods,
@@ -818,7 +821,6 @@ fn failed_start_reports_its_cause_before_the_teardown() {
     let status = crate::cli::stop::failed(
         runtime,
         Arc::new(error),
-        &filter,
         None,
         crate::cli::stop::Held { closed: Some(closed.clone()), store: Some(store) },
         &signals,
@@ -833,7 +835,11 @@ fn failed_start_reports_its_cause_before_the_teardown() {
     assert!(closed.wait(Duration::ZERO), "the failure returned before redb closed");
     assert_eq!(written.matches(CAUSE).count(), 1, "{written:?}");
     assert!(
-        precedes(&written, &format!("       Error  {CAUSE}\n"), WAITING),
+        precedes(
+            &written,
+            &format!("ERROR shukuzo::node: Failed error=\"{CAUSE}\" status=1\n"),
+            WAITING
+        ),
         "the failure is reported before its teardown: {written:?}"
     );
 }
@@ -876,7 +882,7 @@ fn failed_start_after_the_open_waits_for_a_surviving_capture() {
     };
     let closed = store.closed();
     assert_eq!(prepared.err().unwrap().to_string(), "the client did not build");
-    let (_guard, written) = collecting(terminal());
+    let (_guard, written) = collecting();
     #[expect(
         clippy::disallowed_methods,
         reason = "the test releases the capture from its own thread while teardown waits"
@@ -896,11 +902,7 @@ fn failed_start_after_the_open_waits_for_a_surviving_capture() {
     .unwrap();
     shukuzo_test_utils::wait::joined("the shutdown releaser returns", releaser).unwrap();
     assert!(closed.wait(Duration::ZERO), "teardown returned before redb closed");
-    assert!(
-        written().contains("     Waiting  store close, may be held by a store capture\n"),
-        "{:?}",
-        written()
-    );
+    assert!(written().contains("INFO shukuzo::node: Waiting held=\"\"\n"), "{:?}", written());
     assert_eq!(reopened(directory.path()).head().map(|(number, _)| number), Some(1));
 }
 
@@ -979,7 +981,7 @@ fn a_close_failing_during_the_stop_is_its_end() {
         let _resumed = resumed.recv();
     });
     let closing = Arc::clone(&store);
-    let _closing = runtime.spawn_blocking(move || crate::closing::close_all(&closing));
+    let _closing = runtime.spawn_blocking(move || closing.close_all());
     pause.recv_timeout(STEP).unwrap();
     assert!(matches!(store.end(End::Stopping(Cause::Interrupt)), End::Stopping(Cause::Interrupt)));
     // reason: closing writes its files into the store's directory, which refuses them now.

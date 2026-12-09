@@ -9439,7 +9439,6 @@ dependencies = [
  "blake2b_simd",
  "bytes",
  "chrono",
- "console",
  "either",
  "ethereum",
  "evm-core",

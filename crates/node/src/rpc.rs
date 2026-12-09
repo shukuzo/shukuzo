@@ -294,7 +294,7 @@ fn p2p(addresses: &[Multiaddr]) -> std::io::Result<Vec<tokio::net::TcpListener>>
         } else {
             crate::listener::Presence::Optional
         };
-        bound.extend(crate::listener::listen("P2P", &address, presence)?);
+        bound.extend(crate::listener::listen("P2P", "--port", &address, presence)?);
     }
     Ok(bound)
 }

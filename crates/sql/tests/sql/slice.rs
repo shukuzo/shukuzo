@@ -65,7 +65,7 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>, randomness: &Ran
         .expect("the first justification verifies")
         .expect("the first justification finalizes the first block");
     bootstrap(&store, slice, threshold, &genesis);
-    store.close_each(|| (), |(), _| {}).expect("the bootstrapped range closes");
+    store.close_all().expect("the bootstrapped range closes");
     let (mut unjustified, mut pending) = (Vec::new(), Vec::new());
     for (block, changes) in slice.blocks.iter().zip(&slice.changes) {
         unjustified.push(block.header.clone());
@@ -82,7 +82,7 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>, randomness: &Ran
             // A commit refuses a file range's end while the range before it awaits closing, so
             // closing runs before each commit, as the node's closing task, woken by each commit,
             // does.
-            store.close_each(|| (), |(), _| {}).expect("the earlier range closes");
+            store.close_all().expect("the earlier range closes");
             commit(&store, &finalized, body, recorded);
             if stop == Some(finalized.header().number) {
                 return Built { store, _directory: directory };
@@ -90,7 +90,7 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>, randomness: &Ran
         }
     }
     assert!(stop.is_none(), "the requested block was committed");
-    store.close_each(|| (), |(), _| {}).expect("the final range closes");
+    store.close_all().expect("the final range closes");
     Built { store, _directory: directory }
 }
 

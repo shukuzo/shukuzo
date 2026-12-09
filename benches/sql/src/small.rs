@@ -106,7 +106,7 @@ pub(crate) fn places(store: &Arc<Store>, range: RangeInclusive<u32>, run: impl F
     assert!(files > 0);
     run("open");
     assert_eq!(store.close().unwrap(), Some(range));
-    store.close_each(|| (), |(), _| {}).unwrap();
+    store.close_all().unwrap();
     assert_eq!(store.unclosed().unwrap(), None);
     assert!(sources() > files);
     run("closed");

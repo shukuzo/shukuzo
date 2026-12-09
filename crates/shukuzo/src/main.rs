@@ -317,20 +317,12 @@ fn main() -> ExitCode {
         clippy::disallowed_methods,
         reason = "main reads the logging environment once and passes it down"
     )]
-    let (rust_log, no_color, journal_stream) = (
-        std::env::var_os("RUST_LOG"),
-        std::env::var_os("NO_COLOR"),
-        std::env::var_os("JOURNAL_STREAM"),
-    );
+    let (rust_log, no_color) = (std::env::var_os("RUST_LOG"), std::env::var_os("NO_COLOR"));
     let report = match run(
         started,
         clock,
         &arguments,
-        &Environment {
-            rust_log: rust_log.as_deref(),
-            no_color: no_color.as_deref(),
-            journal_stream: journal_stream.as_deref(),
-        },
+        &Environment { rust_log: rust_log.as_deref(), no_color: no_color.as_deref() },
         &mut stdout,
         &mut stderr,
         || sc_network::config::ed25519::SecretKey::generate().to_bytes(),
@@ -391,8 +383,6 @@ struct Environment<'value> {
     rust_log: Option<&'value OsStr>,
     /// `NO_COLOR`, which turns colour off on a terminal when set and not empty.
     no_color: Option<&'value OsStr>,
-    /// `JOURNAL_STREAM`, which systemd sets when the output goes to the journal.
-    journal_stream: Option<&'value OsStr>,
 }
 
 /// Runs the command line: the service command on the process's runtime, which stops it at SIGINT
@@ -409,18 +399,12 @@ fn run(
     stderr: &mut Stderr,
     draw_entropy: impl FnOnce() -> [u8; ENTROPY_BYTES],
 ) -> Result<ExitCode, CommandError> {
-    let Environment { rust_log, no_color, journal_stream } = *environment;
+    let Environment { rust_log, no_color } = *environment;
     let cli = match command_line(arguments, stdout, stderr)? {
         Ok(cli) => cli,
         Err(status) => return Ok(status),
     };
-    let filter = cli::logging::init(
-        &cli.log.directives,
-        cli.log.format,
-        rust_log,
-        no_color,
-        journal_stream,
-    )?;
+    cli::logging::init(&cli.log.directives, rust_log, no_color)?;
     if !cli.decided.is_empty() {
         let named: Vec<String> = cli.decided.iter().map(|name| format!("--{name}")).collect();
         event::Opening::Decided { options: &named.join(", ") }.emit();
@@ -436,7 +420,7 @@ fn run(
             if run.pruning.archive() {
                 event::Opening::Archive.emit();
             }
-            service(run, started, &filter, &Startup::new(rpc_clock, &draw_entropy()), parallelism)?
+            service(run, started, &Startup::new(rpc_clock, &draw_entropy()), parallelism)?
         }
         Command::Query(query) => output(async |handle| {
             let mut connection = connect(&query.source, parallelism, handle, draw_entropy).await?;
@@ -536,7 +520,6 @@ fn located(
 fn service(
     run: &cli::Run,
     started: Instant,
-    filter: &cli::logging::Filter,
     startup: &Startup,
     parallelism: NonZeroUsize,
 ) -> Result<ExitCode, CommandError> {
@@ -565,7 +548,6 @@ fn service(
             return Ok(stop::failed(
                 runtime,
                 Arc::from(Box::<dyn error::Error + Send + Sync>::from(error)),
-                filter,
                 tasks,
                 stop::Held { closed, store: opened },
                 &signals,
@@ -574,7 +556,7 @@ fn service(
         }
         Err(signal) => {
             let cause = signal?;
-            stopping(cause, filter)?;
+            event::Ending::Stopping { signal: cause.name() }.emit();
             drop(start);
             // reason: the started tasks are in `tasks`, so the stop precedes their cancellation.
             if let Some(store) = &opened {
@@ -589,17 +571,13 @@ fn service(
     };
     drop(start);
     match runtime.block_on(stop::until(&mut task_manager, &store, &signals)) {
-        stop::Ended::Signal(signal) => stopping(signal, filter)?,
-        stop::Ended::Crossed { set, block } => {
-            event::Ending::Crossed { set, block }.emit();
-            cli::logging::stopping(filter)?;
-        }
+        stop::Ended::Signal(signal) => event::Ending::Stopping { signal: signal.name() }.emit(),
+        stop::Ended::Crossed { set, block } => event::Ending::Crossed { set, block }.emit(),
         stop::Ended::Failed(error) => {
             drop(shutdown);
             return Ok(stop::failed(
                 runtime,
                 error,
-                filter,
                 Some(task_manager),
                 stop::Held { closed: Some(store.closed()), store: Some(store) },
                 &signals,
@@ -620,15 +598,6 @@ fn deadline() -> Instant {
     )]
     let now = Instant::now();
     now + stop::SHUTDOWN
-}
-
-/// The first stop signal's line, then the filter of a stop.
-fn stopping(
-    cause: shukuzo_store::Cause,
-    filter: &cli::logging::Filter,
-) -> Result<(), CommandError> {
-    event::Ending::Stopping { signal: cause.name() }.emit();
-    Ok(cli::logging::stopping(filter)?)
 }
 
 /// The last line of a stop: the store's consistent head, the process's uptime and the tasks still
@@ -717,12 +686,12 @@ async fn serve(
     event::Opening::Shukuzo { version: cli::version(), chain: config.chain_spec.name() }.emit();
     // reason: an address in use fails before the long open; peers connecting during it wait in
     // the backlog.
-    let flight = listen("Flight SQL", run.rpc, run.ports.flight)?;
+    let flight = listen("Flight SQL", "--flight-port", run.rpc, run.ports.flight)?;
     let listeners = service::listen(&config, startup.rpc_clock, startup.filter_seed)
         .map_err(CommandError::Listen)?;
     let retention = run.pruning;
     let document = Vec::from(document);
-    let show_data = tracing::event_enabled!(target: "shukuzo::store", tracing::Level::INFO, message, path, bytes, best, finalized, __operator);
+    let show_data = tracing::enabled!(target: "shukuzo::store", tracing::Level::INFO);
     let store_randomness = startup.randomness;
     let hasher = startup.hasher;
     let (store, prepared) = blocking::run(move || -> Result<_, CommandError> {
@@ -851,7 +820,7 @@ fn announce_open(store: &Store, opened: &Opened) -> Result<(), CommandError> {
 
 /// The start's lines for the addresses the node serves: its peer-to-peer ones, JSON-RPC's and
 /// Flight SQL's, then, where any listens on every interface, one line naming each such listener
-/// with its addresses.
+/// with its addresses. The Prometheus server announces its own address as it starts.
 fn announce_serving(
     run: &cli::Run,
     listen_addresses: &[sc_network::Multiaddr],
@@ -873,10 +842,7 @@ fn announce_serving(
     if !rpc_addresses.is_empty() {
         event::Serving::Rpc { addresses: &rpc_addresses }.emit();
     }
-    if tracing::event_enabled!(target: "shukuzo::serve", tracing::Level::INFO, message, addresses, __operator)
-    {
-        event::Serving::FlightSql { addresses: listening }.emit();
-    }
+    event::Serving::FlightSql { addresses: listening }.emit();
     let mut public = Vec::new();
     if run.rpc == Interfaces::All {
         public.push(format!("JSON-RPC {rpc_addresses}"));
@@ -908,11 +874,16 @@ fn socket(address: &sc_network::Multiaddr) -> String {
 /// The `name` listeners at `port` on `interfaces`, as sc-cli's `--rpc-external` binds JSON-RPC
 /// (`rpc_params.rs:240-285,315-326`): IPv4, and IPv6 unless the host has no IPv6 interface, as
 /// sc-cli's IPv6 endpoint is optional. Either address in use refuses the start, naming it.
-fn listen(name: &str, interfaces: Interfaces, port: u16) -> Result<Vec<TcpListener>, CommandError> {
+fn listen(
+    name: &str,
+    flag: &str,
+    interfaces: Interfaces,
+    port: u16,
+) -> Result<Vec<TcpListener>, CommandError> {
     let (ipv4, ipv6) = cli::address(interfaces);
     Ok([
-        listener::listen(name, &SocketAddr::from((ipv4, port)), Presence::Required)?,
-        listener::listen(name, &SocketAddr::from((ipv6, port)), Presence::Optional)?,
+        listener::listen(name, flag, &SocketAddr::from((ipv4, port)), Presence::Required)?,
+        listener::listen(name, flag, &SocketAddr::from((ipv6, port)), Presence::Optional)?,
     ]
     .into_iter()
     .flatten()
@@ -1395,7 +1366,8 @@ mod tests {
             .expect("the service must refuse the newer store");
             let diagnostic = shukuzo_core::error::report(&error);
             assert!(
-                diagnostic.contains("store version 255 is newer than version "),
+                diagnostic
+                    .contains("store version 255 is not one this binary opens, up to version "),
                 "{diagnostic}"
             );
             assert!(opened.is_none() && tasks.is_none());
@@ -1529,10 +1501,10 @@ mod tests {
                         "{artifact} records no readable version, expected 3; keep it and sync into a new base path"
                     ),
                     Some([found @ 0..=2, 0, 0, 0]) => format!(
-                        "{artifact} version {found} is older than version 3, the oldest this binary opens; keep it and sync into a new base path"
+                        "{artifact} version {found} is not version 3, the one this binary opens; keep it and sync into a new base path"
                     ),
                     Some([4, 0, 0, 0]) => format!(
-                        "{artifact} version 4 is newer than version 3, the newest this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
+                        "{artifact} version 4 is not version 3, the one this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
                     ),
                     Some(other) => panic!("unexpected fixture {other:?}"),
                 };

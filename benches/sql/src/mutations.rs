@@ -167,7 +167,7 @@ pub(crate) fn build(count: u32, child: bool) -> Built {
         let _ = store.bootstrap(rows.into_iter(), &finalized.next().unwrap(), Some(&body)).unwrap();
     }
     for ((header, writes), finalized) in headers[1..].iter().zip(changes).zip(finalized) {
-        store.close_each(|| (), |(), _| {}).unwrap();
+        store.close_all().unwrap();
         let (main, children) =
             if child { (Vec::new(), vec![(CHILD.to_vec(), writes)]) } else { (writes, Vec::new()) };
         let _import = store.import_lock().write();

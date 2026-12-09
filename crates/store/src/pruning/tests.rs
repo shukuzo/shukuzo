@@ -57,7 +57,7 @@ fn pruning_record_holds_two_counts_and_refuses_the_one_window_record() {
     ] {
         let refused = Pruning::decode(&earlier).unwrap_err();
         assert!(matches!(refused, StoreError::UnsupportedPruning), "{earlier:?}: {refused:?}");
-        assert_eq!(refused.kind(), ErrorKind::Request);
+        assert_eq!(refused.kind(), ErrorKind::Damaged);
     }
 }
 

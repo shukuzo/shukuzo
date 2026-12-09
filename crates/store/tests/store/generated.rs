@@ -123,7 +123,7 @@ pub(crate) fn store(last: u32) -> (Scratch, Arc<Store>, Vec<Header>) {
         let _ = store.bootstrap(rows, &first, None).expect("the bootstrap commits");
     }
     for ((header, writes), finalized) in headers.iter().skip(1).zip(changes).zip(finalizations) {
-        store.close_each(|| (), |(), _| {}).expect("a complete range closes");
+        store.close_all().expect("a complete range closes");
         let writes = writes.into_iter().map(|(key, value)| (key, Some(value)));
         let _import = store.import_lock().write();
         let unfinalized = Unfinalized::new(

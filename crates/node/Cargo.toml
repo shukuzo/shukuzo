@@ -25,10 +25,9 @@ parking_lot.workspace = true
 log = { workspace = true, features = ["release_max_level_debug"] }
 tracing = { workspace = true, features = ["std", "release_max_level_debug"] }
 tracing-log = { workspace = true, features = ["log-tracer", "std"] }
-tracing-subscriber = { workspace = true, features = ["registry", "env-filter", "std"] }
+tracing-subscriber = { workspace = true, features = ["registry", "env-filter", "std", "fmt", "ansi"] }
 chrono = { workspace = true, features = ["clock", "std"] }
 fdlimit.workspace = true
-console.workspace = true
 sp-panic-handler.workspace = true
 shukuzo-store = { path = "../store" }
 shukuzo-executor.workspace = true

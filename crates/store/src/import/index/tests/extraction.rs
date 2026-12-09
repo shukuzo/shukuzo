@@ -225,7 +225,11 @@ impl Events {
 
 pub(crate) fn at_input(block: u32, input: IndexInput, error: StoreError) -> StoreError {
     match error.kind() {
-        ErrorKind::Ended | ErrorKind::Exhausted | ErrorKind::Backend => error,
+        ErrorKind::Ended
+        | ErrorKind::Exhausted
+        | ErrorKind::Backend
+        | ErrorKind::Damaged
+        | ErrorKind::Newer => error,
         ErrorKind::Source | ErrorKind::Request | ErrorKind::Unavailable => {
             StoreError::InvalidIndexInput { block, input, cause: Arc::new(error) }
         }

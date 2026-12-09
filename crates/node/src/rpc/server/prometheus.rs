@@ -81,9 +81,13 @@ impl Scrape {
 
 pub(crate) fn bind(address: &SocketAddr, registry: Registry) -> io::Result<Bound> {
     // reason: a non-optional listener either binds or returns its error.
-    let listener =
-        crate::listener::listen("Prometheus", address, crate::listener::Presence::Required)?
-            .expect("a non-optional listener yields a socket");
+    let listener = crate::listener::listen(
+        "Prometheus",
+        "--prometheus-port",
+        address,
+        crate::listener::Presence::Required,
+    )?
+    .expect("a non-optional listener yields a socket");
     Ok(Bound { listener, registry })
 }
 
@@ -161,7 +165,7 @@ impl Bound {
             .keep_alive_interval(crate::sockets::KEEPALIVE)
             .keep_alive_timeout(crate::sockets::KEEPALIVE_TIMEOUT);
         let mut tasks = FuturesUnordered::new();
-        tracing::info!(target: "prometheus", "Prometheus exporter started at {} with at most {MAX_CONNECTIONS} open sockets and one scrape at a time; incomplete HTTP input closes after {first_request:?}", bound);
+        crate::cli::logging::event::Serving::Prometheus { addresses: &format!("{bound}") }.emit();
         // reason: keep the accept retry delay while the listener services other connections.
         let mut accepted = core::pin::pin!(crate::listener::accept(&self.listener));
         loop {

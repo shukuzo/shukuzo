@@ -383,7 +383,7 @@ macro_rules! commit_history {
             .unwrap()
             .unwrap();
         $store.bootstrap($rows.into_iter(), &finalized, None).unwrap();
-        $store.close_each(|| (), |(), _| {}).unwrap();
+        $store.close_all().unwrap();
         for ((header, justification), (changes, version)) in
             headers[1..].iter().zip(&justifications[1..]).zip($transitions)
         {

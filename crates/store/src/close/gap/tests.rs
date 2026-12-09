@@ -1009,7 +1009,10 @@ fn index_closes_after_backfill_without_pre_warp_metadata() {
     drop((metadata, read));
 
     let mut closed = Vec::new();
-    store.close_each(|| (), |(), blocks| closed.push(blocks)).unwrap();
+    while let Some(blocks) = store.close().unwrap() {
+        closed.push(blocks);
+        let _ = store.prune().unwrap();
+    }
     assert!(closed.iter().any(|range| range.contains(&last.number)));
     let logical = crate::close::tests::kept_account_index();
     let kind = |occurrence| {

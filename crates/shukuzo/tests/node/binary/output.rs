@@ -94,21 +94,16 @@ fn node_starts_and_stops() {
         )]
         let started = std::time::Instant::now();
         let (running, lines) = match start {
-            "first" => node_with(
-                &chain,
-                Some(&base),
-                &["--prometheus-port", "0", "--log", "prometheus=info"],
-                32,
-            ),
+            "first" => node_with(&chain, Some(&base), &["--prometheus-port", "0"], 32),
             _ => node(&chain, &base),
         };
         let (addresses, prometheus) = if start == "first" {
             let [rpc, flight, prometheus] = every_address(
                 &lines,
                 [
-                    " INFO  RPC addresses=",
-                    " INFO  Flight SQL addresses=",
-                    "Prometheus exporter started at ",
+                    " INFO shukuzo::serve: RPC addresses=\"",
+                    " INFO shukuzo::serve: Flight SQL addresses=\"",
+                    " INFO shukuzo::serve: Prometheus addresses=\"",
                 ],
             );
             #[cfg(target_os = "linux")]
@@ -216,13 +211,16 @@ fn node_starts_and_stops() {
             assert!(!last.iter().any(|line| line.contains("the node is stopping")), "{last:#?}");
             let stopping: Vec<_> = last
                 .iter()
-                .filter_map(|line| line.split_once(" INFO  Stopping signal="))
+                .filter_map(|line| line.split_once(" INFO shukuzo::node: Stopping signal="))
                 .map(|(_, signal)| signal)
                 .collect();
-            assert!(matches!(stopping.as_slice(), ["interrupt" | "terminate"]), "{last:#?}");
+            assert!(
+                matches!(stopping.as_slice(), ["\"interrupt\"" | "\"terminate\""]),
+                "{last:#?}"
+            );
             let stopped = last
                 .iter()
-                .find_map(|line| line.split_once(" INFO  Stopped block="))
+                .find_map(|line| line.split_once(" INFO shukuzo::node: Stopped block="))
                 .unwrap()
                 .1
                 .split_whitespace()
@@ -260,7 +258,7 @@ fn node_starts_and_stops() {
         // error-type prefix.
         assert!(
             errors[0].ends_with(
-                " ERROR Failed error=\"another Shukuzo process has this store open\" status=1"
+                " ERROR shukuzo::node: Failed error=\"another Shukuzo process has this store open\" status=1"
             ),
             "{refused:#?}"
         );
@@ -268,10 +266,12 @@ fn node_starts_and_stops() {
         let (status, last) = ended(running, &lines, STOP);
         assert!(status.success(), "{status}: {last:#?}");
         no_error(&last);
-        let stopping =
-            last.iter().position(|line| line.ends_with(" INFO  Stopping signal=terminate"));
-        let stopped =
-            last.iter().position(|line| line.contains(" INFO  Stopped block=0 uptime_ms="));
+        let stopping = last
+            .iter()
+            .position(|line| line.ends_with(" INFO shukuzo::node: Stopping signal=\"terminate\""));
+        let stopped = last
+            .iter()
+            .position(|line| line.contains(" INFO shukuzo::node: Stopped block=0 uptime_ms="));
         assert!(
             matches!((stopping, stopped), (Some(stopping), Some(stopped)) if stopping < stopped),
             "{last:#?}"
@@ -406,16 +406,8 @@ fn status(rpc: &str, prometheus: &str) {
     assert!(lines[0].starts_with("Shukuzo 0.1.0  running "), "{text}");
     assert_eq!(lines[1], "", "{text}");
     assert_eq!(lines[2], "Chain     best #0  finalized #0  0 peers", "{text}");
-    let raw = crate::binary::rpc(rpc, "shukuzo_status", serde_json::json!([]), wait::ANSWER);
-    let validated = raw["validated"]
-        .as_u64()
-        .map_or_else(|| "unavailable".to_owned(), |height| format!("#{height}"));
-    assert_eq!(
-        lines[3],
-        format!("Store     drained #{}  applied #0  validated {validated}", drained as u64),
-        "{text}"
-    );
-    assert_eq!(lines[4], "Kept      first state #0", "{text}");
+    assert_eq!(lines[3], format!("Store     drained #{}  applied #0", drained as u64), "{text}");
+    assert_eq!(lines[4], "History   states #0 to #0, complete", "{text}");
     assert_eq!(lines[5], "Sync      waiting  no connected sync peers", "{text}");
     assert_eq!(lines[6], format!("Serving   RPC http://{rpc}/"), "{text}");
     assert_eq!(lines.len(), 7, "{text}");
@@ -527,19 +519,23 @@ fn stop_during_start_is_named() {
     // reason: the logger writes the first byte: no-effect options are its first event, once.
     let decided = crate::binary::line(&lines, &deadline, "the no-effect options", &[]);
     assert!(
-        decided.ends_with(" INFO  Options no_effect=\"--rpc-max-connections, --name\""),
+        decided
+            .ends_with(" INFO shukuzo::node: Options no_effect=\"--rpc-max-connections, --name\""),
         "{decided}"
     );
     let seen = vec![decided];
     let banner = crate::binary::line(&lines, &deadline, "banner", &seen);
-    assert!(banner.contains(" INFO  Shukuzo version="), "{banner}");
+    assert!(banner.contains(" INFO shukuzo::node: Shukuzo version="), "{banner}");
     signal(&running, &["-INT"]);
     let (status, last) = ended(running, &lines, STOP);
     assert!(status.success(), "{status}: {last:#?}");
     no_error(&last);
     assert!(!last.iter().any(|line| line.contains(" Flight SQL addresses=")), "{last:#?}");
-    let stopping = last.iter().position(|line| line.ends_with(" INFO  Stopping signal=interrupt"));
-    let stopped = last.iter().position(|line| line.contains(" INFO  Stopped uptime_ms="));
+    let stopping = last
+        .iter()
+        .position(|line| line.ends_with(" INFO shukuzo::node: Stopping signal=\"interrupt\""));
+    let stopped =
+        last.iter().position(|line| line.contains(" INFO shukuzo::node: Stopped uptime_ms="));
     assert!(
         matches!((stopping, stopped), (Some(stopping), Some(stopped)) if stopping < stopped),
         "{last:#?}"
@@ -567,7 +563,9 @@ fn operator_field_filters_keep_server_and_store_announcements() {
         loop {
             let next =
                 crate::binary::line(&lines, &deadline, "filtered server announcement", &seen);
-            let last = crate::binary::announcement(&next, " INFO  Flight SQL addresses=").is_some();
+            let last =
+                crate::binary::announcement(&next, " INFO shukuzo::serve: Flight SQL addresses=\"")
+                    .is_some();
             seen.push(next);
             if last {
                 break;
@@ -576,14 +574,19 @@ fn operator_field_filters_keep_server_and_store_announcements() {
         for event in ["RPC", "Flight SQL"] {
             assert!(
                 seen.iter().any(|line| {
-                    crate::binary::announcement(line, &format!(" INFO  {event} addresses="))
-                        .is_some()
+                    crate::binary::announcement(
+                        line,
+                        &format!(" INFO shukuzo::serve: {event} addresses=\""),
+                    )
+                    .is_some()
                 }),
                 "{event}: {seen:?}"
             );
         }
         assert_eq!(
-            seen.iter().any(|line| line.contains(" INFO  Data ") && line.contains(" bytes=")),
+            seen.iter().any(
+                |line| line.contains(" INFO shukuzo::store: Data ") && line.contains(" bytes=")
+            ),
             !new,
             "{seen:?}"
         );
@@ -935,17 +938,23 @@ fn public_listeners_warn_once() {
         [(&["--no-prometheus", "--rpc-external"][..], 1), (&["--no-prometheus"][..], 0)]
     {
         let (running, lines) = node_with(&chain, Some(&base), extra, 32);
-        let [rpc, flight] =
-            announcements(&lines, [" INFO  RPC addresses=", " INFO  Flight SQL addresses="]);
+        let [rpc, flight] = announcements(
+            &lines,
+            [
+                " INFO shukuzo::serve: RPC addresses=\"",
+                " INFO shukuzo::serve: Flight SQL addresses=\"",
+            ],
+        );
         signal(&running, &["-INT"]);
         let (status, last) = ended(running, &lines, STOP);
         assert!(status.success(), "{status}: {last:#?}");
-        let warnings: Vec<_> = last.iter().filter(|line| line.contains(" WARN  Public ")).collect();
+        let warnings: Vec<_> =
+            last.iter().filter(|line| line.contains(" WARN shukuzo::serve: Public ")).collect();
         assert_eq!(warnings.len(), warned, "{last:#?}");
         if warned == 1 {
             assert!(warnings[0].contains(&format!("JSON-RPC {rpc}")), "{last:#?}");
             assert!(warnings[0].contains(&format!("Flight SQL {flight}")), "{last:#?}");
-            assert!(warnings[0].contains("proxy=required"), "{last:#?}");
+            assert!(warnings[0].contains("proxy=\"required\""), "{last:#?}");
         }
     }
 }
@@ -957,7 +966,7 @@ fn early_stops_exit_cleanly() {
     let (_directory, chain, base) = generated_chain();
     for cycle in 0..2 {
         let (running, lines) = node(&chain, &base);
-        let _ = announcements(&lines, [" INFO  Flight SQL addresses="]);
+        let _ = announcements(&lines, [" INFO shukuzo::serve: Flight SQL addresses=\""]);
         signal(&running, &["-INT"]);
         let (status, last) = ended(running, &lines, wait::STOP);
         assert!(status.success(), "cycle {cycle}, {status}: {last:#?}");

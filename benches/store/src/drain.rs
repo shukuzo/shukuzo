@@ -31,7 +31,7 @@ pub(crate) fn run() {
                 }
             }
             slice.finalize(batch);
-            slice.store.close_each(|| (), |(), _| {}).unwrap();
+            slice.store.close_all().unwrap();
             let batch: Vec<_> = blocks
                 .take(SEGMENT_BLOCKS as usize)
                 .map(|block| slice.hold(&preparation, block))

@@ -71,7 +71,7 @@ fn a_stored_entry_selection_is_refused_before_recovery() {
     std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
     std::fs::write(&pending, b"keep").unwrap();
     let error = crate::open(directory.path()).err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::Request);
+    assert_eq!(error.kind(), ErrorKind::Damaged);
     assert!(matches!(error, StoreError::UnsupportedPruning), "{error:?}");
     assert_eq!(
         error.to_string(),

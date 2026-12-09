@@ -1731,11 +1731,11 @@ fn kept_code_matches_imported_head() {
     assert_eq!(imported[0].header(), &headers[1]);
     assert_matches!(
         store.code_at(&imported[0], CallContext::Offchain),
-        Err(ref error) if error.kind() == ErrorKind::Backend
+        Err(ref error) if error.kind() == ErrorKind::Damaged
     );
     assert_matches!(
         store.code_history(&imported[0], 30..=31, CallContext::Offchain, Some(&crate::budget())),
-        Err(ref error) if error.kind() == ErrorKind::Backend
+        Err(ref error) if error.kind() == ErrorKind::Damaged
     );
     assert_eq!(
         store.code_at(&imported[1], CallContext::Offchain).unwrap().at(),

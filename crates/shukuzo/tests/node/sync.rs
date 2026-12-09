@@ -3898,8 +3898,10 @@ fn binary_keeps_commits_at_stop_signals() {
             let deadline = wait::Deadline::new(GENERATED);
             let flight = loop {
                 let line = crate::binary::line(&lines, &deadline, "Flight SQL address", &seen);
-                if let Some((_, addresses)) = line.split_once(" INFO  Flight SQL addresses=") {
-                    break format!("http://{}", addresses.split(',').next().unwrap());
+                if let Some((_, addresses)) =
+                    line.split_once(" INFO shukuzo::serve: Flight SQL addresses=\"")
+                {
+                    break format!("http://{}", addresses.split([',', '"']).next().unwrap());
                 }
                 seen.push(line);
             };

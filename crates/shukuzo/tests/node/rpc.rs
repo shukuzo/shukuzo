@@ -613,7 +613,7 @@ async fn operator_status_is_parameterless_without_prometheus() {
     assert_eq!(status["result"]["name"], "Shukuzo", "{status}");
     assert_eq!(status["result"]["best"], 0, "{status}");
     assert_eq!(status["result"]["finalized"], 0, "{status}");
-    assert_eq!(status["result"]["first_kept"], 0, "{status}");
+    assert_eq!(status["result"]["history"], json!({ "from": 0, "to": 0, "gap": null }), "{status}");
     assert!(status["result"]["uptime_ms"].is_u64(), "{status}");
     assert_eq!(parameters["error"]["code"], -32602, "{parameters}");
 }
@@ -648,13 +648,14 @@ async fn metrics_keep_the_published_status_while_the_store_advances() {
     assert_eq!(advanced.info.finalized_number, header.number);
     assert!(advanced.drained > 0);
     assert!(header.number > 0);
-    for (family, status, field) in [
-        ("shukuzo_block_height", "drained", "drained"),
-        ("substrate_block_height", "best", "best"),
-        ("substrate_block_height", "finalized", "finalized"),
-        ("substrate_block_height", "sync_target", "best"),
-        ("shukuzo_block_height", "applied", "applied"),
-        ("shukuzo_block_height", "first_kept", "first_kept"),
+    for (family, status, published) in [
+        ("shukuzo_block_height", "drained", &observation["drained"]),
+        ("substrate_block_height", "best", &observation["best"]),
+        ("substrate_block_height", "finalized", &observation["finalized"]),
+        ("substrate_block_height", "sync_target", &observation["best"]),
+        ("shukuzo_block_height", "applied", &observation["applied"]),
+        // The status reply leaves out the first kept state: a full sync keeps it from genesis.
+        ("shukuzo_block_height", "first_kept", &json!(0)),
     ] {
         let samples = families
             .iter()
@@ -670,7 +671,7 @@ async fn metrics_keep_the_published_status_while_the_store_advances() {
             .collect::<Vec<_>>();
         assert_eq!(
             samples,
-            vec![observation[field].as_f64().unwrap()],
+            vec![published.as_f64().unwrap()],
             "{family}{{status={status}}} must use the published observation"
         );
     }

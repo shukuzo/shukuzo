@@ -242,12 +242,10 @@ fn help_and_version_are_answered_by_every_command() {
 
 #[test]
 fn log_options_are_read_by_every_command() {
-    let cli = parsed(&["-l", "sync=debug", "rpc=trace", "--log-format=json"]).unwrap();
+    let cli = parsed(&["-l", "sync=debug", "rpc=trace"]).unwrap();
     assert_eq!(cli.log.directives, ["sync=debug", "rpc=trace"]);
-    assert_eq!(cli.log.format, Some(crate::cli::logging::LogFormat::Json));
     let cli = parsed(&["status", "--log", "info"]).unwrap();
     assert_eq!(cli.log.directives, ["info"]);
-    assert!(matches!(misuse(&["--log-format", "yaml"]), Misuse::InvalidValue(_)));
 }
 
 #[test]

@@ -25,14 +25,16 @@ pub enum Presence {
     Required,
 }
 
-/// The `name` listener at `address`, bound as mio's `TcpListener::bind` binds one.
+/// The `name` listener at `address`, which `flag` sets, bound as mio's `TcpListener::bind` binds
+/// one.
 ///
 /// An IPv6 socket is bound to IPv6 alone: a dual-stack `[::]` holds its port on IPv4 too, so
 /// beside `0.0.0.0` at the same port its bind fails on Linux. An `Optional` address the host has no interface for
 /// is `None`, as sc-rpc-server leaves an optional endpoint out; every other refusal, an address in
-/// use among them, names the listener and its address. Called within a Tokio runtime.
+/// use among them, names the listener, its address and its flag. Called within a Tokio runtime.
 pub fn listen(
     name: &str,
+    flag: &str,
     address: &SocketAddr,
     presence: Presence,
 ) -> io::Result<Option<TcpListener>> {
@@ -47,7 +49,9 @@ pub fn listen(
         }
         Err(error) => Err(io::Error::new(
             error.kind(),
-            format!("bind the {name} listener at {address}: {error}"),
+            format!(
+                "bind the {name} listener at {address}: {error}; free it or set another with {flag}"
+            ),
         )),
     }
 }

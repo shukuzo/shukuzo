@@ -146,7 +146,7 @@ fn cases() -> Vec<Case> {
                             });
                             let _ = store.bootstrap(rows, &finalized, None).unwrap();
                         }
-                        store.close_each(|| (), |(), _| {}).unwrap();
+                        store.close_all().unwrap();
                         if stopped {
                             let changes: StorageCollection = (0..keys)
                                 .map(|index| (generated::key(index), Some(vec![1; 8])))

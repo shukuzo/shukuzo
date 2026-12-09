@@ -1631,7 +1631,7 @@ mod tests {
         let error = rows
             .read_with(&mut shukuzo_core::memory::Charge::default(), &permit_output, None)
             .unwrap_err();
-        assert_eq!(error.kind(), crate::ErrorKind::Backend);
+        assert_eq!(error.kind(), crate::ErrorKind::Damaged);
         assert_eq!(output_calls.load(Ordering::Relaxed), 1);
         assert_eq!(
             rows.reads,
@@ -1649,7 +1649,7 @@ mod tests {
             None,
             core::num::NonZeroUsize::MIN,
         );
-        assert_eq!(count.unwrap_err().kind(), crate::ErrorKind::Backend);
+        assert_eq!(count.unwrap_err().kind(), crate::ErrorKind::Damaged);
         assert_eq!(rows.first, 1);
         assert!(rows.after.is_none());
     }

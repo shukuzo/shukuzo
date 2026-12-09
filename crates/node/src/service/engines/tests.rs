@@ -94,8 +94,7 @@ async fn historical_worker_records_its_terminal_partial_range() {
             Arc::new(AtomicBool::new(false)),
         ));
         let (events, peers) = futures::channel::mpsc::channel(1);
-        let (_logging, written) =
-            crate::cli::logging::tests::collecting(crate::cli::logging::Mode::Json);
+        let (_logging, written) = crate::cli::logging::tests::collecting();
         let (published, execution) = tokio::sync::watch::channel(None);
         let driver = crate::execution::worker(
             Arc::clone(&store),
@@ -130,11 +129,7 @@ async fn historical_worker_records_its_terminal_partial_range() {
                 format!("execution worker ended before validation: {:?}", driver.as_mut().await)
             },
             futures::future::poll_fn(|_| {
-                let events = written()
-                    .lines()
-                    .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-                    .collect::<Vec<_>>();
-                assert!(!events.iter().any(|event| event["cause"].is_string()), "{}", written());
+                assert!(!written().contains(" cause=\""), "{}", written());
                 if execution
                     .borrow()
                     .as_ref()

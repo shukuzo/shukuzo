@@ -655,7 +655,7 @@ mod tests {
                         .and_then(|store| scan(&store, &kind, from))
                         .err()
                         .unwrap();
-                    assert_eq!(error.kind(), ErrorKind::Backend, "{error:?}");
+                    assert_eq!(error.kind(), ErrorKind::Damaged, "{error:?}");
                     if damage == 4 {
                         assert_eq!(error.file(), Some(file));
                     }

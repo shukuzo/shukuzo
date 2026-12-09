@@ -594,7 +594,7 @@ fn startup_unlinks_unreferenced_file() {
     assert!(has(&store, &Kind::Chain(file::Chain::Block), 4000));
     fs::remove_file(directory.path().join(kept.name())).unwrap();
     assert!(
-        matches!(store.pin(&Kind::Chain(file::Chain::Block), 4000), Err(ref error @ StoreError::MissingFile { file }) if error.kind() == ErrorKind::Backend && file == kept)
+        matches!(store.pin(&Kind::Chain(file::Chain::Block), 4000), Err(ref error @ StoreError::MissingFile { file }) if error.kind() == ErrorKind::Damaged && file == kept)
     );
     fs::write(directory.path().join(kept.name()), bytes).unwrap();
     let pin = store.pin(&Kind::Chain(file::Chain::Block), 4000).unwrap();
@@ -633,7 +633,7 @@ fn pruning_refuses_an_unreadable_file() {
         let database = fs::read(directory.path().join("store.redb")).unwrap();
         let result = store.prune();
         assert!(
-            matches!(result, Err(ref error) if error.kind() == ErrorKind::Backend && error.file() == Some(file)),
+            matches!(result, Err(ref error) if error.kind() == ErrorKind::Damaged && error.file() == Some(file)),
             "{damage}: pruning must refuse and name the unreadable file, got {result:?}"
         );
         assert!(Arc::ptr_eq(&published, &store.core().published.load_full()));

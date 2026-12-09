@@ -1311,7 +1311,7 @@ fn kind_status(kind: ErrorKind, error: &(dyn core::error::Error + 'static)) -> S
         ErrorKind::Unavailable => Status::not_found(message),
         ErrorKind::Request | ErrorKind::Source => Status::invalid_argument(message),
         ErrorKind::Exhausted => Status::resource_exhausted(message),
-        ErrorKind::Backend => Status::internal(message),
+        ErrorKind::Backend | ErrorKind::Damaged | ErrorKind::Newer => Status::internal(message),
         ErrorKind::Ended => Status::unavailable(message),
     }
 }

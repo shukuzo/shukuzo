@@ -447,7 +447,7 @@ async fn preserve_closed_bodies() {
             }
             let error = context.sql(sql).await.unwrap().collect().await.unwrap_err();
             assert!(
-                matches!(error.find_root(), DataFusionError::External(error) if matches!(error.downcast_ref::<shukuzo_store::StoreError>(), Some(error) if error.kind() == ErrorKind::Backend && error.file() == Some(file))),
+                matches!(error.find_root(), DataFusionError::External(error) if matches!(error.downcast_ref::<shukuzo_store::StoreError>(), Some(error) if error.kind() == ErrorKind::Damaged && error.file() == Some(file))),
                 "{error}"
             );
             std::os::unix::fs::FileExt::write_all_at(&damaged, &original[footer..], footer as u64)
@@ -682,7 +682,7 @@ async fn block_timestamps_preserve_closed_sources() {
         let error = captured
             .timestamps(captured.blocks(), &mut shukuzo_core::memory::Charge::default())
             .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Backend);
+        assert_eq!(error.kind(), ErrorKind::Damaged);
         assert_eq!(error.file(), Some(file));
         std::os::unix::fs::FileExt::write_all_at(&damaged, &original[footer..], footer as u64)
             .unwrap();
@@ -875,7 +875,7 @@ async fn number_filter_reads_only_its_source() {
             .await
             .unwrap_err();
         assert!(
-            matches!(error.find_root(), DataFusionError::External(error) if matches!(error.downcast_ref::<shukuzo_store::StoreError>(), Some(error) if error.kind() == ErrorKind::Backend)),
+            matches!(error.find_root(), DataFusionError::External(error) if matches!(error.downcast_ref::<shukuzo_store::StoreError>(), Some(error) if error.kind() == ErrorKind::Damaged)),
             "{error}"
         );
     }

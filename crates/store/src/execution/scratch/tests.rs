@@ -1598,7 +1598,7 @@ fn refuse_future_checkpoint(recovery_required: bool) {
 
     let files = [&previous, &foreign, &spill, &disposable];
     let before = files.map(|path| fs::read(path).unwrap());
-    let expected = "execution checkpoint version 3 is newer than version 2, the newest this binary opens; \
+    let expected = "execution checkpoint version 3 is not version 2, the one this binary opens; \
          keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it";
     let roots = if recovery_required {
         crate::store::Roots::Verified

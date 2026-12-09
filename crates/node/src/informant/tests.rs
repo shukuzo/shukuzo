@@ -27,7 +27,7 @@ use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
 use sp_core::H256;
 use tokio::runtime::Handle;
 
-use crate::cli::logging::tests::{CLEAR, capture, local, terminal};
+use crate::cli::logging::tests::capture;
 use crate::cli::pruning;
 use crate::cli::pruning::Existence;
 use crate::cli::stop::{Ended, Signals, until};
@@ -45,7 +45,7 @@ fn at(hour: u64, minute: u64, second: u64) -> SystemTime {
 #[test]
 fn stall_names_what_the_node_knows() {
     let listen: Vec<Multiaddr> = vec!["/ip4/0.0.0.0/tcp/30333".parse().unwrap()];
-    let written = capture(terminal(), || {
+    let written = capture(|| {
         crate::informant::stalled(
             0,
             Some(at(10, 38, 57)),
@@ -57,29 +57,20 @@ fn stall_names_what_the_node_knows() {
     });
     assert_eq!(
         written,
-        [
-            "{time}     Warning  best block unchanged for 60 s".replace(
-                "{time}",
-                &local(SystemTime::UNIX_EPOCH + Duration::from_millis(1_792_060_272_418))
-            ),
-            format!(
-                "                      peers       0, last peer left at {}",
-                local(at(10, 38, 57))
-            ),
-            format!("                      last block  #9,285,452 at {}", local(at(10, 39, 2))),
-            "                      external    no address discovered for /ip4/0.0.0.0/tcp/30333"
-                .to_owned(),
-            String::new(),
-        ]
-        .join("\n")
+        " WARN shukuzo::sync: Stalled seconds=60 peers=0 \
+         last_peer_left=\"2026-10-15T10:38:57.000Z\" last_block=9285452 \
+         last_block_at=\"2026-10-15T10:39:02.000Z\" external=\"none\" \
+         listen=\"/ip4/0.0.0.0/tcp/30333\"\n"
     );
     let external: Vec<Multiaddr> = vec!["/ip4/203.0.113.7/tcp/30333".parse().unwrap()];
-    let written = capture(terminal(), || {
+    let written = capture(|| {
         crate::informant::stalled(3, None, 9_285_452, None, &external, &listen);
     });
-    assert!(written.contains("peers       3\n"), "{written}");
-    assert!(written.contains("last block  #9,285,452\n"), "{written}");
-    assert!(written.contains("external    /ip4/203.0.113.7/tcp/30333"), "{written}");
+    assert_eq!(
+        written,
+        " WARN shukuzo::sync: Stalled seconds=60 peers=3 last_block=9285452 \
+         external=\"/ip4/203.0.113.7/tcp/30333\" listen=\"/ip4/0.0.0.0/tcp/30333\"\n"
+    );
 }
 
 #[test]
@@ -124,7 +115,7 @@ fn warp_never_reports_block_zero() {
             inbound: 0,
             outbound: 0,
         };
-        let written = capture(terminal(), || {
+        let written = capture(|| {
             informant.status(
                 &View {
                     target: sync.best_seen_block,
@@ -138,10 +129,10 @@ fn warp_never_reports_block_zero() {
                 None,
             )
         });
-        assert!(written.starts_with(&format!("{CLEAR}  Warp  ")), "{written:?}");
-        assert!(!written.contains("#0") && !written.contains("best"), "{written:?}");
+        assert!(written.starts_with(" INFO shukuzo::status: Status phase=\"warp\""), "{written:?}");
+        assert!(!written.contains(" best=") && !written.contains(" block="), "{written:?}");
         // reason: the percent is a key cursor's estimate, so no total or ETA follows from it.
-        assert!(!written.contains(" of ") && !written.contains("eta"), "{written:?}");
+        assert!(!written.contains(" target=") && !written.contains(" eta_ms="), "{written:?}");
     }
 }
 
@@ -163,10 +154,10 @@ fn warp_waiting_names_its_target_once() {
     };
     let mut named = 0;
     for warp in [&waiting, &waiting, &receiving, &waiting] {
-        let written = capture(terminal(), || {
+        let written = capture(|| {
             informant.waited_for_warp(Some(warp));
         });
-        if written.contains("waiting for peers serving the state of #9,285,380") {
+        if written.contains("phase=\"waiting for peers serving the target state\" block=9285380") {
             named += 1;
         }
     }
@@ -188,7 +179,7 @@ fn warp_unproven_is_named_once_per_wait() {
     for warp in
         [&Warping::Unproven, &Warping::Unproven, &Warping::Unproven, &proving, &Warping::Unproven]
     {
-        let written = capture(terminal(), || {
+        let written = capture(|| {
             informant.waited_for_warp(Some(warp));
         });
         if written.contains("waiting for a peer that proves finality from the checkpoint") {
@@ -229,7 +220,7 @@ fn backfill_waiting_names_its_block_until_served() {
     };
     let sample = Sample { at: started, best: info.best_number, inbound: 0, outbound: 0 };
     let status = |informant: &Informant| {
-        capture(terminal(), || {
+        capture(|| {
             informant.status(
                 &View { target: sync.best_seen_block, warp: None, syncing: false, held: None },
                 &info,
@@ -239,22 +230,15 @@ fn backfill_waiting_names_its_block_until_served() {
             );
         })
     };
-    let waiting = capture(terminal(), || {
+    let waiting = capture(|| {
         informant.waited(started, Some(5_119_999), 8);
         informant.waited(started + Duration::from_secs(1), Some(5_119_999), 8);
     });
-    assert_eq!(
-        waiting,
-        "{time}    Backfill  waiting for #5,119,999  no peer serves it  8 peers\n".replace(
-            "{time}",
-            &local(SystemTime::UNIX_EPOCH + Duration::from_millis(1_792_060_272_418))
-        )
-    );
+    assert_eq!(waiting, " INFO shukuzo::sync: Backfill waiting=5119999 peers=8\n");
     assert_eq!(
         status(&informant),
-        format!(
-            "{CLEAR}  Waiting  best #9,285,410  finalized #9,285,408  8 peers  waiting for a peer serving block #5119999"
-        )
+        " INFO shukuzo::status: Status phase=\"waiting\" best=9285410 finalized=9285408 peers=8 \
+         waiting=5119999 reason=\"waiting for a peer serving block #5119999\"\n"
     );
     for peers in [0, 3] {
         let reason = if peers == 0 {
@@ -263,7 +247,7 @@ fn backfill_waiting_names_its_block_until_served() {
             "waiting for a peer serving block #5119999"
         };
         assert_eq!(
-            capture(terminal(), || {
+            capture(|| {
                 informant.status(
                     &View { target: sync.best_seen_block, warp: None, syncing: false, held: None },
                     &info,
@@ -273,49 +257,35 @@ fn backfill_waiting_names_its_block_until_served() {
                 );
             }),
             format!(
-                "{CLEAR}  Waiting  best #9,285,410  finalized #9,285,408  {peers} peers  {reason}"
+                " INFO shukuzo::status: Status phase=\"waiting\" best=9285410 finalized=9285408 \
+                 peers={peers} waiting=5119999 reason={reason:?}\n"
             )
         );
     }
-    assert_eq!(
-        capture(crate::cli::logging::Mode::Logfmt, || {
-            informant.status(
-                &View { target: sync.best_seen_block, warp: None, syncing: false, held: None },
-                &info,
-                3,
-                &sample,
-                Some(41),
-            );
-        }),
-        "2026-10-15T10:31:12.418Z INFO  Status phase=waiting best=9285410 finalized=9285408 peers=3 waiting=5119999 reason=\"waiting for a peer serving block #5119999\"\n"
-    );
     let mut disconnected = Informant::new(started);
-    let disconnected = capture(terminal(), || disconnected.waited(started, Some(5_119_999), 0));
-    assert!(disconnected.contains("waiting for #5,119,999  no peers"));
-    assert!(!disconnected.contains("no peer serves it") && !disconnected.contains("0 peers"));
+    let disconnected = capture(|| disconnected.waited(started, Some(5_119_999), 0));
+    assert_eq!(disconnected, " INFO shukuzo::sync: Backfill waiting=5119999 peers=0\n");
     let mut logged = Informant::new(started);
     assert_eq!(
-        capture(crate::cli::logging::Mode::Logfmt, || {
+        capture(|| {
             logged.waited(started, Some(5_119_999), 8);
             logged.waited(started + Duration::from_secs(252), None, 9);
         }),
-        "2026-10-15T10:31:12.418Z INFO  Backfill waiting=5119999 peers=8\n\
-         2026-10-15T10:31:12.418Z INFO  Backfill received=5119999 ms=252000\n"
+        " INFO shukuzo::sync: Backfill waiting=5119999 peers=8\n \
+         INFO shukuzo::sync: Backfill received=5119999 ms=252000\n"
     );
-    let resumed = capture(terminal(), || {
+    let resumed = capture(|| {
         informant.waited(started + Duration::from_secs(252), None, 9);
         informant.waited(started + Duration::from_secs(253), None, 9);
     });
-    assert_eq!(
-        resumed,
-        "{time}    Backfill  #5,119,999 received  after 4m12s\n".replace(
-            "{time}",
-            &local(SystemTime::UNIX_EPOCH + Duration::from_millis(1_792_060_272_418))
-        )
-    );
-    assert_eq!(
-        status(&informant),
-        format!("{CLEAR}  Live  best #9,285,410  finalized #9,285,408  8 peers  backfill 41%")
+    assert_eq!(resumed, " INFO shukuzo::sync: Backfill received=5119999 ms=252000\n");
+    assert!(
+        status(&informant).starts_with(
+            " INFO shukuzo::status: Status phase=\"live\" best=9285410 finalized=9285408 \
+             peers=8 backfill=41"
+        ),
+        "{}",
+        status(&informant)
     );
 }
 
@@ -330,7 +300,7 @@ fn backfill_counts_are_logged_without_rates() {
     let first = crate::backfill::Counts { bytes: 2048, refused: 1, requested: 7, held: 3 };
     let next = crate::backfill::Counts { bytes: 4096, refused: 2, requested: 8, held: 4 };
     let last = crate::backfill::Counts { bytes: 8192, refused: 3, requested: 9, held: 5 };
-    let written = capture(crate::cli::logging::Mode::Logfmt, || {
+    let written = capture(|| {
         informant.counts(started, &crate::backfill::Counts::default());
         informant.counts(started, &first);
         informant.counts(started + Duration::from_secs(1), &first);
@@ -340,9 +310,9 @@ fn backfill_counts_are_logged_without_rates() {
     });
     assert_eq!(
         written,
-        "2026-10-15T10:31:12.418Z INFO  Backfill bytes=2048 refused=1 requested=7 held=3\n\
-         2026-10-15T10:31:12.418Z INFO  Backfill bytes=4096 refused=2 requested=8 held=4\n\
-         2026-10-15T10:31:12.418Z INFO  Backfill bytes=8192 refused=3 requested=9 held=5\n"
+        "DEBUG shukuzo::sync: Backfill bytes=2048 refused=1 requested=7 held=3\n\
+         DEBUG shukuzo::sync: Backfill bytes=4096 refused=2 requested=8 held=4\n\
+         DEBUG shukuzo::sync: Backfill bytes=8192 refused=3 requested=9 held=5\n"
     );
     assert!(!written.contains("rate"));
 }
@@ -692,7 +662,7 @@ fn block_backfill_progress_ignores_head_growth() {
         );
         assert_eq!(store.window().start, wanted);
         let middle = (4 + wanted) / 2;
-        let written = capture(crate::cli::logging::Mode::Logfmt, || {
+        let written = capture(|| {
             let _ = shukuzo_store::testing::record_ancestry(
                 &store,
                 (middle..4)
@@ -767,7 +737,7 @@ fn stall_counts_from_the_end_of_the_warp() {
     let proving = Warping::Proving(WarpSyncPhase::DownloadingWarpProofs);
     let mut tick = |seconds: u64, warp: Option<&Warping>| {
         let at = started + Duration::from_secs(seconds);
-        capture(crate::cli::logging::Mode::Logfmt, || {
+        capture(|| {
             informant.observed(
                 &observation(
                     &store,
@@ -924,8 +894,8 @@ fn following_tick(
     sources: &Following,
     major: bool,
     waiting: Option<u32>,
-) -> Vec<serde_json::Value> {
-    capture(crate::cli::logging::Mode::Json, || {
+) -> Vec<String> {
+    capture(|| {
         informant.observed(
             &observation(
                 store,
@@ -937,12 +907,17 @@ fn following_tick(
         );
     })
     .lines()
-    .map(|line| serde_json::from_str(line).unwrap())
+    .map(String::from)
     .collect()
 }
 
-fn status(events: &[serde_json::Value]) -> &serde_json::Value {
-    events.iter().find(|event| event["message"] == "Status").unwrap()
+fn status(events: &[String]) -> &str {
+    events.iter().find(|event| event.contains(": Status ")).unwrap()
+}
+
+/// Whether the line carries `field`, written `name=value`.
+fn carries(line: &str, field: &str) -> bool {
+    line.split(' ').any(|token| token == field)
 }
 
 #[test]
@@ -1058,23 +1033,16 @@ fn execution_lines_project_completed_status() {
         disconnects: (0, None),
     };
     let mut informant = Informant::new(first.at.instant);
-    let render = |informant: &mut Informant, status: &Status| -> Vec<serde_json::Value> {
-        capture(crate::cli::logging::Mode::Json, || {
+    let render = |informant: &mut Informant, status: &Status| {
+        capture(|| {
             informant.execution(status.execution.as_ref());
         })
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
     };
-    let events = render(&mut informant, &first);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["level"], "INFO");
-    assert_eq!(events[0]["validated"], 17);
-    assert_eq!(events[0]["finality"], "warp");
-    assert_eq!(events[0]["receiving"], 1);
-    assert_eq!(events[0]["running"], 2);
-    assert_eq!(events[0]["waiting"], 3);
-    assert_eq!(events[0]["paused"], false);
+    assert_eq!(
+        render(&mut informant, &first),
+        "DEBUG shukuzo::sync: Execution validated=17 finality=\"warp\" receiving=1 running=2 \
+         waiting=3 paused=false\n"
+    );
 
     let next = Arc::new(worker::Status {
         validated: Some(32),
@@ -1097,7 +1065,7 @@ fn execution_lines_project_completed_status() {
         },
     });
     let _ = executing.send_replace(Some(Arc::clone(&next)));
-    assert_eq!(render(&mut informant, &first), Vec::<serde_json::Value>::new());
+    assert_eq!(render(&mut informant, &first), "");
     assert_eq!(first.execution.as_ref().unwrap().validated, Some(17));
     let second = Status {
         at: Moment { instant: started + Duration::from_secs(1), wall: SystemTime::UNIX_EPOCH },
@@ -1117,32 +1085,24 @@ fn execution_lines_project_completed_status() {
         announced: None,
         disconnects: (0, None),
     };
-    let events = render(&mut informant, &second);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["level"], "INFO");
-    assert_eq!(events[0]["validated"], 32);
-    assert_eq!(events[0]["finality"], "checked");
-    assert_eq!(events[0]["through"], 32);
-    assert_eq!(events[0]["receiving"], 0);
-    assert_eq!(events[0]["running"], 1);
-    assert_eq!(events[0]["waiting"], 4);
-    assert_eq!(events[0]["paused"], true);
-    assert!(events[0].get("refused").is_none());
+    assert_eq!(
+        render(&mut informant, &second),
+        "DEBUG shukuzo::sync: Execution validated=32 finality=\"checked\" through=32 receiving=0 \
+         running=1 waiting=4 paused=true\n"
+    );
     assert_eq!(second.execution.as_ref().unwrap().slots.refused[0].block, 19);
-    assert_eq!(render(&mut informant, &second), Vec::<serde_json::Value>::new());
+    assert_eq!(render(&mut informant, &second), "");
 
     let mut counts = next.as_ref().clone();
     counts.slots.running = 0;
     let counts = Arc::new(counts);
-    let events = capture(crate::cli::logging::Mode::Json, || {
-        informant.execution(Some(&counts));
-    });
-    let events: Vec<serde_json::Value> =
-        events.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["level"], "DEBUG");
-    assert_eq!(events[0]["running"], 0);
-    assert!(events[0].get("refused").is_none());
+    assert_eq!(
+        capture(|| {
+            informant.execution(Some(&counts));
+        }),
+        "DEBUG shukuzo::sync: Execution validated=32 finality=\"checked\" through=32 receiving=0 \
+         running=0 waiting=4 paused=true\n"
+    );
 }
 
 #[test]
@@ -1165,9 +1125,9 @@ fn sync_rate_follows_sampled_best_without_import_notifications() {
             None,
         );
         let status = status(&events);
-        assert_eq!(status["phase"], "sync", "{events:?}");
-        assert_eq!(status["best"], best, "{events:?}");
-        assert_eq!(status["rate"], rate, "{events:?}");
+        assert!(carries(status, "phase=\"sync\""), "{events:?}");
+        assert!(carries(status, &format!("best={best}")), "{events:?}");
+        assert!(carries(status, &format!("rate={rate}")), "{events:?}");
     }
 }
 
@@ -1200,17 +1160,16 @@ fn sync_heartbeat_rate_includes_blocks_between_ticks() {
             assert_eq!(samples.len(), crate::informant::RATE_SAMPLES);
             let line = status(&events);
             assert_eq!(best, initial + 70 * (second.min(120) / 60) as u32);
-            assert_eq!(line["phase"], "sync", "{events:?}");
+            assert!(carries(line, "phase=\"sync\""), "{events:?}");
             if second <= 120 {
-                assert_eq!(line["rate"], 1, "at {second} seconds: {events:?}");
-                assert_eq!(
-                    line["eta_ms"],
-                    u64::from(target - best) * 1_000,
+                assert!(carries(line, "rate=1"), "at {second} seconds: {events:?}");
+                assert!(
+                    carries(line, &format!("eta_ms={}", u64::from(target - best) * 1_000)),
                     "at {second} seconds: {events:?}"
                 );
             } else {
-                assert_eq!(line["rate"], 0, "{events:?}");
-                assert!(line.get("eta_ms").is_none(), "{events:?}");
+                assert!(carries(line, "rate=0"), "{events:?}");
+                assert!(!line.contains(" eta_ms="), "{events:?}");
             }
         }
     }
@@ -1240,7 +1199,7 @@ fn sampled_best_progress_prevents_an_import_stall() {
             None,
         );
         assert_eq!(
-            events.iter().any(|event| event["message"] == "Stalled"),
+            events.iter().any(|event| event.contains(": Stalled ")),
             stalled,
             "at {seconds} seconds: {events:?}"
         );
@@ -1322,17 +1281,17 @@ async fn announced_sync_target_remains_visible_after_peer_disconnection() {
         let events = following_tick(
             &mut informant,
             &store,
-            started + Duration::from_secs(1),
+            started + Duration::from_secs(5),
             &disconnected,
             strategy.is_major_syncing(),
             None,
         );
         let line = status(&events);
-        assert_eq!(line["phase"], "sync", "{events:?}");
-        assert_eq!(line["target"], target, "{events:?}");
-        assert_eq!(line["remaining"], 7_048, "{events:?}");
-        assert_eq!(line["peers"], 0, "{events:?}");
-        assert!(line.to_string().contains("no connected sync peers"), "{events:?}");
+        assert!(carries(line, "phase=\"sync\""), "{events:?}");
+        assert!(carries(line, &format!("target={target}")), "{events:?}");
+        assert!(carries(line, "remaining=7048"), "{events:?}");
+        assert!(carries(line, "peers=0"), "{events:?}");
+        assert!(line.contains("reason=\"no connected sync peers\""), "{events:?}");
         strategy.update_chain_info(&hash, target);
         strategy.add_peer(peer, store.chain().genesis_hash(), 0);
         assert_eq!(*announced.borrow(), Some((peer, target)));
@@ -1345,12 +1304,12 @@ async fn announced_sync_target_remains_visible_after_peer_disconnection() {
         let events = following_tick(
             &mut informant,
             &store,
-            started + Duration::from_secs(2),
+            started + Duration::from_secs(10),
             &reached,
             strategy.is_major_syncing(),
             None,
         );
-        assert_eq!(status(&events)["phase"], "live", "{events:?}");
+        assert!(carries(status(&events), "phase=\"live\""), "{events:?}");
         partial.task_manager
     };
     shukuzo_test_support::service::shutdown(tasks).await;
@@ -1385,34 +1344,37 @@ fn local_reputation_disconnect_is_named_once_from_the_publication() {
     };
     let first = snapshot(0);
     let mut informant = Informant::new(first.at.instant);
-    let render = |informant: &mut Informant, status: &Status| -> Vec<serde_json::Value> {
-        capture(crate::cli::logging::Mode::Json, || {
+    let render = |informant: &mut Informant, status: &Status| -> Vec<String> {
+        capture(|| {
             informant.observed(status, || (Vec::new(), Vec::new()));
         })
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(String::from)
         .collect()
     };
     let before = render(&mut informant, &first);
-    assert!(!before.iter().any(|event| event["message"] == "Disconnecting"));
+    assert!(!before.iter().any(|event| event.contains(": Disconnecting ")));
     let peer = sc_network::PeerId::random();
     let _ = reported.send_replace((
         3,
         Some(BadPeer(peer, sc_network::ReputationChange::new_fatal("Genesis mismatch"))),
     ));
-    let next = snapshot(1);
+    let next = snapshot(5);
     assert_eq!(first.disconnects.0, 0);
     let events = render(&mut informant, &next);
     let warnings: Vec<_> =
-        events.iter().filter(|event| event["message"] == "Disconnecting").collect();
-    assert_eq!(warnings.len(), 1, "{events:?}");
-    assert_eq!(warnings[0]["reports"], 3);
-    assert_eq!(warnings[0]["peer"], peer.to_string());
-    assert_eq!(warnings[0]["reason"], "Genesis mismatch");
-    assert_eq!(warnings[0]["level"], "WARN");
-    assert_eq!(status(&events)["target"], 17);
-    for events in [render(&mut informant, &next), render(&mut informant, &snapshot(2))] {
-        assert!(!events.iter().any(|event| event["message"] == "Disconnecting"), "{events:?}");
+        events.iter().filter(|event| event.contains(": Disconnecting ")).collect();
+    assert_eq!(
+        warnings,
+        [&format!(
+            "DEBUG shukuzo::network: Disconnecting reports=3 peer=\"{peer}\" \
+             reason=\"Genesis mismatch\""
+        )],
+        "{events:?}"
+    );
+    assert!(carries(status(&events), "target=17"), "{events:?}");
+    for events in [render(&mut informant, &next), render(&mut informant, &snapshot(10))] {
+        assert!(!events.iter().any(|event| event.contains(": Disconnecting ")), "{events:?}");
     }
 }
 
@@ -1449,7 +1411,7 @@ async fn ordinary_import_progress_receives_no_catchup_summary() {
                 major,
                 None,
             );
-            let suppressed = capture(crate::cli::logging::Mode::Json, || {
+            let suppressed = capture(|| {
                 if notify && !major {
                     for number in 101..=last {
                         informant.imported(
@@ -1461,15 +1423,14 @@ async fn ordinary_import_progress_receives_no_catchup_summary() {
                 }
             });
             assert!(suppressed.is_empty(), "{suppressed}");
-            let ordinary = capture(crate::cli::logging::Mode::Json, || {
+            let ordinary = capture(|| {
                 informant.imported(
                     started + Duration::from_secs(1),
                     &notification(last + 1, sp_consensus::BlockOrigin::NetworkBroadcast),
                     &partial.parts.client,
                 );
             });
-            let mut events: Vec<serde_json::Value> =
-                ordinary.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            let mut events: Vec<String> = ordinary.lines().map(String::from).collect();
             events.extend(following_tick(
                 &mut informant,
                 &store,
@@ -1479,17 +1440,22 @@ async fn ordinary_import_progress_receives_no_catchup_summary() {
                 None,
             ));
             let imports: Vec<_> =
-                events.iter().filter(|event| event["message"] == "Imported").collect();
+                events.iter().filter(|event| event.contains(": Imported ")).collect();
             assert_eq!(imports.len(), 1 + usize::from(last > 100), "{events:?}");
             if last > 100 {
-                assert_eq!(imports[0]["blocks"], last - 100, "{events:?}");
-                assert_eq!(imports[0]["block"], last, "{events:?}");
-                assert_eq!(imports[0]["ms"], 1_000, "{events:?}");
+                assert!(
+                    imports[0].ends_with(&format!(
+                        ": Imported blocks={} block={last} ms=1000",
+                        last - 100
+                    )),
+                    "{events:?}"
+                );
             }
             let ordinary = imports.last().unwrap();
-            assert_eq!(ordinary["block"], last + 1, "{events:?}");
-            assert!(ordinary.get("blocks").is_none(), "{events:?}");
-            assert!(ordinary["hash"].is_string(), "{events:?}");
+            assert!(
+                ordinary.contains(&format!(": Imported block={} hash=\"0x", last + 1)),
+                "{events:?}"
+            );
         }
         partial.task_manager
     };
@@ -1520,9 +1486,8 @@ fn catchup_summary_starts_at_major_sync() {
         false,
         None,
     );
-    let summary = events.iter().find(|event| event["message"] == "Imported").unwrap();
-    assert_eq!(summary["blocks"], 2, "{events:?}");
-    assert_eq!(summary["block"], 103, "{events:?}");
+    let summary = events.iter().find(|event| event.contains(": Imported ")).unwrap();
+    assert!(summary.contains(": Imported blocks=2 block=103 "), "{events:?}");
 }
 
 #[test]
@@ -1544,17 +1509,17 @@ fn status_names_the_missing_peer_or_unserved_block() {
             waiting,
         );
         let line = status(&events);
-        assert_ne!(line["phase"], "live", "{events:?}");
-        assert!(line.to_string().contains(reason), "{events:?}");
+        assert!(!carries(line, "phase=\"live\""), "{events:?}");
+        assert!(line.contains(&format!("reason={reason:?}")), "{events:?}");
         let events = following_tick(
             &mut informant,
             &store,
-            started + Duration::from_secs(1),
+            started + Duration::from_secs(5),
             &following(8_867_448, Some(8_867_448), 1),
             false,
             None,
         );
-        assert_eq!(status(&events)["phase"], "live", "{events:?}");
+        assert!(carries(status(&events), "phase=\"live\""), "{events:?}");
     }
 }
 
@@ -1599,19 +1564,22 @@ fn status_names_the_stores_hold_at_every_interval() {
                 &Activity { major, warp: None, waiting: None },
             );
             observed.store.held = Some(hold.clone());
-            let events: Vec<serde_json::Value> = capture(crate::cli::logging::Mode::Json, || {
+            let events: Vec<String> = capture(|| {
                 informant.observed(&observed, || (Vec::new(), Vec::new()));
             })
             .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .map(String::from)
             .collect();
             let line = status(&events);
-            assert_ne!(line["phase"], "live", "at {seconds} seconds: {events:?}");
-            assert_eq!(line["reason"], reason, "at {seconds} seconds: {events:?}");
+            assert!(!carries(line, "phase=\"live\""), "at {seconds} seconds: {events:?}");
+            assert!(
+                line.contains(&format!(" reason={reason:?}")),
+                "at {seconds} seconds: {events:?}"
+            );
             assert!(
                 !events
                     .iter()
-                    .any(|event| event["message"] == "Stalled" || event["message"] == "Finality"),
+                    .any(|event| event.contains(": Stalled ") || event.contains(": Finality ")),
                 "at {seconds} seconds: {events:?}"
             );
         }
@@ -1644,7 +1612,7 @@ fn sampled_best_progress_rearms_the_stall_warning() {
             None,
         );
         assert_eq!(
-            events.iter().filter(|event| event["message"] == "Stalled").count(),
+            events.iter().filter(|event| event.contains(": Stalled ")).count(),
             usize::from(stalled),
             "at {seconds} seconds: {events:?}"
         );

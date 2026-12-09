@@ -138,7 +138,7 @@ fn store_refuses_unknown_version() {
         let _ = write.open_table(METADATA).unwrap().insert(0, 8).unwrap();
         write.commit().unwrap();
     }
-    let refused = |result: Result<Arc<Store>, StoreError>| matches!(result, Err(error) if error.kind() == ErrorKind::Request && matches!(error, StoreError::UnsupportedVersion { found: Some(8), opens: shukuzo_store::format::STORE }));
+    let refused = |result: Result<Arc<Store>, StoreError>| matches!(result, Err(error) if error.kind() == ErrorKind::Newer && matches!(error, StoreError::UnsupportedVersion { found: Some(8), opens: shukuzo_store::format::STORE }));
     assert!(refused(open(&path)));
     assert!(refused(Store::open_existing(
         &path,
@@ -172,7 +172,7 @@ fn store_refuses_unknown_version() {
         write.commit().unwrap();
     }
     let older = open(&path).err().unwrap();
-    assert_eq!(older.kind(), ErrorKind::Request);
+    assert_eq!(older.kind(), ErrorKind::Damaged);
     assert!(
         matches!(
             older,
@@ -182,7 +182,10 @@ fn store_refuses_unknown_version() {
     );
     assert_eq!(
         older.to_string(),
-        "store version 0 is older than any this binary opens; keep it and sync into a new base path"
+        format!(
+            "store version 0 is not one this binary opens, up to version {}; keep it and sync into a new base path",
+            shukuzo_store::format::STORE
+        )
     );
     let unversioned = root.path().join("unversioned");
     fs::create_dir(&unversioned).unwrap();
@@ -283,7 +286,7 @@ fn a_store_from_an_older_build_names_its_directory_and_how_to_start_again() {
             ),
         ] {
             let error = result.err().unwrap();
-            assert_eq!(error.kind(), ErrorKind::Request, "{}", shukuzo_core::error::report(&error));
+            assert_eq!(error.kind(), ErrorKind::Damaged, "{}", shukuzo_core::error::report(&error));
             assert!(
                 matches!(&error, StoreError::MissingEntry { name } if name == missing),
                 "{error:?}"
@@ -321,7 +324,7 @@ fn store_rejects_invalid_files() {
     fs::create_dir(&empty).unwrap();
     fs::write(empty.join("store.redb"), []).unwrap();
     assert!(
-        matches!(open(&empty), Err(error) if error.kind() == ErrorKind::Request && matches!(error, StoreError::StoreEmpty))
+        matches!(open(&empty), Err(error) if error.kind() == ErrorKind::Damaged && matches!(error, StoreError::StoreEmpty))
     );
     assert_eq!(fs::read(empty.join("store.redb")).unwrap(), Vec::<u8>::new());
 }
@@ -939,7 +942,7 @@ fn check_store_refuses_an_empty_database() {
     fs::write(root.path().join("store.redb"), []).unwrap();
     let empty =
         Store::check(root.path(), 64 << 20, shukuzo_store::sync::testing::observed).unwrap_err();
-    assert_eq!(empty.kind(), ErrorKind::Request);
+    assert_eq!(empty.kind(), ErrorKind::Damaged);
     assert!(matches!(empty, StoreError::StoreEmpty), "{empty:?}");
     assert_eq!(fs::read(root.path().join("store.redb")).unwrap(), Vec::<u8>::new());
 }
@@ -1009,7 +1012,7 @@ fn check_store_refuses_damage_and_empty_files_in_both_databases() {
         fs::write(&path, []).unwrap();
         let error = Store::check(directory.path(), 1 << 20, shukuzo_store::sync::testing::observed)
             .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Request);
+        assert_eq!(error.kind(), ErrorKind::Damaged);
         assert!(matches!(error, StoreError::StoreEmpty), "{error:?}");
         assert_eq!(fs::read(&path).unwrap(), Vec::<u8>::new());
         for healthy in ["store.redb", "state.redb"].into_iter().filter(|name| *name != damaged) {

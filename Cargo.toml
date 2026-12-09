@@ -157,7 +157,6 @@ tracing-log = { version = "=0.2.0", default-features = false }
 tracing-subscriber = { version = "=0.3.20", default-features = false }
 chrono = { version = "=0.4.45", default-features = false }
 fdlimit = { version = "=0.3.0", default-features = false }
-console = { version = "=0.15.11", default-features = false }
 sc-tracing = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
 sp-panic-handler = { git = "https://github.com/RaoFoundation/polkadot-sdk.git", rev = "cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a", default-features = false }
 serde = { version = "=1.0.228", default-features = false }

@@ -125,14 +125,17 @@ fn messages_name_the_payload_and_not_the_cause() {
         }
         .to_string(),
         format!(
-            "store version {} is newer than version {}, the newest this binary opens; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it",
+            "store version {} is not one this binary opens, up to version {}; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it",
             crate::format::STORE + 1,
             crate::format::STORE
         )
     );
     assert_eq!(
         StoreError::UnsupportedVersion { found: Some(0), opens: crate::format::STORE }.to_string(),
-        "store version 0 is older than any this binary opens; keep it and sync into a new base path"
+        format!(
+            "store version 0 is not one this binary opens, up to version {}; keep it and sync into a new base path",
+            crate::format::STORE
+        )
     );
     assert_eq!(
         StoreError::MissingHardFork { block: 3_606_000 }.to_string(),
@@ -174,20 +177,31 @@ fn damage_names_the_new_base_path() {
             StoreError::MalformedFile { file },
             format!("kept file {} holds bytes other than the store wrote", file.name()),
         ),
-        (
-            StoreError::ChecksumMismatch,
-            String::from("kept file region does not match its checksum"),
-        ),
-        (StoreError::MissingRegion, String::from("kept file lacks its catalogued region")),
-        (
-            StoreError::BindingMismatch,
-            String::from("kept file declaration differs from its catalogue record"),
-        ),
         (StoreError::RecordMismatch, String::from("database records disagree")),
         (StoreError::MissingRecord, String::from("database lacks a record")),
         (StoreError::StoreEmpty, String::from("store database is empty")),
     ] {
         assert_eq!(error.to_string(), format!("{text}{remedy}"));
+        let wrapped = StoreError::ProgressClosed(std::sync::Arc::new(error));
+        assert_eq!(
+            shukuzo_core::error::report(&wrapped),
+            format!("the store's progress ended by its own failure: {text}{remedy}")
+        );
+    }
+    // A kept file's region that fails its checksum, is absent or contradicts its declaration is
+    // a source failure, which a fetched file is refused for; in the store's own file it is the
+    // file's damage.
+    for (error, text) in [
+        (StoreError::ChecksumMismatch, "kept file region does not match its checksum"),
+        (StoreError::MissingRegion, "kept file lacks its catalogued region"),
+        (StoreError::BindingMismatch, "kept file declaration differs from its catalogue record"),
+    ] {
+        assert_eq!(error.to_string(), text);
+        assert_eq!(error.kind(), ErrorKind::Source);
+        assert_eq!(
+            crate::file::raw::local_error(&file, None, error).to_string(),
+            format!("kept file {} holds bytes other than the store wrote{remedy}", file.name())
+        );
     }
 }
 
@@ -198,7 +212,14 @@ fn kind_classifies_each_failure() {
         (StoreError::QueryClosed, ErrorKind::Request),
         (StoreError::InvalidProof, ErrorKind::Source),
         (StoreError::OutOfMemory, ErrorKind::Exhausted),
-        (StoreError::MalformedFile { file: kept_file() }, ErrorKind::Backend),
+        (StoreError::Read(io::Error::other("disk")), ErrorKind::Backend),
+        (StoreError::MalformedFile { file: kept_file() }, ErrorKind::Damaged),
+        (StoreError::UnsupportedVersion { found: Some(0), opens: 1 }, ErrorKind::Damaged),
+        (StoreError::UnsupportedVersion { found: Some(2), opens: 1 }, ErrorKind::Newer),
+        (
+            StoreError::UnsupportedFlatRevision { found: Some(crate::state::flat::VERSION + 1) },
+            ErrorKind::Newer,
+        ),
         (StoreError::StoreClosed { cause: crate::Cause::Terminate }, ErrorKind::Ended),
         (StoreError::AuthoritySetExpired { block: 2, set: 7 }, ErrorKind::Ended),
         (

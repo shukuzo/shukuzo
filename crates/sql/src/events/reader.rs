@@ -435,8 +435,11 @@ fn contextual(error: StoreError, context: String) -> DataFusionError {
     let error = external("events")(error);
     match kind {
         ErrorKind::Ended | ErrorKind::Exhausted => error,
-        ErrorKind::Backend | ErrorKind::Source | ErrorKind::Request | ErrorKind::Unavailable => {
-            error.context(context)
-        }
+        ErrorKind::Backend
+        | ErrorKind::Damaged
+        | ErrorKind::Newer
+        | ErrorKind::Source
+        | ErrorKind::Request
+        | ErrorKind::Unavailable => error.context(context),
     }
 }

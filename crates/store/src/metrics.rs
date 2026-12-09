@@ -41,6 +41,19 @@ pub struct Status {
     pub validated: Option<u32>,
     /// The store's hold on import, none while import admits blocks.
     pub held: Option<crate::ImportHold>,
+    /// The states the history keeps, none before the store's first finalized head.
+    pub history: Option<History>,
+}
+
+/// The blocks whose states the history keeps, and the first of them it does not hold yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct History {
+    /// The first block of the pruning window, genesis where every state is kept.
+    pub from: u32,
+    /// The committed head.
+    pub to: u32,
+    /// The first block from `from` whose state is not held, none when the history is complete.
+    pub gap: Option<u32>,
 }
 
 impl Status {
@@ -68,6 +81,13 @@ impl Status {
             applied: published.published.view.applied,
             validated: published.published.validated,
             held: store.holding().watch().borrow().clone(),
+            history: crate::prune::committed(&published.published, store.pruning().states).map(
+                |kept| History {
+                    from: *kept.start(),
+                    to: *kept.end(),
+                    gap: crate::store::unkept_in(&published.published.states(*kept.end()), &kept),
+                },
+            ),
         }
     }
 }

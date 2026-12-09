@@ -151,8 +151,7 @@ async fn reception_keeps_worker_events_live(saved: bool) {
         }
     });
     events.send(SyncEvent::PeerConnected(old.network().local_peer_id())).await.unwrap();
-    let (_logging, written) =
-        crate::cli::logging::tests::collecting(crate::cli::logging::Mode::Json);
+    let (_logging, written) = crate::cli::logging::tests::collecting();
     let requests = Arc::new(
         shukuzo_store::execution::Requests::open(
             Arc::clone(&store),
@@ -191,10 +190,9 @@ async fn reception_keeps_worker_events_live(saved: bool) {
     .await
     .unwrap();
     assert!(
-        written().lines().all(|line| {
-            let event: serde_json::Value = serde_json::from_str(line).unwrap();
-            event["message"] != "Execution" || event.get("paused").is_none()
-        }),
+        written()
+            .lines()
+            .all(|line| !line.contains(" shukuzo::sync: Execution ") || !line.contains(" paused=")),
         "periodic execution lines must come from published status: {}",
         written()
     );

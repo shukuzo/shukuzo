@@ -575,7 +575,7 @@ fn damage_to_every_section_is_refused() {
         Ok::<(), StoreError>(())
     })()
     .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Backend);
+    assert_eq!(error.kind(), ErrorKind::Damaged);
     assert!(checked.lock().is_damaged(&identity.hash()));
 }
 
@@ -619,7 +619,7 @@ fn wrong_places_refuse_without_marking_damage() {
     assert!(tables > 0 && wrong.len() > 3);
     for at in wrong {
         let error = pages.run_at(at).err().expect("refused");
-        assert_eq!(error.kind(), ErrorKind::Backend, "{at:?}");
+        assert_eq!(error.kind(), ErrorKind::Damaged, "{at:?}");
         assert!(!checked.lock().is_damaged(&identity.hash()));
     }
     assert!(pages.run_at(At { page: 0, run: 0 }).is_ok() || index.part(0) == Part::Values);

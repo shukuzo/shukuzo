@@ -63,15 +63,17 @@ async fn status_responder_wait_ends_when_no_request_arrives() {
 }
 
 #[tokio::test]
-async fn status_names_the_first_state_without_claiming_an_interval() {
-    for (validated, expected) in
-        [(None, "validated unavailable"), (Some(3), "validated #3"), (Some(4), "validated #4")]
-    {
-        status_at_validated_height(validated, expected).await;
+async fn status_states_the_history_and_a_refused_execution() {
+    for (gap, refused, expected) in [
+        (None, None, "History   states #0 to #4, complete"),
+        (Some(3), None, "History   states #0 to #4, gap from #3"),
+        (Some(2), Some(2), "Refused   execution at #2; a restart retries it"),
+    ] {
+        status_with_history(gap, refused, expected).await;
     }
 }
 
-async fn status_at_validated_height(validated: Option<u32>, expected: &str) {
+async fn status_with_history(gap: Option<u32>, refused: Option<u32>, expected: &str) {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut rpc = jsonrpsee::RpcModule::new(Arc::clone(&calls));
     let _ = rpc
@@ -79,7 +81,8 @@ async fn status_at_validated_height(validated: Option<u32>, expected: &str) {
             let _ = params.parse::<[(); 0]>().unwrap();
             let _ = calls.fetch_add(1, Ordering::Relaxed);
             let mut reply = status_result();
-            reply["validated"] = serde_json::json!(validated);
+            reply["history"]["gap"] = serde_json::json!(gap);
+            reply["refused"] = serde_json::json!(refused);
             reply
         })
         .unwrap();
@@ -114,8 +117,7 @@ async fn status_at_validated_height(validated: Option<u32>, expected: &str) {
     assert!(output.contains("running "), "{output}");
     assert!(output.contains("finalized #4"), "{output}");
     assert!(output.contains("drained #3"), "{output}");
-    assert!(output.contains(expected), "{output}");
-    assert!(output.lines().any(|line| line == "Kept      first state #2"), "{output}");
+    assert!(output.lines().any(|line| line == expected), "{output}");
 }
 
 fn status_result() -> serde_json::Value {
@@ -135,11 +137,10 @@ fn status_result() -> serde_json::Value {
         "phase": "waiting",
         "warp": null,
         "waiting": null,
-        "first_kept": 2,
         "drained": 3,
         "applied": 2,
-        "validated": null,
-        "execution": null
+        "history": { "from": 0, "to": 4, "gap": null },
+        "refused": null
     })
 }
 

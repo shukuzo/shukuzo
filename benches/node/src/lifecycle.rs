@@ -90,7 +90,7 @@ pub(crate) fn run() {
         .unwrap();
         let mut authorities = store.authority_set();
         for header in &headers {
-            store.close_each(|| (), |(), _| {}).unwrap();
+            store.close_all().unwrap();
             let proof = justification(header, core::slice::from_ref(&signer), 1, 0).encode();
             let finalized =
                 authorities.advance(core::slice::from_ref(header), Some(&proof)).unwrap().unwrap();
@@ -133,7 +133,7 @@ pub(crate) fn run() {
                     .unwrap();
             }
         }
-        store.close_each(|| (), |(), _| {}).unwrap();
+        store.close_all().unwrap();
         let closed = store.closed();
         drop(store);
         assert_eq!(closed.head().unwrap().unwrap().unwrap().0, BLOCKS);

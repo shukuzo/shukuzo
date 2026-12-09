@@ -115,7 +115,7 @@ fn captured_headers_preserve_head() {
             )
             .collect::<Result<Vec<_>, _>>()
             .unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::Backend);
+        assert_eq!(refused.kind(), ErrorKind::Damaged);
         std::os::unix::fs::FileExt::write_all_at(&damaged, &original[footer..], footer as u64)
             .unwrap();
         assert_eq!(rows(&closed), expected);
@@ -272,7 +272,7 @@ fn captured_bodies_preserve_bytes_and_availability() {
             .unwrap();
             store.uncheck_test(&file);
             let refused = closed.bodies(closed.blocks(), &mut crate::admission()).unwrap_err();
-            assert_eq!(refused.kind(), ErrorKind::Backend);
+            assert_eq!(refused.kind(), ErrorKind::Damaged);
             std::os::unix::fs::FileExt::write_all_at(&damaged, &original[footer..], footer as u64)
                 .unwrap();
             assert_eq!(closed.bodies(closed.blocks(), &mut crate::admission()).unwrap(), kept);

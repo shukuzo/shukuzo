@@ -21,10 +21,10 @@ pub(crate) fn run() {
         if index + 1 == FOLLOWED {
             read = Some(block.finalized.hash());
         }
-        slice.store.close_each(|| (), |(), _| {}).unwrap();
+        slice.store.close_all().unwrap();
         slice.follow(&preparation, slice::Block::followed(block));
     }
-    slice.store.close_each(|| (), |(), _| {}).unwrap();
+    slice.store.close_all().unwrap();
     let state = slice.store.state_at(read.unwrap(), TrieCacheContext::Trusted).unwrap();
     let keys: Vec<&[u8]> =
         deep.changes[FOLLOWED][&None].iter().map(|(key, _)| key.as_slice()).collect();

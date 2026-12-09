@@ -61,7 +61,7 @@ pub(crate) fn run() {
 fn awaiting(inputs: &Inputs, blocks: usize) -> Held {
     let held = finalization::held(inputs, 31);
     finalization::finalize_held(&held, inputs, 1..=31);
-    held.store.close_each(|| (), |(), _| {}).unwrap();
+    held.store.close_all().unwrap();
     finalization::hold(&held, inputs, 32..=31 + blocks);
     finalization::finalize_held(&held, inputs, 32..=31 + blocks);
     held

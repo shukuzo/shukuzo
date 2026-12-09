@@ -72,7 +72,7 @@ fn parent(inputs: &Inputs, blocks: usize, drained: bool) -> Held {
     let held = finalization::held(inputs, blocks);
     if drained {
         finalization::finalize_held(&held, inputs, 1..=blocks);
-        held.store.close_each(|| (), |(), _| {}).unwrap();
+        held.store.close_all().unwrap();
     }
     held
 }
@@ -176,7 +176,7 @@ fn commits(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool)
                 let held = finalization::held(inputs, at);
                 finalization::finalize_held(&held, inputs, 1..=at);
                 if drained {
-                    held.store.close_each(|| (), |(), _| {}).unwrap();
+                    held.store.close_all().unwrap();
                 }
                 held
             })

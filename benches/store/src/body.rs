@@ -13,10 +13,10 @@ pub(crate) fn run() {
         .map(|block| (block.finalized.header().number, block.finalized.hash()))
         .collect();
     for block in blocks {
-        slice.store.close_each(|| (), |(), _| {}).unwrap();
+        slice.store.close_all().unwrap();
         slice.commit(block);
     }
-    slice.store.close_each(|| (), |(), _| {}).unwrap();
+    slice.store.close_all().unwrap();
     let hash = |number: u32| hashes.iter().find(|(at, _)| *at == number).unwrap().1;
     // The slice's last block is the head; 8,870,592..=8,870,655 is the last closed file range.
     let (head, closed) = (hashes.last().unwrap().1, hash(8_870_623));

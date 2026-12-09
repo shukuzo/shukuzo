@@ -301,7 +301,7 @@ mod tests {
         let closing = fail(&progress, StoreError::MalformedFile { file });
         assert!(holds(&progress.ended().unwrap(), &closing));
         let waited = progress.changed().map(drop).unwrap_err();
-        assert_eq!((waited.kind(), waited.file()), (crate::ErrorKind::Backend, Some(file)));
+        assert_eq!((waited.kind(), waited.file()), (crate::ErrorKind::Damaged, Some(file)));
         assert!(own(Err(waited), &closing));
     }
 

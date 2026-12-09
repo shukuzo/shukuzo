@@ -6,7 +6,6 @@ use jsonrpsee::RpcModule;
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::ErrorObjectOwned;
 use serde::{Deserialize, Serialize};
-use shukuzo_store::execution::Trust;
 use sp_core::H256;
 use tokio::sync::watch;
 
@@ -14,8 +13,8 @@ use crate::cli::logging::{counted, duration, grouped, size};
 use crate::informant::{Status, WarpStep, warping};
 use crate::warp::Warping;
 
-// The fixed fields at their numeric maxima (879), plus the name "Shukuzo" (7) and the version "0.1.0" (5).
-pub(crate) const RESULT_BYTES: usize = 891;
+// The fixed fields at their numeric maxima (719), plus the name "Shukuzo" (7) and the version "0.1.0" (5).
+pub(crate) const RESULT_BYTES: usize = 731;
 pub(crate) const REPLY_BYTES: usize = RESULT_BYTES + 64;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -28,22 +27,11 @@ enum Phase {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Finality {
-    Warp,
-    Checked,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Execution {
-    finality: Finality,
-    through: Option<u32>,
-    receiving: u64,
-    running: u64,
-    waiting: u64,
-    paused: bool,
-    refused: u64,
+struct History {
+    from: u32,
+    to: u32,
+    gap: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -73,11 +61,10 @@ pub(crate) struct Response {
     phase: Phase,
     warp: Option<Warp>,
     waiting: Option<u32>,
-    first_kept: Option<u32>,
     drained: u32,
     applied: u32,
-    validated: Option<u32>,
-    execution: Option<Execution>,
+    history: Option<History>,
+    refused: Option<u32>,
 }
 
 fn warp_progress(warp: &Warping) -> Option<Warp> {
@@ -129,39 +116,40 @@ impl Response {
             },
             warp,
             waiting: status.waiting,
-            first_kept: status.store.first_state,
             drained: status.store.drained,
             applied: status.store.applied,
-            validated: status.store.validated,
-            execution: status.execution.as_ref().map(|status| Execution {
-                finality: match status.trust {
-                    Trust::Warp => Finality::Warp,
-                    Trust::Fold { through: _ } => Finality::Checked,
-                },
-                through: match status.trust {
-                    Trust::Warp => None,
-                    Trust::Fold { through } => Some(through),
-                },
-                receiving: u64::try_from(status.slots.receiving)
-                    .expect("a slot count fits in 64 bits"),
-                running: u64::try_from(status.slots.running).expect("a slot count fits in 64 bits"),
-                waiting: u64::try_from(status.slots.waiting).expect("a slot count fits in 64 bits"),
-                paused: status.paused,
-                refused: u64::try_from(status.slots.refused.len())
-                    .expect("a slot count fits in 64 bits"),
+            history: status.store.history.map(|history| History {
+                from: history.from,
+                to: history.to,
+                gap: history.gap,
             }),
+            refused: status
+                .execution
+                .as_ref()
+                .and_then(|status| status.slots.refused.iter().map(|refusal| refusal.block).min()),
         }
     }
 
+    /// The history line and a refused execution's, each present only with its fact.
+    fn history(&self) -> String {
+        let mut lines = String::new();
+        if let Some(History { from, to, gap }) = self.history {
+            write!(lines, "History   states #{} to #{}, ", grouped(from), grouped(to))
+                .expect("a String accepts every write");
+            match gap {
+                Some(gap) => writeln!(lines, "gap from #{}", grouped(gap)),
+                None => writeln!(lines, "complete"),
+            }
+            .expect("a String accepts every write");
+        }
+        if let Some(block) = self.refused {
+            writeln!(lines, "Refused   execution at #{}; a restart retries it", grouped(block))
+                .expect("a String accepts every write");
+        }
+        lines
+    }
+
     pub(crate) fn render(&self, uri: &url::Url) -> String {
-        let kept = match self.first_kept {
-            Some(first) => format!("Kept      first state #{}\n", grouped(first)),
-            None => String::new(),
-        };
-        let validated = match self.validated {
-            Some(height) => format!("#{}", grouped(height)),
-            None => String::from("unavailable"),
-        };
         let phase = match self.phase {
             Phase::Warp => "warp",
             Phase::Sync => "sync",
@@ -199,7 +187,7 @@ impl Response {
         format!(
             "{} {}  running {}  observed {} ago\n\n\
              Chain     best #{}  finalized #{}  {}\n\
-             Store     drained #{}  applied #{}  validated {}\n\
+             Store     drained #{}  applied #{}\n\
              {}\
              {}\n\
              Serving   RPC {}\n",
@@ -212,8 +200,7 @@ impl Response {
             counted(u64::from(self.peers), "peer"),
             grouped(self.drained),
             grouped(self.applied),
-            validated,
-            kept,
+            self.history(),
             progress,
             uri,
         )
@@ -246,7 +233,7 @@ mod tests {
     use shukuzo_test_support::{history, spec};
     use sp_core::H256;
 
-    use crate::informant::rpc::{Execution, Finality, Phase, RESULT_BYTES, Response, Warp, module};
+    use crate::informant::rpc::{History, Phase, RESULT_BYTES, Response, Warp, module};
     use crate::informant::{Status, WarpStep};
     use crate::warp::Warping;
 
@@ -404,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn status_names_the_first_served_state_after_warp() {
+    fn status_names_the_history_gap_after_warp() {
         let initial = crate::tests::chain(&[spec::small_genesis()]);
         let headers =
             history::chain(1, initial.genesis().hash(), [initial.genesis().state_root; 4]);
@@ -471,15 +458,23 @@ mod tests {
             .unwrap();
         assert_eq!(store.window().start, 0);
         let warped = observe();
-        assert_eq!(serde_json::to_value(&warped).unwrap()["first_kept"], 4);
+        assert_eq!(
+            serde_json::to_value(&warped).unwrap()["history"],
+            serde_json::json!({ "from": 0, "to": 4, "gap": 0 })
+        );
         let uri = url::Url::parse("http://127.0.0.1:9944").unwrap();
-        assert!(warped.render(&uri).lines().any(|line| line == "Kept      first state #4"));
-        assert!(serde_json::to_value(&empty).unwrap()["first_kept"].is_null());
-        assert!(!empty.render(&uri).contains("first state"));
+        assert!(
+            warped
+                .render(&uri)
+                .lines()
+                .any(|line| line == "History   states #0 to #4, gap from #0")
+        );
+        assert!(serde_json::to_value(&empty).unwrap()["history"].is_null());
+        assert!(!empty.render(&uri).contains("History"));
     }
 
     #[test]
-    fn largest_status_result_is_891_bytes() {
+    fn largest_status_result_is_731_bytes() {
         let response = Response {
             name: String::from(crate::cli::NAME),
             version: String::from(crate::cli::version()),
@@ -501,23 +496,14 @@ mod tests {
                 bytes: Some(u64::MAX),
             }),
             waiting: Some(u32::MAX),
-            first_kept: Some(u32::MAX),
             drained: u32::MAX,
             applied: u32::MAX,
-            validated: Some(u32::MAX),
-            execution: Some(Execution {
-                finality: Finality::Checked,
-                through: Some(u32::MAX),
-                receiving: u64::MAX,
-                running: u64::MAX,
-                waiting: u64::MAX,
-                paused: false,
-                refused: u64::MAX,
-            }),
+            history: Some(History { from: u32::MAX, to: u32::MAX, gap: Some(u32::MAX) }),
+            refused: Some(u32::MAX),
         };
         let encoded = serde_json::to_vec(&response).unwrap();
         assert_eq!(encoded.len(), RESULT_BYTES);
-        assert_eq!(RESULT_BYTES, 891);
+        assert_eq!(RESULT_BYTES, 731);
     }
 
     #[tokio::test]

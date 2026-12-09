@@ -199,7 +199,7 @@ pub(crate) fn bootstrapped_with(inputs: &Inputs, pruning: Pruning) -> Held {
 /// A bootstrapped and closed store holding `inputs`' first `blocks` blocks above its head.
 pub(crate) fn held(inputs: &Inputs, blocks: usize) -> Held {
     let held = bootstrapped(inputs);
-    held.store.close_each(|| (), |(), _| {}).unwrap();
+    held.store.close_all().unwrap();
     hold(&held, inputs, 1..=blocks);
     held
 }

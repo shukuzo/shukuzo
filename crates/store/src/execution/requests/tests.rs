@@ -415,7 +415,7 @@ fn refuse_future_request_ledger(recovery_required: bool) {
     }
 
     let before = std::fs::read(&path).unwrap();
-    let expected = "request ledger version 2 is newer than version 1, the newest this binary opens; \
+    let expected = "request ledger version 2 is not version 1, the one this binary opens; \
          keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it";
     let roots = if recovery_required {
         crate::store::Roots::Verified

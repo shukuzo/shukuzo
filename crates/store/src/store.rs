@@ -5853,20 +5853,14 @@ impl Store {
         close::gap::prune(self, start).map(|()| Some(start))
     }
 
-    /// Closes every committed snapshot and complete file range awaiting closing. Calls `begin`
-    /// before each attempt and `closed` after a successful closing, before pruning. Closing takes
-    /// no import lock, so commits and readers can continue through its file I/O.
-    pub fn close_each<Begun, Begin: FnMut() -> Begun, Report: FnMut(Begun, RangeInclusive<u32>)>(
-        self: &Arc<Self>,
-        mut begin: Begin,
-        mut closed: Report,
-    ) -> Result<(), StoreError> {
-        loop {
-            let begun = begin();
-            let Some(blocks) = self.close()? else { return Ok(()) };
-            closed(begun, blocks);
+    /// Closes every committed snapshot and complete file range awaiting closing, pruning after
+    /// each. Closing takes no import lock, so commits and readers can continue through its file
+    /// I/O.
+    pub fn close_all(&self) -> Result<(), StoreError> {
+        while self.close()?.is_some() {
             let _ = self.prune()?;
         }
+        Ok(())
     }
 }
 

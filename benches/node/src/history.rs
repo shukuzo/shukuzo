@@ -101,7 +101,7 @@ pub(crate) fn run() {
         .unwrap();
         let mut authorities = store.authority_set();
         for (header, proof) in headers.iter().zip(&proofs) {
-            store.close_each(|| (), |(), _| {}).unwrap();
+            store.close_all().unwrap();
             let finalized =
                 authorities.advance(core::slice::from_ref(header), Some(proof)).unwrap().unwrap();
             let _import = store.import_lock().write();
@@ -146,7 +146,7 @@ pub(crate) fn run() {
                     .unwrap();
             }
         }
-        store.close_each(|| (), |(), _| {}).unwrap();
+        store.close_all().unwrap();
         prepared.push((store, directory));
     });
     let (store, directory) = prepared.pop().unwrap();
@@ -195,7 +195,7 @@ pub(crate) fn run() {
             )
             .unwrap();
         let _ = ancestry.record().unwrap();
-        store.close_each(|| (), |(), _| {}).unwrap();
+        store.close_all().unwrap();
         prepared.push((store, directory));
     });
     let (store, backfilled) = prepared.pop().unwrap();

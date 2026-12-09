@@ -84,7 +84,7 @@ pub(crate) fn run() {
     for ((block, mut changes), finalized) in
         blocks.iter().zip(slice.changes.iter().cloned()).zip(finalized.iter().rev())
     {
-        store.close_each(|| (), |(), _| {}).unwrap();
+        store.close_all().unwrap();
         let _import = store.import_lock().write();
         let (state_version, extrinsics_version) = {
             let selected = store.state().unwrap().code(CallContext::Onchain).unwrap();
