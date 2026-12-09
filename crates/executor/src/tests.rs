@@ -167,8 +167,7 @@ fn host_bounds_errors_allocate_only_their_message() {
         .expect("linear memory");
     let mut heap = crate::Heap {
         memory,
-        pages: 1,
-        allocator: sc_allocator::FreeingBumpHeapAllocator::new(0),
+        allocator: crate::allocator::HeapAllocator::new(0),
         allocating: false,
     };
     let mut panic_message = None;

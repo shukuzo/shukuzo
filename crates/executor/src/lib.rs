@@ -6,8 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+mod allocator;
 mod wide_multiply;
 
+use allocator::HeapAllocator;
 use core::any::TypeId;
 use core::fmt;
 use core::hash::BuildHasherDefault;
@@ -16,7 +18,6 @@ use core::num::NonZeroU32;
 use core::panic::AssertUnwindSafe;
 use parity_scale_codec::{Decode as _, Encode as _};
 use parking_lot::{Condvar, Mutex};
-use sc_allocator::FreeingBumpHeapAllocator;
 use sc_executor::RuntimeVersionOf;
 use sc_executor::error::{Backtrace, Error, MessageWithBacktrace, WasmError};
 use sc_executor_common::runtime_blob::RuntimeBlob;
@@ -446,10 +447,7 @@ struct Guest {
 
 struct Heap {
     memory: wasmtime::Memory,
-    /// Fixed page count of `memory`, validated once at instantiation: a static heap's minimum
-    /// equals its maximum (`runtime_blob.rs:169-172`).
-    pages: u32,
-    allocator: FreeingBumpHeapAllocator,
+    allocator: HeapAllocator,
     /// Set while the allocator runs, so an allocation that unwinds leaves it set.
     allocating: bool,
 }
@@ -459,13 +457,6 @@ struct Heap {
 struct HostCall<'caller> {
     heap: Option<(&'caller mut [u8], &'caller mut Heap)>,
     panic_message: &'caller mut Option<String>,
-}
-
-/// The instance's linear memory as the allocator sees it: fixed, because a static heap's minimum is
-/// its maximum (`runtime_blob.rs:169-172`).
-struct Linear<'memory> {
-    bytes: &'memory mut [u8],
-    pages: u32,
 }
 
 impl<H> Clone for Executor<H> {
@@ -916,7 +907,7 @@ fn invoke(
         return Err(CallError::InvalidExportSignature);
     };
     // reason: the SDK reads `__heap_base` as `heap_base as u32` (`instance_wrapper.rs:182`).
-    let mut allocator = FreeingBumpHeapAllocator::new(heap_base.cast_unsigned());
+    let mut allocator = HeapAllocator::new(heap_base.cast_unsigned());
     let memory_type = memory.ty(&store);
     let bytes = memory.data_mut(&mut store);
     let pages =
@@ -929,8 +920,7 @@ fn invoke(
     let Ok(length) = WordSize::try_from(data.len()) else {
         return Err(CallError::InputTooLarge);
     };
-    let pointer =
-        allocator.allocate(&mut Linear { bytes, pages }, length).map_err(CallError::Allocate)?;
+    let pointer = allocator.allocate(bytes, length).map_err(CallError::Allocate)?;
     let Some(slot) = checked_range(usize::from(pointer), data.len(), bytes.len())
         .and_then(|range| bytes.get_mut(range))
     else {
@@ -941,7 +931,7 @@ fn invoke(
         reason = "slot has data.len() bytes: checked_range cut it to that length"
     )]
     slot.copy_from_slice(data);
-    store.data_mut().heap = Some(Heap { memory, pages, allocator, allocating: false });
+    store.data_mut().heap = Some(Heap { memory, allocator, allocating: false });
     let result = call_entry(&mut store, &entry, (u32::from(pointer), length))?;
     let (output, output_length) = sp_runtime_interface::unpack_ptr_and_len(result);
     let output_bytes = memory.data(&store);
@@ -1418,7 +1408,7 @@ fn malloc(mut caller: Caller<'_, Guest>, size: u32) -> wasmtime::Result<u32> {
                 return refused_malloc(Err(HostError::MissingHeap));
             };
             heap.allocating = true;
-            let pointer = heap.allocator.allocate(&mut Linear { bytes, pages: heap.pages }, size);
+            let pointer = heap.allocator.allocate(bytes, size);
             heap.allocating = false;
             match pointer {
                 Ok(pointer) => Ok(u32::from(pointer)),
@@ -1438,9 +1428,7 @@ fn free(mut caller: Caller<'_, Guest>, pointer: u32) -> wasmtime::Result<()> {
                 return refused_free(Err(HostError::MissingHeap));
             };
             heap.allocating = true;
-            let freed = heap
-                .allocator
-                .deallocate(&mut Linear { bytes, pages: heap.pages }, Pointer::new(pointer));
+            let freed = heap.allocator.deallocate(bytes, Pointer::new(pointer));
             heap.allocating = false;
             match freed {
                 Ok(()) => Ok(()),
@@ -1810,7 +1798,7 @@ impl HostCall<'_> {
     fn allocate(&mut self, size: WordSize) -> Result<Pointer<u8>, HostError> {
         let (bytes, heap) = self.heap()?;
         heap.allocating = true;
-        let pointer = heap.allocator.allocate(&mut Linear { bytes, pages: heap.pages }, size);
+        let pointer = heap.allocator.allocate(bytes, size);
         heap.allocating = false;
         pointer.map_err(HostError::Allocate)
     }
@@ -1819,7 +1807,7 @@ impl HostCall<'_> {
     fn deallocate(&mut self, pointer: Pointer<u8>) -> Result<(), HostError> {
         let (bytes, heap) = self.heap()?;
         heap.allocating = true;
-        let freed = heap.allocator.deallocate(&mut Linear { bytes, pages: heap.pages }, pointer);
+        let freed = heap.allocator.deallocate(bytes, pointer);
         heap.allocating = false;
         freed.map_err(HostError::Deallocate)
     }
@@ -1858,29 +1846,6 @@ impl FunctionContext for HostCall<'_> {
 
     fn register_panic_error_message(&mut self, message: &str) {
         *self.panic_message = Some(String::from(message));
-    }
-}
-
-impl sc_allocator::Memory for Linear<'_> {
-    fn with_access_mut<R>(&mut self, run: impl FnOnce(&mut [u8]) -> R) -> R {
-        run(self.bytes)
-    }
-
-    fn with_access<R>(&self, run: impl FnOnce(&[u8]) -> R) -> R {
-        run(self.bytes)
-    }
-
-    // plainstyle-allow(erased-error): the allocator's `Memory` trait declares `Result<(), ()>`.
-    fn grow(&mut self, _: u32) -> Result<(), ()> {
-        Err(())
-    }
-
-    fn pages(&self) -> u32 {
-        self.pages
-    }
-
-    fn max_pages(&self) -> Option<u32> {
-        Some(self.pages)
     }
 }
 
