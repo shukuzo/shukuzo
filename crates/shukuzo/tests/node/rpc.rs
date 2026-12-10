@@ -8,7 +8,6 @@ mod babe;
 pub(crate) mod differential;
 mod ethereum;
 mod keystore;
-mod local;
 mod payment;
 #[path = "../../../../docs/types/read_proof.rs"]
 mod read_proof_example;
@@ -28,7 +27,6 @@ use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockSt
 use sc_client_api::{CallExecutor as _, ExecutorProvider as _, Finalizer as _, HeaderBackend as _};
 use sc_rpc::SubscriptionTaskExecutor;
 use sc_rpc_api::DenyUnsafe;
-use sc_rpc_api::offchain::OffchainApiServer as _;
 use sc_service::config::PrometheusConfig;
 use sc_service::{ChainSpec, RpcHandlers, TaskManager};
 use serde_json::{Value, json};
@@ -36,7 +34,6 @@ use shukuzo_core::block::Header;
 use shukuzo_node::{cli, service};
 use shukuzo_store::Store;
 use shukuzo_test_support::{generated, history, runtime};
-use sp_core::offchain::storage::InMemOffchainStorage;
 use sp_core::traits::CallContext;
 use sp_core::{H256, OpaqueMetadata, Pair as _};
 use sp_runtime::BuildStorage as _;
@@ -483,17 +480,11 @@ async fn read_only_local_methods_match_sdk() {
         let directory = shukuzo_test_utils::directory::scratch();
         let node = start(directory.path(), genesis(), &["--sync=full", flag], None);
         let mut sdk = node.sdk(&["--sync=full"], policy);
-        sdk.merge(sc_rpc::offchain::Offchain::new(InMemOffchainStorage::default()).into_rpc())
-            .unwrap();
         for (method, params) in [
             ("author_hasKey", json!(["0x", "babe"])),
             ("author_hasKey", json!(["0x0102", "bad"])),
             ("author_hasSessionKeys", json!(["0x"])),
             ("author_hasSessionKeys", json!(["0x010203"])),
-            ("offchain_localStorageGet", json!(["PERSISTENT", "0x"])),
-            ("offchain_localStorageGet", json!(["PERSISTENT", "0x0102"])),
-            ("offchain_localStorageGet", json!(["LOCAL", "0x"])),
-            ("offchain_localStorageGet", json!(["LOCAL", "0x0102"])),
         ] {
             let request = json!({
                 "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
@@ -1012,8 +1003,8 @@ async fn status_metrics_preserve_sdk_descriptors_and_global_registrations() {
 
 /// The node serves exactly the set an SDK node mounts through `gen_rpc_module` under the same
 /// sc-cli pruning flags, from which the store's pruning is parsed too, with `rpc_methods`,
-/// `substrate-frame-rpc-system`, `shukuzo_status`, the Ethereum manifest's served methods and
-/// offchain storage added: `archive_v1` under `--state-pruning archive-canonical` over
+/// `substrate-frame-rpc-system`, `shukuzo_status`, and the Ethereum manifest's served methods
+/// added: `archive_v1` under `--state-pruning archive-canonical` over
 /// a genesis first hard fork, as on an SDK archive node; not without pruning flags, over a genesis
 /// first hard fork or a later one, nor under `--state-pruning N`, as an SDK node without archive
 /// state pruning leaves it out. Both payment queries and the Subtensor queries
@@ -1055,19 +1046,10 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
             .map(|method| method.as_str().unwrap().to_owned())
             .collect::<BTreeSet<_>>();
 
-        let mut sdk_methods = node.sdk(flags, DenyUnsafe::Yes);
-        sdk_methods
-            .merge(sc_rpc::offchain::Offchain::new(InMemOffchainStorage::default()).into_rpc())
-            .unwrap();
-        for name in [
-            "author_hasKey",
-            "author_insertKey",
-            "author_rotateKeys",
-            "author_hasSessionKeys",
-            "offchain_localStorageGet",
-            "offchain_localStorageSet",
-            "offchain_localStorageClear",
-        ] {
+        let sdk_methods = node.sdk(flags, DenyUnsafe::Yes);
+        for name in
+            ["author_hasKey", "author_insertKey", "author_rotateKeys", "author_hasSessionKeys"]
+        {
             assert!(served.contains(name), "{name}: {served:?}");
         }
         assert!(served.contains("author_submitExtrinsic"));
@@ -1085,7 +1067,14 @@ async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
         assert_eq!(served.contains("archive_v1_call"), archive);
         assert!(served.contains("payment_queryInfo"));
         assert!(served.contains("payment_queryFeeDetails"));
-        for method in ["subnetInfo_getSubnetEmissionWeights"].into_iter().chain(
+        for method in [
+            "subnetInfo_getSubnetEmissionWeights",
+            "offchain_localStorageGet",
+            "offchain_localStorageSet",
+            "offchain_localStorageClear",
+        ]
+        .into_iter()
+        .chain(
             manifest["methods"]
                 .as_array()
                 .unwrap()

@@ -1357,7 +1357,6 @@ mod tests {
             let (run, config) = startup_service(&chain_path, directory.path(), &key);
             assert!(!key.exists());
             assert!(!data.join("executor").exists());
-            assert!(!data.join("offchain").exists());
             let (mut opened, mut tasks) = (None, None);
             let error = tokio::time::timeout(
                 ANSWER,

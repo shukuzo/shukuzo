@@ -1283,7 +1283,6 @@ fn execution_format_refusal(artifact: ForeignExecution, check: bool) {
         assert!(&after[path] == bytes, "{}", path.display());
     }
     assert!(!path.parent().unwrap().join("executor").exists());
-    assert!(!path.parent().unwrap().join("offchain").exists());
     assert!(!key.exists());
 }
 

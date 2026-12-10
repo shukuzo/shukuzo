@@ -13,7 +13,6 @@ pub(crate) mod concurrency;
 mod eth;
 pub(crate) mod keys;
 pub(crate) mod keystore;
-pub(crate) mod local;
 pub(crate) mod memo;
 mod payment;
 pub(crate) mod point;
@@ -88,8 +87,6 @@ pub(crate) enum RpcError {
         /// The response limit, in bytes.
         maximum: usize,
     },
-    /// A local offchain storage method failed; the inner error says why.
-    Local(local::LocalError),
     /// A value's JSON length could not be measured.
     Measure(serde_json::Error),
     /// An unsubscription is called on a connection without subscriptions.
@@ -135,7 +132,6 @@ impl From<RpcError> for ErrorObjectOwned {
             RpcError::ExceededBatch { maximum } => {
                 jsonrpsee::types::error::reject_too_big_batch_response(maximum)
             }
-            RpcError::Local(source) => Self::from(source),
             RpcError::Measure(source) => Self::owned(-32603, format!("{source}"), None::<()>),
             RpcError::NoSubscriptions => Self::from(ErrorCode::InternalError),
             RpcError::Payment(source) => Self::from(source),
@@ -190,12 +186,6 @@ impl From<chain::error::Error> for RpcError {
 impl From<eth::EthError> for RpcError {
     fn from(source: eth::EthError) -> Self {
         Self::Eth(source)
-    }
-}
-
-impl From<local::LocalError> for RpcError {
-    fn from(source: local::LocalError) -> Self {
-        Self::Local(source)
     }
 }
 
@@ -396,7 +386,6 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     // started without pruning flags selects the SDK's JSON-RPC set by its own.
     let (state_pruning, blocks_pruning) = crate::cli::pruning::sdk(backend.pruning());
     let state_pruning = Some(state_pruning);
-    let local = local::module(&config.data_path, backend.sync()).map_err(application)?;
     let babe = keystore::babe::module(
         Arc::clone(&client),
         Arc::clone(&backend),
@@ -481,7 +470,6 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     )
     .map_err(application)?;
     replace(&mut module, ethereum).map_err(application)?;
-    module.merge(local).map_err(application)?;
     module.merge(babe).map_err(application)?;
     let spawner: sc_rpc::SubscriptionTaskExecutor = Arc::new(task_manager.spawn_handle());
     let mut entries = point::entries(

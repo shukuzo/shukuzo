@@ -5449,12 +5449,6 @@ impl Store {
         &self.core.pruning
     }
 
-    /// How the store makes its files durable, as it was opened with; the node's own files
-    /// beside it synchronize through it too.
-    pub fn sync(&self) -> crate::sync::Effects {
-        self.core.writes.effects
-    }
-
     /// The chain inputs the store was opened with.
     pub fn chain(&self) -> &Arc<Chain> {
         &self.chain
