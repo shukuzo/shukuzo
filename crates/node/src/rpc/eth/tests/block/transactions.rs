@@ -343,7 +343,7 @@ async fn transaction_by_number_admits_header_and_status_reads_with_one_serving_p
     let registry = substrate_prometheus_endpoint::Registry::new();
     let (server, methods) = crate::rpc::server::start(
         &Arc::downgrade(&node.store),
-        crate::rpc::server::bind(&configuration, &handle).unwrap(),
+        crate::rpc::server::bind(&configuration).unwrap(),
         Some(&registry),
         &handle,
         node.module.clone(),

@@ -169,7 +169,7 @@ pub(crate) fn closing_commit(
 /// port together, also on a dual-stack Linux host.
 #[tokio::test]
 async fn wildcard_listeners_share_their_port() {
-    let ipv4 = crate::listener::listen(
+    let ipv4 = crate::listener::bind(
         "IPv4",
         "--port",
         &"0.0.0.0:0".parse().unwrap(),
@@ -179,11 +179,11 @@ async fn wildcard_listeners_share_their_port() {
     .unwrap();
     let mut ipv6: core::net::SocketAddr = "[::]:0".parse().unwrap();
     ipv6.set_port(ipv4.local_addr().unwrap().port());
-    assert!(
-        crate::listener::listen("IPv6", "--port", &ipv6, crate::listener::Presence::Required)
-            .unwrap()
-            .is_some()
-    );
+    let ipv6 = crate::listener::bind("IPv6", "--port", &ipv6, crate::listener::Presence::Required)
+        .unwrap()
+        .unwrap();
+    let _ipv4 = crate::listener::listen(ipv4).unwrap();
+    let _ipv6 = crate::listener::listen(ipv6).unwrap();
 }
 
 #[test]

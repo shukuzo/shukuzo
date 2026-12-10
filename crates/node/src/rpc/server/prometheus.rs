@@ -34,12 +34,6 @@ const TASKS: usize = MAX_CONNECTIONS * STREAMS as usize;
 #[cfg(test)]
 mod tests;
 
-/// The registry and its listening socket, bound before the store opens.
-pub(crate) struct Bound {
-    listener: TcpListener,
-    registry: Registry,
-}
-
 /// What a request path asks for.
 #[derive(Clone, Copy)]
 enum Route {
@@ -79,16 +73,15 @@ impl Scrape {
     }
 }
 
-pub(crate) fn bind(address: &SocketAddr, registry: Registry) -> io::Result<Bound> {
+pub(crate) fn bind(address: &SocketAddr) -> io::Result<crate::listener::Socket> {
     // reason: a non-optional listener either binds or returns its error.
-    let listener = crate::listener::listen(
+    Ok(crate::listener::bind(
         "Prometheus",
         "--prometheus-port",
         address,
         crate::listener::Presence::Required,
     )?
-    .expect("a non-optional listener yields a socket");
-    Ok(Bound { listener, registry })
+    .expect("a non-optional listener yields a socket"))
 }
 
 /// Hyper's stream futures arrive at their listener, which polls and drops all of them itself.
@@ -139,67 +132,60 @@ async fn drive(
     }
 }
 
-impl Bound {
-    /// The address the listener took, which is where a port of 0 resolved.
-    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
-    }
-
-    pub(crate) async fn serve(
-        self,
-        first_request: Duration,
-        serving: Arc<Semaphore>,
-        hasher: shukuzo_store::SeedableRandomState,
-    ) -> Result<(), BoxError> {
-        let bound = self.local_addr()?;
-        let scrape = Arc::new(Scrape::new(self.registry, serving));
-        let sockets =
-            crate::sockets::Sockets::new(MAX_CONNECTIONS, MAX_CONNECTIONS, first_request, hasher);
-        let (sender, mut receiver) = mpsc::channel(TASKS);
-        let mut server = hyper_util::server::conn::auto::Builder::new(Executor(sender));
-        let _ = server.http1().timer(TokioTimer::new()).header_read_timeout(first_request);
-        let _ = server
-            .http2()
-            .timer(TokioTimer::new())
-            .max_concurrent_streams(u32::from(STREAMS))
-            .keep_alive_interval(crate::sockets::KEEPALIVE)
-            .keep_alive_timeout(crate::sockets::KEEPALIVE_TIMEOUT);
-        let mut tasks = FuturesUnordered::new();
-        crate::cli::logging::event::Serving::Prometheus { addresses: &format!("{bound}") }.emit();
-        // reason: keep the accept retry delay while the listener services other connections.
-        let mut accepted = core::pin::pin!(crate::listener::accept(&self.listener));
-        loop {
-            tokio::select! {
-                (io, address) = accepted.as_mut() => {
-                    accepted.set(crate::listener::accept(&self.listener));
-                    let Some(socket) = sockets.admit(&address.ip()) else {
-                        continue;
-                    };
-                    let progress = Arc::new(Progress::default());
-                    let io = Socket {
-                        io,
-                        socket,
-                        progress: Arc::clone(&progress),
-                        writing: None,
-                    };
-                    let scrape = Arc::clone(&scrape);
-                    let (outputs, waiting) = mpsc::channel(usize::from(STREAMS));
-                    let service = hyper::service::service_fn(move |request: http::Request<Incoming>| {
-                        let active = progress.request(request.version());
-                        let answer = answer(request, Arc::clone(&scrape), outputs.clone());
-                        async move {
-                            let _active_guard = active;
-                            answer.await
-                        }
-                    });
-                    let connection = server
-                        .serve_connection_with_upgrades(TokioIo::new(io), service)
-                        .into_owned();
-                    tasks.push(drive(connection, waiting).boxed());
-                }
-                Some(task) = receiver.recv() => tasks.push(task),
-                Some(()) = tasks.next() => {}
+pub(crate) async fn serve(
+    listener: std::net::TcpListener,
+    registry: Registry,
+    first_request: Duration,
+    serving: Arc<Semaphore>,
+    hasher: shukuzo_store::SeedableRandomState,
+) -> Result<(), BoxError> {
+    let listener = TcpListener::from_std(listener)?;
+    let scrape = Arc::new(Scrape::new(registry, serving));
+    let sockets =
+        crate::sockets::Sockets::new(MAX_CONNECTIONS, MAX_CONNECTIONS, first_request, hasher);
+    let (sender, mut receiver) = mpsc::channel(TASKS);
+    let mut server = hyper_util::server::conn::auto::Builder::new(Executor(sender));
+    let _ = server.http1().timer(TokioTimer::new()).header_read_timeout(first_request);
+    let _ = server
+        .http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(u32::from(STREAMS))
+        .keep_alive_interval(crate::sockets::KEEPALIVE)
+        .keep_alive_timeout(crate::sockets::KEEPALIVE_TIMEOUT);
+    let mut tasks = FuturesUnordered::new();
+    // reason: keep the accept retry delay while the listener services other connections.
+    let mut accepted = core::pin::pin!(crate::listener::accept(&listener));
+    loop {
+        tokio::select! {
+            (io, address) = accepted.as_mut() => {
+                accepted.set(crate::listener::accept(&listener));
+                let Some(socket) = sockets.admit(&address.ip()) else {
+                    continue;
+                };
+                let progress = Arc::new(Progress::default());
+                let io = Socket {
+                    io,
+                    socket,
+                    progress: Arc::clone(&progress),
+                    writing: None,
+                };
+                let scrape = Arc::clone(&scrape);
+                let (outputs, waiting) = mpsc::channel(usize::from(STREAMS));
+                let service = hyper::service::service_fn(move |request: http::Request<Incoming>| {
+                    let active = progress.request(request.version());
+                    let answer = answer(request, Arc::clone(&scrape), outputs.clone());
+                    async move {
+                        let _active_guard = active;
+                        answer.await
+                    }
+                });
+                let connection = server
+                    .serve_connection_with_upgrades(TokioIo::new(io), service)
+                    .into_owned();
+                tasks.push(drive(connection, waiting).boxed());
             }
+            Some(task) = receiver.recv() => tasks.push(task),
+            Some(()) = tasks.next() => {}
         }
     }
 }

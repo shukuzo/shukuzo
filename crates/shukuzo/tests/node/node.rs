@@ -129,9 +129,16 @@ pub(crate) fn store(
         cli::pruning::Existence::New
     };
     let pruning = cli::pruning::parse(command.run().pruning, existence);
+    let inputs = service::inputs(config)?;
+    service::data_directories(
+        config.base_path.path(),
+        &config.data_path.join("executor"),
+        shukuzo_store::sync::testing::observed,
+    )?;
     let (store, _) = service::open_admitted(
         config,
         admission,
+        inputs,
         chain,
         pruning,
         service::resources(

@@ -63,7 +63,7 @@ fn genesis() -> (H256, u32) {
 }
 
 pub(crate) fn rpc_listeners(config: &sc_service::Configuration) -> service::Listeners {
-    service::listen(config, || tokio::time::Instant::now().into_std(), [7, 19]).unwrap()
+    service::reserve(config, || tokio::time::Instant::now().into_std(), [7, 19]).unwrap()
 }
 
 /// A started node, with the parts an SDK node's own JSON-RPC set is built over.

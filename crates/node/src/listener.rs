@@ -3,9 +3,11 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketType};
 use sc_network::Multiaddr;
 use sc_network::multiaddr::Protocol;
 use std::io;
+use std::os::fd::OwnedFd;
 use tokio::net::{TcpListener, TcpStream};
 
 /// The wait before accepting again after a failure of the listener itself, such as descriptor
@@ -14,7 +16,22 @@ const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 
 /// The backlog mio's `TcpListener::bind` gives a listener, the standard library's
 /// (`mio` `net/tcp/listener.rs:85-93`).
-const BACKLOG: u32 = 128;
+const BACKLOG: i32 = 128;
+
+/// A TCP socket reserved at its address, not yet listening.
+#[derive(Debug)]
+pub struct Socket(OwnedFd);
+
+impl Socket {
+    /// The address the socket bound, with a port of 0 resolved.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error if the bound address cannot be read.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(SocketAddr::try_from(rustix::net::getsockname(&self.0)?)?)
+    }
+}
 
 /// Whether a listener may be left out when the host has no interface for its address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,21 +42,26 @@ pub enum Presence {
     Required,
 }
 
-/// The `name` listener at `address`, which `flag` sets, bound as mio's `TcpListener::bind` binds
-/// one.
+/// Reserves the `name` socket at `address`, which `flag` sets, bound as mio's `TcpListener::bind`
+/// binds one, without listening.
 ///
 /// An IPv6 socket is bound to IPv6 alone: a dual-stack `[::]` holds its port on IPv4 too, so
-/// beside `0.0.0.0` at the same port its bind fails on Linux. An `Optional` address the host has no interface for
-/// is `None`, as sc-rpc-server leaves an optional endpoint out; every other refusal, an address in
-/// use among them, names the listener, its address and its flag. Called within a Tokio runtime.
-pub fn listen(
+/// beside `0.0.0.0` at the same port its bind fails on Linux. An `Optional` address the host has no
+/// interface for is `None`, as sc-rpc-server leaves an optional endpoint out; every other refusal,
+/// an address in use among them, names the listener, its address and its flag.
+///
+/// # Errors
+///
+/// Returns an error naming the listener, its address and its flag when a required bind fails or an
+/// optional bind fails for a reason other than an absent interface.
+pub fn bind(
     name: &str,
     flag: &str,
     address: &SocketAddr,
     presence: Presence,
-) -> io::Result<Option<TcpListener>> {
-    match bind(address) {
-        Ok(listener) => Ok(Some(listener)),
+) -> io::Result<Option<Socket>> {
+    match reserve(address) {
+        Ok(socket) => Ok(Some(socket)),
         Err(error)
             if presence == Presence::Optional
                 && (error.kind() == io::ErrorKind::AddrNotAvailable
@@ -56,18 +78,40 @@ pub fn listen(
     }
 }
 
-fn bind(address: &SocketAddr) -> io::Result<TcpListener> {
-    let socket = match address {
-        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
-        SocketAddr::V6(_) => {
-            let socket = tokio::net::TcpSocket::new_v6()?;
-            rustix::net::sockopt::set_ipv6_v6only(&socket, true)?;
-            socket
-        }
+/// Starts listening on a reserved socket, returning a non-blocking standard listener ready to
+/// register with a Tokio runtime (`TcpListener::from_std`).
+///
+/// # Errors
+///
+/// Returns the OS error if listening fails.
+pub fn listen(socket: Socket) -> io::Result<std::net::TcpListener> {
+    if let Err(error) = rustix::net::listen(&socket.0, BACKLOG) {
+        let error = io::Error::from(error);
+        return match socket.local_addr() {
+            Ok(address) => {
+                Err(io::Error::new(error.kind(), format!("listen at {address}: {error}")))
+            }
+            Err(_) => Err(error),
+        };
+    }
+    let listener = std::net::TcpListener::from(socket.0);
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn reserve(address: &SocketAddr) -> io::Result<Socket> {
+    let domain = match address {
+        SocketAddr::V4(_) => AddressFamily::INET,
+        SocketAddr::V6(_) => AddressFamily::INET6,
     };
-    socket.set_reuseaddr(true)?;
-    socket.bind(*address)?;
-    socket.listen(BACKLOG)
+    let socket = rustix::net::socket(domain, SocketType::STREAM, None)?;
+    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
+    if address.is_ipv6() {
+        rustix::net::sockopt::set_ipv6_v6only(&socket, true)?;
+    }
+    rustix::net::sockopt::set_socket_reuseaddr(&socket, true)?;
+    rustix::net::bind(&socket, address)?;
+    Ok(Socket(socket))
 }
 
 /// The socket a TCP or WebSocket listen address names, as litep2p reads a listen address

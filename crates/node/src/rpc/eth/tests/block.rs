@@ -143,7 +143,7 @@ async fn coinbase_answers_uncached_with_one_serving_permit() {
     let handle = tokio::runtime::Handle::current();
     let (server, methods) = crate::rpc::server::start(
         &Arc::downgrade(&node.store),
-        crate::rpc::server::bind(&configuration, &handle).unwrap(),
+        crate::rpc::server::bind(&configuration).unwrap(),
         None,
         &handle,
         node.module.clone(),

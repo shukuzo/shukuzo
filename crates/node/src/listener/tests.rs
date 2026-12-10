@@ -5,7 +5,7 @@ use std::io;
 use futures::FutureExt as _;
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::listener::{accept, retry};
+use crate::listener::{Presence, accept, bind, listen, retry};
 
 #[tokio::test]
 async fn connection_errors_retry_without_waiting() {
@@ -86,4 +86,20 @@ async fn descriptor_backoff_leaves_another_listener_free_to_accept() {
         }
     }
     assert!(futures::poll!(waiting.as_mut()).is_pending());
+}
+
+#[tokio::test]
+async fn reserved_socket_refuses_connections_until_listen() {
+    let socket = bind("test", "--port", &"127.0.0.1:0".parse().unwrap(), Presence::Required)
+        .unwrap()
+        .unwrap();
+    let address = socket.local_addr().unwrap();
+    let refused = TcpStream::connect(address).await.unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+
+    let listener = TcpListener::from_std(listen(socket).unwrap()).unwrap();
+    let client = TcpStream::connect(address).await.unwrap();
+    let (accepted, peer) = accept(&listener).await;
+    assert_eq!(peer, client.local_addr().unwrap());
+    assert_eq!(accepted.local_addr().unwrap(), address);
 }

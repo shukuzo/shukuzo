@@ -329,29 +329,24 @@ impl Bound {
     }
 }
 
-/// One JSON-RPC endpoint and the listener bound at its address.
+/// One JSON-RPC endpoint and the reserved socket bound at its address.
 struct EndpointListener {
     endpoint: RpcEndpoint,
-    listener: std::net::TcpListener,
+    listener: listener::Socket,
     address: SocketAddr,
 }
 
 const _: () = assert!(
     size_of::<EndpointListener>()
-        == (size_of::<RpcEndpoint>()
-            + size_of::<std::net::TcpListener>()
-            + size_of::<SocketAddr>())
-        .next_multiple_of(align_of::<EndpointListener>())
+        == (size_of::<RpcEndpoint>() + size_of::<listener::Socket>() + size_of::<SocketAddr>())
+            .next_multiple_of(align_of::<EndpointListener>())
 );
 
-/// Binds `config`'s addresses, or sc-rpc-server's localhost pair at its port where it states none
-/// (`lib.rs:130-140`), each through `listener::listen`: an optional address the host has no
+/// Reserves `config`'s addresses, or sc-rpc-server's localhost pair at its port where it states
+/// none (`lib.rs:130-140`), each through `listener::bind`: an optional address the host has no
 /// interface for is left out, and any other refusal names the listener and its address. Every
 /// endpoint serves with `config`'s own limits, which are the node's one statement of them.
-pub(crate) fn bind(
-    config: &RpcConfiguration,
-    runtime: &tokio::runtime::Handle,
-) -> Result<Bound, BoxError> {
+pub(crate) fn bind(config: &RpcConfiguration) -> Result<Bound, BoxError> {
     let addresses: Vec<(SocketAddr, bool)> = match &config.addr {
         Some(endpoints) => {
             endpoints.iter().map(|endpoint| (endpoint.listen_addr, endpoint.is_optional)).collect()
@@ -361,11 +356,10 @@ pub(crate) fn bind(
             (SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), config.port), true),
         ],
     };
-    let _runtime_guard = runtime.enter();
     let mut bound = Vec::new();
     for (listen_addr, is_optional) in addresses {
         let presence = if is_optional { Presence::Optional } else { Presence::Required };
-        let Some(listener) = listener::listen("JSON-RPC", "--rpc-port", &listen_addr, presence)?
+        let Some(listener) = listener::bind("JSON-RPC", "--rpc-port", &listen_addr, presence)?
         else {
             tracing::debug!(target: "rpc", "Optional RPC address {listen_addr} unavailable");
             continue;
@@ -387,7 +381,7 @@ pub(crate) fn bind(
             cors: config.cors.clone(),
             rpc_methods: config.methods,
         };
-        bound.push(EndpointListener { endpoint, listener: listener.into_std()?, address });
+        bound.push(EndpointListener { endpoint, listener, address });
     }
     if bound.is_empty() {
         return Err(BoxError::from(std::io::Error::new(
@@ -469,8 +463,6 @@ pub(crate) fn start(
         let sockets = crate::sockets::Sockets::new(maximum, maximum, first_request, hasher);
         serve_endpoint(store, runtime, &methods, &threads, &stopping, item, sockets)?;
     }
-    let separator = if addresses.len() == 1 { "," } else { "" };
-    tracing::info!(target: "rpc", "Running JSON-RPC server: addr={}{separator}", addresses.iter().map(|address| format!("{address}")).collect::<Vec<_>>().join(","));
     Ok((Server { addresses, stop: Stopped(Arc::new(stop)) }, methods))
 }
 
@@ -561,6 +553,7 @@ fn serve_endpoint(
     sockets: crate::sockets::Sockets,
 ) -> Result<(), BoxError> {
     let EndpointListener { endpoint, listener, address } = item;
+    let listener = listener::listen(listener)?;
     let cors = match endpoint.cors {
         Some(origins) => Cors::Listed(
             origins.into_iter().map(http::HeaderValue::try_from).collect::<Result<Vec<_>, _>>()?,
@@ -583,7 +576,6 @@ fn serve_endpoint(
         trust_proxy_headers: endpoint.rate_limit_trust_proxy_headers,
         whitelist: endpoint.rate_limit_whitelisted_ips,
     });
-    tracing::info!(target: "rpc", "HTTP pipelining at {address}: queued input is limited to {} bytes; exceeding it closes the connection and cancels its pending call; read replies before sending more requests", endpoint.input_limit());
     // reason: an endpoint the node serves on is a task it cannot run without; its failure
     // ends the node instead of the endpoint going silently.
     #[expect(

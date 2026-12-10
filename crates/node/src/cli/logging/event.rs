@@ -120,7 +120,7 @@ impl Settling {
                 tracing::info!(target: "shukuzo::store", "Recovering")
             }
             Self::Finishing { from, to } => {
-                tracing::debug!(target: "shukuzo::store", from = *from, to = *to, "Finishing")
+                tracing::info!(target: "shukuzo::store", from = *from, to = *to, "Finishing")
             }
             Self::Validating => {
                 tracing::info!(target: "shukuzo::store", "Validating")
@@ -615,6 +615,12 @@ pub enum Warning<'text> {
         path: &'text str,
         cause: &'text (dyn core::error::Error + 'static),
     },
+    /// A peer spent its duplicate block-request budget.
+    Spent {
+        peer: &'text str,
+        from: &'text str,
+        max: u32,
+    },
 }
 
 impl Warning<'_> {
@@ -664,6 +670,15 @@ impl Warning<'_> {
                     discarded = *path,
                     cause = *cause,
                     "Checkpoint"
+                )
+            }
+            Self::Spent { peer, from, max } => {
+                tracing::warn!(
+                    target: "shukuzo::sync",
+                    peer = *peer,
+                    from = *from,
+                    max = *max,
+                    "Spent"
                 )
             }
         }
@@ -736,7 +751,7 @@ impl Ending<'_> {
                 )
             }
             Self::Held { holders } => {
-                tracing::info!(target: "shukuzo::node", held = *holders, "Waiting")
+                tracing::warn!(target: "shukuzo::node", held = *holders, "Waiting")
             }
             Self::Stopped { block, uptime_ms, running } => {
                 tracing::info!(

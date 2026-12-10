@@ -259,8 +259,10 @@ fn every_event_states_its_fields() {
         event::Execution::Retired { at: 1023 }.emit();
         event::Warning::DescriptorLimit { limit: 1024, recommended: 10_000 }.emit();
         event::Warning::DescriptorError { error: &error, recommended: 10_000 }.emit();
+        event::Warning::Spent { peer: "12D3KooWtest", from: "10", max: 128 }.emit();
         event::Ending::Waiting { tasks: "closing", closing: Some((1023, 2047)), seconds: 59 }
             .emit();
+        event::Ending::Held { holders: "closing" }.emit();
         event::Ending::Stopped { block: None, uptime_ms: 61_000, running: Some("closing") }.emit();
     });
     assert_eq!(
@@ -274,7 +276,7 @@ fn every_event_states_its_fields() {
             " INFO shukuzo::node: Options no_effect=\"--name, --sync\"",
             " INFO shukuzo::store: Pruning archive=\"archive-canonical\"",
             " INFO shukuzo::store: Recovering",
-            "DEBUG shukuzo::store: Finishing from=1023 to=2047",
+            " INFO shukuzo::store: Finishing from=1023 to=2047",
             " INFO shukuzo::store: Validating",
             " INFO shukuzo::network: Connected peers=8 ms=2900",
             " INFO shukuzo::network: Connected peers=1",
@@ -288,7 +290,9 @@ fn every_event_states_its_fields() {
             "DEBUG shukuzo::sync: Execution discarded=1023",
             " WARN shukuzo::node: Descriptors limit=1024 recommended=10000",
             " WARN shukuzo::node: Descriptors error=setrlimit refused recommended=10000",
+            " WARN shukuzo::sync: Spent peer=\"12D3KooWtest\" from=\"10\" max=128",
             " INFO shukuzo::node: Waiting tasks=\"closing\" from=1023 to=2047 seconds=59",
+            " WARN shukuzo::node: Waiting held=\"closing\"",
             " INFO shukuzo::node: Stopped uptime_ms=61000 running=\"closing\"",
         ],
         "{written}"

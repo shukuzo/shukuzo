@@ -1919,17 +1919,11 @@ fn config(cache_path: Option<&Path>) -> Result<wasmtime::Config, WasmError> {
     Ok(config)
 }
 
-/// Create the executor cache directory after the store accepts a fresh start.
-pub fn create_cache_directory(path: &Path) -> Result<std::path::PathBuf, WasmError> {
+/// The on-disk cache of compiled modules under `path/wasmtime`.
+fn cache(path: &Path, config: &mut wasmtime::Config) -> Result<(), WasmError> {
     let root = path.join("wasmtime");
     std::fs::create_dir_all(&root)
         .map_err(|error| refused(&format!("cannot create the dirs to cache: {error}")))?;
-    Ok(root)
-}
-
-/// The on-disk cache of compiled modules under `path/wasmtime`.
-fn cache(path: &Path, config: &mut wasmtime::Config) -> Result<(), WasmError> {
-    let root = create_cache_directory(path)?;
     let root = root
         .canonicalize()
         .map_err(|error| refused(&format!("failed to canonicalize the path: {error}")))?;

@@ -48,7 +48,7 @@ async fn changes_no_answer() {
     let store = std::sync::Weak::new();
     let served = start(
         &store,
-        bind(&config, &tokio::runtime::Handle::current()).unwrap(),
+        bind(&config).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,

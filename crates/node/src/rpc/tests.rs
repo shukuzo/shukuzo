@@ -538,7 +538,7 @@ shukuzo_store::SeedableRandomState::fixed() ,
                 let runtime = tokio::runtime::Handle::current();
                 let (server, _methods) = crate::rpc::server::start(
                     &Arc::downgrade(&store),
-                    crate::rpc::server::bind(&config, &runtime).unwrap(),
+                    crate::rpc::server::bind(&config).unwrap(),
                     None,
                     &runtime,
                     crate::rpc::answer::memo(module, &["state_call"]),
@@ -666,7 +666,7 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
     config.max_request_size = 1;
     config.max_response_size = 1;
     let runtime = tokio::runtime::Handle::current();
-    let bound = crate::rpc::server::bind(&config, &runtime).unwrap();
+    let bound = crate::rpc::server::bind(&config).unwrap();
     let module = crate::rpc::eth::module(
         &simulation(
             crate::rpc::RuntimeCalls { client, memo: Arc::clone(&memo), store: Arc::clone(&store) },
@@ -1788,7 +1788,7 @@ async fn runtime_version_answers_the_declared_version() {
     let runtime = tokio::runtime::Handle::current();
     let (server, _methods) = crate::rpc::server::start(
         &Arc::downgrade(&store),
-        crate::rpc::server::bind(&config, &runtime).unwrap(),
+        crate::rpc::server::bind(&config).unwrap(),
         None,
         &runtime,
         module,
@@ -1993,7 +1993,7 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
     let runtime = tokio::runtime::Handle::current();
     let (server, _methods) = crate::rpc::server::start(
         &Arc::downgrade(&store),
-        crate::rpc::server::bind(&config, &runtime).unwrap(),
+        crate::rpc::server::bind(&config).unwrap(),
         None,
         &runtime,
         served,
@@ -2083,7 +2083,7 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
     let runtime = tokio::runtime::Handle::current();
     let (server, _methods) = crate::rpc::server::start(
         &Arc::downgrade(&store),
-        crate::rpc::server::bind(&config, &runtime).unwrap(),
+        crate::rpc::server::bind(&config).unwrap(),
         None,
         &runtime,
         served,
@@ -2616,10 +2616,7 @@ async fn key_methods_answer_the_sdks_whole_list() {
 #[test]
 fn a_json_rpc_listener_that_cannot_register_ends_the_node() {
     let (_directory, store, _finalized) = crate::tests::closing_store();
-    let binding = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let bound =
-        crate::rpc::server::bind(&crate::rpc::server::tests::configuration(), binding.handle())
-            .unwrap();
+    let bound = crate::rpc::server::bind(&crate::rpc::server::tests::configuration()).unwrap();
     // reason: a runtime without its IO driver refuses the listener's registration.
     let serving = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let (server, _methods) = crate::rpc::server::start(

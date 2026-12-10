@@ -29,7 +29,7 @@ pub use crate::pool::TransactionPool;
 pub use crate::pool::validation::Valid;
 pub use crate::prepared::{HeadExecuting, Import};
 pub use crate::rpc::concurrency::TARGET;
-pub use crate::rpc::{Listeners, listen};
+pub use crate::rpc::{Listeners, reserve};
 pub use consensus::{Consensus, ConsensusMode, GRANDPA_VOTER, Shutdown, Voter};
 pub use engines::Engines;
 
@@ -70,7 +70,7 @@ use sc_service::{
 };
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use shukuzo_core::block::Block;
-use shukuzo_executor::{Executor, create_cache_directory};
+use shukuzo_executor::Executor;
 use shukuzo_sql::session::control::{PLANNING_STACK_BYTES, PlanningWorker};
 use shukuzo_store::chain::{Chain, Request};
 use shukuzo_store::runtime::HostFunctions;
@@ -583,6 +583,25 @@ impl From<shukuzo_store::StoreError> for OpenError {
     }
 }
 
+/// Node inputs validated before any directory is made or the store opens.
+pub struct Inputs {
+    existing_key: Option<NodeKeyConfig>,
+    overrides: Vec<Vec<u8>>,
+}
+
+/// Reads the existing peer key and runtime overrides and checks the keystore path without creating
+/// any directory.
+///
+/// # Errors
+///
+/// Returns the first input error from the node key, runtime overrides, or keystore path.
+pub fn inputs(config: &Configuration) -> Result<Inputs, std::io::Error> {
+    let existing_key = existing_node_key(&config.network.node_key)?;
+    let overrides = overrides(config.wasm_runtime_overrides.as_deref())?;
+    let _ = crate::rpc::keystore::location(config)?;
+    Ok(Inputs { existing_key, overrides })
+}
+
 /// The service's store of `chain` under `config` and its resolved network key.
 ///
 /// A new store of a live chain warps, and one of a local or development chain, whose few peers
@@ -602,31 +621,36 @@ pub fn open(
     data_path(config.base_path.path(), &config.data_path)?;
     let directory = store_directory(&config.data_path);
     let admission = Store::admit_to_create(&directory, CACHE_BYTES)?;
-    open_admitted(config, admission, chain, pruning, resources, randomness)
+    let inputs = inputs(config)?;
+    data_directories(
+        config.base_path.path(),
+        &config.data_path.join("executor"),
+        resources.pools.effects,
+    )?;
+    open_admitted(config, admission, inputs, chain, pruning, resources, randomness)
 }
 
-/// Open the store under its admission lock. Read an existing identity before writable open,
-/// and generate a missing identity only after the store opens.
+/// Opens the store under its admission lock after its inputs and data directories are prepared.
+/// Generates a missing peer identity only after the store opens.
 pub fn open_admitted(
     config: &Configuration,
     admission: shukuzo_store::Admission,
+    inputs: Inputs,
     chain: Request,
     pruning: shukuzo_store::pruning::Request,
     resources: shukuzo_store::Resources,
     randomness: &Randomness,
 ) -> Result<(Arc<Store>, NodeKeyConfig), OpenError> {
-    let existing = admission.exists();
-    let existing_key = existing_node_key(&config.network.node_key)?;
-    let overrides = overrides(config.wasm_runtime_overrides.as_deref())?;
-    let _ = crate::rpc::keystore::location(config)?;
-    let _ = existing_directory(&config.data_path.join("executor"))?;
-    let sync_with = resources.pools.effects;
-    let registry = config.prometheus_registry();
-    let accepted = admission.accept(chain, overrides, pruning, resources, registry, randomness)?;
-    // reason: a refused start makes nothing, so the directories a new store needs are made after
-    // every refusal the node and the store decide from their inputs.
-    data_directories(config.base_path.path(), &config.data_path, sync_with)?;
-    let mut opening = accepted.opening()?;
+    let mut opening = admission
+        .accept(
+            chain,
+            inputs.overrides,
+            pruning,
+            resources,
+            config.prometheus_registry(),
+            randomness,
+        )?
+        .opening()?;
     let store = loop {
         match opening {
             shukuzo_store::Opening::Ready(store) => break store,
@@ -636,11 +660,7 @@ pub fn open_admitted(
             }
         }
     };
-    if !existing {
-        let _ = create_cache_directory(&config.data_path.join("executor"))
-            .map_err(shukuzo_store::StoreError::from)?;
-    }
-    let key = match existing_key {
+    let key = match inputs.existing_key {
         Some(key) => key,
         None => {
             let key = config.network.node_key.clone().into_keypair()?;
@@ -1427,7 +1447,8 @@ fn closing(store: std::sync::Weak<Store>) -> impl Future<Output = ()> {
 /// (`node/src/service.rs:701-731`). The shutdown function takes the manager on a stop; its
 /// returned future waits for the voter to drop before the network tasks are cancelled. A failed
 /// start returns the manager with its error, so the failure is reported before its tasks end.
-/// JSON-RPC and Prometheus serve on `listeners`, bound before the store opened (`listen`).
+/// JSON-RPC and Prometheus serve on `listeners`, reserved before the store opened (`reserve`) and
+/// listening once each server starts.
 #[expect(
     clippy::result_large_err,
     reason = "the SDK's own `sc_service::Error`, which Subtensor's `new_full` returns"

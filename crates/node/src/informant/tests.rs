@@ -1518,10 +1518,19 @@ fn status_names_the_missing_peer_or_unserved_block() {
         (1, Some(8_867_447), "waiting for a peer serving block #8867447"),
     ] {
         let mut informant = Informant::new(started);
-        let events = following_tick(
+        let initial = following_tick(
             &mut informant,
             &store,
             started,
+            &following(8_867_448, None, peers),
+            false,
+            waiting,
+        );
+        assert!(!initial.iter().any(|event| event.contains(": Status ")), "{initial:?}");
+        let events = following_tick(
+            &mut informant,
+            &store,
+            started + Duration::from_secs(5),
             &following(8_867_448, None, peers),
             false,
             waiting,
@@ -1532,7 +1541,7 @@ fn status_names_the_missing_peer_or_unserved_block() {
         let events = following_tick(
             &mut informant,
             &store,
-            started + Duration::from_secs(5),
+            started + Duration::from_secs(10),
             &following(8_867_448, Some(8_867_448), 1),
             false,
             None,
@@ -1571,7 +1580,9 @@ fn status_names_the_stores_hold_at_every_interval() {
         ),
     ] {
         let mut informant = Informant::new(started);
-        for (seconds, major) in [(0, false), (60, false), (150, false), (210, true), (400, false)] {
+        for (seconds, major) in
+            [(0, false), (5, false), (60, false), (150, false), (210, true), (400, false)]
+        {
             let mut observed = observation(
                 &store,
                 &Moment {
@@ -1588,6 +1599,13 @@ fn status_names_the_stores_hold_at_every_interval() {
             .lines()
             .map(String::from)
             .collect();
+            if seconds == 0 {
+                assert!(
+                    !events.iter().any(|event| event.contains(": Status ")),
+                    "at 0 seconds: {events:?}"
+                );
+                continue;
+            }
             let line = status(&events);
             assert!(!carries(line, "phase=\"live\""), "at {seconds} seconds: {events:?}");
             assert!(

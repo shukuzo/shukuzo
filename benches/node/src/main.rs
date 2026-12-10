@@ -43,7 +43,7 @@ mod versions;
 const RANDOMNESS: shukuzo_store::Randomness = shukuzo_store::Randomness { identity: [0x74; 32] };
 
 fn rpc_listeners(config: &sc_service::Configuration) -> shukuzo_node::service::Listeners {
-    shukuzo_node::service::listen(config, || tokio::time::Instant::now().into_std(), [7, 19])
+    shukuzo_node::service::reserve(config, || tokio::time::Instant::now().into_std(), [7, 19])
         .unwrap()
 }
 

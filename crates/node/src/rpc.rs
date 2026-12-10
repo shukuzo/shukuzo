@@ -235,20 +235,22 @@ impl From<Box<Error>> for RpcError {
     }
 }
 
-/// The service command's listeners, bound before its store opens.
+/// The service command's reserved sockets, bound before its store opens and listening only once
+/// each server starts.
 ///
-/// An address in use is refused before the long open, naming the listener and its address.
-/// litep2p binds the P2P listen addresses itself as the network is built (`sc-network`
-/// `litep2p/mod.rs:281-338`), so their sockets are held only until then ([`Listeners::release`]).
+/// An address in use is refused before the long open, naming the listener and its address, while
+/// connections arriving during the open are refused at once. litep2p binds the P2P listen
+/// addresses itself as the network is built (`sc-network` `litep2p/mod.rs:281-338`), so their
+/// sockets are held only until then ([`Listeners::release`]).
 pub struct Listeners {
     serving: Serving,
-    p2p: Vec<tokio::net::TcpListener>,
+    p2p: Vec<crate::listener::Socket>,
 }
 
 /// The JSON-RPC listeners and Prometheus endpoint the node serves on.
 pub(crate) struct Serving {
     rpc: server::Bound,
-    prometheus: Option<server::prometheus::Bound>,
+    prometheus: Option<(crate::listener::Socket, substrate_prometheus_endpoint::Registry)>,
     clock: fn() -> Instant,
     filter_seed: [u64; 2],
 }
@@ -263,18 +265,17 @@ impl Listeners {
     }
 }
 
-/// Binds the JSON-RPC endpoints, the Prometheus endpoint and the P2P listen addresses `config`
-/// states before serving starts.
-pub fn listen(
+/// Reserves the JSON-RPC endpoints, the Prometheus endpoint and the P2P listen addresses `config`
+/// states before the store opens, without listening.
+pub fn reserve(
     config: &sc_service::Configuration,
     clock: fn() -> Instant,
     filter_seed: [u64; 2],
 ) -> Result<Listeners, BoxError> {
-    let rpc = server::bind(&config.rpc, &config.tokio_handle)?;
-    let _runtime_guard = config.tokio_handle.enter();
+    let rpc = server::bind(&config.rpc)?;
     let prometheus = match config.prometheus_config.clone() {
         Some(PrometheusConfig { port, registry }) => {
-            Some(server::prometheus::bind(&port, registry)?)
+            Some((server::prometheus::bind(&port)?, registry))
         }
         None => None,
     };
@@ -286,7 +287,7 @@ pub fn listen(
 /// own (`litep2p-0.9.5` `transport/common/listener.rs:266-270`), so a port another node listens on
 /// is refused. An IPv6 address the host has no interface for is left out, as litep2p leaves it out
 /// and as the Flight SQL pair leaves it out.
-fn p2p(addresses: &[Multiaddr]) -> std::io::Result<Vec<tokio::net::TcpListener>> {
+fn p2p(addresses: &[Multiaddr]) -> std::io::Result<Vec<crate::listener::Socket>> {
     let mut bound = Vec::new();
     for address in addresses.iter().filter_map(crate::listener::socket) {
         let presence = if address.is_ipv4() {
@@ -294,7 +295,7 @@ fn p2p(addresses: &[Multiaddr]) -> std::io::Result<Vec<tokio::net::TcpListener>>
         } else {
             crate::listener::Presence::Optional
         };
-        bound.extend(crate::listener::listen("P2P", "--port", &address, presence)?);
+        bound.extend(crate::listener::bind("P2P", "--port", &address, presence)?);
     }
     Ok(bound)
 }
@@ -357,14 +358,25 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
         )?;
     }
     let hasher = *backend.hasher();
-    if let Some(endpoint) = listeners.prometheus {
+    if let Some((socket, registry)) = listeners.prometheus {
+        let listener = crate::listener::listen(socket).map_err(application)?;
+        crate::cli::logging::event::Serving::Prometheus {
+            addresses: &format!("{}", listener.local_addr().map_err(application)?),
+        }
+        .emit();
         spawn_handle.spawn(
             "prometheus-endpoint",
             None,
             crate::service::supervised(
                 Arc::downgrade(&backend),
                 "prometheus-endpoint",
-                endpoint.serve(crate::sockets::FIRST_REQUEST, Arc::clone(&serving), hasher),
+                server::prometheus::serve(
+                    listener,
+                    registry,
+                    crate::sockets::FIRST_REQUEST,
+                    Arc::clone(&serving),
+                    hasher,
+                ),
             )
             .boxed(),
         );

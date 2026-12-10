@@ -503,3 +503,24 @@ fn scale_decoding_requires_one_complete_value() {
         assert_matches!(super::decode_all::<Vec<u8>>(&encoded), Err(_));
     }
 }
+
+#[test]
+fn spent_warning_states_peer_from_and_max() {
+    let peer = PeerId::random();
+    let by_number = request();
+    let mut by_hash = request();
+    let hash = H256::repeat_byte(7);
+    by_hash.from = FromBlock::Hash(hash);
+    by_hash.max = Some(32);
+    let written = crate::cli::logging::tests::capture(|| {
+        super::spent(&peer, &by_number);
+        super::spent(&peer, &by_hash);
+    });
+    assert_eq!(
+        written,
+        format!(
+            " WARN shukuzo::sync: Spent peer=\"{peer}\" from=\"10\" max=128\n \
+             WARN shukuzo::sync: Spent peer=\"{peer}\" from=\"{hash:#x}\" max=32\n"
+        )
+    );
+}

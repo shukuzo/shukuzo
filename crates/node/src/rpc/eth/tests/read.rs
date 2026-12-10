@@ -442,7 +442,7 @@ async fn direct_reads_answer_uncached_with_one_serving_permit() {
     ];
     let (server, methods) = crate::rpc::server::start(
         &Arc::downgrade(&node.store),
-        crate::rpc::server::bind(&configuration, &handle).unwrap(),
+        crate::rpc::server::bind(&configuration).unwrap(),
         None,
         &handle,
         crate::rpc::answer::memo(node.module.clone(), &names),

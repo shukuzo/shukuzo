@@ -347,8 +347,8 @@ struct Informant {
     catchup: Option<Catchup>,
     download: Option<Download>,
     previous: Option<Sample>,
-    /// When the last status line was written.
-    stated: Option<Instant>,
+    /// When the last status line was written, or when the informant started before the first.
+    stated: Instant,
     backfill: Option<(Instant, u32)>,
     counts: Option<(Instant, crate::backfill::Counts)>,
     execution: Option<Arc<crate::execution::worker::Status>>,
@@ -374,7 +374,7 @@ impl Informant {
             catchup: None,
             download: None,
             previous: None,
-            stated: None,
+            stated: started,
             backfill: None,
             counts: None,
             execution: None,
@@ -472,9 +472,9 @@ impl Informant {
         if phase == rpc::Phase::Sync {
             (status.rate, status.eta_ms) = self.catchup_progress(status);
         }
-        if self.stated.is_none_or(|stated| at.saturating_duration_since(stated) >= STATUS) {
+        if at.saturating_duration_since(self.stated) >= STATUS {
             self.status(status, &sample, backfill);
-            self.stated = Some(at);
+            self.stated = at;
         }
         self.previous = Some(sample);
     }

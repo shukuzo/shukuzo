@@ -814,9 +814,9 @@ async fn unreadable_runtime_overrides_refuse_a_start_before_any_directory_is_mad
 }
 
 /// A start whose runtime override does not compile, or whose two pools are one, is refused before
-/// any directory is made.
+/// any store is created.
 #[tokio::test]
-async fn refused_store_inputs_leave_no_directory() {
+async fn refused_store_inputs_create_no_store() {
     let directory = shukuzo_test_utils::directory::scratch();
     let root = std::fs::canonicalize(directory.path()).unwrap();
     let base = root.join("base");
@@ -825,13 +825,16 @@ async fn refused_store_inputs_leave_no_directory() {
     std::fs::write(overrides.join("broken.wasm"), b"not a runtime").unwrap();
     let (mut config, document) = configured(&root, &base);
     config.wasm_runtime_overrides = Some(overrides);
+    let store = crate::service::store_directory(&config.data_path);
     let Err(refused) = started(&config, &document) else { panic!("a start over a broken runtime") };
-    assert!(!base.exists(), "{refused}");
+    assert_eq!(refused, "runtime call failed");
+    assert!(!store.exists(), "{refused}");
     let (config, document) = configured(&root, &base);
     let mut pools = crate::tests::pools();
     pools.closing = Arc::clone(&pools.state);
     let Err(refused) = started_over(&config, &document, pools) else { panic!("one pool twice") };
-    assert!(!base.exists(), "{refused}");
+    assert_eq!(refused, "state and closing pools are one pool");
+    assert!(!store.exists(), "{refused}");
 }
 
 /// A start whose keystore path is a file, or holds the earlier generational layout, is refused

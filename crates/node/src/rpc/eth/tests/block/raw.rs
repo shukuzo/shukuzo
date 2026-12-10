@@ -353,7 +353,7 @@ async fn reads_admit_digest_and_runtime_reads_with_one_serving_permit() {
         let registry = substrate_prometheus_endpoint::Registry::new();
         let (server, methods) = crate::rpc::server::start(
             &Arc::downgrade(&node.store),
-            crate::rpc::server::bind(&configuration, &handle).unwrap(),
+            crate::rpc::server::bind(&configuration).unwrap(),
             Some(&registry),
             &handle,
             node.module.clone(),

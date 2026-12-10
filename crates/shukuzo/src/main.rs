@@ -563,11 +563,6 @@ fn service(
             let cause = signal?;
             event::Ending::Stopping { signal: cause.name() }.emit();
             drop(start);
-            // reason: the started tasks are in `tasks`, so the stop precedes their cancellation.
-            if let Some(store) = &opened {
-                let _ = store.end(shukuzo_store::End::Stopping(cause));
-            }
-            drop(opened);
             let status = stop::status(stop::Wait::Completed, &signals)?;
             stopped(None, startup.started.instant, &[]);
             runtime.shutdown_background();
@@ -689,38 +684,37 @@ async fn serve(
     startup: &Startup,
 ) -> Result<(TaskManager, Arc<Store>, service::Shutdown), CommandError> {
     event::Opening::Shukuzo { version: cli::version(), chain: config.chain_spec.name() }.emit();
-    // reason: an address in use fails before the long open; peers connecting during it wait in
-    // the backlog.
-    let flight = listen("Flight SQL", "--flight-port", run.rpc, run.ports.flight)?;
-    let listeners = service::listen(&config, startup.rpc_clock, startup.filter_seed)
+    // reason: an address in use fails before the long open; each socket listens only once its
+    // server starts, so connections during the open are refused at once.
+    let flight = bind("Flight SQL", "--flight-port", run.rpc, run.ports.flight)?;
+    let listeners = service::reserve(&config, startup.rpc_clock, startup.filter_seed)
         .map_err(CommandError::Listen)?;
-    let retention = run.pruning;
+    let (retention, store_randomness, hasher) = (run.pruning, startup.randomness, startup.hasher);
     let document = Vec::from(document);
     let show_data = tracing::enabled!(target: "shukuzo::store", tracing::Level::INFO);
-    let store_randomness = startup.randomness;
-    let hasher = startup.hasher;
     let (store, prepared) = blocking::run(move || -> Result<_, CommandError> {
         service::data_path(config.base_path.path(), &config.data_path)?;
         let directory = service::store_directory(&config.data_path);
         let admission = Store::admit_to_create(&directory, service::CACHE_BYTES)?;
-        let existence = if admission.exists() { Existence::Existing } else { Existence::New };
-        let new = matches!(existence, Existence::New);
-        let pruning = cli::pruning::parse(retention, existence);
-        // reason: typing the chain fills the executor cache, so a key or a pruning mode the open
-        // would refuse is checked before it.
+        let new = !admission.exists();
+        let pruning =
+            cli::pruning::parse(retention, if new { Existence::New } else { Existence::Existing });
+        // reason: typing the chain fills the executor cache, so inputs the open would refuse are
+        // checked before directories are made.
         admission.check_pruning(pruning)?;
-        let _ = service::existing_node_key(&config.network.node_key)?;
-        // reason: an absent store directory has no lock until open creates it and admits it again.
+        let inputs = service::inputs(&config)?;
+        let pools = service::pools()?;
         let cache = config.data_path.join("executor");
-        let cache_path = if new { None } else { Some(cache.as_path()) };
-        let (chain, genesis) = service::chain(&config, &document, cache_path, None)?;
+        service::data_directories(config.base_path.path(), &cache, pools.effects)?;
+        let (chain, genesis) = service::chain(&config, &document, Some(&cache), None)?;
         event::Opening::Genesis { hash: &format!("{:#x}", chain.genesis().hash()) }.emit();
         let (store, key) = service::open_admitted(
             &config,
             admission,
+            inputs,
             chain,
             pruning,
-            service::resources(service::pools()?, hasher),
+            service::resources(pools, hasher),
             &store_randomness,
         )?;
         let prepared = (|| -> Result<_, CommandError> {
@@ -728,14 +722,9 @@ async fn serve(
             let width = service::execution_width(&store, &directory, slots)?;
             let partial = service::new_partial(&config, Arc::clone(&store), genesis)?;
             let bytes = (if !new && show_data { Some(store.bytes()) } else { None }).transpose()?;
-            Ok((partial, bytes, width))
+            Ok((Opened { config, partial, directory, new, bytes }, width))
         })();
-        Ok((
-            store,
-            prepared.map(|(partial, bytes, width)| {
-                (Opened { config, partial, directory, new, bytes }, width)
-            }),
-        ))
+        Ok((store, prepared))
     })
     .await??;
     // reason: a failed start's report precedes the teardown that closes this store, so the start
@@ -745,7 +734,6 @@ async fn serve(
     announce_open(&store, &prepared)?;
     let Opened { config: configured, partial, directory: _, new: _, bytes: _ } = prepared;
     let server = flight_server(&configured, &store, &partial)?;
-    let listen_addresses = configured.network.listen_addresses.clone();
     let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
     let listening = addresses(&flight)?;
     let service::Started { task_manager, network, rpc, shutdown } =
@@ -757,22 +745,29 @@ async fn serve(
                 return Err(CommandError::from(error));
             }
         };
-    let peer = network.local_peer_id();
-    announce_serving(run, &listen_addresses, &peer, &rpc, &listening, metrics.as_ref());
-    spawn_flight(&task_manager, &store, flight, server, hasher);
+    if let Err(error) = spawn_flight(&task_manager, &store, flight, server, hasher) {
+        // reason: a failed start's report precedes the end of the tasks it started.
+        *tasks = Some(task_manager);
+        return Err(error);
+    }
+    announce_serving(run, &*network, &rpc, &listening, metrics.as_ref());
     // reason: the started node's stop owns the store.
     *opened = None;
     Ok((task_manager, store, shutdown))
 }
 
-/// Starts the Flight SQL server on `listeners` as a task of `task_manager`.
+/// Starts listening on Flight SQL's reserved `sockets` and spawns the server on `task_manager`.
 fn spawn_flight(
     task_manager: &TaskManager,
     store: &Arc<Store>,
-    listeners: Vec<TcpListener>,
+    sockets: Vec<listener::Socket>,
     server: Server,
     hasher: SeedableRandomState,
-) {
+) -> Result<(), CommandError> {
+    let mut listeners = Vec::with_capacity(sockets.len());
+    for socket in sockets {
+        listeners.push(TcpListener::from_std(listener::listen(socket)?)?);
+    }
     // reason: Flight SQL ends the store with its failure, so its task is an ordinary one: the
     // SDK's essential-task wrapper would log its end without the cause first.
     task_manager.spawn_handle().spawn(
@@ -793,6 +788,7 @@ fn spawn_flight(
             Err(CommandError::ServingClosed)
         }),
     );
+    Ok(())
 }
 
 /// The start's lines for the store it opened: its data, its unclosed range and how it syncs.
@@ -828,19 +824,19 @@ fn announce_open(store: &Store, opened: &Opened) -> Result<(), CommandError> {
 /// with its addresses. The Prometheus server announces its own address as it starts.
 fn announce_serving(
     run: &cli::Run,
-    listen_addresses: &[sc_network::Multiaddr],
-    peer_id: &sc_network::PeerId,
+    network: &dyn sc_network::service::traits::NetworkService,
     rpc: &RpcHandlers,
     listening: &str,
     metrics: Option<&SocketAddr>,
 ) {
     event::Serving::P2P {
-        addresses: &(listen_addresses
+        addresses: &(network
+            .listen_addresses()
             .iter()
             .map(|address| format!("{address}"))
             .collect::<Vec<_>>()
             .join(",")),
-        peer_id: &format!("{peer_id}"),
+        peer_id: &format!("{}", network.local_peer_id()),
     }
     .emit();
     let rpc_addresses = rpc.listen_addresses().iter().map(socket).collect::<Vec<_>>().join(",");
@@ -876,30 +872,31 @@ fn socket(address: &sc_network::Multiaddr) -> String {
     }
 }
 
-/// The `name` listeners at `port` on `interfaces`, as sc-cli's `--rpc-external` binds JSON-RPC
-/// (`rpc_params.rs:240-285,315-326`): IPv4, and IPv6 unless the host has no IPv6 interface, as
-/// sc-cli's IPv6 endpoint is optional. Either address in use refuses the start, naming it.
-fn listen(
+/// Reserves the `name` sockets at `port` on `interfaces`, as sc-cli's `--rpc-external` binds
+/// JSON-RPC (`rpc_params.rs:240-285,315-326`): IPv4, and IPv6 unless the host has no IPv6
+/// interface, as sc-cli's IPv6 endpoint is optional. Either address in use refuses the start,
+/// naming it.
+fn bind(
     name: &str,
     flag: &str,
     interfaces: Interfaces,
     port: u16,
-) -> Result<Vec<TcpListener>, CommandError> {
+) -> Result<Vec<listener::Socket>, CommandError> {
     let (ipv4, ipv6) = cli::address(interfaces);
     Ok([
-        listener::listen(name, flag, &SocketAddr::from((ipv4, port)), Presence::Required)?,
-        listener::listen(name, flag, &SocketAddr::from((ipv6, port)), Presence::Optional)?,
+        listener::bind(name, flag, &SocketAddr::from((ipv4, port)), Presence::Required)?,
+        listener::bind(name, flag, &SocketAddr::from((ipv6, port)), Presence::Optional)?,
     ]
     .into_iter()
     .flatten()
     .collect())
 }
 
-/// The addresses `listeners` bound, comma-separated as sc-rpc-server logs its own.
-fn addresses(listeners: &[TcpListener]) -> Result<String, CommandError> {
+/// The addresses `sockets` bound, comma-separated as sc-rpc-server logs its own.
+fn addresses(sockets: &[listener::Socket]) -> Result<String, CommandError> {
     let mut bound = Vec::new();
-    for listener in listeners {
-        bound.push(format!("{}", listener.local_addr()?));
+    for socket in sockets {
+        bound.push(format!("{}", socket.local_addr()?));
     }
     Ok(bound.join(","))
 }
@@ -1408,7 +1405,7 @@ mod tests {
         stop_service(manager, store, shutdown).await;
         assert_eq!(key_bytes.len(), 32);
         assert!(created);
-        assert!(!first_cached);
+        assert!(first_cached);
         let store_directory = service::store_directory(&data);
         assert_eq!(store_identity(&store_directory), [0xD3; 32]);
 

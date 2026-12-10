@@ -693,9 +693,16 @@ impl BlockDownloader<Block> for Downloader {
 }
 
 fn spent(peer: &PeerId, request: &BlockRequest<Block>) {
-    log::warn!(target: "shukuzo::sync",
-        "Request budget spent peer={peer} from={:?} max={} direction={:?} fields={:?} identical_sends_counted=2",
-        request.from, maximum_blocks(request), request.direction, request.fields);
+    let from = match request.from {
+        FromBlock::Number(number) => format!("{number}"),
+        FromBlock::Hash(hash) => format!("{hash:#x}"),
+    };
+    crate::cli::logging::event::Warning::Spent {
+        peer: &format!("{peer}"),
+        from: &from,
+        max: maximum_blocks(request),
+    }
+    .emit();
 }
 
 fn block_number(request: &BlockRequest<Block>) -> u32 {
