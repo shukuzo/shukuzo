@@ -686,13 +686,77 @@ fn below_partial<'writes, 'key>(
 /// The first `start` nibbles of `base`, then `partial` and `next`, packed into bytes, an odd
 /// count's last nibble high; with the count.
 fn path(base: &[u8], start: usize, partial: &[u8], next: Option<u8>) -> (Vec<u8>, usize) {
-    let mut nibbles = Vec::from(span(base, 0, start));
-    nibbles.extend_from_slice(partial);
-    nibbles.extend(next);
-    let (pairs, odd) = nibbles.as_chunks::<2>();
-    let mut bytes: Vec<u8> = pairs.iter().map(|[high, low]| (high << 4_u32) | low).collect();
-    bytes.extend(odd.first().map(|high| high << 4_u32));
-    (bytes, nibbles.len())
+    let total = start + partial.len() + usize::from(next.is_some());
+    let mut bytes = Vec::with_capacity(total.div_ceil(2));
+    bytes.extend(base.iter().copied().take(start.div_ceil(2)));
+    if !start.is_multiple_of(2)
+        && let Some(last) = bytes.last_mut()
+    {
+        *last &= 0xF0;
+    }
+    let mut count = start;
+    push_nibbles(&mut bytes, &mut count, partial);
+    if let Some(digit) = next {
+        push_nibbles(&mut bytes, &mut count, &[digit]);
+    }
+    (bytes, count)
+}
+
+/// Appends `extra` nibbles (one per byte) onto packed `(bytes, count)`.
+fn push_nibbles(bytes: &mut Vec<u8>, count: &mut usize, extra: &[u8]) {
+    for &digit in extra {
+        if count.is_multiple_of(2) {
+            bytes.push(digit << 4_u32);
+        } else {
+            *bytes.last_mut().expect("an odd nibble count has a trailing byte") |= digit;
+        }
+        *count += 1;
+    }
+}
+
+/// The least key in a trie subtree known to lie strictly after a search key.
+pub(crate) enum NextStrict {
+    /// A branch value, whose exact key the trie already knows.
+    Exact(Vec<u8>),
+    /// A leaf, whose unique key is at or above this packed nibble prefix.
+    Leaf(Vec<u8>),
+}
+
+/// Where the least key strictly after a search key lies in a head trie.
+pub(crate) enum NextKey {
+    /// Strictly after the search key, without probing any leaf containing the search key.
+    Strict(NextStrict),
+    /// The search key reached a leaf at `(path, nibbles)`. The trie keeps no leaf keys, so the
+    /// leaf's one key is read from its range; if it is at most the search key, the answer is
+    /// `successor`.
+    UnresolvedLeaf { path: Vec<u8>, nibbles: usize, successor: Option<NextStrict> },
+}
+
+/// The least key in `node`, whose path begins with the first `count` nibbles packed in `bytes`.
+fn leftmost(mut node: NodeRef<'_>, mut bytes: Vec<u8>, mut count: usize) -> NextStrict {
+    loop {
+        match node {
+            NodeRef::Leaf(_) => return NextStrict::Leaf(bytes),
+            NodeRef::Branch(branch) => {
+                push_nibbles(&mut bytes, &mut count, &branch.partial);
+                if branch.value.is_some() {
+                    assert!(count.is_multiple_of(2), "a branch value's key has whole bytes");
+                    return NextStrict::Exact(bytes);
+                }
+                let least = u8::try_from(branch.present.trailing_zeros())
+                    .expect("a valueless branch has a child");
+                push_nibbles(&mut bytes, &mut count, &[least]);
+                node = branch.child(least).expect("a present nibble has a child");
+            }
+        }
+    }
+}
+
+/// The least key in `branch`'s child `least`, where `after` matches `0..start`.
+fn next_branch(after: &[u8], branch: &Branch, start: usize, least: u8) -> NextStrict {
+    let (bytes, count) = path(after, start, &branch.partial, Some(least));
+    let child = branch.child(least).expect("a present nibble has a child");
+    leftmost(child, bytes, count)
 }
 
 /// An update's walk: the rows it reads leaves from, and what its writes replaced.
@@ -1174,6 +1238,63 @@ impl Trie {
             start = end + 1;
         }
         Ok(None)
+    }
+
+    /// Where the least key strictly greater than `after` lies in this trie, or `None` where no
+    /// key lies after it.
+    pub(crate) fn next_after(&self, after: &[u8]) -> Option<NextKey> {
+        let mut node = self.top.as_ref()?.as_ref();
+        let mut start = 0;
+        // Deepest branch passed on the way down that has a child greater than `after`'s nibble.
+        let mut successor: Option<(&Branch, usize, u8)> = None;
+        loop {
+            let branch = match node {
+                NodeRef::Leaf(_) => {
+                    return Some(NextKey::UnresolvedLeaf {
+                        path: lowest(after, start),
+                        nibbles: start,
+                        successor: successor
+                            .map(|(ancestor, at, least)| next_branch(after, ancestor, at, least)),
+                    });
+                }
+                NodeRef::Branch(branch) => branch,
+            };
+            match cmp_partial(after, start, &branch.partial) {
+                Ordering::Less => {
+                    return Some(NextKey::Strict(leftmost(
+                        NodeRef::Branch(branch),
+                        lowest(after, start),
+                        start,
+                    )));
+                }
+                Ordering::Greater => break,
+                Ordering::Equal => {}
+            }
+            let end = start + branch.partial.len();
+            let Some(next) = nibble(after, end) else {
+                if branch.present != 0 {
+                    let least = u8::try_from(branch.present.trailing_zeros())
+                        .expect("a non-zero mask has a set bit");
+                    return Some(NextKey::Strict(next_branch(after, branch, start, least)));
+                }
+                break;
+            };
+            let higher = branch.present & above(next);
+            if higher != 0 {
+                let least =
+                    u8::try_from(higher.trailing_zeros()).expect("a non-zero mask has a set bit");
+                successor = Some((branch, start, least));
+            }
+            match branch.child(next) {
+                Some(child) => {
+                    node = child;
+                    start = end + 1;
+                }
+                None => break,
+            }
+        }
+        successor
+            .map(|(ancestor, at, least)| NextKey::Strict(next_branch(after, ancestor, at, least)))
     }
 
     /// The Merkle values of this main trie, whose leaves `rows` holds: the node at the top of

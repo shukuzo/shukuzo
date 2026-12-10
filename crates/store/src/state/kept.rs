@@ -715,6 +715,66 @@ impl<R: StorageRow> HistoryRows<R> {
         Ok(rows)
     }
 
+    /// Whether this unbounded cursor's next buffered row is already live, so stepping it yields
+    /// the next live key directly without consulting the trie or walking any removal.
+    pub(crate) fn has_live_buffered(&self) -> bool {
+        if !matches!(self.to, Bound::Unbounded) || self.ended {
+            return false;
+        }
+        let Some(first) = self.page.as_slice().first() else { return false };
+        let Some((_, branch)) = &self.layers else { return false };
+        match first {
+            Handed::Flat { row: _, bytes: _ } => true,
+            Handed::Held { place, bytes: _ } => {
+                crate::generation::value(branch.changes(*place), place.item()).is_some()
+            }
+            Handed::Walked { source: _, run } => {
+                run.chosen().is_some_and(|(_, payload)| payload != 1)
+            }
+            Handed::Row(_) => false,
+        }
+    }
+
+    /// Continues this unbounded cursor to `lower` without walking removals before it, or drops it
+    /// (`Ok(None)`) when reseeking is needed: succeeds when the next buffered or merged raw key is
+    /// already at or above `lower`, or when standing between listed entries (advancing the entry
+    /// index and held cursor to `lower`).
+    pub(crate) fn continue_at(mut self, lower: &[u8]) -> Result<Option<Self>, StoreError> {
+        if !matches!(self.to, Bound::Unbounded) || self.ended {
+            return Ok(None);
+        }
+        if let Some(first) = self.page.as_slice().first() {
+            if self.layers.as_ref().is_none_or(|(_, branch)| first.key(branch) < lower) {
+                return Ok(None);
+            }
+            return Ok(Some(self));
+        }
+        if let Some(rows) = &mut self.rows {
+            if !lower.starts_with(rows.prefix()) {
+                return Ok(None);
+            }
+            let Some((batch, reads)) = rows.handed(Some(lower)) else { return Ok(None) };
+            crate::probe::reach(crate::probe::Site::NativeReads(crate::probe::Seen(&reads)));
+            let batch = batch?;
+            if batch.is_empty() {
+                return Ok(None);
+            }
+            self.page = batch.into_iter();
+            return Ok(Some(self));
+        }
+        let Entries::Listed(merkle) = &self.entries else { return Ok(None) };
+        self.from = Bound::Included(Vec::from(lower));
+        if let Some(rest) = merkle.elements().get(self.entry..) {
+            self.entry += rest.partition_point(|element| element.key() < Entry::of(lower).bytes());
+        }
+        if let Some(held) = &mut self.held_cursor {
+            while held.write().is_some_and(|(key, _)| key < lower) {
+                held.advance();
+            }
+        }
+        Ok(Some(self))
+    }
+
     /// Steps to the next present row of a walk with its entries already selected.
     pub(crate) fn next_position(&mut self) -> Option<Result<PositionedRow<R::Value>, StoreError>> {
         self.next_position_with(|| unreachable!("a deferred walk supplies its inventory"))
@@ -747,7 +807,7 @@ impl<R: StorageRow> HistoryRows<R> {
             }
             self.page = Vec::new().into_iter();
             let Some((rows, reads)) =
-                self.rows.as_mut().expect("the open entry installed its cursor").handed()
+                self.rows.as_mut().expect("the open entry installed its cursor").handed(None)
             else {
                 if let Some(mut rows) = self.rows.take() {
                     self.batch = rows.batch();

@@ -355,6 +355,11 @@ impl<R: StorageRow> Rows<'_, R> {
         self.rows
     }
 
+    /// The entry prefix every key of this cursor begins with (empty for child tries).
+    pub(crate) fn prefix(&self) -> &[u8] {
+        &self.prefix
+    }
+
     pub(crate) fn seek(
         &mut self,
         from: &Bound<&[u8]>,
@@ -422,16 +427,17 @@ impl<R: StorageRow> Rows<'_, R> {
     }
 
     /// The next batch, its Keys winners handed as walked runs whose values [`Rows::value`] reads
-    /// when the key is handed out; for a State's cursor, whose merge is kept between batches.
-    pub(crate) fn handed(&mut self) -> Batch<Handed<R>> {
-        self.next_batch()
+    /// when the key is handed out; stops before draining when `lower` is given and the least raw
+    /// next key lies below it.
+    pub(crate) fn handed(&mut self, lower: Option<&[u8]>) -> Batch<Handed<R>> {
+        self.next_batch(lower)
     }
 
-    fn next_batch<T: handout::Handout<R>>(&mut self) -> Batch<T> {
+    fn next_batch<T: handout::Handout<R>>(&mut self, lower: Option<&[u8]>) -> Batch<T> {
         if self.ended {
             return None;
         }
-        let result = self.read(None);
+        let result = self.read(None, lower);
         batch(&mut self.ended, result, mem::take(&mut self.reads))
     }
 
@@ -451,6 +457,7 @@ impl<R: StorageRow> Rows<'_, R> {
     fn read<T: handout::Handout<R>>(
         &mut self,
         active: Option<&dyn Fn() -> bool>,
+        continue_at: Option<&[u8]>,
     ) -> Result<Option<Vec<T>>, StoreError> {
         self.reads.clear();
         crate::import::require_active(active)?;
@@ -503,6 +510,7 @@ impl<R: StorageRow> Rows<'_, R> {
             boundary,
             core: &self.core,
             active,
+            continue_at,
         };
         let result = fill::<R, T>(
             &frame,
@@ -519,13 +527,8 @@ impl<R: StorageRow> Rows<'_, R> {
         // reason: the cursor holds its publication, so its sources stay open between batches. An
         // ended source stays: a run it handed reads its value through it.
         if matches!(result, Ok(Some(_))) {
-            self.merge = Some(Box::new(Merge {
-                tables,
-                boundary,
-                inputs,
-                bytes: used - counters - handed,
-                spare,
-            }));
+            let bytes = used - counters - handed;
+            self.merge = Some(Box::new(Merge { tables, boundary, inputs, bytes, spare }));
         } else if matches!(result, Ok(None)) {
             self.held_cursor = inputs.into_iter().find_map(Input::into_held);
         }
@@ -568,6 +571,8 @@ struct Frame<'frame> {
     boundary: Option<u32>,
     core: &'frame Core,
     active: Option<&'frame dyn Fn() -> bool>,
+    /// Minimum raw head required to continue an existing merge without reseeking.
+    continue_at: Option<&'frame [u8]>,
 }
 
 impl Frame<'_> {
@@ -685,6 +690,15 @@ fn fill<'frame, R: StorageRow, T: handout::Handout<R>>(
         if input.head().is_none() && !input.ended {
             input.advance::<R>(frame, reserve)?;
         }
+    }
+    if let Some(lower) = frame.continue_at
+        && inputs
+            .iter()
+            .filter_map(|input| input.head().map(|(key, _)| key))
+            .min()
+            .is_none_or(|head| head < lower)
+    {
+        return Ok(None);
     }
     let output = drain::<R, T>(frame, inputs, limit, &mut *reserve, &mut *handed)?;
     let Some(last) = output.last() else { return Ok(None) };
@@ -1786,7 +1800,7 @@ fn storage<'point>(
 impl<R: StorageRow + handout::Handout<R>> Iterator for Rows<'_, R> {
     type Item = (Result<Vec<R>, StoreError>, Reads);
     fn next(&mut self) -> Option<Self::Item> {
-        self.next_batch()
+        self.next_batch(None)
     }
 }
 
@@ -2898,7 +2912,7 @@ pub(crate) fn read(
         hold,
         handed: core::marker::PhantomData,
     };
-    let page = rows.read(active);
+    let page = rows.read(active, None);
     let mut charge = mem::take(&mut rows.admit);
     let reads = mem::take(&mut rows.reads);
     drop(rows);
@@ -3064,6 +3078,7 @@ pub(crate) mod tests {
             boundary: None,
             core: store.core(),
             active: Some(&active),
+            continue_at: None,
         };
         let result = input.advance::<file::Row>(&frame, &mut |_| Ok(()));
         assert!(
@@ -4515,11 +4530,11 @@ pub(crate) mod tests {
         crate::probe::tests::clear(crate::probe::Site::MergeRowExamined);
         let mut taken = 0;
         for _ in 0..2 {
-            let (batch, _) = cursor.handed().unwrap();
+            let (batch, _) = cursor.handed(None).unwrap();
             taken += batch.unwrap().len();
         }
         refuse.store(true, Ordering::SeqCst);
-        let (refused, _) = cursor.handed().unwrap();
+        let (refused, _) = cursor.handed(None).unwrap();
         assert!(
             matches!(refused, Err(error) if error.kind() == crate::ErrorKind::Exhausted),
             "the third batch's third handed run is refused"

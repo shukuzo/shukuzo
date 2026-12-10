@@ -1313,25 +1313,91 @@ impl FlatStorage {
         child: Option<&ChildInfo>,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let listed = || Ok(self.held()?.clone());
-        let slot = self.cursor.get_or_default();
-        if let Some(mut cursor) = slot.withdraw().filter(|cursor| cursor.at(child, key).is_some()) {
-            let next = cursor.advance(listed)?;
-            if next.is_some() {
-                slot.store(cursor);
-            }
-            return Ok(next);
+        let prev = self
+            .cursor
+            .get_or_default()
+            .withdraw()
+            .filter(|cursor| cursor.at(child, key).is_some());
+        if let Some(head) = self.head() {
+            return match prev {
+                Some(cursor) if cursor.rows.has_live_buffered() => self.advance_cursor(cursor),
+                other => self.head_next_key(head, child, key, other),
+            };
         }
-        let bounds = (Bound::Excluded(key), Bound::Unbounded);
-        let entries = match (child, Entry::of(key)) {
-            (None, Key::Prefix(prefix)) => kept::Entries::First(prefix),
-            _ => entries(child, &bounds, listed)?,
+        match prev {
+            Some(cursor) => self.advance_cursor(cursor),
+            None => self.open_next_key(child, &(Bound::Excluded(key), Bound::Unbounded)),
+        }
+    }
+
+    fn head_next_key(
+        &self,
+        head: &crate::nodes::head::Head,
+        child: Option<&ChildInfo>,
+        key: &[u8],
+        prev: Option<Box<ReadCursor>>,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let trie = match child {
+            None => &head.main,
+            Some(child) => match head.children.get(child.storage_key()) {
+                Some(trie) => trie,
+                None => return Ok(None),
+            },
         };
-        let rows = self.history_rows(entries, &bounds, self.branch())?;
-        let mut cursor = ReadCursor { child: child.cloned(), rows, position: None };
-        let next = cursor.advance(listed)?;
+        let (unresolved, successor) = match trie.next_after(key) {
+            None => return Ok(None),
+            Some(crate::nodes::head::NextKey::Strict(strict)) => (None, Some(strict)),
+            Some(crate::nodes::head::NextKey::UnresolvedLeaf { path, nibbles, successor }) => {
+                (if prev.is_none() { Some((path, nibbles)) } else { None }, successor)
+            }
+        };
+        if let Some((path, nibbles)) = unresolved {
+            let (from, to) = crate::nodes::head::bounds(&path, nibbles, Some(key));
+            let range = (from.as_ref().map(Vec::as_slice), to.as_ref().map(Vec::as_slice));
+            if let Some(found) = self.open_next_key(child, &range)? {
+                return Ok(Some(found));
+            }
+        }
+        let Some(strict) = successor else { return Ok(None) };
+        let lower = match strict {
+            crate::nodes::head::NextStrict::Exact(found) => return Ok(Some(found)),
+            crate::nodes::head::NextStrict::Leaf(lower) => lower,
+        };
+        if let Some(cursor) = prev {
+            let ReadCursor { child: cursor_child, rows, position } = *cursor;
+            let next = rows.continue_at(&lower)?;
+            if let Some(continued) = next {
+                return self.advance_cursor(Box::new(ReadCursor {
+                    child: cursor_child,
+                    rows: continued,
+                    position,
+                }));
+            }
+        }
+        self.open_next_key(child, &(Bound::Included(lower.as_slice()), Bound::Unbounded))
+    }
+
+    /// Opens a cursor on `bounds`, selecting `Entries::First` when a main lower bound starts in a
+    /// prefix whose upper bound extends past it, and keeps the cursor when it yields a key.
+    fn open_next_key(
+        &self,
+        child: Option<&ChildInfo>,
+        bounds: &(Bound<&[u8]>, Bound<&[u8]>),
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let entries = match (child, kept::entry_from_bounds(bounds)) {
+            (None, Some(Key::Prefix(prefix))) if kept::within_entry(bounds).is_none() => {
+                kept::Entries::First(prefix)
+            }
+            _ => entries(child, bounds, || Ok(self.held()?.clone()))?,
+        };
+        let rows = self.history_rows(entries, bounds, self.branch())?;
+        self.advance_cursor(Box::new(ReadCursor { child: child.cloned(), rows, position: None }))
+    }
+
+    fn advance_cursor(&self, mut cursor: Box<ReadCursor>) -> Result<Option<Vec<u8>>, StoreError> {
+        let next = cursor.advance(|| Ok(self.held()?.clone()))?;
         if next.is_some() {
-            slot.store(Box::new(cursor));
+            self.cursor.get_or_default().store(cursor);
         }
         Ok(next)
     }
