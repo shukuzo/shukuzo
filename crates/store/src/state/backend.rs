@@ -377,7 +377,7 @@ impl Backend<BlakeTwo256> for BlockTrie {
     ) -> Result<Option<MerkleValue<H256>>, StoreError> {
         let Some(root) = self.flat().child_root(child_info)? else { return Ok(None) };
         let mut nodes = Delta::over(
-            |hash: &H256, prefix: Prefix<'_>| self.flat().node(None, hash, &prefix),
+            |hash: &H256, prefix: Prefix<'_>| self.flat().node(Some(child_info), hash, &prefix),
             self.flat().core().hasher,
         );
         let hashes: &dyn HashDB<BlakeTwo256, Vec<u8>> = &nodes;
@@ -3275,6 +3275,68 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn child_closest_merkle_value_reads_the_child() {
+        let child = ChildInfo::new_default(&[0x10; 40]);
+        let keys = child_keys(&child);
+        let child_writes: StorageCollection = keys
+            .iter()
+            .map(|key| {
+                let bytes = value(key, b"child");
+                (key.clone(), Some(bytes))
+            })
+            .collect();
+        let main_writes = vec![([[0x71; 32].as_slice(), b"a"].concat(), Some(vec![7; 64]))];
+        let chain = crate::store::tests::Signed::bootstrapped(vec![
+            (None, main_writes),
+            (Some(child.clone()), child_writes.clone()),
+        ]);
+        let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
+        sdk.insert(
+            vec![
+                (
+                    None,
+                    chain
+                        .storage()
+                        .top
+                        .into_iter()
+                        .map(|(key, value)| (key, Some(value)))
+                        .collect(),
+                ),
+                (Some(child.clone()), child_writes),
+            ],
+            StateVersion::V1,
+        );
+        let main_root = *sdk.root();
+        assert_eq!(main_root, chain.headers[0].state_root);
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open(directory.path(), None);
+        let (header, changes) = chain.child(&store, &chain.headers[0], (b"later", vec![9]), &[]);
+        crate::store::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
+            .unwrap();
+        crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
+            .unwrap();
+        crate::store::tests::drain(&store);
+        assert!(store.core().published.load().published.drained() > chain.headers[0].number);
+        drop(store);
+        let reopened = chain.reopen_pruned(
+            directory.path(),
+            crate::pruning::Pruning { states: None, blocks: None },
+        );
+        let state =
+            reopened.state_at(chain.headers[0].hash(), TrieCacheContext::Untrusted).unwrap();
+        assert!(state.flat().head().is_none());
+        assert!(state.flat().cache.get(&main_root).is_none());
+        for probe in probes(&keys.into_iter().collect()) {
+            assert_eq!(
+                state.child_closest_merkle_value(&child, &probe).unwrap(),
+                sdk.child_closest_merkle_value(&child, &probe).unwrap(),
+                "{probe:?}"
+            );
+        }
+        assert!(state.flat().cache.get(&main_root).is_none());
     }
 
     /// The panic payload of `call`, or its result.
