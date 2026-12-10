@@ -252,8 +252,7 @@ fn every_event_states_its_fields() {
         event::Network::Live { best: 11, finalized: 9 }.emit();
         event::Warp::Proof { block: 9, ms: 4800 }.emit();
         event::Warp::State { bytes: 3_435_973_837, ms: 343_000 }.emit();
-        event::Blocks::Imported { block: 12, hash: "0x8c1f", extrinsics: Some(41), finalized: 10 }
-            .emit();
+        event::Blocks::Imported { block: 12, hash: "0x8c1f", finalized: 10 }.emit();
         event::Blocks::Reorg { block: 13, hash: "0x44e1", replaces: "0x90bd", ancestor: 12 }.emit();
         event::Execution::Restart { from: 1023, to: 2047 }.emit();
         event::Execution::Unsaved { at: 1023, to: 2047 }.emit();
@@ -282,7 +281,7 @@ fn every_event_states_its_fields() {
             " INFO shukuzo::sync: Live best=11 finalized=9",
             " INFO shukuzo::sync: Warp phase=\"finality proofs verified\" block=9 ms=4800",
             " INFO shukuzo::sync: Warp phase=\"state imported\" bytes=3435973837 ms=343000",
-            " INFO shukuzo::import: Imported block=12 hash=\"0x8c1f\" extrinsics=41 finalized=10",
+            " INFO shukuzo::import: Imported block=12 hash=\"0x8c1f\" finalized=10",
             " INFO shukuzo::import: Reorg block=13 hash=\"0x44e1\" replaces=\"0x90bd\" ancestor=12",
             "DEBUG shukuzo::sync: Execution resumed=1023 to=2047",
             "DEBUG shukuzo::sync: Execution saved=1023 to=2047",

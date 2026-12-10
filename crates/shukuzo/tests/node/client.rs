@@ -459,6 +459,7 @@ async fn check_cell(
                 serving: _,
                 consensus: _,
                 voter: _,
+                head_executing: _,
             },
     } = service::new_partial(&config, Arc::clone(&store), history.genesis_storage.clone()).unwrap();
     if !recorded {
@@ -999,6 +1000,7 @@ fn upgrade(
                 serving: _,
                 consensus: _,
                 voter: _,
+                head_executing: _,
             },
     } = service;
     assert_eq!(client.info().genesis_hash, genesis.hash());
@@ -1145,6 +1147,7 @@ fn upgraded(path: &Path) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H25
                 serving: _,
                 consensus: _,
                 voter: _,
+                head_executing: _,
             },
     } = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     let blocks = image.headers.each_ref().map(Header::hash);
@@ -1454,6 +1457,7 @@ async fn calls_pin_their_block() {
                 serving: _,
                 consensus: _,
                 voter: _,
+                head_executing: _,
             },
     } = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     let import = |header: &Header| {

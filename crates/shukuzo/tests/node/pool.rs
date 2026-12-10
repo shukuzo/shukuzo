@@ -59,9 +59,15 @@ impl Node {
         let pool = Arc::clone(&partial.parts.transaction_pool);
         let import = partial.parts.consensus.clone();
         let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
-            service::start(crate::rpc::rpc_listeners(&config), config, partial, None)
-                .map_err(|failure| failure.error)
-                .unwrap();
+            service::start(
+                crate::rpc::rpc_listeners(&config),
+                config,
+                partial,
+                None,
+                &service::Moment::now(),
+            )
+            .map_err(|failure| failure.error)
+            .unwrap();
         Self { rpc, client, pool, import, store, tasks }
     }
 

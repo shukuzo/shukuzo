@@ -45,15 +45,14 @@ async fn prepared_import_skips_queued_without_import_existing() {
         None,
     )
     .unwrap();
-    let import = Arc::new(
-        crate::prepared::Import::new(
-            crate::service::client_config(&config, store.chain()),
-            &store,
-            Arc::clone(&partial.parts.client),
-            grandpa,
-        )
-        .unwrap(),
-    );
+    let (import, _) = crate::prepared::Import::new(
+        crate::service::client_config(&config, store.chain()),
+        &store,
+        Arc::clone(&partial.parts.client),
+        grandpa,
+    )
+    .unwrap();
+    let import = Arc::new(import);
     let weak_import = Arc::downgrade(&import);
     let weak_client = Arc::downgrade(&partial.parts.client);
     let checked = Arc::new(AtomicBool::new(false));

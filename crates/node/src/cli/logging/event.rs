@@ -1,4 +1,14 @@
+use core::fmt;
 use shukuzo_store::execution::Trust;
+
+/// A block rate formatted to two decimal places for tracing fields.
+struct Rate(f64);
+
+impl fmt::Display for Rate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.2}", self.0)
+    }
+}
 
 /// What the start states before it serves.
 #[derive(Debug)]
@@ -280,7 +290,7 @@ impl Warp<'_> {
 /// Blocks the head imported.
 #[derive(Debug)]
 pub enum Blocks<'text> {
-    Imported { block: u32, hash: &'text str, extrinsics: Option<u64>, finalized: u32 },
+    Imported { block: u32, hash: &'text str, finalized: u32 },
     Catchup { blocks: u32, block: u32, ms: u64 },
     Reorg { block: u32, hash: &'text str, replaces: &'text str, ancestor: u32 },
 }
@@ -289,12 +299,11 @@ impl Blocks<'_> {
     /// Sends the event through tracing.
     pub fn emit(&self) {
         match self {
-            Self::Imported { block, hash, extrinsics, finalized } => {
+            Self::Imported { block, hash, finalized } => {
                 tracing::info!(
                     target: "shukuzo::import",
                     block = *block,
                     hash = *hash,
-                    extrinsics = *extrinsics,
                     finalized = *finalized,
                     "Imported"
                 )
@@ -329,7 +338,7 @@ pub enum Backfill {
         percent: u64,
         from: u32,
         to: u32,
-        rate: Option<u64>,
+        rate: Option<f64>,
         eta_ms: Option<u64>,
     },
     /// No connected peer serves `block`, the block backfill needs next.
@@ -360,7 +369,7 @@ impl Backfill {
                     percent = *percent,
                     from = *from,
                     to = *to,
-                    rate = *rate,
+                    rate = rate.map(Rate).map(tracing::field::display),
                     eta_ms = *eta_ms,
                     "Backfill"
                 )
@@ -474,17 +483,20 @@ pub enum Status<'text> {
     Warp {
         step: &'text str,
         percent: Option<u32>,
-        done: Option<u64>,
+        bytes: Option<u64>,
         peers: usize,
     },
     Sync {
         best: u32,
+        finalized: u32,
         target: Option<u32>,
         remaining: Option<u32>,
         reason: Option<&'text str>,
         percent: Option<u64>,
-        rate: Option<u64>,
+        rate: Option<f64>,
         eta_ms: Option<u64>,
+        executing: Option<u32>,
+        executing_ms: Option<u64>,
         peers: usize,
     },
     Live {
@@ -508,28 +520,43 @@ impl Status<'_> {
     /// Sends the event through tracing.
     pub fn emit(&self) {
         match self {
-            Self::Warp { step, percent, done, peers } => {
+            Self::Warp { step, percent, bytes, peers } => {
                 tracing::info!(
                     target: "shukuzo::status",
                     phase = "warp",
                     step = *step,
                     percent = *percent,
-                    done = *done,
+                    bytes = *bytes,
                     peers = *peers,
                     "Status"
                 )
             }
-            Self::Sync { best, target, remaining, reason, percent, rate, eta_ms, peers } => {
+            Self::Sync {
+                best,
+                finalized,
+                target,
+                remaining,
+                reason,
+                percent,
+                rate,
+                eta_ms,
+                executing,
+                executing_ms,
+                peers,
+            } => {
                 tracing::info!(
                     target: "shukuzo::status",
                     phase = "sync",
                     best = *best,
+                    finalized = *finalized,
                     target = *target,
                     remaining = *remaining,
                     reason = *reason,
                     percent = *percent,
-                    rate = *rate,
+                    rate = rate.map(Rate).map(tracing::field::display),
                     eta_ms = *eta_ms,
+                    executing = *executing,
+                    executing_ms = *executing_ms,
                     peers = *peers,
                     "Status"
                 )

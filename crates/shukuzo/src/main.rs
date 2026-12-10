@@ -306,7 +306,7 @@ fn main() -> ExitCode {
         reason = "the binary owns the clock: the node's uptime and a query's time are read from it"
     )]
     let clock = Instant::now;
-    let started = clock();
+    let started = service::Moment::now();
     #[expect(
         clippy::disallowed_methods,
         reason = "main reads the arguments and opens the standard streams once and passes them down"
@@ -319,7 +319,7 @@ fn main() -> ExitCode {
     )]
     let (rust_log, no_color) = (std::env::var_os("RUST_LOG"), std::env::var_os("NO_COLOR"));
     let report = match run(
-        started,
+        &started,
         clock,
         &arguments,
         &Environment { rust_log: rust_log.as_deref(), no_color: no_color.as_deref() },
@@ -344,6 +344,7 @@ fn main() -> ExitCode {
 /// The clock and values drawn for one service start.
 #[derive(Clone, Copy)]
 struct Startup {
+    started: service::Moment,
     randomness: Randomness,
     rpc_clock: fn() -> Instant,
     filter_seed: [u64; 2],
@@ -351,10 +352,15 @@ struct Startup {
 }
 
 impl Startup {
-    fn new(rpc_clock: fn() -> Instant, entropy: &[u8; ENTROPY_BYTES]) -> Self {
+    fn new(
+        started: &service::Moment,
+        rpc_clock: fn() -> Instant,
+        entropy: &[u8; ENTROPY_BYTES],
+    ) -> Self {
         let first = entropy.first_chunk::<8>().expect("32 bytes contain a first word");
         let last = entropy.last_chunk::<8>().expect("32 bytes contain a last word");
         Self {
+            started: *started,
             randomness: store_randomness(entropy),
             rpc_clock,
             filter_seed: [u64::from_le_bytes(*first), u64::from_le_bytes(*last)],
@@ -391,7 +397,7 @@ struct Environment<'value> {
 /// A command line the node does not take prints its usage error and exits with `cli::USAGE`
 /// before the logger is installed; everything after it is an event.
 fn run(
-    started: Instant,
+    started: &service::Moment,
     rpc_clock: fn() -> Instant,
     arguments: &[OsString],
     environment: &Environment<'_>,
@@ -420,7 +426,7 @@ fn run(
             if run.pruning.archive() {
                 event::Opening::Archive.emit();
             }
-            service(run, started, &Startup::new(rpc_clock, &draw_entropy()), parallelism)?
+            service(run, &Startup::new(started, rpc_clock, &draw_entropy()), parallelism)?
         }
         Command::Query(query) => output(async |handle| {
             let mut connection = connect(&query.source, parallelism, handle, draw_entropy).await?;
@@ -519,7 +525,6 @@ fn located(
 /// delay the exit.
 fn service(
     run: &cli::Run,
-    started: Instant,
     startup: &Startup,
     parallelism: NonZeroUsize,
 ) -> Result<ExitCode, CommandError> {
@@ -564,7 +569,7 @@ fn service(
             }
             drop(opened);
             let status = stop::status(stop::Wait::Completed, &signals)?;
-            stopped(None, started, &[]);
+            stopped(None, startup.started.instant, &[]);
             runtime.shutdown_background();
             return Ok(status);
         }
@@ -586,7 +591,7 @@ fn service(
         }
     }
     let stopped_at = stop::stop(runtime, &signals, shutdown(task_manager), store, deadline())?;
-    stopped(stopped_at.head, started, &stopped_at.running);
+    stopped(stopped_at.head, startup.started.instant, &stopped_at.running);
     Ok(stopped_at.status)
 }
 
@@ -744,7 +749,7 @@ async fn serve(
     let metrics = configured.prometheus_config.as_ref().map(|metrics| metrics.port);
     let listening = addresses(&flight)?;
     let service::Started { task_manager, network, rpc, shutdown } =
-        match service::start(listeners, configured, partial, Some(width)) {
+        match service::start(listeners, configured, partial, Some(width), &startup.started) {
             Ok(started) => started,
             Err(service::StartFailure { error, task_manager }) => {
                 // reason: a failed start's report precedes the end of the tasks it started.
@@ -1215,6 +1220,7 @@ mod tests {
 
     fn startup() -> super::Startup {
         super::Startup {
+            started: service::Moment::now(),
             randomness: RANDOMNESS,
             rpc_clock: || tokio::time::Instant::now().into_std(),
             filter_seed: [7, 19],

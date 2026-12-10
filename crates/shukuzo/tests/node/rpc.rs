@@ -120,7 +120,7 @@ fn configured_store(
         (Arc::clone(&partial.parts.client), Arc::clone(&partial.parts.transaction_pool));
     let chain_spec = config.chain_spec.cloned_box();
     let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
-        service::start(rpc_listeners(&config), config, partial, None)
+        service::start(rpc_listeners(&config), config, partial, None, &service::Moment::now())
             .map_err(|failure| failure.error)
             .unwrap();
     Node::new(chain_spec, rpc, client, store, tasks, pool, consensus)
@@ -148,7 +148,7 @@ async fn metrics_use_published_status_without_a_periodic_sampler() {
             (Arc::clone(&partial.parts.client), Arc::clone(&partial.parts.transaction_pool));
         let chain_spec = config.chain_spec.cloned_box();
         let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
-            service::start(rpc_listeners(&config), config, partial, None)
+            service::start(rpc_listeners(&config), config, partial, None, &service::Moment::now())
                 .map_err(|failure| failure.error)
                 .unwrap();
         let families = registry.gather();
@@ -616,6 +616,211 @@ async fn operator_status_is_parameterless_without_prometheus() {
     assert_eq!(status["result"]["history"], json!({ "from": 0, "to": 0, "gap": null }), "{status}");
     assert!(status["result"]["uptime_ms"].is_u64(), "{status}");
     assert_eq!(parameters["error"]["code"], -32602, "{parameters}");
+}
+
+fn slow_execute_code() -> Vec<u8> {
+    let version =
+        runtime::version("executing", 1, 1, &[("Core", 5), ("Metadata", 1), ("GrandpaApi", 3)]);
+    let authority: sp_consensus_grandpa::AuthorityId =
+        sp_core::ed25519::Public::from_raw([1; 32]).into();
+    let mut data = Vec::new();
+    let mut put = |bytes: &[u8]| {
+        let packed = sp_runtime_interface::pack_ptr_and_len(
+            u32::try_from(data.len()).unwrap(),
+            u32::try_from(bytes.len()).unwrap(),
+        );
+        data.extend_from_slice(bytes);
+        packed
+    };
+    let version = put(&version.encode());
+    let metadata = put(&runtime::empty_metadata().encode().encode());
+    let authorities = put(&vec![(authority, 1_u64)].encode());
+    let key = put(b"executing");
+    let value = put(b"done");
+    let data: String = data.iter().map(|byte| format!("\\{byte:02x}")).collect();
+    wat::parse_str(format!(
+        r#"(module
+        (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
+        (import "env" "ext_storage_root_version_2" (func $root (param i32) (result i64)))
+        (import "env" "ext_benchmarking_current_time_version_1" (func $now (result i32)))
+        (import "env" "ext_allocator_free_version_1" (func $free (param i32)))
+        (memory (export "memory") 2)
+        (global (export "__heap_base") i32 (i32.const 65536))
+        (data (i32.const 0) "{data}")
+        (func (export "Core_version") (param i32 i32) (result i64) i64.const {version})
+        (func (export "Metadata_metadata") (param i32 i32) (result i64) i64.const {metadata})
+        (func (export "GrandpaApi_grandpa_authorities") (param i32 i32) (result i64) i64.const {authorities})
+        (func $nanos (result i64)
+            (local $ptr i32)
+            (local $time i64)
+            (local.set $ptr (call $now))
+            (local.set $time (i64.load align=1 (local.get $ptr)))
+            (call $free (local.get $ptr))
+            (local.get $time))
+        (func (export "Core_execute_block") (param $input i32) (param $length i32) (result i64)
+            (local $start i64)
+            (local $spin i32)
+            (local.set $start (call $nanos))
+            (loop $wait
+                (local.set $spin (i32.const 50000))
+                (loop $pause
+                    (local.set $spin (i32.sub (local.get $spin) (i32.const 1)))
+                    (br_if $pause (local.get $spin)))
+                (br_if $wait
+                    (i64.lt_u (i64.sub (call $nanos) (local.get $start)) (i64.const 2500000000))))
+            (if (i32.eq (i32.load8_u offset=32 (local.get $input)) (i32.const 8))
+                (then unreachable))
+            (call $set (i64.const {key}) (i64.const {value}))
+            (drop (call $root (i32.const 1)))
+            i64.const 0))"#
+    ))
+    .unwrap()
+}
+
+fn gauge_samples(registry: &Registry, name: &str) -> Vec<f64> {
+    registry
+        .gather()
+        .iter()
+        .filter(|family| family.get_name() == name)
+        .flat_map(substrate_prometheus_endpoint::prometheus::proto::MetricFamily::get_metric)
+        .map(|metric| metric.get_gauge().get_value())
+        .collect()
+}
+
+fn executing_block_params(
+    header: Header,
+) -> sc_consensus::BlockImportParams<shukuzo_core::block::Block> {
+    let mut params =
+        sc_consensus::BlockImportParams::new(sp_consensus::BlockOrigin::NetworkBroadcast, header);
+    params.body = Some(Vec::new());
+    params.state_action = sc_consensus::StateAction::Execute;
+    params.fork_choice = Some(sc_consensus::ForkChoiceStrategy::LongestChain);
+    params
+}
+
+fn start_slow_execute_node(
+    path: &Path,
+    code: &[u8],
+    started: &service::Moment,
+) -> (Node, Header, Registry) {
+    let root = BlakeTwo256::trie_root(vec![(Vec::from(CODE), Vec::from(code))], StateVersion::V1);
+    let genesis = history::header(0, H256::zero(), root);
+    let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
+        "executing",
+        [(Vec::from(CODE), Vec::from(code))],
+        &[shukuzo_test_support::spec::fork(0, (genesis.hash(), 0))],
+    ))
+    .unwrap();
+    let (mut config, command) = node::configuration(&document, path, &["--sync=full"], 32);
+    let registry = Registry::new();
+    config.prometheus_config =
+        Some(PrometheusConfig { port: "127.0.0.1:0".parse().unwrap(), registry: registry.clone() });
+    let (store, storage) = node::store(&config, &command, &document, 1).unwrap();
+    let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
+    let consensus = partial.parts.consensus.clone();
+    let (client, pool) =
+        (Arc::clone(&partial.parts.client), Arc::clone(&partial.parts.transaction_pool));
+    let chain_spec = config.chain_spec.cloned_box();
+    let service::Started { task_manager: tasks, rpc, network: _, shutdown: _ } =
+        service::start(rpc_listeners(&config), config, partial, None, started)
+            .map_err(|failure| failure.error)
+            .unwrap();
+    (Node::new(chain_spec, rpc, client, store, tasks, pool, consensus), genesis, registry)
+}
+
+async fn poll_status<F: Fn(&Value) -> bool>(node: &Node, predicate: F) -> Value {
+    tokio::time::timeout(wait::ANSWER, async {
+        loop {
+            let reply = node.call("shukuzo_status", json!([])).await;
+            if predicate(&reply["result"]) {
+                break reply["result"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executing_head_block_appears_in_status_cli_and_metrics_while_running() {
+    use sc_consensus::BlockImport as _;
+
+    let code = slow_execute_code();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let now = service::Moment::now();
+    let started = service::Moment {
+        instant: now.instant.checked_sub(Duration::from_secs(5)).unwrap_or(now.instant),
+        wall: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+    };
+    let (node, genesis, registry) = start_slow_execute_node(directory.path(), &code, &started);
+
+    let idle = poll_status(&node, |result| result["executing"].is_null()).await;
+    assert_eq!(idle["best"], 0, "{idle}");
+    assert_eq!(gauge_samples(&registry, "shukuzo_executing_block_seconds"), Vec::<f64>::new());
+
+    let state_root = BlakeTwo256::trie_root(
+        vec![
+            (Vec::from(CODE), code),
+            (Vec::from(b"executing".as_slice()), Vec::from(b"done".as_slice())),
+        ],
+        StateVersion::V1,
+    );
+    let block1 = history::header(1, genesis.hash(), state_root);
+    let importer = node.consensus.clone();
+    let importing =
+        tokio::spawn(async move { importer.import_block(executing_block_params(block1)).await });
+
+    let first = poll_status(&node, |result| result["executing"].is_object()).await;
+    assert_eq!(first["executing"]["block"], 1, "{first}");
+    let first_elapsed = first["executing"]["elapsed_ms"].as_u64().unwrap();
+    let first_uptime = first["uptime_ms"].as_u64().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let second = node.call("shukuzo_status", json!([])).await["result"].clone();
+    assert_eq!(second["executing"]["block"], 1, "{second}");
+    assert!(second["executing"]["elapsed_ms"].as_u64().unwrap() > first_elapsed, "{second}");
+    assert!(second["uptime_ms"].as_u64().unwrap() > first_uptime, "{second}");
+
+    let samples = gauge_samples(&registry, "shukuzo_executing_block_seconds");
+    assert_eq!(samples.len(), 1, "{samples:?}");
+    assert!(samples[0] > 0.0, "{samples:?}");
+    assert_eq!(gauge_samples(&registry, "substrate_process_start_time_seconds"), [1_700_000_000.0]);
+
+    let parsed = cli::options::parse(&[
+        std::ffi::OsString::from("shukuzo"),
+        std::ffi::OsString::from("status"),
+        std::ffi::OsString::from("--connect"),
+        std::ffi::OsString::from(format!("http://{}", node.address())),
+    ])
+    .unwrap();
+    let cli::Command::Status(status_command) = parsed.command else { panic!("status command") };
+    let rendered = status_command.run().await.unwrap();
+    assert!(
+        rendered.lines().any(|line| line.starts_with("Active    executing #1 (")),
+        "{rendered}"
+    );
+
+    let imported = tokio::time::timeout(wait::ANSWER, importing).await.unwrap().unwrap().unwrap();
+    assert!(matches!(imported, sc_consensus::ImportResult::Imported(_)), "{imported:?}");
+
+    let after =
+        poll_status(&node, |result| result["best"] == 1 && result["executing"].is_null()).await;
+    assert!(after["executing"].is_null(), "{after}");
+    assert_eq!(gauge_samples(&registry, "shukuzo_executing_block_seconds"), Vec::<f64>::new());
+
+    let block2 = history::header(2, node.client.info().best_hash, state_root);
+    let failing_importer = node.consensus.clone();
+    let failing =
+        tokio::spawn(
+            async move { failing_importer.import_block(executing_block_params(block2)).await },
+        );
+    let trapped = poll_status(&node, |result| result["executing"].is_object()).await;
+    assert_eq!(trapped["executing"]["block"], 2, "{trapped}");
+    let _ = tokio::time::timeout(wait::ANSWER, failing).await.unwrap().unwrap().unwrap_err();
+    let failed = poll_status(&node, |result| result["executing"].is_null()).await;
+    assert!(failed["executing"].is_null(), "{failed}");
+
+    node.shutdown().await;
 }
 
 #[tokio::test]

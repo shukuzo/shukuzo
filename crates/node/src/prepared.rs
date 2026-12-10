@@ -10,14 +10,19 @@ use sp_api::{ApiExt as _, CallApiAt, CallApiAtParams, ConstructRuntimeApi, Core 
 use sp_consensus::BlockStatus;
 use sp_core::{H256, traits::CallContext};
 use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::watch;
 
 type Executor =
     LocalCallExecutor<Block, prepare::Backend, shukuzo_executor::Executor<HostFunctions>>;
+/// The head block currently executing and when execution started, absent when idle.
+pub type HeadExecuting = watch::Receiver<Option<(u32, Instant)>>;
 pub(crate) struct RuntimeCalls {
     store: Arc<Store>,
     backend: Arc<prepare::Backend>,
     executor: Executor,
     client: Arc<Client>,
+    executing: watch::Sender<Option<(u32, Instant)>>,
 }
 impl CallApiAt<Block> for RuntimeCalls {
     type StateBackend = shukuzo_store::BlockTrie<shukuzo_store::FlatStorage>;
@@ -78,7 +83,7 @@ impl Import {
         store: &Arc<Store>,
         client: Arc<Client>,
         inner: GrandpaBlockImport,
-    ) -> Result<Self, sc_service::Error> {
+    ) -> Result<(Self, HeadExecuting), sc_service::Error> {
         let backend = prepare::Backend::new(Arc::clone(store));
         let wasm = store.chain().executor().importing();
         let executor = LocalCallExecutor::new(
@@ -87,11 +92,21 @@ impl Import {
             config,
             ExecutionExtensions::new(None, Arc::new(wasm)),
         )?;
-        Ok(Self {
-            context: Arc::new(RuntimeCalls { store: Arc::clone(store), backend, executor, client }),
-            inner,
-            received: None,
-        })
+        let (executing, head_executing) = watch::channel(None);
+        Ok((
+            Self {
+                context: Arc::new(RuntimeCalls {
+                    store: Arc::clone(store),
+                    backend,
+                    executor,
+                    client,
+                    executing,
+                }),
+                inner,
+                received: None,
+            },
+            head_executing,
+        ))
     }
 
     /// This import for one warp target, carrying its completed reception.
@@ -241,12 +256,19 @@ impl BlockImport<Block> for Import {
             BlockStatus::InChainWithState | BlockStatus::Queued => {}
         }
         let Some(body) = &block.body else { return self.inner.import_block(block).await };
-        let (changes, result) = execute(
+        let _ = self
+            .context
+            .executing
+            .send_replace(Some((block.header.number, crate::informant::Moment::now().instant)));
+        let executed = execute(
             &*self.context,
             Block { header: block.header.clone(), extrinsics: body.clone() },
             self.context.backend.scope(),
-        )
-        .map_err(|failure| sp_consensus::Error::ClientImport(format!("{}", api_error(failure))))?;
+        );
+        let _ = self.context.executing.send_replace(None);
+        let (changes, result) = executed.map_err(|failure| {
+            sp_consensus::Error::ClientImport(format!("{}", api_error(failure)))
+        })?;
         let _published_guard = self.context.backend.publish(&hash, result);
         block.state_action =
             StateAction::ApplyChanges(sc_consensus::StorageChanges::Changes(changes));

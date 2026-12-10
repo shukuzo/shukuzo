@@ -200,10 +200,15 @@ impl Running {
     {
         let chain: Chain = service.parts.client.clone();
         let store = Arc::clone(&service.parts.backend);
-        let service::Started { task_manager: tasks, network, rpc, shutdown } =
-            service::start(crate::rpc::rpc_listeners(&config), config, service, None)
-                .map_err(|failure| failure.error)
-                .unwrap();
+        let service::Started { task_manager: tasks, network, rpc, shutdown } = service::start(
+            crate::rpc::rpc_listeners(&config),
+            config,
+            service,
+            None,
+            &service::Moment::now(),
+        )
+        .map_err(|failure| failure.error)
+        .unwrap();
         (Self { tasks, store, chain }, network, rpc, shutdown)
     }
 

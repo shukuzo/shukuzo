@@ -351,7 +351,9 @@ fn start(
     let _entered = runtime.enter();
     let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let service::Started { task_manager: tasks, network, rpc, shutdown } =
-        service::start(listeners, config, partial, None).map_err(|failure| failure.error).unwrap();
+        service::start(listeners, config, partial, None, &service::Moment::now())
+            .map_err(|failure| failure.error)
+            .unwrap();
     assert_ne!(rpc.listen_addresses(), []);
     let address = rpc.listen_addresses()[0].to_string();
     let parts: Vec<_> = address.split('/').collect();

@@ -323,9 +323,7 @@ async fn status_names_an_unreachable_uri_without_claiming_a_stopped_node() {
 async fn status_bounds_the_remote_response() {
     let mut rpc = jsonrpsee::RpcModule::new(());
     let _ = rpc
-        .register_method("shukuzo_status", |_, _, _| {
-            "x".repeat(crate::informant::rpc::REPLY_BYTES + 1)
-        })
+        .register_method("shukuzo_status", |_, _, _| "x".repeat(cli::status::REPLY_BYTES + 1))
         .unwrap();
     let server = jsonrpsee::server::ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
     let uri = format!("http://{}", server.local_addr().unwrap());

@@ -2,6 +2,7 @@ use std::path::Path;
 
 use redb::{ReadableDatabase as _, TableHandle as _};
 use sc_client_api::backend::NewBlockState;
+use sp_blockchain::HeaderBackend as _;
 
 use crate::store::backend::tests::{Signed, finalize, import};
 use crate::store::{COMMITTED, FINALIZED, MERKLE, METADATA, RESUME, view};
@@ -46,14 +47,17 @@ fn downgrade(path: &Path, version: u32) {
 }
 
 /// Leaves the chain database at `path` as a process killed during its upgrade from `version`
-/// leaves it: the file as the open database and the upgrade's uncommitted transaction have
-/// written it.
+/// leaves it: the file as the open database, version 3's finalized row the open commits first,
+/// and the upgrade's uncommitted transaction have written it.
 fn killed(path: &Path, version: u32) {
     let file = path.join("store.redb");
     let image = path.join("killed");
     {
         let db = redb::Builder::new().set_cache_size(1 << 16).open(&file).unwrap();
-        let upgrade = crate::store::upgraded(&db, version).unwrap();
+        if version == crate::format::STORE_UPGRADED {
+            crate::store::finalized_recorded(&db).unwrap().commit().unwrap();
+        }
+        let upgrade = crate::store::upgraded(&db).unwrap();
         let _ = std::fs::copy(&file, &image).unwrap();
         drop(upgrade);
     }
@@ -67,8 +71,9 @@ fn finalized_at(version: u32, committed: Head) -> Head {
 }
 
 /// A version 3 or 4 chain database opens as the current version with one logged line: version
-/// 3's finalized head is the head it committed, and the Merkle table both kept is deleted. The
-/// upgrade is one transaction of the chain database and leaves the state database as it is.
+/// 3's finalized head is the head it committed, recorded before the store loads, and the Merkle
+/// table both kept is deleted. The upgrade writes the chain database alone and leaves the state
+/// database as it is.
 #[test]
 fn an_earlier_store_opens_upgraded() {
     for version in crate::format::STORE_UPGRADED..crate::format::STORE {
@@ -86,7 +91,10 @@ fn an_earlier_store_opens_upgraded() {
         let state = std::fs::read(directory.path().join(view::FILE)).unwrap();
         {
             let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
-            crate::store::upgraded(&db, version).unwrap().commit().unwrap();
+            if version == crate::format::STORE_UPGRADED {
+                crate::store::finalized_recorded(&db).unwrap().commit().unwrap();
+            }
+            crate::store::upgraded(&db).unwrap().commit().unwrap();
         }
         assert!(
             std::fs::read(directory.path().join(view::FILE)).unwrap() == state,
@@ -106,13 +114,21 @@ fn an_earlier_store_opens_upgraded() {
         );
         let head = store.head();
         assert_eq!(store.finalized_head(), head);
+        let restored = store.authority_set();
+        assert!(restored.head().is_some(), "the upgrading open restored no finalized head");
+        assert_eq!(store.hash(0).unwrap(), Some(store.info().genesis_hash));
         drop(store);
         assert_eq!(recorded(directory.path()), current);
+        let reopened = chain
+            .reopen_pruned(directory.path(), crate::pruning::Pruning::default())
+            .authority_set();
+        assert_eq!(restored.head(), reopened.head());
+        assert_eq!(restored.set_id(), reopened.set_id());
     }
 }
 
-/// An upgrade killed before its commit leaves the earlier version whole, and the next open
-/// upgrades it.
+/// An upgrade killed before its commit leaves the earlier version with its finalized head
+/// recorded, and the next open upgrades it.
 #[test]
 fn an_upgrade_killed_before_its_commit_is_finished_by_the_next_open() {
     for version in crate::format::STORE_UPGRADED..crate::format::STORE {
@@ -120,10 +136,9 @@ fn an_upgrade_killed_before_its_commit_is_finished_by_the_next_open() {
         let directory = shukuzo_test_utils::directory::scratch();
         written(&mut chain, directory.path());
         let (_, committed, _, _) = recorded(directory.path());
-        let earlier = finalized_at(version, committed);
         downgrade(directory.path(), version);
         killed(directory.path(), version);
-        assert_eq!(recorded(directory.path()), (Some(version), committed, earlier, true));
+        assert_eq!(recorded(directory.path()), (Some(version), committed, committed, true));
         drop(chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default()));
         assert_eq!(
             recorded(directory.path()),

@@ -33,7 +33,7 @@ use crate::cli::pruning::Existence;
 use crate::cli::stop::{Ended, Signals, until};
 use crate::execution::state::Progress;
 use crate::execution::worker;
-use crate::informant::{Informant, Moment, Sample, Status, View};
+use crate::informant::{Informant, Moment, Sample, Status};
 use crate::service;
 use crate::warp::Warping;
 
@@ -80,6 +80,7 @@ fn warp_never_reports_block_zero() {
         reason = "the test owns the clock its informant's rates read"
     )]
     let started = Instant::now();
+    let (_directory, store, _) = crate::tests::closing_store();
     let informant = Informant::new(started);
     let info = Info::<Block> {
         best_hash: H256::zero(),
@@ -109,27 +110,20 @@ fn warp_never_reports_block_zero() {
         Warping::Waiting { number, hash },
         Warping::Importing { number, hash },
     ] {
-        let sample = Sample {
-            at: started + Duration::from_secs(100),
-            best: info.best_number,
-            inbound: 0,
-            outbound: 0,
-        };
-        let written = capture(|| {
-            informant.status(
-                &View {
-                    target: sync.best_seen_block,
-                    warp: Some(&warp),
-                    syncing: true,
-                    held: None,
-                },
-                &info,
-                8,
-                &sample,
-                None,
-            )
-        });
+        let at = started + Duration::from_secs(100);
+        let sample = Sample { at, best: info.best_number, inbound: 0, outbound: 0 };
+        let observed = observation(
+            &store,
+            &Moment { instant: at, wall: SystemTime::UNIX_EPOCH },
+            &Following { info: info.clone(), sync: sync.clone(), target: sync.best_seen_block },
+            &Activity { major: true, warp: Some(&warp), waiting: None },
+        );
+        let written = capture(|| informant.status(&observed, &sample, None));
         assert!(written.starts_with(" INFO shukuzo::status: Status phase=\"warp\""), "{written:?}");
+        if matches!(warp, Warping::Receiving { .. }) {
+            assert!(carries(written.trim_end(), "bytes=1073741824"), "{written:?}");
+            assert!(!written.contains(" done="), "{written:?}");
+        }
         assert!(!written.contains(" best=") && !written.contains(" block="), "{written:?}");
         // reason: the percent is a key cursor's estimate, so no total or ETA follows from it.
         assert!(!written.contains(" target=") && !written.contains(" eta_ms="), "{written:?}");
@@ -199,6 +193,7 @@ fn backfill_waiting_names_its_block_until_served() {
         reason = "the test owns the clock its informant's rates read"
     )]
     let started = Instant::now();
+    let (_directory, store, _) = crate::tests::closing_store();
     let mut informant = Informant::new(started);
     let info = Info::<Block> {
         best_hash: H256::zero(),
@@ -219,15 +214,21 @@ fn backfill_waiting_names_its_block_until_served() {
         warp_sync: None,
     };
     let sample = Sample { at: started, best: info.best_number, inbound: 0, outbound: 0 };
-    let status = |informant: &Informant| {
+    let status = |informant: &Informant, peers: u32| {
+        let mut peer_sync = sync.clone();
+        peer_sync.num_peers = peers;
+        let observed = observation(
+            &store,
+            &Moment { instant: started, wall: SystemTime::UNIX_EPOCH },
+            &Following { info: info.clone(), sync: peer_sync, target: sync.best_seen_block },
+            &Activity {
+                major: false,
+                warp: None,
+                waiting: informant.waiting.map(|(block, _)| block),
+            },
+        );
         capture(|| {
-            informant.status(
-                &View { target: sync.best_seen_block, warp: None, syncing: false, held: None },
-                &info,
-                8,
-                &sample,
-                Some(41),
-            );
+            informant.status(&observed, &sample, Some(41));
         })
     };
     let waiting = capture(|| {
@@ -236,26 +237,18 @@ fn backfill_waiting_names_its_block_until_served() {
     });
     assert_eq!(waiting, " INFO shukuzo::sync: Backfill waiting=5119999 peers=8\n");
     assert_eq!(
-        status(&informant),
+        status(&informant, 8),
         " INFO shukuzo::status: Status phase=\"waiting\" best=9285410 finalized=9285408 peers=8 \
          waiting=5119999 reason=\"waiting for a peer serving block #5119999\"\n"
     );
-    for peers in [0, 3] {
+    for peers in [0_u32, 3] {
         let reason = if peers == 0 {
             "no connected sync peers"
         } else {
             "waiting for a peer serving block #5119999"
         };
         assert_eq!(
-            capture(|| {
-                informant.status(
-                    &View { target: sync.best_seen_block, warp: None, syncing: false, held: None },
-                    &info,
-                    peers,
-                    &sample,
-                    Some(41),
-                );
-            }),
+            status(&informant, peers),
             format!(
                 " INFO shukuzo::status: Status phase=\"waiting\" best=9285410 finalized=9285408 \
                  peers={peers} waiting=5119999 reason={reason:?}\n"
@@ -280,12 +273,12 @@ fn backfill_waiting_names_its_block_until_served() {
     });
     assert_eq!(resumed, " INFO shukuzo::sync: Backfill received=5119999 ms=252000\n");
     assert!(
-        status(&informant).starts_with(
+        status(&informant, 8).starts_with(
             " INFO shukuzo::status: Status phase=\"live\" best=9285410 finalized=9285408 \
              peers=8 backfill=41"
         ),
         "{}",
-        status(&informant)
+        status(&informant, 8)
     );
 }
 
@@ -426,7 +419,7 @@ async fn terminated_network_backend_ends_the_node() {
         },
     )
     .await;
-    let now = crate::informant::now();
+    let now = Moment::now();
     let mut informant = Informant::new(now.instant);
     let info = node.parts.client.info();
     for elapsed in [0, 60, 61] {
@@ -435,7 +428,7 @@ async fn terminated_network_backend_ends_the_node() {
         let mut sync = status.clone();
         sync.num_peers = 0;
         informant.observed(
-            &observation(
+            &mut observation(
                 &store,
                 &Moment { instant: at, wall: now.wall + Duration::from_secs(elapsed) },
                 &Following { info: info.clone(), sync, target: status.best_seen_block },
@@ -470,6 +463,7 @@ async fn terminated_network_backend_ends_the_node() {
         None,
         service::supervised(Arc::downgrade(&store), "shukuzo-informant", async move {
             let mut informing = Box::pin(crate::informant::run(crate::informant::Params {
+                started: now,
                 client: node.parts.client,
                 network: informing_network,
                 transaction_pool: informing_pool,
@@ -482,6 +476,7 @@ async fn terminated_network_backend_ends_the_node() {
                 counts: tokio::sync::watch::channel(crate::backfill::Counts::default()).1,
                 warped: tokio::sync::watch::channel(None).1,
                 execution,
+                head_executing: tokio::sync::watch::channel(None).1,
             }));
             tokio::select! {
                 changed = first_status.changed() => changed.unwrap(),
@@ -700,6 +695,9 @@ fn block_backfill_progress_ignores_head_growth() {
             written.lines().filter(|line| line.contains("Backfill percent=100 ")).collect();
         assert_eq!(completions.len(), 1, "{written}");
         assert!(completions[0].contains(&format!("from={wanted} to=4")), "{written}");
+        let expected_rate = if wanted == 0 { "rate=0.03" } else { "rate=0.02" };
+        assert!(carries(completions[0], expected_rate), "{written}");
+        assert!(carries(completions[0], "eta_ms=0"), "{written}");
         assert_eq!(store.first_complete_block(), Some(4));
     }
 }
@@ -739,7 +737,7 @@ fn stall_counts_from_the_end_of_the_warp() {
         let at = started + Duration::from_secs(seconds);
         capture(|| {
             informant.observed(
-                &observation(
+                &mut observation(
                     &store,
                     &Moment { instant: at, wall: SystemTime::UNIX_EPOCH },
                     &Following {
@@ -882,8 +880,11 @@ fn observation(
         waiting,
         counts: crate::backfill::Counts::default(),
         execution: None,
+        executing: None,
         announced: *target,
         disconnects: (0, None),
+        rate: None,
+        eta_ms: None,
     }
 }
 
@@ -897,7 +898,7 @@ fn following_tick(
 ) -> Vec<String> {
     capture(|| {
         informant.observed(
-            &observation(
+            &mut observation(
                 store,
                 &Moment { instant: at, wall: SystemTime::UNIX_EPOCH },
                 sources,
@@ -942,8 +943,11 @@ fn published_status_keeps_completed_owner_outputs() {
         waiting: Some(17),
         counts: crate::backfill::Counts::default(),
         execution: None,
+        executing: None,
         announced: Some(200),
         disconnects: (0, None),
+        rate: None,
+        eta_ms: None,
     });
     let _ = published.send_replace(Some(Arc::clone(&first)));
     let held = latest.borrow().as_ref().unwrap().clone();
@@ -967,8 +971,11 @@ fn published_status_keeps_completed_owner_outputs() {
         waiting: None,
         counts,
         execution: None,
+        executing: None,
         announced: None,
         disconnects: (0, None),
+        rate: None,
+        eta_ms: None,
     });
     let _ = published.send_replace(Some(Arc::clone(&second)));
     let current = latest.borrow().as_ref().unwrap().clone();
@@ -1029,8 +1036,11 @@ fn execution_lines_project_completed_status() {
         waiting: None,
         counts: crate::backfill::Counts::default(),
         execution: execution.borrow().clone(),
+        executing: None,
         announced: None,
         disconnects: (0, None),
+        rate: None,
+        eta_ms: None,
     };
     let mut informant = Informant::new(first.at.instant);
     let render = |informant: &mut Informant, status: &Status| {
@@ -1082,8 +1092,11 @@ fn execution_lines_project_completed_status() {
         waiting: None,
         counts: crate::backfill::Counts::default(),
         execution: execution.borrow().clone(),
+        executing: None,
         announced: None,
         disconnects: (0, None),
+        rate: None,
+        eta_ms: None,
     };
     assert_eq!(
         render(&mut informant, &second),
@@ -1115,7 +1128,7 @@ fn sync_rate_follows_sampled_best_without_import_notifications() {
     let target = Some(8_874_496);
     let _ =
         following_tick(&mut informant, &store, started, &following(best, target, 1), true, None);
-    for (seconds, best, rate) in [(60, best + 70, 1), (120, best + 210, 2)] {
+    for (seconds, best, rate) in [(60, best + 70, "1.17"), (120, best + 210, "2.33")] {
         let events = following_tick(
             &mut informant,
             &store,
@@ -1127,6 +1140,7 @@ fn sync_rate_follows_sampled_best_without_import_notifications() {
         let status = status(&events);
         assert!(carries(status, "phase=\"sync\""), "{events:?}");
         assert!(carries(status, &format!("best={best}")), "{events:?}");
+        assert!(carries(status, &format!("finalized={}", best - 2)), "{events:?}");
         assert!(carries(status, &format!("rate={rate}")), "{events:?}");
     }
 }
@@ -1162,13 +1176,13 @@ fn sync_heartbeat_rate_includes_blocks_between_ticks() {
             assert_eq!(best, initial + 70 * (second.min(120) / 60) as u32);
             assert!(carries(line, "phase=\"sync\""), "{events:?}");
             if second <= 120 {
-                assert!(carries(line, "rate=1"), "at {second} seconds: {events:?}");
+                assert!(carries(line, "rate=1.17"), "at {second} seconds: {events:?}");
                 assert!(
-                    carries(line, &format!("eta_ms={}", u64::from(target - best) * 1_000)),
+                    carries(line, &format!("eta_ms={}", u64::from(target - best) * 60_000 / 70)),
                     "at {second} seconds: {events:?}"
                 );
             } else {
-                assert!(carries(line, "rate=0"), "{events:?}");
+                assert!(carries(line, "rate=0.00"), "{events:?}");
                 assert!(!line.contains(" eta_ms="), "{events:?}");
             }
         }
@@ -1339,12 +1353,15 @@ fn local_reputation_disconnect_is_named_once_from_the_publication() {
         waiting: None,
         counts: crate::backfill::Counts::default(),
         execution: None,
+        executing: None,
         announced: Some(17),
         disconnects: reports.borrow().clone(),
+        rate: None,
+        eta_ms: None,
     };
-    let first = snapshot(0);
+    let mut first = snapshot(0);
     let mut informant = Informant::new(first.at.instant);
-    let render = |informant: &mut Informant, status: &Status| -> Vec<String> {
+    let render = |informant: &mut Informant, status: &mut Status| -> Vec<String> {
         capture(|| {
             informant.observed(status, || (Vec::new(), Vec::new()));
         })
@@ -1352,16 +1369,16 @@ fn local_reputation_disconnect_is_named_once_from_the_publication() {
         .map(String::from)
         .collect()
     };
-    let before = render(&mut informant, &first);
+    let before = render(&mut informant, &mut first);
     assert!(!before.iter().any(|event| event.contains(": Disconnecting ")));
     let peer = sc_network::PeerId::random();
     let _ = reported.send_replace((
         3,
         Some(BadPeer(peer, sc_network::ReputationChange::new_fatal("Genesis mismatch"))),
     ));
-    let next = snapshot(5);
+    let mut next = snapshot(5);
     assert_eq!(first.disconnects.0, 0);
-    let events = render(&mut informant, &next);
+    let events = render(&mut informant, &mut next);
     let warnings: Vec<_> =
         events.iter().filter(|event| event.contains(": Disconnecting ")).collect();
     assert_eq!(
@@ -1373,7 +1390,8 @@ fn local_reputation_disconnect_is_named_once_from_the_publication() {
         "{events:?}"
     );
     assert!(carries(status(&events), "target=17"), "{events:?}");
-    for events in [render(&mut informant, &next), render(&mut informant, &snapshot(10))] {
+    let mut later = snapshot(10);
+    for events in [render(&mut informant, &mut next), render(&mut informant, &mut later)] {
         assert!(!events.iter().any(|event| event.contains(": Disconnecting ")), "{events:?}");
     }
 }
@@ -1527,7 +1545,7 @@ fn status_names_the_missing_peer_or_unserved_block() {
 /// is, with no separate line for the hold and no stall warning while it stands.
 #[test]
 fn status_names_the_stores_hold_at_every_interval() {
-    let started = crate::informant::now().instant;
+    let started = Moment::now().instant;
     let (_directory, store, _) = crate::tests::closing_store();
     let code = shukuzo_store::ImportHold::Code(shukuzo_store::Unsupported {
         block: 8_867_449,
@@ -1565,7 +1583,7 @@ fn status_names_the_stores_hold_at_every_interval() {
             );
             observed.store.held = Some(hold.clone());
             let events: Vec<String> = capture(|| {
-                informant.observed(&observed, || (Vec::new(), Vec::new()));
+                informant.observed(&mut observed, || (Vec::new(), Vec::new()));
             })
             .lines()
             .map(String::from)
@@ -1617,4 +1635,75 @@ fn sampled_best_progress_rearms_the_stall_warning() {
             "at {seconds} seconds: {events:?}"
         );
     }
+}
+
+#[test]
+fn executing_block_suppresses_stall_and_shows_in_sync_status() {
+    let started = Moment::now().instant;
+    let (_directory, store, _) = crate::tests::closing_store();
+    let mut informant = Informant::new(started);
+    let exec_start = started + Duration::from_secs(5);
+    for (seconds, executing, expected_stalled) in [
+        (0, None, false),
+        (10, Some((101, exec_start)), false),
+        (70, Some((101, exec_start)), false),
+        (125, Some((101, exec_start)), false),
+        (184, None, false),
+        (185, None, true),
+        (245, None, false),
+    ] {
+        let at = started + Duration::from_secs(seconds);
+        let mut observed = observation(
+            &store,
+            &Moment { instant: at, wall: SystemTime::UNIX_EPOCH },
+            &following(100, Some(200), 2),
+            &Activity { major: true, warp: None, waiting: None },
+        );
+        observed.executing = executing;
+        let events: Vec<String> = capture(|| {
+            informant.observed(&mut observed, || (Vec::new(), Vec::new()));
+        })
+        .lines()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            events.iter().any(|event| event.contains(": Stalled ")),
+            expected_stalled,
+            "at {seconds} seconds: {events:?}"
+        );
+        if let Some(line) = events.iter().find(|event| event.contains(": Status ")) {
+            assert!(carries(line, "finalized=98"), "{events:?}");
+            match executing {
+                Some((block, since)) => {
+                    assert!(carries(line, &format!("executing={block}")), "{events:?}");
+                    let elapsed = crate::informant::millis(at, since);
+                    assert!(carries(line, &format!("executing_ms={elapsed}")), "{events:?}");
+                }
+                None => {
+                    assert!(!line.contains(" executing="), "{events:?}");
+                    assert!(!line.contains(" executing_ms="), "{events:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sub_unit_sync_rate_keeps_precision_and_raw_delta_eta() {
+    let started = Moment::now().instant;
+    let (_directory, store, _) = crate::tests::closing_store();
+    let mut informant = Informant::new(started);
+    let _ =
+        following_tick(&mut informant, &store, started, &following(100, Some(201), 1), true, None);
+    let events = following_tick(
+        &mut informant,
+        &store,
+        started + Duration::from_secs(60),
+        &following(101, Some(201), 1),
+        true,
+        None,
+    );
+    let line = status(&events);
+    assert!(carries(line, "rate=0.02"), "{events:?}");
+    assert!(carries(line, "eta_ms=6000000"), "{events:?}");
 }

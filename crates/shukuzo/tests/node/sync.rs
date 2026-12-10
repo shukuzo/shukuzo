@@ -1499,6 +1499,7 @@ fn voter_finalization_commits() {
                     genesis: _,
                     serving: _,
                     consensus: _,
+                    head_executing: _,
                 },
         } = service::new_partial(&config, store, storage).unwrap();
         let _ = keystore

@@ -24,9 +24,10 @@
 pub(crate) const P: fn() -> std::io::Result<core::num::NonZeroUsize> =
     std::thread::available_parallelism;
 
+pub use crate::informant::Moment;
 pub use crate::pool::TransactionPool;
 pub use crate::pool::validation::Valid;
-pub use crate::prepared::Import;
+pub use crate::prepared::{HeadExecuting, Import};
 pub use crate::rpc::concurrency::TARGET;
 pub use crate::rpc::{Listeners, listen};
 pub use consensus::{Consensus, ConsensusMode, GRANDPA_VOTER, Shutdown, Voter};
@@ -162,6 +163,7 @@ pub struct Parts {
     pub serving: Arc<tokio::sync::Semaphore>,
     pub consensus: Consensus,
     pub voter: Voter,
+    pub head_executing: HeadExecuting,
 }
 
 type StartupTask = Arc<Shared<BoxFuture<'static, ()>>>;
@@ -836,7 +838,7 @@ pub fn new_partial(
         None,
         None,
     )?;
-    let prepared = Import::new(
+    let (prepared, head_executing) = Import::new(
         client_config(config, store.chain()),
         &store,
         Arc::clone(&client),
@@ -865,6 +867,7 @@ pub fn new_partial(
             serving: Arc::new(tokio::sync::Semaphore::new(P()?.get())),
             consensus,
             voter,
+            head_executing,
         },
     })
 }
@@ -952,6 +955,7 @@ fn new_full(
     parts: Parts,
     task_manager: &mut TaskManager,
     history_executions: Option<core::num::NonZeroUsize>,
+    process_start: &Moment,
 ) -> Result<(Arc<dyn NetworkService>, RpcHandlers, Shutdown), sc_service::Error> {
     let Parts {
         client,
@@ -964,6 +968,7 @@ fn new_full(
         serving,
         consensus: engines,
         voter: registration,
+        head_executing,
     } = parts;
     let consensus = engines.state();
     let _network_guard = phase(
@@ -1298,6 +1303,7 @@ fn new_full(
             Arc::downgrade(&store),
             "shukuzo-informant",
             crate::informant::run(crate::informant::Params {
+                started: *process_start,
                 client: Arc::clone(&client),
                 network: Arc::clone(&network),
                 transaction_pool: Arc::clone(&transaction_pool),
@@ -1310,6 +1316,7 @@ fn new_full(
                 counts,
                 warped,
                 execution,
+                head_executing,
             }),
         )
         .boxed(),
@@ -1430,9 +1437,11 @@ pub fn start(
     config: Configuration,
     service: Service,
     history_executions: Option<core::num::NonZeroUsize>,
+    process_start: &Moment,
 ) -> Result<Started, StartFailure> {
     let Service { mut task_manager, parts } = service;
-    let started = new_full(listeners, config, parts, &mut task_manager, history_executions);
+    let started =
+        new_full(listeners, config, parts, &mut task_manager, history_executions, process_start);
     match started {
         Ok((network, rpc, shutdown)) => Ok(Started { task_manager, network, rpc, shutdown }),
         Err(error) => Err(StartFailure { error, task_manager }),

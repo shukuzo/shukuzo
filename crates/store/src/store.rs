@@ -2200,19 +2200,26 @@ fn open_state_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     undeclared(read, &inventory.names, &[crate::state::flat::upgrade::BRANCHES.name()])
 }
 
-/// The uncommitted transaction upgrading the chain database `db` from version `from`: it deletes
-/// the Merkle table and the staged table, and where `from` is [`crate::format::STORE_UPGRADED`],
-/// whose one head was both committed and finalized, records that head as the finalized head too.
-/// An upgrade stopped before its commit leaves the earlier version whole, and the next open
-/// repeats it; the state database is not written.
-pub(crate) fn upgraded(db: &Database, from: u32) -> Result<WriteTransaction, StoreError> {
+/// The uncommitted transaction recording the one head of a chain database of version
+/// [`crate::format::STORE_UPGRADED`], both committed and finalized, as its finalized head too.
+/// The open commits it before the store loads, which restores finality from that row; a repeat
+/// writes the same row.
+pub(crate) fn finalized_recorded(db: &Database) -> Result<WriteTransaction, StoreError> {
     let write = db.begin_write()?;
-    if from == crate::format::STORE_UPGRADED {
+    {
         let mut resume = write.open_table(RESUME)?;
         if let Some(head) = heads(&resume)?.committed {
             record_finalized(&mut resume, &FinalHead::at_fork(&head))?;
         }
     }
+    Ok(write)
+}
+
+/// The uncommitted transaction upgrading the chain database `db` from an earlier version: it
+/// deletes the Merkle table and the staged table. An upgrade stopped before its commit leaves the
+/// earlier version, and the next open repeats it; the state database is not written.
+pub(crate) fn upgraded(db: &Database) -> Result<WriteTransaction, StoreError> {
+    let write = db.begin_write()?;
     let _ = write.delete_table(MERKLE)?;
     let _ = write.delete_table(crate::unfinalized::STAGED)?;
     let _ = write.open_table(METADATA)?.insert(0, crate::format::STORE)?;
@@ -2260,6 +2267,9 @@ fn open_database(
         Some(from @ crate::format::STORE_UPGRADED..crate::format::STORE) => Some(from),
         _ => None,
     };
+    if upgrading == Some(crate::format::STORE_UPGRADED) {
+        crate::sync::commit(finalized_recorded(&db)?, writes)?;
+    }
     let state = view::open(directory, &builder(state_cache), writes)?;
     if let Some(first_kept) = changed {
         let write = db.begin_write()?;
@@ -5587,7 +5597,7 @@ impl Store {
         if staged {
             let _ = sc_client_api::backend::Backend::revert(self, u32::MAX, false)?;
         }
-        self.commit_flushed(upgraded(&self.core.db, from)?, self.core.facts())
+        self.commit_flushed(upgraded(&self.core.db)?, self.core.facts())
     }
 
     /// The caller's hasher state for this open, also used by attached tables.

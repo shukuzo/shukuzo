@@ -1,4 +1,4 @@
-use super::Status;
+use super::{Moment, Status};
 use sc_service::config::Role;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -22,6 +22,7 @@ struct Metrics {
     peers: Desc,
     major: Desc,
     age: Desc,
+    executing: Desc,
 }
 
 impl Metrics {
@@ -78,6 +79,11 @@ impl Metrics {
                 "Age [s] of the published operator status",
             )
             .describe()?,
+            executing: Opts::new(
+                "shukuzo_executing_block_seconds",
+                "Elapsed time [s] of the head block currently executing",
+            )
+            .describe()?,
         })
     }
 
@@ -92,15 +98,9 @@ impl Metrics {
         ];
         let Some(status) = status else { return families };
         let info = &status.store.info;
-        let target = match status.sync.best_seen_block {
-            Some(target) => target,
-            None => info.best_number,
-        };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "one scrape reads one monotonic clock for its captured observation's age"
-        )]
-        let age = std::time::Instant::now().duration_since(status.at.instant).as_secs_f64();
+        let target = status.announced.unwrap_or(info.best_number);
+        let at = Moment::now().instant;
+        let age = at.saturating_duration_since(status.at.instant).as_secs_f64();
         families.extend([
             heights(
                 &self.blocks,
@@ -130,6 +130,10 @@ impl Metrics {
             ),
             family(&self.age, vec![gauge(&self.age, age)]),
         ]);
+        if let Some((_, since)) = status.executing {
+            let elapsed = at.saturating_duration_since(since).as_secs_f64();
+            families.push(family(&self.executing, vec![gauge(&self.executing, elapsed)]));
+        }
         // The SDK's unsigned start time cannot represent a clock before the Unix epoch.
         if let Ok(start) = status.started.wall.duration_since(SystemTime::UNIX_EPOCH) {
             families.push(family(&self.start, vec![gauge(&self.start, float(start.as_secs()))]));
@@ -151,6 +155,7 @@ impl Collector for Metrics {
             &self.peers,
             &self.major,
             &self.age,
+            &self.executing,
         ]
         .into_iter()
         .collect()
@@ -240,15 +245,20 @@ mod tests {
     use substrate_prometheus_endpoint::{Gauge, Registry, U64};
     use tokio::sync::watch;
 
-    fn status(store: &Store, ready: usize, target: Option<u32>, started: &Moment) -> Arc<Status> {
+    fn status(
+        store: &Store,
+        ready: usize,
+        announced: Option<u32>,
+        started: &Moment,
+    ) -> Arc<Status> {
         Arc::new(Status {
-            at: crate::informant::now(),
+            at: Moment::now(),
             started: *started,
             store: shukuzo_store::metrics::Status::capture(store),
             ready_transactions: ready,
             sync: SyncStatus {
                 state: SyncState::Idle,
-                best_seen_block: target,
+                best_seen_block: None,
                 num_peers: 1,
                 queued_blocks: 0,
                 state_sync: None,
@@ -263,8 +273,11 @@ mod tests {
             waiting: None,
             counts: crate::backfill::Counts::default(),
             execution: None,
-            announced: Some(100),
+            executing: None,
+            announced,
             disconnects: (0, None),
+            rate: None,
+            eta_ms: None,
         })
     }
 
@@ -297,7 +310,7 @@ mod tests {
         registry.register(Box::new(peers.clone())).unwrap();
         registry.register(Box::new(major.clone())).unwrap();
         let (_directory, store, _) = crate::tests::closing_store();
-        let started = crate::informant::now();
+        let started = Moment::now();
         let mut first = status(&store, 0, Some(200), &started);
         Arc::get_mut(&mut first).unwrap().sync.state = SyncState::Downloading { target: 200 };
         let mut second = status(&store, 0, Some(200), &started);
@@ -323,7 +336,7 @@ mod tests {
     fn gathering_status_captures_one_publication() {
         let (_directory, store, next) = crate::tests::closing_store();
         let started = Moment {
-            instant: crate::informant::now().instant,
+            instant: Moment::now().instant,
             wall: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
         };
         let first = status(&store, 3, Some(200), &started);
@@ -369,18 +382,19 @@ mod tests {
             "substrate_sub_libp2p_is_major_syncing",
             "substrate_process_start_time_seconds",
             "shukuzo_status_age_seconds",
+            "shukuzo_executing_block_seconds",
         ] {
             assert!(families.iter().all(|family| family.get_name() != name), "{name}");
         }
     }
 
     #[test]
-    fn sync_target_uses_sdk_output_or_captured_best() {
+    fn sync_target_uses_announced_or_captured_best() {
         let (_directory, store, next) = crate::tests::closing_store();
         crate::tests::closing_commit(&store, &next).unwrap();
-        for (target, expected) in [(None, 1.0), (Some(0), 0.0), (Some(7), 7.0)] {
-            let snapshot = status(&store, 0, target, &crate::informant::now());
-            assert_eq!(snapshot.target(), Some(100));
+        for (announced, expected) in [(None, 1.0), (Some(0), 0.0), (Some(100), 100.0)] {
+            let mut snapshot = status(&store, 0, announced, &Moment::now());
+            Arc::get_mut(&mut snapshot).unwrap().sync.best_seen_block = Some(7);
             let (_published, source) = watch::channel(Some(snapshot));
             let families = Metrics::new(source, Role::Full, "status", "1").unwrap().collect();
             assert_eq!(
@@ -391,6 +405,30 @@ mod tests {
     }
 
     #[test]
+    fn executing_gauge_reports_elapsed_seconds_only_while_executing() {
+        let (_directory, store, _) = crate::tests::closing_store();
+        let now = Moment::now();
+        let idle = status(&store, 0, None, &now);
+        let (published, source) = watch::channel(Some(idle));
+        let metrics = Metrics::new(source, Role::Full, "status", "1").unwrap();
+        let idle_families = metrics.collect();
+        assert!(
+            idle_families
+                .iter()
+                .all(|family| family.get_name() != "shukuzo_executing_block_seconds")
+        );
+
+        let mut running = status(&store, 0, None, &now);
+        let started = now.instant.checked_sub(Duration::from_secs(2)).unwrap();
+        Arc::get_mut(&mut running).unwrap().executing = Some((5, started));
+        let _ = published.send_replace(Some(running));
+        let active_families = metrics.collect();
+        let samples = values(&active_families, "shukuzo_executing_block_seconds", None);
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0] >= 2.0, "{samples:?}");
+    }
+
+    #[test]
     fn pre_epoch_clock_has_no_unsigned_process_start_sample() {
         let (_directory, store, _) = crate::tests::closing_store();
         let snapshot = status(
@@ -398,7 +436,7 @@ mod tests {
             0,
             None,
             &Moment {
-                instant: crate::informant::now().instant,
+                instant: Moment::now().instant,
                 wall: SystemTime::UNIX_EPOCH - Duration::from_secs(1),
             },
         );
