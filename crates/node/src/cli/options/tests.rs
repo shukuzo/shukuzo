@@ -1,8 +1,15 @@
 use crate::cli::options::{DECIDED, Decided, Misuse, Takes, UsageError, parse};
 use crate::cli::pruning::{Existence, Mode, Retention};
 use crate::cli::query::Source;
-use crate::cli::{Chain, Cli, Command, Directory, Interfaces, Metrics, NodeKey, Peers, Run};
+use crate::cli::{
+    Chain, Cli, Command, Cors, Directory, Interfaces, Metrics, NodeKey, Password, Peers, RateLimit,
+    Run,
+};
+use core::num::NonZeroU32;
+use sc_network::config::SyncMode;
+use sc_service::config::{IpNetwork, RpcMethods};
 use shukuzo_store::pruning::Count;
+use sp_core::crypto::ExposeSecret as _;
 use std::ffi::OsString;
 
 fn parsed(arguments: &[&str]) -> Result<Cli, UsageError> {
@@ -13,7 +20,7 @@ fn parsed(arguments: &[&str]) -> Result<Cli, UsageError> {
 
 fn run(arguments: &[&str]) -> Run {
     match parsed(arguments).unwrap().command {
-        Command::Run(run) => run,
+        Command::Run(run) => *run,
         other => panic!("the service command, not {other:?}"),
     }
 }
@@ -26,18 +33,29 @@ fn misuse(arguments: &[&str]) -> Misuse {
 fn a_bare_command_follows_finney_with_the_node_defaults() {
     let cli = parsed(&[]).unwrap();
     assert_eq!(cli.decided, Vec::<&str>::new());
+    assert_eq!(cli.log.directives, Vec::<tracing_subscriber::filter::Directive>::new());
+    assert!(cli.log.colored);
     let Command::Run(run) = cli.command else { panic!("the service command") };
     let defaults = Run::default();
     assert_eq!(run.chain, Chain::Finney);
     assert_eq!(run.base, Directory::Default);
     assert_eq!(run.pruning, Retention::default());
     assert_eq!((run.rpc, run.prometheus), (Interfaces::Localhost, Interfaces::Localhost));
+    assert!(matches!(run.rpc_methods, RpcMethods::Auto));
+    assert_eq!(run.cors, None);
+    assert_eq!(run.rate_limit.calls_per_minute, None);
+    assert_eq!(run.rate_limit.whitelisted_ips, Vec::<IpNetwork>::new());
+    assert!(!run.rate_limit.trust_proxy_headers);
     assert_eq!(run.metrics, Metrics::Served);
     assert_eq!(run.ports, defaults.ports);
     assert_eq!((run.ports.p2p, run.ports.rpc, run.ports.prometheus), (30333, 9944, 9615));
     assert_eq!(run.ports.flight, 8815);
     assert_eq!(run.peers, Peers::Any);
     assert_eq!(run.node_key, NodeKey::Default);
+    assert!(run.keystore.path.is_none());
+    assert!(matches!(run.keystore.password, Password::None));
+    assert_eq!(run.sync, None);
+    assert_eq!(run.private_ip, None);
 }
 
 #[test]
@@ -50,6 +68,15 @@ fn every_fact_option_is_read_in_each_spelling() {
         "archive-canonical",
         "--keep-blocks=1000",
         "--unsafe-rpc-external",
+        "--rpc-methods=Safe",
+        "--rpc-cors",
+        "a,b",
+        "--rpc-rate-limit",
+        "10",
+        "--rpc-rate-limit-whitelisted-ips",
+        "10.0.0.0/8",
+        "192.168.0.0/16",
+        "--rpc-rate-limit-trust-proxy-headers",
         "--prometheus-external",
         "--port",
         "1",
@@ -58,9 +85,6 @@ fn every_fact_option_is_read_in_each_spelling() {
         "3",
         "--prometheus-port",
         "4",
-        "--listen-addr",
-        "/ip4/0.0.0.0/tcp/5",
-        "/ip6/::/tcp/5",
         "--public-addr",
         "/dns/node.example/tcp/5",
         "--bootnodes",
@@ -69,6 +93,13 @@ fn every_fact_option_is_read_in_each_spelling() {
         "--reserved-only",
         "--node-key-file",
         "/data/key",
+        "--keystore-path",
+        "/data/keys",
+        "--password",
+        "secret",
+        "--sync",
+        "WARP",
+        "--no-private-ipv4",
     ]);
     assert_eq!(run.chain, Chain::File("raw.json".into()));
     assert_eq!(run.base, Directory::Path("/data".into()));
@@ -80,19 +111,80 @@ fn every_fact_option_is_read_in_each_spelling() {
         }
     );
     assert_eq!((run.rpc, run.prometheus), (Interfaces::All, Interfaces::All));
+    assert!(matches!(run.rpc_methods, RpcMethods::Safe));
+    assert_eq!(run.cors, Some(Cors::Listed(vec![String::from("a"), String::from("b")])));
+    assert_eq!(
+        run.rate_limit,
+        RateLimit {
+            calls_per_minute: NonZeroU32::new(10),
+            whitelisted_ips: vec![
+                "10.0.0.0/8".parse::<IpNetwork>().unwrap(),
+                "192.168.0.0/16".parse::<IpNetwork>().unwrap(),
+            ],
+            trust_proxy_headers: true,
+        }
+    );
     assert_eq!(
         (run.ports.p2p, run.ports.rpc, run.ports.flight, run.ports.prometheus),
         (1, 2, 3, 4)
     );
-    assert_eq!(run.listen.len(), 2);
     assert_eq!(run.public.len(), 1);
     assert_eq!((run.bootnodes.len(), run.reserved.len()), (1, 1));
     assert_eq!(run.peers, Peers::Reserved);
     assert_eq!(run.node_key, NodeKey::File("/data/key".into()));
-    assert_eq!(self::run(&["--tmp", "--no-prometheus"]).base, Directory::Temporary);
-    assert_eq!(self::run(&["--no-prometheus"]).metrics, Metrics::Off);
+    assert_eq!(run.keystore.path, Some("/data/keys".into()));
+    assert!(
+        matches!(&run.keystore.password, Password::Given(secret) if secret.expose_secret() == "secret")
+    );
+    assert_eq!(run.sync, Some(SyncMode::Warp));
+    assert_eq!(run.private_ip, Some(false));
+
+    let second = self::run(&[
+        "--tmp",
+        "--no-prometheus",
+        "--listen-addr",
+        "/ip4/0.0.0.0/tcp/5",
+        "/ip6/::/tcp/5",
+        "--rpc-methods",
+        "UNSAFE",
+        "--rpc-cors",
+        "all",
+        "--rpc-rate-limit=20",
+        "--rpc-rate-limit-whitelisted-ips=::1/128",
+        "--password-filename=/data/pass",
+        "--sync=Full",
+        "--allow-private-ipv4",
+    ]);
+    assert_eq!(second.base, Directory::Temporary);
+    assert_eq!(second.metrics, Metrics::Off);
+    assert_eq!(second.listen.len(), 2);
+    assert!(matches!(second.rpc_methods, RpcMethods::Unsafe));
+    assert_eq!(second.cors, Some(Cors::All));
+    assert_eq!(second.rate_limit.calls_per_minute, NonZeroU32::new(20));
+    assert_eq!(second.rate_limit.whitelisted_ips, vec!["::1/128".parse::<IpNetwork>().unwrap()]);
+    assert!(!second.rate_limit.trust_proxy_headers);
+    assert!(
+        matches!(&second.keystore.password, Password::File(path) if path == std::path::Path::new("/data/pass"))
+    );
+    assert_eq!(second.sync, Some(SyncMode::Full));
+    assert_eq!(second.private_ip, Some(true));
+    assert_eq!(self::run(&["--rpc-cors", "*"]).cors, Some(Cors::All));
+    assert_eq!(self::run(&["--allow-private-ip"]).private_ip, Some(true));
+    assert_eq!(self::run(&["--no-private-ip"]).private_ip, Some(false));
     assert_eq!(self::run(&["--node-key", "0x01"]).node_key, NodeKey::Secret(String::from("0x01")));
     assert_eq!(self::run(&["--chain", "finney"]).chain, Chain::Finney);
+    assert!(
+        matches!(misuse(&["--sync", "fast"]), Misuse::InvalidValue(invalid) if invalid.expected == "full or warp")
+    );
+    assert!(
+        matches!(misuse(&["--sync", "fast-unsafe"]), Misuse::InvalidValue(invalid) if invalid.expected == "full or warp")
+    );
+    assert!(matches!(misuse(&["--rpc-methods", "none"]), Misuse::InvalidValue(_)));
+    assert!(matches!(misuse(&["--rpc-rate-limit", "0"]), Misuse::InvalidValue(_)));
+    assert!(matches!(
+        misuse(&["--rpc-rate-limit-whitelisted-ips", "1.2.3.4"]),
+        Misuse::InvalidValue(_)
+    ));
 }
 
 #[test]
@@ -100,17 +192,16 @@ fn a_decided_option_is_accepted_with_its_values_and_named_once() {
     let cli = parsed(&[
         "--name",
         "my-node",
-        "--sync=full",
-        "--rpc-cors",
-        "all",
+        "--db-cache=1024",
+        "--in-peers",
+        "16",
         "--name=again",
-        "--rpc-methods",
-        "unsafe",
+        "--no-telemetry",
         "--port",
         "30334",
     ])
     .unwrap();
-    assert_eq!(cli.decided, ["name", "sync", "rpc-cors", "rpc-methods"]);
+    assert_eq!(cli.decided, ["name", "db-cache", "in-peers", "no-telemetry"]);
     let Command::Run(run) = cli.command else { panic!("the service command") };
     assert_eq!(run.ports.p2p, 30334);
 }
@@ -118,9 +209,6 @@ fn a_decided_option_is_accepted_with_its_values_and_named_once() {
 #[test]
 fn a_decided_option_reads_exactly_its_values() {
     let cli = parsed(&[
-        "--rpc-rate-limit-whitelisted-ips",
-        "10.0.0.0/8",
-        "192.168.0.0/16",
         "--port",
         "1",
         "--warm-up-trie-cache",
@@ -129,13 +217,10 @@ fn a_decided_option_reads_exactly_its_values() {
         "--warm-up-trie-cache=blocking",
         "--execution",
         "native",
-        "--allow-private-ipv4",
+        "--discover-local",
     ])
     .unwrap();
-    assert_eq!(
-        cli.decided,
-        ["rpc-rate-limit-whitelisted-ips", "warm-up-trie-cache", "execution", "allow-private-ipv4"]
-    );
+    assert_eq!(cli.decided, ["warm-up-trie-cache", "execution", "discover-local"]);
     let Command::Run(run) = cli.command else { panic!("the service command") };
     assert_eq!((run.ports.p2p, run.ports.rpc), (1, 2));
     assert_eq!(misuse(&["--execution"]), Misuse::MissingValue(String::from("--execution")));
@@ -166,6 +251,13 @@ fn a_refused_option_names_the_one_action_on_shukuzo() {
         misuse(&["--experimental-rpc-endpoint", "listen-addr=127.0.0.1:9944"]),
         Misuse::Refused { option: _, answer: _ }
     ));
+    assert_eq!(
+        misuse(&["--password-interactive"]),
+        Misuse::Refused {
+            option: String::from("--password-interactive"),
+            answer: "Shukuzo asks for no password at a prompt; give it with --password-filename",
+        }
+    );
 }
 
 #[test]
@@ -215,6 +307,22 @@ fn an_option_given_twice_is_refused_where_it_states_one_fact() {
         misuse(&["--node-key-file", "/k", "--node-key", "01"]),
         Misuse::Conflict { first: "--node-key-file", second: "--node-key" }
     );
+    assert_eq!(
+        misuse(&["--port", "1", "--listen-addr", "/ip4/127.0.0.1/tcp/0/ws"]),
+        Misuse::Conflict { first: "--port", second: "--listen-addr" }
+    );
+    assert_eq!(
+        misuse(&["--password", "a", "--password-filename", "f"]),
+        Misuse::Conflict { first: "--password", second: "--password-filename" }
+    );
+    assert_eq!(
+        misuse(&["--allow-private-ip", "--no-private-ip"]),
+        Misuse::Conflict { first: "--allow-private-ip", second: "--no-private-ip" }
+    );
+    assert_eq!(
+        misuse(&["--allow-private-ipv4", "--no-private-ipv4"]),
+        Misuse::Conflict { first: "--allow-private-ip", second: "--no-private-ip" }
+    );
 }
 
 #[test]
@@ -227,25 +335,68 @@ fn a_subcommand_comes_first() {
 
 #[test]
 fn help_and_version_are_answered_by_every_command() {
-    assert!(
-        matches!(parsed(&["--help"]).unwrap().command, Command::Help(usage) if usage.contains("Usage: shukuzo [OPTIONS]"))
-    );
-    assert!(matches!(parsed(&["-h"]).unwrap().command, Command::Help(_)));
+    let Command::Help(root) = parsed(&["--help"]).unwrap().command else { panic!("root help") };
+    assert!(root.contains("Usage: shukuzo [OPTIONS]"), "{root}");
+    assert!(root.contains("  help         Print this help or a command's"), "{root}");
+    assert!(matches!(parsed(&["-h"]).unwrap().command, Command::Help(usage) if usage == root));
+    assert!(matches!(parsed(&["help"]).unwrap().command, Command::Help(usage) if usage == root));
     assert!(matches!(parsed(&["-V"]).unwrap().command, Command::Version));
     for subcommand in ["query", "prove", "verify", "status", "check-store"] {
         let Command::Help(usage) = parsed(&[subcommand, "--help"]).unwrap().command else {
             panic!("{subcommand} help")
         };
         assert!(usage.contains(&format!("Usage: shukuzo {subcommand}")), "{usage}");
+        assert!(usage.contains("-V, --version"), "{usage}");
+        assert!(usage.contains("Log filter directives, as RUST_LOG takes them"), "{usage}");
+        assert!(
+            matches!(parsed(&["help", subcommand]).unwrap().command, Command::Help(text) if text == usage),
+            "{subcommand}"
+        );
+        assert!(matches!(parsed(&[subcommand, "-V"]).unwrap().command, Command::Version));
     }
+    let Command::Help(prove) = parsed(&["prove", "--help"]).unwrap().command else {
+        panic!("prove help")
+    };
+    assert!(prove.contains("--key <KEY> [--trie <KEY>]"), "{prove}");
+    assert!(prove.contains("--entry <ENTRY> [OPTIONS]"), "{prove}");
+    assert_eq!(misuse(&["help", "nope"]), Misuse::Unexpected(OsString::from("nope")));
+    assert_eq!(misuse(&["help", "query", "x"]), Misuse::Unexpected(OsString::from("x")));
 }
 
 #[test]
 fn log_options_are_read_by_every_command() {
+    let directives =
+        |cli: &Cli| cli.log.directives.iter().map(ToString::to_string).collect::<Vec<_>>();
     let cli = parsed(&["-l", "sync=debug", "rpc=trace"]).unwrap();
-    assert_eq!(cli.log.directives, ["sync=debug", "rpc=trace"]);
+    assert_eq!(directives(&cli), ["sync=debug", "rpc=trace"]);
+    assert!(cli.log.colored);
     let cli = parsed(&["status", "--log", "info"]).unwrap();
-    assert_eq!(cli.log.directives, ["info"]);
+    assert_eq!(directives(&cli), ["info"]);
+    let cli = parsed(&["-l=shukuzo=debug", "status"]).unwrap();
+    assert!(matches!(cli.command, Command::Status(_)));
+    assert_eq!(directives(&cli), ["shukuzo=debug"]);
+    let cli = parsed(&["query", "-lx", "SELECT 1"]).unwrap();
+    assert!(
+        matches!(&cli.command, Command::Query(query) if query.sql.as_deref() == Some("SELECT 1"))
+    );
+    assert_eq!(directives(&cli).len(), 1);
+    let cli = parsed(&["verify", "-lx", "p.proof"]).unwrap();
+    assert!(
+        matches!(&cli.command, Command::Verify(verify) if verify.proof == std::path::Path::new("p.proof"))
+    );
+    assert!(matches!(
+        misuse(&["--log", "shukuzo=invalid"]),
+        Misuse::InvalidValue(invalid)
+            if invalid.option == "--log"
+                && invalid.value == "shukuzo=invalid"
+                && invalid.expected == "log filter directives, as RUST_LOG takes them"
+    ));
+    let cli = parsed(&["status", "--disable-log-color"]).unwrap();
+    assert!(matches!(cli.command, Command::Status(_)));
+    assert!(!cli.log.colored);
+    let cli = parsed(&["--disable-log-color", "status"]).unwrap();
+    assert!(matches!(cli.command, Command::Status(_)));
+    assert!(!cli.log.colored);
 }
 
 #[test]

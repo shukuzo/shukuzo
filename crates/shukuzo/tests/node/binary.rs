@@ -485,6 +485,30 @@ fn version_names_the_package() {
 }
 
 #[test]
+fn usage_errors_exit_two_without_creating_a_store() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let base = directory.path().join("base");
+    let base_arg = base.to_str().unwrap();
+    for (args, expected) in [
+        (&["-d", base_arg, "--log", "shukuzo=invalid"][..], "invalid value 'shukuzo=invalid'"),
+        (
+            &["-d", base_arg, "--port", "1", "--listen-addr", "/ip4/127.0.0.1/tcp/0/ws"][..],
+            "--port and --listen-addr exclude each other",
+        ),
+        (
+            &["-d", base_arg, "--password-interactive"][..],
+            "--password-interactive: Shukuzo asks for no password at a prompt",
+        ),
+    ] {
+        let output = collected(&mut command(args), None, wait::START);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{args:?}: {error}");
+        assert!(!base.join("chains").exists(), "{args:?} created chains");
+    }
+}
+
+#[test]
 fn interrupts_fail_and_recover() {
     let directory = shukuzo_test_utils::directory::scratch();
     let base = directory.path().join("store");

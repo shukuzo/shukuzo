@@ -2,6 +2,7 @@
 //! the service command and `import` request.
 
 use core::num::{NonZeroU32, NonZeroUsize};
+use sc_network::config::SyncMode;
 use shukuzo_node::cli::options::{Decided, Misuse, Takes};
 use shukuzo_node::cli::pruning::{self, Existence, Mode, Retention};
 use shukuzo_node::cli::{self, Chain, Command, Interfaces, Metrics};
@@ -24,6 +25,7 @@ struct Expected {
     rpc: Interfaces,
     prometheus: Interfaces,
     states: Option<Mode>,
+    sync: SyncMode,
     decided: &'static [&'static str],
 }
 
@@ -118,14 +120,8 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
                 rpc: Interfaces::All,
                 prometheus: Interfaces::Localhost,
                 states: None,
-                decided: &[
-                    "rpc-cors",
-                    "no-mdns",
-                    "sync",
-                    "database",
-                    "db-cache",
-                    "trie-cache-size",
-                ],
+                sync: SyncMode::Warp,
+                decided: &["no-mdns", "database", "db-cache", "trie-cache-size"],
             },
         ),
         (
@@ -135,7 +131,8 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
                 rpc: Interfaces::All,
                 prometheus: Interfaces::Localhost,
                 states: Some(Mode::Archive),
-                decided: &["rpc-cors", "no-mdns"],
+                sync: SyncMode::Warp,
+                decided: &["no-mdns"],
             },
         ),
         (
@@ -145,14 +142,8 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
                 rpc: Interfaces::Localhost,
                 prometheus: Interfaces::Localhost,
                 states: None,
-                decided: &[
-                    "sync",
-                    "database",
-                    "db-cache",
-                    "trie-cache-size",
-                    "rpc-cors",
-                    "no-mdns",
-                ],
+                sync: SyncMode::Warp,
+                decided: &["database", "db-cache", "trie-cache-size", "no-mdns"],
             },
         ),
         (
@@ -162,7 +153,8 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
                 rpc: Interfaces::Localhost,
                 prometheus: Interfaces::Localhost,
                 states: Some(Mode::Archive),
-                decided: &["rpc-cors", "no-mdns"],
+                sync: SyncMode::Warp,
+                decided: &["no-mdns"],
             },
         ),
         (
@@ -172,14 +164,13 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
                 rpc: Interfaces::All,
                 prometheus: Interfaces::Localhost,
                 states: None,
+                sync: SyncMode::Warp,
                 decided: &[
-                    "sync",
                     "database",
                     "db-cache",
                     "trie-cache-size",
                     "max-runtime-instances",
                     "rpc-max-response-size",
-                    "rpc-cors",
                     "no-mdns",
                 ],
             },
@@ -191,13 +182,8 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
                 rpc: Interfaces::All,
                 prometheus: Interfaces::All,
                 states: Some(Mode::Archive),
-                decided: &[
-                    "sync",
-                    "max-runtime-instances",
-                    "rpc-max-response-size",
-                    "rpc-cors",
-                    "no-mdns",
-                ],
+                sync: SyncMode::Full,
+                decided: &["max-runtime-instances", "rpc-max-response-size", "no-mdns"],
             },
         ),
     ];
@@ -219,6 +205,8 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
             tokio::runtime::Handle::current(),
         )
         .unwrap();
+        assert_eq!(config.network.sync_mode, expected.sync, "{name}");
+        assert_eq!(config.rpc.cors, None, "{name}");
         assert!(config.network.boot_nodes.iter().any(|node| node.to_string() == BOOTNODE));
         assert!(config.rpc.rate_limit.is_none(), "{name}");
         // reason: Finney's largest answers, `getAllMechagraphs` at 22.4 MB among them, fit.
@@ -277,21 +265,88 @@ fn sdk_options() -> Vec<(&'static str, Takes)> {
         .collect()
 }
 
+/// One or two valid values for an SDK option that Shukuzo reads.
+fn read_sample(name: &str) -> &'static [&'static str] {
+    match name {
+        "base-path" | "keystore-path" | "node-key-file" | "password-filename" => &["/data"],
+        "blocks-pruning" | "keep-blocks" | "pruning" | "state-pruning" => &["256"],
+        "bootnodes" | "reserved-nodes" => &[BOOTNODE, BOOTNODE],
+        "chain" => &["finney"],
+        "listen-addr" | "public-addr" => &["/ip4/127.0.0.1/tcp/1", "/ip4/127.0.0.1/tcp/2"],
+        "log" => &["info", "sync=debug"],
+        "node-key" => &["0x01"],
+        "password" => &["secret"],
+        "port" | "prometheus-port" | "rpc-port" => &["9944"],
+        "rpc-cors" => &["all"],
+        "rpc-methods" => &["safe"],
+        "rpc-rate-limit" => &["10"],
+        "rpc-rate-limit-whitelisted-ips" => &["10.0.0.0/8", "192.168.0.0/16"],
+        "sync" => &["warp"],
+        other => panic!("no sample value for read SDK option --{other}"),
+    }
+}
+
 /// Every option the node decides is one of the SDK's, taking the values the SDK's takes, and every
-/// other SDK option is one the node reads: no SDK option is unknown, and no other name is accepted.
+/// other SDK option is one the node reads with the exact arity `vectors/sdk/run.txt` states: no
+/// SDK option is unknown, and no other name is accepted.
 #[test]
 fn every_sdk_option_is_decided_or_read() {
     let sdk = sdk_options();
     for &Decided { name, takes, refusal: _ } in cli::options::DECIDED {
         assert!(sdk.contains(&(name, takes)), "--{name} {takes:?}");
     }
-    for (name, _) in &sdk {
+    for (name, takes) in &sdk {
         if cli::options::DECIDED.iter().any(|decided| decided.name == *name) {
             continue;
         }
         let option = format!("--{name}");
-        if let Err(error) = parse(&["shukuzo", &option]) {
-            assert_ne!(*error.misuse, Misuse::Unexpected(OsString::from(&option)), "{option}");
+        match takes {
+            Takes::Flag => {
+                let parsed = parse(&["shukuzo", &option]).unwrap_or_else(|error| {
+                    panic!("{option}: {error}");
+                });
+                assert!(parsed.decided.is_empty(), "{option}");
+                assert_eq!(
+                    *parse(&["shukuzo", &format!("{option}=1")]).unwrap_err().misuse,
+                    Misuse::UnexpectedValue(option.clone()),
+                    "{option}"
+                );
+            }
+            Takes::Value => {
+                assert_eq!(
+                    *parse(&["shukuzo", &option]).unwrap_err().misuse,
+                    Misuse::MissingValue(option.clone()),
+                    "{option}"
+                );
+                let [sample] = read_sample(name) else { panic!("{option}: one sample") };
+                let parsed = parse(&["shukuzo", &option, sample]).unwrap_or_else(|error| {
+                    panic!("{option} {sample}: {error}");
+                });
+                assert!(parsed.decided.is_empty(), "{option}");
+                assert_eq!(
+                    *parse(&["shukuzo", &option, sample, "extra"]).unwrap_err().misuse,
+                    Misuse::Unexpected(OsString::from("extra")),
+                    "{option}"
+                );
+            }
+            Takes::Values => {
+                assert_eq!(
+                    *parse(&["shukuzo", &option]).unwrap_err().misuse,
+                    Misuse::MissingValue(option.clone()),
+                    "{option}"
+                );
+                let [first, second] = read_sample(name) else { panic!("{option}: two samples") };
+                let parsed = parse(&["shukuzo", &option, first, second]).unwrap_or_else(|error| {
+                    panic!("{option} {first} {second}: {error}");
+                });
+                assert!(parsed.decided.is_empty(), "{option}");
+                assert_eq!(
+                    *parse(&["shukuzo", &format!("{option}={first}"), "extra"]).unwrap_err().misuse,
+                    Misuse::Unexpected(OsString::from("extra")),
+                    "{option}"
+                );
+            }
+            Takes::OptionalValue => panic!("unexpected read optional option {option}"),
         }
     }
 }

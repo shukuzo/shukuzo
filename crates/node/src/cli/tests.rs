@@ -1,5 +1,5 @@
 use core::assert_matches;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -9,11 +9,13 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sc_network::config::SyncMode;
 use sc_service::ChainSpec;
+use sc_service::config::{IpNetwork, KeystoreConfig, RpcMethods};
 use scale_info::Path;
 use shukuzo_core::merkle::Entry;
 use shukuzo_sql::sqlparser::dialect::{DatabricksDialect, GenericDialect};
 use shukuzo_sql::sqlparser::parser::Parser;
 use shukuzo_sql::sqlparser::tokenizer::TokenizerError;
+use sp_core::crypto::ExposeSecret as _;
 use sp_crypto_hashing::twox_128;
 use sp_runtime::generic::BlockId;
 
@@ -592,7 +594,14 @@ async fn a_bare_command_line_configures_the_derived_values() {
         );
         assert_eq!(config.rpc.max_request_size, cli::RPC_MAX_REQUEST_MEGABYTES);
         assert!(config.rpc.rate_limit.is_none());
-        assert!(matches!(config.rpc.methods, sc_service::config::RpcMethods::Auto));
+        assert_eq!(config.rpc.rate_limit_whitelisted_ips, Vec::<IpNetwork>::new());
+        assert!(!config.rpc.rate_limit_trust_proxy_headers);
+        assert!(matches!(config.rpc.methods, RpcMethods::Auto));
+        assert!(matches!(
+            &config.keystore,
+            KeystoreConfig::Path { path, password: None }
+                if path == &config.data_path.join("keystore")
+        ));
         assert_eq!(config.dev_key_seed, None);
         assert!(!config.offchain_worker.enabled);
         assert!(config.wasm_runtime_overrides.is_none());
@@ -661,6 +670,121 @@ async fn listeners_follow_the_line() {
     assert_eq!(external.rpc.cors, None);
     assert!(external.prometheus_config.as_ref().unwrap().port.ip().is_unspecified());
     assert!(configured(&["--no-prometheus"]).prometheus_config.is_none());
+
+    let custom = configured(&[
+        "--rpc-external",
+        "--rpc-methods",
+        "safe",
+        "--rpc-cors",
+        "http://a.example,http://b.example",
+        "--rpc-rate-limit",
+        "12",
+        "--rpc-rate-limit-whitelisted-ips",
+        "10.0.0.0/8",
+        "192.168.1.0/24",
+        "--rpc-rate-limit-trust-proxy-headers",
+        "--sync",
+        "full",
+        "--allow-private-ip",
+    ]);
+    let expected_cors =
+        Some(vec![String::from("http://a.example"), String::from("http://b.example")]);
+    let expected_whitelist = vec![
+        "10.0.0.0/8".parse::<IpNetwork>().unwrap(),
+        "192.168.1.0/24".parse::<IpNetwork>().unwrap(),
+    ];
+    assert!(matches!(custom.rpc.methods, RpcMethods::Safe));
+    assert_eq!(custom.rpc.cors, expected_cors);
+    assert_eq!(custom.rpc.rate_limit, NonZeroU32::new(12));
+    assert_eq!(custom.rpc.rate_limit_whitelisted_ips, expected_whitelist);
+    assert!(custom.rpc.rate_limit_trust_proxy_headers);
+    for endpoint in custom.rpc.addr.as_ref().unwrap() {
+        assert!(matches!(endpoint.rpc_methods, RpcMethods::Safe));
+        assert_eq!(endpoint.cors, expected_cors);
+        assert_eq!(endpoint.rate_limit, NonZeroU32::new(12));
+        assert_eq!(endpoint.rate_limit_whitelisted_ips, expected_whitelist);
+        assert!(endpoint.rate_limit_trust_proxy_headers);
+    }
+    assert_eq!(custom.network.sync_mode, SyncMode::Full);
+    assert!(matches!(
+        custom.network.transport,
+        sc_network::config::TransportConfig::Normal { enable_mdns: false, allow_private_ip: true }
+    ));
+    assert!(!custom.network.allow_non_globals_in_dht);
+
+    let local_all_cors = configured(&["--rpc-cors", "all", "--no-private-ip"]);
+    assert_eq!(local_all_cors.rpc.cors, None);
+    assert!(matches!(
+        local_all_cors.network.transport,
+        sc_network::config::TransportConfig::Normal { enable_mdns: false, allow_private_ip: false }
+    ));
+
+    let keystore_dir = directory.path().join("custom-keys");
+    let pass_file = directory.path().join("secret.txt");
+    std::fs::write(&pass_file, "line1\n").unwrap();
+    let with_file = configured(&[
+        "--keystore-path",
+        keystore_dir.to_str().unwrap(),
+        "--password-filename",
+        pass_file.to_str().unwrap(),
+    ]);
+    assert!(matches!(
+        &with_file.keystore,
+        KeystoreConfig::Path { path, password: Some(secret) }
+            if path == &keystore_dir && secret.expose_secret() == "line1\n"
+    ));
+    let with_inline = configured(&["--password", "inline-pass"]);
+    assert!(matches!(
+        &with_inline.keystore,
+        KeystoreConfig::Path { path, password: Some(secret) }
+            if path == &with_inline.data_path.join("keystore")
+                && secret.expose_secret() == "inline-pass"
+    ));
+    let missing_pass = directory.path().join("missing.txt");
+    let cli::Command::Run(run) =
+        parsed(&["shukuzo", "-d", base, "--password-filename", missing_pass.to_str().unwrap()])
+            .command
+    else {
+        panic!("the service command")
+    };
+    let error = cli::configuration(
+        &run,
+        cli::chain_spec(cli::FINNEY).unwrap(),
+        NonZeroUsize::MIN,
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, cli::ConfigurationError::ReadPassword { path, source: _ } if path == &missing_pass)
+    );
+    assert!(error.to_string().contains(&missing_pass.display().to_string()), "{error}");
+    let max_password = usize::try_from(cli::MAX_PASSWORD_BYTES).unwrap();
+    let at_limit = directory.path().join("at-limit.txt");
+    std::fs::write(&at_limit, "x".repeat(max_password)).unwrap();
+    let bounded = configured(&["--password-filename", at_limit.to_str().unwrap()]);
+    assert!(matches!(
+        &bounded.keystore,
+        KeystoreConfig::Path { path: _, password: Some(secret) }
+            if secret.expose_secret().len() == max_password
+    ));
+    let over_limit = directory.path().join("over-limit.txt");
+    std::fs::write(&over_limit, "x".repeat(max_password + 1)).unwrap();
+    let cli::Command::Run(run) =
+        parsed(&["shukuzo", "-d", base, "--password-filename", over_limit.to_str().unwrap()])
+            .command
+    else {
+        panic!("the service command")
+    };
+    let error = cli::configuration(
+        &run,
+        cli::chain_spec(cli::FINNEY).unwrap(),
+        NonZeroUsize::MIN,
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, cli::ConfigurationError::ReadPassword { path, source: _ } if path == &over_limit)
+    );
 }
 
 /// Absent `-d`, the base directory is `shukuzo` whatever the binary's file is called, here a

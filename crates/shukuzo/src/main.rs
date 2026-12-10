@@ -410,7 +410,7 @@ fn run(
         Ok(cli) => cli,
         Err(status) => return Ok(status),
     };
-    cli::logging::init(&cli.log.directives, rust_log, no_color)?;
+    cli::logging::init(&cli.log, rust_log, no_color)?;
     if !cli.decided.is_empty() {
         let named: Vec<String> = cli.decided.iter().map(|name| format!("--{name}")).collect();
         event::Opening::Decided { options: &named.join(", ") }.emit();
@@ -1197,7 +1197,7 @@ mod tests {
             tokio::runtime::Handle::current(),
         )
         .unwrap();
-        (run, config)
+        (*run, config)
     }
 
     /// Starts the service of `run` over `config` with the chain `document`.

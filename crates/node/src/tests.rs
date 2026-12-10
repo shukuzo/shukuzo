@@ -47,7 +47,7 @@ pub(crate) fn configured(
         tokio::runtime::Handle::current(),
     )
     .unwrap();
-    (run, config)
+    (*run, config)
 }
 
 /// A state and a closing pool of their own for one store, so no other test's work runs on

@@ -6,15 +6,18 @@
 //! options. Anything else that starts with `-` is an unknown option.
 
 use crate::cli::{
-    Chain, Cli, Command, Directory, Format, Interfaces, Location, Log, Metrics, NodeKey, Peers,
-    Run, proof, pruning, query, status,
+    Chain, Cli, Command, Cors, Directory, Format, Interfaces, Keystore, Location, Log, Metrics,
+    NodeKey, Password, Peers, RateLimit, Run, proof, pruning, query, status,
 };
 use core::fmt;
+use core::num::NonZeroU32;
 use core::str::FromStr;
-use sc_network::config::MultiaddrWithPeerId;
-use sc_service::config::Multiaddr;
+use sc_network::config::{MultiaddrWithPeerId, SyncMode};
+use sc_service::config::{IpNetwork, Multiaddr, RpcMethods};
+use sp_core::crypto::SecretString;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+use tracing_subscriber::filter::Directive;
 
 /// How many values a Substrate node option takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,8 +65,6 @@ const fn refused(name: &'static str, takes: Takes, answer: &'static str) -> Deci
 /// unknown option.
 pub const DECIDED: &[Decided] = &[
     refused("alice", Takes::Flag, AUTHORS_NOTHING),
-    accepted("allow-private-ip", Takes::Flag),
-    accepted("allow-private-ipv4", Takes::Flag),
     refused("bob", Takes::Flag, AUTHORS_NOTHING),
     refused("charlie", Takes::Flag, AUTHORS_NOTHING),
     accepted("database", Takes::Value),
@@ -76,7 +77,6 @@ pub const DECIDED: &[Decided] = &[
         Takes::Flag,
         "Shukuzo authors no development chain; give the chain to follow with --chain",
     ),
-    accepted("disable-log-color", Takes::Flag),
     accepted("discover-local", Takes::Flag),
     accepted("enable-log-reloading", Takes::Flag),
     accepted("enable-offchain-indexing", Takes::Value),
@@ -99,7 +99,6 @@ pub const DECIDED: &[Decided] = &[
     accepted("ipfs-server", Takes::Flag),
     accepted("kademlia-disjoint-query-paths", Takes::Flag),
     accepted("kademlia-replication-factor", Takes::Value),
-    accepted("keystore-path", Takes::Value),
     accepted("max-blocks-per-request", Takes::Value),
     accepted("max-parallel-downloads", Takes::Value),
     accepted("max-runtime-instances", Takes::Value),
@@ -107,20 +106,19 @@ pub const DECIDED: &[Decided] = &[
     accepted("network-backend", Takes::Value),
     accepted("no-grandpa", Takes::Flag),
     accepted("no-mdns", Takes::Flag),
-    accepted("no-private-ip", Takes::Flag),
-    accepted("no-private-ipv4", Takes::Flag),
     accepted("no-telemetry", Takes::Flag),
     accepted("node-key-type", Takes::Value),
     accepted("offchain-worker", Takes::Value),
     refused("one", Takes::Flag, AUTHORS_NOTHING),
     accepted("out-peers", Takes::Value),
-    accepted("password", Takes::Value),
-    accepted("password-filename", Takes::Value),
-    accepted("password-interactive", Takes::Flag),
+    refused(
+        "password-interactive",
+        Takes::Flag,
+        "Shukuzo asks for no password at a prompt; give it with --password-filename",
+    ),
     accepted("pool-kbytes", Takes::Value),
     accepted("pool-limit", Takes::Value),
     accepted("pool-type", Takes::Value),
-    accepted("rpc-cors", Takes::Value),
     accepted("rpc-disable-batch-requests", Takes::Flag),
     accepted("rpc-max-batch-request-len", Takes::Value),
     accepted("rpc-max-connections", Takes::Value),
@@ -128,13 +126,8 @@ pub const DECIDED: &[Decided] = &[
     accepted("rpc-max-response-size", Takes::Value),
     accepted("rpc-max-subscriptions-per-connection", Takes::Value),
     accepted("rpc-message-buffer-capacity-per-connection", Takes::Value),
-    accepted("rpc-methods", Takes::Value),
-    accepted("rpc-rate-limit", Takes::Value),
-    accepted("rpc-rate-limit-trust-proxy-headers", Takes::Flag),
-    accepted("rpc-rate-limit-whitelisted-ips", Takes::Values),
     accepted("rpc_no_batch_requests", Takes::Flag),
     accepted("runtime-cache-size", Takes::Value),
-    accepted("sync", Takes::Value),
     accepted("telemetry-url", Takes::Value),
     accepted("tracing-receiver", Takes::Value),
     accepted("tracing-targets", Takes::Value),
@@ -166,6 +159,7 @@ Commands:
   verify       Verify a state proof
   status       Print the running node's chain and store
   check-store  Check a stopped store's databases; exit status 3 when redb repaired them
+  help         Print this help or a command's
 
 Options:
       --chain <CHAIN>             finney, or a raw chain spec file [default: finney]
@@ -176,8 +170,18 @@ Options:
                                   an existing store keeps its own]
       --blocks-pruning <MODE>     archive-canonical, or the last N finalized bodies [new store:
                                   archive-canonical; an existing store keeps its own]
+      --sync <SYNC_MODE>          full or warp [default: warp on live chains, full on local]
       --rpc-external              Serve JSON-RPC and Flight SQL on every interface, not localhost
                                   alone; put a proxy in front
+      --rpc-methods <METHOD SET>  JSON-RPC methods to expose: auto, safe or unsafe [default: auto]
+      --rpc-cors <ORIGINS>        Allowed browser origins, comma-separated, or all [default:
+                                  localhost origins locally, any with --rpc-external]
+      --rpc-rate-limit <COUNT>    JSON-RPC calls per minute per connection
+      --rpc-rate-limit-whitelisted-ips <CIDR>...
+                                  CIDR ranges exempt from the JSON-RPC rate limit
+      --rpc-rate-limit-trust-proxy-headers
+                                  Trust Forwarded, X-Forwarded-For and X-Real-Ip for the rate-limit
+                                  whitelist
       --prometheus-external       Serve metrics on every interface, not localhost alone
       --port <PORT>               The peer-to-peer port [default: 30333]
       --listen-addr <ADDR>...     Peer-to-peer listen addresses, in place of --port's
@@ -189,15 +193,21 @@ Options:
       --bootnodes <ADDR>...       Peers to start from, beside the chain spec's
       --reserved-nodes <ADDR>...  Peers to stay connected to
       --reserved-only             Connect to reserved peers alone
+      --allow-private-ip          Allow connections to private IP addresses
+      --no-private-ip             Forbid connections to private IP addresses
       --node-key-file <FILE>      The peer key file, created when absent [default:
                                   network/secret_ed25519 in the chain's data directory]
       --node-key <KEY>            The peer key, 32 bytes of hex
+      --keystore-path <PATH>      The keystore directory [default: keystore in the chain's
+                                  data directory]
+      --password <PASSWORD>       The keystore password
+      --password-filename <PATH>  File holding the keystore password
   -l, --log <DIRECTIVES>...       Log filter directives, as RUST_LOG takes them
+      --disable-log-color         Write log lines without terminal colour
   -h, --help                      Print help
   -V, --version                   Print version
 
-Every other Substrate node option is accepted: Shukuzo decides its answer itself and names it
-once at start, so it can be removed.";
+Every other Substrate node option is accepted and named once at start, or refused with what to do.";
 
 const QUERY: &str = "\
 Run SQL against the running node, or a stopped store with -d or --chain; without SQL, read it at a prompt.
@@ -212,13 +222,15 @@ Options:
       --output <PATH>     The file the rows are written to (required for parquet); standard output
                           otherwise
   -l, --log <DIRECTIVES>...
-  -h, --help              Print help";
+                          Log filter directives, as RUST_LOG takes them
+  -h, --help              Print help
+  -V, --version           Print version";
 
 const PROVE: &str = "\
 Write a state proof from a stopped store.
 
-Usage: shukuzo prove --output <PATH> --at <BLOCK> --key <KEY>... [--trie <KEY>] [OPTIONS]
-       shukuzo prove --output <PATH> --from <BLOCK> --to <BLOCK> --entry <ENTRY>... [OPTIONS]
+Usage: shukuzo prove --output <PATH> --at <BLOCK> --key <KEY> [--trie <KEY>] [OPTIONS]
+       shukuzo prove --output <PATH> --from <BLOCK> --to <BLOCK> --entry <ENTRY> [OPTIONS]
 
 Options:
       --output <PATH>     The file the proof is written to
@@ -231,7 +243,9 @@ Options:
   -d, --base-path <PATH>  The stopped store's data directory
       --chain <CHAIN>     finney, or a raw chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
-  -h, --help              Print help";
+                          Log filter directives, as RUST_LOG takes them
+  -h, --help              Print help
+  -V, --version           Print version";
 
 const VERIFY: &str = "\
 Verify a state proof.
@@ -241,7 +255,9 @@ Usage: shukuzo verify [OPTIONS] <PROOF>
 Options:
       --chain <CHAIN>  finney, or a raw chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
-  -h, --help           Print help";
+                       Log filter directives, as RUST_LOG takes them
+  -h, --help           Print help
+  -V, --version        Print version";
 
 const STATUS: &str = "\
 Print the running node's chain and store.
@@ -251,7 +267,9 @@ Usage: shukuzo status [OPTIONS]
 Options:
       --connect <URI>  The running node's HTTP JSON-RPC URI [default: http://127.0.0.1:9944]
   -l, --log <DIRECTIVES>...
-  -h, --help           Print help";
+                       Log filter directives, as RUST_LOG takes them
+  -h, --help           Print help
+  -V, --version        Print version";
 
 const CHECK_STORE: &str = "\
 Check a stopped store's databases; exit status 0 when intact, 3 when redb repaired them.
@@ -262,7 +280,9 @@ Options:
   -d, --base-path <PATH>  The stopped store's data directory
       --chain <CHAIN>     finney, or a raw chain spec file [default: finney]
   -l, --log <DIRECTIVES>...
-  -h, --help              Print help";
+                          Log filter directives, as RUST_LOG takes them
+  -h, --help              Print help
+  -V, --version           Print version";
 
 /// A command line the node does not take, and the usage of the command it named.
 #[derive(Debug)]
@@ -436,13 +456,16 @@ impl<'arguments> Reader<'arguments> {
         }
     }
 
-    /// The values of `option`: its first, and every argument up to the next option.
+    /// The values of `option`: an inline value alone, or every argument up to the next option.
     pub(crate) fn values(
         &mut self,
         option: &str,
         inline: Option<&'arguments str>,
     ) -> Result<Vec<&'arguments OsStr>, UsageError> {
-        let mut values = vec![self.value(option, inline)?];
+        if let Some(value) = inline {
+            return Ok(vec![OsStr::new(value)]);
+        }
+        let mut values = vec![self.value(option, None)?];
         while let Some(next) = self.arguments.get(self.next)
             && (self.ended || !Self::option(next))
         {
@@ -559,20 +582,45 @@ fn common<'arguments>(
         "help" => reader.flag(&option, inline).map(|()| Some(Common::Help)),
         "version" => reader.flag(&option, inline).map(|()| Some(Common::Version)),
         "log" => {
-            for value in reader.values(&option, inline)? {
-                log.directives.push(String::from(reader.text(&option, value)?));
-            }
+            log_directives(reader, &option, inline, &mut log.directives)?;
+            Ok(Some(Common::Logged))
+        }
+        "disable-log-color" => {
+            reader.flag(&option, inline)?;
+            log.colored = false;
             Ok(Some(Common::Logged))
         }
         _ => Ok(None),
     }
 }
 
+/// Parses the comma-separated directives of one `-l`/`--log` occurrence.
+fn log_directives<'arguments>(
+    reader: &mut Reader<'arguments>,
+    option: &str,
+    inline: Option<&'arguments str>,
+    directives: &mut Vec<Directive>,
+) -> Result<(), UsageError> {
+    for value in reader.values(option, inline)? {
+        for directive in reader.text(option, value)?.split(',').filter(|part| !part.is_empty()) {
+            let Ok(parsed) = directive.parse() else {
+                return Err(reader.invalid(
+                    option,
+                    value,
+                    "log filter directives, as RUST_LOG takes them",
+                ));
+            };
+            directives.push(parsed);
+        }
+    }
+    Ok(())
+}
+
 /// Parses one invocation, its program name first.
 pub fn parse(arguments: &[OsString]) -> Result<Cli, UsageError> {
     let mut reader =
         Reader { arguments: arguments.get(1..).unwrap_or(&[]), next: 0, ended: false, usage: ROOT };
-    let mut log = Log::default();
+    let mut log = Log { directives: Vec::new(), colored: true };
     let mut root = Root::default();
     let mut decided = Vec::new();
     while let Some(token) = reader.token()? {
@@ -586,6 +634,9 @@ pub fn parse(arguments: &[OsString]) -> Result<Cli, UsageError> {
             if root.given || !decided.is_empty() {
                 return Err(reader.misuse(Misuse::Unexpected(name.to_os_string())));
             }
+            if name == "help" {
+                return help(&mut reader, log);
+            }
             return subcommand(&mut reader, name, log);
         }
         root.given = true;
@@ -593,7 +644,7 @@ pub fn parse(arguments: &[OsString]) -> Result<Cli, UsageError> {
             decide(&mut reader, &token, &mut decided)?;
         }
     }
-    Ok(cli(Command::Run(root.run(&reader)?), log, decided))
+    Ok(cli(Command::Run(Box::new(root.run(&reader)?)), log, decided))
 }
 
 fn cli(command: Command, log: Log, decided: Vec<&'static str>) -> Cli {
@@ -640,6 +691,11 @@ struct Root {
     states: Option<pruning::Mode>,
     blocks: Option<pruning::Mode>,
     rpc_external: Option<()>,
+    rpc_methods: Option<RpcMethods>,
+    cors: Option<Cors>,
+    rate_limit: Option<NonZeroU32>,
+    rate_limit_whitelisted_ips: Vec<IpNetwork>,
+    rate_limit_trust_proxy_headers: Option<()>,
     prometheus_external: Option<()>,
     port: Option<u16>,
     rpc_port: Option<u16>,
@@ -651,13 +707,20 @@ struct Root {
     bootnodes: Vec<MultiaddrWithPeerId>,
     reserved: Vec<MultiaddrWithPeerId>,
     reserved_only: Option<()>,
+    allow_private_ip: Option<()>,
+    no_private_ip: Option<()>,
     node_key_file: Option<PathBuf>,
     node_key: Option<String>,
+    keystore_path: Option<PathBuf>,
+    password: Option<SecretString>,
+    password_filename: Option<PathBuf>,
+    sync: Option<SyncMode>,
 }
 
 const PORT: &str = "a port from 0 to 65535";
 const ADDRESS: &str = "a multiaddress";
 const PEER: &str = "a multiaddress ending in /p2p/<peer id>";
+const CIDR: &str = "an IP network in CIDR notation";
 
 impl Root {
     /// Reads the service option `token` names, or returns `false` where it names none.
@@ -700,6 +763,36 @@ impl Root {
                 reader.flag(&option, inline)?;
                 reader.once(&mut self.rpc_external, &option, ())?;
             }
+            "rpc-methods" => {
+                let value = reader.value(&option, inline)?;
+                let Ok(methods) = reader.text(&option, value)?.to_ascii_lowercase().parse() else {
+                    return Err(reader.invalid(&option, value, "auto, safe or unsafe"));
+                };
+                reader.once(&mut self.rpc_methods, &option, methods)?;
+            }
+            "rpc-cors" => {
+                let value = reader.string(&option, inline)?;
+                let cors = if value.split(',').any(|origin| matches!(origin, "all" | "*")) {
+                    Cors::All
+                } else {
+                    Cors::Listed(value.split(',').map(String::from).collect())
+                };
+                reader.once(&mut self.cors, &option, cors)?;
+            }
+            "rpc-rate-limit" => {
+                let value = reader.value(&option, inline)?;
+                let limit = reader.parsed(&option, value, "a positive number")?;
+                reader.once(&mut self.rate_limit, &option, limit)?;
+            }
+            "rpc-rate-limit-whitelisted-ips" => {
+                for value in reader.values(&option, inline)? {
+                    self.rate_limit_whitelisted_ips.push(reader.parsed(&option, value, CIDR)?);
+                }
+            }
+            "rpc-rate-limit-trust-proxy-headers" => {
+                reader.flag(&option, inline)?;
+                reader.once(&mut self.rate_limit_trust_proxy_headers, &option, ())?;
+            }
             "prometheus-external" => {
                 reader.flag(&option, inline)?;
                 reader.once(&mut self.prometheus_external, &option, ())?;
@@ -711,6 +804,14 @@ impl Root {
             "reserved-only" => {
                 reader.flag(&option, inline)?;
                 reader.once(&mut self.reserved_only, &option, ())?;
+            }
+            "allow-private-ip" | "allow-private-ipv4" => {
+                reader.flag(&option, inline)?;
+                reader.once(&mut self.allow_private_ip, &option, ())?;
+            }
+            "no-private-ip" | "no-private-ipv4" => {
+                reader.flag(&option, inline)?;
+                reader.once(&mut self.no_private_ip, &option, ())?;
             }
             "port" | "rpc-port" | "flight-port" | "prometheus-port" => {
                 let value = reader.value(&option, inline)?;
@@ -748,14 +849,51 @@ impl Root {
                 let key = String::from(reader.string(&option, inline)?);
                 reader.once(&mut self.node_key, &option, key)?;
             }
+            "keystore-path" => {
+                let path = PathBuf::from(reader.value(&option, inline)?);
+                reader.once(&mut self.keystore_path, &option, path)?;
+            }
+            "password" => {
+                let password = SecretString::new(String::from(reader.string(&option, inline)?));
+                reader.once(&mut self.password, &option, password)?;
+            }
+            "password-filename" => {
+                let path = PathBuf::from(reader.value(&option, inline)?);
+                reader.once(&mut self.password_filename, &option, path)?;
+            }
+            "sync" => {
+                let value = reader.value(&option, inline)?;
+                let sync = match reader.text(&option, value)?.to_ascii_lowercase().as_str() {
+                    "full" => SyncMode::Full,
+                    "warp" => SyncMode::Warp,
+                    _ => return Err(reader.invalid(&option, value, "full or warp")),
+                };
+                reader.once(&mut self.sync, &option, sync)?;
+            }
             _ => return Ok(false),
         }
         Ok(true)
     }
 
+    /// The ports these options state, refusing `--port` with `--listen-addr`.
+    fn ports(&self, reader: &Reader<'_>) -> Result<crate::cli::Ports, UsageError> {
+        if self.port.is_some() && !self.listen.is_empty() {
+            return Err(
+                reader.misuse(Misuse::Conflict { first: "--port", second: "--listen-addr" })
+            );
+        }
+        let defaults = Run::DEFAULT.ports;
+        Ok(crate::cli::Ports {
+            p2p: self.port.unwrap_or(defaults.p2p),
+            rpc: self.rpc_port.unwrap_or(defaults.rpc),
+            flight: self.flight_port.unwrap_or(defaults.flight),
+            prometheus: self.prometheus_port.unwrap_or(defaults.prometheus),
+        })
+    }
+
     /// The service command these options state.
     fn run(self, reader: &Reader<'_>) -> Result<Run, UsageError> {
-        let defaults = Run::default();
+        let ports = self.ports(reader)?;
         let base = match (self.base, self.tmp) {
             (Some(_), Some(())) => {
                 return Err(
@@ -775,22 +913,36 @@ impl Root {
             (None, Some(key)) => NodeKey::Secret(key),
             (None, None) => NodeKey::Default,
         };
+        let private_ip = match (self.allow_private_ip, self.no_private_ip) {
+            (Some(()), Some(())) => {
+                return Err(reader.misuse(Misuse::Conflict {
+                    first: "--allow-private-ip",
+                    second: "--no-private-ip",
+                }));
+            }
+            (Some(()), None) => Some(true),
+            (None, Some(())) => Some(false),
+            (None, None) => None,
+        };
+        let password = password(self.password, self.password_filename, reader)?;
         Ok(Run {
             chain: self.chain.unwrap_or(Chain::Finney),
             base,
             pruning: pruning::Retention { states: self.states, blocks: self.blocks },
             rpc: exposed(self.rpc_external),
+            rpc_methods: self.rpc_methods.unwrap_or(Run::DEFAULT.rpc_methods),
+            cors: self.cors,
+            rate_limit: RateLimit {
+                calls_per_minute: self.rate_limit,
+                whitelisted_ips: self.rate_limit_whitelisted_ips,
+                trust_proxy_headers: self.rate_limit_trust_proxy_headers.is_some(),
+            },
             prometheus: exposed(self.prometheus_external),
             metrics: match self.no_prometheus {
                 Some(()) => Metrics::Off,
                 None => Metrics::Served,
             },
-            ports: crate::cli::Ports {
-                p2p: self.port.unwrap_or(defaults.ports.p2p),
-                rpc: self.rpc_port.unwrap_or(defaults.ports.rpc),
-                flight: self.flight_port.unwrap_or(defaults.ports.flight),
-                prometheus: self.prometheus_port.unwrap_or(defaults.ports.prometheus),
-            },
+            ports,
             listen: self.listen,
             public: self.public,
             bootnodes: self.bootnodes,
@@ -800,7 +952,27 @@ impl Root {
                 None => Peers::Any,
             },
             node_key,
+            keystore: Keystore { path: self.keystore_path, password },
+            sync: self.sync,
+            private_ip,
         })
+    }
+}
+
+/// The keystore password: `--password` and `--password-filename` exclude each other.
+fn password(
+    given: Option<SecretString>,
+    filename: Option<PathBuf>,
+    reader: &Reader<'_>,
+) -> Result<Password, UsageError> {
+    match (given, filename) {
+        (Some(_), Some(_)) => {
+            Err(reader
+                .misuse(Misuse::Conflict { first: "--password", second: "--password-filename" }))
+        }
+        (Some(secret), None) => Ok(Password::Given(secret)),
+        (None, Some(path)) => Ok(Password::File(path)),
+        (None, None) => Ok(Password::None),
     }
 }
 
@@ -908,6 +1080,22 @@ impl Kind {
             Self::CheckStore => CHECK_STORE,
         }
     }
+}
+
+/// Reads `help [COMMAND]`.
+fn help(reader: &mut Reader<'_>, log: Log) -> Result<Cli, UsageError> {
+    let usage = match reader.token()? {
+        None => ROOT,
+        Some(Token::Positional(name)) => match Kind::named(name) {
+            Some(kind) => kind.usage(),
+            None => return Err(reader.misuse(Misuse::Unexpected(name.to_os_string()))),
+        },
+        Some(token) => return Err(reader.misuse(Misuse::Unexpected(given(&token)))),
+    };
+    if let Some(extra) = reader.token()? {
+        return Err(reader.misuse(Misuse::Unexpected(given(&extra))));
+    }
+    Ok(cli(Command::Help(usage), log, Vec::new()))
 }
 
 fn subcommand(reader: &mut Reader<'_>, name: &OsStr, mut log: Log) -> Result<Cli, UsageError> {

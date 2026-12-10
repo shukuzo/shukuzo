@@ -4,8 +4,6 @@ use core::num::{NonZeroU32, NonZeroUsize};
 use core::pin::Pin;
 use futures::FutureExt as _;
 use rayon::ThreadPoolBuilder;
-use sc_network::config::SyncMode;
-use sc_service::config::RpcMethods;
 use sc_service::{Configuration, RpcHandlers, TaskManager};
 use shukuzo_node::{cli, service};
 use shukuzo_store::Store;
@@ -50,10 +48,6 @@ impl Command {
 /// bootnodes and reserved peers the test names and the addresses those peers return, and a
 /// dialler verifies the peer id it names.
 /// Warp sync starts with one peer, the most a test's network holds, which no flag states.
-///
-/// The node decides its sync mode and JSON-RPC method set itself, so the binary reads no option
-/// for either; here `--sync=full` or `--sync=warp` sets the in-process node's sync mode and
-/// `--rpc-methods=safe` or `--rpc-methods=unsafe` its method set, which a test states directly.
 /// The store's file range length is `blocks_per_file`, the library's own input.
 pub(crate) fn configuration(
     document: &[u8],
@@ -74,16 +68,7 @@ pub(crate) fn configuration(
         OsString::from("--rpc-port=0"),
         OsString::from("--no-prometheus"),
     ];
-    let (mut sync, mut methods) = (None, None);
-    for arg in args {
-        match *arg {
-            "--sync=full" => sync = Some(SyncMode::Full),
-            "--sync=warp" => sync = Some(SyncMode::Warp),
-            "--rpc-methods=safe" => methods = Some(RpcMethods::Safe),
-            "--rpc-methods=unsafe" => methods = Some(RpcMethods::Unsafe),
-            other => line.push(OsString::from(other)),
-        }
-    }
+    line.extend(args.iter().map(OsString::from));
     let cli::Command::Run(run) = cli::options::parse(&line).unwrap().command else {
         panic!("service command")
     };
@@ -96,14 +81,8 @@ pub(crate) fn configuration(
     .unwrap();
     config.network.boot_nodes = run.bootnodes.clone();
     config.network.min_peers_to_start_warp_sync = Some(1);
-    if let Some(sync) = sync {
-        config.network.sync_mode = sync;
-    }
-    if let Some(methods) = methods {
-        config.rpc.methods = methods;
-    }
     let blocks_per_file = NonZeroU32::new(blocks_per_file).unwrap();
-    (config, Command { run, blocks_per_file })
+    (config, Command { run: *run, blocks_per_file })
 }
 
 /// The store of the node `config` configures over `document`, opened as the service opens it with

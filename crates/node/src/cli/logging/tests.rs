@@ -312,18 +312,16 @@ fn logger_initialization_uses_directives() {
             let mut arguments = vec!["shukuzo", "--chain=chain.json"];
             if case == "command" {
                 arguments.extend(["--log", ",shukuzo=debug,sc_network=error,"]);
-            } else if case == "invalid_command" {
-                arguments.extend(["--log", "shukuzo=invalid"]);
             }
             let arguments: Vec<std::ffi::OsString> =
                 arguments.into_iter().map(Into::into).collect();
             let cli = crate::cli::options::parse(&arguments).unwrap();
             let initialized = crate::cli::logging::init(
-                &cli.log.directives,
+                &cli.log,
                 std::env::var_os("RUST_LOG").as_deref(),
                 std::env::var_os("NO_COLOR").as_deref(),
             );
-            if case.starts_with("invalid_") {
+            if case == "invalid_environment" {
                 let error = initialized.expect_err("invalid log directive");
                 assert_eq!(error.to_string(), "log filter directive shukuzo=invalid");
                 return;
@@ -342,8 +340,7 @@ fn logger_initialization_uses_directives() {
         let directory = shukuzo_test_utils::directory::scratch();
         let thread = std::thread::current();
         let name = thread.name().unwrap();
-        for case in ["default", "environment", "command", "invalid_environment", "invalid_command"]
-        {
+        for case in ["default", "environment", "command", "invalid_environment"] {
             let path = directory.path().join(case);
             let stderr = std::fs::File::create(&path).unwrap();
             let mut process = Command::new(std::env::current_exe().unwrap());
@@ -365,7 +362,7 @@ fn logger_initialization_uses_directives() {
                 shukuzo_test_utils::wait::exit(&mut child, shukuzo_test_utils::wait::ANSWER);
             let text = std::fs::read_to_string(&path).unwrap();
             assert!(status.success(), "{case}: {status}: {text}");
-            if case.starts_with("invalid_") {
+            if case == "invalid_environment" {
                 assert!(text.is_empty(), "{case}: {text}");
                 continue;
             }
@@ -402,10 +399,11 @@ fn terminal_initialization_honours_absent_empty_and_nonempty_no_color() {
 
     shukuzo_test_utils::process::alone(|| {
         const CASE: &str = "SHUKUZO_LOGGING_TERMINAL";
-        if std::env::var_os(CASE).is_some() {
+        if let Some(case) = std::env::var_os(CASE) {
             assert!(std::io::stderr().is_terminal());
+            let log = crate::cli::Log { directives: Vec::new(), colored: case != "disabled" };
             crate::cli::logging::init(
-                &[],
+                &log,
                 std::env::var_os("RUST_LOG").as_deref(),
                 std::env::var_os("NO_COLOR").as_deref(),
             )
@@ -416,7 +414,12 @@ fn terminal_initialization_honours_absent_empty_and_nonempty_no_color() {
 
         let thread = std::thread::current();
         let name = thread.name().unwrap();
-        for no_color in [None, Some(""), Some("1")] {
+        for (case, no_color, colour) in [
+            ("child", None, true),
+            ("child", Some(""), true),
+            ("child", Some("1"), false),
+            ("disabled", None, false),
+        ] {
             let terminal = nix::pty::openpty(None, None).unwrap();
             for descriptor in [&terminal.master, &terminal.slave] {
                 let _ = fcntl(descriptor, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
@@ -424,7 +427,7 @@ fn terminal_initialization_honours_absent_empty_and_nonempty_no_color() {
             let mut process = Command::new(std::env::current_exe().unwrap());
             let _ = process
                 .args(["--exact", name, "--nocapture", "--test-threads", "1"])
-                .env(CASE, "child")
+                .env(CASE, case)
                 .env("TERM", "xterm-256color")
                 .env_remove("RUST_LOG")
                 .env_remove("NO_COLOR")
@@ -456,11 +459,10 @@ fn terminal_initialization_honours_absent_empty_and_nonempty_no_color() {
                     shukuzo_test_utils::wait::exit(&mut child, shukuzo_test_utils::wait::ANSWER);
                 (status, String::from_utf8(reader.join().unwrap()).unwrap())
             });
-            assert!(status.success(), "{no_color:?}: {status}: {written}");
+            assert!(status.success(), "{case} {no_color:?}: {status}: {written}");
             let line = written.lines().find(|line| line.contains("terminal_colour")).unwrap();
-            let colour = no_color.is_none_or(str::is_empty);
-            assert_eq!(line.contains("\x1b[31mERROR"), colour, "{no_color:?}: {line}");
-            assert_eq!(line.contains('\u{1b}'), colour, "{no_color:?}: {line}");
+            assert_eq!(line.contains("\x1b[31mERROR"), colour, "{case} {no_color:?}: {line}");
+            assert_eq!(line.contains('\u{1b}'), colour, "{case} {no_color:?}: {line}");
         }
     });
 }

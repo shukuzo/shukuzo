@@ -48,7 +48,7 @@ pub enum LoggingError {
     InstallLogger(log::SetLoggerError),
     /// The subscriber was not installed: another is already the global default.
     InstallSubscriber(tracing::subscriber::SetGlobalDefaultError),
-    /// A directive of `--log` or `RUST_LOG` does not parse.
+    /// A directive of `RUST_LOG` does not parse.
     InvalidDirective {
         /// The directive.
         directive: Box<str>,
@@ -83,13 +83,13 @@ impl error::Error for LoggingError {
 ///
 /// This is sc-cli's `CliConfiguration::init` (`config.rs:636-688`). sc-tracing's `LoggerBuilder`
 /// builds only its own format, so the subscriber is assembled here from its parts: an `EnvFilter`
-/// of its directives, `tracing-subscriber`'s formatter, coloured on a terminal unless `NO_COLOR`
-/// is set and not empty, as sc-tracing colours it, and `tracing-log`'s `LogTracer` for the SDK's
-/// `log` records. The SDK's log reloading, detailed
+/// of its directives, `tracing-subscriber`'s formatter, coloured on a terminal unless
+/// `--disable-log-color` is given or `NO_COLOR` is set and not empty, as sc-tracing colours it,
+/// and `tracing-log`'s `LogTracer` for the SDK's `log` records. The SDK's log reloading, detailed
 /// output and profiling options configure that format only, so the node decides them
 /// (`cli::options::DECIDED`).
 pub fn init(
-    log: &[String],
+    log: &crate::cli::Log,
     rust_log: Option<&OsStr>,
     no_color: Option<&OsStr>,
 ) -> Result<(), LoggingError> {
@@ -103,12 +103,14 @@ pub fn init(
     let directives = DIRECTIVES
         .into_iter()
         .chain(rust_log.and_then(OsStr::to_str).into_iter().flat_map(|value| value.split(',')))
-        .chain(log.iter().flat_map(|value| value.split(',')))
         .filter(|directive| !directive.is_empty());
     for directive in directives {
         filter = filter.add_directive(directive.parse().map_err(|source| {
             LoggingError::InvalidDirective { directive: Box::from(directive), source }
         })?);
+    }
+    for directive in &log.directives {
+        filter = filter.add_directive(directive.clone());
     }
     // reason: sc-tracing reads an absent hint as information (`logging/mod.rs:80-90`).
     let level = match <EnvFilter as Layer<Registry>>::max_level_hint(&filter) {
@@ -125,9 +127,9 @@ pub fn init(
         clippy::disallowed_methods,
         reason = "the global subscriber owns standard error for the life of the process; main's handle is borrowed by `run`"
     )]
-    let output = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal() && no_color.is_none_or(OsStr::is_empty));
+    let output = tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_ansi(
+        log.colored && std::io::stderr().is_terminal() && no_color.is_none_or(OsStr::is_empty),
+    );
     tracing::subscriber::set_global_default(
         tracing_subscriber::registry().with(filter).with(output),
     )

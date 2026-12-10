@@ -2,9 +2,10 @@
 //! the commands that read a store or a running node.
 //!
 //! A bare `shukuzo` follows Finney from its built-in chain spec. An option exists only for what
-//! the node cannot know: the chain, where data lives, how much history to keep, who may connect,
-//! ports, peers, the peer key and what to log. Every other Substrate node option is accepted with
-//! its values, which are never read, and named once at start (`options::DECIDED`).
+//! the node cannot know: the chain, where data and the keystore live, how much history to keep,
+//! how it syncs, who may connect and at what rate, ports, peers, the peer key and what to log.
+//! Every other Substrate node option is accepted with its values, which are never read, and named
+//! once at start, or refused with what to do (`options::DECIDED`).
 
 pub mod logging;
 pub mod options;
@@ -17,7 +18,7 @@ pub mod status;
 pub mod stop;
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::{error, fmt};
 use frame_decode::storage::encode_storage_key_prefix;
 use sc_chain_spec::GetExtension;
@@ -27,7 +28,7 @@ use sc_network::config::{
 };
 use sc_network::multiaddr::Protocol;
 use sc_service::config::{
-    BasePath, DatabaseSource, ExecutorConfiguration, KeystoreConfig, Multiaddr,
+    BasePath, DatabaseSource, ExecutorConfiguration, IpNetwork, KeystoreConfig, Multiaddr,
     OffchainWorkerConfig, PrometheusConfig, RpcBatchRequestConfig, RpcConfiguration, RpcEndpoint,
     RpcMethods, TelemetryEndpoints, WasmExecutionMethod, WasmtimeInstantiationStrategy,
 };
@@ -37,6 +38,7 @@ use sc_service::{
 };
 use shukuzo_core::block::Block;
 use shukuzo_core::merkle::Entry;
+use sp_core::crypto::SecretString;
 use sp_core::storage::Storage;
 use sp_runtime::BuildStorage;
 use sp_runtime::generic::BlockId;
@@ -44,6 +46,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::PathBuf;
+use tracing_subscriber::filter::Directive;
 
 /// Finney's raw chain spec, Subtensor's `chainspecs/raw_spec_finney.json`, which the node follows
 /// where `--chain` is absent.
@@ -55,6 +58,9 @@ pub static FINNEY: &[u8] = include_bytes!("../../../vectors/chain/finney/source.
 
 /// The largest chain spec file read, in bytes.
 pub const MAX_CHAIN_BYTES: usize = 256 << 20;
+
+/// The largest keystore password file read, in bytes.
+const MAX_PASSWORD_BYTES: u64 = 64 << 10;
 
 /// The exit status of a command line the node does not take, as the SDK's parser exits.
 pub const USAGE: u8 = 2;
@@ -133,7 +139,7 @@ pub struct Cli {
 #[derive(Debug)]
 pub enum Command {
     /// Follow the chain and serve it.
-    Run(Run),
+    Run(Box<Run>),
     /// Run SQL against the running node or a stopped store.
     Query(query::Query),
     /// Write a state proof.
@@ -150,10 +156,11 @@ pub enum Command {
     Version,
 }
 
-/// What the node logs: `--log` directives, which every command takes.
-#[derive(Debug, Default)]
+/// What the node logs: `--log` directives and terminal colour, which every command takes.
+#[derive(Debug)]
 pub struct Log {
-    pub directives: Vec<String>,
+    pub directives: Vec<Directive>,
+    pub colored: bool,
 }
 
 /// The chain a command follows or reads.
@@ -219,6 +226,41 @@ pub enum NodeKey {
     Secret(String),
 }
 
+/// Allowed JSON-RPC browser origins (`--rpc-cors`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cors {
+    /// Every origin (`all` or `*`).
+    All,
+    /// These listed origins.
+    Listed(Vec<String>),
+}
+
+/// JSON-RPC rate limiting: per-connection calls per minute, exempted networks and proxy trust.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimit {
+    pub calls_per_minute: Option<NonZeroU32>,
+    pub whitelisted_ips: Vec<IpNetwork>,
+    pub trust_proxy_headers: bool,
+}
+
+/// The keystore password (`--password` or `--password-filename`).
+#[derive(Debug, Clone)]
+pub enum Password {
+    /// No password.
+    None,
+    /// A password given on the command line.
+    Given(SecretString),
+    /// A file holding the password.
+    File(PathBuf),
+}
+
+/// The node's keystore location and password.
+#[derive(Debug, Clone)]
+pub struct Keystore {
+    pub path: Option<PathBuf>,
+    pub password: Password,
+}
+
 /// The ports the node binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ports {
@@ -236,6 +278,9 @@ pub struct Run {
     pub pruning: pruning::Retention,
     /// Who may read the chain from this node: JSON-RPC and Flight SQL.
     pub rpc: Interfaces,
+    pub rpc_methods: RpcMethods,
+    pub cors: Option<Cors>,
+    pub rate_limit: RateLimit,
     /// Who may read the node's metrics.
     pub prometheus: Interfaces,
     pub metrics: Metrics,
@@ -247,6 +292,9 @@ pub struct Run {
     pub reserved: Vec<MultiaddrWithPeerId>,
     pub peers: Peers,
     pub node_key: NodeKey,
+    pub keystore: Keystore,
+    pub sync: Option<SyncMode>,
+    pub private_ip: Option<bool>,
 }
 
 impl Run {
@@ -256,6 +304,13 @@ impl Run {
         base: Directory::Default,
         pruning: pruning::Retention { states: None, blocks: None },
         rpc: Interfaces::Localhost,
+        rpc_methods: RpcMethods::Auto,
+        cors: None,
+        rate_limit: RateLimit {
+            calls_per_minute: None,
+            whitelisted_ips: Vec::new(),
+            trust_proxy_headers: false,
+        },
         prometheus: Interfaces::Localhost,
         metrics: Metrics::Served,
         ports: Ports {
@@ -270,6 +325,9 @@ impl Run {
         reserved: Vec::new(),
         peers: Peers::Any,
         node_key: NodeKey::Default,
+        keystore: Keystore { path: None, password: Password::None },
+        sync: None,
+        private_ip: None,
     };
 }
 
@@ -363,6 +421,13 @@ pub enum ConfigurationError {
         /// What the operating system returned.
         source: std::io::Error,
     },
+    /// The keystore password file was not read.
+    ReadPassword {
+        /// The password file.
+        path: PathBuf,
+        /// What the operating system returned.
+        source: std::io::Error,
+    },
     /// The temporary base path was not made.
     Temporary(std::io::Error),
 }
@@ -383,6 +448,7 @@ impl fmt::Display for ConfigurationError {
                 )
             }
             Self::ReadChain { path, source: _ } => write!(f, "read chain {}", path.display()),
+            Self::ReadPassword { path, source: _ } => write!(f, "read password {}", path.display()),
             Self::Temporary(_) => f.write_str("create the temporary base path"),
         }
     }
@@ -391,7 +457,9 @@ impl fmt::Display for ConfigurationError {
 impl error::Error for ConfigurationError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::ReadChain { path: _, source } | Self::Temporary(source) => Some(source),
+            Self::ReadChain { path: _, source }
+            | Self::ReadPassword { path: _, source }
+            | Self::Temporary(source) => Some(source),
             Self::ChainTooLong { path: _ } | Self::ChainSpec(_) | Self::NodeKey(_) => None,
         }
     }
@@ -533,7 +601,8 @@ pub fn configuration(
     };
     let data_path = base_path.config_dir(spec.id());
     let network = network(run, &*spec, &data_path)?;
-    let rpc = rpc(run.rpc, run.ports.rpc);
+    let keystore = keystore(&run.keystore, &data_path)?;
+    let rpc = rpc(run);
     let prometheus_config = match run.metrics {
         Metrics::Off => None,
         Metrics::Served => Some(PrometheusConfig::new_with_default_registry(
@@ -548,7 +617,7 @@ pub fn configuration(
         tokio_handle: handle,
         transaction_pool: TransactionPoolOptions::default(),
         network,
-        keystore: KeystoreConfig::Path { path: data_path.join(KEYSTORE_DIRECTORY), password: None },
+        keystore,
         database: DatabaseSource::Auto {
             paritydb_path: crate::service::store_directory(&data_path),
             rocksdb_path: crate::service::store_directory(&data_path),
@@ -581,6 +650,44 @@ pub fn configuration(
         data_path,
         base_path,
     })
+}
+
+/// The keystore configuration of `keystore`, reading `--password-filename` whole when given.
+fn keystore(
+    keystore: &Keystore,
+    data_path: &std::path::Path,
+) -> Result<KeystoreConfig, ConfigurationError> {
+    let path = match &keystore.path {
+        Some(path) => path.clone(),
+        None => data_path.join(KEYSTORE_DIRECTORY),
+    };
+    let password = match &keystore.password {
+        Password::None => None,
+        Password::Given(secret) => Some(secret.clone()),
+        Password::File(file) => Some(read_password(file)?),
+    };
+    Ok(KeystoreConfig::Path { path, password })
+}
+
+/// Reads a keystore password file whole, untrimmed, within `MAX_PASSWORD_BYTES`.
+fn read_password(path: &std::path::Path) -> Result<SecretString, ConfigurationError> {
+    let mut text = String::new();
+    let mut file = std::fs::File::open(path)
+        .map_err(|source| ConfigurationError::ReadPassword { path: PathBuf::from(path), source })?
+        .take(MAX_PASSWORD_BYTES + 1);
+    let _ = file
+        .read_to_string(&mut text)
+        .map_err(|source| ConfigurationError::ReadPassword { path: PathBuf::from(path), source })?;
+    if file.limit() == 0 {
+        return Err(ConfigurationError::ReadPassword {
+            path: PathBuf::from(path),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("password file is longer than {MAX_PASSWORD_BYTES} bytes"),
+            ),
+        });
+    }
+    Ok(SecretString::new(text))
 }
 
 /// The IPv4 and IPv6 addresses `interfaces` names.
@@ -641,7 +748,10 @@ fn network(
         node_key,
         node_name: String::new(),
         client_version: format!("{NAME}/v{}", version()),
-        transport: TransportConfig::Normal { enable_mdns: false, allow_private_ip: local },
+        transport: TransportConfig::Normal {
+            enable_mdns: false,
+            allow_private_ip: run.private_ip.unwrap_or(local),
+        },
         max_parallel_downloads: PARALLEL_DOWNLOADS,
         max_blocks_per_request: MAX_BLOCKS_PER_REQUEST,
         min_peers_to_start_warp_sync: None,
@@ -650,7 +760,7 @@ fn network(
         kademlia_disjoint_query_paths: false,
         kademlia_replication_factor: KADEMLIA_REPLICATION,
         ipfs_server: false,
-        sync_mode: if local { SyncMode::Full } else { SyncMode::Warp },
+        sync_mode: run.sync.unwrap_or(if local { SyncMode::Full } else { SyncMode::Warp }),
         network_backend: NetworkBackendType::Litep2p,
     })
 }
@@ -669,15 +779,20 @@ fn secret(hex: &str) -> Result<sc_network::config::ed25519::SecretKey, Configura
 /// The bytes of an ed25519 secret key.
 const SECRET_BYTES: usize = 32;
 
-/// JSON-RPC on `port` at localhost, or every interface: a localhost listener runs unsafe methods
-/// and allows the SDK's local browser origins, an external one runs the safe set for any origin,
-/// as a public endpoint already serves any page.
-fn rpc(interfaces: Interfaces, port: u16) -> RpcConfiguration {
-    let cors = match interfaces {
-        Interfaces::Localhost => Some(Vec::from(LOCAL_ORIGINS.map(String::from))),
-        Interfaces::All => None,
+/// JSON-RPC on `run.ports.rpc` at localhost, or every interface: a localhost listener runs unsafe
+/// methods and allows the SDK's local browser origins by default, an external one runs the safe
+/// set for any origin; `--rpc-methods`, `--rpc-cors` and the rate-limit options override those.
+fn rpc(run: &Run) -> RpcConfiguration {
+    let cors = match &run.cors {
+        Some(Cors::All) => None,
+        Some(Cors::Listed(origins)) => Some(origins.clone()),
+        None => match run.rpc {
+            Interfaces::Localhost => Some(Vec::from(LOCAL_ORIGINS.map(String::from))),
+            Interfaces::All => None,
+        },
     };
-    let (ipv4, ipv6) = address(interfaces);
+    let (ipv4, ipv6) = address(run.rpc);
+    let port = run.ports.rpc;
     let max_response_size = crate::rpc::server::answer_megabytes(RPC_MAX_REQUEST_MEGABYTES);
     let first = RpcEndpoint {
         listen_addr: SocketAddr::new(IpAddr::from(ipv4), port),
@@ -687,10 +802,10 @@ fn rpc(interfaces: Interfaces, port: u16) -> RpcConfiguration {
         max_payload_out_mb: max_response_size,
         max_subscriptions_per_connection: RPC_MAX_SUBSCRIPTIONS_PER_CONNECTION,
         max_buffer_capacity_per_connection: RPC_MESSAGE_BUFFER,
-        rpc_methods: RpcMethods::Auto,
-        rate_limit: None,
-        rate_limit_trust_proxy_headers: false,
-        rate_limit_whitelisted_ips: Vec::new(),
+        rpc_methods: run.rpc_methods,
+        rate_limit: run.rate_limit.calls_per_minute,
+        rate_limit_trust_proxy_headers: run.rate_limit.trust_proxy_headers,
+        rate_limit_whitelisted_ips: run.rate_limit.whitelisted_ips.clone(),
         cors: cors.clone(),
         retry_random_port: false,
         is_optional: false,
@@ -701,7 +816,7 @@ fn rpc(interfaces: Interfaces, port: u16) -> RpcConfiguration {
     second.is_optional = true;
     RpcConfiguration {
         addr: Some(vec![first, second]),
-        methods: RpcMethods::Auto,
+        methods: run.rpc_methods,
         max_connections: RPC_MAX_CONNECTIONS,
         cors,
         max_request_size: RPC_MAX_REQUEST_MEGABYTES,
@@ -711,9 +826,9 @@ fn rpc(interfaces: Interfaces, port: u16) -> RpcConfiguration {
         port,
         message_buffer_capacity: RPC_MESSAGE_BUFFER,
         batch_config: RpcBatchRequestConfig::Unlimited,
-        rate_limit: None,
-        rate_limit_whitelisted_ips: Vec::new(),
-        rate_limit_trust_proxy_headers: false,
+        rate_limit: run.rate_limit.calls_per_minute,
+        rate_limit_whitelisted_ips: run.rate_limit.whitelisted_ips.clone(),
+        rate_limit_trust_proxy_headers: run.rate_limit.trust_proxy_headers,
     }
 }
 
