@@ -4,9 +4,9 @@ use crate::file::{self, Kind};
 use crate::import::history::point::handout::Handout as _;
 use crate::import::history::point::{Catalogued, FlatPosition, Handed, NATIVE_TUPLE_LENGTH_BYTES};
 use crate::state::held::{Branch, Cursor, Place, Trie};
-use crate::store::{Committed, Core, MERKLE, Published, Stored};
+use crate::store::{Committed, Core, Published, Stored};
 use core::ops::Bound;
-use redb::{ReadableTable as _, TableHandle as _};
+use redb::TableHandle as _;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Element, Entry, Key, MerkleValues, Row, StorageBytes};
 use sp_core::H256;
@@ -1461,14 +1461,9 @@ pub(crate) fn merkle(
         read_merkle(&pin, boundary, None, &mut base, &mut charge)?;
         read_merkle(&pin, at, Some(boundary), &mut values, &mut charge)?;
     } else {
-        crate::probe::count(crate::probe::Site::TableOpened, 1);
-        let table_guard = published.read.open_table(MERKLE)?;
-        let range = table_guard.iter()?;
-        for row in range {
-            let (key, value) = row?;
-            replace(&mut base, key.value(), Some(&value.value()), &mut charge)?;
+        for element in published.published.drained_merkle.elements() {
+            replace(&mut base, element.key(), Some(&element.value()), &mut charge)?;
         }
-        drop(table_guard);
         for (_, span, journal) in &published.sources {
             if *span.start() > at {
                 break;
@@ -2024,12 +2019,6 @@ pub(crate) mod tests {
         ])
         .unwrap();
         let write = store.core().db.begin_write().unwrap();
-        {
-            let mut table = write.open_table(MERKLE).unwrap();
-            for element in base.elements() {
-                let _ = table.insert(element.key(), element.value()).unwrap();
-            }
-        }
         let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (2, [2; 32])).unwrap();
         write.commit().unwrap();
         let generation = Generation::new(Arc::new(event_listener::Event::new()));
@@ -2071,6 +2060,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut published = store.core().facts();
         published.committed = Some(crate::store::CommittedHead::new(2, &H256([2; 32])));
+        published.drained_merkle = base;
         published.generations =
             Arc::new(vec![crate::store::LiveGeneration { ordinal: 0, blocks: 1..=2, generation }]);
         store.core().install(store.core().opened(published).unwrap());

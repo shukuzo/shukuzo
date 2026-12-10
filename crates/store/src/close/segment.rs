@@ -5,11 +5,9 @@ use crate::close::{Encoded, Flush, Written, snapshot};
 use crate::file::{self, Chain, Kind, Range, Storage, raw};
 use crate::generation::{self, KeyRef};
 use crate::{Store, StoreError};
-use shukuzo_core::merkle::{Element, Entry, Key, StorageBytes};
+use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
 use std::path::Path;
 use std::sync::Arc;
-
-pub(crate) mod merkle;
 
 /// One storage row of a segment: its key within its entry, its block and its value.
 pub(crate) struct Row<'changes> {
@@ -218,21 +216,15 @@ fn emit(sink: &mut raw::paged::Sink<'_>, row: &Row<'_>) -> Result<(), StoreError
 fn merkle_region(
     sink: &mut raw::paged::Sink<'_>,
     blocks: &[Arc<Changes>],
-    parents: impl Iterator<Item = Result<Element, StoreError>>,
+    parent: &MerkleValues,
     before: u32,
 ) -> Result<(), StoreError> {
     let mut changes = merkle_rows(blocks).peekable();
-    for parent in merkle::positions(parents) {
-        let parent = parent?;
-        while let Some(row) = changes.next_if(|row| row.key < parent.element().key()) {
+    for element in parent.elements() {
+        while let Some(row) = changes.next_if(|row| row.key < element.key()) {
             emit(sink, &row)?;
         }
-        let element = Row {
-            key: parent.element().key(),
-            block: before,
-            value: Some(parent.element().value()),
-        };
-        emit(sink, &element)?;
+        emit(sink, &Row { key: element.key(), block: before, value: Some(element.value()) })?;
     }
     for row in changes {
         emit(sink, &row)?;
@@ -279,16 +271,14 @@ fn region<'packed>(
 
 /// Writes the segments of `blocks` into `directory`: one packed Changes file holding a region of
 /// each entry they write, and one Merkle file whose rows at the block before `blocks` are
-/// `parent`, the full inventory, then each block's Merkle changes. Both stream their rows from
-/// the parent cursor and blocks. Each call of `parent` supplies a fresh ordered stream of the
-/// preceding block's canonical positioned elements. Each file reaches stable storage as
-/// `flush` says; none of them is recorded.
-pub(crate) fn write<I: Iterator<Item = Result<Element, StoreError>>>(
+/// `parent`, the preceding block's values, then each block's Merkle changes. Each file reaches
+/// stable storage as `flush` says; none of them is recorded.
+pub(crate) fn write(
     store: &Store,
     directory: &Path,
     flush: Flush,
     blocks: &[Arc<Changes>],
-    mut parent: impl FnMut() -> Result<I, StoreError>,
+    parent: &MerkleValues,
 ) -> Result<Vec<Written>, StoreError> {
     let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
         unreachable!("a segment is written for at least one block");
@@ -334,9 +324,7 @@ pub(crate) fn write<I: Iterator<Item = Result<Element, StoreError>>>(
                 key,
                 file::Domain { first: before, last },
                 file::packed::Arrays::Absent,
-                raw::paged::Source::Rows(&mut |sink| {
-                    merkle_region(sink, blocks, parent()?, before)
-                }),
+                raw::paged::Source::Rows(&mut |sink| merkle_region(sink, blocks, parent, before)),
             )?;
             Ok(packed)
         },

@@ -32,9 +32,8 @@ impl Grant for Charge {
     }
 
     fn settle(&mut self, bytes: usize) {
-        if self.resize(bytes).is_err() {
-            // A refused growth keeps the bytes this result was charged for.
-        }
+        // reason: a refused growth keeps the bytes this result was charged for.
+        self.resize(bytes).unwrap_or(());
     }
 }
 

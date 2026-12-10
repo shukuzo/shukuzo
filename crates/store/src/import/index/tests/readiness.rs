@@ -284,7 +284,7 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
     let account = [31_u8; 32];
     let index = Entry::Index(path(AccountId32::type_info()));
     let (identity, metadata) = identity_of(&metadata(false)).unwrap();
-    let table = Table::new(metadata, &identity).unwrap().unwrap();
+    let table = Arc::new(Table::new(metadata, &identity).unwrap().unwrap());
     let signed = body(Preamble::Signed(MultiAddress::Id(AccountId32::new(account)), [37; 64], ()));
     let signer =
         body_row(&index, &extension(false), Some(&table), &signed, 19, 64).unwrap().unwrap();

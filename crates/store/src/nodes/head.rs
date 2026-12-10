@@ -8,10 +8,11 @@ use core::cmp::Ordering;
 use std::sync::Arc;
 
 use hash_db::Prefix;
-use shukuzo_core::merkle::EMPTY_TRIE_ROOT;
+use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, Element, Entry, Key, MerkleValues, StorageBytes};
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::ChildInfo;
+use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 use trie_db::{ChildReference, NodeCodec as _};
 
 use crate::StoreError;
@@ -169,7 +170,7 @@ pub(crate) fn bounds(
 }
 
 /// The trie's form of a value whose stored form `stored` gives.
-pub(crate) fn stored(value: &shukuzo_core::merkle::StorageBytes<impl AsRef<[u8]>>) -> Payload {
+pub(crate) fn stored(value: &StorageBytes<impl AsRef<[u8]>>) -> Payload {
     if value.hashed {
         Payload::Hashed(BlakeTwo256::hash(value.bytes.as_ref()))
     } else {
@@ -186,21 +187,49 @@ pub(crate) fn form(version: sp_storage::StateVersion, bytes: &[u8]) -> Payload {
     }
 }
 
+/// The content of a write: its bytes, and its form in the trie.
+pub(crate) trait Content {
+    fn bytes(&self) -> &[u8];
+
+    /// The value's form in a trie of `version`; a value that records its form ignores `version`.
+    fn payload(&self, version: sp_storage::StateVersion) -> Payload;
+}
+
+impl Content for Vec<u8> {
+    fn bytes(&self) -> &[u8] {
+        self
+    }
+
+    fn payload(&self, version: sp_storage::StateVersion) -> Payload {
+        form(version, self)
+    }
+}
+
+impl Content for StorageBytes<Vec<u8>> {
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn payload(&self, _: sp_storage::StateVersion) -> Payload {
+        stored(self)
+    }
+}
+
 /// The rows of a state after `writes`, sorted and distinct, over its parent's `rows`.
-pub(crate) struct Written<'rows, R> {
-    pub writes: &'rows [(Vec<u8>, Option<Vec<u8>>)],
+pub(crate) struct Written<'rows, R, V> {
+    pub writes: &'rows [(Vec<u8>, Option<V>)],
     pub version: sp_storage::StateVersion,
     pub rows: &'rows R,
 }
 
-impl<R: Rows> Written<'_, R> {
-    fn write(&self, key: &[u8]) -> Option<&Option<Vec<u8>>> {
+impl<R: Rows, V: Content> Written<'_, R, V> {
+    fn write(&self, key: &[u8]) -> Option<&Option<V>> {
         let at = self.writes.binary_search_by(|(other, _)| other.as_slice().cmp(key)).ok()?;
         self.writes.get(at).map(|(_, value)| value)
     }
 }
 
-impl<R: Rows> Rows for Written<'_, R> {
+impl<R: Rows, V: Content> Rows for Written<'_, R, V> {
     fn first(
         &self,
         path: &[u8],
@@ -214,7 +243,7 @@ impl<R: Rows> Rows for Written<'_, R> {
             .iter()
             .filter(|(key, _)| after.is_none_or(|after| key.as_slice() > after))
             .take_while(|(key, _)| begins(key, path, nibbles))
-            .find_map(|(key, value)| value.as_deref().map(|value| (key, value)));
+            .find_map(|(key, value)| value.as_ref().map(|value| (key, value)));
         let mut kept = after.map(Vec::from);
         let held = loop {
             let Some((key, value)) = self.rows.first(path, nibbles, kept.as_deref())? else {
@@ -227,14 +256,14 @@ impl<R: Rows> Rows for Written<'_, R> {
         };
         Ok(match (written, held) {
             (Some((key, _)), Some(held)) if held.0.as_slice() < key.as_slice() => Some(held),
-            (Some((key, value)), _) => Some((key.clone(), form(self.version, value))),
+            (Some((key, value)), _) => Some((key.clone(), value.payload(self.version))),
             (None, held) => held,
         })
     }
 
     fn value(&self, key: &[u8]) -> Result<Vec<u8>, StoreError> {
         match self.write(key) {
-            Some(Some(value)) => Ok(value.clone()),
+            Some(Some(value)) => Ok(Vec::from(value.bytes())),
             Some(None) => Err(StoreError::MissingRecord),
             None => self.rows.value(key),
         }
@@ -242,7 +271,7 @@ impl<R: Rows> Rows for Written<'_, R> {
 
     fn payload(&self, key: &[u8]) -> Result<Option<Payload>, StoreError> {
         match self.write(key) {
-            Some(value) => Ok(value.as_deref().map(|value| form(self.version, value))),
+            Some(value) => Ok(value.as_ref().map(|value| value.payload(self.version))),
             None => self.rows.payload(key),
         }
     }
@@ -1145,6 +1174,66 @@ impl Trie {
             start = end + 1;
         }
         Ok(None)
+    }
+
+    /// The Merkle values of this main trie, whose leaves `rows` holds: the node at the top of
+    /// each region `Entry::of` names, encoded where its partial starts, and each short key's
+    /// value as the trie holds it.
+    pub(crate) fn merkle<R: Rows>(&self, rows: &R) -> Result<MerkleValues, StoreError> {
+        let mut elements = Vec::new();
+        let mut pending: Vec<_> =
+            self.top.iter().map(|top| (top.as_ref(), Vec::new(), 0)).collect();
+        while let Some((node, base, start)) = pending.pop() {
+            let branch = match node {
+                NodeRef::Leaf(_) => {
+                    let (key, value) = rows.only(&base, start)?;
+                    let entry = Entry::of(&key).into_owned();
+                    let value = if matches!(entry, Key::Short(_)) {
+                        short(&value)
+                    } else {
+                        let partial = trie_db::NibbleSlice::new_offset(&key, start);
+                        StorageBytes::inline(Codec::leaf_node(
+                            partial.right_iter(),
+                            partial.len(),
+                            value.node(),
+                        ))
+                    };
+                    elements.push(Element::new(entry, value)?);
+                    continue;
+                }
+                NodeRef::Branch(branch) => branch,
+            };
+            let (key, end) = path(&base, start, &branch.partial, None);
+            let entry = Entry::of(&key);
+            let whole = match entry {
+                Key::ChildRoots => end >= nibbles(DEFAULT_CHILD_STORAGE_KEY_PREFIX),
+                Key::Prefix(prefix) => end >= nibbles(&prefix),
+                Key::Short(_) => false,
+            };
+            if whole {
+                let encoded = StorageBytes::inline(branch.encode());
+                elements.push(Element::new(entry.into_owned(), encoded)?);
+                continue;
+            }
+            if let Some(value) = branch.value.as_deref() {
+                elements.push(Element::new(entry.into_owned(), short(value))?);
+            }
+            for next in (0_u8..).take(CHILDREN) {
+                if let Some(child) = branch.child(next) {
+                    let (base, _) = path(&base, start, &branch.partial, Some(next));
+                    pending.push((child, base, end + 1));
+                }
+            }
+        }
+        Ok(MerkleValues::from_elements(elements)?)
+    }
+}
+
+/// A short key's Merkle value: the value the trie holds inline, or its hash.
+fn short(value: &Payload) -> StorageBytes<Vec<u8>> {
+    match value {
+        Payload::Inline(bytes) => StorageBytes::inline(Vec::from(&**bytes)),
+        Payload::Hashed(hash) => StorageBytes::hashed(Vec::from(hash.as_bytes())),
     }
 }
 

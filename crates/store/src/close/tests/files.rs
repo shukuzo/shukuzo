@@ -330,19 +330,11 @@ fn head(store: &Store, number: u32, values: &[(Vec<u8>, bool, Vec<u8>)]) {
         0,
     )
     .unwrap();
-    {
-        let mut table = write.open_table(crate::store::MERKLE).unwrap();
-        table.retain(|_, _| false).unwrap();
-        for (key, hashed, value) in values {
-            let _ = table
-                .insert(key.as_slice(), StorageBytes { hashed: *hashed, bytes: value.as_slice() })
-                .unwrap();
-        }
-    }
-
     let _ = write.open_table(RESUME).unwrap().insert(0, (number, header.hash().0)).unwrap();
     let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (number, 0)).unwrap();
-    store.commit_flushed(write, store.core().facts()).unwrap();
+    let mut facts = store.core().facts();
+    facts.drained_merkle = merkle.clone();
+    store.commit_flushed(write, facts).unwrap();
     crate::store::tests::overlay(store, merkle);
     let mut published = store.core().facts();
     published.held = crate::state::held::tests::over(number);

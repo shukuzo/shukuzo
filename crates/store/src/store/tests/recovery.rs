@@ -847,21 +847,7 @@ mod tests {
                     .unwrap()
                     .value()
                     .0;
-                let rows = read
-                    .open_table(crate::store::MERKLE)
-                    .unwrap()
-                    .iter()
-                    .unwrap()
-                    .map(|row| {
-                        let (key, value) = row.unwrap();
-                        let StorageBytes { hashed, bytes } = value.value();
-                        shukuzo_core::merkle::Row {
-                            entry: Entry::of(key.value()).into_owned(),
-                            value: StorageBytes { hashed, bytes: bytes.to_vec() },
-                        }
-                    })
-                    .collect();
-                let merkle = shukuzo_core::merkle::MerkleValues::new(rows).unwrap();
+                let merkle = store.core.published.load().published.drained_merkle.clone();
                 let expected =
                     recovery.headers.iter().find(|header| header.number == drained).unwrap();
                 assert_eq!(merkle.root(), expected.state_root);

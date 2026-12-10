@@ -186,10 +186,17 @@ async fn typed_hash_index_counts_preparation_lookup_and_event_positions() {
         let captured = capture();
         let mut prepared_rows = 0;
         captured
-            .index_rows(&index, range.clone(), 64, Some(&budget), &mut |rows, _charge| {
-                prepared_rows += rows.len();
-                Ok(true)
-            })
+            .index_rows(
+                &index,
+                Occurrence::Events,
+                range.clone(),
+                64,
+                Some(&budget),
+                &mut |rows, _charge| {
+                    prepared_rows += rows.len();
+                    Ok(true)
+                },
+            )
             .unwrap();
         assert_eq!(prepared_rows, 4 * count);
         drop(captured);

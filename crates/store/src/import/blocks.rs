@@ -135,7 +135,7 @@ type TimestampRows = BTreeMap<u32, BTreeMap<Vec<u8>, Option<StorageBytes<Vec<u8>
 
 struct FlatMerkle {
     from: u32,
-    table: redb::ReadOnlyTable<&'static [u8], crate::state::MerkleBytes>,
+    merkle: shukuzo_core::merkle::MerkleValues,
     writes: Vec<Arc<crate::state::Lineage>>,
 }
 
@@ -161,11 +161,7 @@ impl TimestampSources {
                     writes.push(Arc::clone(source));
                 }
             }
-            Some(FlatMerkle {
-                from,
-                table: published.read.open_table(crate::store::MERKLE)?,
-                writes,
-            })
+            Some(FlatMerkle { from, merkle: facts.drained_merkle.clone(), writes })
         } else {
             None
         };
@@ -798,16 +794,14 @@ impl Blocks {
         let from = flat.from;
         if from <= *states.end() {
             // reason: the key's depth at the drained point follows from its two neighbours alone.
-            let table = &flat.table;
+            let elements = flat.merkle.elements();
+            let at = elements.partition_point(|element| element.key() < key);
+            let found = elements.get(at).filter(|element| element.key() == key);
+            let before = at.checked_sub(1).and_then(|before| elements.get(before));
+            let next = elements.get(at + usize::from(found.is_some()));
             let mut parent = BTreeMap::new();
-            if let Some(value) = table.get(key)? {
-                parent_node(&mut parent, key, &value.value(), admit)?;
-            }
-            let before = table.range::<&[u8]>(..key)?.next_back();
-            let next = table.range::<&[u8]>((Bound::Excluded(key), Bound::Unbounded))?.next();
-            for row in before.into_iter().chain(next) {
-                let (name, value) = row?;
-                parent_node(&mut parent, name.value(), &value.value(), admit)?;
+            for element in found.into_iter().chain(before).chain(next) {
+                parent_node(&mut parent, element.key(), &element.value(), admit)?;
             }
             finality::admission(
                 admit,

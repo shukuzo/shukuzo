@@ -36,7 +36,7 @@ use redb::{
 use rustix::fs::OFlags;
 use schnellru::{ByLength, LruMap};
 use shukuzo_core::block::Header;
-use shukuzo_core::merkle::{Element, Entry, MerkleValues, StorageBytes};
+use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 use sp_blockchain::HeaderMetadataCache;
 use sp_core::H256;
 use sp_core::traits::CallContext;
@@ -286,8 +286,9 @@ pub(crate) enum Recorder {
 pub(crate) const CATALOGUE_REVISION: TableDefinition<'_, (), u64> =
     TableDefinition::new("catalogue_revision");
 pub(crate) const DRAINED: TableDefinition<'_, (), (u32, u32)> = TableDefinition::new("drained");
-pub(crate) const MERKLE: TableDefinition<'_, &'static [u8], crate::state::MerkleBytes> =
-    TableDefinition::new("merkle");
+/// The Merkle values at the drained block that chain database versions before 5 kept and their
+/// upgrade deletes; only its name is used.
+const MERKLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("merkle");
 
 /// A live generation with its ordinal and the blocks it holds.
 #[derive(Clone)]
@@ -477,6 +478,9 @@ pub(crate) struct Published {
     /// `authorities`' and at or below it.
     pub committed: Option<CommittedHead>,
     pub merkle: MerkleValues,
+    /// The Merkle values at the last drained block, which the drain advances and the open derives
+    /// from the head's tries.
+    pub drained_merkle: MerkleValues,
     /// The held blocks over the last drained block: the finalized blocks that have not drained and
     /// every block with state that the tree answers.
     pub held: HeldBlocks,
@@ -550,6 +554,7 @@ impl Published {
             authorities: Arc::new(chain.authority_set().with_hasher(hasher)),
             committed: None,
             merkle: MerkleValues::new(Vec::new())?,
+            drained_merkle: MerkleValues::new(Vec::new())?,
             held: HeldBlocks::new(
                 &crate::block::Key { number: 0, hash: chain.genesis_hash().0 },
                 None,
@@ -1780,7 +1785,6 @@ macro_rules! chain_tables {
         $required($transaction, CATALOGUE_REVISION)?;
         $required($transaction, crate::execution::EXECUTED)?;
         $required($transaction, DRAINED)?;
-        $required($transaction, MERKLE)?;
         $required($transaction, FILES)?;
         $required($transaction, REPLAY_FILES)?;
         $required($transaction, PENDING)?;
@@ -1967,15 +1971,17 @@ fn open_chain(
 /// those its format declares.
 fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     let version = stored_version(read, METADATA)?;
-    if !matches!(version, Some(crate::format::STORE | crate::format::STORE_UPGRADED)) {
+    let Some(version @ crate::format::STORE_UPGRADED..=crate::format::STORE) = version else {
         return Err(StoreError::UnsupportedVersion { found: version, opens: crate::format::STORE });
-    }
+    };
     let mut inventory = Inventory { read, names: BTreeSet::new() };
     let held = &mut inventory;
     chain_tables!(held, open_required);
-    // reason: an earlier binary's store holds the staged table until its open drops it.
-    if read.list_tables()?.any(|table| table.name() == crate::unfinalized::STAGED.name()) {
-        open_required(held, crate::unfinalized::STAGED)?;
+    // reason: an earlier version's store holds the Merkle table, and one an earlier binary left
+    // the staged table, until its upgrade deletes them.
+    if version < crate::format::STORE {
+        let _ = held.names.insert(String::from(MERKLE.name()));
+        let _ = held.names.insert(String::from(crate::unfinalized::STAGED.name()));
     }
     undeclared(
         read,
@@ -2194,18 +2200,21 @@ fn open_state_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     undeclared(read, &inventory.names, &[crate::state::flat::upgrade::BRANCHES.name()])
 }
 
-/// The uncommitted transaction upgrading the chain database `db` from version
-/// [`crate::format::STORE_UPGRADED`], whose one head was both committed and finalized: it records
-/// that head as the finalized head too. An upgrade stopped before its commit leaves the earlier
-/// version whole, and the next open repeats it; the state database is not written.
-pub(crate) fn upgraded(db: &Database) -> Result<WriteTransaction, StoreError> {
+/// The uncommitted transaction upgrading the chain database `db` from version `from`: it deletes
+/// the Merkle table and the staged table, and where `from` is [`crate::format::STORE_UPGRADED`],
+/// whose one head was both committed and finalized, records that head as the finalized head too.
+/// An upgrade stopped before its commit leaves the earlier version whole, and the next open
+/// repeats it; the state database is not written.
+pub(crate) fn upgraded(db: &Database, from: u32) -> Result<WriteTransaction, StoreError> {
     let write = db.begin_write()?;
-    {
+    if from == crate::format::STORE_UPGRADED {
         let mut resume = write.open_table(RESUME)?;
         if let Some(head) = heads(&resume)?.committed {
             record_finalized(&mut resume, &FinalHead::at_fork(&head))?;
         }
     }
+    let _ = write.delete_table(MERKLE)?;
+    let _ = write.delete_table(crate::unfinalized::STAGED)?;
     let _ = write.open_table(METADATA)?.insert(0, crate::format::STORE)?;
     Ok(write)
 }
@@ -2246,14 +2255,11 @@ fn open_database(
         writes.directory_syncs.inc();
     }
     let db = existing(self::database(directory), database, writes.clone())?;
-    if stored_version(&db.begin_read()?, METADATA)? == Some(crate::format::STORE_UPGRADED) {
-        crate::format::upgrading(
-            "chain database version",
-            crate::format::STORE_UPGRADED,
-            crate::format::STORE,
-        );
-        crate::sync::commit(upgraded(&db)?, writes)?;
-    }
+    let version = stored_version(&db.begin_read()?, METADATA)?;
+    let upgrading = match version {
+        Some(from @ crate::format::STORE_UPGRADED..crate::format::STORE) => Some(from),
+        _ => None,
+    };
     let state = view::open(directory, &builder(state_cache), writes)?;
     if let Some(first_kept) = changed {
         let write = db.begin_write()?;
@@ -2261,7 +2267,7 @@ fn open_database(
         let _ = write.open_table(METADATA)?.insert(FIRST_KEPT, first_kept)?;
         crate::sync::commit(write, writes)?;
     }
-    Ok(Opened { db, state, chain, pruning })
+    Ok(Opened { db, state, chain, pruning, upgrading })
 }
 
 /// The name a refusal gives the entry at `path`, a text only shown to the operator.
@@ -2398,7 +2404,7 @@ fn create_database(
     fs::hard_link(&creating, &store_file).map_err(StoreError::Create)?;
     crate::sync::directory(writes.effects, directory);
     writes.directory_syncs.inc();
-    Ok(Opened { db, state, chain, pruning })
+    Ok(Opened { db, state, chain, pruning, upgrading: None })
 }
 
 /// Removes the file at `path`, reporting whether there was one.
@@ -3020,6 +3026,7 @@ struct StateTables<'tables, 'write> {
 /// What the finalized blocks that have not drained add to a recovered publication.
 struct Undrained {
     overlay: GenerationQueue,
+    drained: MerkleValues,
     merkle: MerkleValues,
     held: HeldBlocks,
 }
@@ -3330,7 +3337,7 @@ impl<'open> Accepted<'open> {
         let importing = randomness.is_some();
         let (lock, opened) =
             open_source(&directory, source, randomness, &databases, request, requested)?;
-        let Opened { db, state, chain, pruning } = opened;
+        let Opened { db, state, chain, pruning, upgrading } = opened;
         // reason: building the head's tries admits each head row, after any upgrade of an
         // earlier flat layout.
         let resumed = resume(&db.begin_read()?)?;
@@ -3364,6 +3371,9 @@ impl<'open> Accepted<'open> {
             pools,
             registry,
         )?;
+        if let Some(from) = upgrading {
+            store.upgrade(from)?;
+        }
         // reason: only the importer runs the head's code; a reader's open compiles nothing.
         if importing {
             store.prepare_head()?;
@@ -3430,12 +3440,14 @@ struct OpenedCore {
     progress: Arc<progress::Progress>,
 }
 
-/// The databases and the chain and pruning an open settled on.
+/// The databases and the chain and pruning an open settled on, and the earlier version of the
+/// chain database the open upgrades.
 struct Opened {
     db: Database,
     state: Database,
     chain: Arc<Chain>,
     pruning: Pruning,
+    upgrading: Option<u32>,
 }
 
 #[expect(
@@ -3850,8 +3862,12 @@ impl Store {
             change_rows,
         } = joined?;
         recovered.indexes = indexes?;
-        let Undrained { overlay: derived_overlay, merkle: derived_merkle, held } =
-            self.derived(&recovered, dense, drained, ordinal, &block_rows, &change_rows)?;
+        let Undrained {
+            overlay: derived_overlay,
+            drained: drained_merkle,
+            merkle: derived_merkle,
+            held,
+        } = self.derived(&recovered, dense, drained, ordinal, &block_rows, &change_rows)?;
         recovered.held = held;
         if let Some((number, hash)) = recovered.committed.map(|head| (head.number(), head.hash())) {
             let Some(finality::Row { header, proof: _, encoded: _ }) = finality::header(
@@ -3868,6 +3884,7 @@ impl Store {
             }
         }
         recovered.merkle = derived_merkle;
+        recovered.drained_merkle = drained_merkle;
         recovered.generations = Arc::new(derived_overlay.generations.iter().cloned().collect());
         *self.overlay.write() = derived_overlay;
         // reason: reopen settled the catalogue and metadata before deriving the held blocks and
@@ -3913,10 +3930,8 @@ impl Store {
         {
             return Err(StoreError::RecordMismatch);
         }
-        let merkle = Self::merkle_values(&read)?;
         published.authorities = authorities;
         published.committed = committed;
-        published.merkle = merkle;
         self.core.restore_facts(&mut published, &read)?;
         Ok(Reopened {
             published,
@@ -3956,23 +3971,6 @@ impl Store {
         let mut restored = store.authority_set();
         restored.restore(recorded.value(), head)?;
         Ok(Arc::new(restored))
-    }
-
-    fn merkle_values(read: &ReadTransaction) -> Result<MerkleValues, StoreError> {
-        let table = read.open_table(MERKLE)?;
-        let merkle_rows = table.iter()?;
-        let mut elements = Vec::new();
-        for row in merkle_rows {
-            let (key, stored) = row?;
-            let StorageBytes { hashed, bytes: value } = stored.value();
-            let element = Element::new(
-                Entry::of(key.value()).into_owned(),
-                StorageBytes { hashed, bytes: Vec::from(value) },
-            )?;
-            elements.push(element);
-        }
-        drop(table);
-        Ok(MerkleValues::from_elements(elements)?)
     }
 
     /// The open's work after recovery, from finishing a closing the last run began.
@@ -4025,7 +4023,6 @@ impl Store {
         self: &Arc<Self>,
         registry: Option<&'open Registry>,
     ) -> Result<Opening<'open>, StoreError> {
-        self.drop_staged()?;
         {
             let _pruning_guard = self.timer(|metrics| &metrics.prune);
             prune::unreferenced(self)?;
@@ -4142,7 +4139,7 @@ impl Store {
         next.held = HeldBlocks::new(&at, None);
         next.view = Arc::new(view::View::new(&self.core.state)?);
         next.generations = Arc::default();
-        let tries = crate::state::tries::drained(
+        let (tries, merkle) = crate::state::tries::drained(
             crate::state::tries::dense(&next.view.read)?,
             &next.view,
             &next.indexes,
@@ -4151,6 +4148,7 @@ impl Store {
         if *tries.main.root() != finalized.header().state_root {
             return Err(StoreError::RecordMismatch);
         }
+        next.drained_merkle = merkle;
         next.held = HeldBlocks::new(&at, Some(tries));
         // reason: the state database already holds the imported state, so the block's BABE
         // epochs derive from it before the chain database records the block.
@@ -4916,9 +4914,8 @@ impl Store {
         self.core.install(committed);
         if before != after
             && let Some(sender) = tree.best_head_sender()
-            && sender.receiver_count() != 0
         {
-            // The last receiver can leave between the count check and the send.
+            // A head with no receiver left is dropped by the send.
             let _ = sender.send(after).unwrap_or(0);
         }
         drop(tree);
@@ -5034,12 +5031,6 @@ impl Store {
                 .open_table(view::APPLIED)?
                 .insert((), (header.number, finalized.hash().0))?;
             let _ = write.open_table(DRAINED)?.insert((), (header.number, 0))?;
-            {
-                let mut merkle_table = write.open_table(MERKLE)?;
-                for element in merkle.elements() {
-                    let _ = merkle_table.insert(element.key(), element.value())?;
-                }
-            }
             let proven = crate::verify::roots(vec![(merkle, finalized.clone())])?;
             let heap_pages =
                 imported(&flat.main, sp_storage::well_known_keys::HEAP_PAGES, |stored| {
@@ -5151,10 +5142,15 @@ impl Store {
             self.chain().blocks_per_file(),
         );
         overlay.next = ordinal;
-        let mut merkle = published.merkle.clone();
         let Some((committed, head)) = published.committed.map(|head| (head.number(), head.hash()))
         else {
-            return Ok(Undrained { overlay, merkle, held: published.held.clone() });
+            let merkle = published.merkle.clone();
+            return Ok(Undrained {
+                overlay,
+                drained: merkle.clone(),
+                merkle,
+                held: published.held.clone(),
+            });
         };
         // reason: the open builds the dense tries wherever a committed block exists.
         let Some(dense) = dense else { return Err(StoreError::MissingRecord) };
@@ -5164,40 +5160,30 @@ impl Store {
                 Bound::Included(crate::block::Key { number: committed, hash: [u8::MAX; HASH_LEN] }),
             ))?
             .map(|row| self.changed_row(blocks, published, committed, row));
-        let mut rows = rows.filter_map(Result::transpose).peekable();
-        let base_hash = match rows.peek() {
-            Some(Ok(first)) => first.0.parent_hash,
-            Some(Err(_)) | None => head,
+        let mut rows = rows.filter_map(Result::transpose);
+        let first = rows.next().transpose()?;
+        let base_hash = match &first {
+            Some(first) => first.0.parent_hash,
+            None if drained == committed => head,
+            None => return Err(StoreError::RecordMismatch),
         };
-        if rows.peek().is_none() && drained != committed {
-            return Err(StoreError::RecordMismatch);
-        }
         let at = crate::block::Key { number: drained, hash: base_hash.0 };
-        // reason: the tries are built from the applied rows and the changes up to the drained
-        // block; a root other than its header's is a damaged head, which refuses open.
-        let tries = crate::state::tries::drained(
-            dense,
-            &published.view,
-            &published.indexes,
-            self.drained_state(
-                published,
-                &merkle,
-                &(drained, base_hash),
-                &HeldBlocks::new(&at, None),
-            )?
-            .flat(),
-        )?;
-        if *tries.main.root() != merkle.root() {
-            return Err(StoreError::RebuiltRootMismatch {
-                block: drained,
-                roots: Box::new((merkle.root(), *tries.main.root())),
-            });
-        }
-        let mut held = HeldBlocks::new(&at, Some(tries));
-        let Some(first) = rows.next().transpose()? else {
-            return Ok(Undrained { overlay, merkle, held });
+        let Some(finality::Row { header: base, proof: _, encoded: _ }) = finality::header(
+            self,
+            finality::HeaderTables { blocks, published },
+            drained,
+            Some(committed),
+        )?
+        .filter(|row| row.header.hash() == base_hash) else {
+            return Err(StoreError::MissingRecord);
         };
-        let mut state = self.drained_state(published, &merkle, &(drained, base_hash), &held)?;
+        let (tries, drained_merkle) = self.drained_tries(published, dense, &base, &at)?;
+        let mut merkle = drained_merkle.clone();
+        let mut held = HeldBlocks::new(&at, Some(tries));
+        let Some(first) = first else {
+            return Ok(Undrained { overlay, drained: drained_merkle, merkle, held });
+        };
+        let mut state = self.drained_state(published, Some(&merkle), &base, &held)?;
         for row in iter::once(Ok(first)).chain(rows) {
             let (header, row_changes) = row?;
             let number = header.number;
@@ -5211,19 +5197,41 @@ impl Store {
             overlay.install(next_overlay, replacement);
             merkle = next;
         }
-        Ok(Undrained { overlay, merkle, held })
+        Ok(Undrained { overlay, drained: drained_merkle, merkle, held })
     }
 
-    /// The state at `drained`, the drained block and its hash, of `published` with `merkle` and
-    /// with `held` above it.
+    /// The tries and Merkle values of the drained state, whose header is `header` and whose key
+    /// is `at`, built from its rows. A root other than the header's is a damaged head, which
+    /// refuses the open.
+    fn drained_tries(
+        &self,
+        published: &Published,
+        dense: crate::nodes::head::Head,
+        header: &Header,
+        at: &crate::block::Key,
+    ) -> Result<(crate::nodes::head::Head, MerkleValues), StoreError> {
+        let state = self.drained_state(published, None, header, &HeldBlocks::new(at, None))?;
+        let (tries, merkle) =
+            crate::state::tries::drained(dense, &published.view, &published.indexes, state.flat())?;
+        if *tries.main.root() != header.state_root {
+            return Err(StoreError::RebuiltRootMismatch {
+                block: header.number,
+                roots: Box::new((header.state_root, *tries.main.root())),
+            });
+        }
+        Ok((tries, merkle))
+    }
+
+    /// The state of `published` at the drained block whose header is `header`, with `merkle`
+    /// where known and with `held` above it.
     fn drained_state(
         &self,
         published: &Published,
-        merkle: &MerkleValues,
-        drained: &(u32, H256),
+        merkle: Option<&MerkleValues>,
+        header: &Header,
         held: &HeldBlocks,
     ) -> Result<BlockTrie<FlatStorage>, StoreError> {
-        let (number, hash) = *drained;
+        let (number, hash) = (header.number, header.hash());
         let mut base = published.clone();
         base.committed = Some(CommittedHead::new(number, &hash));
         base.generations = Arc::default();
@@ -5238,8 +5246,8 @@ impl Store {
                 published: Arc::clone(&base),
                 hold: None,
                 at: Some(crate::block::Key { number, hash: hash.0 }),
-                root: merkle.root(),
-                merkle: Some(merkle.clone()),
+                root: header.state_root,
+                merkle: merkle.cloned(),
                 code: None,
             },
             Arc::clone(&self.chain),
@@ -5563,23 +5571,23 @@ impl Store {
         metadata_row(self.core.published.load().metadata()?, IMPORT_HEAD)
     }
 
-    /// Deletes the staged table an earlier binary's store holds. Where it names any block, every
-    /// held block is reverted first, with the SDK's revert: that binary's node start emptied the
-    /// table, so a non-empty one means its import wrote last and no node has run since, and no SDK
-    /// consensus state covers a staged block; sync fetches them again. A stop in between leaves
-    /// the table, and the next open repeats both.
-    fn drop_staged(&self) -> Result<(), StoreError> {
+    /// Upgrades the chain database from version `from` with [`upgraded`]. Where an earlier
+    /// binary's staged table names any block, every held block is reverted first, with the SDK's
+    /// revert: that binary's node start emptied the table, so a non-empty one means its import
+    /// wrote last and no node has run since, and no SDK consensus state covers a staged block;
+    /// sync fetches them again. A stop in between leaves the earlier version, and the next open
+    /// repeats both.
+    fn upgrade(&self, from: u32) -> Result<(), StoreError> {
+        crate::format::upgrading("chain database version", from, crate::format::STORE);
         let staged = match self.core.db.begin_read()?.open_table(crate::unfinalized::STAGED) {
             Ok(table) => !table.is_empty()?,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(redb::TableError::TableDoesNotExist(_)) => false,
             Err(error) => return Err(StoreError::from(error)),
         };
         if staged {
             let _ = sc_client_api::backend::Backend::revert(self, u32::MAX, false)?;
         }
-        let write = self.core.db.begin_write()?;
-        let _ = write.delete_table(crate::unfinalized::STAGED)?;
-        self.commit_flushed(write, self.core.facts())
+        self.commit_flushed(upgraded(&self.core.db, from)?, self.core.facts())
     }
 
     /// The caller's hasher state for this open, also used by attached tables.

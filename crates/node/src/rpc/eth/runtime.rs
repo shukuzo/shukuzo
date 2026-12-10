@@ -5,9 +5,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_store::code::Selection;
 use sp_core::traits::{CallContext, RuntimeCode, WrappedRuntimeCode};
 use sp_runtime::traits::BlakeTwo256;
-use sp_state_machine::backend::AsTrieBackend as _;
-use sp_state_machine::{Backend as _, Ext, OverlayedChanges, TrieBackendBuilder};
-use sp_trie::proof_size_extension::ProofSizeExt;
+use sp_state_machine::{Backend as _, Ext, OverlayedChanges};
 use std::borrow::Cow;
 
 use core::fmt::Display;
@@ -17,8 +15,8 @@ pub(crate) fn error(message: impl Display) -> RpcError {
     RpcError::Refuse(Box::new(ErrorObjectOwned::owned(-32603, format!("{message}"), None::<()>)))
 }
 
-/// Every operation of the request reads the same state, including trie proof recording and writes
-/// made by pending extrinsics. The database is never a destination for this overlay.
+/// Every operation of the request reads the same state, including the writes made by pending
+/// extrinsics. The database is never a destination for this overlay.
 pub(crate) struct Execution<'calls> {
     calls: &'calls RuntimeCalls,
     captured: Captured,
@@ -90,13 +88,9 @@ impl<'calls> Execution<'calls> {
         method: &str,
         input: &[u8],
     ) -> Result<Option<T>, RpcError> {
-        let state = self.captured.state.as_trie_backend();
-        let recorder = sp_trie::recorder::Recorder::<BlakeTwo256>::default();
-        let backend = TrieBackendBuilder::wrap(state).with_recorder(recorder.clone()).build();
         let block = self.captured.block;
         let mut extensions =
             self.calls.client.execution_extensions().extensions(block, self.selection.at().0);
-        extensions.register(ProofSizeExt::new(recorder));
         let code = self.selection.code();
         let runtime = RuntimeCode {
             code_fetcher: &WrappedRuntimeCode(Cow::Borrowed(code.blob())),
@@ -105,7 +99,10 @@ impl<'calls> Execution<'calls> {
         };
         self.changes.enter_runtime().expect("one host entry into the runtime");
         let result = self.calls.store.chain().executor().call_if_present(
-            &mut Ext::new(&mut self.changes, &backend, Some(&mut extensions)),
+            // Frontier's client records a proof here only so the EVM runner can charge PoV gas,
+            // proof size times GasLimitPovSizeRatio. Subtensor's runtimes set that ratio to 0,
+            // so no result depends on a recorder.
+            &mut Ext::new(&mut self.changes, &*self.captured.state, Some(&mut extensions)),
             &runtime,
             method,
             input,
@@ -134,13 +131,12 @@ impl<'calls> Execution<'calls> {
             hash: Vec::from(code.hash()),
             heap_pages: None,
         };
-        let state = self.captured.state.as_trie_backend();
         self.calls
             .store
             .chain()
             .executor()
             .exports(
-                &mut Ext::new(&mut self.changes, state, None),
+                &mut Ext::new(&mut self.changes, &*self.captured.state, None),
                 &runtime,
                 method,
                 self.selection.context(),

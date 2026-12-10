@@ -3,6 +3,7 @@ resolver = "3"
 exclude = ["vendor/redb"]
 members = [
     "crates/allocator",
+    "crates/wasm-memory",
     "crates/core",
     "crates/executor",
     "crates/store",
@@ -18,6 +19,7 @@ members = [
     "crates/test-utils",
 ]
 default-members = [
+    "crates/wasm-memory",
     "crates/core",
     "crates/executor",
     "crates/store",
@@ -43,6 +45,7 @@ crc = { version = "=3.2.1", default-features = false }
 crc32c = { version = "=0.6.9" }
 rustix = { version = "=1.1.6", default-features = false }
 shukuzo-allocator = { path = "crates/allocator" }
+shukuzo-wasm-memory = { path = "crates/wasm-memory" }
 shukuzo-executor = { path = "crates/executor" }
 shukuzo-test-support = { path = "crates/test-support" }
 shukuzo-test-utils = { path = "crates/test-utils" }
@@ -54,7 +57,6 @@ soketto = { version = "=0.8.1", default-features = false, features = ["http"] }
 hyper-util = { version = "=0.1.17", default-features = false }
 schnellru = { version = "=0.2.4", default-features = false }
 foldhash = { version = "=0.1.5", default-features = false }
-hashbrown = { version = "=0.15.5", default-features = false }
 smallvec = { version = "=1.15.1", default-features = false }
 log = { version = "=0.4.34", default-features = false }
 parking_lot = { version = "=0.12.5", features = ["arc_lock", "send_guard"] }

@@ -3122,9 +3122,7 @@ fn bootstrap_wrong_roots_roll_back() {
             assert_has_wrong_child_root(&error);
         }
         assert_eq!(store.head(), None);
-        let chain_read = store.core.db.begin_read().unwrap();
-        assert!(chain_read.open_table(MERKLE).unwrap().is_empty().unwrap());
-        drop(chain_read);
+        assert_eq!(store.core.published.load().published.drained_merkle.elements(), &[]);
         let state_read = store.core.state.begin_read().unwrap();
         assert!(
             crate::state::flat::tests::facts(&state_read, crate::state::flat::MAIN).0.is_empty()
@@ -3228,15 +3226,10 @@ fn materialize_resolves_by_hash() {
             (root, merkle)
         });
         let write = store.core.db.begin_write().unwrap();
-        {
-            let mut open = write.open_table(MERKLE).unwrap();
-            for element in merkle.elements() {
-                let StorageBytes { hashed, bytes: value } = element.value();
-                let _ = open.insert(element.key(), StorageBytes { hashed, bytes: value }).unwrap();
-            }
-        }
         let _ = write.open_table(RESUME).unwrap().insert(0, (0, [0; 32])).unwrap();
-        store.commit_flushed(write, store.core.facts()).unwrap();
+        let mut facts = store.core.facts();
+        facts.drained_merkle = merkle.clone();
+        store.commit_flushed(write, facts).unwrap();
         overlay(&store, merkle);
 
         for RawRow { key, value: StorageBytes { hashed: _, bytes: value } } in &rows {
@@ -3311,14 +3304,10 @@ fn write_rows(store: &Store, rows: &[Row]) -> MerkleValues {
         merkle
     });
     let write = store.core.db.begin_write().unwrap();
-    {
-        let mut open = write.open_table(MERKLE).unwrap();
-        for element in merkle.elements() {
-            let _ = open.insert(element.key(), element.value()).unwrap();
-        }
-    }
     let _ = write.open_table(RESUME).unwrap().insert(0, (0, [0; 32])).unwrap();
-    store.commit_flushed(write, store.core.facts()).unwrap();
+    let mut facts = store.core.facts();
+    facts.drained_merkle = merkle.clone();
+    store.commit_flushed(write, facts).unwrap();
     overlay(store, merkle.clone());
     merkle
 }
@@ -3364,18 +3353,23 @@ fn root_error_names_entry() {
             let _ = store.bootstrap(rows.into_iter().map(Ok), &finalized, None).unwrap();
         }
         let expected = store.state().unwrap().merkle().unwrap().clone();
-        let corrupt = &keys[usize::from(neighbour)][..32];
-        let write = store.core.db.begin_write().unwrap();
-        {
-            let mut values = write.open_table(MERKLE).unwrap();
-            let _ = values.insert(corrupt, StorageBytes::hashed(missing.as_bytes())).unwrap();
-        }
-        write.commit().unwrap();
         let state = store.state().unwrap();
         assert_eq!(state.merkle().unwrap(), &expected);
         assert_eq!(state.storage(&keys[0]).unwrap(), Some(vec![7; 64]));
         drop(state);
         drop(store);
+        {
+            let database = Database::open(directory.path().join("state.redb")).unwrap();
+            let write = database.begin_write().unwrap();
+            crate::state::flat::tests::insert(
+                &write,
+                crate::state::flat::MAIN,
+                keys[usize::from(neighbour)].as_slice(),
+                Some(StorageBytes::inline(missing.as_bytes())),
+                1,
+            );
+            write.commit().unwrap();
+        }
         let error = Store::open(
             directory.path(),
             chain(&forks),
@@ -3389,13 +3383,10 @@ fn root_error_names_entry() {
             None,
             &crate::testing::RANDOMNESS,
         )
-        .expect_err("invalid persisted merkle values refuse startup");
-        assert_eq!(error.kind(), crate::ErrorKind::Source);
+        .expect_err("altered head rows refuse startup");
+        assert_eq!(error.kind(), crate::ErrorKind::Backend);
         assert!(
-            matches!(
-                error,
-                StoreError::InvalidMerkle(shukuzo_core::merkle::MerkleError::MissingNode)
-            ),
+            matches!(error, StoreError::RebuiltRootMismatch { block: 1, roots: _ }),
             "{error:?}"
         );
     }

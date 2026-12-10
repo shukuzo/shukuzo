@@ -510,7 +510,7 @@ fn attempt(
 
 /// Opens the store at `path` over the chain `document` declares.
 fn open(path: &Path, document: &[u8], pruning: Option<Pruning>) -> Arc<Store> {
-    open_over(path, document, pruning, &executor())
+    open_over(path, document, pruning, &executor(), 64 << 20)
 }
 
 /// Opens the store at `path` over the chain `document` declares, running its runtimes on
@@ -520,6 +520,7 @@ fn open_over(
     document: &[u8],
     pruning: Option<Pruning>,
     executor: &shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions>,
+    cache_bytes: u64,
 ) -> Arc<Store> {
     Store::open(
         path,
@@ -539,7 +540,7 @@ fn open_over(
                 closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
                 effects: shukuzo_store::sync::testing::observed,
             },
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
+            budgets: shukuzo_store::Budgets { cache_bytes },
         },
         None,
         &crate::RANDOMNESS,
@@ -1681,7 +1682,9 @@ fn kept_code_matches_imported_head() {
     let copies = shukuzo_test_utils::directory::scratch();
     let copied = copies.path().join("store");
     shukuzo_test_utils::directory::copy(directory.path(), &copied);
-    let store = open(directory.path(), &document, None);
+    // reason: the open reads the drained header from the replaced file; without a cache the reads
+    // below find the replacement instead of the pages the open kept.
+    let store = open_over(directory.path(), &document, None, &executor(), 0);
     let mut changed = headers[1].clone();
     changed.extrinsics_root = H256::repeat_byte(9);
     let rows = [all_headers[0].clone(), headers[0].clone(), changed]
@@ -2871,7 +2874,7 @@ fn the_open_prepares_the_runtime_the_first_block_runs() {
     let cache = shukuzo_test_utils::directory::scratch();
     let fresh = compiling(cache.path());
     cleared(cache.path());
-    let store = open_over(directory.path(), &document, None, &fresh);
+    let store = open_over(directory.path(), &document, None, &fresh, 64 << 20);
     assert_ne!(compiled(cache.path()), 0, "the open prepares the head's runtime");
     cleared(cache.path());
     let state = store.state().unwrap();
@@ -2910,7 +2913,7 @@ fn kept_code_hashes_do_not_execute_runtime() {
     // `old` on it compiles a module.
     let cache = shukuzo_test_utils::directory::scratch();
     let fresh = compiling(cache.path());
-    let store = open_over(directory.path(), &document, None, &fresh);
+    let store = open_over(directory.path(), &document, None, &fresh, 64 << 20);
     cleared(cache.path());
     let made = || compiled(cache.path());
     let before = made();

@@ -444,7 +444,7 @@ impl Run {
             self.spill.path(),
             crate::close::Flush::Unflushed,
             blocks,
-            || Ok(parent.elements().iter().cloned().map(Ok)),
+            parent,
         )?;
         let records: Vec<_> = written.into_iter().map(crate::close::Written::into_record).collect();
         {

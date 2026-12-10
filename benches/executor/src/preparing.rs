@@ -1,4 +1,5 @@
-//! Cold runtime preparation with embedded versions and the `Core_version` fallback.
+//! Cold runtime preparation of runtimes with an embedded version and of runtimes without one,
+//! whose version the SDK reads by calling `Core_version`.
 
 use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, versions};
 use sc_executor::RuntimeVersionOf as _;

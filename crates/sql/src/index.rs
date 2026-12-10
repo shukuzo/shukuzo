@@ -92,7 +92,7 @@ impl PartitionStream for Relation {
                     .map_err(external("index posting"))?
                     .is_some();
                 let state = row.block.saturating_sub(u32::from(!present));
-                let Some(metadata) = names.at(state).or_else(|| names.at(row.block)) else {
+                let Some(metadata) = names.at(state) else {
                     return Err(external("index key name")(StoreError::MissingMetadata {
                         block: row.block,
                     }));

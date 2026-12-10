@@ -45,7 +45,8 @@ const HIGH_STORE: usize = 106;
 const NOP: u8 = 0x01;
 
 /// Walk the serialized runtime by function body. The original signatures and bytes must match
-/// the builtin exactly. A parse failure leaves the original for the engine to diagnose.
+/// the builtin exactly. The lowering is an optional rewrite: a module that does not parse is
+/// left unchanged for `Module::new` to refuse.
 pub(crate) fn lower(wasm: &mut [u8]) {
     let Some(bodies) = multiply_bodies(wasm) else { return };
     if bodies.is_empty() {
@@ -54,7 +55,8 @@ pub(crate) fn lower(wasm: &mut [u8]) {
 
     let (low, high) = multiply();
     for range in bodies {
-        let Some(body) = wasm.get_mut(range) else { continue };
+        // reason: each range was parsed from this module.
+        let body = wasm.get_mut(range).expect("a function body lies inside its module");
         lay_out(body, LOCALS_END..LOW_STORE, &low);
         lay_out(body, LOW_STORE_END..HIGH_STORE, &high);
     }

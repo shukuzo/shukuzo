@@ -9374,6 +9374,7 @@ dependencies = [
  "schnellru",
  "serde_json",
  "shukuzo-test-utils",
+ "shukuzo-wasm-memory",
  "sp-core",
  "sp-crypto-ec-utils",
  "sp-crypto-hashing",
@@ -9436,7 +9437,6 @@ dependencies = [
  "arrow",
  "arrow-flight",
  "async-channel",
- "blake2b_simd",
  "bytes",
  "chrono",
  "either",
@@ -9449,7 +9449,6 @@ dependencies = [
  "frame-system-rpc-runtime-api",
  "futures",
  "governor",
- "hash-db",
  "hex",
  "http 1.3.1",
  "http-body-util",
@@ -9534,7 +9533,6 @@ dependencies = [
  "tracing",
  "tracing-log",
  "tracing-subscriber",
- "trie-db",
  "url",
  "wat",
 ]
@@ -9560,7 +9558,6 @@ dependencies = [
  "prost 0.14.4",
  "rayon",
  "sc-client-api",
- "sc-consensus",
  "sc-executor",
  "sc-network",
  "sc-network-common",
@@ -9568,7 +9565,6 @@ dependencies = [
  "sc-rpc",
  "sc-rpc-api",
  "sc-service",
- "sc-transaction-pool-api",
  "scale-info",
  "serde",
  "serde_json",
@@ -9703,7 +9699,6 @@ dependencies = [
  "frame-decode",
  "frame-metadata",
  "hash-db",
- "hashbrown 0.15.5",
  "hex",
  "log",
  "parity-scale-codec",
@@ -9835,6 +9830,14 @@ dependencies = [
  "tokio",
  "wasmtime-runtime",
  "zstd 0.13.4",
+]
+
+[[package]]
+name = "shukuzo-wasm-memory"
+version = "0.1.0"
+dependencies = [
+ "wasmtime 50.0.3",
+ "wat",
 ]
 
 [[package]]

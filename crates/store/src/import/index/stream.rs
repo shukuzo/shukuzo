@@ -540,7 +540,7 @@ mod tests {
     }
 
     /// Records `prefix`'s entry in the flat state's authenticated inventory.
-    fn inventory(write: &redb::WriteTransaction, prefix: &[u8]) {
+    fn inventory(facts: &mut crate::store::Published, prefix: &[u8]) {
         use sp_trie::TrieMut as _;
         let mut db = sp_trie::MemoryDB::<sp_runtime::traits::BlakeTwo256>::default();
         let mut root = H256::zero();
@@ -551,11 +551,8 @@ mod tests {
             .build()
             .insert(&[prefix, &[0]].concat(), &[1])
             .unwrap();
-        let values = crate::store::tests::merkle_from_trie(&db, &root, &[prefix.to_vec()]);
-        let mut table = write.open_table(crate::store::MERKLE).unwrap();
-        for element in values.elements() {
-            let _ = table.insert(element.key(), element.value()).unwrap();
-        }
+        facts.drained_merkle =
+            crate::store::tests::merkle_from_trie(&db, &root, &[prefix.to_vec()]);
     }
 
     fn install(store: &crate::Store, entry: &Entry, end: u32, rows: &[file::Row]) {
@@ -632,8 +629,9 @@ mod tests {
             );
         });
         let write = store.core().db.begin_write().unwrap();
-        inventory(&write, prefix.bytes());
-        store.commit_flushed(write, store.core().facts()).unwrap();
+        let mut facts = store.core().facts();
+        inventory(&mut facts, prefix.bytes());
+        store.commit_flushed(write, facts).unwrap();
         install(&store, &source_entry, 6, &rows);
         let index = Entry::Index(path(AccountId32::type_info()));
         let selected = |upgraded| {
@@ -665,7 +663,7 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            Wanted::new(&index, &schemas, 1..=6),
+            Wanted::new(&index, &schemas, 1..=6, Occurrence::Keys),
             &[],
             0,
             Some(&budget),
@@ -743,7 +741,7 @@ mod tests {
         });
         let write = store.core().db.begin_write().unwrap();
         let mut publication = store.core().facts();
-        inventory(&write, prefix.bytes());
+        inventory(&mut publication, prefix.bytes());
         {
             let key = (kind, 1);
             publication.insert(store.core(), &key, &record).unwrap();
@@ -766,7 +764,7 @@ mod tests {
                 store.core(),
                 None,
                 store.chain(),
-                Wanted::new(&index, &schemas, 1..=end),
+                Wanted::new(&index, &schemas, 1..=end, Occurrence::Keys),
                 &[],
                 0,
                 Some(&budget),
@@ -806,7 +804,7 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            Wanted::new(&index, &schemas, 1..=end),
+            Wanted::new(&index, &schemas, 1..=end, Occurrence::Keys),
             &[],
             0,
             Some(&budget),
@@ -852,8 +850,9 @@ mod tests {
             }
         });
         let write = store.core().db.begin_write().unwrap();
-        inventory(&write, prefix);
-        store.commit_flushed(write, store.core().facts()).unwrap();
+        let mut facts = store.core().facts();
+        inventory(&mut facts, prefix);
+        store.commit_flushed(write, facts).unwrap();
         (directory, store)
     }
 
@@ -983,7 +982,7 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            Wanted::new(index, schemas, blocks),
+            Wanted::new(index, schemas, blocks, Occurrence::Keys),
             &[],
             0,
             Some(budget),
@@ -1096,9 +1095,9 @@ mod tests {
                 store.chain(),
                 match under {
                     Some(prefixes) => {
-                        Wanted::new(&index, &schemas, 1..=6).kind(Occurrence::Keys).under(prefixes)
+                        Wanted::new(&index, &schemas, 1..=6, Occurrence::Keys).under(prefixes)
                     }
-                    None => Wanted::new(&index, &schemas, 1..=6).kind(Occurrence::Keys),
+                    None => Wanted::new(&index, &schemas, 1..=6, Occurrence::Keys),
                 },
                 &[],
                 0,
@@ -1259,7 +1258,7 @@ mod tests {
             store.core(),
             Some(&captured),
             store.chain(),
-            Wanted::new(&index, &schemas, 1..=1),
+            Wanted::new(&index, &schemas, 1..=1, Occurrence::Keys),
             &[],
             0,
             None,
@@ -1344,7 +1343,7 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            Wanted::new(&index, &schemas, 1..=1),
+            Wanted::new(&index, &schemas, 1..=1, Occurrence::Keys),
             &[],
             0,
             Some(&refused),
@@ -1394,7 +1393,7 @@ mod tests {
             store.core(),
             None,
             store.chain(),
-            Wanted::new(&index, &schemas, 1..=1),
+            Wanted::new(&index, &schemas, 1..=1, Occurrence::Keys),
             &[],
             0,
             Some(&refused),

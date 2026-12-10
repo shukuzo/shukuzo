@@ -3,7 +3,7 @@ mod merkle;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use redb::{ReadableDatabase as _, ReadableTable as _, TableHandle as _};
+use redb::{ReadableDatabase as _, TableHandle as _};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
@@ -515,17 +515,17 @@ impl History {
         Self { store, states, chain, sdk, authorities, _directory }
     }
 
-    /// The committed flat MERKLE inventory.
+    /// The Merkle values at the committed drained block.
     pub(crate) fn merkle(&self) -> BTreeMap<Vec<u8>, StorageBytes<Vec<u8>>> {
-        let read = self.store.core.db.begin_read().unwrap();
-        read.open_table(crate::store::MERKLE)
-            .unwrap()
+        self.store
+            .core
+            .published
+            .load()
+            .published
+            .drained_merkle
+            .elements()
             .iter()
-            .unwrap()
-            .map(|row| {
-                let (key, value) = row.unwrap();
-                (key.value().to_vec(), value.value().into_owned())
-            })
+            .map(|element| (element.key().to_vec(), element.value().into_owned()))
             .collect()
     }
 
@@ -561,7 +561,7 @@ impl History {
 
 /// A small close writes its generation as one packed Changes segment holding one region per
 /// written entry and one Merkle segment whose rows at the block before it are the drained
-/// MERKLE inventory. No segment holds a row besides the
+/// Merkle values. No segment holds a row besides the
 /// generation's canonical rows, and reads are unchanged.
 #[test]
 fn small_close_writes_kept_segments() {
@@ -765,7 +765,7 @@ fn segment_scratch(keys: u32) -> usize {
             directory.path(),
             crate::close::Flush::Unflushed,
             &blocks,
-            || Ok(parent.elements().iter().cloned().map(Ok)),
+            &parent,
         )
         .unwrap()
     });

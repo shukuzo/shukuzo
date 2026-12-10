@@ -145,13 +145,6 @@ fn seed(store: &Store) {
     });
     let write = store.core().db.begin_write().unwrap();
     authorities.write(&write, crate::store::Recorder::Client).unwrap();
-    for key in [CODE, b"a", b"b"] {
-        let _ = write
-            .open_table(crate::store::MERKLE)
-            .unwrap()
-            .insert(key, StorageBytes::inline(value(key).as_slice()))
-            .unwrap();
-    }
     for number in [4000, 4095, 8096, 8150, 8196] {
         let header = header(number);
         crate::block::insert(
@@ -175,8 +168,6 @@ fn seed(store: &Store) {
         Some(crate::code::history::hash(&seeded_code())),
     )
     .unwrap();
-    store.commit_flushed(write, store.core().facts()).unwrap();
-    store.replace_authorities(authorities);
     let merkle = shukuzo_core::merkle::MerkleValues::new(
         [CODE, b"a", b"b"]
             .map(|key| shukuzo_core::merkle::Row {
@@ -186,6 +177,10 @@ fn seed(store: &Store) {
             .to_vec(),
     )
     .unwrap();
+    let mut facts = store.core().facts();
+    facts.drained_merkle = merkle.clone();
+    store.commit_flushed(write, facts).unwrap();
+    store.replace_authorities(authorities);
     crate::store::tests::overlay(store, merkle);
     let mut published = store.core().facts();
     published.held = crate::state::held::HeldBlocks::new(
@@ -434,7 +429,7 @@ fn pruning_preserves_pins() {
         .0
         .len(),
         read.open_table(crate::changes::CHANGES).unwrap().len().unwrap(),
-        read.open_table(crate::store::MERKLE).unwrap().len().unwrap(),
+        store.core().published.load().published.drained_merkle.clone(),
     );
     let check = |remaining| {
         let _ = store.prune().unwrap();
@@ -460,7 +455,7 @@ fn pruning_preserves_pins() {
             .0
             .len(),
             read.open_table(crate::changes::CHANGES).unwrap().len().unwrap(),
-            read.open_table(crate::store::MERKLE).unwrap().len().unwrap(),
+            store.core().published.load().published.drained_merkle.clone(),
         )
     );
     assert_eq!(read.open_table(BLOCKS).unwrap().len().unwrap(), 3);

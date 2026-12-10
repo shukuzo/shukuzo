@@ -116,8 +116,6 @@ fn held_with(
 struct Workspace {
     rows: usize,
     peak: usize,
-    arrays: [usize; 2],
-    rows_peak: usize,
 }
 
 fn segment() -> usize {
@@ -131,22 +129,15 @@ fn padded_write(index: u32) -> (Vec<u8>, Option<Vec<u8>>) {
 
 #[expect(
     clippy::disallowed_methods,
-    clippy::use_debug,
     reason = "the test prints its measurements for whoever reads the run"
 )]
 fn workspace_measurement(entries: u32) -> Workspace {
-    use redb::{ReadableTable as _, ReadableTableMetadata as _};
-    use shukuzo_core::merkle::Element;
     let writes = core::iter::once((key(0), Some(vec![0; 64])))
         .chain((1..entries).map(padded_write))
         .collect();
     let held = held_with(SEGMENT_BLOCKS, 31, 4096, 64 << 20, writes);
     let parent = super::merkle::inventory(&held.store);
-    let inventory_rows = {
-        let published = held.store.core.published.load();
-        usize::try_from(published.read.open_table(crate::store::MERKLE).unwrap().len().unwrap())
-            .unwrap()
-    };
+    let inventory_rows = parent.len();
     assert_eq!(inventory_rows, usize::try_from(entries).unwrap() + 1);
     let crate::store::LiveGeneration { ordinal: _, blocks: _, generation } =
         held.store.overlay.read().frozen().unwrap();
@@ -158,49 +149,32 @@ fn workspace_measurement(entries: u32) -> Workspace {
         .map(|crate::changes::MerkleRow { key, value: _ }| key)
         .collect::<std::collections::BTreeSet<_>>()
         .len();
-    let sizes = [inventory_rows, inventory_rows + changes].map(|rows| rows * size_of::<Element>());
     let drained_counts = watch();
     let closing = held.store.closing.lock();
-    let window = crate::tests::merkle::Window::new();
-    let (drained, peak, arrays) =
-        crate::tests::allocated_sizes(sizes, || held.store.drain(&closing, None).unwrap());
-    let (rows_live, rows_peak) = window.counts();
-    drop(window);
+    let (drained, peak) = crate::tests::allocated(|| held.store.drain(&closing, None).unwrap());
     let live = crate::tests::live();
     let prepared = drained_counts.get();
     writeln!(
         std::io::stdout().lock(),
-        "merkle inventory_rows={inventory_rows} changed_blocks={SEGMENT_BLOCKS} changed_entries={changes} array_sizes={sizes:?} inventory_arrays={arrays:?} parent_rows_peak={rows_peak} preparation_peak={} prepared_bytes={} call_peak={peak} live_delta={live}",
+        "merkle inventory_rows={inventory_rows} changed_blocks={SEGMENT_BLOCKS} changed_entries={changes} preparation_peak={} prepared_bytes={} call_peak={peak} live_delta={live}",
         prepared.preparation_peak, prepared.prepared_bytes,
     ).unwrap();
-    assert_eq!(rows_live, 0);
     assert!(drained);
     assert_eq!(super::merkle::inventory(&held.store), expected);
     assert_eq!(held.store.core.published.load().published.drained(), 63);
     assert_eq!(
-        held.store
-            .core
-            .published
-            .load()
-            .read
-            .open_table(crate::store::MERKLE)
-            .unwrap()
-            .iter()
-            .unwrap()
-            .count(),
+        held.store.core.published.load().published.drained_merkle.elements().len(),
         inventory_rows
     );
     verify(&held);
-    Workspace { rows: inventory_rows, peak, arrays, rows_peak }
+    Workspace { rows: inventory_rows, peak }
 }
 
 #[test]
 fn merkle_inventory_drain_workspace_is_bounded() {
     let measurements = [16_u32, 64, 256].map(workspace_measurement);
     let control = measurements[0].peak;
-    for Workspace { rows, peak, arrays, rows_peak } in measurements {
-        assert!((1..=3).contains(&rows_peak), "{rows} rows: {rows_peak}");
-        assert_eq!(arrays, [0; 2], "{rows} rows allocated a complete Merkle inventory");
+    for Workspace { rows, peak } in measurements {
         assert!(
             peak <= control + crate::file::raw::paged::write::tests::WORKSPACE,
             "{rows} rows: {peak}"

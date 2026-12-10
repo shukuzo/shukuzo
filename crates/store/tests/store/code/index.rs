@@ -1383,16 +1383,13 @@ fn unclosed_index_preparation_preserves_native_terms() {
         let mut expected = Vec::new();
         let original = history.index_rows(
             &index(),
+            Occurrence::Keys,
             blocks.clone(),
             2,
             Some(&oracle_budget),
             &mut |rows, charge| {
                 retained.absorb(charge);
-                expected.extend(rows.into_iter().filter(|row| {
-                    let mut input = row.key();
-                    let (_, source, _) = <(Vec<u8>, Entry, Vec<u8>)>::decode(&mut input).unwrap();
-                    source != Entry::Extrinsics
-                }));
+                expected.extend(rows);
                 Ok(true)
             },
         );
@@ -1754,16 +1751,13 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
         let mut expected = Vec::new();
         let original = history.index_rows(
             &index(),
+            Occurrence::Keys,
             blocks.clone(),
             2,
             Some(&oracle_budget),
             &mut |rows, charge| {
                 retained.absorb(charge);
-                expected.extend(rows.into_iter().filter(|row| {
-                    let mut input = row.key();
-                    let (_, source, _) = <(Vec<u8>, Entry, Vec<u8>)>::decode(&mut input).unwrap();
-                    source != Entry::Extrinsics
-                }));
+                expected.extend(rows);
                 Ok(true)
             },
         );

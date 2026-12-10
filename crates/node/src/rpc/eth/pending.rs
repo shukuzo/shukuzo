@@ -127,14 +127,14 @@ pub(crate) fn timing(
     }
     let predicted = now.saturating_add(duration);
     let slot_start = predicted - predicted % duration;
-    let reusable = earliest_timestamp(state).is_some_and(|earliest| earliest <= slot_start);
+    let reusable = earliest_timestamp(state)? <= slot_start;
     let timestamp = sp_timestamp::Timestamp::new(if reusable { slot_start } else { predicted });
     let slot = Slot::from_timestamp(timestamp, SlotDuration::from_millis(duration));
     Ok(Timing { babe, slot, timestamp, reusable })
 }
 
-fn earliest_timestamp(state: &Execution<'_>) -> Option<u64> {
-    let metadata = state.selection().code().metadata().ok()?;
+fn earliest_timestamp(state: &Execution<'_>) -> Result<u64, RpcError> {
+    let metadata = state.selection().code().metadata().map_err(error)?;
     let metadata = &metadata.original().1;
     let constant = match metadata {
         RuntimeMetadata::V14(version) => version.constant_info("Timestamp", "MinimumPeriod"),
@@ -153,17 +153,19 @@ fn earliest_timestamp(state: &Execution<'_>) -> Option<u64> {
         | RuntimeMetadata::V10(_)
         | RuntimeMetadata::V11(_)
         | RuntimeMetadata::V12(_)
-        | RuntimeMetadata::V13(_) => return None,
+        | RuntimeMetadata::V13(_) => return Err(error("runtime metadata before V14")),
     }
-    .ok()?;
+    .map_err(error)?;
     let mut constant_bytes = constant.bytes;
-    let minimum = u64::decode_all(&mut constant_bytes).ok()?;
+    let minimum = u64::decode_all(&mut constant_bytes).map_err(error)?;
     let key = [twox_128(b"Timestamp"), twox_128(b"Now")];
-    let stored = state.captured().state.storage(key.as_flattened()).ok()?;
+    let stored = state.captured().state.storage(key.as_flattened()).map_err(error)?;
     let parent = match stored {
-        Some(bytes) => u64::decode_all(&mut bytes.as_slice()).ok()?,
+        Some(bytes) => u64::decode_all(&mut bytes.as_slice()).map_err(error)?,
         // Timestamp.Now uses ValueQuery, with zero before the first timestamp inherent.
         None => 0,
     };
-    parent.checked_add(minimum)
+    // reason: the sum is only compared with a slot start, which a saturated sum exceeds as the
+    // true sum would.
+    Ok(parent.saturating_add(minimum))
 }

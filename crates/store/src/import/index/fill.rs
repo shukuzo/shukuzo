@@ -110,7 +110,7 @@ fn discover(
     let blocks_per_file = store.chain().blocks_per_file();
     let requests = crate::close::missing_indices(wanted, interpretation, catalogue)?;
     for request in requests {
-        let occurrence = request.occurrence().expect("a writer selects one occurrence kind");
+        let occurrence = request.occurrence();
         let mut next = Some(*request.blocks().start());
         while let Some(from) = next.filter(|from| request.blocks().contains(from)) {
             let through =
@@ -189,7 +189,7 @@ fn write(store: &Arc<Store>, indices: &Indices, one: &Missing) -> Result<(), Sto
             store.core().lease(start.saturating_sub(1))
         };
         let mut ordered = RunBuilder::new(store, start, None, Arc::new(lease))?;
-        let wanted = history.wanted(index, blocks.clone())?.kind(*occurrence);
+        let wanted = history.wanted(index, blocks.clone(), *occurrence)?;
         super::prepare::derive(&history, wanted, &[&[]], &mut ordered, None, None)?;
         let runs = ordered.finish()?;
         let rows = Rows::Runs { runs: &runs, active: None };

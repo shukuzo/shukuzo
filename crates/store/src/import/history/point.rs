@@ -2139,9 +2139,15 @@ impl<'catalogue> Reading<'_, 'catalogue> {
                 return Ok(ControlFlow::Break(held));
             }
             Some(Either::Right((source, written, reader))) => {
-                let fallback = self.selected(None);
-                return chosen(source, written, reader, self.boundary, fallback, stats)
-                    .map(ControlFlow::Break);
+                return chosen(
+                    source,
+                    written,
+                    reader,
+                    self.boundary,
+                    || self.selected(None),
+                    stats,
+                )
+                .map(ControlFlow::Break);
             }
             None => {}
         }
@@ -2209,8 +2215,14 @@ impl<'catalogue> Reading<'_, 'catalogue> {
                     return Ok(self.held_version(selection, opened, index, version));
                 }
                 Some(Either::Right((source, written, reader))) => {
-                    let fallback = self.selected(None);
-                    return chosen(source, written, reader, boundary, fallback, stats);
+                    return chosen(
+                        source,
+                        written,
+                        reader,
+                        boundary,
+                        || self.selected(None),
+                        stats,
+                    );
                 }
                 None => {}
             }
@@ -2255,19 +2267,19 @@ impl<'catalogue> Reading<'_, 'catalogue> {
     }
 }
 
-/// The version a changes file holds, unless it is at or below the boundary, whose snapshot then
-/// serves it, `selected`; the dropped reader's counters go to `stats`.
+/// The version a changes file holds, unless it is at or below the boundary, where the boundary's
+/// `snapshot` serves the point instead; the dropped reader's counters go to `stats`.
 fn chosen<'catalogue, 'selection>(
     source: Catalogued<'catalogue>,
     written: u32,
     reader: Reader<'catalogue>,
     boundary: Option<u32>,
-    selected: Option<Selected<'catalogue, 'selection>>,
+    snapshot: impl FnOnce() -> Option<Selected<'catalogue, 'selection>>,
     stats: &mut Option<&mut Reads>,
 ) -> Result<Option<Selected<'catalogue, 'selection>>, StoreError> {
     if boundary.is_some_and(|bound| written <= bound) {
         counted(stats, &source.held.record().file, reader.pages.reads())?;
-        return Ok(selected);
+        return Ok(snapshot());
     }
     Ok(Some(Selected::File { source, written, keys: Some(reader) }))
 }

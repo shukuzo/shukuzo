@@ -103,8 +103,6 @@ rlp.workspace = true
 prost-sdk.workspace = true
 frame-decode.workspace = true
 
-hash-db.workspace = true
-trie-db.workspace = true
 sp-trie.workspace = true
 smallvec.workspace = true
 
@@ -120,7 +118,6 @@ shukuzo-test-utils.workspace = true
 shukuzo-store = { path = "../store", features = ["testing"] }
 sp-crypto-hashing.workspace = true
 redb = { workspace = true }
-blake2b_simd.workspace = true
 prost.workspace = true
 scale-info = { workspace = true, features = ["derive"] }
 sp-runtime-interface.workspace = true

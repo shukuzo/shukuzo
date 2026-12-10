@@ -5,6 +5,8 @@ use shukuzo_core::block::ethereum::{Log, log};
 use sp_core::U256;
 use sp_runtime::Digest;
 
+/// What a block's digest carries: its transaction count, or the whole digest-carried block. A
+/// block the digest does not carry is read from the stored state.
 pub(crate) type Block = Either<U256, BlockV3>;
 
 pub(crate) fn read(digest: &Digest) -> Result<Option<Block>, Error> {

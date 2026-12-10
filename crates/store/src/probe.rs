@@ -134,8 +134,6 @@ pub(crate) enum Site<'at> {
     MergeValueRead,
     /// Rows a merge batch returned, counted in rows.
     MergedRows,
-    /// A merkle parent row a close holds, alive while it is held.
-    MerkleRow,
     /// A merkle view computed.
     MerkleViewed,
     /// The reads of a batch of range reads from files.
@@ -276,17 +274,6 @@ pub(crate) fn reach(site: Site<'_>) {
 /// Counts `amount` of `site` alive until the returned guard drops, for the tests that bound what
 /// lives at once.
 pub(crate) fn held(site: Site<'_>, amount: usize) -> impl Sized {
-    cfg_select! {
-        test => tests::held(site, amount),
-        _ => {
-            let _ = (site, amount);
-        }
-    }
-}
-
-/// Counts `amount` of `site` alive while the value that holds the returned guard lives, for the
-/// tests that bound what lives at once.
-pub(crate) fn holding(site: Site<'_>, amount: usize) -> crate::Held {
     cfg_select! {
         test => tests::held(site, amount),
         _ => {

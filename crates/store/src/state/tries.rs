@@ -6,14 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use redb::{AccessGuard, ReadableTable as _, TableDefinition, TableHandle as _};
-use shukuzo_core::merkle::Entry;
+use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::ChildInfo;
 use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
+use sp_storage::{ChildInfo, StateVersion};
 
 use crate::StoreError;
-use crate::nodes::head::{Head, Payload, Rows, Trie, Write};
+use crate::nodes::head::{Head, Payload, Rows, Trie, Write, Written};
 use crate::state::FlatStorage;
 use crate::state::flat::{self, ChildKey, Held, MainKey, Row};
 use crate::store::Stored;
@@ -160,14 +160,15 @@ pub(crate) fn dense(read: &redb::ReadTransaction) -> Result<Head, StoreError> {
     Ok(Head { main, children: Arc::new(children) })
 }
 
-/// The tries of `state`, the drained state: `dense`, the tries of the dense head `view` holds at
-/// the applied block, with every key the segments `indexes` indexes after it wrote.
+/// The tries of `state`, the drained state, and its Merkle values: `dense`, the tries of the
+/// dense head `view` holds at the applied block, with every key the segments `indexes` indexes
+/// after it wrote.
 pub(crate) fn drained(
     dense: Head,
     view: &View,
     indexes: &crate::state::index::Indexes,
     state: &FlatStorage,
-) -> Result<Head, StoreError> {
+) -> Result<(Head, MerkleValues), StoreError> {
     let mut written = BTreeMap::<Option<Vec<u8>>, BTreeSet<Vec<u8>>>::new();
     for (_, index) in indexes.range(..) {
         for (entry, keys) in index.entries() {
@@ -184,37 +185,48 @@ pub(crate) fn drained(
     }
     let Head { mut main, children } = dense;
     let mut children = Arc::unwrap_or_clone(children);
+    let mut writes = Vec::new();
     for (child, keys) in written {
         match child {
-            None => main = applied(&main, keys, &MainRows(view), state, None)?,
+            None => (main, writes) = applied(&main, keys, &MainRows(view), state, None)?,
             Some(child) => {
                 let info = ChildInfo::new_default(&child);
                 let trie = children.remove(&child).unwrap_or(Trie::EMPTY);
                 let prefixed = info.prefixed_storage_key().into_inner();
                 let rows = ChildRows { view, child: &prefixed };
-                let trie = applied(&trie, keys, &rows, state, Some(&info))?;
+                let (trie, _) = applied(&trie, keys, &rows, state, Some(&info))?;
                 if *trie.root() != shukuzo_core::merkle::EMPTY_TRIE_ROOT {
                     let _ = children.insert(child, trie);
                 }
             }
         }
     }
-    Ok(Head { main, children: Arc::new(children) })
+    // reason: each written value records its form, so the version is unused.
+    let rows = Written { writes: &writes, version: StateVersion::V1, rows: &MainRows(view) };
+    let merkle = main.merkle(&rows)?;
+    Ok((Head { main, children: Arc::new(children) }, merkle))
 }
 
-/// `trie`, whose rows `rows` holds, with each of `keys` set to its value in `state`. A key absent
-/// from both is no write: trie-db's removal of an absent key may take another key's value.
+/// Keys with the values written to them, `None` for a removal, as a state stores each value.
+type Writes = Vec<(Vec<u8>, Option<StorageBytes<Vec<u8>>>)>;
+
+/// `trie`, whose rows `rows` holds, with each of `keys` set to its value in `state`; with those
+/// writes. A key absent from both is no write: trie-db's removal of an absent key may take
+/// another key's value.
 fn applied<R: Rows>(
     trie: &Trie,
     keys: BTreeSet<Vec<u8>>,
     rows: &R,
     state: &FlatStorage,
     child: Option<&ChildInfo>,
-) -> Result<Trie, StoreError> {
+) -> Result<(Trie, Writes), StoreError> {
     let mut values = Vec::with_capacity(keys.len());
     for key in keys {
         let value = state.with_storage(child, &key, &mut |value| {
-            Ok(value.map(|value| crate::nodes::head::stored(&value)))
+            Ok(value.map(|value| StorageBytes {
+                hashed: value.hashed,
+                bytes: value.bytes.into_owned(),
+            }))
         })?;
         if value.is_none()
             && rows
@@ -225,11 +237,13 @@ fn applied<R: Rows>(
         }
         values.push((key, value));
     }
-    let writes: Vec<_> =
-        values.iter().map(|(key, value)| Write { key, value: value.clone() }).collect();
+    let writes: Vec<_> = values
+        .iter()
+        .map(|(key, value)| Write { key, value: value.as_ref().map(crate::nodes::head::stored) })
+        .collect();
     let (trie, replaced) = trie.update(&writes, rows)?;
     if !replaced.taken.is_empty() {
         return Err(StoreError::RecordMismatch);
     }
-    Ok(trie)
+    Ok((trie, values))
 }

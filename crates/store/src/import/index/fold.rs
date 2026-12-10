@@ -14,8 +14,7 @@ use crate::import::index::extract::{self, alignment_error};
 use crate::import::index::identity::Occurrence;
 use crate::import::index::membership::Domains;
 use crate::import::index::{
-    Body, Events, Folded, KeyFold, Occurrences, Selection, Wanted, bodies_of, boundary,
-    declarations, declared_at, events,
+    Body, Events, Folded, KeyFold, Selection, Wanted, boundary, declarations, declared_at, events,
 };
 use crate::{ErrorKind, IndexInput, StoreError, file, schema};
 
@@ -30,7 +29,6 @@ struct Membership<'wanted> {
 struct Source {
     entry: Entry,
     plans: Vec<usize>,
-    event: bool,
     carried: Option<(Vec<u8>, Charge)>,
     next_event: Option<u32>,
     _charge: Charge,
@@ -142,14 +140,14 @@ pub(crate) struct Fold<'wanted> {
     extension: &'wanted Extension,
     plans: Arc<(Vec<Membership<'wanted>>, Charge)>,
     pending: BTreeSet<Entry>,
-    history: u32,
     source: Option<Source>,
     key: Vec<u8>,
     present: Option<bool>,
     folded: Vec<Folded>,
     current: Charge,
     changes: Vec<file::Row>,
-    occurrences: Occurrences<'wanted>,
+    events: Arc<[Events<'wanted>]>,
+    compilation: Charge,
     signer_domains: BTreeMap<(usize, [u8; super::METADATA_HASH_LEN]), TypeDomain>,
     event_scanners: BTreeMap<(usize, [u8; super::METADATA_HASH_LEN]), extract::Events>,
     outputs: Vec<Output>,
@@ -172,8 +170,6 @@ struct Parts<'wanted> {
     pending: BTreeSet<Entry>,
     /// The event sources of each wanted file.
     events: Arc<[Events<'wanted>]>,
-    /// The first history point.
-    history: u32,
     /// The most rows a batch holds per wanted file.
     limit: usize,
 }
@@ -203,8 +199,8 @@ impl<'wanted> Fold<'wanted> {
                 require(&mut pending, entry, &mut retained)?;
             }
             let occurring = (*blocks.start()).max(history)..=*blocks.end();
-            let current_events = if source.derives(Occurrence::Events) {
-                events(index, extension, schemas, &occurring, &mut retained)?
+            let current_events = if source.occurrence() == Occurrence::Events {
+                events(schemas, &occurring, &mut retained)?
             } else {
                 Vec::new()
             };
@@ -213,7 +209,7 @@ impl<'wanted> Fold<'wanted> {
             }
             event_sources.push(current_events);
             let mut incompatible = None;
-            let domains = if source.occurrence() == Some(Occurrence::Keys) {
+            let domains = if source.occurrence() == Occurrence::Keys {
                 match Domains::new(index, extension, &selected.runs, &mut retained) {
                     Err(StoreError::InvalidIndexDomain(error)) if retained.budget().is_none() => {
                         incompatible = Some(error);
@@ -244,18 +240,16 @@ impl<'wanted> Fold<'wanted> {
             plans: Arc::new((plans, retained)),
             pending,
             events: Arc::from(event_sources),
-            history,
             limit,
         };
         drop(staging);
         let mut fold = Self::with(parts)?;
-        fold.bodies = !wanted.iter().any(|source| source.derives(Occurrence::Signers));
+        fold.bodies = !wanted.iter().any(|source| source.occurrence() == Occurrence::Signers);
         Ok(fold)
     }
 
     fn with(parts: Parts<'wanted>) -> Result<Self, StoreError> {
-        let Parts { wanted, declarations, extension, plans, pending, events, history, limit } =
-            parts;
+        let Parts { wanted, declarations, extension, plans, pending, events, limit } = parts;
         let mut current = crate::import::charge(plans.1.budget(), 0)?;
         let mut outputs = Vec::new();
         current.reserve(&mut outputs, wanted.len())?;
@@ -274,14 +268,14 @@ impl<'wanted> Fold<'wanted> {
             extension,
             plans,
             pending,
-            history,
             source: None,
             key: Vec::new(),
             present: None,
             folded: Vec::new(),
             current,
             changes: Vec::new(),
-            occurrences: Occurrences { events, scanners: BTreeMap::new(), compilation },
+            events,
+            compilation,
             signer_domains: BTreeMap::new(),
             event_scanners: BTreeMap::new(),
             outputs,
@@ -293,7 +287,7 @@ impl<'wanted> Fold<'wanted> {
     /// The fold of one source entry, or of the bodies, sharing this fold's captured plans.
     pub(crate) fn partition(&mut self, entry: &Entry) -> Result<Option<Self>, StoreError> {
         let body = *entry == Entry::Extrinsics
-            && self.wanted.iter().any(|source| source.derives(Occurrence::Signers));
+            && self.wanted.iter().any(|source| source.occurrence() == Occurrence::Signers);
         let pending = self.pending.take(entry);
         if !body && pending.is_none() {
             return Ok(None);
@@ -309,8 +303,7 @@ impl<'wanted> Fold<'wanted> {
             extension: self.extension,
             plans: Arc::clone(&self.plans),
             pending: entries,
-            events: Arc::clone(&self.occurrences.events),
-            history: self.history,
+            events: Arc::clone(&self.events),
             limit: self.limit,
         };
         let mut fold = Self::with(parts)?;
@@ -363,17 +356,16 @@ impl<'wanted> Fold<'wanted> {
                 self.current.reserve(&mut self.folded, plans.len())?;
             }
         }
-        let event = self.occurrences.events.iter().flatten().any(|event| *event.entry == entry);
-        // reason: each requested index has one list of event declarations.
-        let paired = self.wanted.iter().zip(self.occurrences.events.iter());
-        let declared = paired.filter(|(wanted, _)| wanted.occurrence() == Some(Occurrence::Events));
-        let next_event = declared
-            .flat_map(|(_, events)| events.iter())
+        // Only an events file has event declarations.
+        let next_event = self
+            .events
+            .iter()
+            .flatten()
             .filter(|declaration| *declaration.entry == entry)
             .map(|declaration| *declaration.blocks.start())
             .min();
-        self.source =
-            Some(Source { entry, plans, event, carried: None, next_event, _charge: charge });
+        let event = next_event.is_some();
+        self.source = Some(Source { entry, plans, carried: None, next_event, _charge: charge });
         Ok(Some(Begun { member, complete, event }))
     }
 
@@ -474,43 +466,26 @@ impl<'wanted> Fold<'wanted> {
         }
         // reason: rows arrive only between begin and end of their source.
         let active = self.source.as_ref().expect("an active source merge receives rows");
-        if active.next_event.is_some() {
-            let Entry::Main(prefix) = &active.entry else {
-                return Err(StoreError::UnsupportedEntry);
-            };
-            if row.key() != prefix.bytes() {
-                return Ok(true);
-            }
-            if let Some(before) = row.block.checked_sub(1)
-                && !self.events_through(before, emit)?
-            {
-                return Ok(false);
-            }
-            let carried = match value {
-                Some(StorageBytes { hashed: _, bytes }) => {
-                    let charge = crate::import::charge(self.current.budget(), bytes.len())?;
-                    Some((Vec::from(bytes), charge))
-                }
-                None => None,
-            };
-            self.carry(carried);
+        if active.next_event.is_none() {
             return Ok(true);
         }
-        let source = self.source.as_mut().expect("an active source merge receives rows");
-        if source.event {
-            if row.block <= self.history {
-                source.carried = match value {
-                    Some(StorageBytes { hashed: _, bytes }) => {
-                        let charge = crate::import::charge(self.current.budget(), bytes.len())?;
-                        Some((Vec::from(bytes), charge))
-                    }
-                    None => None,
-                };
-            } else if let Some(StorageBytes { hashed: _, bytes }) = value {
-                let entry = source.entry.clone();
-                return self.event(&entry, row.block, bytes, emit);
-            }
+        let Entry::Main(prefix) = &active.entry else { return Err(StoreError::UnsupportedEntry) };
+        if row.key() != prefix.bytes() {
+            return Ok(true);
         }
+        if let Some(before) = row.block.checked_sub(1)
+            && !self.events_through(before, emit)?
+        {
+            return Ok(false);
+        }
+        let carried = match value {
+            Some(StorageBytes { hashed: _, bytes }) => {
+                let charge = crate::import::charge(self.current.budget(), bytes.len())?;
+                Some((Vec::from(bytes), charge))
+            }
+            None => None,
+        };
+        self.carry(carried);
         Ok(true)
     }
 
@@ -592,26 +567,19 @@ impl<'wanted> Fold<'wanted> {
             return Ok(false);
         }
         // reason: the fold ends a source only after it began one.
-        let strict = self.source.as_ref().expect("a source is active").next_event.is_some();
-        if strict {
+        if self.source.as_ref().expect("a source is active").next_event.is_some() {
             let end = self
                 .wanted
                 .iter()
-                .filter(|wanted| wanted.occurrence() == Some(Occurrence::Events))
+                .filter(|wanted| wanted.occurrence() == Occurrence::Events)
                 .map(|wanted| *wanted.blocks.end())
                 .max()
-                .expect("a strict event range exists");
+                .expect("an event range exists");
             if !self.events_through(end, emit)? {
                 return Ok(false);
             }
         }
-        let source = self.source.take().expect("a source is active");
-        if strict {
-            return Ok(true);
-        }
-        if let Some((value, _charge)) = source.carried {
-            return self.event(&source.entry, self.history, &value, emit);
-        }
+        self.source = None;
         Ok(true)
     }
 
@@ -644,10 +612,8 @@ impl<'wanted> Fold<'wanted> {
         emit: &mut Emit<'_>,
     ) -> Result<bool, StoreError> {
         // reason: each requested index has one list of event declarations.
-        for (at, (wanted, declared)) in
-            self.wanted.iter().zip(self.occurrences.events.iter()).enumerate()
-        {
-            if wanted.occurrence() != Some(Occurrence::Events)
+        for (at, (wanted, declared)) in self.wanted.iter().zip(self.events.iter()).enumerate() {
+            if wanted.occurrence() != Occurrence::Events
                 || self.outputs.get(at).expect("a request has an output").refused
             {
                 continue;
@@ -666,7 +632,7 @@ impl<'wanted> Fold<'wanted> {
                 let scanner = match self.event_scanners.entry((at, storage.metadata())) {
                     std::collections::btree_map::Entry::Occupied(scanner) => scanner.into_mut(),
                     std::collections::btree_map::Entry::Vacant(slot) => {
-                        let charge = &mut self.occurrences.compilation;
+                        let charge = &mut self.compilation;
                         let node = crate::availability::tree_bytes::<(
                             (usize, [u8; super::METADATA_HASH_LEN]),
                             extract::Events,
@@ -678,8 +644,9 @@ impl<'wanted> Fold<'wanted> {
                         slot.insert(scanner)
                     }
                 };
-                let bytes =
-                    value.or_else(|| storage.info().default_value.as_deref()).unwrap_or(&[0]);
+                let bytes = value
+                    .or_else(|| storage.info().default_value.as_deref())
+                    .ok_or(StoreError::UnsupportedMetadata)?;
                 scanner.values(entry, block, bytes, &mut scratch, |row| {
                     push(&mut self.outputs, self.limit, at, row, emit)
                 })
@@ -700,31 +667,6 @@ impl<'wanted> Fold<'wanted> {
         Ok(true)
     }
 
-    /// Emits the occurrences of `entry`'s value at `block`.
-    pub(crate) fn event(
-        &mut self,
-        entry: &Entry,
-        block: u32,
-        value: &[u8],
-        emit: &mut Emit<'_>,
-    ) -> Result<bool, StoreError> {
-        let mut scratch = crate::import::charge(
-            self.current.budget(),
-            3 * self.wanted.len() * size_of::<usize>(),
-        )?;
-        let eligible: Vec<usize> = self
-            .wanted
-            .iter()
-            .enumerate()
-            .filter(|(_, wanted)| wanted.occurrence().is_none() && wanted.blocks.contains(&block))
-            .map(|(at, _)| at)
-            .collect();
-        let (outputs, limit) = (&mut self.outputs, self.limit);
-        self.occurrences.values(&eligible, entry, block, value, &mut scratch, &mut |at, row| {
-            push(outputs, limit, at, row, emit)
-        })
-    }
-
     /// Emits the index rows of one stored body, extrinsic by extrinsic.
     pub(crate) fn body(
         &mut self,
@@ -734,24 +676,20 @@ impl<'wanted> Fold<'wanted> {
         let extrinsics = file::extrinsics(row.key(), row.payload())?;
         let _listed_guard = crate::import::charge(
             self.current.budget(),
-            3 * self.wanted.len() * (size_of::<usize>() + size_of::<&Entry>()),
+            3 * self.wanted.len() * size_of::<usize>(),
         )?;
         let users: Vec<usize> = self
             .wanted
             .iter()
             .enumerate()
             .filter(|(_, wanted)| {
-                wanted.derives(Occurrence::Signers) && wanted.blocks.contains(&row.block)
+                wanted.occurrence() == Occurrence::Signers && wanted.blocks.contains(&row.block)
             })
             .map(|(at, _)| at)
             .collect();
         if users.is_empty() {
             return Ok(true);
         }
-        let indexes: Vec<&Entry> = self.wanted.iter().map(|wanted| wanted.index).collect();
-        let (strict, legacy): (Vec<_>, Vec<_>) = users.into_iter().partition(|&at| {
-            self.wanted.get(at).expect("an output names a request").occurrence().is_some()
-        });
         let declaration = self.declarations.iter().find(|(blocks, _)| blocks.contains(&row.block));
         let table = match declaration {
             Some((_, Some(schema::FileSchema::Extrinsics { table, .. }))) => Some(table.as_ref()),
@@ -763,7 +701,7 @@ impl<'wanted> Fold<'wanted> {
                 continue;
             };
             let mut scratch = crate::import::charge(self.current.budget(), 0)?;
-            for &at in &strict {
+            for &at in &users {
                 if self.outputs.get(at).expect("a request has an output").refused {
                     continue;
                 }
@@ -781,19 +719,6 @@ impl<'wanted> Fold<'wanted> {
                 if !more {
                     return Ok(false);
                 }
-            }
-            if !legacy.is_empty()
-                && !bodies_of(
-                    &legacy,
-                    &indexes,
-                    self.extension,
-                    table,
-                    &Body { encoded: value, block: row.block, position },
-                    &mut scratch,
-                    &mut |at, written| push(&mut self.outputs, self.limit, at, written, emit),
-                )?
-            {
-                return Ok(false);
             }
         }
         Ok(true)
@@ -824,7 +749,7 @@ impl<'wanted> Fold<'wanted> {
         let key = (at, table.types().identity());
         let domain = match self.signer_domains.entry(key) {
             std::collections::btree_map::Entry::Vacant(slot) => {
-                let compilation = &mut self.occurrences.compilation;
+                let compilation = &mut self.compilation;
                 let node = crate::availability::tree_bytes::<(
                     (usize, [u8; super::METADATA_HASH_LEN]),
                     TypeDomain,
@@ -853,7 +778,7 @@ impl<'wanted> Fold<'wanted> {
             "the fold is finished only after every source and the bodies were consumed"
         );
         // reason: fold construction made one plan and one event declaration list per request.
-        let plans = self.wanted.iter().zip(self.plans.0.iter().zip(self.occurrences.events.iter()));
+        let plans = self.wanted.iter().zip(self.plans.0.iter().zip(self.events.iter()));
         // reason: fold construction made one output per request.
         let outputs = self.outputs.iter_mut().zip(plans).enumerate();
         for (at, (output, (wanted, (plan, events)))) in outputs {
@@ -862,7 +787,7 @@ impl<'wanted> Fold<'wanted> {
             {
                 return Ok(false);
             }
-            if wanted.occurrence() == Some(Occurrence::Events)
+            if wanted.occurrence() == Occurrence::Events
                 && !output.refused
                 && let Some(block) = missing_event(&wanted.blocks, events)
             {
@@ -958,7 +883,7 @@ fn key_selection<'wanted>(
     changed: &RangeInclusive<u32>,
     retained: &mut Charge,
 ) -> Result<Selection<'wanted>, StoreError> {
-    if changed.is_empty() || !source.derives(Occurrence::Keys) {
+    if changed.is_empty() || source.occurrence() != Occurrence::Keys {
         return Ok(Selection { runs: Vec::new(), required: BTreeSet::new() });
     }
     let _selection_guard = crate::import::charge(retained.budget(), source.index.encoded_size())?;

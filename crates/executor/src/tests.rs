@@ -165,11 +165,8 @@ fn host_bounds_errors_allocate_only_their_message() {
     let mut store = wasmtime::Store::new(&engine, ());
     let memory = wasmtime::Memory::new(&mut store, wasmtime::MemoryType::new(1, Some(1)))
         .expect("linear memory");
-    let mut heap = crate::Heap {
-        memory,
-        allocator: crate::allocator::HeapAllocator::new(0),
-        allocating: false,
-    };
+    let mut heap =
+        crate::Heap { allocator: crate::allocator::HeapAllocator::new(0), allocating: false };
     let mut panic_message = None;
     let mut context = crate::HostCall {
         heap: Some((memory.data_mut(&mut store), &mut heap)),

@@ -379,8 +379,9 @@ fn identity_at(
     }
 }
 
-/// Records where to read an authenticated identity. A proof can reuse a known earlier
-/// location or cached code even when the store holds no state at its block.
+/// Records where to read an authenticated identity, from the sources of one code identity in
+/// order: the kept state at its block, else a resolved interval's location of the same hash, else
+/// the runtime cache. The last two serve a proof where the store holds no state at its block.
 fn release_at(
     store: &Store,
     resolved: &[Resolved],

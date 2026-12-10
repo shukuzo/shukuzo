@@ -1513,12 +1513,14 @@ impl Store {
             Some(Reset::Pairs { state, version }) if self.chain().first_hard_fork().1 == 0 => {
                 self.bootstrap_genesis(header, justification, *state, version, aux)?;
             }
-            // reason: finality is trusted from the first hard fork, so a store whose
-            // first hard fork is later bootstraps there; until then it answers the
-            // chain's genesis as finalized without state, and the SDK client writes it
-            // again at each start, as it does while no state is committed.
-            // This in-memory fallback has no committed head change to publish.
-            _ => self.tree.write().hold_genesis(hash, header),
+            // reason: finality is trusted from the first hard fork, so a store whose first hard
+            // fork is later bootstraps there and until then holds the chain's genesis in memory,
+            // finalized without state and with no committed head change to publish. The SDK
+            // client writes genesis again without storage at each start while no state is
+            // committed.
+            Some(Reset::Pairs { state: _, version: _ }) | None => {
+                self.tree.write().hold_genesis(hash, header);
+            }
         }
         Ok(())
     }
@@ -4259,8 +4261,9 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// An earlier binary's staged table goes at open: an empty one alone, and one naming a held
-    /// block with every held block, reverted to the finalized head as the SDK reverts.
+    /// An earlier binary's staged table goes with its version's upgrade at open: an empty one
+    /// alone, and one naming a held block with every held block, reverted to the finalized head
+    /// as the SDK reverts.
     #[test]
     fn open_drops_an_earlier_binarys_staged_table() {
         for named in [false, true] {
@@ -4270,6 +4273,8 @@ pub(crate) mod tests {
             let headers = held_chain(&chain, &store, 3);
             let last = headers.last().unwrap();
             let write = store.core().db.begin_write().unwrap();
+            let earlier = crate::format::STORE - 1;
+            let _ = write.open_table(crate::store::METADATA).unwrap().insert(0, earlier).unwrap();
             {
                 let mut staged = write.open_table(crate::unfinalized::STAGED).unwrap();
                 if named {
@@ -4750,11 +4755,10 @@ pub(crate) mod tests {
     }
 
     /// Open compares the root of the tries it rebuilds from the drained state's rows with the
-    /// root of the merkle values it publishes: a well-formed altered value in the merkle table of
-    /// a store drained through its finalized head, which no replay covers, refuses the open at
-    /// the drained block.
+    /// drained header's state root: a well-formed altered head row of a store drained through its
+    /// finalized head, which no replay covers, refuses the open at the drained block.
     #[test]
-    fn an_open_refuses_merkle_values_whose_root_is_not_the_finalized_header() {
+    fn an_open_refuses_head_rows_whose_root_is_not_the_finalized_header() {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), None);
@@ -4773,21 +4777,26 @@ pub(crate) mod tests {
         assert_eq!(store.core.published.load().published.drained(), headers[1].number);
         drop(store);
         {
-            let database = redb::Database::open(directory.path().join("store.redb")).unwrap();
-            let (key, hashed, mut value) = {
+            use crate::state::flat::{MAIN, tests};
+            let database = redb::Database::open(directory.path().join("state.redb")).unwrap();
+            let (key, tests::Fact { value, block, runs: _ }) = {
                 let read = database.begin_read().unwrap();
-                let table = read.open_table(crate::store::MERKLE).unwrap();
-                let (key, value) = table.iter().unwrap().next().unwrap().unwrap();
-                let StorageBytes { hashed, bytes: value } = value.value();
-                (key.value().to_vec(), hashed, value.to_vec())
+                tests::facts(&read, MAIN)
+                    .0
+                    .into_iter()
+                    .find(|(_, fact)| fact.value.is_some())
+                    .unwrap()
             };
+            let StorageBytes { hashed, bytes: mut value } = value.unwrap();
             value[0] ^= 1;
             let write = database.begin_write().unwrap();
-            let _ = write
-                .open_table(crate::store::MERKLE)
-                .unwrap()
-                .insert(key.as_slice(), StorageBytes { hashed, bytes: value.as_slice() })
-                .unwrap();
+            tests::insert(
+                &write,
+                MAIN,
+                key.as_slice(),
+                Some(StorageBytes { hashed, bytes: value.as_slice() }),
+                block,
+            );
             write.commit().unwrap();
         }
         let Err(refused) = Store::open_existing(
@@ -4804,7 +4813,7 @@ pub(crate) mod tests {
                 hasher: crate::SeedableRandomState::fixed(),
             },
         ) else {
-            panic!("an open over altered merkle values succeeded");
+            panic!("an open over an altered head row succeeded");
         };
         assert_eq!(refused.kind(), crate::ErrorKind::Backend, "{refused}");
         assert!(

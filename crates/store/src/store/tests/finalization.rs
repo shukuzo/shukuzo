@@ -108,7 +108,7 @@ pub(crate) fn snapshot(store: &Store) -> Vec<Vec<u8>> {
         rows!(crate::changes::CHANGES),
         rows!(crate::changes::ORDER),
         heads(store),
-        rows!(crate::store::MERKLE),
+        store.core.published.load().published.drained_merkle.encode(),
         rows!(crate::store::DRAINED),
         rows!(FILES),
         rows!(RESUME),

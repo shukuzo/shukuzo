@@ -326,12 +326,7 @@ fn segments(store: &Store, changes: Vec<Change>, end: Option<u32>) -> Result<(),
             )?
             .0
         } else {
-            let mut base = BTreeMap::new();
-            for row in published.read.open_table(crate::store::MERKLE)?.iter()? {
-                let (key, value) = row?;
-                let _ = base.insert(key.value().to_vec(), value.value().into_owned());
-            }
-            crate::verify::tests::materialize(&base, &mut shukuzo_core::memory::Charge::default())?
+            published.published.drained_merkle.clone()
         };
         drop(published);
         let mut blocks = (first..=last).map(|_| BlockRows::default()).collect::<Vec<_>>();
@@ -386,7 +381,7 @@ fn segments(store: &Store, changes: Vec<Change>, end: Option<u32>) -> Result<(),
             &store.core().directory,
             close::Flush::Synced,
             &blocks,
-            || Ok(parent.elements().iter().cloned().map(Ok)),
+            &parent,
         )?;
         close::synced(&store.core().directory, &store.core().writes);
         let mut removed = Vec::new();
@@ -632,17 +627,11 @@ pub(crate) fn snapshot(store: &Store, kind: Kind, range: file::Range, rows: Vec<
 /// close applies its segments to.
 fn install_drained(store: &Store, number: u32, rows: &[RawRow], header: &Header) {
     let write = store.core().db.begin_write().unwrap();
-    {
-        let values = merkle(rows);
-        let mut table = write.open_table(crate::store::MERKLE).unwrap();
-        table.retain(|_, _| false).unwrap();
-        for element in values.elements() {
-            let _ = table.insert(element.key(), element.value()).unwrap();
-        }
-    }
     let _ = write.open_table(RESUME).unwrap().insert(0, (number, header.hash().0)).unwrap();
     let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (number, 0)).unwrap();
-    store.commit_flushed(write, store.core().facts()).unwrap();
+    let mut facts = store.core().facts();
+    facts.drained_merkle = merkle(rows);
+    store.commit_flushed(write, facts).unwrap();
     crate::store::tests::overlay(store, merkle(rows));
     let mut published = store.core().facts();
     published.held = crate::state::held::tests::over(number);
@@ -1182,7 +1171,6 @@ fn reopen_refuses_drained_above_the_finalized_head() {
             rows!(BLOCKS),
             rows!(crate::block::BODIES),
             rows!(crate::changes::CHANGES),
-            rows!(crate::store::MERKLE),
             rows!(FILES),
             rows!(crate::finality::AUTHORITY_SET),
         ]
@@ -1499,16 +1487,9 @@ fn closing_keeps_head_readers() {
     let current = store.core().db.begin_read().unwrap();
     assert_eq!(current.open_table(BLOCKS).unwrap().len().unwrap(), 1);
     assert_eq!(store.state().unwrap().storage(b"a").unwrap(), Some(b"later".to_vec()));
-    assert_eq!(
-        current
-            .open_table(crate::store::MERKLE)
-            .unwrap()
-            .get(b"a".as_slice())
-            .unwrap()
-            .unwrap()
-            .value(),
-        StorageBytes::inline(b"later".as_slice())
-    );
+    let drained = &store.core().published.load().published.drained_merkle;
+    let at = drained.position(b"a").unwrap();
+    assert_eq!(drained.elements()[at].value(), StorageBytes::inline(b"later".as_slice()));
     assert_eq!(
         current.open_table(RESUME).unwrap().get(0).unwrap().unwrap().value(),
         (

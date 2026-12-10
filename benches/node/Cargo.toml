@@ -30,7 +30,6 @@ prost.workspace = true
 prost-sdk.workspace = true
 rayon.workspace = true
 sc-client-api.workspace = true
-sc-consensus.workspace = true
 sc-executor.workspace = true
 sc-network.workspace = true
 sc-network-common.workspace = true
@@ -38,7 +37,6 @@ sc-network-sync.workspace = true
 sc-rpc.workspace = true
 sc-rpc-api.workspace = true
 sc-service.workspace = true
-sc-transaction-pool-api.workspace = true
 scale-info = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["preserve_order", "raw_value", "std"] }

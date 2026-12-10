@@ -392,6 +392,7 @@ mod tests {
 
     use crate::file::{Kind, Storage};
     use crate::import::index::closing::{Points, Preparation};
+    use crate::import::index::identity::Occurrence;
 
     #[test]
     fn membership_projection_matches_parent_lookups_and_code_runs() {
@@ -432,8 +433,12 @@ mod tests {
             } else {
                 vec![(4092..=4095, Some(sources.clone()))]
             };
-            let wanted =
-                [crate::import::index::Wanted::new(&index, declarations.as_slice(), 4093..=4095)];
+            let wanted = [crate::import::index::Wanted::new(
+                &index,
+                declarations.as_slice(),
+                4093..=4095,
+                Occurrence::Keys,
+            )];
             let builders = crate::import::index::tests::builders(&store, &wanted);
             let mut capture = Preparation::new(
                 &store,
@@ -506,8 +511,6 @@ mod tests {
                 let _ = keys.insert(entry.clone(), initial);
                 let _ = writes.insert(entry.clone(), changed);
             }
-            let bodies = capture.partition(&Entry::Extrinsics).unwrap().unwrap().bind(&builders);
-            bodies.finish().unwrap();
             capture.prepared().bind(&builders).finish().unwrap();
             let actual = crate::import::index::tests::emitted(builders).remove(0);
             let expected = storage(

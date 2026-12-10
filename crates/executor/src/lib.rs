@@ -24,6 +24,7 @@ use sc_executor_common::runtime_blob::RuntimeBlob;
 use sc_executor_common::util::checked_range;
 use sc_executor_common::wasm_runtime::HeapAllocStrategy;
 use schnellru::{ByLength, LruMap};
+use shukuzo_wasm_memory::{Bound, FixedStore, InstantiateError, memory_and_data_mut};
 use sp_core::traits::{
     CallContext, CodeExecutor, Externalities, ExternalitiesExt as _, FetchRuntimeCode as _,
     ReadRuntimeVersion, RuntimeCode,
@@ -311,7 +312,7 @@ struct Prepared {
 }
 
 struct Runtime {
-    instance_pre: InstancePre<Guest>,
+    instance_pre: InstancePre<Bound<Guest>>,
     version: Option<RuntimeVersion>,
 }
 
@@ -450,7 +451,6 @@ struct Guest {
 }
 
 struct Heap {
-    memory: wasmtime::Memory,
     allocator: HeapAllocator,
     /// Set while the allocator runs, so an allocation that unwinds leaves it set.
     allocating: bool,
@@ -669,7 +669,7 @@ impl<H: HostFunctions> Executor<H> {
                 .map_err(|refused| CallError::CreateModule(refused.wasm()))?;
         match sc_executor::with_externalities_safe(
             ext,
-            AssertUnwindSafe(|| invoke(&engine, &instance_pre, export_name, call_data, None)),
+            AssertUnwindSafe(|| invoke(&instance_pre, export_name, call_data, None)),
         ) {
             Ok(result) => result,
             Err(unwound) => Err(CallError::Unwind(Box::new(unwound))),
@@ -858,7 +858,7 @@ impl Runtime {
         admission: Option<AdmitOutput>,
     ) -> Result<Vec<u8>, CallError> {
         let _slot_guard = shared.instances.take();
-        invoke(&shared.engine, &self.instance_pre, method, data, admission)
+        invoke(&self.instance_pre, method, data, admission)
     }
 }
 
@@ -882,45 +882,37 @@ impl Drop for Slot<'_> {
 
 /// One call of `method` with `data` in a new instance (`runtime.rs:163-176,679-742`).
 fn invoke(
-    engine: &Engine,
-    instance_pre: &InstancePre<Guest>,
+    instance_pre: &InstancePre<Bound<Guest>>,
     method: &str,
     data: &[u8],
     admission: Option<AdmitOutput>,
 ) -> Result<Vec<u8>, CallError> {
-    let mut store = Store::new(engine, Guest::default());
-    let instance = instance_pre.instantiate(&mut store).map_err(CallError::Instantiate)?;
-    let Some(memory) = instance.get_export(&mut store, "memory") else {
-        return Err(CallError::MissingMemory);
+    let mut store = match FixedStore::instantiate(instance_pre, "memory", Guest::default()) {
+        Ok(store) => store,
+        Err(InstantiateError::Instantiate(error)) => return Err(CallError::Instantiate(error)),
+        Err(InstantiateError::MissingMemory) => return Err(CallError::MissingMemory),
+        Err(InstantiateError::InvalidMemory) => return Err(CallError::InvalidMemory),
+        Err(InstantiateError::MemoryNotFixed) => {
+            unreachable!("static heap memory must keep its initial page count")
+        }
     };
-    let Some(memory) = memory.into_memory() else { return Err(CallError::InvalidMemory) };
-    let Some(heap_base) = instance.get_export(&mut store, "__heap_base") else {
+    let Some(heap_base) = store.export("__heap_base") else {
         return Err(CallError::MissingHeapBase);
     };
     let Some(heap_base) = heap_base.into_global() else {
         return Err(CallError::InvalidHeapBaseKind);
     };
-    let Some(heap_base) = heap_base.get(&mut store).i32() else {
+    let Some(heap_base) = store.global_get(&heap_base).i32() else {
         return Err(CallError::InvalidHeapBaseType);
     };
-    let Some(entry) = instance.get_export(&mut store, method) else {
-        return Err(CallError::MissingExport);
-    };
+    let Some(entry) = store.export(method) else { return Err(CallError::MissingExport) };
     let Some(entry) = entry.into_func() else { return Err(CallError::InvalidExport) };
-    let Ok(entry) = entry.typed::<(u32, u32), u64>(&store) else {
+    let Ok(entry) = store.func_typed::<(u32, u32), u64>(entry) else {
         return Err(CallError::InvalidExportSignature);
     };
     // reason: the SDK reads `__heap_base` as `heap_base as u32` (`instance_wrapper.rs:182`).
     let mut allocator = HeapAllocator::new(heap_base.cast_unsigned());
-    let memory_type = memory.ty(&store);
-    let bytes = memory.data_mut(&mut store);
-    let pages =
-        u32::try_from(bytes.len() / PAGE_SIZE).expect("a wasm32 memory holds at most 65536 pages");
-    assert_eq!(
-        memory_type.maximum(),
-        Some(u64::from(pages)),
-        "static heap memory must keep its initial page count"
-    );
+    let bytes = store.memory_mut();
     let Ok(length) = WordSize::try_from(data.len()) else {
         return Err(CallError::InputTooLarge);
     };
@@ -935,10 +927,10 @@ fn invoke(
         reason = "slot has data.len() bytes: checked_range cut it to that length"
     )]
     slot.copy_from_slice(data);
-    store.data_mut().heap = Some(Heap { memory, allocator, allocating: false });
+    store.data_mut().heap = Some(Heap { allocator, allocating: false });
     let result = call_entry(&mut store, &entry, (u32::from(pointer), length))?;
     let (output, output_length) = sp_runtime_interface::unpack_ptr_and_len(result);
-    let output_bytes = memory.data(&store);
+    let output_bytes = store.memory();
     let output = usize::try_from(output).expect("a usize holds every u32 pointer");
     let output_length = usize::try_from(output_length).expect("a usize holds every u32 length");
     let Some(slice) = checked_range(output, output_length, output_bytes.len())
@@ -954,7 +946,7 @@ fn invoke(
 
 /// Calls `entry` once and asserts the allocator did not unwind out of an active operation.
 fn call_entry(
-    store: &mut Store<Guest>,
+    store: &mut FixedStore<Guest>,
     entry: &wasmtime::TypedFunc<(u32, u32), u64>,
     input: (u32, u32),
 ) -> Result<u64, CallError> {
@@ -962,7 +954,7 @@ fn call_entry(
         clippy::disallowed_methods,
         reason = "an unwinding allocator panics out of the host call and must still trigger the SDK's post-call allocator assertion"
     )]
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| entry.call(&mut *store, input)));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| store.call(entry, input)));
     // reason: the SDK moves its allocator out of the host state for each host allocation, so one
     // that unwinds leaves none, and reading its statistics after the call panics with this message
     // (`host.rs:89-122`, `runtime.rs:697-701`); the version paths map that panic, not an error.
@@ -982,7 +974,7 @@ fn call_entry(
 }
 
 /// The error a trapped call answers with: the runtime's panic message when it registered one.
-fn trapped(store: &mut Store<Guest>, trap: &wasmtime::Error) -> CallError {
+fn trapped(store: &mut FixedStore<Guest>, trap: &wasmtime::Error) -> CallError {
     let backtrace = trap
         .downcast_ref::<wasmtime::WasmBacktrace>()
         .map(|backtrace| Backtrace { backtrace_string: format_backtrace(backtrace) });
@@ -1106,7 +1098,7 @@ fn instance_pre<H: HostFunctions>(
     blob: RuntimeBlob,
     heap_pages: u32,
     missing_imports: MissingImports,
-) -> Result<InstancePre<Guest>, Refused> {
+) -> Result<InstancePre<Bound<Guest>>, Refused> {
     let mut binary = sized(blob, heap_pages)?;
     count(&Site::Created(&binary), 1);
     wide_multiply::lower(&mut binary);
@@ -1181,7 +1173,7 @@ fn format_module_error(error: &wasmtime::Error) -> WasmError {
 
 /// The SDK host functions this executor specializes, each with the registration of its own
 /// implementation, which replaces the SDK's where the SDK's is the one registered.
-type Register = fn(&mut Linker<Guest>, &str) -> wasmtime::Result<()>;
+type Register = fn(&mut Linker<Bound<Guest>>, &str) -> wasmtime::Result<()>;
 
 const SPECIALIZED: [(&str, Register); 19] = [
     ("ext_allocator_malloc_version_1", |linker, name| {
@@ -1308,7 +1300,7 @@ fn from_interface_value(value: Value) -> Val {
 
 fn register_dynamic(
     engine: &Engine,
-    linker: &mut Linker<Guest>,
+    linker: &mut Linker<Bound<Guest>>,
     function: &'static dyn Function,
 ) -> wasmtime::Result<()> {
     let signature = function.signature();
@@ -1333,7 +1325,7 @@ const HOST_ARGUMENTS: usize = 16;
 
 fn dynamic_host_call(
     function: &'static dyn Function,
-    caller: &mut Caller<'_, Guest>,
+    caller: &mut Caller<'_, Bound<Guest>>,
     params: &[Val],
     results: &mut [Val],
 ) -> wasmtime::Result<()> {
@@ -1365,12 +1357,10 @@ fn dynamic_host_call(
 
 /// Borrows linear memory and the heap directly from `caller` without touching `panic_message`.
 fn borrow_heap<'caller>(
-    caller: &'caller mut Caller<'_, Guest>,
+    caller: &'caller mut Caller<'_, Bound<Guest>>,
 ) -> Option<(&'caller mut [u8], &'caller mut Heap)> {
-    let memory = caller.data().heap.as_ref()?.memory;
-    let (bytes, state) = memory.data_and_store_mut(caller);
-    let heap = state.heap.as_mut()?;
-    Some((bytes, heap))
+    let (bytes, state) = memory_and_data_mut(caller);
+    Some((bytes?, state.heap.as_mut()?))
 }
 
 /// Out-of-line refusal path for [`malloc`], preserving sp-io's panic hook and trap text.
@@ -1403,7 +1393,7 @@ fn refused_free(result: Result<(), HostError>) -> wasmtime::Result<()> {
 /// sp-io's `Allocator::malloc` as its generated host function runs it, within the same span: a
 /// refused allocation panics with sp-io's message, which the panic hook reports, and the panic's
 /// message is the trap's.
-fn malloc(mut caller: Caller<'_, Guest>, size: u32) -> wasmtime::Result<u32> {
+fn malloc(mut caller: Caller<'_, Bound<Guest>>, size: u32) -> wasmtime::Result<u32> {
     count(&Site::HostCall, 1);
     within_host_call(
         || tracing::trace_span!(target: "sp_io::allocator", "malloc_version_1"),
@@ -1423,7 +1413,7 @@ fn malloc(mut caller: Caller<'_, Guest>, size: u32) -> wasmtime::Result<u32> {
 }
 
 /// sp-io's `Allocator::free`, as [`malloc`] is its `malloc`.
-fn free(mut caller: Caller<'_, Guest>, pointer: u32) -> wasmtime::Result<()> {
+fn free(mut caller: Caller<'_, Bound<Guest>>, pointer: u32) -> wasmtime::Result<()> {
     count(&Site::HostCall, 1);
     within_host_call(
         || tracing::trace_span!(target: "sp_io::allocator", "free_version_1"),
@@ -1444,7 +1434,7 @@ fn free(mut caller: Caller<'_, Guest>, pointer: u32) -> wasmtime::Result<()> {
 
 macro_rules! hashing {
     ($($hash:ident),+ $(,)?) => {$(
-        fn $hash(mut caller: Caller<'_, Guest>, data: u64) -> wasmtime::Result<u32> {
+        fn $hash(mut caller: Caller<'_, Bound<Guest>>, data: u64) -> wasmtime::Result<u32> {
             let mut context = HostCall::of(&mut caller);
             host_call(|| {
                 let (pointer, length) = sp_runtime_interface::unpack_ptr_and_len(data);
@@ -1472,7 +1462,7 @@ hashing!(keccak_256, keccak_512, sha2_256, blake2_128, blake2_256, twox_64, twox
 macro_rules! verification {
     ($function:ident, $method:literal, $public_arg:literal, $scheme:ident, $signature_len:literal, $public_len:literal, $verify:path) => {
         fn $function(
-            mut caller: Caller<'_, Guest>,
+            mut caller: Caller<'_, Bound<Guest>>,
             signature: u32,
             message: u64,
             public: u32,
@@ -1571,7 +1561,7 @@ verification!(
 macro_rules! recovery {
     ($function:ident, $method:ident) => {
         fn $function(
-            mut caller: Caller<'_, Guest>,
+            mut caller: Caller<'_, Bound<Guest>>,
             signature: u32,
             message: u32,
         ) -> wasmtime::Result<u64> {
@@ -1598,7 +1588,7 @@ macro_rules! recovery {
 recovery!(secp256k1_ecdsa_recover_version_2, secp256k1_ecdsa_recover);
 recovery!(secp256k1_ecdsa_recover_compressed_version_2, secp256k1_ecdsa_recover_compressed);
 
-fn storage_get(mut caller: Caller<'_, Guest>, key: u64) -> wasmtime::Result<u64> {
+fn storage_get(mut caller: Caller<'_, Bound<Guest>>, key: u64) -> wasmtime::Result<u64> {
     let mut context = HostCall::of(&mut caller);
     host_call(|| {
         let (pointer, length) = sp_runtime_interface::unpack_ptr_and_len(key);
@@ -1623,7 +1613,7 @@ fn storage_get(mut caller: Caller<'_, Guest>, key: u64) -> wasmtime::Result<u64>
     })
 }
 
-fn storage_set(mut caller: Caller<'_, Guest>, key: u64, value: u64) -> wasmtime::Result<()> {
+fn storage_set(mut caller: Caller<'_, Bound<Guest>>, key: u64, value: u64) -> wasmtime::Result<()> {
     let context = HostCall::of(&mut caller);
     host_call(|| {
         let (key_pointer, key_length) = sp_runtime_interface::unpack_ptr_and_len(key);
@@ -1745,18 +1735,13 @@ fn host_panic(message: Option<&str>) -> wasmtime::Error {
 
 impl<'caller> HostCall<'caller> {
     #[inline]
-    fn of(caller: &'caller mut Caller<'_, Guest>) -> Self {
-        let memory = caller.data().heap.as_ref().map(|heap| heap.memory);
-        match memory {
-            Some(memory) => {
-                let (bytes, state) = memory.data_and_store_mut(caller);
-                HostCall {
-                    heap: state.heap.as_mut().map(|heap| (bytes, heap)),
-                    panic_message: &mut state.panic_message,
-                }
-            }
-            None => HostCall { heap: None, panic_message: &mut caller.data_mut().panic_message },
-        }
+    fn of(caller: &'caller mut Caller<'_, Bound<Guest>>) -> Self {
+        let (bytes, state) = memory_and_data_mut(caller);
+        let heap = match (bytes, state.heap.as_mut()) {
+            (Some(bytes), Some(heap)) => Some((bytes, heap)),
+            _ => None,
+        };
+        HostCall { heap, panic_message: &mut state.panic_message }
     }
 }
 

@@ -1,4 +1,4 @@
-use core::{future, iter, mem};
+use core::{error, future, iter, mem};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use sc_client_api::backend::Backend as _;
 use sc_client_api::{BlockBackend as _, HeaderBackend as _};
 use sc_service::Role;
-use sc_transaction_pool_api::{ChainEvent, TransactionStatus, error};
+use sc_transaction_pool_api::{ChainEvent, TransactionStatus};
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::{SeedableRandomState, Store};
@@ -164,9 +164,9 @@ struct RouteInputs {
 }
 
 impl RouteInputs {
-    fn reserve(&mut self, count: usize) -> Result<(), error::Error> {
+    fn reserve(&mut self, count: usize) -> Result<(), PoolError> {
         let bytes = count * (size_of::<PruningInput>() + size_of::<Arc<Valid>>());
-        let Ok(()) = self.charge.grow(bytes) else { return Err(error::Error::ImmediatelyDropped) };
+        self.charge.grow(bytes)?;
         self.transactions.reserve_exact(count);
         Ok(())
     }
@@ -233,34 +233,36 @@ impl Chain {
     }
 
     /// Gathers enacted extrinsics for their tags, retracted extrinsics to restore, and
-    /// canonical transactions the origin view lacks. The new view waits for these inputs.
+    /// canonical transactions the origin view lacks. The new view waits for these inputs;
+    /// `None` where the route leaves nothing to prune.
     fn pruning_inputs(
         &self,
         new_best: &H256,
         forks: &Forks,
         bytes: &Arc<Budget>,
         included: &[Included],
-    ) -> Option<RouteInputs> {
+    ) -> Result<Option<RouteInputs>, PoolError> {
         if forks.captured(new_best) {
-            return None;
+            return Ok(None);
         }
-        let route = sp_blockchain::tree_route(&*self.client, forks.best().hash, *new_best).ok()?;
+        let route = sp_blockchain::tree_route(&*self.client, forks.best().hash, *new_best)
+            .map_err(|source| PoolError::ReadTreeRoute(Box::new(source)))?;
         let origin = forks.parent(&route);
         let has_retractions = !route.retracted().is_empty();
         let has_transactions = forks.needs_pruning(&origin);
         if !has_retractions && !has_transactions && forks.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let mut charge = forks.budget().charge(0).ok()?;
+        let mut charge = forks.budget().charge(0)?;
         let mut inputs =
-            RouteInputs { transactions: Vec::new(), charge: forks.budget().charge(0).ok()? };
+            RouteInputs { transactions: Vec::new(), charge: forks.budget().charge(0)? };
         let mut enacted = Vec::new();
         let parents = iter::once(route.common_block()).chain(route.enacted());
         // reason: the extra parent is the new tip, which has no enacted child.
         for (parent, block) in parents.zip(route.enacted()) {
             let Ok(Some(mut body)) = self.client.block_body(block.hash) else { continue };
             if has_retractions || !forks.is_empty() {
-                charge.grow(body.len() * size_of::<H256>()).ok()?;
+                charge.grow(body.len() * size_of::<H256>())?;
                 enacted.reserve_exact(body.len());
                 enacted.extend(body.iter().map(BlakeTwo256::hash_of));
             }
@@ -271,9 +273,10 @@ impl Chain {
                 continue;
             }
             let Ok(at) = self.at(&parent.hash) else { continue };
-            inputs.reserve(body.len()).ok()?;
+            inputs.reserve(body.len())?;
             for extrinsic in body {
-                let transaction = Transaction::new(extrinsic, bytes, forks.budget()).ok()?;
+                let transaction = Transaction::new(extrinsic, bytes, forks.budget())
+                    .map_err(|source| PoolError::GatherRoute(Box::new(source)))?;
                 inputs.transactions.push(PruningInput {
                     at: Arc::clone(&at),
                     transaction,
@@ -288,13 +291,13 @@ impl Chain {
                 enacted.binary_search(hash).is_ok()
                     || included.iter().any(|record| record.transaction == *hash)
             })
-            .ok()?;
+            .map_err(|source| PoolError::GatherRoute(Box::new(source)))?;
         if !has_retractions && missing.transactions.is_empty() {
-            return if inputs.transactions.is_empty() { None } else { Some(inputs) };
+            return Ok(if inputs.transactions.is_empty() { None } else { Some(inputs) });
         }
-        let at = self.at(new_best).ok()?;
-        self.retraction_inputs(&route, &at, forks, bytes, &enacted, &mut inputs).ok()?;
-        inputs.reserve(missing.transactions.len()).ok()?;
+        let at = self.at(new_best)?;
+        self.retraction_inputs(&route, &at, forks, bytes, &enacted, &mut inputs)?;
+        inputs.reserve(missing.transactions.len())?;
         for StaleTransaction { transaction, source } in missing.transactions {
             inputs.transactions.push(PruningInput {
                 at: Arc::clone(&at),
@@ -303,7 +306,7 @@ impl Chain {
                 restore: true,
             });
         }
-        if inputs.transactions.is_empty() { None } else { Some(inputs) }
+        Ok(if inputs.transactions.is_empty() { None } else { Some(inputs) })
     }
 
     fn retraction_inputs(
@@ -314,7 +317,7 @@ impl Chain {
         bytes: &Arc<Budget>,
         enacted: &[H256],
         inputs: &mut RouteInputs,
-    ) -> Result<(), error::Error> {
+    ) -> Result<(), PoolError> {
         for block in route.retracted() {
             let Ok(Some(body)) = self.client.block_body(block.hash) else { continue };
             inputs.reserve(body.len())?;
@@ -326,7 +329,8 @@ impl Chain {
                 let (transaction, source) = match forks.transaction(&hash) {
                     Some(known) => known,
                     None => (
-                        Transaction::new(extrinsic, bytes, forks.budget())?,
+                        Transaction::new(extrinsic, bytes, forks.budget())
+                            .map_err(|source| PoolError::GatherRoute(Box::new(source)))?,
                         TransactionSource::External,
                     ),
                 };
@@ -893,8 +897,19 @@ impl Worker {
         }
         if let ChainEvent::NewBestBlock { hash, tree_route: _ } = &event.event
             && let Some(forks) = &self.forks
-            && let Some(inputs) =
-                self.chain.pruning_inputs(hash, forks, &self.bytes, &self.watchers.included)
+            && let Some(inputs) = match self.chain.pruning_inputs(
+                hash,
+                forks,
+                &self.bytes,
+                &self.watchers.included,
+            ) {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    let deferred: &dyn error::Error = &error;
+                    tracing::warn!(target: "txpool", ?hash, error = deferred, "Pruning deferred");
+                    None
+                }
+            }
         {
             let validation = validate_route(forks.validator(), inputs).boxed();
             self.pruning = Some(Pruning { event, validation, timer });

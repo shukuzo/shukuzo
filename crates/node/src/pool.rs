@@ -60,6 +60,8 @@ const TRANSACTION_BYTES: usize =
 /// Reasons the transaction pool fails on its own rather than refusing a transaction.
 #[derive(Debug)]
 pub(crate) enum PoolError {
+    /// The pool refused to hold the transactions of a new best block's route.
+    GatherRoute(Box<Error>),
     /// The runtime refused to initialize the block a transaction is validated in.
     InitializeBlock(Box<sp_api::ApiError>),
     /// A configured limit of the pool overflows the address space.
@@ -76,6 +78,8 @@ pub(crate) enum PoolError {
     PublishReady(Box<Error>),
     /// The client could not read the number of a validation's block.
     ReadBlockNumber(Box<sp_blockchain::Error>),
+    /// The client could not read the route to a new best block.
+    ReadTreeRoute(Box<sp_blockchain::Error>),
     /// The metrics registry refused the pool's metrics.
     RegisterMetrics(Box<PrometheusError>),
     /// The runtime's API version could not be read.
@@ -96,6 +100,7 @@ pub(crate) enum PoolError {
 impl fmt::Display for PoolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::GatherRoute(_) => f.write_str("gather route transactions"),
             Self::InitializeBlock(_) => f.write_str("initialize transaction validation"),
             Self::LimitOverflow => {
                 f.write_str("a transaction pool limit exceeds addressable memory")
@@ -106,6 +111,7 @@ impl fmt::Display for PoolError {
             Self::PinBlock(_) => f.write_str("pin validation block"),
             Self::PublishReady(_) => f.write_str("publish transaction pool"),
             Self::ReadBlockNumber(_) => f.write_str("read validation block number"),
+            Self::ReadTreeRoute(_) => f.write_str("read route to best block"),
             Self::RegisterMetrics(_) => f.write_str("register transaction pool metrics"),
             Self::ReadVersion(_) => f.write_str("read transaction API version"),
             Self::Store(_) => f.write_str("transaction pool failed in the store"),
@@ -123,8 +129,10 @@ impl error::Error for PoolError {
             | Self::ReadVersion(source)
             | Self::ValidateTransaction(source) => Some(source.as_ref()),
             Self::MalformedValidity(source) => Some(source),
-            Self::PublishReady(source) => Some(source.as_ref()),
-            Self::PinBlock(source) | Self::ReadBlockNumber(source) => Some(source.as_ref()),
+            Self::GatherRoute(source) | Self::PublishReady(source) => Some(source.as_ref()),
+            Self::PinBlock(source)
+            | Self::ReadBlockNumber(source)
+            | Self::ReadTreeRoute(source) => Some(source.as_ref()),
             Self::RegisterMetrics(source) => Some(source.as_ref()),
             Self::Store(source) => Some(source),
             Self::LimitOverflow

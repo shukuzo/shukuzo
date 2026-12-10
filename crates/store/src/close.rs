@@ -134,7 +134,7 @@ pub(crate) fn wanted_ranges<'index>(
             continue;
         }
         if occurrence != Occurrence::Keys {
-            wanted.push(index::Wanted::new(entry, sources, first..=last).kind(occurrence));
+            wanted.push(index::Wanted::new(entry, sources, first..=last, occurrence));
             continue;
         }
         let mut start = first;
@@ -149,16 +149,14 @@ pub(crate) fn wanted_ranges<'index>(
                 continue;
             }
             if boundary > start {
-                wanted.push(
-                    index::Wanted::new(entry, sources, start..=boundary - 1).kind(occurrence),
-                );
+                wanted.push(index::Wanted::new(entry, sources, start..=boundary - 1, occurrence));
             }
-            wanted.push(index::Wanted::new(entry, sources, boundary..=boundary).kind(occurrence));
+            wanted.push(index::Wanted::new(entry, sources, boundary..=boundary, occurrence));
             let Some(next) = boundary.checked_add(1) else { return Ok(()) };
             start = next;
         }
         if start <= last {
-            wanted.push(index::Wanted::new(entry, sources, start..=last).kind(occurrence));
+            wanted.push(index::Wanted::new(entry, sources, start..=last, occurrence));
         }
     }
     Ok(())
@@ -172,7 +170,7 @@ pub(crate) fn missing_indices<'index>(
 ) -> Result<Vec<index::Wanted<'index>>, StoreError> {
     let mut missing = Vec::new();
     for request in wanted {
-        let occurrence = request.occurrence().expect("a writer selects one occurrence kind");
+        let occurrence = request.occurrence();
         let entry = interpretation.entry(occurrence, request.index())?;
         let kind = Kind::Storage(file::Storage::Changes(entry));
         let range = request.blocks();
@@ -1355,9 +1353,9 @@ impl<
         } = self;
         let physical = writing.interpretation.entry(occurrence, entry)?;
         let mut current = BTreeMap::new();
-        while let Some((wanted_file, builder)) = built.next_if(|(wanted, _)| {
-            wanted.index() == entry && wanted.occurrence() == Some(occurrence)
-        }) {
+        while let Some((wanted_file, builder)) = built
+            .next_if(|(wanted, _)| wanted.index() == entry && wanted.occurrence() == occurrence)
+        {
             let range = wanted_file.blocks();
             let builder = builder.into_inner();
             if builder.refused() {

@@ -924,7 +924,7 @@ fn check_typed_lookup(
     let mut membership = Vec::new();
     history
         .stream_index(
-            history.wanted(index, blocks.clone()).unwrap().kind(Occurrence::Keys),
+            history.wanted(index, blocks.clone(), Occurrence::Keys).unwrap(),
             history.committed(),
             16,
             Some(budget),

@@ -1,0 +1,21 @@
+[package]
+name = "shukuzo-wasm-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+bench = false
+
+[dependencies]
+wasmtime = { workspace = true, features = ["runtime"] }
+
+[dev-dependencies]
+wasmtime = { workspace = true, features = ["cranelift", "runtime"] }
+wat.workspace = true
+
+[lints]
+workspace = true

@@ -1438,6 +1438,11 @@ fn flat_first_payload(version: StateVersion, fill: u8) -> (Option<(Vec<u8>, Payl
         store.bootstrap(rows!(crate, &sdk, &[], version).into_iter(), &finalized, None)
     }
     .unwrap();
+    // reason: the bootstrap read the head rows through its view to derive the drained Merkle
+    // values; a new view counts only this read's table opens.
+    let mut published = store.core().facts();
+    published.view = Arc::new(crate::store::view::View::new(&store.core().state).unwrap());
+    store.core().install(store.core().opened(published).unwrap());
     let state = store.state().unwrap();
     let tables = crate::probe::tests::Watch::new(|count: &mut u64, site, _| {
         if matches!(site, crate::probe::Site::TableOpened) {

@@ -12,7 +12,7 @@ use scale_info::TypeDefPrimitive;
 use serde_json::json;
 use shukuzo_core::block::Header;
 use shukuzo_core::memory::{Budget, Charge};
-use shukuzo_core::merkle::StorageBytes;
+use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::directory::{Scratch, scratch};
 use sp_storage::StateVersion;
@@ -258,15 +258,18 @@ fn captured_timestamps_keep_their_flat_merkle_rows() {
             .unwrap()
             .insert(0, (1, header.hash().to_fixed_bytes()))
             .unwrap();
-        {
-            let mut table = write.open_table(crate::store::MERKLE).unwrap();
-            table.retain(|_, _| false).unwrap();
-            if let Some(value) = value {
-                let _ = table.insert(key, value).unwrap();
-            }
-        }
         write.commit().unwrap();
         let mut published = store.core().facts();
+        published.drained_merkle = shukuzo_core::merkle::MerkleValues::new(
+            value
+                .into_iter()
+                .map(|value| shukuzo_core::merkle::Row {
+                    entry: Entry::of(key).into_owned(),
+                    value: value.into_owned(),
+                })
+                .collect(),
+        )
+        .unwrap();
         published.held = crate::state::held::tests::over(1);
         published.committed = Some(crate::store::CommittedHead::new(1, &header.hash()));
         store.core().install(store.core().opened(published).unwrap());

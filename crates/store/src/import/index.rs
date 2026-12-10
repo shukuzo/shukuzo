@@ -15,14 +15,12 @@ pub(crate) use crate::import::index::snapshot::{
     Cursor, IndexedRow, Input, Rows, RunBuilder, Runs, Scratch, Snapshot,
 };
 
-use core::ops::{ControlFlow, RangeInclusive};
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use frame_decode::storage::decode_storage_key_with_info;
-use parity_scale_codec::{Compact, Decode as _, Encode};
-use shukuzo_core::decode::program::Program;
-use shukuzo_core::extrinsic::table::Table;
+use parity_scale_codec::{Compact, Encode};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 
@@ -533,7 +531,7 @@ pub(crate) struct Wanted<'index> {
     /// The index the file belongs to.
     index: &'index Entry,
     /// The kind of occurrence this physical region certifies.
-    occurrence: Option<identity::Occurrence>,
+    occurrence: identity::Occurrence,
     /// The index's declarations over the closing's blocks.
     declarations: &'index [(RangeInclusive<u32>, Option<Sources>)],
     /// The blocks the file covers.
@@ -547,16 +545,12 @@ impl<'index> Wanted<'index> {
         index: &'index Entry,
         declarations: &'index [(RangeInclusive<u32>, Option<Sources>)],
         blocks: RangeInclusive<u32>,
+        occurrence: identity::Occurrence,
     ) -> Self {
-        Self { index, occurrence: None, declarations, blocks, prefixes: None }
+        Self { index, occurrence, declarations, blocks, prefixes: None }
     }
 
-    pub(crate) const fn kind(mut self, occurrence: identity::Occurrence) -> Self {
-        self.occurrence = Some(occurrence);
-        self
-    }
-
-    pub(crate) const fn occurrence(&self) -> Option<identity::Occurrence> {
+    pub(crate) const fn occurrence(&self) -> identity::Occurrence {
         self.occurrence
     }
 
@@ -568,10 +562,6 @@ impl<'index> Wanted<'index> {
 
     pub(crate) const fn prefixes(&self) -> Option<&'index [&'index [u8]]> {
         self.prefixes
-    }
-
-    fn derives(&self, requested: identity::Occurrence) -> bool {
-        self.occurrence.is_none_or(|occurrence| occurrence == requested)
     }
 
     pub(crate) fn within(&self, blocks: RangeInclusive<u32>) -> Self {
@@ -955,71 +945,22 @@ pub(crate) struct Body<'body> {
     pub position: u32,
 }
 
-/// Emits one stored body's index row for each matching index, reading its signed account once; a
-/// body without one has none. Stops when the receiver returns false.
-pub(crate) fn bodies_of(
-    users: &[usize],
-    indexes: &[&Entry],
-    extension: &Extension,
-    table: Option<&Table>,
-    body: &Body<'_>,
-    admit: &mut Charge,
-    emit: &mut dyn FnMut(usize, file::Row) -> Result<bool, StoreError>,
-) -> Result<bool, StoreError> {
-    let Body { encoded, block, position } = *body;
-    let Some(table) = table else { return Ok(true) };
-    // reason: a finalized block's body is valid, so a preamble or address the metadata's
-    // declaration does not decode, such as a newer extrinsic version, names no account rather
-    // than refusing the block.
-    let account = match table.signed_account(encoded, admit) {
-        Ok(Some(account)) => account,
-        Ok(None) => return Ok(true),
-        Err(error) if error.kind() == shukuzo_core::error::ErrorKind::Source => return Ok(true),
-        Err(error) => return Err(StoreError::from(error).reservation()),
-    };
-    // reason: Table::signed_account returns an account only under an accepted declaration.
-    let (_, path) = table.account().expect("an accepted declaration names its account");
-    let mut position_buffer = [0_u8; COMPACT_LEN];
-    let mut cursor = position_buffer.as_mut_slice();
-    Compact(position).encode_to(&mut cursor);
-    let used = COMPACT_LEN - cursor.len();
-    let encoded_position =
-        position_buffer.get(..used).expect("a compact position fits its five bytes");
-    let term = (account, Entry::Extrinsics, encoded_position);
-    let bytes = term.encoded_size();
-    for &user in users {
-        let index = indexes.get(user).expect("a user position names a declared index");
-        let Entry::Index(index_path) = index else { return Err(StoreError::UnsupportedEntry) };
-        if extension.index_path(path) == extension.index_path(index_path) {
-            admit.grow(bytes + file::raw::PRESENCE_BYTES + 3 * size_of::<file::Row>())?;
-            if !emit(user, indexed(&term, block, Presence::Present))? {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
-
-/// The event entry of each declaration over `blocks` that can hold an occurrence under `index`:
-/// a source declared without key positions, its storage, and the type ids of the index's type.
+/// The event entry of each declaration over `blocks`: a source declared without key positions,
+/// with its storage.
 type Events<'declarations> = Vec<Event<'declarations>>;
 
-/// One declaration's event entry and the type ids of an index's type in its storage.
+/// One declaration's event entry and its storage over its blocks.
 struct Event<'declarations> {
     blocks: RangeInclusive<u32>,
     entry: &'declarations Entry,
     storage: &'declarations Storage,
-    types: BTreeSet<u32>,
 }
 
 fn events<'declarations>(
-    index: &Entry,
-    extension: &Extension,
     declarations: &'declarations [(RangeInclusive<u32>, Option<Sources>)],
     blocks: &RangeInclusive<u32>,
     admit: &mut Charge,
 ) -> Result<Events<'declarations>, StoreError> {
-    let Entry::Index(path) = index else { return Err(StoreError::UnsupportedEntry) };
     let mut events = Vec::new();
     let from = declarations.partition_point(|(range, _)| range.end() < blocks.start());
     let to = declarations.partition_point(|(range, _)| range.start() <= blocks.end());
@@ -1032,126 +973,10 @@ fn events<'declarations>(
         else {
             continue;
         };
-        let mut types = BTreeSet::new();
-        for ty in &storage.types().registry().types {
-            if extension.index_path(&ty.ty.path) == path {
-                admit.grow(availability::tree_bytes::<u32>(2)?)?;
-                let _ = types.insert(ty.id);
-            }
-        }
         admit.grow(3 * size_of::<Event<'_>>())?;
-        events.push(Event { blocks: range, entry, storage: storage.as_ref(), types });
+        events.push(Event { blocks: range, entry, storage: storage.as_ref() });
     }
     Ok(events)
-}
-
-struct Occurrences<'declarations> {
-    events: Arc<[Events<'declarations>]>,
-    /// Each metadata's scan of its event records, reporting the types of every index its event
-    /// entry is declared for, and which pallet indices wrap keyed events.
-    scanners: BTreeMap<[u8; METADATA_HASH_LEN], (Program, [bool; PALLET_COUNT])>,
-    compilation: Charge,
-}
-
-impl<'declarations> Occurrences<'declarations> {
-    /// The scan of one metadata's event records, compiled on first use.
-    fn scanner(
-        &mut self,
-        storage: &Storage,
-    ) -> Result<&mut (Program, [bool; PALLET_COUNT]), StoreError> {
-        // reason: each metadata's selected event storage has the same EventRecord root.
-        match self.scanners.entry(storage.metadata()) {
-            std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let mut compilation = self.compilation.split(0);
-                let keyed = crate::schema::events::keyed(
-                    storage.types().registry(),
-                    storage.info().value_id,
-                )?;
-                // Every index declared over this metadata's events: an index reads only the
-                // values of its own types, so one scan serves each set of them.
-                let mut reported = BTreeSet::new();
-                for event in self.events.iter().flatten() {
-                    if event.storage.metadata() == storage.metadata() {
-                        compilation
-                            .grow(availability::tree_bytes::<u32>(2 * event.types.len())?)?;
-                        reported.extend(event.types.iter().copied());
-                    }
-                }
-                // reason: reported types can expand packed bytes and compact newtypes into walks
-                // absent from the whole-root program.
-                let program =
-                    Program::scanner_item(storage.types(), 0, &reported, &mut compilation)?;
-                let node = availability::tree_bytes::<(
-                    [u8; METADATA_HASH_LEN],
-                    (Program, [bool; PALLET_COUNT]),
-                )>(2)?;
-                compilation.grow(node)?;
-                let retained = program.size().checked_add(node).ok_or(StoreError::SizeOverflow)?;
-                self.compilation.absorb(compilation.split(retained));
-                Ok(entry.insert((program, keyed)))
-            }
-        }
-    }
-
-    fn values(
-        &mut self,
-        eligible: &[usize],
-        entry: &Entry,
-        block: u32,
-        value: &[u8],
-        admit: &mut Charge,
-        emit: &mut dyn FnMut(usize, file::Row) -> Result<bool, StoreError>,
-    ) -> Result<bool, StoreError> {
-        admit.grow(eligible.len() * 3 * size_of::<(usize, &Storage, &BTreeSet<u32>)>())?;
-        let events = Arc::clone(&self.events);
-        let mut wanted: Vec<(usize, &'declarations Storage, &BTreeSet<u32>)> = Vec::new();
-        for &at in eligible {
-            let declared = events.get(at).expect("an eligible position names a declared index");
-            if let Some(event) =
-                declared.iter().find(|event| event.blocks.contains(&block) && event.entry == entry)
-            {
-                wanted.push((at, event.storage, &event.types));
-            }
-        }
-        while let Some((_, storage, _)) = wanted.first().copied() {
-            // reason: indices declared by one metadata share its storage; each metadata decodes once.
-            admit.grow(wanted.len() * 6 * size_of::<(usize, &Storage, &BTreeSet<u32>)>())?;
-            let (decoding, rest): (Vec<_>, Vec<_>) = wanted
-                .into_iter()
-                .partition(|(_, other, _)| other.metadata() == storage.metadata());
-            wanted = rest;
-            let mut input = value;
-            let count = Compact::<u32>::decode(&mut input)?.0;
-            let (scanner, keyed) = self.scanner(storage)?;
-            let mut walk = admit.split(0);
-            // plainstyle-allow(closure-block): `Program::scan` takes a callback run per event record, not an iterator adapter
-            let decoded = scanner.scan(&mut input, count, &mut walk, |position, record, found| {
-                let Some((buffer, used)) = event_suffix(record, keyed, position) else {
-                    // plainstyle-allow(closure-control-flow): the callback returns for a record no index keys
-                    return ControlFlow::Continue(());
-                };
-                let suffix = buffer.get(..used).expect("a compact position fits its suffix");
-                let event = EventRecord { entry, block, record, found, suffix };
-                match emit_decoded(&decoding, &event, admit, emit) {
-                    Ok(true) => ControlFlow::Continue(()),
-                    Ok(false) => ControlFlow::Break(Ok(())),
-                    Err(error) => ControlFlow::Break(Err(error)),
-                }
-            });
-            if let Ok(ControlFlow::Break(stop)) = decoded {
-                return stop.map(|()| false);
-            }
-            // An event its metadata does not decode ends the value's occurrences: the chain wrote
-            // the value, so the events before it keep their rows and the rest have none.
-            if let Err(error) = decoded
-                && error.kind() != shukuzo_core::error::ErrorKind::Source
-            {
-                return Err(StoreError::from(error).reservation());
-            }
-        }
-        Ok(true)
-    }
 }
 
 /// The key suffix of a keyed event, its pallet index, variant index and extrinsic position, with
@@ -1176,57 +1001,6 @@ fn event_suffix(
     (pallet, variant, Compact(position)).encode_to(&mut cursor);
     let used = EVENT_SUFFIX_LEN - cursor.len();
     Some((suffix, used))
-}
-
-/// One event record of a stored events value, as the index rows of its members need it.
-#[derive(Clone, Copy)]
-struct EventRecord<'record> {
-    /// The entry of the events value.
-    entry: &'record Entry,
-    /// The block whose events hold the record.
-    block: u32,
-    /// The encoded record.
-    record: &'record [u8],
-    /// The type ids the record's values decode as, with their byte ranges in `record`.
-    found: &'record [(u32, core::ops::Range<usize>)],
-    /// The key suffix the record's position gives its rows.
-    suffix: &'record [u8],
-}
-
-/// Sends every row of one event record to `emit`, for each decoding index, its members the
-/// values of the index's types, none nested in another. False when `emit` stopped.
-fn emit_decoded(
-    decoding: &[(usize, &Storage, &BTreeSet<u32>)],
-    event: &EventRecord<'_>,
-    admit: &mut Charge,
-    emit: &mut dyn FnMut(usize, file::Row) -> Result<bool, StoreError>,
-) -> Result<bool, StoreError> {
-    let EventRecord { entry, block, record, found, suffix } = *event;
-    for (at, _, types) in decoding {
-        // A value of the index's type is not searched further for that index.
-        let mut members = BTreeSet::new();
-        let mut end = None;
-        for (id, range) in found {
-            if !types.contains(id) || end.is_some_and(|end| range.start < end) {
-                continue;
-            }
-            end = Some(range.end);
-            let member =
-                record.get(range.clone()).expect("a reported range lies inside its record");
-            admit.grow(availability::tree_bytes::<&[u8]>(1)?)?;
-            let _ = members.insert(member);
-        }
-        for member in members {
-            let term = (member, entry, suffix);
-            let bytes =
-                term.encoded_size() + file::raw::PRESENCE_BYTES + 3 * size_of::<file::Row>();
-            admit.grow(bytes)?;
-            if !emit(*at, indexed(&term, block, Presence::Present))? {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
 }
 
 /// Whether two declarations derive one membership from the same keys. The event entry, declared

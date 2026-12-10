@@ -1,6 +1,6 @@
 use crate::close::{Flush, Removed, Written};
 use crate::store::blockchain::HASH_LEN;
-use crate::store::{DRAINED, LiveGeneration, MERKLE};
+use crate::store::{DRAINED, LiveGeneration};
 use crate::{Store, StoreError};
 use parking_lot::MutexGuard;
 use std::sync::Arc;
@@ -30,17 +30,21 @@ impl Store {
         let first = *blocks.start();
         crate::probe::count(crate::probe::Site::DrainSelected, 1);
         let published = self.core.published.load_full();
-        let base = published.read.open_table(MERKLE)?;
         // reason: only the closing owner clears a frozen generation, after recording it.
         let payloads =
             generation.payloads().expect("a frozen generation keeps its payloads until its drain");
+        let base = &published.published.drained_merkle;
         let written = crate::close::segment::write(
             self,
             &self.core.directory,
             Flush::Synced,
             &payloads,
-            || crate::close::segment::merkle::parent(&base),
+            base,
         )?;
+        let mut drained = base.clone();
+        for changes in &payloads {
+            drained = crate::state::successor(&drained, changes.merkle_delta())?;
+        }
         self.sync_prepared(payloads.len(), written.len());
         let removed = self.removals(&written)?;
         // reason: minting the segments' identities needs the files lock; readers hold their
@@ -68,11 +72,7 @@ impl Store {
                         .cloned()
                         .collect(),
                 );
-                crate::close::segment::merkle::apply(
-                    &base,
-                    &payloads,
-                    &mut write.open_table(MERKLE)?,
-                )?;
+                next.drained_merkle = drained.clone();
                 record_drained(write, ordinal, *blocks.end())?;
                 Ok(Vec::new())
             },

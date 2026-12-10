@@ -202,8 +202,11 @@ impl Reader {
             .transpose()
             .map_err(at_block(block))?
             .flatten();
-        let mut input =
-            stored.map(|value| value.bytes).or_else(|| run.storage.default_value()).unwrap_or(&[0]);
+        let mut input = stored
+            .map(|value| value.bytes)
+            .or_else(|| run.storage.default_value())
+            .ok_or(StoreError::UnsupportedMetadata)
+            .map_err(at_block(block))?;
         let count = Compact::<u32>::decode(&mut input)
             .map_err(StoreError::from)
             .map_err(at_block(block))?

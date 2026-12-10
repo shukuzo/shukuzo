@@ -46,7 +46,7 @@ pub struct History {
     inventory: availability::selection::Files,
     indices: close::changes::Indices,
     declarations: close::changes::Schemas,
-    lookup_raw: Option<Arc<crate::store::Committed>>,
+    below_window: Option<Arc<crate::store::Committed>>,
     _charge: shukuzo_core::memory::Charge,
 }
 
@@ -454,7 +454,7 @@ fn finish(
     }
     let first_point = crate::store::metadata_row(metadata, crate::store::FIRST)?;
     // The physical catalogue can still answer the execution state below the public window.
-    let lookup_raw = if published.published.first_kept != 0 && !indices.is_empty() {
+    let below_window = if published.published.first_kept != 0 && !indices.is_empty() {
         Some(Arc::new(published.lookup_history(*blocks.end(), budget)?))
     } else {
         None
@@ -480,7 +480,7 @@ fn finish(
         inventory,
         indices,
         declarations,
-        lookup_raw,
+        below_window,
         _charge: charge,
     })
 }
@@ -634,6 +634,8 @@ impl History {
         Ok(self.empty_anchor(&ranges, entry, block))
     }
 
+    /// The start of the latest empty range in the component serving this block, else the kept
+    /// baseline.
     fn empty_anchor(
         &self,
         ranges: &[RangeInclusive<u32>],
@@ -650,7 +652,8 @@ impl History {
             .or_else(|| crate::state::kept::baseline(&self.sources.published, block, entry))
     }
 
-    /// The latest captured empty point in the component serving this block.
+    /// The latest captured empty point in the component serving this block, else the kept
+    /// baseline.
     fn empty_before(&self, rows: &Rows, entry: &Entry, block: u32) -> Option<u32> {
         let component = self.states.iter().find(|range| range.contains(&block))?;
         let through = rows.as_slice().partition_point(|row| row.at <= block);
@@ -837,6 +840,7 @@ impl History {
     pub fn index_rows(
         &self,
         entry: &Entry,
+        occurrence: Occurrence,
         blocks: RangeInclusive<u32>,
         batch_rows: usize,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
@@ -847,7 +851,7 @@ impl History {
     ) -> Result<(), StoreError> {
         let Some(blocks) = self.open(entry, blocks)? else { return Ok(()) };
         let Entry::Index(_) = entry else { return Err(StoreError::InvalidSource) };
-        let wanted = self.wanted(entry, blocks)?;
+        let wanted = self.wanted(entry, blocks, occurrence)?;
         self.stream_index(
             wanted,
             self.committed(),
@@ -858,16 +862,18 @@ impl History {
         )
     }
 
-    /// The region of `entry`'s index over `blocks`, declared by this history's sources.
+    /// The `occurrence` region of `entry`'s index over `blocks`, declared by this history's
+    /// sources.
     pub(crate) fn wanted(
         &self,
         entry: &Entry,
         blocks: RangeInclusive<u32>,
+        occurrence: Occurrence,
     ) -> Result<index::Wanted<'_>, StoreError> {
         let Some((index, sources)) = self.indices.get_key_value(entry) else {
             return Err(StoreError::InvalidSource);
         };
-        Ok(index::Wanted::new(index, sources, blocks))
+        Ok(index::Wanted::new(index, sources, blocks, occurrence))
     }
 
     pub(crate) fn stream_index(
@@ -974,7 +980,7 @@ impl History {
 
     /// Uses the private replay predecessor only when deriving an on-window lookup.
     pub(crate) fn lookup_publication(&self, start: u32) -> &Arc<crate::store::Committed> {
-        self.lookup_raw
+        self.below_window
             .as_ref()
             .filter(|raw| start == raw.published.first_kept)
             .unwrap_or(&self.sources)
@@ -993,7 +999,7 @@ impl History {
         if blocks.end().saturating_sub(1) > *self.blocks.end() {
             return Err(StoreError::MissingHistory { block: self.blocks.end().saturating_add(1) });
         }
-        let published = self.lookup_raw.as_ref().unwrap_or(&self.sources);
+        let published = self.below_window.as_ref().unwrap_or(&self.sources);
         let (runs, _temporary) =
             crate::code::history::typed_in(store, published, blocks, None, self.budget.as_ref())?;
         let mut charge = crate::import::charge(self.budget.as_ref(), 0)?;
@@ -1253,8 +1259,9 @@ impl History {
         // A later snapshot collapses writes inside the requested interval. Prefer a
         // predecessor, excluding the untyped bootstrap once the typed history begins.
         let lower = self.first.filter(|first| *first <= *blocks.start()).unwrap_or(0);
-        // reason: the state before the first block is a predecessor only within the first
-        // block's interval; at the base of an interval its snapshot is the first state.
+        // reason: two cases: within the first block's interval the snapshot of the state before
+        // it is the predecessor; at the base of an interval the snapshot taken exactly at the
+        // block is the first state.
         let base = crate::state::kept::base(facts, *blocks.start());
         let selected = blocks
             .start()
@@ -1783,7 +1790,7 @@ impl History {
     }
 }
 
-/// Refuses empty batch limits, unsupported entries and prefixes outside a main entry's keys.
+/// The snapshot of `entry` taken exactly at `block`.
 fn exact_snapshot<'catalogue>(
     catalogue: &'catalogue crate::store::Catalogue,
     entry: &Entry,
@@ -1793,6 +1800,7 @@ fn exact_snapshot<'catalogue>(
     catalogue.row(&snapshot).map(|(key, held)| point::Catalogued { key, held })
 }
 
+/// Refuses empty batch limits, unsupported entries and prefixes outside a main entry's keys.
 fn checked_read(
     entry: &Entry,
     prefix: &[u8],

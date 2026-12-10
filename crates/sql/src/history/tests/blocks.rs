@@ -806,10 +806,11 @@ async fn block_timestamps_preserve_closed_sources() {
 #[tokio::test]
 async fn number_filter_reads_only_its_source() {
     // reason: a file of about a thousand headers spans two Keys pages, so the first block's
-    // page and block 1022's differ; the two starts move the page boundary.
+    // page and block 1022's differ; the two starts move the page boundary. The head ends the
+    // segment after the file, so the reopen reads the drained header outside the file.
     for first in [2, 34] {
         let states =
-            vec![BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]); (1026 - first) as usize];
+            vec![BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]); (1056 - first) as usize];
         let (directory, store, headers, mut authority, document) =
             tests::runtimes::setup_with_blocks_per_file(&states, json!({}), json!({}), first, 1024);
         for point in 0..states.len() {

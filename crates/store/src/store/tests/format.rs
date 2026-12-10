@@ -1,10 +1,10 @@
 use std::path::Path;
 
-use redb::ReadableDatabase as _;
+use redb::{ReadableDatabase as _, TableHandle as _};
 use sc_client_api::backend::NewBlockState;
 
 use crate::store::backend::tests::{Signed, finalize, import};
-use crate::store::{COMMITTED, FINALIZED, METADATA, RESUME, view};
+use crate::store::{COMMITTED, FINALIZED, MERKLE, METADATA, RESUME, view};
 
 /// A store of `chain` at `path` with three finalized blocks, closed.
 fn written(chain: &mut Signed, path: &Path) {
@@ -21,83 +21,113 @@ fn written(chain: &mut Signed, path: &Path) {
 /// A head as the chain database records it: its number and hash.
 type Head = Option<(u32, [u8; 32])>;
 
-/// The chain database's version and its two heads.
-fn recorded(path: &Path) -> (Option<u32>, Head, Head) {
+/// The chain database's version, its two heads, and whether it holds the Merkle table.
+fn recorded(path: &Path) -> (Option<u32>, Head, Head, bool) {
     let db = redb::Database::open(path.join("store.redb")).unwrap();
     let read = db.begin_read().unwrap();
     let version = read.open_table(METADATA).unwrap().get(0).unwrap().map(|row| row.value());
     let resume = read.open_table(RESUME).unwrap();
     let head = |key| resume.get(key).unwrap().map(|row| row.value());
-    (version, head(COMMITTED), head(FINALIZED))
+    let merkle = read.list_tables().unwrap().any(|table| table.name() == MERKLE.name());
+    (version, head(COMMITTED), head(FINALIZED), merkle)
 }
 
-/// Rewrites the closed chain database at `path` as version 3 records the same store: one head.
-fn downgrade(path: &Path) {
+/// Rewrites the closed chain database at `path` as `version` records the same store: version 3
+/// with one head, and both with the Merkle table.
+fn downgrade(path: &Path, version: u32) {
     let db = redb::Database::open(path.join("store.redb")).unwrap();
     let write = db.begin_write().unwrap();
-    let _ = write.open_table(RESUME).unwrap().remove(FINALIZED).unwrap();
-    let _ = write.open_table(METADATA).unwrap().insert(0, crate::format::STORE_UPGRADED).unwrap();
+    if version == crate::format::STORE_UPGRADED {
+        let _ = write.open_table(RESUME).unwrap().remove(FINALIZED).unwrap();
+    }
+    let _ = write.open_table(MERKLE).unwrap().insert(b"a".as_slice(), b"b".as_slice()).unwrap();
+    let _ = write.open_table(METADATA).unwrap().insert(0, version).unwrap();
     write.commit().unwrap();
 }
 
-/// Leaves the chain database at `path` as a process killed during its upgrade leaves it: the
-/// file as the open database and the upgrade's uncommitted transaction have written it.
-fn killed(path: &Path) {
+/// Leaves the chain database at `path` as a process killed during its upgrade from `version`
+/// leaves it: the file as the open database and the upgrade's uncommitted transaction have
+/// written it.
+fn killed(path: &Path, version: u32) {
     let file = path.join("store.redb");
     let image = path.join("killed");
     {
         let db = redb::Builder::new().set_cache_size(1 << 16).open(&file).unwrap();
-        let upgrade = crate::store::upgraded(&db).unwrap();
+        let upgrade = crate::store::upgraded(&db, version).unwrap();
         let _ = std::fs::copy(&file, &image).unwrap();
         drop(upgrade);
     }
     std::fs::rename(&image, &file).unwrap();
 }
 
-/// A version 3 chain database opens as version 4, its finalized head the head it committed, with
-/// one logged line; the upgrade is one transaction of the chain database, committed before the
-/// open opens the state database, and leaves that file as it is.
-#[test]
-fn a_version_3_store_opens_with_its_finalized_head_at_its_committed_head() {
-    let mut chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    written(&mut chain, directory.path());
-    let (_, committed, finalized) = recorded(directory.path());
-    assert!(committed.is_some());
-    assert_eq!(finalized, committed);
-    downgrade(directory.path());
-    assert_eq!(recorded(directory.path()), (Some(crate::format::STORE_UPGRADED), committed, None));
-    let state = std::fs::read(directory.path().join(view::FILE)).unwrap();
-    {
-        let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
-        crate::store::upgraded(&db).unwrap().commit().unwrap();
-    }
-    assert!(
-        std::fs::read(directory.path().join(view::FILE)).unwrap() == state,
-        "the chain database's upgrade changed the state database"
-    );
-    assert_eq!(recorded(directory.path()), (Some(crate::format::STORE), committed, committed));
-    downgrade(directory.path());
-    let (store, lines) = crate::store::tests::logged(|| {
-        chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default())
-    });
-    assert_eq!(lines, ["INFO Upgrading chain database version from 3 to 4"]);
-    let head = store.head();
-    assert_eq!(store.finalized_head(), head);
-    drop(store);
-    assert_eq!(recorded(directory.path()), (Some(crate::format::STORE), committed, committed));
+/// The finalized head a chain database of `version` records for a store finalized through its
+/// committed head `committed`.
+fn finalized_at(version: u32, committed: Head) -> Head {
+    if version == crate::format::STORE_UPGRADED { None } else { committed }
 }
 
-/// An upgrade killed before its commit leaves version 3 whole, and the next open upgrades it.
+/// A version 3 or 4 chain database opens as the current version with one logged line: version
+/// 3's finalized head is the head it committed, and the Merkle table both kept is deleted. The
+/// upgrade is one transaction of the chain database and leaves the state database as it is.
+#[test]
+fn an_earlier_store_opens_upgraded() {
+    for version in crate::format::STORE_UPGRADED..crate::format::STORE {
+        let mut chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        written(&mut chain, directory.path());
+        let (_, committed, finalized, merkle) = recorded(directory.path());
+        assert!(committed.is_some());
+        assert_eq!(finalized, committed);
+        assert!(!merkle);
+        let current = (Some(crate::format::STORE), committed, committed, false);
+        let earlier = finalized_at(version, committed);
+        downgrade(directory.path(), version);
+        assert_eq!(recorded(directory.path()), (Some(version), committed, earlier, true));
+        let state = std::fs::read(directory.path().join(view::FILE)).unwrap();
+        {
+            let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
+            crate::store::upgraded(&db, version).unwrap().commit().unwrap();
+        }
+        assert!(
+            std::fs::read(directory.path().join(view::FILE)).unwrap() == state,
+            "the chain database's upgrade changed the state database"
+        );
+        assert_eq!(recorded(directory.path()), current);
+        downgrade(directory.path(), version);
+        let (store, lines) = crate::store::tests::logged(|| {
+            chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default())
+        });
+        assert_eq!(
+            lines,
+            [format!(
+                "INFO Upgrading chain database version from {version} to {}",
+                crate::format::STORE
+            )]
+        );
+        let head = store.head();
+        assert_eq!(store.finalized_head(), head);
+        drop(store);
+        assert_eq!(recorded(directory.path()), current);
+    }
+}
+
+/// An upgrade killed before its commit leaves the earlier version whole, and the next open
+/// upgrades it.
 #[test]
 fn an_upgrade_killed_before_its_commit_is_finished_by_the_next_open() {
-    let mut chain = Signed::new();
-    let directory = shukuzo_test_utils::directory::scratch();
-    written(&mut chain, directory.path());
-    let (_, committed, _) = recorded(directory.path());
-    downgrade(directory.path());
-    killed(directory.path());
-    assert_eq!(recorded(directory.path()), (Some(crate::format::STORE_UPGRADED), committed, None));
-    drop(chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default()));
-    assert_eq!(recorded(directory.path()), (Some(crate::format::STORE), committed, committed));
+    for version in crate::format::STORE_UPGRADED..crate::format::STORE {
+        let mut chain = Signed::new();
+        let directory = shukuzo_test_utils::directory::scratch();
+        written(&mut chain, directory.path());
+        let (_, committed, _, _) = recorded(directory.path());
+        let earlier = finalized_at(version, committed);
+        downgrade(directory.path(), version);
+        killed(directory.path(), version);
+        assert_eq!(recorded(directory.path()), (Some(version), committed, earlier, true));
+        drop(chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default()));
+        assert_eq!(
+            recorded(directory.path()),
+            (Some(crate::format::STORE), committed, committed, false)
+        );
+    }
 }

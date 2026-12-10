@@ -18,7 +18,6 @@ substrate-prometheus-endpoint.workspace = true
 thread_local.workspace = true
 schnellru.workspace = true
 foldhash = { workspace = true, features = ["std"] }
-hashbrown.workspace = true
 parking_lot.workspace = true
 event-listener.workspace = true
 tokio = { workspace = true, features = ["sync"] }

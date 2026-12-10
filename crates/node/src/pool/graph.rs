@@ -495,8 +495,8 @@ impl Graph {
         Ok(self.changes(2 * self.entries.len())?.updates)
     }
 
-    /// Bounds the status changes an admission can make without future promotions or existing
-    /// ready dependencies.
+    /// The exact bound on the status changes an admission can make without future promotions or
+    /// existing ready dependencies; `None` where only the general bound, two per entry, holds.
     pub(crate) fn admission_statuses(&self, bytes: usize) -> Option<usize> {
         let room = self.ready_limit.total_bytes.saturating_sub(self.status.ready_bytes);
         if self.status.future != 0 || bytes > room {

@@ -166,14 +166,3 @@ cfg_select! {
         type Counted = ();
     }
 }
-
-cfg_select! {
-    test => {
-        /// The guard that counts a site alive while the value that holds it lives.
-        type Held = probe::tests::Held;
-    }
-    _ => {
-        /// Nothing: production counts nothing alive.
-        type Held = ();
-    }
-}

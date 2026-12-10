@@ -1,27 +1,18 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use redb::ReadableTable as _;
 use shukuzo_core::merkle::{MerkleValues, StorageBytes};
 use sp_state_machine::StorageCollection;
 use sp_storage::ChildInfo;
 
 use crate::changes::Changes;
-use crate::store::MERKLE;
 use crate::store::drain::tests::History;
 use crate::{Store, file};
 
 pub(crate) type Values = BTreeMap<Vec<u8>, StorageBytes<Vec<u8>>>;
 
 pub(crate) fn inventory(store: &Store) -> Values {
-    let published = store.core.published.load();
-    let table = published.read.open_table(MERKLE).unwrap();
-    let mut rows = Values::new();
-    for row in table.iter().unwrap() {
-        let (key, value) = row.unwrap();
-        let _ = rows.insert(Vec::from(key.value()), value.value().into_owned());
-    }
-    rows
+    values(&store.core.published.load().published.drained_merkle)
 }
 
 fn values(merkle: &MerkleValues) -> Values {
@@ -236,7 +227,7 @@ fn drain_merkle_rows_and_files_match_native_successors() {
             reference.path(),
             crate::close::Flush::Unflushed,
             &blocks,
-            || Ok(parent.elements().iter().cloned().map(Ok)),
+            &parent,
         )
         .unwrap();
         {
@@ -260,5 +251,8 @@ fn drain_merkle_rows_and_files_match_native_successors() {
             expected_file_rows(parent_rows, &blocks),
             "case {case:?}"
         );
+        drop(published);
+        let history = history.reopened();
+        assert_eq!(inventory(&history.store), values(&expected), "case {case:?}");
     }
 }

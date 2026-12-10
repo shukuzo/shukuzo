@@ -4,7 +4,6 @@ use std::alloc::System;
 use shukuzo_test_utils::allocations::{Counting, Hooked, Hooks};
 
 mod held_oracle;
-pub(crate) mod merkle;
 pub(crate) mod prepared;
 
 // reason: a test binary's tests run as threads of one process, so each measures its own thread:

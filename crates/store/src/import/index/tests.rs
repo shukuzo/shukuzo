@@ -1,9 +1,8 @@
 const BLOCKS_PER_FILE: u32 = 32;
 
 use core::ops::RangeInclusive;
-use core::sync::atomic::{self, AtomicUsize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _};
 use std::sync::Arc;
 
 use frame_decode::storage::encode_storage_key_prefix;
@@ -25,7 +24,8 @@ use crate::chain::extension::Extension;
 use crate::file::raw::{Presence, presence};
 use crate::file::{Row, Storage};
 use crate::import::index;
-use crate::{ErrorKind, StoreError};
+use crate::import::index::identity::Occurrence;
+use crate::{ErrorKind, IndexInput, StoreError};
 
 pub(crate) type Keys = BTreeMap<Entry, BTreeSet<Vec<u8>>>;
 
@@ -245,7 +245,7 @@ pub(crate) fn lookup_outcomes(
     store: &Arc<crate::Store>,
     head: &crate::finality::Finalized,
     index: &Entry,
-    lookups: &[(crate::import::Occurrence, RangeInclusive<u32>)],
+    lookups: &[(Occurrence, RangeInclusive<u32>)],
 ) -> Vec<String> {
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
     let active = || true;
@@ -323,14 +323,24 @@ struct EventRecord<E: TypeInfo + 'static> {
 
 #[derive(TypeInfo)]
 #[expect(dead_code, reason = "declared only for its type information")]
-enum KeysEvent {
+pub(crate) enum KeysEvent {
     Moved(AccountId32),
 }
 
 #[derive(TypeInfo)]
 #[expect(dead_code, reason = "declared only for its type information")]
-enum RuntimeEvent {
+pub(crate) enum RuntimeEvent {
     Keys(KeysEvent),
+}
+
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "declared only for its type information")]
+pub(crate) enum UnkeyedRuntimeEvent {
+    Keys(KeysEvent),
+    #[codec(index = 9)]
+    Loose(AccountId32),
+    #[codec(index = 10)]
+    Bare,
 }
 
 #[derive(TypeInfo)]
@@ -444,7 +454,7 @@ fn prefixed<E: TypeInfo + 'static, Address: TypeInfo + 'static>(
     .into()
 }
 
-fn row(value: &[u8], source: &str, suffix: &[u8], block: u32, present: bool) -> Row {
+pub(crate) fn row(value: &[u8], source: &str, suffix: &[u8], block: u32, present: bool) -> Row {
     presence(
         (value, entry(source), suffix).encode(),
         block,
@@ -853,135 +863,72 @@ fn storage_key_its_metadata_does_not_decode_has_no_index_row() {
     );
 }
 
-#[derive(TypeInfo)]
-#[expect(dead_code, reason = "declared only for its type information")]
-enum UnkeyedRuntimeEvent {
-    Keys(KeysEvent),
-    #[codec(index = 9)]
-    Loose(AccountId32),
-    #[codec(index = 10)]
-    Bare,
-}
-
-#[test]
-fn event_variant_wrapping_no_single_variant_type_has_no_index_rows() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
-    let metadata = evented::<UnkeyedRuntimeEvent>(false, true, false);
-    let source = metadata.events().unwrap().clone();
-    let declaration = schema(&metadata, &extension, &index).unwrap();
-    assert!(declaration.as_ref().unwrap().contains_key(&source));
-    let declarations = [(10..=12, declaration)];
-    let mut admit = admission();
-    let selected =
-        index::events(&index, &extension, &declarations, &(10..=12), &mut admit).unwrap();
-    let mut occurrences = index::Occurrences {
-        events: Arc::from(vec![selected]),
-        scanners: BTreeMap::new(),
-        compilation: admission(),
-    };
-    let alice = [3_u8; 32];
-    let bob = [5_u8; 32];
-    // `ApplyExtrinsic(1)` then `Keys(Moved(alice))`; `Finalization` then `Loose(bob)` at variant
-    // index 9; `Initialization` then `Bare` at index 10; each with no topics.
-    let keyed = [vec![0, 1, 0, 0, 0, 0, 0], alice.to_vec(), vec![0]].concat();
-    let loose = [vec![1, 9], bob.to_vec(), vec![0]].concat();
-    let bare = vec![2, 10, 0];
-    for (block, value, position) in [
-        (11, [Compact(1_u32).encode(), keyed.clone()].concat(), 0_u32),
-        (12, [Compact(3_u32).encode(), loose, bare, keyed].concat(), 2),
-    ] {
-        let mut rows = Vec::new();
-        assert!(
-            occurrences
-                .values(&[0], &source, block, &value, &mut admit, &mut |at, row| {
-                    rows.push((at, row));
-                    Ok(true)
-                })
-                .unwrap()
-        );
-        assert_eq!(
-            rows,
-            [(
-                0,
-                row(
-                    &alice,
-                    "Events",
-                    &[vec![0, 0], Compact(position).encode()].concat(),
-                    block,
-                    true
-                )
-            )]
-        );
-    }
-}
-
-#[test]
-fn event_value_its_metadata_does_not_decode_keeps_earlier_occurrences() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
-    let metadata = evented::<RuntimeEvent>(false, true, false);
-    let source = metadata.events().unwrap().clone();
-    let declarations = [(10..=10, schema(&metadata, &extension, &index).unwrap())];
-    let mut admit = admission();
-    let selected =
-        index::events(&index, &extension, &declarations, &(10..=10), &mut admit).unwrap();
-    let mut occurrences = index::Occurrences {
-        events: Arc::from(vec![selected]),
-        scanners: BTreeMap::new(),
-        compilation: admission(),
-    };
-    let alice = [3_u8; 32];
-    // `Keys(Moved(alice))` in `Finalization`, then a record whose event index no variant has.
-    let value = [Compact(2_u32).encode(), vec![1, 0, 0], alice.to_vec(), vec![0, 1, 9, 0]].concat();
-    let mut rows = Vec::new();
-    assert!(
-        occurrences
-            .values(&[0], &source, 10, &value, &mut admit, &mut |at, row| {
-                rows.push((at, row));
-                Ok(true)
-            })
-            .unwrap()
-    );
-    assert_eq!(rows, [(0, row(&alice, "Events", &[0, 0, 0], 10, true))]);
-}
-
 fn body(preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>) -> Vec<u8> {
     let mut bytes = preamble.encode();
     bytes.extend(Call::Keys(KeysCall::Read(7)).encode());
     bytes.encode()
 }
 
+/// Folds one stored body for one signer region per index, `encoded` standing at `position` after
+/// bare extrinsics.
+fn fold_body(
+    indexes: &[&Entry],
+    extension: &Extension,
+    table: Option<&Arc<Table>>,
+    encoded: &[u8],
+    block: u32,
+    position: u32,
+    emit: &mut index::fold::Emit<'_>,
+) -> Result<bool, StoreError> {
+    let wanted: Vec<_> = indexes
+        .iter()
+        .map(|index| index::Wanted::new(index, &[], block..=block, Occurrence::Signers))
+        .collect();
+    let declarations = [(
+        block..=block,
+        table.map(|table| crate::schema::FileSchema::Extrinsics { table: Arc::clone(table) }),
+    )];
+    let bare = body(Preamble::Bare(4));
+    let count = Compact(position + 1).encode();
+    let mut parts = vec![count.as_slice()];
+    parts.extend((0..position).map(|_| bare.as_slice()));
+    parts.push(encoded);
+    let row = crate::file::raw::body(block, StateVersion::V0, &parts, usize::MAX)?;
+    let mut fold = index::fold::Fold::new(&wanted, &declarations, extension, 0, admission(), 1)?;
+    assert!(fold.begin(&Entry::Extrinsics)?.is_none());
+    Ok(fold.body(&row, emit)? && fold.finish(emit)?)
+}
+
 /// The index row of one stored body under `index`, as one pass derives it for that index alone.
 fn body_row(
     index: &Entry,
     extension: &Extension,
-    table: Option<&Table>,
+    table: Option<&Arc<Table>>,
     encoded: &[u8],
     block: u32,
     position: u32,
 ) -> Result<Option<Row>, StoreError> {
-    let mut rows = vec![Vec::new()];
-    let _ = index::bodies_of(
-        &[0],
-        &[index],
-        extension,
-        table,
-        &index::Body { encoded, block, position },
-        &mut admission(),
-        &mut |at, row| {
-            rows[at].push(row);
-            Ok(true)
-        },
-    )?;
-    Ok(rows.pop().unwrap().pop())
+    let mut rows = Vec::new();
+    let mut refused = None;
+    let _ = fold_body(&[index], extension, table, encoded, block, position, &mut |_, batch| {
+        match batch {
+            index::fold::Batch::Rows { rows: emitted, charge: _ } => rows.extend(emitted),
+            index::fold::Batch::Refused(error) => refused = Some(error),
+        }
+        Ok(true)
+    })?;
+    if let Some(error) = refused {
+        return Err(error);
+    }
+    assert!(rows.len() <= 1, "one extrinsic has at most one signer");
+    Ok(rows.pop())
 }
 
 #[test]
 fn index_membership_is_derived_from_signers() {
     let metadata = metadata(false);
     let (identity, metadata) = identity_of(&metadata).unwrap();
-    let table = Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap();
+    let table = Arc::new(Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap());
     let index = Entry::Index(path(AccountId32::type_info()));
     let aliases = extension(true);
     let extension = extension(false);
@@ -998,7 +945,7 @@ fn index_membership_is_derived_from_signers() {
     let unsigned = body(Preamble::Bare(4));
     assert!(body_row(&index, &extension, Some(&table), &unsigned, 19, 0).unwrap().is_none());
     // A byte payload holding the account's width names the account its leading bytes spell, with
-    // the key of an `Id` signer; an address that names none has no row and is no refusal.
+    // the key of an `Id` signer; an address that names no account refuses the region.
     for (address, account) in [
         (MultiAddress::Raw(vec![31; 32]), Some([31_u8; 32])),
         (MultiAddress::Raw([[31; 32], [41; 32]].concat()), Some([31; 32])),
@@ -1008,16 +955,23 @@ fn index_membership_is_derived_from_signers() {
         (MultiAddress::Index(5), None),
     ] {
         let signed = body(Preamble::Signed(address, [37; 64], ()));
-        assert_eq!(
-            body_row(&index, &extension, Some(&table), &signed, 19, 4).unwrap(),
-            account.map(|account| {
+        let derived = body_row(&index, &extension, Some(&table), &signed, 19, 4);
+        match account {
+            Some(account) => {
                 let key = (account.to_vec(), Entry::Extrinsics, Compact(4_u32).encode()).encode();
-                presence(key, 19, Presence::Present)
-            })
-        );
+                assert_eq!(derived.unwrap(), Some(presence(key, 19, Presence::Present)));
+            }
+            None => assert!(matches!(
+                derived,
+                Err(StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(4), .. })
+            )),
+        }
     }
     for raw in [&unsigned, &signed] {
-        assert!(body_row(&index, &extension, None, raw, 19, 4).unwrap().is_none());
+        assert!(matches!(
+            body_row(&index, &extension, None, raw, 19, 4),
+            Err(StoreError::InvalidIndexInput { block: 19, .. })
+        ));
     }
     assert!(
         body_row(&Entry::Index(path(Alias::type_info())), &extension, Some(&table), &signed, 19, 3)
@@ -1026,51 +980,28 @@ fn index_membership_is_derived_from_signers() {
     );
     let mut both = vec![Vec::new(), Vec::new()];
     let other = Entry::Index(path(Alias::type_info()));
-    let _ = index::bodies_of(
-        &[0, 1],
-        &[&index, &other],
-        &extension,
-        Some(&table),
-        &index::Body { encoded: &signed, block: 19, position: 3 },
-        &mut admission(),
-        &mut |at, row| {
-            both[at].push(row);
+    assert!(
+        fold_body(&[&index, &other], &extension, Some(&table), &signed, 19, 3, &mut |at, batch| {
+            let index::fold::Batch::Rows { rows, charge: _ } = batch else {
+                panic!("a signed body refuses no region")
+            };
+            // reason: the fold emits only for its two regions.
+            both.get_mut(at).expect("one of two regions").extend(rows);
             Ok(true)
-        },
-    )
-    .unwrap();
-    assert_eq!(both, [vec![row.clone()], Vec::new()]);
-    let mut both = vec![Vec::new(), Vec::new()];
-    let other = Entry::Index(path(Alias::type_info()));
-    let _ = index::bodies_of(
-        &[0, 1],
-        &[&index, &other],
-        &extension,
-        Some(&table),
-        &index::Body { encoded: &signed, block: 19, position: 3 },
-        &mut admission(),
-        &mut |at, row| {
-            both[at].push(row);
-            Ok(true)
-        },
-    )
-    .unwrap();
+        })
+        .unwrap()
+    );
     assert_eq!(both, [vec![row.clone()], Vec::new()]);
     let mut delivered = 0;
     assert!(
-        !index::bodies_of(
-            &[0, 1],
-            &[&index, &index],
-            &extension,
-            Some(&table),
-            &index::Body { encoded: &signed, block: 19, position: 3 },
-            &mut admission(),
-            &mut |_, emitted| {
-                delivered += 1;
-                assert_eq!(emitted, row);
-                Ok(false)
-            },
-        )
+        !fold_body(&[&index, &index], &extension, Some(&table), &signed, 19, 3, &mut |_, batch| {
+            delivered += 1;
+            let index::fold::Batch::Rows { rows, charge: _ } = batch else {
+                panic!("a signed body refuses no region")
+            };
+            assert_eq!(rows, core::slice::from_ref(&row));
+            Ok(false)
+        })
         .unwrap()
     );
     assert_eq!(delivered, 1);
@@ -1086,7 +1017,7 @@ fn walked_signer_preserves_its_decoder_reservation_error() {
     #[derive(Encode, TypeInfo)]
     struct Signer(Vec<Self>);
     let metadata = prefixed::<(), MultiAddress<Signer, u32>>(false, false, false);
-    let table = Table::new(Arc::new(metadata), &[0; 32]).unwrap().unwrap();
+    let table = Arc::new(Table::new(Arc::new(metadata), &[0; 32]).unwrap().unwrap());
     let index = Entry::Index(path(Signer::type_info()));
     let signer = Signer(vec![Signer(Vec::new())]);
     let expected = signer.encode();
@@ -1107,21 +1038,43 @@ fn walked_signer_preserves_its_decoder_reservation_error() {
         })
         .unwrap(),
     );
-    let error = index::bodies_of(
-        &[0],
-        &[&index],
-        &extension,
-        Some(&table),
-        &index::Body { encoded: &encoded, block: 19, position: 3 },
-        &mut budget.charge(0).unwrap(),
-        &mut |_, _| panic!("a refused signer emits no rows"),
-    )
-    .unwrap_err();
+    let error =
+        index::extract::signer(Some(&*table), &encoded, 19, 3, &mut budget.charge(0).unwrap())
+            .unwrap_err();
     let StoreError::MemoryAdmission(cause) = error else {
         panic!("original signer decoder error: {error}")
     };
     assert_eq!(cause.downcast_ref::<io::Error>().unwrap().to_string(), "signer walk refused");
     assert_eq!(budget.remaining(), budget.limit());
+}
+
+#[test]
+fn signer_the_declaration_does_not_decode_refuses_its_region() {
+    let metadata = metadata(false);
+    let (identity, metadata) = identity_of(&metadata).unwrap();
+    let table = Arc::new(Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap());
+    let index = Entry::Index(path(AccountId32::type_info()));
+    let extension = extension(false);
+    // A signed preamble of an extrinsic version the SDK does not know, a signed `Id` address
+    // shorter than an account, a `Raw` address longer than the extrinsic and a variant
+    // `MultiAddress` does not declare.
+    for payload in [
+        [
+            vec![0x86, 0],
+            [31; 32].to_vec(),
+            [37; 64].to_vec(),
+            Call::Keys(KeysCall::Read(7)).encode(),
+        ]
+        .concat(),
+        vec![0x84, 0, 31, 31, 31, 31, 31],
+        [vec![0x84, 2], Compact(64_u32).encode(), [31; 40].to_vec()].concat(),
+        [vec![0x84, 5], [31; 32].to_vec(), [37; 64].to_vec()].concat(),
+    ] {
+        assert!(matches!(
+            body_row(&index, &extension, Some(&table), &payload.encode(), 19, 3),
+            Err(StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(3), .. })
+        ));
+    }
 }
 
 /// Finney block 9,495,815's extrinsic 9 is signed with a `MultiAddress::Raw` address: the account
@@ -1131,7 +1084,7 @@ fn walked_signer_preserves_its_decoder_reservation_error() {
 fn finalized_raw_address_signer_has_its_index_row() {
     use shukuzo_test_support::raw_signer;
     let (_, extrinsics, metadata) = raw_signer::block();
-    let table = Table::new(Arc::new(metadata), &[0; 32]).unwrap().unwrap();
+    let table = Arc::new(Table::new(Arc::new(metadata), &[0; 32]).unwrap().unwrap());
     let index = Entry::Index(path(AccountId32::type_info()));
     let extension = extension(false);
     let mut rows = Vec::new();
@@ -1162,7 +1115,7 @@ fn finalized_raw_address_signer_has_its_index_row() {
         let account = table.signed_account(encoded, &mut admission()).unwrap().unwrap();
         assert_eq!(
             extraction::signer(
-                Some(&table),
+                Some(&*table),
                 encoded,
                 raw_signer::NUMBER,
                 position as u32,
@@ -1179,36 +1132,7 @@ fn finalized_raw_address_signer_has_its_index_row() {
     }
 }
 
-#[test]
-fn signer_the_declaration_does_not_decode_has_no_index_row() {
-    let metadata = metadata(false);
-    let (identity, metadata) = identity_of(&metadata).unwrap();
-    let table = Table::new(Arc::clone(&metadata), &identity).unwrap().unwrap();
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
-    // A signed preamble of an extrinsic version the SDK does not know, a signed `Id` address
-    // shorter than an account, a `Raw` address longer than the extrinsic and a variant
-    // `MultiAddress` does not declare.
-    for payload in [
-        [
-            vec![0x86, 0],
-            [31; 32].to_vec(),
-            [37; 64].to_vec(),
-            Call::Keys(KeysCall::Read(7)).encode(),
-        ]
-        .concat(),
-        vec![0x84, 0, 31, 31, 31, 31, 31],
-        [vec![0x84, 2], Compact(64_u32).encode(), [31; 40].to_vec()].concat(),
-        [vec![0x84, 5], [31; 32].to_vec(), [37; 64].to_vec()].concat(),
-    ] {
-        assert_eq!(
-            body_row(&index, &extension, Some(&table), &payload.encode(), 19, 3).unwrap(),
-            None
-        );
-    }
-}
-
-fn admission() -> Charge {
+pub(crate) fn admission() -> Charge {
     Arc::new(Budget::new(32 << 20).unwrap()).charge(0).unwrap()
 }
 
@@ -1559,7 +1483,7 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
         let index = Entry::Index(path(AccountId32::type_info()));
         let mut declaration = schema(&metadata, &extension(false), &index).unwrap();
         declaration.as_mut().unwrap().retain(|entry, _| entry == &source);
-        let rows = (if carried { 3 } else { 2 }..=end)
+        let mut rows = (if carried { 3 } else { 2 }..=end)
             .filter(|_| !birth)
             .flat_map(|block| initial_keys.iter().map(move |key| (block, key)))
             .map(|(block, key)| {
@@ -1579,24 +1503,15 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
                 .unwrap()
             })
             .collect::<Vec<_>>();
-        let bodies = (2..=end)
-            .map(|block| {
-                crate::file::raw::body(block, StateVersion::V1, &[&[0]], crate::file::READ_BYTES)
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
         let write = store.core().db.begin_write().unwrap();
         let mut publication = store.core().facts();
         {
             let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
-            for (entry, mut rows) in [(source.clone(), rows), (Entry::Extrinsics, bodies)] {
-                rows.sort_by(|left, right| {
-                    left.key().cmp(right.key()).then_with(|| left.block.cmp(&right.block))
-                });
-                if rows.is_empty() {
-                    continue;
-                }
-                let kind = crate::file::Kind::Storage(Storage::Changes(entry));
+            rows.sort_by(|left, right| {
+                left.key().cmp(right.key()).then_with(|| left.block.cmp(&right.block))
+            });
+            if !rows.is_empty() {
+                let kind = crate::file::Kind::Storage(Storage::Changes(source.clone()));
                 let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
                 let identity = crate::file::write_test(
                     output.as_file_mut(),
@@ -1620,15 +1535,19 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
         } else {
             vec![(1..=end, declaration)]
         };
-        let declarations = [(1..=end, None)];
-        let wanted =
-            [index::Wanted::new(&index, schemas.as_slice(), if birth { 3 } else { 2 }..=end)];
+        let occurrence = if with_events { Occurrence::Events } else { Occurrence::Keys };
+        let wanted = [index::Wanted::new(
+            &index,
+            schemas.as_slice(),
+            if birth { 3 } else { 2 }..=end,
+            occurrence,
+        )];
         let budget = Arc::new(Budget::new(2 << 20).unwrap());
         let builders = builders(&store, &wanted);
         let mut preparation = index::closing::Preparation::new(
             &store,
             &wanted,
-            &declarations,
+            &[],
             index::closing::Points {
                 base: 1,
                 history: index::first_point(
@@ -1646,10 +1565,10 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
             Some(&budget),
         )
         .unwrap();
-        for entry in [&source, &Entry::Extrinsics] {
-            let kind = crate::file::Kind::Storage(Storage::Changes(entry.clone()));
-            let mut closing = preparation.partition(entry).unwrap().unwrap().bind(&builders);
-            if !(birth && *entry == source) {
+        {
+            let kind = crate::file::Kind::Storage(Storage::Changes(source.clone()));
+            let mut closing = preparation.partition(&source).unwrap().unwrap().bind(&builders);
+            if !birth {
                 let pin = store.pin(&kind, 2).unwrap();
                 let input_charge = budget.charge(2 * crate::file::READ_BYTES).unwrap();
                 let mut input = pin.scan_keys(crate::file::READ_BYTES, 2..=end, None).unwrap();
@@ -1839,7 +1758,7 @@ fn v14_bodies_resolve_their_signers() {
             );
             for (position, encoded) in extrinsics.iter().enumerate() {
                 let position = u32::try_from(position).unwrap();
-                let row = body_row(&index, &extension, table.as_deref(), encoded, number, position)
+                let row = body_row(&index, &extension, table.as_ref(), encoded, number, position)
                     .unwrap();
                 let decoded = frame_decode::extrinsics::decode_extrinsic(
                     &mut &encoded[..],
@@ -2267,9 +2186,17 @@ fn closing_and_kept_file_index_rows_are_equal() {
             table: Arc::new(Table::new(decoded, &[0; 32]).unwrap().unwrap()),
         }),
     )];
-    let ranges = [4092..=4095, 4094..=4095];
-    let wanted =
-        ranges.clone().map(|blocks| index::Wanted::new(&index, schemas.as_slice(), blocks));
+    let occurrences = [Occurrence::Keys, Occurrence::Events, Occurrence::Signers];
+    let regions: Vec<_> = [4092..=4095, 4094..=4095]
+        .into_iter()
+        .flat_map(|blocks| occurrences.map(|occurrence| (blocks.clone(), occurrence)))
+        .collect();
+    let wanted: Vec<_> = regions
+        .iter()
+        .map(|(blocks, occurrence)| {
+            index::Wanted::new(&index, schemas.as_slice(), blocks.clone(), *occurrence)
+        })
+        .collect();
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
     let builders = builders(&store, &wanted);
     let mut closing = index::closing::Preparation::new(
@@ -2326,7 +2253,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
             Presence::Present,
         )
     };
-    for (rows, expected) in closed.iter().zip([
+    for (rows, expected) in closed.chunks(occurrences.len()).zip([
         vec![
             member(&[1; 32], "First", &first(1), 4094, false),
             member(&[3; 32], "Second", &second(3), 4093, false),
@@ -2348,16 +2275,19 @@ fn closing_and_kept_file_index_rows_are_equal() {
         ],
     ]) {
         for row in expected {
-            assert!(rows.contains(&row), "closing emitted {row:?}: {rows:#?}");
+            assert!(
+                rows.iter().any(|region| region.contains(&row)),
+                "closing emitted {row:?}: {rows:#?}"
+            );
         }
     }
-    for (blocks, mut closed) in ranges.into_iter().zip(closed) {
+    for ((blocks, occurrence), mut closed) in regions.into_iter().zip(closed) {
         let mut derived = Vec::new();
         index::stream::rows(
             store.core(),
             None,
             store.chain(),
-            index::Wanted::new(&index, &schemas, blocks),
+            index::Wanted::new(&index, &schemas, blocks, occurrence),
             &declarations,
             history,
             Some(&budget),
@@ -2380,264 +2310,6 @@ fn closing_and_kept_file_index_rows_are_equal() {
         sort(&mut closed);
         sort(&mut derived);
         assert_eq!(derived, closed);
-    }
-}
-
-#[test]
-fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
-    let metadata = evented::<RuntimeEvent>(false, true, false);
-    let source = metadata.events().unwrap().clone();
-    let declarations = [(10..=10, schema(&metadata, &extension, &index).unwrap())];
-    let mut admit = admission();
-    let selected =
-        index::events(&index, &extension, &declarations, &(10..=10), &mut admit).unwrap();
-    let storage = selected.first().unwrap().storage;
-    let events = Arc::from(vec![selected]);
-    let occurrences = |budget: &Arc<Budget>| index::Occurrences {
-        events: Arc::clone(&events),
-        scanners: BTreeMap::new(),
-        compilation: crate::import::charge(Some(budget), 0).unwrap(),
-    };
-    let value = [Compact(1_u32).encode(), vec![1, 0, 0], vec![7; 32], vec![0]].concat();
-    let expected = [(0, row(&[7; 32], "Events", &[0, 0, 0], 10, true))];
-    let peak = Arc::new(parking_lot::Mutex::new(0));
-    let observed = Arc::clone(&peak);
-    let budget = Arc::new(
-        Budget::with_reservation(32 << 20, move |bytes| {
-            let mut maximum = observed.lock();
-            *maximum = (*maximum).max(bytes);
-            Ok(())
-        })
-        .unwrap(),
-    );
-    let before = budget.remaining();
-    let mut scanner = occurrences(&budget);
-    let (compiled, heap) =
-        crate::tests::allocated(|| scanner.scanner(storage).map(|(program, _)| program.size()));
-    let program = compiled.unwrap();
-    let retained = scanner.compilation.bytes();
-    assert_eq!(
-        retained,
-        program
-            + crate::availability::tree_bytes::<(
-                [u8; super::METADATA_HASH_LEN],
-                (shukuzo_core::decode::program::Program, [bool; super::PALLET_COUNT])
-            )>(2)
-            .unwrap()
-    );
-    let peak = *peak.lock();
-    assert!(retained > 0);
-    assert!(peak > retained, "compilation workspace precedes the finished program");
-    assert!(peak >= heap, "compiler allocated {heap} bytes with only {peak} reserved");
-    assert_eq!(budget.remaining(), before - retained);
-
-    let mut rows = Vec::new();
-    let _ = scanner
-        .values(&[0], &source, 10, &value, &mut admit, &mut |at, row| {
-            rows.push((at, row));
-            Ok(true)
-        })
-        .unwrap();
-    assert_eq!(rows, expected);
-    rows.clear();
-    let _ = scanner
-        .values(&[0], &source, 10, &value, &mut admit, &mut |at, row| {
-            rows.push((at, row));
-            Ok(true)
-        })
-        .unwrap();
-    assert_eq!(rows, expected);
-    assert_eq!(scanner.scanners.len(), 1);
-    assert_eq!(budget.remaining(), before - retained);
-    drop(scanner);
-    assert_eq!(budget.remaining(), before);
-    writeln!(
-        io::stderr(),
-        "event scanner compilation: peak={peak} retained={retained} released={retained}"
-    )
-    .unwrap();
-
-    for limit in [1, peak - 1] {
-        let refused = Arc::new(Budget::new(limit).unwrap());
-        let mut scanner = occurrences(&refused);
-        let mut rows = Vec::new();
-        let error = scanner
-            .values(&[0], &source, 10, &value, &mut admit, &mut |at, row| {
-                rows.push((at, row));
-                Ok(true)
-            })
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Exhausted);
-        assert_eq!(rows, []);
-        assert!(scanner.scanners.is_empty());
-        assert_eq!(refused.remaining(), limit);
-        scanner.compilation = crate::import::charge(Some(&budget), 0).unwrap();
-        let _ = scanner
-            .values(&[0], &source, 10, &value, &mut admit, &mut |at, row| {
-                rows.push((at, row));
-                Ok(true)
-            })
-            .unwrap();
-        assert_eq!(rows, expected);
-        assert_eq!(budget.remaining(), before - retained);
-        drop(scanner);
-        assert_eq!(budget.remaining(), before);
-    }
-}
-
-#[test]
-fn event_scanner_checks_its_budget_before_allocating() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let metadata = evented::<RuntimeEvent>(false, true, false);
-    let source = metadata.events().unwrap();
-    let declaration = schema(&metadata, &extension(false), &index).unwrap().unwrap();
-    let (storage, _) = declaration.get(source).unwrap();
-    let budget = Arc::new(Budget::new(1).unwrap());
-    let mut occurrences = index::Occurrences {
-        events: Arc::from([]),
-        scanners: BTreeMap::new(),
-        compilation: crate::import::charge(Some(&budget), 0).unwrap(),
-    };
-
-    let (result, peak) = crate::tests::allocated(|| occurrences.scanner(storage).map(|_| ()));
-    assert!(matches!(
-        result,
-        Err(StoreError::InvalidValue(shukuzo_core::decode::DecodeError::InsufficientMemory {
-            requested: _,
-        }))
-    ));
-    assert_eq!(peak, 0);
-    assert_eq!(crate::tests::calls(), 0);
-    assert!(occurrences.scanners.is_empty());
-    assert_eq!(budget.remaining(), 1);
-}
-
-#[test]
-fn event_occurrences_preserve_output_refusals_and_stop() {
-    let index = Entry::Index(path(AccountId32::type_info()));
-    let extension = extension(false);
-    let metadata = evented::<RuntimeEvent>(false, true, false);
-    let source = metadata.events().unwrap().clone();
-    let declarations = [(10..=10, schema(&metadata, &extension, &index).unwrap())];
-    let mut admit = admission();
-    let selected =
-        index::events(&index, &extension, &declarations, &(10..=10), &mut admit).unwrap();
-    let events = Arc::from(vec![selected]);
-    let occurrences = || index::Occurrences {
-        events: Arc::clone(&events),
-        scanners: BTreeMap::new(),
-        compilation: admission(),
-    };
-    let mut value = Compact(3_u32).encode();
-    for member in [3_u8, 5, 7] {
-        value.extend([1, 0, 0]);
-        value.extend([member; 32]);
-        value.push(0);
-    }
-    let expected = [
-        (0, row(&[3; 32], "Events", &[0, 0, 0], 10, true)),
-        (0, row(&[5; 32], "Events", &[0, 0, 4], 10, true)),
-        (0, row(&[7; 32], "Events", &[0, 0, 8], 10, true)),
-    ];
-    let mut rows = Vec::new();
-    assert!(
-        occurrences()
-            .values(&[0], &source, 10, &value, &mut admit, &mut |at, row| {
-                rows.push((at, row));
-                Ok(true)
-            })
-            .unwrap()
-    );
-    assert_eq!(rows, expected);
-    let observed = Arc::new(AtomicUsize::new(0));
-    let used = Arc::clone(&observed);
-    let failing = Arc::new(
-        Budget::with_reservation(32 << 20, move |bytes| {
-            let previous = used.load(atomic::Ordering::Relaxed);
-            if bytes.checked_sub(previous) == Some(3) {
-                return Err(MemoryError::Reservation(Box::new(io::Error::other(
-                    "event walk refused",
-                ))));
-            }
-            used.store(bytes, atomic::Ordering::Relaxed);
-            Ok(())
-        })
-        .unwrap(),
-    );
-    let error = occurrences()
-        .values(&[0], &source, 10, &value, &mut failing.charge(0).unwrap(), &mut |_, _| {
-            panic!("a refused scan emits no rows")
-        })
-        .unwrap_err();
-    let StoreError::MemoryAdmission(cause) = error else {
-        panic!("original scanner error: {error}")
-    };
-    assert_eq!(cause.downcast_ref::<io::Error>().unwrap().to_string(), "event walk refused");
-    assert_eq!(failing.remaining(), failing.limit());
-
-    let output_bytes = expected[0].1.bytes() + 3 * size_of::<Row>();
-    for refused in 0..=1 {
-        let reservations = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&reservations);
-        let mut charge = Arc::new(
-            Budget::with_reservation(32 << 20, {
-                let previous = AtomicUsize::new(0);
-                move |bytes| {
-                    let used = previous.load(atomic::Ordering::Relaxed);
-                    if bytes.checked_sub(used) == Some(output_bytes)
-                        && counted.fetch_add(1, atomic::Ordering::Relaxed) == refused
-                    {
-                        return Err(MemoryError::Reservation(Box::new(io::Error::other(
-                            "index row refused",
-                        ))));
-                    }
-                    previous.store(bytes, atomic::Ordering::Relaxed);
-                    Ok(())
-                }
-            })
-            .unwrap(),
-        )
-        .charge(0)
-        .unwrap();
-        let mut rows = Vec::new();
-        let error = occurrences()
-            .values(&[0], &source, 10, &value, &mut charge, &mut |at, row| {
-                rows.push((at, row));
-                Ok(true)
-            })
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Exhausted, "{error}");
-        let StoreError::MemoryAdmission(cause) = error else {
-            panic!("row reservation cause: {error}")
-        };
-        assert_eq!(cause.to_string(), "index row refused");
-        assert_eq!(reservations.load(atomic::Ordering::Relaxed), refused + 1);
-        assert_eq!(rows, expected[..refused]);
-    }
-    for fail in [false, true] {
-        let mut rows = Vec::new();
-        let result = occurrences().values(&[0], &source, 10, &value, &mut admit, &mut |at, row| {
-            rows.push((at, row));
-            if rows.len() == 2 {
-                if fail {
-                    Err(StoreError::Write(io::Error::other("occurrence receiver refused")))
-                } else {
-                    Ok(false)
-                }
-            } else {
-                Ok(true)
-            }
-        });
-        if fail {
-            let error = result.unwrap_err();
-            let StoreError::Write(cause) = error else { panic!("the receiver's error: {error}") };
-            assert_eq!(cause.to_string(), "occurrence receiver refused");
-        } else {
-            assert!(!result.unwrap());
-        }
-        assert_eq!(rows, expected[..2]);
     }
 }
 

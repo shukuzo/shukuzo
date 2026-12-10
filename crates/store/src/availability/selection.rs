@@ -4,7 +4,6 @@ use core::ops::{Bound, ControlFlow, RangeInclusive};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use redb::ReadableTable as _;
 use shukuzo_core::merkle::{Entry, Key};
 use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 
@@ -221,10 +220,8 @@ pub(crate) fn open_names(
     if pending.is_some() && pending == published.published.complete {
         return Ok(());
     }
-    let table = published.read.open_table(crate::store::MERKLE)?;
-    for row in table.iter()? {
-        let (key, _) = row?;
-        add_open_name(names, &Entry::Main(Entry::of(key.value()).into_owned()), charge, filed)?;
+    for element in published.published.drained_merkle.elements() {
+        add_open_name(names, &Entry::Main(Entry::of(element.key()).into_owned()), charge, filed)?;
     }
     for changes in published.sources.iter().flat_map(|(_, _, source)| source.changes()) {
         if changes.number() > *blocks.end() {
@@ -521,7 +518,7 @@ fn flat_empty(
             None => false,
         }
     } else {
-        published.read.open_table(crate::store::MERKLE)?.get(key)?.is_some()
+        published.published.drained_merkle.position(key).is_some()
     };
     let mut empty = if present { None } else { Some(from) };
     let writes = published.sources.iter().flat_map(|(_, _, source)| source.changes());

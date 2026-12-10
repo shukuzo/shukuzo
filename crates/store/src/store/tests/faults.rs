@@ -644,7 +644,7 @@ fn assert_snapshot(actual: &[Vec<u8>], expected: &[Vec<u8>], seed: u64) {
         "changes",
         "import order",
         "heads",
-        "merkle",
+        "drained merkle",
         "drained",
         "files",
         "resume",

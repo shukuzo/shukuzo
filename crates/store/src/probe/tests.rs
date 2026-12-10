@@ -41,15 +41,9 @@ const THREADS: usize = 8;
 /// Sites a table has room for before counting a new one allocates.
 const SITES: usize = 1024;
 
-/// How much of one site is alive, counting the guards taken since the table's last mark.
+/// How much of one site is alive.
 #[derive(Debug, Default)]
 struct Live {
-    /// The mark the guards counted here were taken after.
-    mark: u64,
-    /// The guards alive now.
-    guards: usize,
-    /// The most guards alive at once since the mark or the last clear.
-    peak_guards: usize,
     /// The amount alive now that each of the first threads holds.
     threads: [(Option<ThreadId>, usize); THREADS],
 }
@@ -79,8 +73,6 @@ struct Tally {
     hooks: Arc<Vec<Added>>,
     /// The number of the next hook.
     next: u64,
-    /// The number of the last mark.
-    mark: u64,
 }
 
 impl fmt::Debug for Tally {
@@ -100,7 +92,6 @@ impl Tally {
             live: HashMap::with_capacity(sites),
             hooks: Arc::new(Vec::new()),
             next: 0,
-            mark: 0,
         }
     }
 }
@@ -178,49 +169,23 @@ impl Table {
     pub(crate) fn held(&self, site: Site<'_>, amount: usize) -> Held {
         let key = key(site);
         let thread = std::thread::current().id();
-        let mark = {
+        {
             let mut tally = self.0.lock();
             *tally.counts.entry(key).or_default() += amount;
-            let mark = tally.mark;
-            let live = tally.live.entry(key).or_default();
-            if live.mark != mark {
-                *live = Live { mark, ..Live::default() };
-            }
-            live.guards += 1;
-            live.peak_guards = live.peak_guards.max(live.guards);
-            *live.of(thread) += amount;
-            mark
-        };
+            *tally.live.entry(key).or_default().of(thread) += amount;
+        }
         self.run(site, amount);
-        Held { _guard: Some(Guard { table: self.clone(), key, thread, amount, mark }) }
+        Held { _guard: Some(Guard { table: self.clone(), key, thread, amount }) }
     }
 
-    /// Starts a measurement: from here on, the live amounts and guards count only the guards
-    /// taken after this call.
-    pub(crate) fn mark(&self) {
-        self.0.lock().mark += 1;
-    }
-
-    /// Reads the live entry of `site` since the last mark.
+    /// Reads the live entry of `site`.
     fn live_of<T>(&self, site: Site<'_>, read: impl FnOnce(&mut Live) -> T) -> Option<T> {
-        let mut tally = self.0.lock();
-        let mark = tally.mark;
-        tally.live.get_mut(&key(site)).filter(|live| live.mark == mark).map(read)
+        self.0.lock().live.get_mut(&key(site)).map(read)
     }
 
     /// The count of `site`.
     pub(crate) fn counted(&self, site: Site<'_>) -> usize {
         self.0.lock().counts.get(&key(site)).copied().unwrap_or(0)
-    }
-
-    /// The guards of `site` alive now.
-    pub(crate) fn guards(&self, site: Site<'_>) -> usize {
-        self.live_of(site, |live| live.guards).unwrap_or(0)
-    }
-
-    /// The most guards of `site` alive at once since the mark or the last clear.
-    pub(crate) fn peak_guards(&self, site: Site<'_>) -> usize {
-        self.live_of(site, |live| live.peak_guards).unwrap_or(0)
     }
 
     /// The amount of `site` alive now that the calling thread holds.
@@ -229,14 +194,9 @@ impl Table {
         self.live_of(site, |live| *live.of(thread)).unwrap_or(0)
     }
 
-    /// Sets the count of `site` to zero and its peak of guards to the guards alive now.
+    /// Sets the count of `site` to zero.
     pub(crate) fn clear(&self, site: Site<'_>) {
-        let key = key(site);
-        let mut tally = self.0.lock();
-        let _ = tally.counts.remove(&key);
-        if let Some(live) = tally.live.get_mut(&key) {
-            live.peak_guards = live.guards;
-        }
+        let _ = self.0.lock().counts.remove(&key(site));
     }
 
     /// Adds a hook, run at every site of this table until it answers [`Hooked::Done`], and
@@ -463,17 +423,12 @@ struct Guard {
     thread: ThreadId,
     /// The amount it counts.
     amount: usize,
-    /// The mark it was taken after.
-    mark: u64,
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
         let mut tally = self.table.0.lock();
-        if let Some(live) = tally.live.get_mut(&self.key)
-            && live.mark == self.mark
-        {
-            live.guards -= 1;
+        if let Some(live) = tally.live.get_mut(&self.key) {
             *live.of(self.thread) -= self.amount;
         }
     }

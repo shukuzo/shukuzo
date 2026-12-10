@@ -3,6 +3,7 @@ use crate::rpc::eth::tests::read::{committing, import, import_storage};
 use crate::rpc::eth::tests::{Native, native, response, result};
 use core::fmt::Write as _;
 use evm_core::{ExitError, ExitReason, ExitRevert, ExitSucceed};
+use frame_metadata::v14::{PalletConstantMetadata, PalletMetadata};
 use parity_scale_codec::Encode as _;
 use sc_transaction_pool_api::{
     ChainEvent, InPoolTransaction as _, MaintainedTransactionPool as _, TransactionPool as _,
@@ -101,9 +102,25 @@ fn exports(
             ("TaggedTransactionQueue", validation),
         ],
     );
+    // reason: a minimum period no slot start reaches gives each pending block its predicted
+    // timestamp rather than the reused start of its slot.
+    let metadata = runtime::pallets_metadata(vec![PalletMetadata {
+        name: "Timestamp",
+        storage: None,
+        calls: None,
+        event: None,
+        constants: vec![PalletConstantMetadata {
+            name: "MinimumPeriod",
+            ty: scale_info::meta_type::<u64>(),
+            value: u64::MAX.encode(),
+            docs: Vec::new(),
+        }],
+        error: None,
+        index: 1,
+    }]);
     [
         ("Core_version", version.encode()),
-        ("Metadata_metadata", runtime::empty_metadata().encode().encode()),
+        ("Metadata_metadata", metadata.encode().encode()),
         ("AuraApi_slot_duration", 6_000_u64.encode()),
         ("Core_initialize_block", ExtrinsicInclusionMode::AllExtrinsics.encode()),
         ("BlockBuilder_inherent_extrinsics", inherents.encode()),

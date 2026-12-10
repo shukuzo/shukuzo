@@ -707,7 +707,7 @@ fn changes(
         history.core().lease(range.start().saturating_sub(1))
     };
     let mut ordered = RunBuilder::in_memory(*range.start(), Some(budget), Arc::new(lease))?;
-    let wanted = history.wanted(entry, range)?.kind(occurrence);
+    let wanted = history.wanted(entry, range, occurrence)?;
     derive(history, wanted, prefixes, &mut ordered, Some(budget), Some(active))?;
     ordered.finish()
 }
