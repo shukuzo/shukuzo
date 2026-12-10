@@ -376,6 +376,68 @@ async fn non_log_subscriptions_ignore_log_selector_conflicts() {
     );
 }
 
+/// Opened by the test that reads the gated clock once its log query waits on it.
+static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static ENTERED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The test clock, read once the gate opens.
+fn gated() -> std::time::Instant {
+    ENTERED.notify_one();
+    drop(GATE.blocking_lock());
+    crate::rpc::tests::clock()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
+    let node = native(false);
+    let number = installed(&node, 11, Some(receipts(11)));
+    let pool = Arc::new(tokio::sync::Semaphore::new(2));
+    let input = crate::rpc::server::input().unwrap();
+    let simulation = crate::rpc::tests::simulation(node.calls(), Arc::clone(&pool), input);
+    let mut module = crate::rpc::eth::read::stored(simulation, gated).unwrap();
+    let _ = module.register_method("ping", |_, _, _| true).unwrap();
+    let runtime = tokio::runtime::Handle::current();
+    let configuration = crate::rpc::server::tests::configuration();
+    let (server, _methods) = crate::rpc::server::start(
+        &Arc::downgrade(&node.store),
+        crate::rpc::server::bind(&configuration, &runtime).unwrap(),
+        None,
+        &runtime,
+        module,
+        Vec::new(),
+        None,
+        Arc::clone(&pool),
+        1,
+        crate::sockets::FIRST_REQUEST,
+        shukuzo_store::SeedableRandomState::fixed(),
+    )
+    .unwrap();
+    let address = server.listen_addrs()[0];
+    let post = |method: &str, params: Value| {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+        async move {
+            let host = address.to_string();
+            let body = bytes::Bytes::from(request);
+            crate::rpc::server::tests::http(address, http::Method::POST, "/", &host, body).await
+        }
+    };
+    let gate = GATE.lock().await;
+    let block = format!("{number:#x}");
+    let logs = tokio::spawn(post(METHOD, json!([{"fromBlock":block,"toBlock":block}])));
+    tokio::time::timeout(crate::rpc::eth::tests::ANSWER, ENTERED.notified()).await.unwrap();
+    assert_eq!(pool.available_permits(), 1);
+    let ping = tokio::time::timeout(crate::rpc::eth::tests::ANSWER, post("ping", json!([])))
+        .await
+        .unwrap();
+    let ping: Value = serde_json::from_slice(ping.body()).unwrap();
+    assert_eq!(ping["result"], true, "{ping}");
+    assert!(!logs.is_finished());
+    drop(gate);
+    let logs = tokio::time::timeout(crate::rpc::eth::tests::ANSWER, logs).await.unwrap().unwrap();
+    let logs: Value = serde_json::from_slice(logs.body()).unwrap();
+    assert_eq!(logs["result"].as_array().map(Vec::len), Some(4), "{logs}");
+}
+
 /// Serves the Ethereum and SDK chain/state subscriptions on a connection with three call slots.
 fn subscription_server(
     node: &Native,

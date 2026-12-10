@@ -166,7 +166,7 @@ async fn load(vector: &Value) -> (Native, RpcModule<()>) {
         hash
     );
     assert_eq!(simulation.pool.status().ready, 1);
-    let rpc = crate::rpc::eth::read::module(simulation, crate::rpc::tests::clock).unwrap();
+    let rpc = crate::rpc::eth::read::module(simulation).unwrap();
     (node, rpc)
 }
 
@@ -236,7 +236,7 @@ async fn block_passes_all_ready_extrinsics_before_the_futures() {
     let status = simulation.pool.status();
     assert_eq!(status.ready, 3);
     assert_eq!(status.future, 2);
-    let rpc = crate::rpc::eth::read::module(simulation, crate::rpc::tests::clock).unwrap();
+    let rpc = crate::rpc::eth::read::module(simulation).unwrap();
     let pending = result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
     assert_eq!(pending["number"], "0xb");
 }

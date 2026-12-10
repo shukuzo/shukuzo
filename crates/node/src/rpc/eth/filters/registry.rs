@@ -1,5 +1,6 @@
 use crate::rpc::RpcError;
-use crate::rpc::eth::filters::Cursor;
+use crate::rpc::eth::filters::Progress;
+use crate::rpc::eth::logs::Filter;
 use core::hash::BuildHasherDefault;
 use core::time::Duration;
 use futures::FutureExt as _;
@@ -33,14 +34,20 @@ struct Entry {
     lease: Arc<Lease>,
 }
 
+/// A filter's fixed predicate beside its delivery progress, which polls take in turn.
 pub(crate) struct Lease {
-    cursor: tokio::sync::Mutex<Cursor>,
+    filter: Option<Filter>,
+    progress: tokio::sync::Mutex<Progress>,
     _charge: Charge,
 }
 
 impl Lease {
-    pub(crate) fn cursor(&self) -> &tokio::sync::Mutex<Cursor> {
-        &self.cursor
+    pub(crate) fn filter(&self) -> Option<&Filter> {
+        self.filter.as_ref()
+    }
+
+    pub(crate) fn progress(&self) -> &tokio::sync::Mutex<Progress> {
+        &self.progress
     }
 }
 
@@ -76,7 +83,8 @@ impl Registry {
         client: Option<ConnectionId>,
         maximum: usize,
         charge: Charge,
-        cursor: Cursor,
+        filter: Option<Filter>,
+        progress: Progress,
     ) -> Result<U256, RpcError> {
         let mut entries = self.entries.lock();
         if entries.clients.get(&client).copied().unwrap_or(0) >= maximum {
@@ -96,7 +104,11 @@ impl Registry {
             Entry {
                 owner: client,
                 touched: Instant::now(),
-                lease: Arc::new(Lease { cursor: tokio::sync::Mutex::new(cursor), _charge: charge }),
+                lease: Arc::new(Lease {
+                    filter,
+                    progress: tokio::sync::Mutex::new(progress),
+                    _charge: charge,
+                }),
             },
         );
         if !entries.expiring {
@@ -128,7 +140,7 @@ impl Registry {
     pub(crate) fn lease(&self, id: usize) -> Result<Arc<Lease>, RpcError> {
         let mut entries = self.entries.lock();
         if let Some(entry) = entries.records.get(&id)
-            && (entry.touched.elapsed() < IDLE || entry.lease.cursor.try_lock().is_err())
+            && (entry.touched.elapsed() < IDLE || entry.lease.progress.try_lock().is_err())
         {
             return Ok(Arc::clone(&entry.lease));
         }
@@ -145,7 +157,7 @@ impl Registry {
     pub(crate) fn uninstall(&self, id: usize) -> Result<bool, RpcError> {
         let mut entries = self.entries.lock();
         let Some(entry) = entries.remove(id) else { return Err(missing(id)) };
-        if entry.touched.elapsed() >= IDLE && entry.lease.cursor.try_lock().is_ok() {
+        if entry.touched.elapsed() >= IDLE && entry.lease.progress.try_lock().is_ok() {
             return Err(missing(id));
         }
         Ok(true)
@@ -158,7 +170,7 @@ impl Registry {
         for (id, entry) in &entries.records {
             let elapsed = entry.touched.elapsed();
             if elapsed >= IDLE {
-                if entry.lease.cursor.try_lock().is_ok() {
+                if entry.lease.progress.try_lock().is_ok() {
                     expired.push(*id);
                 }
             } else {

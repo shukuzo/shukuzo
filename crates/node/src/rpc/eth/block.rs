@@ -18,12 +18,11 @@ pub(crate) mod methods;
 /// The message of a request's first read, which a refused state carries.
 pub(crate) const VERSION_FAILED: &str = "Fetch runtime version failed";
 
-pub(crate) async fn transaction_count(
+pub(crate) fn transaction_count(
     calls: &RuntimeCalls,
-    extensions: &Extensions,
     selector: &BlockNumberOrHash,
 ) -> Result<Option<U256>, RpcError> {
-    let (at, complete) = selected(calls, extensions, selector).await?;
+    let (at, complete) = selected(calls, selector)?;
     count_at(calls, &at, complete)
 }
 
@@ -47,15 +46,14 @@ fn encode<T: Encodable>(value: &T) -> Bytes {
     Bytes(Vec::from(&value.rlp_bytes()[..]))
 }
 
-pub(crate) async fn raw_header(
+pub(crate) fn raw_header(
     calls: &RuntimeCalls,
-    extensions: &Extensions,
     selector: &BlockNumberOrHash,
 ) -> Result<Option<Bytes>, RpcError> {
     if matches!(selector, BlockNumberOrHash::Pending) {
         return Ok(None);
     }
-    let (at, complete) = selected(calls, extensions, selector).await?;
+    let (at, complete) = selected(calls, selector)?;
     let header = match complete {
         Some(Either::Right(block)) => Some(block.header),
         Some(Either::Left(_)) | None => stored::header(calls, &at)?,
@@ -63,57 +61,42 @@ pub(crate) async fn raw_header(
     Ok(header.as_ref().map(encode))
 }
 
-pub(crate) async fn raw(
+pub(crate) fn raw(
     calls: &RuntimeCalls,
-    extensions: &Extensions,
     selector: &BlockNumberOrHash,
 ) -> Result<Option<Bytes>, RpcError> {
     if matches!(selector, BlockNumberOrHash::Pending) {
         return Ok(None);
     }
-    Ok(included(calls, extensions, selector).await?.as_ref().map(encode))
+    Ok(included(calls, selector)?.as_ref().map(encode))
 }
 
-pub(crate) async fn raw_receipts(
+pub(crate) fn raw_receipts(
     calls: &RuntimeCalls,
-    extensions: &Extensions,
     selector: &BlockNumberOrHash,
 ) -> Result<Vec<Bytes>, RpcError> {
     if matches!(selector, BlockNumberOrHash::Pending) {
         return Ok(Vec::new());
     }
-    let at = {
-        let _permits_guard = match extensions.get::<Connection>() {
-            Some(connection) => Some(connection.acquire().await),
-            None => None,
-        };
-        hash(calls, selector)?
-    };
-    let receipts = stored::receipts(calls, &at)?;
+    let receipts = stored::receipts(calls, &hash(calls, selector)?)?;
     Ok(receipts.iter().map(|receipt| Bytes(Vec::from(receipt.encode()))).collect())
 }
 
-async fn included(
+fn included(
     calls: &RuntimeCalls,
-    extensions: &Extensions,
     selector: &BlockNumberOrHash,
 ) -> Result<Option<BlockV3>, RpcError> {
-    let (at, complete) = selected(calls, extensions, selector).await?;
+    let (at, complete) = selected(calls, selector)?;
     match complete {
         Some(Either::Right(block)) => Ok(Some(block)),
         Some(Either::Left(_)) | None => stored::block(calls, &at),
     }
 }
 
-pub(crate) async fn selected(
+pub(crate) fn selected(
     calls: &RuntimeCalls,
-    extensions: &Extensions,
     selector: &BlockNumberOrHash,
 ) -> Result<(H256, Option<digest::Block>), RpcError> {
-    let _permits_guard = match extensions.get::<Connection>() {
-        Some(connection) => Some(connection.acquire().await),
-        None => None,
-    };
     let at = hash(calls, selector)?;
     Ok((at, digest_at(calls, &at)?))
 }

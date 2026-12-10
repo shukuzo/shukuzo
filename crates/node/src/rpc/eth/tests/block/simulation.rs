@@ -229,8 +229,7 @@ async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
         Arc::clone(&node.pool),
         Arc::new(Budget::new(1 << 20).unwrap()),
     );
-    let rpc =
-        crate::rpc::eth::read::module(Arc::clone(&simulation), crate::rpc::tests::clock).unwrap();
+    let rpc = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
     let expected_quote = U256::from(100);
     let applied_quote = U256::from(200);
     let extrinsic = shukuzo_test_support::generated::development::extrinsic(37);
@@ -335,8 +334,7 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
         Arc::clone(&node.pool),
         Arc::new(Budget::new(1 << 20).unwrap()),
     );
-    let mut rpc =
-        crate::rpc::eth::read::module(Arc::clone(&simulation), crate::rpc::tests::clock).unwrap();
+    let mut rpc = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
     rpc.merge(crate::rpc::eth::submit::module(node.calls(), Arc::clone(&simulation.pool)).unwrap())
         .unwrap();
     let mut fixture = typed(11);
@@ -447,7 +445,7 @@ async fn a_failed_pending_block_runtime_call_names_the_operation() {
         Arc::clone(&node.pool),
         Arc::new(Budget::new(1 << 20).unwrap()),
     );
-    let rpc = crate::rpc::eth::read::module(simulation, crate::rpc::tests::clock).unwrap();
+    let rpc = crate::rpc::eth::read::module(simulation).unwrap();
     let code = runtime::module(&exports(11, 6));
     let _ = import_storage(&node, vec![(CODE.to_vec(), Some(code))]);
     let answer = response(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
@@ -468,8 +466,7 @@ async fn a_pending_block_requires_serving_capacity_before_running() {
         Arc::clone(&node.pool),
         Arc::new(Budget::new(1 << 20).unwrap()),
     );
-    let rpc =
-        crate::rpc::eth::read::module(Arc::clone(&simulation), crate::rpc::tests::clock).unwrap();
+    let rpc = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
     let mut exports = exports(11, 6).to_vec();
     exports.extend([
         (

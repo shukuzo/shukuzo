@@ -12,7 +12,7 @@ use jsonrpsee::core::server::ConnectionId;
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::{Extensions, RpcModule};
 pub(crate) use registry::Owner;
-use registry::Registry;
+use registry::{Lease, Registry};
 use route::Head;
 use sc_transaction_pool_api::InPoolTransaction as _;
 use serde::Deserialize;
@@ -28,12 +28,7 @@ use tokio::sync::broadcast;
 mod registry;
 pub(crate) mod route;
 
-pub(crate) struct Cursor {
-    filter: Option<Filter>,
-    progress: Progress,
-}
-
-enum Progress {
+pub(crate) enum Progress {
     Chain {
         created: u32,
         delivered: Option<u32>,
@@ -91,56 +86,42 @@ pub(crate) fn module(
                 parameters(&params, |seq| Ok(Predicate { filter: seq.next().map_err(Box::new)? }))?;
             let filter = named.filter;
             filter.validate_selectors()?;
-            Ok(filters.chain(Some(filter)))
+            Ok((Some(filter), filters.chain()))
         })
     })?;
     let _ = module.register_method("eth_newBlockFilter", |_, filters, ext| {
-        filters.create(ext, "", |_| Ok(filters.chain(None)))
+        filters.create(ext, "", |_| Ok((None, filters.chain())))
     })?;
     let _ = module.register_method("eth_newPendingTransactionFilter", |_, filters, ext| {
         filters.create(ext, "", |budget| {
-            Ok(Cursor {
-                filter: None,
-                progress: Progress::Pending {
-                    events: filters.pool.subscribe_ready(),
-                    waiting: Vec::new(),
-                    charge: budget.charge(0)?,
-                    lost: false,
-                },
-            })
+            let progress = Progress::Pending {
+                events: filters.pool.subscribe_ready(),
+                waiting: Vec::new(),
+                charge: budget.charge(0)?,
+                lost: false,
+            };
+            Ok((None, progress))
         })
     })?;
     let _ = module.register_method("eth_uninstallFilter", |params, filters, _| {
         filters.leases.uninstall(id(&params)?)
     })?;
     polls(&mut module)?;
-    Ok(crate::rpc::answer::memo(
-        module.remove_context(),
-        &["eth_getFilterChanges", "eth_getFilterLogs"],
-    ))
+    Ok(crate::rpc::answer::memo(module.remove_context(), &["eth_getFilterChanges"]))
 }
 
 fn polls(module: &mut RpcModule<Filters>) -> Result<(), RegisterMethodError> {
-    let _ = module.register_async_method("eth_getFilterLogs", async |params, filters, ext| {
+    let _ = module.register_blocking_method("eth_getFilterLogs", |params, filters, ext| {
         let id = id(&params)?;
         let lease = filters.leases.lease(id)?;
-        let cursor = lease.cursor().lock().await;
-        let Some(filter) = &cursor.filter else {
+        let Some(filter) = lease.filter() else {
             return Err(RpcError::Refuse(Box::new(ErrorObjectOwned::owned(
                 -32603,
                 format!("Filter id {id} is not a Log filter."),
                 None::<()>,
             ))));
         };
-        let Ok(result) = tokio::time::timeout(
-            logs::TIMEOUT,
-            logs::query(&filters.calls, &ext, filter, filters.clock),
-        )
-        .await
-        else {
-            return Err(RpcError::from(EthError::Internal("query timeout of 10 seconds exceeded")));
-        };
-        let rows = result?;
+        let rows = logs::query(&filters.calls, &ext, filter, filters.clock)?;
         filters.leases.renewed(id);
         Ok(rows)
     })?;
@@ -148,10 +129,10 @@ fn polls(module: &mut RpcModule<Filters>) -> Result<(), RegisterMethodError> {
         module.register_async_method("eth_getFilterChanges", async |params, filters, ext| {
             let id = id(&params)?;
             let lease = filters.leases.lease(id)?;
-            let mut cursor = lease.cursor().lock().await;
+            let mut progress = lease.progress().lock().await;
             let Ok(result) = tokio::time::timeout(
                 logs::TIMEOUT,
-                changes(&filters.calls, &ext, &mut cursor, filters.clock),
+                changes(&filters.calls, &ext, lease.filter(), &mut progress, filters.clock),
             )
             .await
             else {
@@ -167,14 +148,11 @@ fn polls(module: &mut RpcModule<Filters>) -> Result<(), RegisterMethodError> {
 }
 
 impl Filters {
-    fn chain(&self, filter: Option<Filter>) -> Cursor {
-        Cursor {
-            filter,
-            progress: Progress::Chain {
-                created: self.calls.client.info().best_number,
-                delivered: None,
-                previous: None,
-            },
+    fn chain(&self) -> Progress {
+        Progress::Chain {
+            created: self.calls.client.info().best_number,
+            delivered: None,
+            previous: None,
         }
     }
 
@@ -182,26 +160,28 @@ impl Filters {
         &self,
         ext: &Extensions,
         input: &str,
-        make: impl FnOnce(&Arc<Budget>) -> Result<Cursor, RpcError>,
+        make: impl FnOnce(&Arc<Budget>) -> Result<(Option<Filter>, Progress), RpcError>,
     ) -> Result<U256, RpcError> {
         let owner = ext.get::<Owner>().unwrap_or(&self.local);
-        let base = size_of::<Cursor>() + 16 * size_of::<usize>();
+        let base = size_of::<Lease>() + 16 * size_of::<usize>();
         let decode = Filter::decode_limit(input);
         let mut charge = owner.budget.charge(base.checked_add(decode).ok_or(RpcError::Busy)?)?;
-        let cursor = make(&owner.budget)?;
-        let retained = cursor.filter.as_ref().map(Filter::allocated).unwrap_or(0);
+        let (filter, progress) = make(&owner.budget)?;
+        let retained = filter.as_ref().map(Filter::allocated).unwrap_or(0);
         charge.resize(base.checked_add(retained).ok_or(RpcError::Busy)?)?;
-        self.leases.create(ext.get::<ConnectionId>().copied(), owner.maximum, charge, cursor)
+        let client = ext.get::<ConnectionId>().copied();
+        self.leases.create(client, owner.maximum, charge, filter, progress)
     }
 }
 
 async fn changes(
     calls: &RuntimeCalls,
     ext: &Extensions,
-    cursor: &mut Cursor,
+    filter: Option<&Filter>,
+    progress: &mut Progress,
     clock: fn() -> Instant,
 ) -> Result<Box<RawValue>, RpcError> {
-    match (&mut cursor.progress, &cursor.filter) {
+    match (progress, filter) {
         (Progress::Pending { events, waiting, lost, charge }, _) => {
             let maximum = logs::limit(ext).maximum();
             pending(calls, ext, events, waiting, lost, charge, maximum).await

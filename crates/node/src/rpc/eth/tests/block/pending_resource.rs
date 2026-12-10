@@ -118,17 +118,18 @@ async fn pending_requests_keep_the_original_timestamp_when_slot_start_is_too_ear
 }
 
 fn pending_module(simulation: &Simulation, timestamp: fn() -> u64) -> RpcModule<()> {
-    crate::rpc::eth::read::module(
-        Arc::new(Simulation {
-            calls: simulation.calls.clone(),
-            pool: Arc::clone(&simulation.pool),
-            serving: Arc::clone(&simulation.serving),
-            input: Arc::clone(&simulation.input),
-            timestamp,
-        }),
-        crate::rpc::tests::clock,
-    )
-    .unwrap()
+    let simulation = Arc::new(Simulation {
+        calls: simulation.calls.clone(),
+        pool: Arc::clone(&simulation.pool),
+        serving: Arc::clone(&simulation.serving),
+        input: Arc::clone(&simulation.input),
+        timestamp,
+    });
+    let mut module = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
+    module
+        .merge(crate::rpc::eth::read::stored(simulation, crate::rpc::tests::clock).unwrap())
+        .unwrap();
+    module
 }
 
 async fn pending_balance(rpc: &RpcModule<()>) -> Value {

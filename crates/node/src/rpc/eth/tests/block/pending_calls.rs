@@ -74,7 +74,7 @@ async fn pending_nonce_advances_only_matching_first_ready_tags() {
     assert_eq!((status.ready, status.future), (6, 1));
     let ready: Vec<_> = simulation.pool.ready().map(|transaction| *transaction.hash()).collect();
     assert_eq!(ready, ordered[..6]);
-    let rpc = crate::rpc::eth::read::module(simulation, crate::rpc::tests::clock).unwrap();
+    let rpc = crate::rpc::eth::read::module(simulation).unwrap();
     assert_eq!(result(&rpc, "eth_getTransactionCount", json!([account, "latest"])).await, "0x7");
     assert_eq!(result(&rpc, "eth_getTransactionCount", json!([account, "pending"])).await, "0x9");
     assert_eq!(result(&rpc, "eth_getTransactionCount", json!([other, "pending"])).await, "0x9");
@@ -389,7 +389,7 @@ async fn pending_applies_a_dependent_after_rolling_back_its_invalid_provider() {
     submit(&simulation, best, dependent).await;
     let ready: Vec<_> = simulation.pool.ready().map(|transaction| *transaction.hash()).collect();
     assert_eq!(ready, expected);
-    let rpc = crate::rpc::eth::read::module(simulation, crate::rpc::tests::clock).unwrap();
+    let rpc = crate::rpc::eth::read::module(simulation).unwrap();
     let sender = H160::repeat_byte(1);
     assert_eq!(result(&rpc, "eth_getBalance", json!([sender, "latest"])).await, "0x0");
     assert_eq!(result(&rpc, "eth_getBalance", json!([sender, "pending"])).await, "0xa411");
@@ -667,7 +667,7 @@ async fn pending_rolls_back_the_invalid_inherent_and_applies_the_next_one() {
     let inherents = [extrinsic(37), extrinsic(38)];
     let best = import_storage(&node, execution_runtime(6, 60_000, 40_000, true, &inherents)).hash();
     simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
-    let rpc = crate::rpc::eth::read::module(simulation, crate::rpc::tests::clock).unwrap();
+    let rpc = crate::rpc::eth::read::module(simulation).unwrap();
     let sender = H160::repeat_byte(1);
     assert_eq!(result(&rpc, "eth_getBalance", json!([sender, "latest"])).await, "0x0");
     assert_eq!(result(&rpc, "eth_getBalance", json!([sender, "pending"])).await, "0xa411");

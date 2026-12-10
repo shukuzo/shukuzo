@@ -1,4 +1,4 @@
-use super::{Cursor, Registry};
+use super::Registry;
 use crate::rpc::eth::filters::Progress;
 use sp_core::U256;
 use std::collections::BTreeSet;
@@ -39,11 +39,8 @@ fn registry(tasks: &sc_service::TaskManager, seed: [u64; 2]) -> Arc<Registry> {
 
 fn issue(registry: &Arc<Registry>) -> U256 {
     let budget = crate::rpc::server::input().unwrap();
-    let cursor = Cursor {
-        filter: None,
-        progress: Progress::Chain { created: 0, delivered: None, previous: None },
-    };
-    registry.create(None, 1, budget.charge(0).unwrap(), cursor).unwrap()
+    let progress = Progress::Chain { created: 0, delivered: None, previous: None };
+    registry.create(None, 1, budget.charge(0).unwrap(), None, progress).unwrap()
 }
 
 #[tokio::test]

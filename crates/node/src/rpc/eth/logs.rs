@@ -33,7 +33,7 @@ pub(crate) fn module(
     clock: fn() -> Instant,
 ) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = RpcModule::new((runtime_calls, clock));
-    let _ = module.register_async_method("eth_getLogs", async |params, context, ext| {
+    let _ = module.register_blocking_method("eth_getLogs", |params, context, ext| {
         let (calls, now) = context.as_ref();
         let _filter_guard = ext
             .get::<crate::rpc::eth::filters::Owner>()
@@ -42,12 +42,7 @@ pub(crate) fn module(
         let named = parameters(&params, |sequence| {
             Ok(Arguments { filter: sequence.next().map_err(Box::new)? })
         })?;
-        let Ok(result) =
-            tokio::time::timeout(TIMEOUT, query(calls, &ext, &named.filter, *now)).await
-        else {
-            return Err(RpcError::from(EthError::Internal("query timeout of 10 seconds exceeded")));
-        };
-        result
+        query(calls, &ext, &named.filter, *now)
     })?;
     Ok(module.remove_context())
 }
@@ -130,7 +125,7 @@ fn range(calls: &RuntimeCalls, filter: &Filter) -> Result<Option<Range>, RpcErro
     Ok(Some(Range { tip: hash, blocks: u64::from(to) - u64::from(from) + 1, first }))
 }
 
-pub(crate) async fn query(
+pub(crate) fn query(
     calls: &RuntimeCalls,
     extensions: &Extensions,
     filter: &Filter,
@@ -149,7 +144,7 @@ pub(crate) async fn query(
         let block_start = output.rows.len();
         // The parent chain is stable even across a reorg. Reverse each block's rows here,
         // then the whole result, to return ascending blocks with their original log order.
-        native = output.append(calls, extensions, filter, &native, LogInclusion::Included).await?;
+        native = output.block(calls, extensions, filter, &native, LogInclusion::Included)?;
         output
             .rows
             .get_mut(block_start..)
@@ -196,8 +191,29 @@ impl Output {
         self.rows
     }
 
-    /// Appends the logs of block `native` that `filter` matches and answers its parent.
+    /// Appends the logs of block `native` that `filter` matches and answers its parent,
+    /// admitted as a subscription's read.
     pub(crate) async fn append(
+        &mut self,
+        calls: &RuntimeCalls,
+        extensions: &Extensions,
+        filter: &Filter,
+        native: &H256,
+        presence: LogInclusion,
+    ) -> Result<H256, RpcError> {
+        let parent = subscription_read(extensions, || {
+            self.block(calls, extensions, filter, native, presence)
+        })
+        .await?;
+        let subscription = extensions.get::<Arc<Subscription>>();
+        if subscription.is_some() {
+            timed(self.start + wait_time(subscription), (self.clock)())?;
+        }
+        Ok(parent)
+    }
+
+    /// Appends the logs of block `native` that `filter` matches and answers its parent.
+    fn block(
         &mut self,
         calls: &RuntimeCalls,
         extensions: &Extensions,
@@ -210,46 +226,40 @@ impl Output {
         let Self { rows, bytes, start, clock, bloom } = self;
         let subscription = extensions.get::<Arc<Subscription>>();
         let mut adjusted = None;
-        let parent = subscription_read(extensions, || {
-            let header =
-                calls.client.header(*native).map_err(read)?.ok_or(EthError::MissingHeader)?;
-            receipt::logs(calls, native, &header, bloom, |log| {
-                let start = adjusted.get_or_insert_with(|| *start + wait_time(subscription));
-                timed(*start, clock())?;
-                if !filter.matches(&log.source.address, &log.source.topics) {
-                    return Ok(());
-                }
-                if rows.len() == MAX_LOGS {
-                    return Err(RpcError::from(EthError::Internal(
-                        "query returned more than 10000 results",
-                    )));
-                }
-                let payload =
-                    log.source.data.len().saturating_mul(2).saturating_add(
-                        log.source.topics.len().saturating_mul(2 * H256::len_bytes()),
-                    );
-                if (*bytes).saturating_add(payload) > maximum {
-                    return Err(RpcError::Exceeded { maximum });
-                }
-                let row = serde_json::value::to_raw_value(&log.json(presence))
-                    .map_err(RpcError::Encode)?;
-                let next = (*bytes)
-                    .saturating_add(usize::from(!rows.is_empty()))
-                    .saturating_add(row.get().len());
-                if !response.fits(next) {
-                    return Err(RpcError::Exceeded { maximum });
-                }
-                rows.push(row);
-                *bytes = next;
-                Ok(())
-            })?;
-            Ok(header.parent_hash)
-        })
-        .await?;
-        if subscription.is_some() {
-            timed(self.start + wait_time(subscription), (self.clock)())?;
-        }
-        Ok(parent)
+        let header = calls.client.header(*native).map_err(read)?.ok_or(EthError::MissingHeader)?;
+        receipt::logs(calls, native, &header, bloom, |log| {
+            let start = adjusted.get_or_insert_with(|| *start + wait_time(subscription));
+            timed(*start, clock())?;
+            if !filter.matches(&log.source.address, &log.source.topics) {
+                return Ok(());
+            }
+            if rows.len() == MAX_LOGS {
+                return Err(RpcError::from(EthError::Internal(
+                    "query returned more than 10000 results",
+                )));
+            }
+            let payload = log
+                .source
+                .data
+                .len()
+                .saturating_mul(2)
+                .saturating_add(log.source.topics.len().saturating_mul(2 * H256::len_bytes()));
+            if (*bytes).saturating_add(payload) > maximum {
+                return Err(RpcError::Exceeded { maximum });
+            }
+            let row =
+                serde_json::value::to_raw_value(&log.json(presence)).map_err(RpcError::Encode)?;
+            let next = (*bytes)
+                .saturating_add(usize::from(!rows.is_empty()))
+                .saturating_add(row.get().len());
+            if !response.fits(next) {
+                return Err(RpcError::Exceeded { maximum });
+            }
+            rows.push(row);
+            *bytes = next;
+            Ok(())
+        })?;
+        Ok(header.parent_hash)
     }
 }
 

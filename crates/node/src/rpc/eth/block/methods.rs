@@ -67,12 +67,6 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
                 .ok_or(EthError::Internal("Ethereum receipt occurrence is missing"))?;
             Ok(Some(receipt))
         })?;
-    let _ = module.register_async_method("debug_getRawTransaction", async |params, calls, _| {
-        let request = parameters(&params, |sequence| {
-            Ok(HashParams { hash: sequence.next().map_err(Box::new)? })
-        })?;
-        crate::rpc::eth::transaction::raw(&calls, &request.hash)
-    })?;
     Ok(())
 }
 

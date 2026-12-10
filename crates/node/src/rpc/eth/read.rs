@@ -61,36 +61,85 @@ struct StorageAtParams {
     number_or_hash: Option<BlockNumberOrHash>,
 }
 
-/// The Ethereum chain, pool and account reads.
-pub(crate) fn module(
-    context: Arc<Simulation>,
-    clock: fn() -> std::time::Instant,
-) -> Result<RpcModule<()>, RegisterMethodError> {
+/// The Ethereum chain, pool and account reads that answer through the runtime-call memo.
+pub(crate) fn module(context: Arc<Simulation>) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = RpcModule::new(context.calls.clone());
     register_blocks(&mut module)?;
     super::block::methods::register(&mut module)?;
     super::fee::history::register(&mut module)?;
-    module.merge(crate::rpc::eth::logs::module(context.calls.clone(), clock)?)?;
     register_chain(&mut module)?;
     let mut selected = RpcModule::from_arc(context);
     register_accounts(&mut selected)?;
-    register_pending_blocks(&mut selected)?;
     super::block::methods::by_number(&mut selected)?;
     module.merge(selected.remove_context())?;
     Ok(module.remove_context())
 }
 
-/// The reads of a block and of its transactions.
-fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterMethodError> {
-    let _ = module.register_async_method(
+/// The reads of stored blocks and logs alone, answered on the blocking pool.
+pub(crate) fn stored(
+    simulation: Arc<Simulation>,
+    clock: fn() -> std::time::Instant,
+) -> Result<RpcModule<()>, RegisterMethodError> {
+    let logs = crate::rpc::eth::logs::module(simulation.calls.clone(), clock)?;
+    let mut module = RpcModule::from_arc(simulation);
+    let _ = module.register_blocking_method(
         "eth_getBlockTransactionCountByHash",
-        async |params, calls, _| {
+        |params, context, _| {
             let named =
                 parameters(&params, |seq| Ok(HashParams { hash: seq.next().map_err(Box::new)? }))?;
-            let Some(native) = super::block::by_hash(&calls, &named.hash)? else { return Ok(None) };
-            super::block::count_at(&calls, &native, super::block::digest_at(&calls, &native)?)
+            let calls = &context.calls;
+            let Some(native) = super::block::by_hash(calls, &named.hash)? else { return Ok(None) };
+            super::block::count_at(calls, &native, super::block::digest_at(calls, &native)?)
         },
     )?;
+    let _ = module.register_blocking_method(
+        "eth_getBlockTransactionCountByNumber",
+        |params, context, _| {
+            let named = parameters(&params, |sequence| {
+                Ok(NumberOrHashParams { number_or_hash: sequence.next().map_err(Box::new)? })
+            })?;
+            if matches!(named.number_or_hash, BlockNumberOrHash::Pending) {
+                return Ok(Some(U256::from(context.pool.status().ready)));
+            }
+            transaction_count(&context.calls, &named.number_or_hash)
+        },
+    )?;
+    let _ = module.register_blocking_method("debug_getRawHeader", |params, context, _| {
+        let named = parameters(&params, |sequence| {
+            Ok(NumberParams { number: sequence.next().map_err(Box::new)? })
+        })?;
+        raw_header(&context.calls, &named.number)
+    })?;
+    let _ = module.register_blocking_method("debug_getRawBlock", |params, context, _| {
+        let named = parameters(&params, |sequence| {
+            Ok(NumberParams { number: sequence.next().map_err(Box::new)? })
+        })?;
+        crate::rpc::eth::block::raw(&context.calls, &named.number)
+    })?;
+    let _ = module.register_blocking_method("debug_getRawReceipts", |params, context, _| {
+        let named = parameters(&params, |sequence| {
+            Ok(NumberParams { number: sequence.next().map_err(Box::new)? })
+        })?;
+        raw_receipts(&context.calls, &named.number)
+    })?;
+    let _ = module.register_blocking_method("debug_getRawTransaction", |params, context, _| {
+        let named =
+            parameters(&params, |seq| Ok(HashParams { hash: seq.next().map_err(Box::new)? }))?;
+        crate::rpc::eth::transaction::raw(&context.calls, &named.hash)
+    })?;
+    let _ = module.register_blocking_method("eth_coinbase", |_, context, _| {
+        let calls = &context.calls;
+        let header = super::stored::header(calls, &calls.client.info().best_hash)?;
+        let message = "fetching author through override failed";
+        let Some(header) = header else { return Err(RpcError::from(EthError::Internal(message))) };
+        Ok::<H160, RpcError>(header.beneficiary)
+    })?;
+    module.merge(logs)?;
+    Ok(module.remove_context())
+}
+
+/// The reads of a transaction of a block named by its hash or number.
+fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterMethodError> {
     let _ = module.register_async_method(
         "eth_getTransactionByBlockHashAndIndex",
         async |params, calls, ext| {
@@ -112,31 +161,9 @@ fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterM
             .await
         },
     )?;
-    let _ = module.register_async_method("debug_getRawHeader", async |params, calls, ext| {
-        let named = parameters(&params, |sequence| {
-            Ok(NumberParams { number: sequence.next().map_err(Box::new)? })
-        })?;
-        raw_header(&calls, &ext, &named.number).await
-    })?;
-    let _ = module.register_async_method("debug_getRawBlock", async |params, calls, ext| {
-        let named = parameters(&params, |sequence| {
-            Ok(NumberParams { number: sequence.next().map_err(Box::new)? })
-        })?;
-        crate::rpc::eth::block::raw(&calls, &ext, &named.number).await
-    })?;
-    let _ = module.register_async_method("debug_getRawReceipts", async |params, calls, ext| {
-        let named = parameters(&params, |sequence| {
-            Ok(NumberParams { number: sequence.next().map_err(Box::new)? })
-        })?;
-        raw_receipts(&calls, &ext, &named.number).await
-    })?;
-    Ok(())
-}
-
-fn register_pending_blocks(module: &mut RpcModule<Simulation>) -> Result<(), RegisterMethodError> {
     let _ = module.register_async_method(
         "eth_getTransactionByBlockNumberAndIndex",
-        async |params, context, ext| {
+        async |params, calls, ext| {
             let named = parameters(&params, |sequence| {
                 Ok(TransactionByNumberParams {
                     number_or_hash: sequence.next().map_err(Box::new)?,
@@ -146,32 +173,14 @@ fn register_pending_blocks(module: &mut RpcModule<Simulation>) -> Result<(), Reg
             if matches!(named.number_or_hash, BlockNumberOrHash::Pending) {
                 return Ok(None);
             }
-            by_number(&context.calls, &ext, &named.number_or_hash, named.index).await
-        },
-    )?;
-    let _ = module.register_async_method(
-        "eth_getBlockTransactionCountByNumber",
-        async |params, context, ext| {
-            let named = parameters(&params, |sequence| {
-                Ok(NumberOrHashParams { number_or_hash: sequence.next().map_err(Box::new)? })
-            })?;
-            if matches!(named.number_or_hash, BlockNumberOrHash::Pending) {
-                return Ok(Some(U256::from(context.pool.status().ready)));
-            }
-            transaction_count(&context.calls, &ext, &named.number_or_hash).await
+            by_number(&calls, &ext, &named.number_or_hash, named.index).await
         },
     )?;
     Ok(())
 }
 
-/// The reads of the chain's runtime configuration and of the best block's author.
+/// The reads of the chain's runtime configuration.
 fn register_chain(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterMethodError> {
-    let _ = module.register_async_method("eth_coinbase", async |_, calls, _| {
-        let header = super::stored::header(&calls, &calls.client.info().best_hash)?;
-        let message = "fetching author through override failed";
-        let Some(header) = header else { return Err(RpcError::from(EthError::Internal(message))) };
-        Ok::<H160, RpcError>(header.beneficiary)
-    })?;
     let _ = module.register_async_method("eth_chainId", async |_, calls, ext| {
         let id: u64 = query(
             &calls,

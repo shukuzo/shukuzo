@@ -37,7 +37,7 @@ pub(crate) async fn by_number(
     selector: &BlockNumberOrHash,
     index: Index,
 ) -> Result<Option<Value>, RpcError> {
-    let (block_hash, complete) = selected(calls, extensions, selector).await?;
+    let (block_hash, complete) = selected(calls, selector)?;
     at(calls, extensions, &block_hash, complete, index.get(), None).await
 }
 

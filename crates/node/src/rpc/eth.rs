@@ -375,9 +375,10 @@ pub(crate) fn module(
     clock: fn() -> std::time::Instant,
 ) -> Result<RpcModule<()>, RegisterMethodError> {
     let client = Arc::clone(&context.calls.client);
-    let read = read::module(Arc::clone(context), clock)?;
+    let read = read::module(Arc::clone(context))?;
     let memoized: Vec<_> = read.method_names().collect();
     let mut module = crate::rpc::answer::memo(read, &memoized);
+    module.merge(read::stored(Arc::clone(context), clock)?)?;
     module.merge(context.module()?)?;
     module.merge(stateless_module()?)?;
     let peers: Arc<dyn NetworkPeers + Send + Sync> = Arc::<dyn NetworkService>::clone(&network);
