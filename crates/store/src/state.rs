@@ -235,9 +235,9 @@ impl BlockOverlay {
     }
 }
 
-/// The state at one block, served through the SDK trie backend over `S`.
-pub struct BlockTrie<S: sp_state_machine::TrieBackendStorage<BlakeTwo256>> {
-    trie: TrieBackend<S, BlakeTwo256>,
+/// The state at one block, served through the SDK trie backend over [`FlatStorage`].
+pub struct BlockTrie {
+    trie: TrieBackend<FlatStorage, BlakeTwo256>,
     /// Observes the state's lifetime as an imported block's execution, where the client asked
     /// for it to execute one.
     _executing: Option<HistogramTimer>,
@@ -277,11 +277,13 @@ pub struct FlatStorage {
 
 /// Reusable rows of one captured state. Each iterator owns its inputs independently of this
 /// source and every other pass, including across finality, drain, closing and pruning.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug)]
 pub struct RowSource {
     state: FlatStorage,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl RowSource {
     /// Main-trie or child rows within `bounds`, in key order, with the stored hashing fact.
     /// The returned iterator borrows neither the source nor the supplied bounds or child.
@@ -429,7 +431,7 @@ pub(crate) fn entries(
 // reason: the SDK client's backend state is Send + Sync (`sc_client_api::Backend::State`).
 const _: fn() = || {
     fn send_sync<T: Send + Sync>() {}
-    send_sync::<BlockTrie<FlatStorage>>();
+    send_sync::<BlockTrie>();
 };
 
 /// The nibbles of an SDK node prefix.
@@ -599,9 +601,9 @@ pub(crate) fn hashed(version: StateVersion, length: usize) -> bool {
     clippy::multiple_inherent_impl,
     reason = "the backend's reads over the SDK's `Backend` are in `state/backend.rs`"
 )]
-impl<S: FlatBacking> BlockTrie<S> {
+impl BlockTrie {
     pub(crate) fn flat(&self) -> &FlatStorage {
-        self.trie.backend_storage().flat_storage()
+        self.trie.backend_storage()
     }
 
     /// The authenticated header root captured by this state.
@@ -614,10 +616,10 @@ impl<S: FlatBacking> BlockTrie<S> {
         self.flat().merkle()
     }
 
-    pub(crate) fn over(flat: S) -> Self {
-        let root = match &flat.flat_storage().unfinalized {
+    pub(crate) fn over(flat: FlatStorage) -> Self {
+        let root = match &flat.unfinalized {
             Some(applied) => applied.header_root,
-            None => flat.flat_storage().root,
+            None => flat.root,
         };
         Self { trie: TrieBackendBuilder::new(flat, root).build(), _executing: None, computed: None }
     }
@@ -648,8 +650,7 @@ impl<S: FlatBacking> BlockTrie<S> {
         let flat = self.flat();
         code::select(&flat.chain, &flat.runtimes, flat, context)
     }
-}
-impl BlockTrie<FlatStorage> {
+
     /// Prepares the code `identity` that a child's `changes` write over this state.
     pub(crate) fn prepare_written(
         &self,
@@ -675,6 +676,7 @@ impl BlockTrie<FlatStorage> {
     }
 
     /// Consumes this State into a reusable row source without acquiring another publication.
+    #[cfg(any(test, feature = "testing"))]
     pub fn into_row_source(self) -> RowSource {
         let mut state = self.trie.into_storage();
         state.cursor.clear();
@@ -767,6 +769,7 @@ impl BlockTrie<FlatStorage> {
 
     /// The state after `blocks` over this state, which no publication need hold: their held
     /// parts are made here.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn above(self, blocks: &[&Materialized]) -> Result<Self, StoreError> {
         let _ = self.following(blocks)?;
         let mut branch = Arc::clone(self.flat().branch());
@@ -872,18 +875,6 @@ impl crate::nodes::head::Source for FlatStorage {
 
     fn rows<'source>(&'source self, child: Option<&'source ChildInfo>) -> TrieRows<'source> {
         TrieRows { state: self, child }
-    }
-}
-
-/// A trie storage that reads through the flat storage it carries.
-pub trait FlatBacking: sp_state_machine::TrieBackendStorage<BlakeTwo256> {
-    /// The flat storage behind the trie storage.
-    fn flat_storage(&self) -> &FlatStorage;
-}
-
-impl FlatBacking for FlatStorage {
-    fn flat_storage(&self) -> &FlatStorage {
-        self
     }
 }
 

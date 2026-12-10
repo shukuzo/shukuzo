@@ -195,13 +195,7 @@ impl Bootstrapped {
         let header = block.finalized.header().clone();
         Archived {
             block: shukuzo_store::Candidate {
-                changes: Unfinalized::new(
-                    header,
-                    main,
-                    children,
-                    self.state_version,
-                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
-                ),
+                changes: Unfinalized::new(header, main, children, self.state_version),
                 body: block.body.encode(),
                 version: self.extrinsics_version,
             },

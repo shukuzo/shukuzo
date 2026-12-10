@@ -318,7 +318,6 @@ pub(crate) fn history_with_child_values(
                             )]
                         },
                         StateVersion::V1,
-                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: bodies[index].encode(),
                     version: StateVersion::V1,

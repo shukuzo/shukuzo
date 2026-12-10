@@ -688,7 +688,7 @@ impl sp_blockchain::Backend<shukuzo_core::block::Block> for Counted {
 impl sc_client_api::backend::Backend<shukuzo_core::block::Block> for Counted {
     type BlockImportOperation = shukuzo_store::BlockImportOperation;
     type Blockchain = Self;
-    type State = shukuzo_store::BlockTrie<shukuzo_store::FlatStorage>;
+    type State = shukuzo_store::BlockTrie;
     type OffchainStorage = sp_core::offchain::storage::InMemOffchainStorage;
 
     fn begin_operation(&self) -> sp_blockchain::Result<Self::BlockImportOperation> {

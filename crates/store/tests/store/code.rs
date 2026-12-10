@@ -493,13 +493,7 @@ fn attempt(
     let _import = store.import_lock().write();
     let _ = store.commit(
         shukuzo_store::Candidate {
-            changes: Unfinalized::new(
-                header.clone(),
-                changes,
-                Vec::new(),
-                StateVersion::V1,
-                shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
-            ),
+            changes: Unfinalized::new(header.clone(), changes, Vec::new(), StateVersion::V1),
             body: extrinsics.encode(),
             version,
         },
@@ -991,7 +985,6 @@ fn materialized_changes_require_their_parent() {
             vec![(b"b".to_vec(), Some(vec![2]))],
             Vec::new(),
             StateVersion::V1,
-            shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
         );
         let result = store.commit(
             shukuzo_store::Candidate {
@@ -1015,7 +1008,6 @@ fn materialized_changes_require_their_parent() {
         vec![(b"a".to_vec(), None), (b"b".to_vec(), Some(vec![2]))],
         Vec::new(),
         StateVersion::V1,
-        shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
     );
     assert_eq!(parent.storage(b"a").unwrap(), None);
     let _ = store

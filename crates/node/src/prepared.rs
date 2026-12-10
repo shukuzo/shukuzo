@@ -25,7 +25,7 @@ pub(crate) struct RuntimeCalls {
     executing: watch::Sender<Option<(u32, Instant)>>,
 }
 impl CallApiAt<Block> for RuntimeCalls {
-    type StateBackend = shukuzo_store::BlockTrie<shukuzo_store::FlatStorage>;
+    type StateBackend = shukuzo_store::BlockTrie;
     fn call_api_at(&self, params: CallApiAtParams<'_, Block>) -> Result<Vec<u8>, sp_api::ApiError> {
         self.executor
             .contextual_call(

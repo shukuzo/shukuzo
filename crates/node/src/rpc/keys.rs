@@ -17,7 +17,7 @@ use jsonrpsee::types::{ErrorObjectOwned, Params};
 use sc_client_api::HeaderBackend as _;
 use sc_rpc_api::state::Error;
 use serde::Deserialize;
-use shukuzo_store::{BlockTrie, FlatStorage};
+use shukuzo_store::BlockTrie;
 use sp_core::H256;
 use sp_core::storage::StorageKey;
 use sp_runtime::traits::BlakeTwo256;
@@ -206,7 +206,7 @@ fn client_error(error: sp_blockchain::Error) -> RpcError {
     state_error(Error::Client(Box::new(error)))
 }
 
-fn backend_error(error: <BlockTrie<FlatStorage> as Backend<BlakeTwo256>>::Error) -> RpcError {
+fn backend_error(error: <BlockTrie as Backend<BlakeTwo256>>::Error) -> RpcError {
     client_error(sp_blockchain::Error::from_state(Box::new(error)))
 }
 
@@ -250,7 +250,7 @@ impl Keys {
         entries
     }
 
-    fn state(&self, hash: Option<&H256>) -> Result<BlockTrie<FlatStorage>, RpcError> {
+    fn state(&self, hash: Option<&H256>) -> Result<BlockTrie, RpcError> {
         let block = match hash {
             Some(hash) => *hash,
             None => self.client.info().best_hash,

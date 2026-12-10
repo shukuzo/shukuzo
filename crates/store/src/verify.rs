@@ -1,11 +1,14 @@
 use crate::finality::Finalized;
 use crate::{StoreError, finality, import};
 use core::ops::RangeInclusive;
+#[cfg(any(test, feature = "testing"))]
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{MerkleValues, StorageBytes};
 use sp_core::H256;
+#[cfg(any(test, feature = "testing"))]
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::{ChildInfo, StateVersion};
+use sp_storage::ChildInfo;
+#[cfg(any(test, feature = "testing"))]
 use sp_trie::TrieConfiguration as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -105,10 +108,11 @@ pub mod read;
 
 /// Checks `encoded`, a body as the network encodes it, against `finalized`'s extrinsics root in
 /// `version`'s layout, over slices of `encoded`.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn body(
     encoded: &[u8],
     finalized: &Finalized,
-    version: StateVersion,
+    version: sp_storage::StateVersion,
 ) -> Result<(), StoreError> {
     let extrinsics: Result<Vec<_>, _> =
         crate::block::extrinsics(encoded, || StoreError::MalformedBody)?
@@ -116,8 +120,12 @@ pub(crate) fn body(
             .collect();
     let extrinsics = extrinsics?;
     let actual = match version {
-        StateVersion::V0 => sp_trie::LayoutV0::<BlakeTwo256>::ordered_trie_root(extrinsics),
-        StateVersion::V1 => sp_trie::LayoutV1::<BlakeTwo256>::ordered_trie_root(extrinsics),
+        sp_storage::StateVersion::V0 => {
+            sp_trie::LayoutV0::<BlakeTwo256>::ordered_trie_root(extrinsics)
+        }
+        sp_storage::StateVersion::V1 => {
+            sp_trie::LayoutV1::<BlakeTwo256>::ordered_trie_root(extrinsics)
+        }
     };
     let header = finalized.header();
     if actual != header.extrinsics_root {
@@ -141,6 +149,7 @@ pub fn merkle_values(
 }
 
 /// `rows` ending at `finalized`, each header authenticated as its child's parent.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn linked(
     rows: Vec<(Header, MerkleValues)>,
     finalized: &Finalized,

@@ -4,7 +4,7 @@ use jsonrpsee::Extensions;
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::json;
-use shukuzo_store::{BlockTrie, FlatStorage};
+use shukuzo_store::BlockTrie;
 use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
@@ -138,11 +138,7 @@ fn stored(index: u32, number: u32) -> Option<StorageData> {
     }
 }
 
-fn read(
-    states: &[BlockTrie<FlatStorage>],
-    hashes: &[H256],
-    keys: &[StorageKey],
-) -> Vec<StorageChangeSet<H256>> {
+fn read(states: &[BlockTrie], hashes: &[H256], keys: &[StorageKey]) -> Vec<StorageChangeSet<H256>> {
     let mut previous = vec![None; keys.len()];
     let mut answer = Vec::new();
     for (offset, (state, hash)) in states.iter().zip(hashes).enumerate() {

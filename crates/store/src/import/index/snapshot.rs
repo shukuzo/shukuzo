@@ -1590,18 +1590,20 @@ pub(crate) mod tests {
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
         );
-        let parent = Arc::new(Budget::new(32 << 20).unwrap());
         let ceiling = Arc::new(atomic::AtomicUsize::new(usize::MAX));
         let admitted = Arc::clone(&ceiling);
         let usage = Arc::new(atomic::AtomicUsize::new(0));
         let observed = Arc::clone(&usage);
-        let budget = parent.child_with_reservation(move |used| {
-            if used > admitted.load(atomic::Ordering::Relaxed) {
-                return Err(shukuzo_core::memory::MemoryError::Exhausted);
-            }
-            observed.store(used, atomic::Ordering::Relaxed);
-            Ok(())
-        });
+        let budget = Arc::new(
+            Budget::with_reservation(32 << 20, move |used| {
+                if used > admitted.load(atomic::Ordering::Relaxed) {
+                    return Err(shukuzo_core::memory::MemoryError::Exhausted);
+                }
+                observed.store(used, atomic::Ordering::Relaxed);
+                Ok(())
+            })
+            .unwrap(),
+        );
         let lease = {
             let _files = store.core().files.read();
             store.core().lease(0)
@@ -1636,12 +1638,15 @@ pub(crate) mod tests {
         };
         let mut ordered = RunBuilder::new(&store, 11, Some(&normal), Arc::new(lease)).unwrap();
         ordered.batch(&[key(&[1], 11)]).unwrap();
-        let buffer = normal.child_with_reservation(|used| {
-            if used > size_of::<BufReader<std::fs::File>>() {
-                return Err(shukuzo_core::memory::MemoryError::Exhausted);
-            }
-            Ok(())
-        });
+        let buffer = Arc::new(
+            Budget::with_reservation(32 << 20, |used| {
+                if used > size_of::<BufReader<std::fs::File>>() {
+                    return Err(shukuzo_core::memory::MemoryError::Exhausted);
+                }
+                Ok(())
+            })
+            .unwrap(),
+        );
         assert!(merged_runs(&ordered.runs, Some(&buffer)).is_err());
 
         ceiling.store(usize::MAX, atomic::Ordering::Relaxed);
@@ -1779,9 +1784,12 @@ pub(crate) mod tests {
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
         );
-        let parent = Arc::new(Budget::new(32 << 20).unwrap());
-        let budget =
-            parent.child_with_reservation(|_| Err(shukuzo_core::memory::MemoryError::Exhausted));
+        let budget = Arc::new(
+            Budget::with_reservation(32 << 20, |_| {
+                Err(shukuzo_core::memory::MemoryError::Exhausted)
+            })
+            .unwrap(),
+        );
         let lease = {
             let _files = store.core().files.read();
             store.core().lease(0)

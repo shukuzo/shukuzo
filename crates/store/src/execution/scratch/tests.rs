@@ -588,13 +588,7 @@ fn scratch_restart_keeps_refcounts_and_mixed_representation() {
     let _ = store
         .commit(
             crate::Candidate {
-                changes: crate::Unfinalized::new(
-                    header.clone(),
-                    main,
-                    children,
-                    StateVersion::V0,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-                ),
+                changes: crate::Unfinalized::new(header.clone(), main, children, StateVersion::V0),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V0,
             },

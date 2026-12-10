@@ -443,13 +443,8 @@ pub(crate) fn bootstrap(store: &Store, states: &[Finalized], index: usize) {
 
 pub(crate) fn append(store: &Store, states: &[Finalized]) {
     for finalized in states {
-        let block = Unfinalized::new(
-            finalized.header().clone(),
-            Vec::new(),
-            Vec::new(),
-            StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-        );
+        let block =
+            Unfinalized::new(finalized.header().clone(), Vec::new(), Vec::new(), StateVersion::V1);
         let _ = {
             let _closing = store.import_lock().upgradable_read();
             store.close()

@@ -17,7 +17,7 @@ use sp_storage::StateVersion;
 use crate::Store;
 use crate::availability::Provenance;
 use crate::import::{Occurrence, Requested};
-use crate::state::{BlockTrie, FlatStorage, OverlayEvent};
+use crate::state::{BlockTrie, OverlayEvent};
 use crate::store::backend::tests::Signed;
 
 type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
@@ -48,7 +48,7 @@ fn child(store: &Store, parent: &Header, main: StorageCollection, leaf: NewBlock
     header
 }
 
-fn opened(store: &Store, header: &Header) -> BlockTrie<FlatStorage> {
+fn opened(store: &Store, header: &Header) -> BlockTrie {
     Backend::state_at(store, header.hash(), TrieCacheContext::Untrusted).unwrap()
 }
 
@@ -88,7 +88,7 @@ fn keys() -> Vec<Vec<u8>> {
 }
 
 /// The State's values read from their sources, past the value cache.
-fn values(state: &BlockTrie<FlatStorage>) -> Vec<Option<Vec<u8>>> {
+fn values(state: &BlockTrie) -> Vec<Option<Vec<u8>>> {
     state.flat().core().values.clear();
     keys().iter().map(|key| state.storage(key).unwrap()).collect()
 }
@@ -103,7 +103,7 @@ fn pairs(rows: impl Iterator<Item = crate::state::StoragePair>) -> Pairs {
 }
 
 /// Each version of key 0 the state's lineage wrote from block `from` on.
-fn versions(state: &BlockTrie<FlatStorage>, from: u32) -> Vec<(u32, Option<Vec<u8>>)> {
+fn versions(state: &BlockTrie, from: u32) -> Vec<(u32, Option<Vec<u8>>)> {
     let key = key(0);
     let ControlFlow::Continue(Some(versions)) = state
         .storage_changes(None, &key, from..=state.flat().position().unwrap().number, || false)
@@ -295,7 +295,7 @@ fn pause(store: &Store, point: OverlayEvent, nth: usize) -> Paused {
 /// survive the handoff.
 fn read_across_removal<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
-    state: &'scope BlockTrie<FlatStorage>,
+    state: &'scope BlockTrie,
     paused: &Paused,
 ) -> Vec<Option<Vec<u8>>> {
     let (send, answered) = std::sync::mpsc::sync_channel(1);
@@ -449,11 +449,7 @@ struct Observed {
 }
 
 /// What `state` shows, with the keys that differ from `canonical` after the first held block.
-fn observe(
-    state: &BlockTrie<FlatStorage>,
-    canonical: &BlockTrie<FlatStorage>,
-    headers: &[Header],
-) -> Observed {
+fn observe(state: &BlockTrie, canonical: &BlockTrie, headers: &[Header]) -> Observed {
     let rows = pairs(state.flat().owned_rows(None, &(Bound::Unbounded, Bound::Unbounded)).unwrap());
     let ControlFlow::Continue(Some(transitions)) =
         state.transition_keys(canonical, headers[0].number, &|| false).unwrap()
@@ -525,8 +521,8 @@ fn transition_keys_release_their_client_lease_after_selection() {
 /// Every key transition keys of `previous` and `state` after `ancestor` return, none where their
 /// transitions are not known.
 fn transition_keys(
-    state: &BlockTrie<FlatStorage>,
-    previous: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
+    previous: &BlockTrie,
     ancestor: u32,
 ) -> Result<Option<Vec<Vec<u8>>>, crate::StoreError> {
     let ControlFlow::Continue(keys) = state.transition_keys(previous, ancestor, &|| false)? else {
@@ -592,7 +588,7 @@ fn refuses(error: &crate::StoreError, block: u32) -> bool {
 }
 
 /// The State's values as a read answers them, through the value cache.
-fn cached(state: &BlockTrie<FlatStorage>) -> Vec<Option<Vec<u8>>> {
+fn cached(state: &BlockTrie) -> Vec<Option<Vec<u8>>> {
     keys().iter().map(|key| state.storage(key).unwrap()).collect()
 }
 
@@ -1014,8 +1010,7 @@ fn held_read_work_does_not_scale_with_branch_depth() {
 }
 
 /// Reads after the point and successor cursors take the same three held writes.
-fn check_held_read_work(state: &BlockTrie<FlatStorage>, keys: &[Vec<u8>; 4], stored: &[u8]) {
-    use crate::state::backend::ValueSource as _;
+fn check_held_read_work(state: &BlockTrie, keys: &[Vec<u8>; 4], stored: &[u8]) {
     use crate::state::kept::reads::tests::measure;
 
     let (values, probes) = measure(|| {

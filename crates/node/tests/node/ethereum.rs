@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use shukuzo_core::block::Block;
-use shukuzo_store::{BlockTrie, FlatStorage, Store};
+use shukuzo_store::{BlockTrie, Store};
 use sp_blockchain::HeaderBackend;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
@@ -129,14 +129,13 @@ impl Reading {
                 let _read = <Store as sc_client_api::Backend<Block>>::state_at;
             }
             Self::Storage => {
-                let _read =
-                    <BlockTrie<FlatStorage> as sp_state_machine::Backend<BlakeTwo256>>::storage;
+                let _read = <BlockTrie as sp_state_machine::Backend<BlakeTwo256>>::storage;
             }
             Self::Code => {
-                let _read = |state: &BlockTrie<FlatStorage>, context| state.code(context);
+                let _read = |state: &BlockTrie, context| state.code(context);
             }
             Self::ExecutionCode => {
-                let _read = |state: &BlockTrie<FlatStorage>, context| state.execution_code(context);
+                let _read = |state: &BlockTrie, context| state.execution_code(context);
             }
         }
     }

@@ -258,24 +258,10 @@ fn commits_in_one_transaction() {
         .unwrap()
         .unwrap();
     let finalized2 = authority.advance(slice::from_ref(&header2), None).unwrap().unwrap();
-    let first = || {
-        Unfinalized::new(
-            header1.clone(),
-            changes1.clone(),
-            children1.clone(),
-            StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-        )
-    };
-    let second = || {
-        Unfinalized::new(
-            header2.clone(),
-            changes2.clone(),
-            children2.clone(),
-            StateVersion::V0,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-        )
-    };
+    let first =
+        || Unfinalized::new(header1.clone(), changes1.clone(), children1.clone(), StateVersion::V1);
+    let second =
+        || Unfinalized::new(header2.clone(), changes2.clone(), children2.clone(), StateVersion::V0);
     let empty_directory = shukuzo_test_utils::directory::scratch();
     assert!(matches!(
         open(empty_directory.path(), &hard_forks).commit(
@@ -477,7 +463,7 @@ fn commits_in_one_transaction() {
     wrong.push((vec![4; 33], Some(vec![99; 40])));
     assert!(matches!({
             let _import = store.import_lock().write();
-            store.commit(crate::Candidate { changes: Unfinalized::new(header2.clone(), wrong, children2.clone(), StateVersion::V0, crate::Parents::seeded(crate::SeedableRandomState::fixed())), body: body2.as_slice().encode(), version: StateVersion::V1 }, &finalized2)
+            store.commit(crate::Candidate { changes: Unfinalized::new(header2.clone(), wrong, children2.clone(), StateVersion::V0), body: body2.as_slice().encode(), version: StateVersion::V1 }, &finalized2)
         }, Err(StoreError::StateRootMismatch { block, found }) if block == header2.number && found != header2.state_root));
     assert_eq!(snapshot(&store), committed);
     assert!(matches!({
@@ -494,7 +480,6 @@ fn commits_in_one_transaction() {
                     vec![(child_key.to_vec(), Some(vec![42; 32]))],
                     vec![],
                     StateVersion::V0,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 ),
                 body: body2.as_slice().encode(),
                 version: StateVersion::V1,
@@ -567,13 +552,7 @@ fn commits_in_one_transaction() {
         let _import = store.import_lock().write();
         store.commit(
             crate::Candidate {
-                changes: Unfinalized::new(
-                    header3.clone(),
-                    vec![],
-                    vec![],
-                    StateVersion::V1,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-                ),
+                changes: Unfinalized::new(header3.clone(), vec![], vec![], StateVersion::V1),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V1,
             },

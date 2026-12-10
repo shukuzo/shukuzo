@@ -1,4 +1,6 @@
+#[cfg(any(test, feature = "testing"))]
 use core::fmt;
+#[cfg(any(test, feature = "testing"))]
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -6,8 +8,9 @@ use arrow::array::{BinaryBuilder, BooleanBuilder, RecordBatch, UInt32Builder};
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 
+#[cfg(any(test, feature = "testing"))]
 use crate::pin::Pin;
-use crate::{Store, StoreError, file, schema};
+use crate::{StoreError, file, schema};
 
 pub(crate) fn same(left: Option<&Arc<Budget>>, right: Option<&Arc<Budget>>) -> bool {
     match (left, right) {
@@ -64,11 +67,12 @@ const MAX_OFFSET: usize = 2_147_483_647;
 const _: () = assert!(BATCH_BYTES <= MAX_OFFSET);
 
 /// A file whose complete point or range was checked against authenticated commitments.
-///
+#[cfg(any(test, feature = "testing"))]
 pub struct Changes {
     pin: Pin<'static>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl fmt::Debug for Changes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Changes")
@@ -272,6 +276,7 @@ fn binary_length(lengths: impl Iterator<Item = usize>) -> Result<usize, StoreErr
     Ok(bytes)
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl Changes {
     pub(crate) fn open(pin: Pin<'static>) -> Result<Self, StoreError> {
         if !matches!(pin.kind(), file::Kind::Storage(_)) {
@@ -307,7 +312,6 @@ impl Changes {
     }
 
     /// The file's identity.
-    #[cfg(any(test, feature = "testing"))]
     pub fn file(&self) -> file::File {
         self.pin.file()
     }
@@ -339,8 +343,9 @@ pub(crate) fn require_active<Active: Fn() -> bool + ?Sized>(
 }
 
 /// Counts the stored file of `kind` at `from` against pruning; the caller holds the files lock.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn held(
-    store: &Arc<Store>,
+    store: &Arc<crate::Store>,
     kind: &file::Kind,
     from: u32,
 ) -> Result<Pin<'static>, StoreError> {

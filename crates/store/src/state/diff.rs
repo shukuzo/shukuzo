@@ -26,8 +26,8 @@ use crate::{BlockTrie, StoreError, availability};
               a Copy pair and the cursor moves out and back whole, so no borrow is ever held"
 )]
 pub struct TransitionKeys<'state> {
-    state: &'state BlockTrie<FlatStorage>,
-    previous: &'state BlockTrie<FlatStorage>,
+    state: &'state BlockTrie,
+    previous: &'state BlockTrie,
     first: u64,
     end: u32,
     published: &'state crate::store::Committed,
@@ -50,8 +50,8 @@ impl<'state> TransitionKeys<'state> {
         reason = "builds the cells the struct declares for its shared reads"
     )]
     pub(crate) fn new(
-        state: &'state BlockTrie<FlatStorage>,
-        previous: &'state BlockTrie<FlatStorage>,
+        state: &'state BlockTrie,
+        previous: &'state BlockTrie,
         ancestor: u32,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<ControlFlow<(), Option<Self>>, StoreError> {

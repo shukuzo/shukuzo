@@ -445,9 +445,6 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
                             main,
                             children,
                             StateVersion::V1,
-                            shukuzo_store::Parents::seeded(
-                                shukuzo_store::SeedableRandomState::fixed(),
-                            ),
                         ),
                         body: history::empty_body(),
                         version: StateVersion::V1,

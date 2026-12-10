@@ -699,9 +699,6 @@ fn bootstrapped<const N: usize>(
                             writes.into_iter().collect(),
                             Vec::new(),
                             StateVersion::V1,
-                            shukuzo_store::Parents::seeded(
-                                shukuzo_store::SeedableRandomState::fixed(),
-                            ),
                         ),
                         body: bodies[index].encode(),
                         version: StateVersion::V1,
@@ -810,7 +807,6 @@ pub(crate) fn peer(
                         writes,
                         Vec::new(),
                         StateVersion::V1,
-                        shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                     ),
                     body: bodies[index].encode(),
                     version: StateVersion::V1,

@@ -2,7 +2,7 @@
 //! its state, shared by the store's tree while the block is held and by every reader's chain.
 
 use crate::Store;
-use crate::state::{BlockTrie, FlatStorage, OverlayEvent};
+use crate::state::{BlockTrie, OverlayEvent};
 use crate::store::backend::tests::{Signed, update_storage};
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
@@ -71,13 +71,13 @@ fn rows(tag: u8, count: u8) -> StorageCollection {
 }
 
 /// The State at `header`, reading every node from the store: its node cache holds nothing.
-fn opened(store: &Store, header: &Header) -> BlockTrie<FlatStorage> {
+fn opened(store: &Store, header: &Header) -> BlockTrie {
     Backend::state_at(store, header.hash(), TrieCacheContext::Untrusted).unwrap().uncached()
 }
 
 /// Every main and child pair of `state`'s tries, iterated through the SDK trie, so each node is
 /// read from the store.
-fn read(state: &BlockTrie<FlatStorage>, child: &ChildInfo) -> (Pairs, Pairs) {
+fn read(state: &BlockTrie, child: &ChildInfo) -> (Pairs, Pairs) {
     let trie = state.as_trie_backend();
     let main: Pairs = trie.pairs(IterArgs::default()).unwrap().map(Result::unwrap).collect();
     let mut arguments = IterArgs::default();

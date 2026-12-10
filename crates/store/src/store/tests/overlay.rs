@@ -133,7 +133,6 @@ fn head_read_merges_pending_writes() {
                 top[index].clone(),
                 vec![(child.storage_key().to_vec(), children[index].clone())],
                 versions[index],
-                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             );
             block.changes[0].1.as_mut().unwrap().reserve(1024);
             block

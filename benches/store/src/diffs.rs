@@ -7,7 +7,7 @@
 use crate::{places, slice};
 use core::ops::ControlFlow;
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
-use shukuzo_store::{BlockTrie, FlatStorage, Store};
+use shukuzo_store::{BlockTrie, Store};
 use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_state_machine::Backend as _;
@@ -36,11 +36,7 @@ fn diff(store: &Store, from: H256, ancestor: u32, to: H256) -> Vec<(Vec<u8>, Opt
     diff
 }
 
-fn candidates(
-    state: &BlockTrie<FlatStorage>,
-    previous: &BlockTrie<FlatStorage>,
-    ancestor: u32,
-) -> Vec<Vec<u8>> {
+fn candidates(state: &BlockTrie, previous: &BlockTrie, ancestor: u32) -> Vec<Vec<u8>> {
     let ControlFlow::Continue(Some(keys)) =
         state.transition_keys(previous, ancestor, &|| false).unwrap()
     else {

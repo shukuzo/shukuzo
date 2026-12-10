@@ -1517,9 +1517,6 @@ async fn history_preserves_child_tries() {
                             },
                             changes,
                             StateVersion::V1,
-                            shukuzo_store::Parents::seeded(
-                                shukuzo_store::SeedableRandomState::fixed(),
-                            ),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,

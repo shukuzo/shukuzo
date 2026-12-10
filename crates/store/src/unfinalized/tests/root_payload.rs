@@ -68,7 +68,6 @@ fn miss_reconstructs() {
             main,
             vec![(Vec::from(child.storage_key()), child_delta)],
             StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
         ),
         Vec::new(),
         transaction,
@@ -188,13 +187,7 @@ fn later_stages(
     let imported_next = operation(
         store,
         &header.hash(),
-        Unfinalized::new(
-            next.clone(),
-            next_main,
-            Vec::new(),
-            StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-        ),
+        Unfinalized::new(next.clone(), next_main, Vec::new(), StateVersion::V1),
         Vec::new(),
         next_transaction,
         Vec::new(),
@@ -244,13 +237,7 @@ fn main_miss_reconstructs() {
     let imported = operation(
         &store,
         &parent.hash(),
-        Unfinalized::new(
-            header.clone(),
-            main,
-            Vec::new(),
-            StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-        ),
+        Unfinalized::new(header.clone(), main, Vec::new(), StateVersion::V1),
         Vec::new(),
         transaction,
         Vec::new(),

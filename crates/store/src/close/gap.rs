@@ -237,7 +237,7 @@ fn header_span(
 /// files, or `None` where it writes none.
 fn rewrite(
     store: &Store,
-    state: &crate::BlockTrie<crate::state::FlatStorage>,
+    state: &crate::BlockTrie,
     kind: Kind,
     blocks: RangeInclusive<u32>,
 ) -> Result<Option<Replacement>, StoreError> {
@@ -268,7 +268,7 @@ fn rewrite(
 /// The block file of `blocks`, which their header rows always write.
 fn headers(
     store: &Store,
-    state: &crate::BlockTrie<crate::state::FlatStorage>,
+    state: &crate::BlockTrie,
     blocks: RangeInclusive<u32>,
 ) -> Result<Replacement, StoreError> {
     rewrite(store, state, Kind::Chain(file::Chain::Block), blocks)?

@@ -320,9 +320,6 @@ fn indexed_empty_values_are_distinct() {
                             vec![(key.to_vec(), Some(states[index][key.as_slice()].clone()))],
                             Vec::new(),
                             StateVersion::V1,
-                            shukuzo_store::Parents::seeded(
-                                shukuzo_store::SeedableRandomState::fixed(),
-                            ),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,

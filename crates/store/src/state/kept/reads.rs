@@ -154,7 +154,6 @@ pub(crate) mod tests {
                             delta,
                             Vec::new(),
                             StateVersion::V1,
-                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,
@@ -168,7 +167,7 @@ pub(crate) mod tests {
         (directory, store, headers, states)
     }
 
-    fn read(state: &BlockTrie<crate::state::FlatStorage>, key: &[u8]) -> Option<Vec<u8>> {
+    fn read(state: &BlockTrie, key: &[u8]) -> Option<Vec<u8>> {
         let flat = state.flat();
         super::super::value(
             &flat.publication,

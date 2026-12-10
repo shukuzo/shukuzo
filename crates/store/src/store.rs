@@ -49,16 +49,15 @@ use crate::chain::Chain;
 use crate::code::history::{Family as _, HeapPages};
 use crate::file::{Kind, Record};
 use crate::finality::{AuthoritySet, Finalized};
+#[cfg(any(test, feature = "testing"))]
 use crate::import::Changes;
 use crate::import::index::identity::Interpretation;
 use crate::metrics::Metrics;
 use crate::nodes::SharedCache;
 use crate::pruning::Pruning;
+use crate::state::BlockTrie;
 use crate::state::held::{Branch, HeldBlocks};
-use crate::state::{BlockTrie, FlatStorage};
-use crate::unfinalized::{
-    Finality, FinalityDisposition, Imported, Materialized, Tree, Unfinalized,
-};
+use crate::unfinalized::{Finality, FinalityDisposition, Imported, Materialized, Tree};
 use crate::verify::Proven;
 use crate::{
     StoreError, availability, close, code, file, finality, import, pin, prune, pruning, runtime,
@@ -259,6 +258,8 @@ pub(crate) enum Step {
     Client,
     /// The store's own commit, which advances its import head and writes GRANDPA's and BABE's
     /// live state at the head it finalizes. The live path never takes it; fixtures do.
+    // plainstyle-allow(cfg-placement): fixture-only variant kept behind `testing` until P46 removes `Store::commit`.
+    #[cfg(any(test, feature = "testing"))]
     Archive,
     /// The store's crossing of a configured hard fork declaring another set, which writes that
     /// set as GRANDPA's record, keeping the changes GRANDPA holds above the fork; BABE's state at
@@ -269,7 +270,10 @@ pub(crate) enum Step {
 impl Step {
     pub(crate) fn recorder(self) -> Recorder {
         match self {
-            Self::Archive | Self::HardFork => Recorder::Store,
+            // plainstyle-allow(cfg-placement): arm of the `testing`-gated `Step::Archive` variant.
+            #[cfg(any(test, feature = "testing"))]
+            Self::Archive => Recorder::Store,
+            Self::HardFork => Recorder::Store,
             Self::Client => Recorder::Client,
         }
     }
@@ -3053,15 +3057,17 @@ struct Reopened {
 }
 
 /// A block prepared over its parent's state, which [`Store::commit`] checks against its finality.
+#[cfg(any(test, feature = "testing"))]
 pub struct Candidate {
     /// The block's changes to its parent's state.
-    pub changes: Unfinalized,
+    pub changes: crate::unfinalized::Unfinalized,
     /// The block's body as the network encodes it.
     pub body: Vec<u8>,
     /// The state version of the block's extrinsics root, which authenticates `body`.
     pub version: StateVersion,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl fmt::Debug for Candidate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Candidate")
@@ -3529,6 +3535,7 @@ impl Store {
     }
 
     /// [`Self::open`] for a command that states each count of the pruning or leaves it out.
+    #[cfg(any(test, feature = "testing"))]
     pub fn open_requesting(
         path: &Path,
         chain: crate::chain::Request,
@@ -4183,7 +4190,7 @@ impl Store {
         next: &Published,
         finalized: &Finalized,
         proven: &Proven,
-    ) -> Result<BlockTrie<FlatStorage>, StoreError> {
+    ) -> Result<BlockTrie, StoreError> {
         let number = finalized.header().number;
         let hash = finalized.hash();
         let mut head = next.clone();
@@ -4274,6 +4281,7 @@ impl Store {
     /// Writes a finalized chain in one step; the live path never calls this, fixtures do.
     /// The caller holds `import_lock().write()` from parent selection through this commit, and
     /// `finalized`'s changes' root and body are verified here, once.
+    #[cfg(any(test, feature = "testing"))]
     pub fn commit(&self, staged: Candidate, finalized: &Finalized) -> Result<Proven, StoreError> {
         let Candidate { changes, body, version } = staged;
         let _commit_guard = self.timer(|metrics| &metrics.commit);
@@ -4431,9 +4439,10 @@ impl Store {
     /// `changes` materialized over `state`, its parent, refusing a header other than
     /// `finalized`'s and a state root other than its header's; only the block's merkle delta is
     /// derived, never its merkle values.
+    #[cfg(any(test, feature = "testing"))]
     fn check_changes(
-        mut changes: Unfinalized,
-        state: &BlockTrie<FlatStorage>,
+        mut changes: crate::unfinalized::Unfinalized,
+        state: &BlockTrie,
         finalized: &Finalized,
     ) -> Result<Arc<Materialized>, StoreError> {
         if &changes.header != finalized.header() {
@@ -4479,6 +4488,8 @@ impl Store {
         let hashes: Vec<_> = blocks.blocks().map(|block| block.finalized.hash()).collect();
         // reason: a step the client verified is its BABE's to record; the store records its own.
         let produced = match step {
+            // plainstyle-allow(cfg-placement): arm of the `testing`-gated `Step::Archive` variant.
+            #[cfg(any(test, feature = "testing"))]
             Some(Step::Archive) => self.produced(last.finalized.header(), || {
                 let published = self.core.published.load_full();
                 self.head_state(&published, Hold::Work(self.head_lease()))?
@@ -4499,6 +4510,8 @@ impl Store {
         };
         let head = last.finalized.hash();
         let mut update = self.tree.read().update(imported, finality, best, Some(&head))?;
+        // plainstyle-allow(cfg-placement): check for the `testing`-gated `Step::Archive` variant until P46 removes `Store::commit`.
+        #[cfg(any(test, feature = "testing"))]
         if step == Some(Step::Archive) {
             alone_above(&update, &head)?;
         }
@@ -4615,6 +4628,8 @@ impl Store {
         let start = self.pin_floor().map(|pin| start.min(pin)).unwrap_or(start);
         let floor = gap::advanced_justification_floor(self, previous, lowest, start, anchor.number);
         write_metadata(&mut metadata, JUSTIFICATION_FLOOR, floor)?;
+        // plainstyle-allow(cfg-placement): metadata write for the `testing`-gated `Step::Archive` variant until P46 removes `Store::commit`.
+        #[cfg(any(test, feature = "testing"))]
         if records.is_some_and(|records| records.step == Step::Archive) {
             let last_number = blocks.last.finalized.header().number;
             write_metadata(&mut metadata, IMPORT_HEAD, Some(last_number))?;
@@ -4751,6 +4766,7 @@ impl Store {
 
     /// Refuses `headers` unless the first extends the finalized head and each the one before it,
     /// and unless none ends a file range while the one before it awaits closing.
+    #[cfg(any(test, feature = "testing"))]
     fn successors<'header>(
         &self,
         headers: impl IntoIterator<Item = &'header Header>,
@@ -4790,7 +4806,7 @@ impl Store {
     fn produced(
         &self,
         header: &Header,
-        state: impl FnOnce() -> Result<BlockTrie<FlatStorage>, StoreError>,
+        state: impl FnOnce() -> Result<BlockTrie, StoreError>,
     ) -> Result<Writes, StoreError> {
         let babe = header.digest.logs().iter().any(|item| {
             matches!(item, sp_runtime::DigestItem::PreRuntime(engine, _) if *engine == finality::record::BABE_ENGINE)
@@ -4842,7 +4858,7 @@ impl Store {
     /// `method` of the runtime `code` run over `state`, under the heap `heap_pages` names.
     fn call_babe(
         &self,
-        state: &BlockTrie<FlatStorage>,
+        state: &BlockTrie,
         code: &runtime::Code,
         heap_pages: Option<u64>,
         method: &str,
@@ -5118,7 +5134,7 @@ impl Store {
     }
 
     /// The state at the current finalized head, for the node's own work.
-    pub fn state(&self) -> Result<BlockTrie<FlatStorage>, StoreError> {
+    pub fn state(&self) -> Result<BlockTrie, StoreError> {
         let hold = Hold::Work(self.head_lease());
         self.head_state(&self.core.published.load_full(), hold)
     }
@@ -5240,7 +5256,7 @@ impl Store {
         merkle: Option<&MerkleValues>,
         header: &Header,
         held: &HeldBlocks,
-    ) -> Result<BlockTrie<FlatStorage>, StoreError> {
+    ) -> Result<BlockTrie, StoreError> {
         let (number, hash) = (header.number, header.hash());
         let mut base = published.clone();
         base.committed = Some(CommittedHead::new(number, &hash));
@@ -5298,7 +5314,7 @@ impl Store {
         &self,
         published: &Arc<Committed>,
         hold: Hold,
-    ) -> Result<BlockTrie<FlatStorage>, StoreError> {
+    ) -> Result<BlockTrie, StoreError> {
         let root = match published.published.committed {
             Some(at) => {
                 let Some(header) = blockchain::Read::owned(self).finalized_header(
@@ -5340,7 +5356,7 @@ impl Store {
         header: &Header,
         hold: Hold,
         reads: fn(&Metrics) -> &Histogram,
-    ) -> Result<BlockTrie<FlatStorage>, StoreError> {
+    ) -> Result<BlockTrie, StoreError> {
         self.state_with_hash(published, header, &header.hash(), hold, reads)
     }
 
@@ -5351,7 +5367,7 @@ impl Store {
         hash: &H256,
         hold: Hold,
         reads: fn(&Metrics) -> &Histogram,
-    ) -> Result<BlockTrie<FlatStorage>, StoreError> {
+    ) -> Result<BlockTrie, StoreError> {
         let merkle =
             if published.published.committed == Some(CommittedHead::new(header.number, hash)) {
                 Some(published.published.merkle.clone())
@@ -5827,6 +5843,7 @@ impl Store {
     }
 
     /// Recovers a pinned changes proof from the imported files.
+    #[cfg(any(test, feature = "testing"))]
     pub fn changes(self: &Arc<Self>, kind: &Kind, from: u32) -> Result<Changes, StoreError> {
         let held = {
             let _files_guard = self.core.files.read();

@@ -221,7 +221,6 @@ impl Recovery {
                     top.clone(),
                     vec![(self.child.storage_key().to_vec(), children.clone())],
                     *version,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 ),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V0,
@@ -232,10 +231,7 @@ impl Recovery {
     }
 
     /// Every main and child pair of `state`.
-    fn pairs(
-        &self,
-        state: &crate::BlockTrie<crate::state::FlatStorage>,
-    ) -> Vec<(Option<ChildInfo>, Vec<u8>, Vec<u8>)> {
+    fn pairs(&self, state: &crate::BlockTrie) -> Vec<(Option<ChildInfo>, Vec<u8>, Vec<u8>)> {
         let unbounded = (core::ops::Bound::Unbounded, core::ops::Bound::Unbounded);
         let main = state.flat().owned_rows(None, &unbounded).unwrap().map(|row| (None, row));
         let child = state

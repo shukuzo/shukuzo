@@ -173,7 +173,6 @@ fn build() -> (Scratch, Arc<Store>, BTreeMap<Vec<u8>, Vec<u8>>) {
                         changes,
                         Vec::new(),
                         StateVersion::V1,
-                        shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                     ),
                     body: body.clone(),
                     version: StateVersion::V1,

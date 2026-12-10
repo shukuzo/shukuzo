@@ -114,10 +114,7 @@ fn assert_replay_image(store: &Store, boundary: &ReplayBoundary) {
 }
 
 #[track_caller]
-fn assert_boundary_state(
-    state: &crate::state::BlockTrie<crate::state::FlatStorage>,
-    boundary: &ReplayBoundary,
-) {
+fn assert_boundary_state(state: &crate::state::BlockTrie, boundary: &ReplayBoundary) {
     assert_eq!(*state.root(), boundary.parent.state_root);
     let relative = boundary.parent.number - boundary.chain.headers[0].number;
     let value = vec![u8::try_from(relative).unwrap(); 40];

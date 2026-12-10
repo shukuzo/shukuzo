@@ -158,6 +158,7 @@ pub fn grandpa_set(bytes: &[u8]) -> Result<(u64, AuthorityList), crate::StoreErr
 }
 
 /// `bytes`, an encoded GRANDPA record, decoded and encoded again.
+#[cfg(any(test, feature = "testing"))]
 pub fn grandpa_reencoded(bytes: &[u8]) -> Result<Vec<u8>, crate::StoreError> {
     Ok(Record::read(bytes)?.encode())
 }

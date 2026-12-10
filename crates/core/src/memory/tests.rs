@@ -145,8 +145,7 @@ fn async_byte_admission_growth_adds_only_the_released_bytes() {
 #[test]
 fn async_byte_admission_notifies_after_all_account_locks_are_released() {
     struct Inspect {
-        root: Arc<Budget>,
-        child: Arc<Budget>,
+        budget: Arc<Budget>,
         unlocked: AtomicBool,
     }
 
@@ -156,17 +155,15 @@ fn async_byte_admission_notifies_after_all_account_locks_are_released() {
         }
 
         fn wake_by_ref(self: &Arc<Self>) {
-            let unlocked =
-                self.root.used.try_lock().is_some() && self.child.used.try_lock().is_some();
+            let unlocked = self.budget.used.try_lock().is_some();
             self.unlocked.store(unlocked, Ordering::Relaxed);
         }
     }
 
     let budget = Arc::new(Budget::new(32).unwrap());
-    let child = budget.child_with_reservation(|_| Ok(()));
-    let mut held = child.charge(32).unwrap();
+    let mut held = budget.charge(32).unwrap();
     let inspect =
-        Arc::new(Inspect { root: Arc::clone(&budget), child, unlocked: AtomicBool::new(false) });
+        Arc::new(Inspect { budget: Arc::clone(&budget), unlocked: AtomicBool::new(false) });
     let waker = Waker::from(Arc::clone(&inspect));
     let mut context = Context::from_waker(&waker);
     let mut waiting = Box::pin(budget.charge_wait(16));
@@ -174,7 +171,7 @@ fn async_byte_admission_notifies_after_all_account_locks_are_released() {
     held.shrink(16);
     assert!(inspect.unlocked.load(Ordering::Relaxed));
     let Poll::Ready(Ok(admitted)) = waiting.as_mut().poll(&mut context) else {
-        panic!("the child and root must release before resuming admission");
+        panic!("the account must release before resuming admission");
     };
     assert_eq!(remaining(&budget), 0);
     drop((admitted, held));
@@ -200,7 +197,7 @@ fn async_byte_admission_preserves_a_wakeup_before_the_next_poll() {
 }
 
 #[test]
-fn async_byte_admission_rejects_impossible_and_non_root_requests() {
+fn async_byte_admission_rejects_impossible_and_reserved_requests() {
     let budget = Arc::new(Budget::new(32).unwrap());
     let mut context = Context::from_waker(Waker::noop());
     let mut too_large = Box::pin(budget.charge_wait(33));
@@ -208,8 +205,8 @@ fn async_byte_admission_rejects_impossible_and_non_root_requests() {
         too_large.as_mut().poll(&mut context),
         Poll::Ready(Err(MemoryError::Exhausted))
     ));
-    let child = budget.child_with_reservation(|_| Ok(()));
-    let mut wrong_account = Box::pin(child.charge_wait(1));
+    let reserved = Arc::new(Budget::with_reservation(32, |_| Ok(())).unwrap());
+    let mut wrong_account = Box::pin(reserved.charge_wait(1));
     assert!(matches!(
         wrong_account.as_mut().poll(&mut context),
         Poll::Ready(Err(MemoryError::CannotWait))
@@ -248,36 +245,37 @@ fn admission_refuses_before_ownership_changes() {
 }
 
 #[test]
-fn query_admission_rolls_back_parent_and_releases_with_the_last_owner() {
-    let parent = Arc::new(Budget::new(32).unwrap());
+fn query_admission_rolls_back_reservation_and_releases_with_the_last_owner() {
     let observed = Arc::new(Mutex::new(0));
     let value = Arc::clone(&observed);
-    let child = parent.child_with_reservation(move |bytes| {
-        if bytes > 16 {
-            return Err(MemoryError::Reservation(Box::new(std::io::Error::other("pool limit"))));
-        }
-        *value.lock() = bytes;
-        Ok(())
-    });
-    let mut charge = child.charge(8).unwrap();
+    let budget = Arc::new(
+        Budget::with_reservation(12, move |bytes| {
+            if bytes > 16 {
+                return Err(MemoryError::Reservation(Box::new(std::io::Error::other(
+                    "pool limit",
+                ))));
+            }
+            *value.lock() = bytes;
+            Ok(())
+        })
+        .unwrap(),
+    );
+    let mut charge = budget.charge(8).unwrap();
     assert_eq!(*observed.lock(), 8);
-    assert_eq!(remaining(&parent), 24);
+    assert_eq!(remaining(&budget), 4);
     let error = charge.grow(9).unwrap_err();
     let MemoryError::Reservation(source) = error else { panic!("the pool refused first") };
     assert_eq!(format!("{source}"), "pool limit");
     assert_eq!(*observed.lock(), 8);
-    assert_eq!(remaining(&parent), 24);
-    let sibling = parent.charge(24).unwrap();
-    assert!(matches!(charge.grow(1), Err(MemoryError::Exhausted)));
+    assert_eq!(remaining(&budget), 4);
+    assert!(matches!(charge.grow(5), Err(MemoryError::Exhausted)));
     assert_eq!(*observed.lock(), 8);
-    assert_eq!(remaining(&parent), 0);
-    drop(sibling);
-    drop(child);
+    assert_eq!(remaining(&budget), 4);
+    drop(budget);
     charge.shrink(4);
     assert_eq!(*observed.lock(), 4);
     drop(charge);
     assert_eq!(*observed.lock(), 0);
-    assert_eq!(remaining(&parent), 32);
 }
 
 /// A reservation the allocator refuses after its admission succeeded leaves the charge and
@@ -337,26 +335,26 @@ fn stack_budget_admits_the_limit_and_distinguishes_overflow() {
 }
 
 #[test]
-fn owned_child_spends_through_its_parent_and_pool() {
-    let parent = Arc::new(Budget::new(16).unwrap());
+fn owned_budget_spends_through_its_reservation_pool() {
     let mirrored = Arc::new(Mutex::new(0));
     let pool = Arc::clone(&mirrored);
-    let mut child = parent.child_with_reservation(move |bytes| {
-        if bytes > 8 {
-            return Err(MemoryError::Exhausted);
-        }
-        *pool.lock() = bytes;
-        Ok(())
-    });
-    let owned = Arc::get_mut(&mut child).unwrap();
+    let mut budget = Arc::new(
+        Budget::with_reservation(16, move |bytes| {
+            if bytes > 8 {
+                return Err(MemoryError::Exhausted);
+            }
+            *pool.lock() = bytes;
+            Ok(())
+        })
+        .unwrap(),
+    );
+    let owned = Arc::get_mut(&mut budget).unwrap();
     owned.spend(7).unwrap();
     assert_eq!(*mirrored.lock(), 7);
-    assert_eq!(remaining(&parent), 9);
     assert_eq!(owned.remaining(), 9);
     assert!(matches!(owned.spend(2), Err(MemoryError::Exhausted)));
-    drop(child);
+    drop(budget);
     assert_eq!(*mirrored.lock(), 0);
-    assert_eq!(remaining(&parent), 16);
 }
 
 #[test]

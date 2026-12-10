@@ -187,7 +187,6 @@ fn commit(store: &Store, finalized: &Finalized, body: Vec<u8>, mut changes: Chan
                     main,
                     children,
                     state_version,
-                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                 ),
                 body,
                 version: extrinsics_version,

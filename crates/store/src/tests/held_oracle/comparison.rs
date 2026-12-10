@@ -23,7 +23,7 @@ use crate::tests::held_oracle::generator::{
     ABSENT_CHILD, BlockId, CHILD_NAMES, History, KeyUniverse, Step, format_history, minimize,
 };
 use crate::tests::held_oracle::model::{BlockEntries, BlockOp, execute_on_backend};
-use crate::{BlockTrie, FlatStorage, RowSource, Store};
+use crate::{BlockTrie, RowSource, Store};
 
 type StorageBatch = Vec<(Option<ChildInfo>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>;
 type KeyRangeList = Vec<(Bound<Vec<u8>>, Bound<Vec<u8>>)>;
@@ -43,7 +43,7 @@ struct BlockCheck<'a> {
     step_index: usize,
     block_id: BlockId,
     record: &'a BlockRecord,
-    state: &'a BlockTrie<FlatStorage>,
+    state: &'a BlockTrie,
     row_source: Option<&'a RowSource>,
     store_for_value: Option<&'a Arc<Store>>,
     touched_main: &'a BTreeSet<Vec<u8>>,
@@ -146,7 +146,7 @@ pub(crate) fn run_history(history: &History, with_sdk: bool) -> Result<(), Strin
     let mut active_unfinalized: Vec<BlockId> = Vec::new();
     let mut pins: BTreeMap<BlockId, usize> = BTreeMap::new();
     let mut displaced: BTreeSet<BlockId> = BTreeSet::new();
-    let mut held_states: Vec<(BlockId, BlockTrie<FlatStorage>)> = Vec::new();
+    let mut held_states: Vec<(BlockId, BlockTrie)> = Vec::new();
     let mut touched_main: BTreeSet<Vec<u8>> =
         history.initial_main.iter().map(|(key, _)| key.clone()).collect();
     let mut touched_children: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>> = BTreeMap::new();

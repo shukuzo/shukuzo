@@ -254,10 +254,7 @@ impl<'store> Headers<'store> {
 
     /// The state after block `hash` of this reader's store, as the client's `state_at` answers
     /// it, a closed block's header read through this reader.
-    pub fn state(
-        &mut self,
-        hash: &H256,
-    ) -> Result<crate::BlockTrie<crate::state::FlatStorage>, StoreError> {
+    pub fn state(&mut self, hash: &H256) -> Result<crate::BlockTrie, StoreError> {
         let store = self.store;
         store.state_through(hash, self)
     }

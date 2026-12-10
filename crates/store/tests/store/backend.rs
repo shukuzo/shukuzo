@@ -1691,8 +1691,7 @@ fn concurrent_runtime_reads_exceed_the_read_cache() {
                         hash: BlakeTwo256::hash(wasm.as_slice()).as_bytes().to_vec(),
                         heap_pages: None,
                     };
-                    let call = |state: &shukuzo_store::BlockTrie<shukuzo_store::FlatStorage>,
-                                method| {
+                    let call = |state: &shukuzo_store::BlockTrie, method| {
                         let mut overlay = OverlayedChanges::<BlakeTwo256>::default();
                         let mut ext = Ext::new(&mut overlay, state, None);
                         executor

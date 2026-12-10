@@ -109,23 +109,25 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    let parent = Arc::new(Budget::new(1 << 20).unwrap());
     let limit = Arc::new(AtomicUsize::new(usize::MAX));
     let current = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
-    let budget = parent.child_with_reservation({
-        let limit = Arc::clone(&limit);
-        let current = Arc::clone(&current);
-        let peak = Arc::clone(&peak);
-        move |bytes| {
-            if bytes > limit.load(Ordering::Relaxed) {
-                return Err(shukuzo_core::memory::MemoryError::Exhausted);
+    let budget = Arc::new(
+        Budget::with_reservation(1 << 20, {
+            let limit = Arc::clone(&limit);
+            let current = Arc::clone(&current);
+            let peak = Arc::clone(&peak);
+            move |bytes| {
+                if bytes > limit.load(Ordering::Relaxed) {
+                    return Err(shukuzo_core::memory::MemoryError::Exhausted);
+                }
+                current.store(bytes, Ordering::Relaxed);
+                let _ = peak.fetch_max(bytes, Ordering::Relaxed);
+                Ok(())
             }
-            current.store(bytes, Ordering::Relaxed);
-            let _ = peak.fetch_max(bytes, Ordering::Relaxed);
-            Ok(())
-        }
-    });
+        })
+        .unwrap(),
+    );
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let entries = BTreeSet::from([entry.clone()]);
     let index =
@@ -153,20 +155,20 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
     let maximum = peak.load(Ordering::Relaxed);
     assert!(retained > 0);
     assert_eq!(current.load(Ordering::Relaxed), retained);
-    assert_eq!(parent.remaining(), parent.limit() - retained);
+    assert_eq!(budget.remaining(), budget.limit() - retained);
     drop((schemas, indices, charge));
     assert_eq!(current.load(Ordering::Relaxed), 0);
-    assert_eq!(parent.remaining(), parent.limit());
+    assert_eq!(budget.remaining(), budget.limit());
     for maximum in [1, retained / 2, maximum - 1] {
         limit.store(maximum, Ordering::Relaxed);
         assert_eq!(capture().err().unwrap().kind(), crate::ErrorKind::Exhausted);
         assert_eq!(current.load(Ordering::Relaxed), 0);
-        assert_eq!(parent.remaining(), parent.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
     limit.store(usize::MAX, Ordering::Relaxed);
     drop(capture().unwrap());
     assert_eq!(current.load(Ordering::Relaxed), 0);
-    assert_eq!(parent.remaining(), parent.limit());
+    assert_eq!(budget.remaining(), budget.limit());
 }
 #[derive(Encode, TypeInfo)]
 enum Choice {

@@ -10,14 +10,14 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::backend::AsTrieBackend;
 use sp_state_machine::{
     Backend, BackendTransaction, IterArgs, StateMachineStats, StorageIterator, StorageKey,
-    StorageValue, TrieBackend, TrieBackendStorage, UsageInfo,
+    StorageValue, TrieBackend, UsageInfo,
 };
 use sp_storage::{ChildInfo, StateVersion};
 use sp_trie::{LayoutV1, MerkleValue};
 
 use crate::StoreError;
 use crate::nodes::delta::Delta;
-use crate::state::{BlockTrie, FlatBacking, FlatStorage, OverlayEvent};
+use crate::state::{BlockTrie, FlatStorage, OverlayEvent};
 use crate::unfinalized::normalize;
 
 /// The length of a block hash in bytes.
@@ -27,15 +27,14 @@ const BLOCK_HASH_LENGTH: usize = 32;
 ///
 /// It owns its cursors over the flat table, the overlay at the state's head and the unfinalized
 /// writes, so each step continues where the last ended and passes each overlay key once.
-pub struct RawIter<S: TrieBackendStorage<BlakeTwo256>> {
-    _storage: core::marker::PhantomData<fn() -> S>,
+pub struct RawIter {
     prefix: StorageKey,
     /// The trie's rows from the iteration's start; `None` once iteration has ended.
     rows: Option<crate::state::Rows>,
     complete: bool,
 }
 
-impl<S: TrieBackendStorage<BlakeTwo256>> fmt::Debug for RawIter<S> {
+impl fmt::Debug for RawIter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RawIter")
             .field("prefix", &self.prefix)
@@ -44,11 +43,11 @@ impl<S: TrieBackendStorage<BlakeTwo256>> fmt::Debug for RawIter<S> {
     }
 }
 
-impl<S: FlatBacking> StorageIterator<BlakeTwo256> for RawIter<S> {
-    type Backend = BlockTrie<S>;
+impl StorageIterator<BlakeTwo256> for RawIter {
+    type Backend = BlockTrie;
     type Error = StoreError;
 
-    fn next_key(&mut self, _: &BlockTrie<S>) -> Option<Result<StorageKey, StoreError>> {
+    fn next_key(&mut self, _: &BlockTrie) -> Option<Result<StorageKey, StoreError>> {
         match self.rows.as_mut()?.next_key() {
             Some(Ok(key)) if key.starts_with(&self.prefix) => Some(Ok(key)),
             Some(Err(error)) => {
@@ -65,7 +64,7 @@ impl<S: FlatBacking> StorageIterator<BlakeTwo256> for RawIter<S> {
 
     fn next_pair(
         &mut self,
-        _: &BlockTrie<S>,
+        _: &BlockTrie,
     ) -> Option<Result<(StorageKey, StorageValue), StoreError>> {
         match self.rows.as_mut()?.next() {
             Some(Ok((key, value))) if key.starts_with(&self.prefix) => Some(Ok((key, value.bytes))),
@@ -86,7 +85,7 @@ impl<S: FlatBacking> StorageIterator<BlakeTwo256> for RawIter<S> {
     }
 }
 
-impl<S: TrieBackendStorage<BlakeTwo256>> fmt::Debug for BlockTrie<S> {
+impl fmt::Debug for BlockTrie {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlockTrie").field("root", self.trie.root()).finish_non_exhaustive()
     }
@@ -107,7 +106,7 @@ pub(crate) fn refuse(message: &str) -> ! {
     panic!("{message}")
 }
 
-impl<S: FlatBacking> BlockTrie<S> {
+impl BlockTrie {
     /// One SDK trie update supplies both the root and its prefixed transaction records.
     pub(crate) fn apply(
         &self,
@@ -177,68 +176,33 @@ impl<S: FlatBacking> BlockTrie<S> {
     }
 }
 
-/// Where a state reads a value that the store's value cache does not hold.
-pub(crate) trait ValueSource {
-    /// Hands `key`'s value in `child`, or in the main trie, to `receive`.
-    fn resolve<T, R: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>>(
-        &self,
-        child: Option<&ChildInfo>,
-        key: &[u8],
-        receive: &mut R,
-    ) -> Result<T, StoreError>;
-}
-
 impl FlatStorage {
     pub(crate) fn sample_reads(&self) {
         self.reads.sample_per_block();
     }
 
-    pub(crate) fn with_storage<T>(
+    pub(crate) fn with_storage<
+        T,
+        Receive: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+    >(
         &self,
         child: Option<&ChildInfo>,
         key: &[u8],
-        receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+        receive: &mut Receive,
     ) -> Result<T, StoreError> {
-        self.cached(self, child, key, receive)
-    }
-
-    /// Hands `key`'s value in this state to `receive`: from the value cache, or read from
-    /// `source` and cached once `source` has answered.
-    pub(crate) fn cached<S: ValueSource, T>(
-        &self,
-        source: &S,
-        child: Option<&ChildInfo>,
-        key: &[u8],
-        receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
-        crate::probe::count(crate::probe::Site::StateOldValueRead, 1);
-        let _read_guard = self.reads.start();
-        let Some(at) = self.hash() else { return receive(None) };
-        if let Some(result) = self.with_position(child, key, receive) {
-            return result;
-        }
-        let child_key = child.map(ChildInfo::storage_key);
-        let values = &self.core().values;
-        // reason: a client's state exists only where its publication keeps its block, and its
-        // lease keeps every removal from passing that block; a cached answer is the block's
-        // immutable value.
-        if let Some(result) = values.with(at, child_key, key, &mut |outcome| {
-            receive(outcome.map(|StorageBytes { hashed, bytes }| StorageBytes {
-                hashed,
-                bytes: Cow::Borrowed(bytes),
-            }))
-        }) {
-            return result;
-        }
-        source.resolve(child, key, &mut |outcome| {
-            values.insert(
-                at,
-                child_key,
-                key,
-                outcome.as_ref().map(StorageBytes::as_slice).as_ref(),
-            );
-            receive(outcome)
-        })
+        self.read_cached(
+            child,
+            key,
+            |values, at, child_key, receive| {
+                values.with(at, child_key, key, &mut |outcome| {
+                    receive(outcome.map(|StorageBytes { hashed, bytes }| StorageBytes {
+                        hashed,
+                        bytes: Cow::Borrowed(bytes),
+                    }))
+                })
+            },
+            receive,
+        )
     }
 
     /// Whether `key` holds a value in this state, answering cache hits without copying value bytes.
@@ -247,26 +211,12 @@ impl FlatStorage {
         child: Option<&ChildInfo>,
         key: &[u8],
     ) -> Result<bool, StoreError> {
-        crate::probe::count(crate::probe::Site::StateOldValueRead, 1);
-        let _read_guard = self.reads.start();
-        let Some(at) = self.hash() else { return Ok(false) };
-        if let Some(result) = self.with_position(child, key, &mut |outcome| Ok(outcome.is_some())) {
-            return result;
-        }
-        let child_key = child.map(ChildInfo::storage_key);
-        let values = &self.core().values;
-        if let Some(present) = values.exists(at, child_key, key) {
-            return Ok(present);
-        }
-        self.resolve(child, key, &mut |outcome| {
-            values.insert(
-                at,
-                child_key,
-                key,
-                outcome.as_ref().map(StorageBytes::as_slice).as_ref(),
-            );
-            Ok(outcome.is_some())
-        })
+        self.read_cached(
+            child,
+            key,
+            |values, at, child_key, _| values.exists(at, child_key, key).map(Ok),
+            &mut |outcome| Ok(outcome.is_some()),
+        )
     }
 
     /// The Blake2-256 hash of `key`'s value in this state, answering cache hits without copying
@@ -276,47 +226,44 @@ impl FlatStorage {
         child: Option<&ChildInfo>,
         key: &[u8],
     ) -> Result<Option<H256>, StoreError> {
-        crate::probe::count(crate::probe::Site::StateOldValueRead, 1);
-        let _read_guard = self.reads.start();
-        let Some(at) = self.hash() else { return Ok(None) };
-        if let Some(result) = self.with_position(child, key, &mut |outcome| {
-            Ok(outcome.map(|value| digest_value(child, value.bytes.as_ref())))
-        }) {
-            return result;
-        }
-        let child_key = child.map(ChildInfo::storage_key);
-        let values = &self.core().values;
-        if let Some(outcome) = values.value_hash(at, child_key, key) {
-            return Ok(record_cached_hash(child, outcome.as_ref()));
-        }
-        self.resolve(child, key, &mut |outcome| {
-            values.insert(
-                at,
-                child_key,
-                key,
-                outcome.as_ref().map(StorageBytes::as_slice).as_ref(),
-            );
-            Ok(outcome.map(|value| digest_value(child, value.bytes.as_ref())))
-        })
+        self.read_cached(
+            child,
+            key,
+            |values, at, child_key, _| {
+                values
+                    .value_hash(at, child_key, key)
+                    .map(|outcome| Ok(record_cached_hash(child, outcome.as_ref())))
+            },
+            &mut |outcome| Ok(outcome.map(|value| digest_value(child, value.bytes.as_ref()))),
+        )
     }
 
-    /// The hash of the block whose state this is; `None` before the first block.
-    fn hash(&self) -> Option<&[u8; BLOCK_HASH_LENGTH]> {
-        match &self.unfinalized {
-            Some(applied) => Some(&applied.at.hash),
-            None => self.at.as_ref().map(|at| &at.hash),
-        }
+    /// `key`'s value in this state, from its held part or the files beneath.
+    pub(crate) fn resolve<
+        T,
+        Receive: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+    >(
+        &self,
+        child: Option<&ChildInfo>,
+        key: &[u8],
+        receive: &mut Receive,
+    ) -> Result<T, StoreError> {
+        self.overlay().reach(crate::probe::Site::Overlay(OverlayEvent::Classified));
+        self.layered(self.layers(self.branch()), self.held_merkle(), child, key, receive)
     }
 
     /// `key`'s value in the state of `layers`, or absence where there are none; `merkle`, when
     /// given, answers absence.
-    pub(crate) fn layered<T>(
+    pub(crate) fn layered<
+        T,
+        Receive: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+    >(
         &self,
         layers: Option<super::kept::Layers<'_>>,
         merkle: Option<&shukuzo_core::merkle::MerkleValues>,
         child: Option<&ChildInfo>,
         key: &[u8],
-        receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+        receive: &mut Receive,
     ) -> Result<T, StoreError> {
         let Some(layers) = layers else { return receive(None) };
         super::kept::value_of(
@@ -329,25 +276,64 @@ impl FlatStorage {
             receive,
         )
     }
-}
 
-impl ValueSource for FlatStorage {
-    /// `key`'s value in this state, from its held part or the files beneath.
-    fn resolve<T, R: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>>(
+    /// Reads `key` through the cursor and value cache, falling back to `resolve` and caching its
+    /// answer. `hit` reads the cache without copying value bytes when the caller only needs a
+    /// presence or hash summary.
+    fn read_cached<
+        T,
+        Hit: FnOnce(
+            &crate::cache::Values,
+            &[u8; BLOCK_HASH_LENGTH],
+            Option<&[u8]>,
+            &mut Receive,
+        ) -> Option<Result<T, StoreError>>,
+        Receive: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+    >(
         &self,
         child: Option<&ChildInfo>,
         key: &[u8],
-        receive: &mut R,
+        hit: Hit,
+        receive: &mut Receive,
     ) -> Result<T, StoreError> {
-        self.overlay().reach(crate::probe::Site::Overlay(OverlayEvent::Classified));
-        self.layered(self.layers(self.branch()), self.held_merkle(), child, key, receive)
+        crate::probe::count(crate::probe::Site::StateOldValueRead, 1);
+        let _read_guard = self.reads.start();
+        let Some(at) = self.hash() else { return receive(None) };
+        if let Some(result) = self.with_position(child, key, receive) {
+            return result;
+        }
+        let child_key = child.map(ChildInfo::storage_key);
+        let values = &self.core().values;
+        // reason: a client's state exists only where its publication keeps its block, and its
+        // lease keeps every removal from passing that block; a cached answer is the block's
+        // immutable value.
+        if let Some(result) = hit(values, at, child_key, receive) {
+            return result;
+        }
+        self.resolve(child, key, &mut |outcome| {
+            values.insert(
+                at,
+                child_key,
+                key,
+                outcome.as_ref().map(StorageBytes::as_slice).as_ref(),
+            );
+            receive(outcome)
+        })
+    }
+
+    /// The hash of the block whose state this is; `None` before the first block.
+    fn hash(&self) -> Option<&[u8; BLOCK_HASH_LENGTH]> {
+        match &self.unfinalized {
+            Some(applied) => Some(&applied.at.hash),
+            None => self.at.as_ref().map(|at| &at.hash),
+        }
     }
 }
 
-impl<S: FlatBacking> Backend<BlakeTwo256> for BlockTrie<S> {
+impl Backend<BlakeTwo256> for BlockTrie {
     type Error = StoreError;
-    type TrieBackendStorage = S;
-    type RawIter = RawIter<S>;
+    type TrieBackendStorage = FlatStorage;
+    type RawIter = RawIter;
 
     fn storage(&self, key: &[u8]) -> Result<Option<StorageValue>, StoreError> {
         self.flat()
@@ -536,12 +522,7 @@ impl<S: FlatBacking> Backend<BlakeTwo256> for BlockTrie<S> {
             args.child_info.as_ref(),
             &(from.as_ref().map(Vec::as_slice), to.as_ref().map(Vec::as_slice)),
         )?;
-        Ok(RawIter {
-            _storage: core::marker::PhantomData,
-            prefix,
-            rows: Some(rows),
-            complete: false,
-        })
+        Ok(RawIter { prefix, rows: Some(rows), complete: false })
     }
 
     fn register_overlay_stats(&self, _: &StateMachineStats) {}
@@ -586,10 +567,10 @@ fn record_cached_hash(child: Option<&ChildInfo>, outcome: Option<&(usize, H256)>
     Some(digest)
 }
 
-impl<S: FlatBacking> AsTrieBackend<BlakeTwo256> for BlockTrie<S> {
-    type TrieBackendStorage = S;
+impl AsTrieBackend<BlakeTwo256> for BlockTrie {
+    type TrieBackendStorage = FlatStorage;
 
-    fn as_trie_backend(&self) -> &TrieBackend<S, BlakeTwo256> {
+    fn as_trie_backend(&self) -> &TrieBackend<FlatStorage, BlakeTwo256> {
         &self.trie
     }
 }
@@ -620,8 +601,8 @@ pub(crate) mod tests {
     // claim(imports): the test module is its own module, so this declaration cannot join the file's own
     use sp_state_machine::{
         Ext, InMemoryBackend, OverlayedChanges, StorageCollection, TrieBackendBuilder,
-        prove_child_read_on_trie_backend, prove_range_read_with_child_with_size_on_trie_backend,
-        prove_read_on_trie_backend,
+        TrieBackendStorage, prove_child_read_on_trie_backend,
+        prove_range_read_with_child_with_size_on_trie_backend, prove_read_on_trie_backend,
     };
 
     use super::*;
@@ -688,7 +669,7 @@ pub(crate) mod tests {
     /// The directory of a store, its states beside the SDK's, and its child tries.
     type TrieStates = (
         shukuzo_test_utils::directory::Scratch,
-        Vec<(BlockTrie<FlatStorage>, InMemoryBackend<BlakeTwo256>)>,
+        Vec<(BlockTrie, InMemoryBackend<BlakeTwo256>)>,
         [ChildInfo; 2],
     );
     /// The pairs and keys of one iteration, each with whether it completed.
@@ -910,7 +891,7 @@ pub(crate) mod tests {
         (store, chain.headers[0].hash(), values)
     }
 
-    fn state_at(store: &crate::Store, hash: H256) -> BlockTrie<FlatStorage> {
+    fn state_at(store: &crate::Store, hash: H256) -> BlockTrie {
         sc_client_api::backend::Backend::state_at(store, hash, TrieCacheContext::Untrusted).unwrap()
     }
 
@@ -1334,7 +1315,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .sum::<usize>()
         };
-        let update = |state: &BlockTrie<FlatStorage>| {
+        let update = |state: &BlockTrie| {
             let flat = state.flat();
             let _ = state.merkle().unwrap();
             crate::probe::tests::clear(crate::probe::Site::RangeRowVisited);
@@ -1584,7 +1565,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn compare(
-        state: &BlockTrie<FlatStorage>,
+        state: &BlockTrie,
         sdk: &InMemoryBackend<BlakeTwo256>,
         children: &[ChildInfo],
         keys: &BTreeMap<Option<ChildInfo>, BTreeSet<Vec<u8>>>,
@@ -1916,13 +1897,7 @@ pub(crate) mod tests {
                 bootstrap,
                 [(changes, block)],
                 |header, main, children, version| {
-                    Unfinalized::new(
-                        header,
-                        main,
-                        children,
-                        version,
-                        crate::Parents::seeded(*store.hasher()),
-                    )
+                    Unfinalized::new(header, main, children, version)
                 },
                 crate::Candidate
             );
@@ -2120,13 +2095,7 @@ pub(crate) mod tests {
             let _import = store.import_lock().write();
             store.commit(
                 crate::Candidate {
-                    changes: Unfinalized::new(
-                        target.clone(),
-                        delta.clone(),
-                        Vec::new(),
-                        version,
-                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-                    ),
+                    changes: Unfinalized::new(target.clone(), delta.clone(), Vec::new(), version),
                     body: shukuzo_test_support::history::empty_body(),
                     version,
                 },
@@ -2134,9 +2103,7 @@ pub(crate) mod tests {
             )
         }
         .unwrap();
-        let check = |state: &BlockTrie<FlatStorage>,
-                     delta: &StorageCollection,
-                     version: StateVersion| {
+        let check = |state: &BlockTrie, delta: &StorageCollection, version: StateVersion| {
             let borrowed = || delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref()));
             let (root, mut records) = state.storage_root(borrowed(), version);
             let (expected, mut native) = sdk.storage_root(borrowed(), version);
@@ -2180,7 +2147,6 @@ pub(crate) mod tests {
                 delta.clone(),
                 Vec::new(),
                 version,
-                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             ),
         );
         let Err(error) = refused else {
@@ -2195,13 +2161,7 @@ pub(crate) mod tests {
             let _import = store.import_lock().write();
             store.commit(
                 crate::Candidate {
-                    changes: Unfinalized::new(
-                        end.clone(),
-                        Vec::new(),
-                        Vec::new(),
-                        version,
-                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-                    ),
+                    changes: Unfinalized::new(end.clone(), Vec::new(), Vec::new(), version),
                     body: shukuzo_test_support::history::empty_body(),
                     version,
                 },
@@ -2335,7 +2295,6 @@ pub(crate) mod tests {
                         inserted,
                         Vec::new(),
                         StateVersion::V1,
-                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: shukuzo_test_support::history::empty_body(),
                     version: StateVersion::V1,
@@ -2375,26 +2334,21 @@ pub(crate) mod tests {
             );
         }
 
-        let across_entries =
-            |state: &BlockTrie<FlatStorage>, reference: &InMemoryBackend<BlakeTwo256>| {
-                for start in [b":c".as_slice(), sp_storage::well_known_keys::CODE] {
-                    for exclusive in [false, true] {
-                        let args = || args(None, None, Some(start), exclusive);
-                        assert_eq!(
-                            state.pairs(args()).unwrap().collect::<Result<Vec<_>, _>>().unwrap(),
-                            reference
-                                .pairs(args())
-                                .unwrap()
-                                .collect::<Result<Vec<_>, _>>()
-                                .unwrap()
-                        );
-                    }
+        let across_entries = |state: &BlockTrie, reference: &InMemoryBackend<BlakeTwo256>| {
+            for start in [b":c".as_slice(), sp_storage::well_known_keys::CODE] {
+                for exclusive in [false, true] {
+                    let args = || args(None, None, Some(start), exclusive);
+                    assert_eq!(
+                        state.pairs(args()).unwrap().collect::<Result<Vec<_>, _>>().unwrap(),
+                        reference.pairs(args()).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+                    );
                 }
-            };
+            }
+        };
         across_entries(&held, reference.as_ref().unwrap());
         across_entries(&store.state().unwrap(), &sdk);
 
-        let point_value = |state: &BlockTrie<FlatStorage>| {
+        let point_value = |state: &BlockTrie| {
             assert_eq!(
                 state.storage(&key(0)).unwrap(),
                 reference.as_ref().unwrap().storage(&key(0)).unwrap()
@@ -2641,7 +2595,6 @@ pub(crate) mod tests {
                     .map(|(child, changes)| (child.unwrap().storage_key().to_vec(), changes))
                     .collect(),
                 version,
-                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             )
         };
 
@@ -3071,7 +3024,7 @@ pub(crate) mod tests {
             held.trie.backend_storage_mut().cache = Arc::clone(&cache);
             assert!(held.flat().unfinalized.is_none());
             let keys = vec![key(0), key(1), key(count / 2), key(count - 1), key(count)];
-            let check = |state: &BlockTrie<FlatStorage>, sdk: &InMemoryBackend<BlakeTwo256>| {
+            let check = |state: &BlockTrie, sdk: &InMemoryBackend<BlakeTwo256>| {
                 crate::nodes::tests::clear(store.nodes());
                 crate::nodes::tests::clear(&cache);
                 assert_eq!(state.as_trie_backend().root(), sdk.root());
@@ -3521,11 +3474,7 @@ pub(crate) mod tests {
     }
 
     /// `method` of `code` executed by the SDK executor over `state`, as block execution calls it.
-    fn execute(
-        state: &BlockTrie<FlatStorage>,
-        code: &[u8],
-        method: &str,
-    ) -> Result<Vec<u8>, StoreError> {
+    fn execute(state: &BlockTrie, code: &[u8], method: &str) -> Result<Vec<u8>, StoreError> {
         let mut overlay = OverlayedChanges::<BlakeTwo256>::default();
         let mut ext = Ext::new(&mut overlay, state, None);
         crate::chain::tests::executor()
@@ -3611,7 +3560,7 @@ pub(crate) mod tests {
 
     /// `method` of `code` over `state` is refused as the executor's `AbortedDueToTrap`, which
     /// names the SDK root method `name` and the missing row, instead of ending the process.
-    fn assert_refused(state: &BlockTrie<FlatStorage>, code: &[u8], method: &str, name: &str) {
+    fn assert_refused(state: &BlockTrie, code: &[u8], method: &str, name: &str) {
         let refused = execute(state, code, method);
         let Err(StoreError::CallRuntime(source)) = &refused else {
             panic!("{method} was not refused: {refused:?}");
@@ -4183,7 +4132,6 @@ pub(crate) mod tests {
                             delta.clone(),
                             Vec::new(),
                             StateVersion::V1,
-                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,
@@ -4193,7 +4141,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
 
-        let sample = |store: &crate::Store, state: BlockTrie<FlatStorage>, after: Option<&[u8]>| {
+        let sample = |store: &crate::Store, state: BlockTrie, after: Option<&[u8]>| {
             if costs {
                 let warmed = state
                     .keys(args(None, Some(&prefix), after, true))
@@ -4399,7 +4347,6 @@ pub(crate) mod tests {
                             delta,
                             Vec::new(),
                             StateVersion::V1,
-                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,
@@ -4580,7 +4527,6 @@ pub(crate) mod tests {
                             top,
                             vec![(child.storage_key().to_vec(), children)],
                             StateVersion::V1,
-                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,

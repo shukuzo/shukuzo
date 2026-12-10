@@ -4,7 +4,7 @@ use jsonrpsee::rpc_params;
 use sc_client_api::StorageProvider as _;
 use sc_rpc_api::child_state::ChildStateApiServer as _;
 use serde_json::json;
-use shukuzo_store::{BlockTrie, FlatStorage};
+use shukuzo_store::BlockTrie;
 use sp_core::storage::StorageKey;
 use sp_state_machine::{Backend as _, IterArgs};
 use sp_storage::ChildInfo;
@@ -176,7 +176,7 @@ pub(crate) fn run() {
 }
 
 pub(crate) fn keys(
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     child: &ChildInfo,
     prefix: Option<&StorageKey>,
     start: Option<&StorageKey>,

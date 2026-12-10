@@ -4049,15 +4049,17 @@ pub(crate) mod tests {
                 );
                 assert_eq!(reads.iter().map(|read| read.payloads).sum::<u64>(), 0);
             }
-            let parent = crate::store::tests::budget();
             let reserved = Arc::new(AtomicUsize::new(0));
-            let budget = parent.child_with_reservation({
-                let reserved = Arc::clone(&reserved);
-                move |bytes| {
-                    reserved.store(bytes, Ordering::Relaxed);
-                    Ok(())
-                }
-            });
+            let budget = Arc::new(
+                shukuzo_core::memory::Budget::with_reservation(512 << 20_u32, {
+                    let reserved = Arc::clone(&reserved);
+                    move |bytes| {
+                        reserved.store(bytes, Ordering::Relaxed);
+                        Ok(())
+                    }
+                })
+                .unwrap(),
+            );
             let expected = expected.into_values().collect::<Vec<_>>();
             let row_bytes = expected[0].key().len() + expected[0].payload().len();
             let page_rows = row_limit.min(byte_limit / row_bytes);
@@ -4126,7 +4128,7 @@ pub(crate) mod tests {
             }
             // reason: the cursor's reads leave the same files' descriptors and checksum
             // admissions kept by the store, which the selection below reuses.
-            let retained = parent.remaining();
+            let retained = budget.remaining();
             let admit = shukuzo_core::memory::Charge::default();
             let cancelled = || false;
             let mut sources = vec![latest::LatestSource {
@@ -4197,9 +4199,9 @@ pub(crate) mod tests {
                 );
             }
             drop(selected);
-            assert_eq!(parent.remaining(), retained);
+            assert_eq!(budget.remaining(), retained);
             drop(store);
-            assert_eq!(parent.remaining(), parent.limit());
+            assert_eq!(budget.remaining(), budget.limit());
         }
     }
 

@@ -242,9 +242,6 @@ fn closed() -> Closed {
                             delta,
                             vec![(child.storage_key().to_vec(), child_delta)],
                             StateVersion::V1,
-                            shukuzo_store::Parents::seeded(
-                                shukuzo_store::SeedableRandomState::fixed(),
-                            ),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V1,

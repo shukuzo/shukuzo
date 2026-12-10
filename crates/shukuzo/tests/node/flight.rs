@@ -392,7 +392,6 @@ fn commit(store: &Store, head: &Finalized) {
                     Vec::new(),
                     Vec::new(),
                     StateVersion::V1,
-                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                 ),
                 body: history::empty_body(),
                 version: StateVersion::V1,

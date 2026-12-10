@@ -1,10 +1,9 @@
 //! Point reads answer repeats from the store's value cache, keyed by block hash, child trie and
 //! key: once per identity at the source, across States, with every outcome as the source gave it.
 
-use crate::state::backend::ValueSource;
-use crate::state::{BlockTrie, FlatStorage};
+use crate::Store;
+use crate::state::BlockTrie;
 use crate::store::backend::tests::{Signed, finalize, update_storage};
-use crate::{Store, StoreError};
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
@@ -12,28 +11,11 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, ChildStorageCollection, StorageCollection};
 use sp_storage::{ChildInfo, StateVersion};
 
-/// A value source whose every read fails, as a malformed page does.
-struct Failing;
-
-impl ValueSource for Failing {
-    fn resolve<
-        T,
-        R: FnMut(Option<StorageBytes<std::borrow::Cow<'_, [u8]>>>) -> Result<T, StoreError>,
-    >(
-        &self,
-        _child: Option<&ChildInfo>,
-        _key: &[u8],
-        _receive: &mut R,
-    ) -> Result<T, StoreError> {
-        Err(StoreError::MalformedPage)
-    }
-}
-
 fn key(tag: u8) -> Vec<u8> {
     vec![0x52, tag]
 }
 
-fn opened(store: &Store, header: &Header) -> BlockTrie<FlatStorage> {
+fn opened(store: &Store, header: &Header) -> BlockTrie {
     Backend::state_at(store, header.hash(), TrieCacheContext::Untrusted).unwrap()
 }
 
@@ -189,11 +171,7 @@ fn writes(
 }
 
 /// The value of `same` in `state`'s main trie, or in the child trie `trie`.
-fn read_trie(
-    state: &BlockTrie<FlatStorage>,
-    trie: Option<&ChildInfo>,
-    same: &[u8],
-) -> Option<Vec<u8>> {
+fn read_trie(state: &BlockTrie, trie: Option<&ChildInfo>, same: &[u8]) -> Option<Vec<u8>> {
     match trie {
         None => state.storage(same).unwrap(),
         Some(child) => state.child_storage(child, same).unwrap(),
@@ -229,8 +207,8 @@ fn expected(
 }
 
 /// Present-empty, absent, inline and hashed values in the main trie and a child answer every
-/// point method as the source does, a failed read leaves no entry, and the second pass reaches
-/// no source; `:code`'s hash comes from code identity, never a value read.
+/// point method as the source does, and the second pass reaches no source; `:code`'s hash comes
+/// from code identity, never a value read.
 #[test]
 fn value_cache_keeps_outcomes_distinct() {
     let name = Vec::from(b"outcomes");
@@ -253,13 +231,6 @@ fn value_cache_keeps_outcomes_distinct() {
         child(&store, &block, vec![(key(0x20), Some(vec![1]))], Vec::new(), NewBlockState::Best);
     finalize(&store, &[&block, &later], chain.justify(&later), Vec::new()).unwrap();
     let state = opened(&store, &block);
-    for read in [small.clone(), absent.clone()] {
-        // reason: only the source fails, so an error shows that the read missed the cache.
-        let answer = state.flat().cached(&Failing, None, &read, &mut |value| {
-            Ok(value.map(|value| value.bytes.into_owned()))
-        });
-        assert!(answer.is_err(), "the source's failure propagates");
-    }
     let keys = [empty.clone(), absent.clone(), small.clone(), large.clone()];
     for pass in 0_u8..2 {
         crate::probe::tests::clear(crate::probe::Site::ValueRead);
@@ -331,7 +302,7 @@ fn close_through_segment(
 }
 
 fn assert_matches_model(
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     child_info: &ChildInfo,
     keys: &[Vec<u8>],
     main_model: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,

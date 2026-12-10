@@ -36,13 +36,7 @@ fn segment_rows_drop_sdk_records_at_drain() {
         .0;
     let block = Materialized::new(
         &state,
-        crate::Unfinalized::new(
-            header,
-            writes,
-            Vec::new(),
-            StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-        ),
+        crate::Unfinalized::new(header, writes, Vec::new(), StateVersion::V1),
     )
     .unwrap();
     assert_eq!(*block.overlay.head().unwrap().main.root(), block.header.state_root);
@@ -239,7 +233,6 @@ fn unmerged_segments_preserve_selected_history() {
                             main,
                             child_changes,
                             StateVersion::V1,
-                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V0,
@@ -455,7 +448,6 @@ impl History {
                                 .map(|(child, rows)| (child.storage_key().to_vec(), rows))
                                 .collect(),
                             StateVersion::V1,
-                            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V0,

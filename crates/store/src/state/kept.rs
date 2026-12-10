@@ -1612,7 +1612,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn state(store: &crate::Store, number: u32) -> crate::BlockTrie<crate::state::FlatStorage> {
+    fn state(store: &crate::Store, number: u32) -> crate::BlockTrie {
         let hash = store.hash(number).unwrap().unwrap();
         store.state_at(hash, sc_client_api::TrieCacheContext::Untrusted).unwrap()
     }
@@ -1672,10 +1672,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn assert_acquired(
-        acquired: &Watch<Option<(u64, u64)>>,
-        state: &crate::BlockTrie<crate::state::FlatStorage>,
-    ) {
+    fn assert_acquired(acquired: &Watch<Option<(u64, u64)>>, state: &crate::BlockTrie) {
         if let Some(commits) = acquired.get() {
             let commit = state.flat().publication.installed.commit;
             assert_eq!(commits, (commit, commit), "every acquired commit is captured");
@@ -1685,7 +1682,7 @@ pub(crate) mod tests {
     fn next(
         store: &crate::Store,
         number: u32,
-        state: &crate::BlockTrie<crate::state::FlatStorage>,
+        state: &crate::BlockTrie,
         from: Bound<&[u8]>,
     ) -> Option<(Vec<u8>, StorageBytes<Vec<u8>>)> {
         HistoryRows::<file::Row>::new(
@@ -1705,7 +1702,7 @@ pub(crate) mod tests {
     fn get(
         store: &crate::Store,
         number: u32,
-        state: &crate::BlockTrie<crate::state::FlatStorage>,
+        state: &crate::BlockTrie,
         key: &[u8],
     ) -> Option<StorageBytes<Vec<u8>>> {
         super::get(
@@ -1724,7 +1721,7 @@ pub(crate) mod tests {
     fn rows(
         store: &crate::Store,
         number: u32,
-        state: &crate::BlockTrie<crate::state::FlatStorage>,
+        state: &crate::BlockTrie,
     ) -> BTreeMap<Vec<u8>, StorageBytes<Vec<u8>>> {
         let mut rows = BTreeMap::new();
         let mut after = Bound::Unbounded;
@@ -3216,7 +3213,7 @@ pub(crate) mod tests {
         let (low, high) = (state(&store, lower), state(&store, higher));
         let commit = low.flat().publication.installed.commit;
         assert!(Arc::ptr_eq(&low.flat().publication.installed, &high.flat().publication.installed));
-        let answers = |state: &crate::BlockTrie<crate::state::FlatStorage>| {
+        let answers = |state: &crate::BlockTrie| {
             // Read the source rather than a cached answer.
             store.core().values.clear();
             [state.storage(&key).unwrap(), state.storage(&other).unwrap()]

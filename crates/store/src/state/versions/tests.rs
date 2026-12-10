@@ -2,7 +2,6 @@ use core::ops::ControlFlow;
 
 use crate::file::raw::tests::reads;
 use crate::file::{Kind, Range, Storage};
-use crate::state::FlatStorage;
 use crate::store::backend::tests::{Signed, finalize, update_storage};
 use crate::{BlockTrie, Store};
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
@@ -16,11 +15,11 @@ fn key(tag: u8) -> Vec<u8> {
     [[0x42; 32].as_slice(), &[tag]].concat()
 }
 
-pub(crate) fn opened(store: &Store, header: &Header) -> BlockTrie<FlatStorage> {
+pub(crate) fn opened(store: &Store, header: &Header) -> BlockTrie {
     Backend::state_at(store, header.hash(), TrieCacheContext::Untrusted).unwrap()
 }
 
-fn value(state: &BlockTrie<FlatStorage>, child: Option<&ChildInfo>, key: &[u8]) -> Option<Vec<u8>> {
+fn value(state: &BlockTrie, child: Option<&ChildInfo>, key: &[u8]) -> Option<Vec<u8>> {
     match child {
         Some(child) => state.child_storage(child, key),
         None => state.storage(key),

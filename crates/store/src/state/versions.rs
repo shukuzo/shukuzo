@@ -4,7 +4,6 @@ use core::ops::{ControlFlow, RangeInclusive};
 use shukuzo_core::merkle::Entry;
 
 use crate::file::{self, Kind, Storage};
-use crate::state::FlatStorage;
 use crate::state::held::{Place, Trie};
 use crate::{BlockTrie, StoreError};
 
@@ -169,7 +168,7 @@ where
 }
 
 pub(crate) fn read<'read, F: FnMut() -> bool>(
-    state: &'read BlockTrie<FlatStorage>,
+    state: &'read BlockTrie,
     child: Option<&'read [u8]>,
     key: &'read [u8],
     blocks: RangeInclusive<u32>,
@@ -233,7 +232,7 @@ pub(crate) fn read<'read, F: FnMut() -> bool>(
 
 /// Iterator over the versions of one key across a block range.
 pub struct Versions<'read, F> {
-    state: &'read BlockTrie<FlatStorage>,
+    state: &'read BlockTrie,
     key: &'read [u8],
     entry: Entry,
     blocks: RangeInclusive<u32>,

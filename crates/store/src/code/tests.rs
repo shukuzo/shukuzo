@@ -518,7 +518,6 @@ fn coded(
                         changes,
                         Vec::new(),
                         StateVersion::V1,
-                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: shukuzo_test_support::history::empty_body(),
                     version: StateVersion::V1,

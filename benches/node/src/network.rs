@@ -299,9 +299,6 @@ fn build(
                                 .into_iter()
                                 .collect(),
                             StateVersion::V1,
-                            shukuzo_store::Parents::seeded(
-                                shukuzo_store::SeedableRandomState::fixed(),
-                            ),
                         ),
                         body: body.encode(),
                         version: StateVersion::V1,

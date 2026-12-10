@@ -1,7 +1,6 @@
 use crate::file::Kind;
 use crate::import::index;
 use crate::import::index::identity::{Interpretation, Occurrence};
-use crate::state::FlatStorage;
 use crate::store::{FILES, blockchain};
 use crate::{BlockTrie, Store, StoreError, file, pruning};
 use core::ops::{Bound, ControlFlow, RangeInclusive};
@@ -193,10 +192,7 @@ pub(crate) fn missing_indices<'index>(
 }
 
 /// Adds every child storage root the flat state holds to `entries`.
-fn children(
-    state: &BlockTrie<FlatStorage>,
-    entries: &mut BTreeSet<Entry>,
-) -> Result<(), StoreError> {
+fn children(state: &BlockTrie, entries: &mut BTreeSet<Entry>) -> Result<(), StoreError> {
     let rows = state
         .flat()
         .owned_rows(None, &(Bound::Included(DEFAULT_CHILD_STORAGE_KEY_PREFIX), Bound::Unbounded))?;
@@ -386,7 +382,7 @@ pub(crate) fn close(
 
 /// The state a closing reads, with the view its range applied.
 struct Opened {
-    state: BlockTrie<FlatStorage>,
+    state: BlockTrie,
     view: Arc<crate::store::view::View>,
 }
 
@@ -575,7 +571,7 @@ fn captures(
 
 fn merkle_entries(
     published: &crate::store::Committed,
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     origin: HistoryStart,
     closing: &file::Range,
 ) -> Result<(BTreeSet<Entry>, BTreeSet<Entry>), StoreError> {
@@ -607,7 +603,7 @@ fn merkle_entries(
 }
 
 fn settled_entries(
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     origin: HistoryStart,
     closing: &file::Range,
     entries: &mut BTreeSet<Entry>,
@@ -717,7 +713,7 @@ fn index_start(occurrence: Occurrence, from: u32, history: u32) -> Option<u32> {
 /// What a closing writes its files from, once it has opened its state and typed its entries.
 struct Typed {
     /// The state the closing applied.
-    state: BlockTrie<FlatStorage>,
+    state: BlockTrie,
     /// The publication the closing captured before writing.
     captured: Arc<crate::store::Committed>,
     /// The entries the closing writes.
@@ -804,7 +800,7 @@ fn written_files(
 
 /// Writes the files unique to head closing before the shared snapshot and index phase.
 fn head_files(
-    context: &Closing<'_, BlockTrie<FlatStorage>>,
+    context: &Closing<'_, BlockTrie>,
     pool: &rayon::ThreadPool,
     origin: HistoryStart,
     groups: Groups<'_>,
@@ -1046,7 +1042,7 @@ type Groups<'entries> = BTreeMap<file::packed::Kind, Members<'entries>>;
 
 /// Writes the body file of the snapshot's block when its changes closed before the snapshot.
 fn extrinsics_changes(
-    context: &Closing<'_, BlockTrie<FlatStorage>>,
+    context: &Closing<'_, BlockTrie>,
     origin: HistoryStart,
 ) -> Result<Vec<Written>, StoreError> {
     let read = &context.published.read;
@@ -1173,7 +1169,7 @@ fn sort_written(written: &mut [Written]) {
 struct Backing<'source, B> {
     state: &'source B,
     inventory: &'source shukuzo_core::merkle::MerkleValues,
-    flat: Option<&'source BlockTrie<FlatStorage>>,
+    flat: Option<&'source BlockTrie>,
     spilled: Option<&'source crate::execution::Run>,
 }
 
@@ -2356,7 +2352,7 @@ pub(crate) fn synced(directory: &Path, writes: &crate::metrics::Writes) {
 
 pub(crate) fn write(
     store: &Store,
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     region: Region<'_, '_>,
     range: file::Range,
     output: &mut fs::File,
@@ -2576,7 +2572,7 @@ const UNBOUNDED: usize = usize::MAX;
 /// One region's sources, opened from the captured publication.
 struct Writer<'writer, B> {
     inventory: &'writer shukuzo_core::merkle::MerkleValues,
-    flat: Option<&'writer BlockTrie<FlatStorage>>,
+    flat: Option<&'writer BlockTrie>,
     writing: &'writer Writing<'writer>,
     state: &'writer B,
     kind: &'writer Kind,

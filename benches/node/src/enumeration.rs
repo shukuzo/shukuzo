@@ -5,7 +5,7 @@ use sc_client_api::StorageProvider as _;
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::json;
-use shukuzo_store::{BlockTrie, FlatStorage};
+use shukuzo_store::BlockTrie;
 use sp_core::storage::{StorageData, StorageKey};
 use sp_state_machine::{Backend as _, IterArgs};
 
@@ -173,7 +173,7 @@ pub(crate) fn key(index: u32, number: u32) -> Vec<u8> {
 }
 
 pub(crate) fn keys(
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     prefix: Option<&StorageKey>,
     start: Option<&StorageKey>,
     count: usize,
@@ -185,7 +185,7 @@ pub(crate) fn keys(
     state.keys(args).unwrap().take(count).map(|key| StorageKey(key.unwrap())).collect()
 }
 
-fn pairs(state: &BlockTrie<FlatStorage>, prefix: &StorageKey) -> Vec<(StorageKey, StorageData)> {
+fn pairs(state: &BlockTrie, prefix: &StorageKey) -> Vec<(StorageKey, StorageData)> {
     let mut args = IterArgs::default();
     args.prefix = Some(&prefix.0);
     state

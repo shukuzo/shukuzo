@@ -313,10 +313,7 @@ pub fn record_rows(
 }
 
 /// The state of the test source after `block`.
-fn state_at(
-    source: &Arc<Store>,
-    block: u32,
-) -> Result<crate::BlockTrie<crate::state::FlatStorage>, StoreError> {
+fn state_at(source: &Arc<Store>, block: u32) -> Result<crate::BlockTrie, StoreError> {
     let Some(hash) = sp_blockchain::HeaderBackend::hash(&**source, block)? else {
         return Err(StoreError::MissingHeader { block });
     };

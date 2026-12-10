@@ -5,7 +5,7 @@ use jsonrpsee::{Extensions, rpc_params};
 use sc_rpc_api::DenyUnsafe;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::json;
-use shukuzo_store::{BlockTrie, FlatStorage};
+use shukuzo_store::BlockTrie;
 use shukuzo_test_utils::bench::bench;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
 use sp_state_machine::Backend as _;
@@ -161,10 +161,7 @@ fn value(index: u32, number: u32) -> Option<StorageData> {
     Some(StorageData(value))
 }
 
-pub(crate) fn read(
-    states: &[BlockTrie<FlatStorage>],
-    keys: &[StorageKey],
-) -> Vec<Vec<Option<StorageData>>> {
+pub(crate) fn read(states: &[BlockTrie], keys: &[StorageKey]) -> Vec<Vec<Option<StorageData>>> {
     states
         .iter()
         .map(|state| {
@@ -174,7 +171,7 @@ pub(crate) fn read(
 }
 
 pub(crate) fn transitions(
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     keys: &[StorageKey],
     first: u32,
     last: u32,

@@ -367,6 +367,7 @@ impl Row {
     }
 
     /// The body version a body file's row holds.
+    #[cfg(any(test, feature = "testing"))]
     pub fn body_version(&self) -> Result<crate::file::Version<'_>, StoreError> {
         crate::file::Version::native(PayloadKind::Extrinsic, self.key(), self.block, self.payload())
     }

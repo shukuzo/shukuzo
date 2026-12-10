@@ -440,6 +440,7 @@ impl Backend {
     }
 
     /// The directory of the flushed scratch, while one is held.
+    #[cfg(any(test, feature = "testing"))]
     pub fn scratch_directory(&self) -> Option<PathBuf> {
         self.scratch.lock().as_ref().map(|scratch| PathBuf::from(scratch.directory()))
     }

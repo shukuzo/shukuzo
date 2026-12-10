@@ -52,13 +52,7 @@ fn refused_pins_are_unavailable() {
         let _import = store.import_lock().write();
         store.commit(
             shukuzo_store::Candidate {
-                changes: Unfinalized::new(
-                    next,
-                    Vec::new(),
-                    Vec::new(),
-                    StateVersion::V1,
-                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
-                ),
+                changes: Unfinalized::new(next, Vec::new(), Vec::new(), StateVersion::V1),
                 body: history::empty_body(),
                 version: StateVersion::V1,
             },

@@ -3,7 +3,7 @@ use crate::{calls, cases, network};
 use jsonrpsee::rpc_params;
 use sc_rpc_api::state::StateApiServer as _;
 use serde_json::json;
-use shukuzo_store::{BlockTrie, FlatStorage};
+use shukuzo_store::BlockTrie;
 use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
@@ -114,11 +114,7 @@ pub(crate) fn run() {
     });
 }
 
-fn read(
-    state: &BlockTrie<FlatStorage>,
-    hash: H256,
-    keys: &[StorageKey],
-) -> Vec<StorageChangeSet<H256>> {
+fn read(state: &BlockTrie, hash: H256, keys: &[StorageKey]) -> Vec<StorageChangeSet<H256>> {
     (if !keys.is_empty() {
         Some(StorageChangeSet {
             block: hash,

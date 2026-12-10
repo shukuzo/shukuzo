@@ -404,12 +404,15 @@ fn proven_code_identities_are_charged_before_the_fold() {
         );
         let calls = Arc::new(AtomicUsize::new(usize::MAX));
         let observed = Arc::clone(&calls);
-        let admitted = tight.child_with_reservation(move |bytes| {
-            if bytes == peak {
-                observed.store(crate::tests::calls(), Ordering::Relaxed);
-            }
-            Ok(())
-        });
+        let admitted = Arc::new(
+            shukuzo_core::memory::Budget::with_reservation(peak - 1, move |bytes| {
+                if bytes == peak {
+                    observed.store(crate::tests::calls(), Ordering::Relaxed);
+                }
+                Ok(())
+            })
+            .unwrap(),
+        );
         let linked = verify::linked(rows(), &finalized).unwrap();
         let charge = admitted.charge(slots).unwrap();
         let (result, _) = crate::tests::allocated(|| verify::charged_roots(linked, charge));
@@ -477,17 +480,20 @@ fn point_proof_admission_refusals_preserve_their_cause_and_release_charges() {
         {
             let reservations = Arc::new(parking_lot::Mutex::new(Reservations::default()));
             let observed = Arc::clone(&reservations);
-            let admitted = budget.child_with_reservation(move |bytes| {
-                let mut observed = observed.lock();
-                let growth = bytes.checked_sub(observed.used);
-                if growth == Some(refused_bytes) && !observed.refused {
-                    observed.refused = true;
-                    return Err(shukuzo_core::memory::MemoryError::Exhausted);
-                }
-                observed.earlier_value |= growth == Some(17);
-                observed.used = bytes;
-                Ok(())
-            });
+            let admitted = Arc::new(
+                shukuzo_core::memory::Budget::with_reservation(1 << 20, move |bytes| {
+                    let mut observed = observed.lock();
+                    let growth = bytes.checked_sub(observed.used);
+                    if growth == Some(refused_bytes) && !observed.refused {
+                        observed.refused = true;
+                        return Err(shukuzo_core::memory::MemoryError::Exhausted);
+                    }
+                    observed.earlier_value |= growth == Some(17);
+                    observed.used = bytes;
+                    Ok(())
+                })
+                .unwrap(),
+            );
             let error =
                 verify::read::read(&finalized, selected, &proof, &keys, &admitted).unwrap_err();
             assert!(matches!(error, StoreError::InsufficientMemory), "{name}: {error:?}");
@@ -498,7 +504,6 @@ fn point_proof_admission_refusals_preserve_their_cause_and_release_charges() {
                 assert!(observed.earlier_value);
             }
             assert_eq!(admitted.remaining(), admitted.limit(), "{name}");
-            assert_eq!(budget.remaining(), budget.limit(), "{name}");
         }
     }
 }

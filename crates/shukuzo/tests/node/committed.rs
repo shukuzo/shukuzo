@@ -14,7 +14,7 @@ use sc_consensus_grandpa::GrandpaJustification;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_sql::session::{Head, Session};
-use shukuzo_store::{BlockTrie, FlatStorage, Store, Unfinalized};
+use shukuzo_store::{BlockTrie, Store, Unfinalized};
 use shukuzo_test_support::recorded::{Changes, Tries};
 use shukuzo_test_support::slice;
 use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
@@ -128,7 +128,6 @@ fn commit(
                     main,
                     children,
                     state_version,
-                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                 ),
                 body: body.encode(),
                 version: extrinsics_version,
@@ -196,12 +195,12 @@ fn complete(headers: &[Header], blocks_per_file: u32) -> Vec<RangeInclusive<u32>
         .collect()
 }
 
-fn state_at(store: &Store, header: &Header) -> BlockTrie<FlatStorage> {
+fn state_at(store: &Store, header: &Header) -> BlockTrie {
     Backend::state_at(store, header.hash(), TrieCacheContext::Untrusted).unwrap()
 }
 
 /// Every pair of `state`'s trie `child` in key order.
-fn pairs(state: &BlockTrie<FlatStorage>, child: Option<&[u8]>) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn pairs(state: &BlockTrie, child: Option<&[u8]>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut args = IterArgs::default();
     args.child_info = child.map(ChildInfo::new_default);
     state.pairs(args).unwrap().map(Result::unwrap).collect()
@@ -291,7 +290,7 @@ fn history(built: &Built) {
 
 /// Each SDK backend read of `state` equals the SDK's in-memory backend's over `tries`, for every
 /// key and for the absent key after each.
-fn sdk_reads(state: &BlockTrie<FlatStorage>, tries: &Tries, version: StateVersion, number: u32) {
+fn sdk_reads(state: &BlockTrie, tries: &Tries, version: StateVersion, number: u32) {
     let mut sdk = sp_state_machine::new_in_mem::<sp_runtime::traits::BlakeTwo256>();
     sdk.insert(
         tries.iter().map(|(child, trie)| {

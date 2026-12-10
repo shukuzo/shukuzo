@@ -22,7 +22,7 @@ use sp_storage::{ChildInfo, StateVersion};
 use crate::store::backend::tests::{Signed, update_storage};
 use crate::tests::held_oracle::generator::SplitMix64;
 use crate::tests::held_oracle::model::{BlockEntries, BlockOp, execute_on_backend};
-use crate::{BlockTrie, FlatStorage, Store};
+use crate::{BlockTrie, Store};
 
 type StorageBatch = Vec<(Option<ChildInfo>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>;
 type KeyValuePairs = Vec<(Vec<u8>, Vec<u8>)>;
@@ -261,7 +261,7 @@ impl ChainFixture {
         self.store = Some(reopened);
     }
 
-    fn state(&self, id: usize) -> BlockTrie<FlatStorage> {
+    fn state(&self, id: usize) -> BlockTrie {
         self.store().state_at(self.nodes[id].hash, TrieCacheContext::Untrusted).unwrap()
     }
 
@@ -312,7 +312,7 @@ fn child_key(group: u8, slot: u8) -> Vec<u8> {
 }
 
 fn assert_state_matches_model_full(
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     model: &BlockEntries,
     children: &[&[u8]],
     extra_probes: &[Vec<u8>],
@@ -1038,7 +1038,7 @@ pub(crate) fn paused_iterators_and_row_sources_survive_finality_drain_close_and_
 }
 
 fn assert_cursor_merkle_and_roots(
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     model: &BlockEntries,
     sdk: &InMemoryBackend<BlakeTwo256>,
     alpha: &ChildInfo,
@@ -1149,7 +1149,7 @@ fn assert_cursor_merkle_and_roots(
 /// Exercises cursor-position value reads, deferred-inventory prefix crossings
 /// over held tombstones, `closest_merkle_value`, delta `storage_root` /
 /// `child_storage_root` / `full_storage_root`, and concurrent readers sharing
-/// one `BlockTrie<FlatStorage>`.
+/// one `BlockTrie`.
 pub(crate) fn cursor_reads_merkle_roots_and_concurrent_readers_match_model_and_sdk() {
     let mut rng = SplitMix64::new(0xC0C0_0001);
     let mut initial_main = Vec::new();
@@ -1231,7 +1231,7 @@ pub(crate) fn cursor_reads_merkle_roots_and_concurrent_readers_match_model_and_s
         );
     }
 
-    // Concurrent readers on one shared `BlockTrie<FlatStorage>`.
+    // Concurrent readers on one shared `BlockTrie`.
     let shared_state = fixture.state(head);
     let head_model = &fixture.nodes[head].model;
     let main_keys = head_model.all_keys(None);

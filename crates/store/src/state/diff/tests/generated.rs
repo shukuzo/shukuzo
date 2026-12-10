@@ -5,7 +5,6 @@ use shukuzo_core::block::Header;
 use sp_state_machine::{Backend as _, IterArgs};
 use sp_storage::ChildInfo;
 
-use crate::state::FlatStorage;
 use crate::state::diff::TransitionKeys;
 use crate::state::versions::tests::{child, headers, opened};
 use crate::store::backend::tests::{Signed, finalize};
@@ -21,7 +20,7 @@ enum Finalization {
 type Difference = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
 fn pairs(
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     child: Option<&ChildInfo>,
     prefix: &[u8],
 ) -> BTreeMap<Vec<u8>, Vec<u8>> {
@@ -32,8 +31,8 @@ fn pairs(
 }
 
 fn plain(
-    state: &BlockTrie<FlatStorage>,
-    previous: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
+    previous: &BlockTrie,
     child: Option<&ChildInfo>,
     prefix: &[u8],
 ) -> Difference {
@@ -47,8 +46,8 @@ fn plain(
 }
 
 fn difference(
-    state: &BlockTrie<FlatStorage>,
-    previous: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
+    previous: &BlockTrie,
     ancestor: u32,
     child: Option<&ChildInfo>,
     prefix: &[u8],

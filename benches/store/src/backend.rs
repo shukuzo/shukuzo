@@ -11,7 +11,7 @@ use crate::places;
 use crate::places::Place;
 use core::hint::black_box;
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
-use shukuzo_store::{BlockTrie, FlatStorage, Store};
+use shukuzo_store::{BlockTrie, Store};
 use shukuzo_test_utils::bench::bench;
 use sp_core::H256;
 use sp_state_machine::{Backend as _, IterArgs, StorageIterator as _};
@@ -21,7 +21,7 @@ use sp_storage::well_known_keys::CODE;
 /// The keys a line reads one per call at its block.
 const KEYS: usize = 400;
 
-fn state(store: &Store, hash: H256) -> BlockTrie<FlatStorage> {
+fn state(store: &Store, hash: H256) -> BlockTrie {
     store.state_at(hash, TrieCacheContext::Untrusted).unwrap()
 }
 
@@ -33,7 +33,7 @@ fn reads<T>(
     place: &Place,
     keys: &[&[u8]],
     per_call: usize,
-    read: impl Fn(&BlockTrie<FlatStorage>, &[u8]) -> T,
+    read: impl Fn(&BlockTrie, &[u8]) -> T,
 ) {
     let beside = state(store, place.beside);
     for key in keys {
@@ -70,7 +70,7 @@ pub(crate) fn run() {
     let unwritten = places.unwritten();
     let (child, children) = places.child();
     let child = ChildInfo::new_default(child);
-    let storage = |state: &BlockTrie<FlatStorage>, key: &[u8]| state.storage(key).unwrap();
+    let storage = |state: &BlockTrie, key: &[u8]| state.storage(key).unwrap();
     for place in &places.places {
         bench(&format!("open and drop a state {}", place.name), 2_000, || state(store, place.hash));
         let line = "read written keys through a state";

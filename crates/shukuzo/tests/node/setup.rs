@@ -216,9 +216,6 @@ pub(crate) fn native(
                                 changes,
                                 Vec::new(),
                                 state_version,
-                                shukuzo_store::Parents::seeded(
-                                    shukuzo_store::SeedableRandomState::fixed(),
-                                ),
                             ),
                             body: history::empty_body(),
                             version: body_version,

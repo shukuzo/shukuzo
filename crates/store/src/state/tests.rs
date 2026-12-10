@@ -79,7 +79,7 @@ impl BlockOverlay {
     }
 }
 
-impl BlockTrie<FlatStorage> {
+impl BlockTrie {
     /// This state with a node cache that holds nothing, so every node read reaches the store.
     pub(crate) fn uncached(mut self) -> Self {
         self.trie.backend_storage_mut().cache =
@@ -287,13 +287,7 @@ fn opening_a_held_state_hashes_no_header() {
     };
     let held = Materialized::new(
         &state,
-        Unfinalized::new(
-            header.clone(),
-            Vec::new(),
-            Vec::new(),
-            StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-        ),
+        Unfinalized::new(header.clone(), Vec::new(), Vec::new(), StateVersion::V1),
     )
     .unwrap();
     let (opened, peak) = crate::tests::allocated(|| state.above(&[&held]));
@@ -432,7 +426,6 @@ fn held_overlay_cursors_match_sdk_across_finality() {
                     (other.storage_key().to_vec(), foreign.clone()),
                 ],
                 version,
-                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             ),
         )
         // reason: the keeper supplies the SDK-computed root for these exact changes.
@@ -957,7 +950,6 @@ fn sdk_iteration_survives_commit() {
                         changes.to_vec(),
                         vec![(child.storage_key().to_vec(), changes.to_vec())],
                         StateVersion::V1,
-                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: shukuzo_test_support::history::empty_body(),
                     version: StateVersion::V1,
@@ -1007,7 +999,6 @@ fn sdk_iteration_survives_commit() {
                     changes.clone(),
                     vec![(child_key.storage_key().to_vec(), changes)],
                     StateVersion::V1,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 ),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V1,
@@ -1039,7 +1030,7 @@ fn sdk_iteration_survives_commit() {
     for (key, value) in &yielded {
         assert!(*value == at(1, key) || *value == at(2, key), "{key:?} {value:?}");
     }
-    let read = |state: &BlockTrie<FlatStorage>| {
+    let read = |state: &BlockTrie| {
         let bounds = (Bound::Unbounded, Bound::Unbounded);
         let top = state
             .flat()
@@ -1266,7 +1257,6 @@ fn unfinalized_merge_matches_ext() {
                         .map(|(child, changes)| (child.unwrap().storage_key().to_vec(), changes))
                         .collect(),
                     StateVersion::V0,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 ),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V0,
@@ -1347,7 +1337,6 @@ fn unfinalized_merge_matches_ext() {
                     expected.main_storage_changes,
                     expected.child_storage_changes,
                     version,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 ),
             )
             .unwrap(),

@@ -42,7 +42,7 @@ use shukuzo_core::memory::MemoryError;
 use shukuzo_executor::Executor;
 use shukuzo_store::code::Selection;
 use shukuzo_store::runtime::HostFunctions;
-use shukuzo_store::{BlockTrie, FlatStorage, Store};
+use shukuzo_store::{BlockTrie, Store};
 use sp_blockchain::{CachedHeaderMetadata, HeaderMetadata as _};
 use sp_core::H256;
 use sp_core::storage::{StorageChangeSet, StorageData, StorageKey};
@@ -842,7 +842,7 @@ struct RuntimeCalls {
 /// from the same state while finality, a revert or a drain moves the store on.
 struct Captured {
     block: H256,
-    state: Arc<BlockTrie<FlatStorage>>,
+    state: Arc<BlockTrie>,
 }
 
 impl RuntimeCalls {
@@ -931,10 +931,7 @@ impl RuntimeCalls {
     /// block whose state a removal, a revert or a finality on another branch released refuses
     /// here as a fresh call does, its number resolved first as the SDK's call executor resolves
     /// it (`call_executor.rs` `call`).
-    fn capture(
-        &self,
-        hash: Option<&H256>,
-    ) -> Result<(H256, BlockTrie<FlatStorage>), memo::Failure> {
+    fn capture(&self, hash: Option<&H256>) -> Result<(H256, BlockTrie), memo::Failure> {
         let block = match hash {
             Some(hash) => *hash,
             None => self.client.info().best_hash,
@@ -956,7 +953,7 @@ impl RuntimeCalls {
 
     /// `method` at block `at` for a JSON answer: a code-only fact from the code `state` selects,
     /// any other call through the memo.
-    async fn respond<State: Borrow<BlockTrie<FlatStorage>> + Send + 'static>(
+    async fn respond<State: Borrow<BlockTrie> + Send + 'static>(
         &self,
         response: Option<&answer::Response>,
         method: String,
@@ -985,7 +982,7 @@ impl RuntimeCalls {
 
     /// A kept answer leaves its request's state in place. The elected producer takes that
     /// state into the blocking execution only after it has its permits.
-    async fn execute_bytes<State: Borrow<BlockTrie<FlatStorage>> + Send + 'static>(
+    async fn execute_bytes<State: Borrow<BlockTrie> + Send + 'static>(
         &self,
         response: Option<memo::Output<'_>>,
         method: String,
@@ -1056,7 +1053,7 @@ struct CallParams {
 /// that code keeps.
 fn fact(
     client: &Client,
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     block: &H256,
     call: shukuzo_store::runtime::Call,
 ) -> Result<Arc<RawValue>, Box<sp_blockchain::Error>> {
@@ -1078,7 +1075,7 @@ fn fact(
 fn answer(
     client: &Client,
     executor: &Executor<HostFunctions>,
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     block: &H256,
     key: &memo::Key,
 ) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> {
@@ -1108,7 +1105,7 @@ fn answer(
 fn call_at(
     client: &Client,
     executor: &Executor<HostFunctions>,
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     selection: &Selection,
     call: &(&str, &[u8]),
     changes: &mut OverlayedChanges<BlakeTwo256>,
@@ -1392,8 +1389,8 @@ fn block_walk(
 
 /// The states of the first and, when there is more than one block, the last block of a walk.
 struct Endpoints {
-    first: BlockTrie<FlatStorage>,
-    last: Option<BlockTrie<FlatStorage>>,
+    first: BlockTrie,
+    last: Option<BlockTrie>,
 }
 
 /// The state of the first of `hashes` and, when there is more than one, of the last; `None` once
@@ -1809,8 +1806,8 @@ impl<'items> Iterator for PrefixSelection<'items> {
 /// The SDK's `handle_trie_queries_inner` (`archive_storage.rs:202-288`) for one trie's `items`;
 /// `false` once the call is stopped or a send fails.
 fn trie_diff(
-    state: &BlockTrie<FlatStorage>,
-    previous: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
+    previous: &BlockTrie,
     candidates: Option<&shukuzo_store::TransitionKeys<'_>>,
     items: &[DiffDetails],
     events: &mut Events<'_>,
@@ -1861,8 +1858,8 @@ fn failed(error: shukuzo_store::StoreError) -> DiffError {
 
 /// One trie's two states and the query that selects its keys.
 struct TrieDiff<'diff, 'events> {
-    state: &'diff BlockTrie<FlatStorage>,
-    previous: &'diff BlockTrie<FlatStorage>,
+    state: &'diff BlockTrie,
+    previous: &'diff BlockTrie,
     items: &'diff [DiffDetails],
     /// The diff's channel, whose closing stops the scan.
     tx: &'diff mpsc::Sender<ArchiveStorageDiffEvent>,
@@ -2014,7 +2011,7 @@ impl TrieDiff<'_, '_> {
 
 /// The keys of `state` under `prefix` in `child`, or the main trie, in key order.
 fn keys(
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     prefix: &[u8],
     child: Option<ChildInfo>,
 ) -> Result<
@@ -2060,7 +2057,7 @@ fn belongs_to_query(key: &[u8], items: &[DiffDetails]) -> Option<FetchStorageTyp
 /// The SDK's `fetch_storage` (`archive_storage.rs:76-113`) at `state`: the value, its hash or both,
 /// in that order, or `None` where the key holds none.
 fn fetch_storage(
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     key: &[u8],
     child: Option<&ChildInfo>,
     fetch: FetchStorageType,
@@ -2078,7 +2075,7 @@ fn fetch_storage(
 
 /// The value of `key` at `state`, as the SDK renders it, or `None` where the key holds none.
 fn stored_value(
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     key: &[u8],
     child: Option<&ChildInfo>,
 ) -> Result<Option<StorageResultType>, DiffError> {
@@ -2094,7 +2091,7 @@ fn stored_value(
 /// The hash of the value of `key` at `state`, as the SDK renders it, or `None` where the key holds
 /// none.
 fn stored_hash(
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     key: &[u8],
     child: Option<&ChildInfo>,
 ) -> Result<Option<StorageResultType>, DiffError> {

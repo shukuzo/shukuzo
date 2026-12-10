@@ -375,20 +375,22 @@ fn index_candidates_refuse_and_release_query_admission() {
     for metadata in metadata() {
         let pallets = schema::pallets(&metadata).unwrap().unwrap();
         let registry = shukuzo_core::schema::registry(&metadata).unwrap();
-        let parent = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
         let limit = Arc::new(AtomicUsize::new(usize::MAX));
         let current = Arc::new(AtomicUsize::new(0));
-        let budget = parent.child_with_reservation({
-            let limit = Arc::clone(&limit);
-            let current = Arc::clone(&current);
-            move |bytes| {
-                if bytes > limit.load(Ordering::Relaxed) {
-                    return Err(shukuzo_core::memory::MemoryError::Exhausted);
+        let budget = Arc::new(
+            shukuzo_core::memory::Budget::with_reservation(1 << 20, {
+                let limit = Arc::clone(&limit);
+                let current = Arc::clone(&current);
+                move |bytes| {
+                    if bytes > limit.load(Ordering::Relaxed) {
+                        return Err(shukuzo_core::memory::MemoryError::Exhausted);
+                    }
+                    current.store(bytes, Ordering::Relaxed);
+                    Ok(())
                 }
-                current.store(bytes, Ordering::Relaxed);
-                Ok(())
-            }
-        });
+            })
+            .unwrap(),
+        );
         let mut charge = budget.charge(0).unwrap();
         for maximum in [1, 2048] {
             limit.store(maximum, Ordering::Relaxed);
@@ -398,17 +400,17 @@ fn index_candidates_refuse_and_release_query_admission() {
             );
             assert_eq!(charge.bytes(), 0);
             assert_eq!(current.load(Ordering::Relaxed), 0);
-            assert_eq!(parent.remaining(), parent.limit());
+            assert_eq!(budget.remaining(), budget.limit());
         }
         limit.store(usize::MAX, Ordering::Relaxed);
         let candidates = indices(registry, &pallets, &extension, None, &mut charge).unwrap();
         assert!(candidates.contains_key(&Entry::Index(type_path::<Key>())));
         assert!(charge.bytes() > 0);
         assert_eq!(current.load(Ordering::Relaxed), charge.bytes());
-        assert_eq!(parent.remaining(), parent.limit() - charge.bytes());
+        assert_eq!(budget.remaining(), budget.limit() - charge.bytes());
         drop(candidates);
         drop(charge);
         assert_eq!(current.load(Ordering::Relaxed), 0);
-        assert_eq!(parent.remaining(), parent.limit());
+        assert_eq!(budget.remaining(), budget.limit());
     }
 }

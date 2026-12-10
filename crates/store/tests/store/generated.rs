@@ -126,13 +126,8 @@ pub(crate) fn store(last: u32) -> (Scratch, Arc<Store>, Vec<Header>) {
         store.close_all().expect("a complete range closes");
         let writes = writes.into_iter().map(|(key, value)| (key, Some(value)));
         let _import = store.import_lock().write();
-        let unfinalized = Unfinalized::new(
-            header.clone(),
-            writes.collect(),
-            Vec::new(),
-            StateVersion::V1,
-            shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
-        );
+        let unfinalized =
+            Unfinalized::new(header.clone(), writes.collect(), Vec::new(), StateVersion::V1);
         let _ = store
             .commit(
                 shukuzo_store::Candidate {

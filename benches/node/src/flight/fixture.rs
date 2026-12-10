@@ -6,7 +6,7 @@ use shukuzo_node::service;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::HostFunctions;
-use shukuzo_store::{Candidate, Parents, SeedableRandomState, Store, Unfinalized};
+use shukuzo_store::{Candidate, SeedableRandomState, Store, Unfinalized};
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::directory::Scratch;
 use sp_runtime::traits::BlakeTwo256;
@@ -98,13 +98,7 @@ pub(crate) fn complete(blocks_per_file: u32) -> (Scratch, Arc<Store>) {
         let _ = store
             .commit(
                 Candidate {
-                    changes: Unfinalized::new(
-                        header.clone(),
-                        main,
-                        Vec::new(),
-                        VERSION,
-                        Parents::seeded(hasher),
-                    ),
+                    changes: Unfinalized::new(header.clone(), main, Vec::new(), VERSION),
                     body: body.clone(),
                     version: VERSION,
                 },

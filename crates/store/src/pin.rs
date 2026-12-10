@@ -436,6 +436,7 @@ impl<'publication> Pin<'publication> {
     }
 
     /// Verifies the file exists at capture time for callers that return without reading it.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn validate_file(&self) -> Result<(), StoreError> {
         self.identity.input().map(|_| ())
     }
@@ -870,6 +871,7 @@ pub(crate) fn open(store: &Store, kind: &Kind, from: u32) -> Result<Pin<'static>
 }
 
 /// Opens the exact file identity in the requested view of one publication.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn open_with(
     store: &Store,
     kind: &Kind,

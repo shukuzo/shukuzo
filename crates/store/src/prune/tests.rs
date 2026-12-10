@@ -1469,7 +1469,7 @@ fn a_client_snapshot_cursor_below_the_kept_history_refuses() {
 }
 
 /// A client's State at `block` of the current publication, its lease taken first.
-fn state(store: &Store, block: u32) -> Result<crate::BlockTrie<crate::FlatStorage>, StoreError> {
+fn state(store: &Store, block: u32) -> Result<crate::BlockTrie, StoreError> {
     let hold = client(store, block);
     crate::BlockTrie::new(
         crate::state::FinalizedView {

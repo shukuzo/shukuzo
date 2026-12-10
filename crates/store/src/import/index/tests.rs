@@ -2112,7 +2112,6 @@ fn closing_and_kept_file_index_rows_are_equal() {
                         shukuzo_test_support::history::changes(&states[at - 1], &states[at]),
                         Vec::new(),
                         StateVersion::V1,
-                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: bodies[at].encode(),
                     version: StateVersion::V1,

@@ -2,8 +2,8 @@
 //! the oldest range: its first key, its step, a walk reopened per page as `state_getKeysPaged`
 //! reopens it, the rows its merge examines and the pages it reads.
 
+use crate::state::BlockTrie;
 use crate::state::flat::tests::reads::{N, Writes, commit, value};
-use crate::state::{BlockTrie, FlatStorage};
 use crate::store::drain::tests::History;
 use sp_state_machine::Backend as _;
 use sp_storage::ChildInfo;
@@ -23,7 +23,7 @@ fn small_key(index: u8) -> Vec<u8> {
     [[0x51; 32].as_slice(), &[index]].concat()
 }
 
-fn state(history: &History, block: u32) -> BlockTrie<FlatStorage> {
+fn state(history: &History, block: u32) -> BlockTrie {
     let (header, _) = history.states.iter().find(|(header, _)| header.number == block).unwrap();
     sc_client_api::backend::Backend::state_at(
         &*history.store,
@@ -34,7 +34,7 @@ fn state(history: &History, block: u32) -> BlockTrie<FlatStorage> {
 }
 
 /// The keys of `prefix` after `from`, at most `keys`, through `next_storage_key`.
-fn walk(state: &BlockTrie<FlatStorage>, prefix: &[u8], from: &[u8], keys: usize) -> Vec<Vec<u8>> {
+fn walk(state: &BlockTrie, prefix: &[u8], from: &[u8], keys: usize) -> Vec<Vec<u8>> {
     let mut found = Vec::with_capacity(keys);
     let mut at = Vec::from(from);
     while found.len() < keys {

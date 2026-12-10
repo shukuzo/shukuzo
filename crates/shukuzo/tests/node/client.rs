@@ -321,13 +321,7 @@ fn commit_source(
             (history.changes.clone(), version),
             (vec![(None, vec![(CODE.to_vec(), Some(code.clone()))])], version)
         ],
-        |header, main, children, state_version| Unfinalized::new(
-            header,
-            main,
-            children,
-            state_version,
-            shukuzo_store::Parents::seeded(*source.hasher()),
-        ),
+        Unfinalized::new,
         shukuzo_store::Candidate
     );
     (source_directory, source)
@@ -2855,9 +2849,6 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
                             state.into_iter().map(|(key, value)| (key, Some(value))).collect(),
                             Vec::new(),
                             StateVersion::V1,
-                            shukuzo_store::Parents::seeded(
-                                shukuzo_store::SeedableRandomState::fixed(),
-                            ),
                         ),
                         body: history::empty_body(),
                         version: StateVersion::V1,

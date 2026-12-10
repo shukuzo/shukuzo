@@ -19,7 +19,7 @@ pub enum MemoryError {
     Overflow,
     /// The allocator refused a reservation.
     Allocation,
-    /// Only an account without a parent or an external reservation can wait.
+    /// Only an account without an external reservation can wait.
     CannotWait,
 }
 
@@ -56,7 +56,6 @@ type Resize = dyn Fn(usize) -> Result<(), MemoryError> + Send + Sync;
 pub struct Budget {
     limit: usize,
     used: Mutex<usize>,
-    parent: Option<Arc<Self>>,
     resize: Option<Box<Resize>>,
     released: Event,
     /// Charges parked until released bytes admit them.
@@ -72,7 +71,6 @@ impl Budget {
         Ok(Self {
             limit,
             used: Mutex::new(0),
-            parent: None,
             resize: None,
             released: Event::new(),
             waiting: Mutex::new(0),
@@ -92,24 +90,6 @@ impl Budget {
         Ok(budget)
     }
 
-    /// A child that reserves first in its external pool, then in this parent.
-    /// The callback follows the same contract as in [`Self::with_reservation`].
-    pub fn child_with_reservation<
-        F: Fn(usize) -> Result<(), MemoryError> + Send + Sync + 'static,
-    >(
-        self: &Arc<Self>,
-        resize: F,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            limit: self.limit,
-            used: Mutex::new(0),
-            parent: Some(Arc::clone(self)),
-            resize: Some(Box::new(resize)),
-            released: Event::new(),
-            waiting: Mutex::new(0),
-        })
-    }
-
     /// The byte limit, before any other applicable reservation.
     pub const fn limit(&self) -> usize {
         self.limit
@@ -119,21 +99,14 @@ impl Budget {
     /// or allocation.
     pub fn spend(&mut self, bytes: usize) -> Result<(), MemoryError> {
         let used = self.used.get_mut();
-        *used =
-            Self::next(self.limit, self.parent.as_deref(), self.resize.as_deref(), *used, bytes)?;
+        *used = Self::next(self.limit, self.resize.as_deref(), *used, bytes)?;
         Ok(())
     }
 
-    /// The remaining capacity within this budget and its parents. The resize hook may
-    /// impose another limit when bytes are charged.
+    /// The remaining capacity within this budget. The resize hook may impose another limit when
+    /// bytes are charged.
     pub fn remaining(&self) -> usize {
-        let mut remaining = self.limit - *self.used.lock();
-        let mut parent = self.parent.as_deref();
-        while let Some(account) = parent {
-            remaining = remaining.min(account.limit - *account.used.lock());
-            parent = account.parent.as_deref();
-        }
-        remaining
+        self.limit - *self.used.lock()
     }
 
     /// The charges parked on this account until released bytes admit them.
@@ -154,14 +127,12 @@ impl Budget {
 
     fn reserve(&self, bytes: usize) -> Result<(), MemoryError> {
         let mut used = self.used.lock();
-        *used =
-            Self::next(self.limit, self.parent.as_deref(), self.resize.as_deref(), *used, bytes)?;
+        *used = Self::next(self.limit, self.resize.as_deref(), *used, bytes)?;
         Ok(())
     }
 
     fn next(
         limit: usize,
-        parent: Option<&Self>,
         resize: Option<&Resize>,
         used: usize,
         bytes: usize,
@@ -170,44 +141,30 @@ impl Budget {
         if let Some(resize) = resize {
             resize(next)?;
         }
-        let admitted = if next > limit {
-            Err(MemoryError::Exhausted)
-        } else if let Some(parent) = parent {
-            parent.reserve(bytes)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = admitted {
+        if next > limit {
             if let Some(resize) = resize {
                 assert!(resize(used).is_ok(), "a reservation accepts rollback");
             }
-            return Err(error);
+            return Err(MemoryError::Exhausted);
         }
         Ok(next)
     }
 
     fn release(&self, bytes: usize) {
         if bytes > 0 {
-            let released = self.release_used(bytes);
+            let mut used = self.used.lock();
+            *used = used.checked_sub(bytes).expect("the charge owns the released bytes");
+            if let Some(resize) = &self.resize {
+                assert!(resize(*used).is_ok(), "a reservation accepts shrink");
+            }
+            drop(used);
             // The waiter's second lock check follows registration; waking after unlock lets
-            // the waker inspect every account synchronously.
-            released.notify_relaxed(usize::MAX);
+            // the waker inspect this account synchronously.
+            self.released.notify_relaxed(usize::MAX);
         }
     }
 
-    fn release_used(&self, bytes: usize) -> &Event {
-        let mut used = self.used.lock();
-        *used = used.checked_sub(bytes).expect("the charge owns the released bytes");
-        if let Some(resize) = &self.resize {
-            assert!(resize(*used).is_ok(), "a reservation accepts shrink");
-        }
-        match &self.parent {
-            Some(parent) => parent.release_used(bytes),
-            None => &self.released,
-        }
-    }
-
-    /// Admits bytes on a plain root, waiting for releases when the budget is full.
+    /// Admits bytes on a plain budget, waiting for releases when the budget is full.
     /// A request larger than the limit is refused. Dropping the future cancels the wait.
     pub async fn charge_wait(self: &Arc<Self>, bytes: usize) -> Result<Charge, MemoryError> {
         self.reserve_wait(bytes).await?;
@@ -215,7 +172,7 @@ impl Budget {
     }
 
     async fn reserve_wait(&self, bytes: usize) -> Result<(), MemoryError> {
-        if self.parent.is_some() || self.resize.is_some() {
+        if self.resize.is_some() {
             return Err(MemoryError::CannotWait);
         }
         if bytes > self.limit {
@@ -255,13 +212,10 @@ impl fmt::Debug for Budget {
 impl Drop for Budget {
     fn drop(&mut self) {
         let spent = *self.used.get_mut();
-        if spent > 0 {
-            if let Some(resize) = &self.resize {
-                assert!(resize(0).is_ok(), "a reservation accepts shrink");
-            }
-            if let Some(parent) = &self.parent {
-                parent.release(spent);
-            }
+        if spent > 0
+            && let Some(resize) = &self.resize
+        {
+            assert!(resize(0).is_ok(), "a reservation accepts shrink");
         }
     }
 }

@@ -1,6 +1,5 @@
 use crate::close::{SNAPSHOT_FILES, SNAPSHOT_MULTIPLE};
 use crate::file::{Kind, Storage};
-use crate::state::FlatStorage;
 use crate::{BlockTrie, StoreError, file};
 use parity_scale_codec::Encode as _;
 use shukuzo_core::merkle::{Entry, Key};
@@ -25,7 +24,7 @@ pub(crate) struct Current {
 
 /// Reads the captured boundary state in native key order, one owned raw row at a time.
 pub(crate) fn rows<'input>(
-    state: &'input BlockTrie<FlatStorage>,
+    state: &'input BlockTrie,
     entry: &'input Entry,
     number: u32,
     allowance: usize,

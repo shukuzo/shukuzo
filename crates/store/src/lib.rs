@@ -136,18 +136,23 @@ mod unfinalized;
 
 pub use crate::file::File;
 pub use crate::pin::{Identity, Pin};
+#[cfg(any(test, feature = "testing"))]
+pub use crate::state::RowSource;
 pub use crate::state::backend::RawIter;
 pub use crate::state::diff::TransitionKeys;
 pub use crate::state::versions::Versions;
-pub use crate::state::{BlockTrie, FlatBacking, FlatStorage, RowSource, Rows};
+// plainstyle-allow(imports): `RowSource` is gated behind `testing` while these sibling re-exports stay unconditional.
+pub use crate::state::{BlockTrie, FlatStorage, Rows};
+#[cfg(any(test, feature = "testing"))]
+pub use crate::store::Candidate;
 pub use crate::store::gap::{Ancestry, Settlement, Window};
+// plainstyle-allow(imports): `Candidate` is gated behind `testing` while these sibling re-exports stay unconditional.
 pub use crate::store::{
     Accepted, Admission, BACKLOG_BLOCKS, BelowCommitted, BlockImportOperation, BlockTimeOrder,
-    BlockTimes, Budgets, Candidate, Cause, Changed, Closed, End, Holding, ImportHold, Opening,
-    Pools, Randomness, ReadView, Resources, Row, SEGMENT_BLOCKS, Settling, Store, Unsupported,
-    Work,
+    BlockTimes, Budgets, Cause, Changed, Closed, End, Holding, ImportHold, Opening, Pools,
+    Randomness, ReadView, Resources, Row, SEGMENT_BLOCKS, Settling, Store, Unsupported, Work,
 };
-pub use crate::unfinalized::{Parents, UNFINALIZED_BLOCKS, Unfinalized};
+pub use crate::unfinalized::{UNFINALIZED_BLOCKS, Unfinalized};
 pub use foldhash::quality::SeedableRandomState;
 
 /// Verification of SDK storage proofs at finalized states.

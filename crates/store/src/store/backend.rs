@@ -1,5 +1,4 @@
 use crate::finality::AuthoritySet;
-use crate::state::FlatStorage;
 use crate::store::{Committed, Finalizing, Lease, Recorder};
 use crate::unfinalized::{
     BEST, Finality, FinalityDisposition, Imported, Materialized, Tree, TreeUpdate,
@@ -45,7 +44,7 @@ struct Submission {
 /// operations.
 #[derive(Default)]
 pub struct BlockImportOperation {
-    parent: Option<BlockTrie<FlatStorage>>,
+    parent: Option<BlockTrie>,
     transaction: BackendTransaction<BlakeTwo256>,
     block: Option<Submission>,
     changes: Option<(StorageCollection, ChildStorageCollection)>,
@@ -73,7 +72,7 @@ enum Reset {
 /// What an operation hands to the import of its block: the parent's state, the SDK's transaction
 /// and logical changes, and the state the block replaces the store's with.
 struct Parts<'parent> {
-    parent: &'parent mut Option<BlockTrie<FlatStorage>>,
+    parent: &'parent mut Option<BlockTrie>,
     transaction: BackendTransaction<BlakeTwo256>,
     changes: Option<(StorageCollection, ChildStorageCollection)>,
     storage: Option<Reset>,
@@ -335,7 +334,7 @@ impl BlockImportOperation {
 }
 
 impl backend::BlockImportOperation<Block> for BlockImportOperation {
-    type State = BlockTrie<FlatStorage>;
+    type State = BlockTrie;
 
     fn state(&self) -> sp_blockchain::Result<Option<&Self::State>> {
         Ok(self.parent.as_ref())
@@ -715,10 +714,7 @@ impl Store {
     /// below it, each block applied as its import materialized it. The head and the unfinalized blocks
     /// are captured under tree's read guard, which pairs it with the finalized publication; the
     /// lease precedes both.
-    pub(crate) fn state_of(
-        &self,
-        hash: &H256,
-    ) -> Result<Option<BlockTrie<FlatStorage>>, StoreError> {
+    pub(crate) fn state_of(&self, hash: &H256) -> Result<Option<BlockTrie>, StoreError> {
         self.state_read(hash, None)
     }
 
@@ -727,22 +723,21 @@ impl Store {
     /// unfinalized child may use it, and callers that require a canonical header select it first.
     /// The private predecessor is served only to the canonical finalized child at the public
     /// state floor. Body lookup is separate.
-    pub fn replay_parent(
-        &self,
-        child: &Header,
-    ) -> Result<Option<BlockTrie<FlatStorage>>, StoreError> {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn replay_parent(&self, child: &Header) -> Result<Option<BlockTrie>, StoreError> {
         let Some(number) = child.number.checked_sub(1) else { return Ok(None) };
         let resolved = self.resolve(&child.parent_hash)?;
         self.resolved_replay(child, number, resolved)
     }
 
     /// Admits the execution parent against the publication captured after taking its lease.
+    #[cfg(any(test, feature = "testing"))]
     fn resolved_replay(
         &self,
         child: &Header,
         number: u32,
         resolved: Resolved,
-    ) -> Result<Option<BlockTrie<FlatStorage>>, StoreError> {
+    ) -> Result<Option<BlockTrie>, StoreError> {
         let hash = &child.parent_hash;
         let floor = resolved.published.published.first_kept;
         let finalized = match resolved.number {
@@ -781,7 +776,7 @@ impl Store {
         &self,
         hash: &H256,
         headers: Option<&mut crate::finality::Headers<'_>>,
-    ) -> Result<Option<BlockTrie<FlatStorage>>, StoreError> {
+    ) -> Result<Option<BlockTrie>, StoreError> {
         self.resolved_state(self.resolve(hash)?, hash, headers)
     }
 
@@ -790,7 +785,7 @@ impl Store {
         resolved: Resolved,
         hash: &H256,
         headers: Option<&mut crate::finality::Headers<'_>>,
-    ) -> Result<Option<BlockTrie<FlatStorage>>, StoreError> {
+    ) -> Result<Option<BlockTrie>, StoreError> {
         let Resolved { lease, number, published, chain } = resolved;
         let Some(held) = chain
             .iter()
@@ -820,7 +815,7 @@ impl Store {
         hash: &H256,
         parent: &H256,
         headers: Option<&mut crate::finality::Headers<'_>>,
-    ) -> Result<Option<BlockTrie<FlatStorage>>, StoreError> {
+    ) -> Result<Option<BlockTrie>, StoreError> {
         let (lease, parent_number) = self.lease_of(parent)?;
         let Resolved { lease, number: _, published, chain } = self.resolve_held(hash, lease);
         let held: Option<Vec<_>> =
@@ -843,7 +838,7 @@ impl Store {
         published: &Arc<Committed>,
         held: &[&Materialized],
         headers: Option<&mut crate::finality::Headers<'_>>,
-    ) -> Result<Option<BlockTrie<FlatStorage>>, StoreError> {
+    ) -> Result<Option<BlockTrie>, StoreError> {
         if !held.is_empty() || head_number(published, hash).is_some() {
             return Ok(Some(
                 self.head_state(published, crate::store::Hold::Read(lease))?
@@ -880,7 +875,7 @@ impl Store {
         published: &Arc<Committed>,
         hold: crate::store::Hold,
         state_root: &H256,
-    ) -> Result<BlockTrie<FlatStorage>, StoreError> {
+    ) -> Result<BlockTrie, StoreError> {
         BlockTrie::new(
             crate::state::FinalizedView {
                 core: Arc::clone(&self.core),
@@ -944,7 +939,7 @@ impl Store {
         &self,
         hash: &H256,
         headers: &mut crate::finality::Headers<'_>,
-    ) -> Result<BlockTrie<FlatStorage>, StoreError> {
+    ) -> Result<BlockTrie, StoreError> {
         self.observe_state(hash);
         let read = self.state_read(hash, Some(headers))?;
         if let Some(state) = read {
@@ -1105,7 +1100,7 @@ impl Store {
     /// them to the bounded hash cache.
     fn hold(
         &self,
-        parent: Option<&BlockTrie<FlatStorage>>,
+        parent: Option<&BlockTrie>,
         header: Header,
         body: Option<Vec<u8>>,
         justifications: Option<Justifications>,
@@ -1137,13 +1132,7 @@ impl Store {
                     }
                     None => {
                         drop(transaction);
-                        let unfinalized = Unfinalized::new(
-                            header.clone(),
-                            main,
-                            child,
-                            version,
-                            crate::Parents::seeded(*self.hasher()),
-                        );
+                        let unfinalized = Unfinalized::new(header.clone(), main, child, version);
                         Materialized::new(parent, unfinalized)
                     }
                 };
@@ -1871,7 +1860,7 @@ fn client_refusal(error: StoreError) -> StoreError {
 impl backend::Backend<Block> for Store {
     type BlockImportOperation = BlockImportOperation;
     type Blockchain = Self;
-    type State = BlockTrie<FlatStorage>;
+    type State = BlockTrie;
     type OffchainStorage = InMemOffchainStorage;
 
     fn begin_operation(&self) -> sp_blockchain::Result<BlockImportOperation> {
@@ -2073,7 +2062,7 @@ impl backend::Backend<Block> for Store {
         &self,
         hash: H256,
         trie_cache_context: TrieCacheContext,
-    ) -> sp_blockchain::Result<BlockTrie<FlatStorage>> {
+    ) -> sp_blockchain::Result<BlockTrie> {
         self.observe_state(&hash);
         let held = self.state_of(&hash)?;
         if let Some(state) = held {
@@ -3422,7 +3411,6 @@ pub(crate) mod tests {
                                     Vec::new(),
                                     Vec::new(),
                                     StateVersion::V1,
-                                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                                 ),
                                 body: shukuzo_test_support::history::empty_body(),
                                 version: StateVersion::V0,
@@ -3905,7 +3893,7 @@ pub(crate) mod tests {
         import(&store, &first, changes, Vec::new(), NewBlockState::Best).unwrap();
         let (second, changes) = signed.child(&store, &first, (b"second", vec![2]), &[]);
         import(&store, &second, changes, Vec::new(), NewBlockState::Best).unwrap();
-        let check = |state: &BlockTrie<FlatStorage>, header: &Header, substitute, hash| {
+        let check = |state: &BlockTrie, header: &Header, substitute, hash| {
             for context in [CallContext::Onchain, CallContext::Offchain] {
                 let selected = state.code(context).unwrap();
                 assert_eq!(selected.at(), (header.number, header.hash()));
@@ -6813,13 +6801,7 @@ pub(crate) mod tests {
             .advance(core::slice::from_ref(&header), Some(&chain.justify(&header)))
             .unwrap()
             .unwrap();
-        let block = Unfinalized::new(
-            header.clone(),
-            changes,
-            Vec::new(),
-            StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-        );
+        let block = Unfinalized::new(header.clone(), changes, Vec::new(), StateVersion::V1);
         let encoded = body.encode();
         let (result, counts) = crate::tests::allocations_of_each(sizes, || {
             let _import = store.import_lock().write();
@@ -6854,13 +6836,7 @@ pub(crate) mod tests {
                     .unwrap();
             let held = Materialized::new(
                 &parent,
-                Unfinalized::new(
-                    header.clone(),
-                    changes.clone(),
-                    Vec::new(),
-                    StateVersion::V1,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-                ),
+                Unfinalized::new(header.clone(), changes.clone(), Vec::new(), StateVersion::V1),
             )
             .unwrap();
             // reason: a held block builds its exact-size flat values buffer once and streams its

@@ -34,7 +34,7 @@ serde_json.workspace = true
 shukuzo-allocator.workspace = true
 shukuzo-core = { path = "../../crates/core" }
 shukuzo-sql = { path = "../../crates/sql" }
-shukuzo-store = { path = "../../crates/store" }
+shukuzo-store = { path = "../../crates/store", features = ["testing"] }
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
 sp-core = { workspace = true, features = ["serde"] }

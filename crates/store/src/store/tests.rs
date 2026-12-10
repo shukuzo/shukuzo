@@ -236,13 +236,7 @@ fn commit_header(store: &Store, authority: &mut AuthoritySet, header: &Header) {
     let _ = store
         .commit(
             Candidate {
-                changes: Unfinalized::new(
-                    header.clone(),
-                    Vec::new(),
-                    Vec::new(),
-                    StateVersion::V1,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-                ),
+                changes: Unfinalized::new(header.clone(), Vec::new(), Vec::new(), StateVersion::V1),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V1,
             },
@@ -347,6 +341,7 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, IterArgs};
 use sp_trie::{LayoutV0, LayoutV1, MemoryDB, TrieConfiguration as _, TrieDBBuilder};
 
+use crate::Unfinalized;
 use crate::chain::tests::chain;
 use crate::file::{File, Range, Storage};
 use crate::finality::WarpSyncFragment;
@@ -2048,7 +2043,7 @@ pub(crate) fn overlay(store: &Store, merkle: MerkleValues) {
 }
 
 /// A State over directly written rows, whose Merkle values supply its root without a header.
-pub(crate) fn state(store: &Store) -> Result<BlockTrie<FlatStorage>, StoreError> {
+pub(crate) fn state(store: &Store) -> Result<BlockTrie, StoreError> {
     let hold = Hold::Work(store.head_lease());
     let mut facts = store.core.facts();
     // reason: directly written rows describe the head, so without a generation it has drained.
@@ -2281,7 +2276,7 @@ fn cache_misses_promote_bounded_hash_shared_nodes() {
     drain(&store);
     assert_eq!(snapshot(&store.nodes).1, 0);
     let top = chain.storage().top;
-    let read = |state: &BlockTrie<FlatStorage>| {
+    let read = |state: &BlockTrie| {
         let nodes = Nodes(state);
         for (key, value) in &top {
             assert_eq!(
@@ -2672,7 +2667,6 @@ fn finalization_keeps_head_readers() {
                     changes,
                     vec![(Vec::from(child_a.storage_key()), child_changes)],
                     StateVersion::V1,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 ),
                 body: shukuzo_test_support::history::empty_body(),
                 version: StateVersion::V0,
@@ -2773,7 +2767,6 @@ fn head_names_a_point_of_the_publication_readers_read() {
                         changes,
                         Vec::new(),
                         StateVersion::V1,
-                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                     body: shukuzo_test_support::history::empty_body(),
                     version: StateVersion::V0,
@@ -2848,13 +2841,8 @@ fn commit_refuses_unclosed_boundary() {
 
 /// Commits the block `finalized` names, with no rows and no extrinsics.
 fn commit_empty(store: &Store, finalized: &Finalized) -> Result<Proven, StoreError> {
-    let block = Unfinalized::new(
-        finalized.header().clone(),
-        Vec::new(),
-        Vec::new(),
-        StateVersion::V1,
-        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-    );
+    let block =
+        Unfinalized::new(finalized.header().clone(), Vec::new(), Vec::new(), StateVersion::V1);
     let _import_guard = store.import_lock.write();
     store.commit(
         Candidate {
@@ -3138,7 +3126,7 @@ fn bootstrap_wrong_roots_roll_back() {
     }
 }
 
-struct Nodes<'state>(&'state BlockTrie<FlatStorage>);
+struct Nodes<'state>(&'state BlockTrie);
 
 impl hash_db::HashDBRef<BlakeTwo256, Vec<u8>> for Nodes<'_> {
     fn get(&self, key: &H256, prefix: hash_db::Prefix<'_>) -> Option<Vec<u8>> {
@@ -3428,7 +3416,7 @@ fn root_error_names_entry() {
 }
 
 /// A state over the current publication of `store`, whose root is `root`.
-fn capture_state(store: &Store, root: H256) -> BlockTrie<FlatStorage> {
+fn capture_state(store: &Store, root: H256) -> BlockTrie {
     let published = store.core.published.load_full();
     BlockTrie::new(
         crate::state::FinalizedView {

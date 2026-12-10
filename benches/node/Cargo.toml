@@ -45,7 +45,7 @@ shukuzo-core = { path = "../../crates/core" }
 shukuzo-executor.workspace = true
 shukuzo-node = { path = "../../crates/node" }
 shukuzo-sql = { path = "../../crates/sql" }
-shukuzo-store = { path = "../../crates/store" }
+shukuzo-store = { path = "../../crates/store", features = ["testing"] }
 shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
 soketto.workspace = true

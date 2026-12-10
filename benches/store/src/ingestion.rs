@@ -201,7 +201,6 @@ fn commits(inputs: &Inputs, changed: u32, place: &str, at: usize, drained: bool)
                     inputs.changes[at].clone(),
                     Vec::new(),
                     StateVersion::V1,
-                    shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed()),
                 ),
                 body: history::empty_body(),
                 version: StateVersion::V1,

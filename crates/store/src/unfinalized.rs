@@ -12,15 +12,14 @@ use sp_blockchain::DisplacedLeavesAfterFinalization;
 use sp_core::H256;
 use sp_database::{Change, Database, MemDb, Transaction};
 use sp_runtime::Justifications;
-use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{ChildStorageCollection, StorageCollection};
 use sp_storage::StateVersion;
 use tokio::sync::broadcast;
 
 use crate::StoreError;
 use crate::changes::Changes;
+use crate::state::BlockTrie;
 use crate::state::held::HeldBlocks;
-use crate::state::{BlockTrie, FlatStorage};
 
 /// The imported block and the block with new or upgraded state, as the tree holds them.
 struct Admitted {
@@ -42,66 +41,6 @@ pub struct Unfinalized {
     pub children: ChildStorageCollection,
     /// State version the block's trie uses.
     pub version: StateVersion,
-    /// Nodes of the parent state.
-    pub parents: Parents,
-}
-
-/// Nodes of a block's parent state, each held under the hash of its bytes.
-///
-/// The only way in hashes the node, so a value of this type cannot hold a node under another
-/// node's hash and its reads need no second check. Keys are hashes of bytes a source supplies, so
-/// the table is seeded.
-#[derive(Clone)]
-pub struct Parents(crate::nodes::Table);
-
-impl core::fmt::Debug for Parents {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Parents").finish_non_exhaustive()
-    }
-}
-
-impl Parents {
-    /// An empty table whose hasher `state` seeds.
-    pub fn seeded(state: crate::SeedableRandomState) -> Self {
-        Self(crate::nodes::Table::with_hasher(state))
-    }
-
-    /// Holds `node` under its hash; returns the hash and whether the node was not held before.
-    pub fn insert(&mut self, node: &[u8]) -> (H256, bool) {
-        let hash = <BlakeTwo256 as sp_runtime::traits::Hash>::hash(node);
-        let held = self.0.raw(&hash, hash_db::EMPTY_PREFIX).is_some();
-        if !held {
-            hash_db::HashDB::emplace(&mut self.0, hash, hash_db::EMPTY_PREFIX, Vec::from(node));
-        }
-        (hash, !held)
-    }
-
-    /// Moves the node held under `hash` from `from`; returns its length and whether this value
-    /// did not hold it before, or `None` where `from` does not hold it. Every node `from` holds
-    /// is under the hash of its bytes, so the move keeps that without hashing it again.
-    pub fn take(&mut self, from: &mut Self, hash: &H256) -> Option<(usize, bool)> {
-        // reason: purging an absent key records a negative count, so only a held one is purged;
-        // the null node is never removed, and an inserted node's count is one.
-        let _ = from.0.raw(hash, hash_db::EMPTY_PREFIX)?;
-        let node = from.0.remove_and_purge(hash, hash_db::EMPTY_PREFIX)?;
-        let length = node.len();
-        let held = self.0.raw(hash, hash_db::EMPTY_PREFIX).is_some();
-        if !held {
-            hash_db::HashDB::emplace(&mut self.0, *hash, hash_db::EMPTY_PREFIX, node);
-        }
-        Some((length, !held))
-    }
-
-    /// The node held under `hash`.
-    pub fn get(&self, hash: &H256) -> Option<Vec<u8>> {
-        crate::nodes::get(&self.0, hash)
-    }
-
-    /// Takes the held nodes by hash, with their reference counts and table.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn drain(&mut self) -> HashMap<H256, (Vec<u8>, i32), crate::SeedableRandomState> {
-        self.0.drain()
-    }
 }
 
 impl core::fmt::Debug for Unfinalized {
@@ -118,26 +57,23 @@ impl Unfinalized {
         changes: StorageCollection,
         children: ChildStorageCollection,
         version: StateVersion,
-        parents: Parents,
     ) -> Self {
         let (changes, children) = crate::nodes::update::normalized(changes, children);
-        Self { header, changes, children, version, parents }
+        Self { header, changes, children, version }
     }
 
-    /// The block's update over its parent's `state` and the supplied parent nodes, which it
-    /// consumes, with every write it recorded. The root of each supplied child group, an empty
-    /// one included, replaces or joins the block's child-root row, as the SDK's
-    /// `full_storage_root` computes it. The parent's merkle values are not read, so a block held
-    /// above others costs the same as one above the finalized head.
+    /// The block's update over its parent's `state`, with every write it recorded. The root of
+    /// each supplied child group, an empty one included, replaces or joins the block's child-root
+    /// row, as the SDK's `full_storage_root` computes it. The parent's merkle values are not read,
+    /// so a block held above others costs the same as one above the finalized head.
     ///
     /// The caller owns this logical input. On error it drops the block, so child-root rows added
     /// before a later refusal cannot escape their operation.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn materialize(
         &mut self,
-        state: &BlockTrie<FlatStorage>,
+        state: &BlockTrie,
     ) -> Result<crate::nodes::update::TrieUpdate, StoreError> {
-        // The parent's tries hold every node the update reads, so the supplied ones are not read.
-        self.parents = Parents::seeded(state.flat().core().hasher);
         state
             .compute_root(
                 None,
@@ -266,7 +202,7 @@ impl Materialized {
     /// its root is the header's: its merkle delta, payload and tries, held above `parent`, with
     /// the code its state holds prepared where it is not `parent`'s.
     pub(crate) fn build(
-        parent: &BlockTrie<FlatStorage>,
+        parent: &BlockTrie,
         header: Header,
         hash: &H256,
         version: StateVersion,
@@ -311,10 +247,7 @@ impl Materialized {
     /// write of the value and form the parent holds and a removal of a key it lacks change no
     /// state, so they are dropped, and the rows a block keeps are those a state diff gives,
     /// whichever client wrote them. Its handle owns the update's tries.
-    pub(crate) fn new(
-        state: &BlockTrie<FlatStorage>,
-        mut block: Unfinalized,
-    ) -> Result<Self, StoreError> {
+    pub(crate) fn new(state: &BlockTrie, mut block: Unfinalized) -> Result<Self, StoreError> {
         let update = state
             .compute_root(
                 None,
@@ -329,7 +262,7 @@ impl Materialized {
 
     /// `header` built from the update `result` prepared over `state`, canonicalized.
     pub(crate) fn from_prepared(
-        state: &BlockTrie<FlatStorage>,
+        state: &BlockTrie,
         header: Header,
         hash: &H256,
         result: crate::prepare::Prepared,
@@ -349,7 +282,7 @@ impl Materialized {
     /// Its code is prepared as [`Self::build`] prepares it, so a binary that cannot prepare it
     /// loads no state of the block.
     pub(crate) fn reloaded(
-        parent: &BlockTrie<FlatStorage>,
+        parent: &BlockTrie,
         header: Header,
         changes: &Changes,
     ) -> Result<Self, StoreError> {
@@ -1085,7 +1018,7 @@ impl Tree {
 mod tests {
     mod root_payload;
 
-    use crate::state::{BlockTrie, FlatStorage, hashed};
+    use crate::state::{BlockTrie, hashed};
     impl crate::unfinalized::Tree {
         /// The handles of the blocks the tree keeps, unfinalized or displaced, each owning the
         /// tries of its state.
@@ -1134,10 +1067,7 @@ mod tests {
 
     /// `block`'s merkle values: its merkle delta over `state`, its parent, applied to the parent's.
     /// The block keeps the rows its update recorded.
-    fn values(
-        block: &mut Unfinalized,
-        state: &BlockTrie<FlatStorage>,
-    ) -> shukuzo_core::merkle::MerkleValues {
+    fn values(block: &mut Unfinalized, state: &BlockTrie) -> shukuzo_core::merkle::MerkleValues {
         let version = block.version;
         let updated = block.materialize(state).unwrap();
         let delta = updated.delta(version, state.flat()).unwrap();
@@ -1372,7 +1302,6 @@ mod tests {
                             })
                             .collect(),
                         block,
-                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     ),
                 )
                 .unwrap();
@@ -1539,13 +1468,7 @@ mod tests {
                         let context = format!("{base:?} {block:?} {requested:?} seed {seed}");
                         let result = Materialized::new(
                             &parent,
-                            Unfinalized::new(
-                                header,
-                                main.clone(),
-                                groups,
-                                requested,
-                                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-                            ),
+                            Unfinalized::new(header, main.clone(), groups, requested),
                         );
                         if uncomputed_mismatch {
                             let Err(error) = result else {
@@ -1798,7 +1721,6 @@ mod tests {
                             .map(|child| (child.storage_key().to_vec(), delta.clone()))
                             .collect(),
                         version,
-                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                     );
                     let pointers: Vec<_> = block
                         .changes
@@ -1846,7 +1768,6 @@ mod tests {
                 })
                 .collect(),
             StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
         );
         let sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
         let (expected, _) = sdk.full_storage_root(
@@ -2003,7 +1924,6 @@ mod tests {
                         })
                         .collect(),
                     version,
-                    crate::Parents::seeded(crate::SeedableRandomState::fixed()),
                 );
                 let updated = block.materialize(&state).unwrap();
                 let delta = updated.delta(version, state.flat()).unwrap();
@@ -2108,7 +2028,6 @@ mod tests {
                     (child.storage_key().to_vec(), child_changes),
                 ],
                 version,
-                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             );
             let state = store.state().unwrap();
             let held = Materialized::new(&state, block).unwrap();
@@ -2179,13 +2098,8 @@ mod tests {
                 extrinsics_root: H256::zero(),
                 digest: Default::default(),
             };
-            let block = Unfinalized::new(
-                header.clone(),
-                changes.clone(),
-                Vec::new(),
-                StateVersion::V1,
-                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-            );
+            let block =
+                Unfinalized::new(header.clone(), changes.clone(), Vec::new(), StateVersion::V1);
             let held = Materialized::new(&state, block).unwrap();
             state = state.above(&[&held]).unwrap();
             sdk.insert(vec![(None, changes)], StateVersion::V1);
@@ -2287,7 +2201,6 @@ mod tests {
                 Vec::new(),
                 vec![(child.storage_key().to_vec(), delta)],
                 StateVersion::V1,
-                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             );
             assert_eq!(values(&mut block, &store.state().unwrap()).root(), *next.root());
             assert_eq!(block.changes, vec![(key.clone(), next.storage(&key).unwrap())]);
@@ -2331,7 +2244,6 @@ mod tests {
                 vec![(key.clone(), explicit.clone())],
                 Vec::new(),
                 StateVersion::V1,
-                crate::Parents::seeded(crate::SeedableRandomState::fixed()),
             );
             let Err(error) = Materialized::new(&state, block) else {
                 panic!("an uncomputed child root minted a State")
@@ -2354,7 +2266,6 @@ mod tests {
             vec![(key.clone(), sdk.storage(&key).unwrap())],
             Vec::new(),
             StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
         );
         let held = Materialized::new(&state, block).unwrap();
         assert_eq!(state.above(&[&held]).unwrap().merkle().unwrap().root(), *sdk.root());
@@ -2443,7 +2354,6 @@ mod tests {
             changes,
             vec![(child.storage_key().to_vec(), delta)],
             StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
         );
         let state = store.state().unwrap();
         let (_, transaction) = state.full_storage_root(
@@ -2580,52 +2490,5 @@ mod tests {
             import(&mut siblings, block(7, sibling, true)),
             Err(StoreError::TooManySiblingBlocks { number: 7 })
         ));
-    }
-
-    /// `Parents` holds a node only under the hash of its bytes, so a node supplied under another
-    /// node's hash, which could pass the root check yet write values the parent lacks, cannot be
-    /// expressed; the only way in hashes the bytes.
-    #[test]
-    fn parents_hold_a_node_only_under_its_hash() {
-        let chain = crate::store::backend::tests::Signed::new();
-        let parent = &chain.headers[0];
-        let mut parents = super::Parents::seeded(crate::SeedableRandomState::fixed());
-        let forged = b"not a node";
-        let (hash, new) = parents.insert(forged);
-        assert!(new);
-        assert_eq!(hash, <BlakeTwo256 as sp_runtime::traits::Hash>::hash(forged));
-        assert_eq!(parents.get(&hash).as_deref(), Some(&forged[..]));
-        assert_eq!(parents.get(&parent.state_root), None);
-        assert_eq!(parents.insert(forged), (hash, false));
-        let mut taken = super::Parents::seeded(crate::SeedableRandomState::fixed());
-        assert_eq!(taken.take(&mut parents, &parent.state_root), None);
-        assert_eq!(taken.take(&mut parents, &hash), Some((forged.len(), true)));
-        assert_eq!(taken.get(&hash).as_deref(), Some(&forged[..]));
-        assert_eq!(parents.get(&hash), None);
-        assert_eq!(taken.take(&mut parents, &hash), None);
-        assert_eq!(parents.drain().len(), 0);
-        let mut parents = taken;
-        assert_eq!(
-            parents.clone().drain().into_iter().collect::<Vec<_>>(),
-            vec![(hash, (forged.to_vec(), 1))]
-        );
-        // reason: the parent's own root node, held under its hash, materializes the block as the
-        // store's nodes do.
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = chain.open(directory.path(), None);
-        let state = store.state().unwrap();
-        let root =
-            state.flat().node(None, &parent.state_root, &hash_db::EMPTY_PREFIX).unwrap().unwrap();
-        assert_eq!(parents.insert(&root), (parent.state_root, true));
-        let block = Unfinalized::new(
-            shukuzo_test_support::history::child(parent, parent.state_root),
-            vec![(b"key".to_vec(), Some(b"value".to_vec()))],
-            Vec::new(),
-            StateVersion::V1,
-            crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-        );
-        let expected = block.clone().materialize(&state).unwrap().root;
-        let mut block = Unfinalized { parents, ..block };
-        assert_eq!(block.materialize(&state).unwrap().root, expected);
     }
 }

@@ -4,7 +4,7 @@
 //! opens no table.
 
 use crate::Store;
-use crate::state::{BlockTrie, FlatStorage};
+use crate::state::BlockTrie;
 use crate::store::backend::{BlockImportOperation, Reset, Submission};
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
@@ -16,7 +16,7 @@ use sp_storage::{ChildInfo, ChildrenMap, StateVersion, Storage, StorageChild, St
 use std::collections::BTreeMap;
 
 /// The State of block `hash`.
-fn state_of(store: &Store, hash: &H256) -> BlockTrie<FlatStorage> {
+fn state_of(store: &Store, hash: &H256) -> BlockTrie {
     Backend::state_at(store, *hash, TrieCacheContext::Untrusted).unwrap()
 }
 

@@ -1005,13 +1005,7 @@ mod tests {
         let error = store
             .commit(
                 crate::Candidate {
-                    changes: Unfinalized::new(
-                        left,
-                        writes,
-                        Vec::new(),
-                        StateVersion::V1,
-                        crate::Parents::seeded(crate::SeedableRandomState::fixed()),
-                    ),
+                    changes: Unfinalized::new(left, writes, Vec::new(), StateVersion::V1),
                     body: shukuzo_test_support::history::empty_body(),
                     version: StateVersion::V0,
                 },

@@ -13,7 +13,6 @@ use sp_state_machine::BackendTransaction;
 use sp_storage::StateVersion;
 
 use crate::nodes::update::{Key, TrieUpdate};
-use crate::state::FlatStorage;
 use crate::store::Core;
 use crate::{BlockTrie, Store, StoreError};
 
@@ -265,7 +264,7 @@ impl AuxStore for Backend {
 impl backend::Backend<Block> for Backend {
     type BlockImportOperation = crate::BlockImportOperation;
     type Blockchain = Store;
-    type State = BlockTrie<FlatStorage>;
+    type State = BlockTrie;
     type OffchainStorage = InMemOffchainStorage;
     fn begin_operation(&self) -> sp_blockchain::Result<Self::BlockImportOperation> {
         Err(unsupported())
@@ -308,7 +307,7 @@ impl backend::Backend<Block> for Backend {
         &self,
         hash: H256,
         trie_cache_context: TrieCacheContext,
-    ) -> sp_blockchain::Result<BlockTrie<FlatStorage>> {
+    ) -> sp_blockchain::Result<BlockTrie> {
         let mut state = self.store.state_at(hash, trie_cache_context)?;
         state.computed_mut().clone_from(&self.active.lock());
         Ok(state)

@@ -1226,9 +1226,6 @@ async fn gap_bodies_close_in_both_backfill_and_local_closing_orders() {
                             Vec::new(),
                             Vec::new(),
                             StateVersion::V1,
-                            shukuzo_store::Parents::seeded(
-                                shukuzo_store::SeedableRandomState::fixed(),
-                            ),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V0,
@@ -1631,9 +1628,6 @@ fn gap_body_closing_preserves_the_bootstrap_boundary() {
                             Vec::new(),
                             Vec::new(),
                             StateVersion::V1,
-                            shukuzo_store::Parents::seeded(
-                                shukuzo_store::SeedableRandomState::fixed(),
-                            ),
                         ),
                         body: shukuzo_test_support::history::empty_body(),
                         version: StateVersion::V0,
@@ -4083,8 +4077,7 @@ async fn unsent_windows_follow_the_current_pruning_floor() {
             }
             for finalized in finalized.iter().rev() {
                 let import = store.import_lock().write();
-                let _ = store.commit(shukuzo_store::Candidate { changes: shukuzo_store::Unfinalized::new(finalized.header().clone(), Vec::new(), Vec::new(), StateVersion::V1,
-shukuzo_store::Parents::seeded(shukuzo_store::SeedableRandomState::fixed())), body: shukuzo_test_support::history::empty_body(), version: StateVersion::V0 }, finalized).unwrap();
+                let _ = store.commit(shukuzo_store::Candidate { changes: shukuzo_store::Unfinalized::new(finalized.header().clone(), Vec::new(), Vec::new(), StateVersion::V1), body: shukuzo_test_support::history::empty_body(), version: StateVersion::V0 }, finalized).unwrap();
                 drop(import);
                 store.close_all().unwrap();
             }

@@ -29,9 +29,7 @@ use crate::file::Kind;
 use crate::file::raw::Presence;
 use crate::schema::Storage;
 use crate::store::Lease;
-use crate::{
-    BlockTrie, FlatStorage, Store, StoreError, availability, close, file, import, pruning, runtime,
-};
+use crate::{BlockTrie, Store, StoreError, availability, close, file, import, pruning, runtime};
 
 /// Bytes of a SCALE `Compact<u32>` at its widest.
 const COMPACT_LEN: usize = 5;
@@ -83,7 +81,7 @@ impl Drop for StagedPath<'_> {
 
 fn record<'store>(
     store: &'store Store,
-    state: &BlockTrie<FlatStorage>,
+    state: &BlockTrie,
     kind: file::Storage,
     blocks: RangeInclusive<u32>,
     rows: &Rows<'_>,
@@ -142,7 +140,7 @@ fn record<'store>(
 
 fn publish(
     store: &Store,
-    state: BlockTrie<FlatStorage>,
+    state: BlockTrie,
     mut records: Vec<Prepared>,
     unpublished: &mut [Option<StagedPath<'_>>],
 ) -> Result<bool, StoreError> {
@@ -338,7 +336,7 @@ pub(crate) fn occurrence_exclusions(
 /// existing logical snapshot cursor reconstructs each source at `point` from held history.
 pub(crate) fn snapshot(
     store: &Store,
-    state: Option<&BlockTrie<FlatStorage>>,
+    state: Option<&BlockTrie>,
     index: &Entry,
     schemas: &[(RangeInclusive<u32>, Option<Sources>)],
     point: u32,
