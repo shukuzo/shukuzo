@@ -12,9 +12,10 @@ use core::ops::RangeInclusive;
 use shukuzo_core::merkle::StorageBytes;
 
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use redb::{ReadableTable, TableDefinition};
+use redb::{ReadableTable, TableDefinition, TableHandle as _};
 
 use crate::StoreError;
+use crate::store::Stored;
 
 /// The encoding of the flat state in the state database.
 pub(crate) const LAYOUT: u32 = 3;
@@ -348,12 +349,26 @@ pub(crate) fn admitted(data: &[u8]) -> Result<Row<'_>, StoreError> {
     Ok(row)
 }
 
-/// Validates a stored grave before the typed tables can be read.
-pub(crate) fn admit_grave(data: &[u8]) -> Result<(), StoreError> {
-    match History::decode::<true>(data) {
-        Ok((_, [])) => Ok(()),
-        Ok(_) | Err(_) => Err(StoreError::MalformedRecord),
+/// Checks every grave of the state database `read` reads against its checked encoding: the
+/// integrity check's pass, since a read interprets a grave's runs unchecked (`decode_runs`).
+pub(crate) fn check_graves(read: &redb::ReadTransaction) -> Result<(), StoreError> {
+    check_graves_in(read, MAIN.graves)?;
+    check_graves_in(read, CHILDREN.graves)
+}
+
+fn check_graves_in<K: redb::Key + 'static>(
+    read: &redb::ReadTransaction,
+    table: TableDefinition<'_, K, History<'static>>,
+) -> Result<(), StoreError> {
+    let rows =
+        read.open_table(TableDefinition::<K, Stored<History<'static>>>::new(table.name()))?;
+    for row in rows.iter()? {
+        let (_, row) = row?;
+        let Ok((_, [])) = History::decode::<true>(row.value()) else {
+            return Err(StoreError::MalformedRecord);
+        };
     }
+    Ok(())
 }
 
 /// A key's flat state a read got: its head row, with the `values` row of a long value, or its
@@ -456,7 +471,7 @@ pub(crate) fn value<'row, 'key, K: redb::Key + 'static>(
 }
 
 fn decode_runs(mut ranges: &[u8]) -> impl Iterator<Item = RangeInclusive<u32>> {
-    // reason: a row's ranges are only ever its own encoding, which decoding checked.
+    // reason: a row's ranges are only ever its own encoding; check-store checks stored graves.
     let count = Compact::<u32>::decode(&mut ranges).expect("a stored run count").0;
     let count = usize::try_from(count).expect("a run count fits in usize");
     core::iter::repeat_with(move || {
@@ -840,7 +855,7 @@ pub(crate) mod tests {
         let grave = History::new(8_874_495, &ranges);
         let bytes = History::as_bytes(&grave);
         assert_eq!(History::from_bytes(&bytes), grave);
-        super::admit_grave(&bytes).unwrap();
+        assert!(matches!(History::decode::<true>(&bytes), Ok((decoded, [])) if decoded == grave));
         let runs = history(&ranges).runs().collect::<Vec<_>>();
         assert_eq!(runs, [1..=3, 9..=9, 4_000..=4_000]);
         assert_eq!(Ranges::ascending([]).0, [0]);
@@ -885,9 +900,30 @@ pub(crate) mod tests {
         });
         let _ = short.pop();
         assert!(matches!(super::admitted(&short), Err(crate::StoreError::MalformedRecord)));
-        let mut grave = History::as_bytes(&History::new(1, &ranges));
-        grave.push(0);
-        assert!(super::admit_grave(&grave).is_err());
+    }
+
+    #[test]
+    fn check_store_refuses_a_grave_with_bytes_past_its_ranges() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = redb::Database::create(directory.path().join("state.redb")).unwrap();
+        let graves =
+            redb::TableDefinition::<super::MainKey, crate::store::Stored<History<'_>>>::new(
+                redb::TableHandle::name(&super::MAIN.graves),
+            );
+        let ranges = Ranges::ascending([1, 5]);
+        let grave = History::as_bytes(&History::new(1, &ranges));
+        let long = [grave.as_slice(), &[0]].concat();
+        for (bytes, refused) in [(grave.as_slice(), false), (long.as_slice(), true)] {
+            let write = db.begin_write().unwrap();
+            super::create(&write).unwrap();
+            let _ = write.open_table(graves).unwrap().insert(&b"key"[..], bytes).unwrap();
+            write.commit().unwrap();
+            let checked = super::check_graves(&redb::ReadableDatabase::begin_read(&db).unwrap());
+            assert!(matches!(
+                (checked, refused),
+                (Ok(()), false) | (Err(crate::StoreError::MalformedRecord), true)
+            ));
+        }
     }
 
     #[test]

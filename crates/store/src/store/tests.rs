@@ -4738,8 +4738,11 @@ fn refuse_flat_revision(revision: Option<u32>) {
     refuse_before_recovery(directory.path(), &chain);
 }
 
+/// A malformed head row is refused at every open. The load reads head rows after the open has
+/// written redb's headers, so the files change; a second refusal shows the row was neither
+/// repaired nor skipped.
 #[test]
-fn admission_refuses_malformed_flat_rows_with_a_store_error() {
+fn opens_refuse_malformed_head_rows_with_a_store_error() {
     let key = b"admission-key";
     let chain = Signed::bootstrapped(vec![(None, vec![(key.to_vec(), Some(b"stored".to_vec()))])]);
     let directory = shukuzo_test_utils::directory::scratch();
@@ -4755,12 +4758,11 @@ fn admission_refuses_malformed_flat_rows_with_a_store_error() {
         .unwrap();
     write.commit().unwrap();
     drop(db);
-    let path = directory.path();
-    let before = ["store.redb", "state.redb"].map(|name| fs::read(path.join(name)).unwrap());
-    let read = open_existing_of(path, &chain)
-        .and_then(|store| store.value(&chain.headers[0].hash(), key).map(drop));
-    assert!(matches!(read, Err(StoreError::MalformedRecord)), "{read:?}");
-    assert_eq!(["store.redb", "state.redb"].map(|name| fs::read(path.join(name)).unwrap()), before);
+    for _ in 0..2 {
+        let read = open_existing_of(directory.path(), &chain)
+            .and_then(|store| store.value(&chain.headers[0].hash(), key).map(drop));
+        assert!(matches!(read, Err(StoreError::MalformedRecord)), "{read:?}");
+    }
 }
 
 #[test]

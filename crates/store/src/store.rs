@@ -2224,7 +2224,7 @@ fn open_database(
 ) -> Result<Opened, StoreError> {
     let staged = matches!(admitted, Admitted::Staged(_));
     let (Admitted::Published(admitted) | Admitted::Staged(admitted)) = admitted;
-    let admission::Existing { read, chain: identity, pruning: stored, dense: _ } = *admitted;
+    let admission::Existing { read, chain: identity, pruning: stored } = *admitted;
     let (chain, pruning, changed) = open_chain(&read, chain, pruning, stored, identity)?;
     drop(read);
     let pending = directory.join("pending");
@@ -3318,12 +3318,7 @@ impl<'open> Accepted<'open> {
             cache_bytes,
             writes,
         } = self;
-        let (directory, mut source) = admission.into_parts();
-        let dense = match &mut source {
-            admission::Source::Existing { lock: _, admitted }
-            | admission::Source::Unnamed { lock: _, admitted } => admitted.dense.take(),
-            admission::Source::Absent | admission::Source::Fresh(_) => None,
-        };
+        let (directory, source) = admission.into_parts();
         let cache = crate::cache::split(cache_bytes);
         let builder = builder(cache.redb / 2);
         let databases = Databases {
@@ -3336,13 +3331,11 @@ impl<'open> Accepted<'open> {
         let (lock, opened) =
             open_source(&directory, source, randomness, &databases, request, requested)?;
         let Opened { db, state, chain, pruning } = opened;
-        // reason: admission built the head's tries; a flat state of the earlier layout is
-        // admitted by its upgrade, after which they are built.
-        let dense = match dense {
-            Some(dense) => Some(dense),
-            None if resume(&db.begin_read()?)?.committed.is_some() => {
-                Some(crate::state::tries::dense(&state.begin_read()?)?)
-            }
+        // reason: building the head's tries admits each head row, after any upgrade of an
+        // earlier flat layout.
+        let resumed = resume(&db.begin_read()?)?;
+        let dense = match resumed.committed {
+            Some(_) => Some(crate::state::tries::dense(&state.begin_read()?)?),
             None => None,
         };
         let interpretation =
@@ -3451,7 +3444,7 @@ struct Opened {
 )]
 impl Store {
     /// Check redb's page checksums offline under the store's exclusive directory lock, with a
-    /// repair synchronized through `sync`.
+    /// repair synchronized through `sync`, then every flat row's encoding, which reads trust.
     /// Returns false when redb repaired damage, true when the database passed unchanged.
     pub fn check(
         path: &Path,
@@ -3473,6 +3466,15 @@ impl Store {
                 crate::metrics::Writes::build(effects)?,
             )?;
             intact &= db.check_integrity()?;
+            if name == view::FILE {
+                let read = db.begin_read()?;
+                // reason: the open's upgrade checks each row of the earlier flat layout as it
+                // moves it.
+                if view::layout(&read)? != Some(crate::state::flat::upgrade::FROM) {
+                    crate::state::flat::check_graves(&read)?;
+                    drop(crate::state::tries::dense(&read)?);
+                }
+            }
         }
         Ok(intact)
     }

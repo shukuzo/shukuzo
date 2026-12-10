@@ -19,9 +19,8 @@ use crate::StoreError;
 use crate::chain::Persisted;
 use crate::file::{self, Kind, Range, Storage};
 use crate::import::index::identity::{self, Interpretation};
-use crate::nodes::head::Head;
 use crate::pruning::Pruning;
-use crate::state::{flat, tries};
+use crate::state::flat;
 use crate::store::block_times::BlockTimeOrder;
 use crate::store::{
     CHAIN, DRAINED, FLAT_ROWS, KEY_LOOKUP, Lock, METADATA, PRUNING, RAW_FILES, RAW_PENDING,
@@ -62,19 +61,13 @@ pub(crate) struct Existing {
     pub read: ReadTransaction,
     pub chain: Persisted,
     pub pruning: Pruning,
-    /// The tries of the dense head, built as its rows are admitted, where a finalized block
-    /// exists and the flat layout is current.
-    pub dense: Option<Head>,
 }
 
 const _: () = assert!(
     size_of::<Existing>()
-        == (size_of::<ReadTransaction>()
-            + size_of::<Persisted>()
-            + size_of::<Pruning>()
-            + size_of::<Option<Head>>())
-        .next_multiple_of(align_of::<Existing>()),
-    "an admitted store is its read, chain identity, pruning and head tries",
+        == (size_of::<ReadTransaction>() + size_of::<Persisted>() + size_of::<Pruning>())
+            .next_multiple_of(align_of::<Existing>()),
+    "an admitted store is its read, chain identity and pruning",
 );
 
 /// Which committed roots an inspection reads in a database whose last session did not end
@@ -286,14 +279,14 @@ fn existing(
     let state = self::read(&directory.join(view::FILE), cache_bytes, roots)?;
     open_state_tables(&state)?;
     state_identity(&read, &state)?;
-    let dense = flat_rows(&read, &state)?;
+    flat_revision(&read)?;
     let applied = check_applied(&read, &state)?;
     kept_files(directory, &read, &chain, applied.unwrap_or(0))?;
     if let Some(block) = applied {
         check_close_frontier(&read, block, chain.blocks_per_file())?;
     }
     crate::execution::admit_directory(directory, roots)?;
-    Ok(Existing { read, chain, pruning, dense })
+    Ok(Existing { read, chain, pruning })
 }
 
 /// The subdirectories a store owns, each a directory of its own wherever it exists, so that
@@ -335,35 +328,13 @@ fn state_identity(chain: &ReadTransaction, state: &ReadTransaction) -> Result<()
     }
 }
 
-/// Admits the flat rows, building the head's tries as it reads the head rows, before the open
-/// writes anything, so a refused open changes nothing; before the first finalized block no
-/// state has tries.
-fn flat_rows(chain: &ReadTransaction, state: &ReadTransaction) -> Result<Option<Head>, StoreError> {
+/// Admits the revision of the fields kept files derive for the flat rows. The rows themselves are
+/// checked where they are read: the head rows as the load builds the head's tries, and the graves
+/// by check-store.
+fn flat_revision(chain: &ReadTransaction) -> Result<(), StoreError> {
     let revision = chain.open_table(METADATA)?.get(FLAT_ROWS)?.map(|row| row.value());
     if revision != Some(flat::VERSION) {
         return Err(StoreError::UnsupportedFlatRevision { found: revision });
-    }
-    // reason: the open upgrades a flat state of the earlier layout, checking each row it moves.
-    if view::layout(state)? == Some(flat::upgrade::FROM) {
-        return Ok(None);
-    }
-    check_flat(state, flat::MAIN.graves, flat::admit_grave)?;
-    check_flat(state, flat::CHILDREN.graves, flat::admit_grave)?;
-    match resume(chain)?.committed {
-        Some(_) => tries::dense(state).map(Some),
-        None => Ok(None),
-    }
-}
-
-fn check_flat<K: redb::Key + 'static, V: redb::Value + 'static>(
-    state: &ReadTransaction,
-    table: TableDefinition<'_, K, V>,
-    admit: fn(&[u8]) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    let rows = state.open_table(TableDefinition::<K, Stored<V>>::new(table.name()))?;
-    for row in rows.iter()? {
-        let (_, row) = row?;
-        admit(row.value())?;
     }
     Ok(())
 }
