@@ -45,23 +45,15 @@ async fn reception_keeps_worker_events_live(saved: bool) {
         NonZeroU32::new(32),
     )
     .unwrap();
-    let store = shukuzo_store::Store::open(
+    let store = shukuzo_store::testing::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(shukuzo_store::pruning::Pruning {
             states: NonZeroU32::new(if saved { 4 } else { 2 }),
             blocks: NonZeroU32::new(if saved { 4 } else { 2 }),
         }),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+        crate::tests::pools(),
+    );
     let first = history::child(store.chain().genesis(), store.chain().genesis().state_root);
     let mut ancestors = vec![store.chain().genesis().clone(), first.clone()];
     if saved {
@@ -471,13 +463,8 @@ fn configured_execution(
     let genesis = store.chain().genesis().clone();
     let point =
         store.authority_set().advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();
-    let _ = store
-        .bootstrap(
-            shukuzo_store::genesis::rows(storage.clone(), StateVersion::V1).map(Ok),
-            &point,
-            None,
-        )
-        .unwrap();
+    let rows = shukuzo_store::genesis::rows(storage.clone(), StateVersion::V1);
+    shukuzo_store::testing::bootstrap(&store, rows, &point);
     let mut headers = vec![genesis.clone()];
     let mut header = genesis.clone();
     for number in 1..=end {
@@ -534,20 +521,7 @@ fn configured_store(
     );
     let (chain, storage) =
         crate::service::chain(&config, document, None, NonZeroU32::new(32)).unwrap();
-    let store = shukuzo_store::Store::open(
-        directory,
-        chain,
-        Vec::new(),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+    let store = shukuzo_store::testing::open(directory, chain, None, crate::tests::pools());
     (store, storage, config)
 }
 
@@ -655,20 +629,7 @@ fn joining_scratch_survives_twenty_kills() {
             NonZeroU32::new(32),
         )
         .unwrap();
-        let store = shukuzo_store::Store::open(
-            &path,
-            chain,
-            Vec::new(),
-            None,
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: crate::tests::pools(),
-                budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-            },
-            None,
-            &crate::tests::RANDOMNESS,
-        )
-        .unwrap();
+        let store = shukuzo_store::testing::open(&path, chain, None, crate::tests::pools());
         let stored = shukuzo_store::execution::Backend::stored(
             &store,
             crate::service::EXECUTION_CACHE_BYTES,
@@ -704,11 +665,11 @@ async fn continued_execution_checkpoints_the_join_before_import() {
         Import::new(config, &store, backend, crate::service::EXECUTION_CACHE_BYTES).unwrap();
     recording.end(31).unwrap();
     for header in &headers[1..=31] {
-        recording.import(header, &header.hash(), Vec::new()).unwrap();
+        recording.import(header, &header.hash(), &[]).unwrap();
     }
     assert_eq!(recording.range().run.parent(), 31);
     recording.end(63).unwrap();
-    recording.import(&headers[32], &headers[32].hash(), Vec::new()).unwrap();
+    recording.import(&headers[32], &headers[32].hash(), &[]).unwrap();
     drop(recording);
     let saved =
         shukuzo_store::execution::Backend::stored(&store, crate::service::EXECUTION_CACHE_BYTES)
@@ -768,7 +729,7 @@ async fn failed_upper_execution_keeps_its_saved_end_separate() {
             panic!("the lower span ended before #31");
         };
         assert_eq!(pending.number(), header.number);
-        recording.import(header, &header.hash(), Vec::new()).unwrap();
+        recording.import(header, &header.hash(), &[]).unwrap();
         lower = pending.progress(Duration::from_secs(1));
         if header.number == 1 {
             let run = schedule.reserve(Connection::Connected).unwrap().start(Duration::ZERO);
@@ -862,23 +823,15 @@ async fn executes_window(window: u32, target_number: u32, rise: u32) -> Vec<u32>
     let service = Arc::new(configured);
     let (chain, storage) =
         crate::service::chain(&service, &document, None, NonZeroU32::new(32)).unwrap();
-    let store = shukuzo_store::Store::open(
+    let store = shukuzo_store::testing::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(shukuzo_store::pruning::Pruning {
             states: NonZeroU32::new(window),
             blocks: NonZeroU32::new(window),
         }),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+        crate::tests::pools(),
+    );
     let root = store.chain().genesis().state_root;
     let mut ancestors = vec![store.chain().genesis().clone()];
     while ancestors.len() < target_number as usize {
@@ -1070,20 +1023,7 @@ fn a_scan_after_backfill_reads_the_ancestry_recorded_since() {
         NonZeroU32::new(32),
     )
     .unwrap();
-    let store = shukuzo_store::Store::open(
-        directory.path(),
-        chain,
-        Vec::new(),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+    let store = shukuzo_store::testing::open(directory.path(), chain, None, crate::tests::pools());
     let mut headers = vec![store.chain().genesis().clone()];
     for _ in 0..3 {
         let parent = headers.last().unwrap();

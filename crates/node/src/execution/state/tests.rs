@@ -301,20 +301,7 @@ fn open() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Storage) {
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
-        directory.path(),
-        chain,
-        Vec::new(),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+    let store = shukuzo_store::testing::open(directory.path(), chain, None, crate::tests::pools());
     (directory, store, storage)
 }
 
@@ -326,13 +313,8 @@ pub(crate) fn starting()
         .advance(core::slice::from_ref(store.chain().genesis()), None)
         .unwrap()
         .unwrap();
-    let _ = store
-        .bootstrap(
-            shukuzo_store::genesis::rows(storage.clone(), StateVersion::V1).map(Ok),
-            &finalized,
-            None,
-        )
-        .unwrap();
+    let rows = shukuzo_store::genesis::rows(storage.clone(), StateVersion::V1);
+    shukuzo_store::testing::bootstrap(&store, rows, &finalized);
     (directory, store, source(&storage, StateVersion::V1))
 }
 

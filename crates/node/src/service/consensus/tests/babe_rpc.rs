@@ -130,20 +130,12 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
                 .unwrap(),
         )
         .unwrap();
-        let store = Store::open(
+        let store = shukuzo_store::testing::open(
             &crate::service::store_directory(&config.data_path),
             chain,
-            Vec::new(),
             None,
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: crate::tests::pools(),
-                budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-            },
-            None,
-            &crate::tests::RANDOMNESS,
-        )
-        .unwrap();
+            crate::tests::pools(),
+        );
         let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
         (store, partial)
     };

@@ -6,9 +6,9 @@ use rayon::ThreadPoolBuilder;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_client_api::blockchain::Error;
 use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_store::ErrorKind;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{ErrorKind, Store, Unfinalized};
-use shukuzo_test_support::runtime::{empty_metadata, metadata_code};
+use shukuzo_test_support::runtime::{empty_metadata, executor, metadata_code};
 use shukuzo_test_support::{generated, history, spec};
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
@@ -29,37 +29,19 @@ fn refused_pins_are_unavailable() {
     let document = serde_json::to_vec(&spec::document("generated", top.clone(), &forks)).unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let pruning = Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) };
-    let store = store(directory.path(), &document, Some(pruning));
+    let chain =
+        shukuzo_store::chain::Request::new(&document, &executor(), NonZeroU32::new(32)).unwrap().0;
+    let store = shukuzo_store::testing::open(directory.path(), chain, Some(pruning), pools());
     let mut authority = store.authority_set();
     let first = authority.advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();
-    let _ = {
-        let _import = store.import_lock().write();
-        store.bootstrap(
-            top.iter().map(|(key, value)| {
-                Ok(shukuzo_store::Row {
-                    child: None,
-                    key: key.clone(),
-                    value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                })
-            }),
-            &first,
-            None,
-        )
-    }
-    .unwrap();
+    let rows = top.iter().map(|(key, value)| shukuzo_store::Row {
+        child: None,
+        key: key.clone(),
+        value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+    });
+    shukuzo_store::testing::bootstrap(&store, rows, &first);
     let second = authority.advance(core::slice::from_ref(&next), None).unwrap().unwrap();
-    let _ = {
-        let _import = store.import_lock().write();
-        store.commit(
-            shukuzo_store::Candidate {
-                changes: Unfinalized::new(next, Vec::new(), Vec::new(), StateVersion::V1),
-                body: history::empty_body(),
-                version: StateVersion::V1,
-            },
-            &second,
-        )
-    }
-    .unwrap();
+    shukuzo_store::testing::commit_empty(&store, &second).unwrap();
     store.record_first_kept_test(second.header().number).unwrap();
     for hash in [genesis.hash(), H256::repeat_byte(0xAB)] {
         let error = store.pin_block(hash).map_err(pinned).unwrap_err();
@@ -91,31 +73,13 @@ fn pin_errors_preserve_unavailable_and_backend_causes() {
     }
 }
 
-fn store(path: &std::path::Path, document: &[u8], pruning: Option<Pruning>) -> Arc<Store> {
-    Store::open(
-        path,
-        shukuzo_store::chain::Request::new(
-            document,
-            &shukuzo_test_support::runtime::executor(),
-            NonZeroU32::new(32),
-        )
-        .unwrap()
-        .0,
-        Vec::new(),
-        pruning,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools {
-                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                effects: shukuzo_store::sync::testing::observed,
-            },
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::history::tests::RANDOMNESS,
-    )
-    .unwrap()
+fn pools() -> shukuzo_store::Pools {
+    let pool = || Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+    shukuzo_store::Pools {
+        state: pool(),
+        closing: pool(),
+        effects: shukuzo_store::sync::testing::observed,
+    }
 }
 
 #[test]
@@ -134,7 +98,9 @@ fn call_coverage_stays_at_the_captured_publication_during_backfill() {
     let document =
         serde_json::to_vec(&spec::document("call-backfill", top.clone(), &forks)).unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = store(directory.path(), &document, None);
+    let chain =
+        shukuzo_store::chain::Request::new(&document, &executor(), NonZeroU32::new(32)).unwrap().0;
+    let store = shukuzo_store::testing::open(directory.path(), chain, None, pools());
     let fragments: Vec<_> = headers[1..]
         .iter()
         .zip(proofs)

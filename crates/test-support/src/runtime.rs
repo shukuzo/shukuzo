@@ -41,6 +41,50 @@ pub fn executor() -> shukuzo_executor::Executor {
 /// Main and child writes executed by a generated runtime.
 pub type Changes = (Option<sp_storage::ChildInfo>, Vec<(Vec<u8>, Option<Vec<u8>>)>);
 
+/// The data segment of a generated module, placed from address 0.
+#[derive(Default)]
+pub struct Segment(Vec<u8>);
+
+impl Segment {
+    /// Places `bytes` and returns their address.
+    pub fn place(&mut self, bytes: &[u8]) -> u32 {
+        let address = self.0.len() as u32;
+        self.0.extend_from_slice(bytes);
+        address
+    }
+
+    /// Places `bytes` and returns the packed address and length an export returns.
+    pub fn put(&mut self, bytes: &[u8]) -> u64 {
+        sp_runtime_interface::pack_ptr_and_len(self.place(bytes), bytes.len() as u32)
+    }
+
+    /// One export per `(name, bytes)`, each returning its `bytes`.
+    pub fn exports(&mut self, exports: &[(&str, Vec<u8>)]) -> String {
+        let mut functions = String::new();
+        for (name, bytes) in exports {
+            let packed = self.put(bytes);
+            functions.push_str(&format!(
+                r#"(func (export "{name}") (param i32 i32) (result i64) i64.const {packed})"#
+            ));
+        }
+        functions
+    }
+
+    /// The module of `imports`, this data below the heap, and `functions`.
+    pub fn module(self, imports: &str, functions: &str) -> Vec<u8> {
+        let heap = self.0.len().div_ceil(65536).max(1) * 65536;
+        let data: String = self.0.iter().map(|byte| format!("\\{byte:02x}")).collect();
+        wat::parse_str(format!(
+            r#"(module {imports}
+        (memory (export "memory") {pages})
+        (global (export "__heap_base") i32 (i32.const {heap}))
+        (data (i32.const 0) "{data}") {functions})"#,
+            pages = heap / 65536 + 1,
+        ))
+        .unwrap()
+    }
+}
+
 /// A module with one export per `(name, bytes)`, each returning its `bytes`.
 pub fn module(exports: &[(&str, Vec<u8>)]) -> Vec<u8> {
     build(exports, Write::Changes(&[]), None, None, None)
@@ -53,63 +97,32 @@ pub fn selecting(
     offset: usize,
     results: &[(u8, Vec<u8>)],
 ) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut put = |bytes: &[u8]| {
-        let packed = sp_runtime_interface::pack_ptr_and_len(data.len() as u32, bytes.len() as u32);
-        data.extend_from_slice(bytes);
-        packed
-    };
-    let mut functions = String::new();
-    for (name, bytes) in exports {
-        let packed = put(bytes);
-        functions.push_str(&format!(
-            r#"(func (export "{name}") (param i32 i32) (result i64) i64.const {packed})"#
-        ));
-    }
+    let mut data = Segment::default();
+    let mut functions = data.exports(exports);
     let mut select = String::new();
     for (byte, result) in results {
-        let packed = put(result);
+        let packed = data.put(result);
         select.push_str(&format!(
             "(if (i32.eq (local.get $byte) (i32.const {byte})) (then (return (i64.const {packed}))))"
         ));
     }
-    let heap = data.len().div_ceil(65536).max(1) * 65536;
-    let data: String = data.iter().map(|byte| format!("\\{byte:02x}")).collect();
-    wat::parse_str(format!(
-        r#"(module
-        (memory (export "memory") {pages})
-        (global (export "__heap_base") i32 (i32.const {heap}))
-        (data (i32.const 0) "{data}") {functions}
-        (func (export "{method}") (param $input i32) (param i32) (result i64)
+    functions.push_str(&format!(
+        r#"(func (export "{method}") (param $input i32) (param i32) (result i64)
             (local $byte i32)
             (local.set $byte (i32.load8_u (i32.add (local.get $input) (i32.const {offset}))))
-            {select} unreachable))"#,
-        pages = heap / 65536 + 1,
-    ))
-    .unwrap()
+            {select} unreachable)"#
+    ));
+    data.module("", &functions)
 }
 
 /// Fixed exports and calls that return their answer only for the exact supplied input.
 pub fn checking(exports: &[(&str, Vec<u8>)], calls: &[(&str, Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut put = |bytes: &[u8]| {
-        let pointer = data.len();
-        data.extend_from_slice(bytes);
-        pointer
-    };
-    let mut functions = String::new();
-    for (name, bytes) in exports {
-        let pointer = put(bytes);
-        let packed = sp_runtime_interface::pack_ptr_and_len(pointer as u32, bytes.len() as u32);
-        functions.push_str(&format!(
-            r#"(func (export "{name}") (param i32 i32) (result i64) i64.const {packed})"#
-        ));
-    }
+    let mut data = Segment::default();
+    let mut functions = data.exports(exports);
     let mut methods = std::collections::BTreeMap::<&str, String>::new();
     for (method, input, answer) in calls {
-        let pointer = put(input);
-        let output = put(answer);
-        let packed = sp_runtime_interface::pack_ptr_and_len(output as u32, answer.len() as u32);
+        let pointer = data.place(input);
+        let packed = data.put(answer);
         methods.entry(method).or_default().push_str(&format!(
             "(if (i32.and (i32.eq (local.get $length) (i32.const {length}))
                 (call $equal (local.get $input) (i32.const {pointer}) (i32.const {length})))
@@ -123,14 +136,8 @@ pub fn checking(exports: &[(&str, Vec<u8>)], calls: &[(&str, Vec<u8>, Vec<u8>)])
                 {body} unreachable)"#
         ));
     }
-    let heap = data.len().div_ceil(65536).max(1) * 65536;
-    let data: String = data.iter().map(|byte| format!("\\{byte:02x}")).collect();
-    wat::parse_str(format!(
-        r#"(module
-        (memory (export "memory") {pages})
-        (global (export "__heap_base") i32 (i32.const {heap}))
-        (data (i32.const 0) "{data}") {functions}
-        (func $equal (param $left i32) (param $right i32) (param $length i32) (result i32)
+    functions.push_str(
+        "(func $equal (param $left i32) (param $right i32) (param $length i32) (result i32)
             (local $i i32)
             (block $end (loop $compare
                 (br_if $end (i32.eq (local.get $i) (local.get $length)))
@@ -139,10 +146,9 @@ pub fn checking(exports: &[(&str, Vec<u8>)], calls: &[(&str, Vec<u8>, Vec<u8>)])
                     (then (return (i32.const 0))))
                 (local.set $i (i32.add (local.get $i) (i32.const 1)))
                 (br $compare)))
-            i32.const 1))"#,
-        pages = heap / 65536 + 1,
-    ))
-    .unwrap()
+            i32.const 1)",
+    );
+    data.module("", &functions)
 }
 
 /// The generated queue runtime's `execute_block` writes one exact storage value through the SDK.
@@ -217,13 +223,8 @@ pub(crate) fn build(
     count: Option<(&str, &str)>,
     read: Option<&str>,
 ) -> Vec<u8> {
-    let mut data = Vec::<u8>::new();
-    let mut put = |bytes: &[u8]| {
-        let packed = sp_runtime_interface::pack_ptr_and_len(data.len() as u32, bytes.len() as u32);
-        data.extend_from_slice(bytes);
-        packed
-    };
-    let target = count.map(|(_, target)| put(target.as_bytes()));
+    let mut data = Segment::default();
+    let target = count.map(|(_, target)| data.put(target.as_bytes()));
     let mut functions = String::new();
     let executing = match &write {
         Write::Changes(writes) => !writes.is_empty() || root.is_some(),
@@ -233,7 +234,7 @@ pub(crate) fn build(
         if executing && *name == "Core_execute_block" {
             continue;
         }
-        let packed = put(bytes);
+        let packed = data.put(bytes);
         let log = match (count, target) {
             (Some((method, _)), Some(target)) if method == *name => {
                 format!("(call $log (i32.const 2) (i64.const {target}) (i64.const {target}))")
@@ -269,16 +270,16 @@ pub(crate) fn build(
     match write {
         Write::Changes(writes) => {
             if root.is_some() {
-                let absent = put(&writes[0].1[0].0);
+                let absent = data.put(&writes[0].1[0].0);
                 body.push_str(&format!(
                     "(if (call $exists (i64.const {absent})) (then unreachable))"
                 ));
             }
             for (child, changes) in writes {
-                let child = child.as_ref().map(|child| put(child.storage_key()));
+                let child = child.as_ref().map(|child| data.put(child.storage_key()));
                 for (key, value) in changes {
-                    let key = put(key);
-                    let value = value.as_ref().map(|value| put(value));
+                    let key = data.put(key);
+                    let value = value.as_ref().map(|value| data.put(value));
                     body.push_str(&match (child, value) {
                         (None, Some(value)) => format!("(call $set (i64.const {key}) (i64.const {value}))"),
                         (None, None) => format!("(call $clear (i64.const {key}))"),
@@ -293,8 +294,8 @@ pub(crate) fn build(
             }
         }
         Write::Storage(key, input) => {
-            let key = put(key);
-            let input = put(input);
+            let key = data.put(key);
+            let input = data.put(input);
             imports.push_str(r#"(import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))"#);
             // reason: Some<Vec<u8>> containing four bytes has a two-byte SCALE prefix.
             body.push_str(&format!(
@@ -321,21 +322,12 @@ pub(crate) fn build(
             (local $root i32) (local $expected i32) (local $i i32) {body} i64.const 0)"#
         ));
     }
-    let heap = data.len().div_ceil(65536).max(1) * 65536;
-    let data: String = data.iter().map(|byte| format!("\\{byte:02x}")).collect();
-    wat::parse_str(format!(
-        r#"(module {imports} {logging}
-        (memory (export "memory") {pages})
-        (global (export "__heap_base") i32 (i32.const {heap}))
-        (data (i32.const 0) "{data}") {functions})"#,
-        pages = heap / 65536 + 1,
-        logging = if count.is_some() {
-            r#"(import "env" "ext_logging_log_version_1" (func $log (param i32 i64 i64)))"#
-        } else {
-            ""
-        },
-    ))
-    .unwrap()
+    if count.is_some() {
+        imports.push_str(
+            r#"(import "env" "ext_logging_log_version_1" (func $log (param i32 i64 i64)))"#,
+        );
+    }
+    data.module(&imports, &functions)
 }
 
 /// A module whose `Core_version` traps.

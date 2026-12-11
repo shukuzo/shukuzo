@@ -84,7 +84,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         chain,
         pruning,
         service::resources(crate::tests::pools(), shukuzo_store::SeedableRandomState::fixed()),
-        &crate::tests::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     let code = generated::code();
@@ -106,37 +106,19 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     assert_eq!(headers[0], generated::genesis());
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     let source_directory = shukuzo_test_utils::directory::scratch();
-    let source = Store::open(
+    let source = shukuzo_store::testing::open(
         source_directory.path(),
         Arc::clone(store.chain()),
-        Vec::new(),
         Some(shukuzo_store::pruning::Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+        crate::tests::pools(),
+    );
     let first = source.authority_set().advance(&headers[..1], None).unwrap().unwrap();
-    {
-        let _import = source.import_lock().write();
-        let _ = source
-            .bootstrap(
-                [shukuzo_store::Row {
-                    child: None,
-                    key: CODE.to_vec(),
-                    value: StorageBytes::hashed(code.clone()),
-                }]
-                .into_iter()
-                .map(Ok),
-                &first,
-                None,
-            )
-            .unwrap();
-    }
+    let code_row = shukuzo_store::Row {
+        child: None,
+        key: CODE.to_vec(),
+        value: StorageBytes::hashed(code.clone()),
+    };
+    shukuzo_store::testing::bootstrap(&source, [code_row], &first);
     source.close_all().unwrap();
     store
         .warp(&[shukuzo_store::finality::WarpSyncFragment {

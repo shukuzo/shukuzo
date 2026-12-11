@@ -1140,24 +1140,16 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     .unwrap()
     .0;
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
+    let store = shukuzo_store::testing::open(
         directory.path(),
         chain,
-        Vec::new(),
         Some(Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools {
-                state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-                closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-                effects: shukuzo_store::sync::testing::observed,
-            },
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
+        shukuzo_store::Pools {
+            state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
+            closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
+            effects: shukuzo_store::sync::testing::observed,
         },
-        None,
-        &tests::RANDOMNESS,
-    )
-    .unwrap();
+    );
     let fragments = headers
         .iter()
         .enumerate()

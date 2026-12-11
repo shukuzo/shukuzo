@@ -340,7 +340,7 @@ mod tests {
             wall: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
         };
         let first = status(&store, 3, Some(200), &started);
-        crate::tests::closing_commit(&store, &next).unwrap();
+        shukuzo_store::testing::commit_empty(&store, &next).unwrap();
         let second = status(&store, 7, Some(300), &started);
         drop(next);
         let released = Arc::downgrade(&store);
@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn sync_target_uses_announced_or_captured_best() {
         let (_directory, store, next) = crate::tests::closing_store();
-        crate::tests::closing_commit(&store, &next).unwrap();
+        shukuzo_store::testing::commit_empty(&store, &next).unwrap();
         for (announced, expected) in [(None, 1.0), (Some(0), 0.0), (Some(100), 100.0)] {
             let mut snapshot = status(&store, 0, announced, &Moment::now());
             Arc::get_mut(&mut snapshot).unwrap().sync.best_seen_block = Some(7);

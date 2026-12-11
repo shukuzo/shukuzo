@@ -1076,7 +1076,7 @@ impl Import {
         &self,
         header: &Header,
         hash: &H256,
-        body: Vec<sp_runtime::OpaqueExtrinsic>,
+        body: &[sp_runtime::OpaqueExtrinsic],
     ) -> Result<(), ExecutionError> {
         let number = header.number;
         let mut built = header.clone();
@@ -1087,8 +1087,10 @@ impl Import {
         *backend.errors().lock() = shukuzo_store::execution::Errors::default();
         let (_, prepared) = crate::prepared::execute(
             &*self.calls,
-            Block { header: built, extrinsics: body },
+            &built,
+            body,
             backend.scope(),
+            |changes, state, version| Ok(changes.storage_root(state, version)),
         )
         .map_err(|cause| {
             error(

@@ -149,7 +149,7 @@ impl Node {
             chain,
             shukuzo_store::pruning::Request::default(),
             service::resources(crate::tests::pools(), shukuzo_store::SeedableRandomState::fixed()),
-            &crate::tests::RANDOMNESS,
+            &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap();
         let partial = service::new_partial(&config, store, genesis).unwrap();
@@ -403,17 +403,11 @@ fn validation_code(
     initialized: bool,
     rows: &[(u32, Vec<u8>)],
 ) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut put = |bytes: &[u8]| {
-        let pointer = data.len() as u64;
-        let length = bytes.len() as u64;
-        data.extend_from_slice(bytes);
-        (length << 32) | pointer
-    };
-    let key = put(b"pool:initialized");
-    let value = put(&[1]);
-    let initialize = put(&ExtrinsicInclusionMode::AllExtrinsics.encode());
-    let answer = put(answer);
+    let mut data = runtime::Segment::default();
+    let key = data.put(b"pool:initialized");
+    let value = data.put(&[1]);
+    let initialize = data.put(&ExtrinsicInclusionMode::AllExtrinsics.encode());
+    let answer = data.put(answer);
     let wrong_source = if rows.is_empty() {
         String::from("unreachable")
     } else {
@@ -424,25 +418,15 @@ fn validation_code(
     });
     let mut cases = String::new();
     for (id, bytes) in rows {
-        let packed = put(bytes);
+        let packed = data.put(bytes);
         cases.push_str(&format!("(if (i32.eq (i32.load offset=3 (local.get $input)) (i32.const {id})) (then (return (i64.const {packed}))))"));
     }
-    let mut functions = String::new();
-    for (name, bytes) in exports {
-        let packed = put(bytes);
-        functions.push_str(&format!(
-            r#"(func (export "{name}") (param i32 i32) (result i64) i64.const {packed})"#
-        ));
-    }
-    let heap = data.len().div_ceil(65536).max(1) * 65536;
-    let data: String = data.iter().map(|byte| format!("\\{byte:02x}")).collect();
-    wat::parse_str(format!(
-        r#"(module
-        (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
-        (import "env" "ext_storage_exists_version_1" (func $exists (param i64) (result i32)))
-        (memory (export "memory") {pages})
-        (global (export "__heap_base") i32 (i32.const {heap}))
-        (data (i32.const 0) "{data}") {functions}
+    let functions = data.exports(exports);
+    data.module(
+        r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
+        (import "env" "ext_storage_exists_version_1" (func $exists (param i64) (result i32)))"#,
+        &format!(
+            r#"{functions}
         (func (export "Core_initialize_block") (param i32 i32) (result i64)
             (call $set (i64.const {key}) (i64.const {value}))
             i64.const {initialize})
@@ -452,11 +436,10 @@ fn validation_code(
                 (then unreachable))
             {source_check}
             {cases}
-            i64.const {answer}))"#,
-        pages = heap / 65536 + 1,
-        initialized = u8::from(initialized),
-    ))
-    .unwrap()
+            i64.const {answer})"#,
+            initialized = u8::from(initialized),
+        ),
+    )
 }
 
 fn validity() -> TransactionValidity {

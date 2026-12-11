@@ -820,20 +820,7 @@ fn reopen_sync_store(
     path: &std::path::Path,
     chain: Arc<shukuzo_store::chain::Chain>,
 ) -> Arc<shukuzo_store::Store> {
-    shukuzo_store::Store::open(
-        path,
-        chain,
-        Vec::new(),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap()
+    shukuzo_store::testing::open(path, chain, None, crate::tests::pools())
 }
 
 #[tokio::test]
@@ -1263,20 +1250,7 @@ async fn completed_import_batches_recover_their_best_state_bodies_and_consensus(
         let image = shukuzo_test_utils::directory::scratch();
         let path = image.path().join("store");
         shukuzo_test_utils::directory::copy(directory.path(), &path);
-        let recovered = shukuzo_store::Store::open(
-            &path,
-            chain,
-            Vec::new(),
-            None,
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: crate::tests::pools(),
-                budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-            },
-            None,
-            &crate::tests::RANDOMNESS,
-        )
-        .unwrap();
+        let recovered = shukuzo_store::testing::open(&path, chain, None, crate::tests::pools());
         let info = recovered.info();
         assert_eq!(
             (info.best_hash, info.best_number, info.finalized_number),

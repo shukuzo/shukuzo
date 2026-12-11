@@ -170,20 +170,12 @@ pub(crate) async fn joined_ranges() {
     let (chain, storage) =
         service::chain(&config, &document, None, core::num::NonZeroU32::new(32)).unwrap();
     std::fs::create_dir_all(&config.data_path).unwrap();
-    let store = shukuzo_store::Store::open(
+    let store = shukuzo_store::testing::open(
         &service::store_directory(&config.data_path),
         chain,
-        Vec::new(),
         None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+        crate::support::pools(),
+    );
     let mut headers = vec![store.chain().genesis().clone()];
     let signer = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
     let blocks = store.chain().blocks_per_file();

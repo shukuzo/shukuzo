@@ -95,23 +95,19 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>, randomness: &Ran
 /// Bootstraps `store` from the slice's first state under `genesis`.
 fn bootstrap(store: &Store, slice: &slice::Slice, threshold: Option<u32>, genesis: &Finalized) {
     let rows = slice.state.iter().flat_map(|(child, trie)| {
-        trie.iter().map(move |(key, value)| {
-            Ok(shukuzo_store::Row {
-                child: child.as_deref().map(ChildInfo::new_default),
-                key: key.clone(),
-                value: StorageBytes {
-                    hashed: threshold.is_some_and(|threshold| {
-                        value.len()
-                            >= usize::try_from(threshold)
-                                .expect("a threshold fits the address space")
-                    }),
-                    bytes: value.clone(),
-                },
-            })
+        trie.iter().map(move |(key, value)| shukuzo_store::Row {
+            child: child.as_deref().map(ChildInfo::new_default),
+            key: key.clone(),
+            value: StorageBytes {
+                hashed: threshold.is_some_and(|threshold| {
+                    value.len()
+                        >= usize::try_from(threshold).expect("a threshold fits the address space")
+                }),
+                bytes: value.clone(),
+            },
         })
     });
-    let _import = store.import_lock().write();
-    let _ = store.bootstrap(rows, genesis, None).expect("the first state bootstraps");
+    shukuzo_store::testing::bootstrap(store, rows, genesis);
 }
 
 /// A new store in a scratch directory, with the node's pools and capacities.

@@ -340,7 +340,7 @@ async fn terminated_network_backend_ends_the_node() {
         chain,
         pruning,
         service::resources(crate::tests::pools(), shukuzo_store::SeedableRandomState::fixed()),
-        &crate::tests::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     let node = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
@@ -625,35 +625,22 @@ fn block_backfill_progress_ignores_head_growth() {
         )
         .unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
+        let store = shukuzo_store::testing::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(shukuzo_store::pruning::Pruning { states: window, blocks: window }),
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: crate::tests::pools(),
-                budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
-            },
-            None,
-            &crate::tests::RANDOMNESS,
-        )
-        .unwrap();
+            crate::tests::pools(),
+        );
         let mut authorities = store.authority_set();
         let target = authorities.advance(&headers[3..4], None).unwrap().unwrap();
-        let _ = store
-            .bootstrap(
-                shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1).map(Ok),
-                &target,
-                None,
-            )
-            .unwrap();
+        let rows = shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1);
+        shukuzo_store::testing::bootstrap(&store, rows, &target);
         let mut informant = Informant::new(started);
         assert_eq!(informant.backfill(started, &metrics::Status::capture(&store)), Some(0));
         let following = authorities.advance(&headers[4..], None).unwrap().unwrap();
         let fifth = following.parent(headers[4].clone()).unwrap();
-        crate::tests::closing_commit(&store, &fifth).unwrap();
-        crate::tests::closing_commit(&store, &following).unwrap();
+        shukuzo_store::testing::commit_empty(&store, &fifth).unwrap();
+        shukuzo_store::testing::commit_empty(&store, &following).unwrap();
         assert_eq!(
             informant.backfill(started + Duration::from_secs(1), &metrics::Status::capture(&store)),
             Some(0)
@@ -783,20 +770,12 @@ fn import_client() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, servi
     );
     config.network.sync_mode = sc_network::config::SyncMode::Full;
     let (chain, genesis) = service::chain(&config, &document, None, NonZeroU32::new(32)).unwrap();
-    let store = Store::open(
+    let store = shukuzo_store::testing::open(
         &directory.path().join("store"),
         chain,
-        Vec::new(),
         None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+        crate::tests::pools(),
+    );
     let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     (directory, store, partial)
 }
@@ -957,7 +936,7 @@ fn published_status_keeps_completed_owner_outputs() {
     assert!(Arc::ptr_eq(&first, &held));
     assert_eq!(Arc::strong_count(&store), owners);
 
-    crate::tests::closing_commit(&store, &next).unwrap();
+    shukuzo_store::testing::commit_empty(&store, &next).unwrap();
     let counts = crate::backfill::Counts { bytes: 8_192, requested: 2, held: 1, refused: 0 };
     let second = Arc::new(Status {
         at: Moment { instant: started + Duration::from_secs(1), wall: SystemTime::UNIX_EPOCH },

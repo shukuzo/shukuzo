@@ -46,7 +46,7 @@ mod tickets;
 mod validation;
 mod versions;
 
-const RANDOMNESS: shukuzo_store::Randomness = shukuzo_store::Randomness { identity: [0x75; 32] };
+use shukuzo_store::testing::RANDOMNESS;
 
 fn main() -> std::process::ExitCode {
     #[expect(

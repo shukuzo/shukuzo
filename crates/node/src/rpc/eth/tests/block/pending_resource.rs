@@ -149,33 +149,19 @@ async fn import_parent(node: &Native, simulation: &Simulation, timestamp: u64) -
 }
 
 fn runtime_code() -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut put = |bytes: &[u8]| {
-        let packed =
-            (u64::try_from(bytes.len()).unwrap() << 32) | u64::try_from(data.len()).unwrap();
-        data.extend_from_slice(bytes);
-        packed
-    };
-    let mut functions = String::new();
-    for (method, bytes) in fixed_exports() {
-        let packed = put(&bytes);
-        write!(
-            functions,
-            r#"(func (export "{method}") (param i32 i32) (result i64) i64.const {packed})"#
-        )
-        .unwrap();
-    }
-    let validity = put(&ApplyExtrinsicResult::Ok(Ok(())).encode());
-    let value = put(&[1]);
+    let mut data = runtime::Segment::default();
+    let functions = data.exports(&fixed_exports());
+    let validity = data.put(&ApplyExtrinsicResult::Ok(Ok(())).encode());
+    let value = data.put(&[1]);
     let offset = timestamp_offset();
     let mut inherents = String::new();
     let mut apply = String::new();
     let mut current = String::new();
     for (time, marker) in [(FIRST, 0xE1_u8), (SECOND, 0xE2), (UNROUNDED, 0xE3)] {
         let inherent = OpaqueExtrinsic::from_bytes(&[4, marker]).unwrap();
-        let encoded = put(&vec![inherent].encode());
-        let key = put(&[marker]);
-        let balance = put(&(U256::from(time / 1_000), U256::zero()).encode());
+        let encoded = data.put(&vec![inherent].encode());
+        let key = data.put(&[marker]);
+        let balance = data.put(&(U256::from(time / 1_000), U256::zero()).encode());
         write!(
             inherents,
             r#"(if (i64.eq (i64.load offset={offset} (local.get $input))
@@ -195,19 +181,19 @@ fn runtime_code() -> Vec<u8> {
         )
         .unwrap();
     }
-    let data: String = data.iter().map(|byte| format!(r"\{byte:02x}")).collect();
-    wat::parse_str(format!(r#"(module
-        (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
-        (import "env" "ext_storage_exists_version_1" (func $exists (param i64) (result i32)))
-        (memory (export "memory") 2)
-        (global (export "__heap_base") i32 (i32.const 65536))
-        (data (i32.const 0) "{data}") {functions}
+    data.module(
+        r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
+        (import "env" "ext_storage_exists_version_1" (func $exists (param i64) (result i32)))"#,
+        &format!(
+            r#"{functions}
         (func (export "BlockBuilder_inherent_extrinsics") (param $input i32) (param i32) (result i64)
             {inherents} unreachable)
         (func (export "BlockBuilder_apply_extrinsic") (param $input i32) (param i32) (result i64)
             {apply} i64.const {validity})
         (func (export "EthereumRuntimeRPCApi_account_basic") (param i32 i32) (result i64)
-            {current} unreachable))"#)).unwrap()
+            {current} unreachable)"#
+        ),
+    )
 }
 
 fn timestamp_offset() -> usize {

@@ -377,7 +377,7 @@ fn finalized_child(
 #[tokio::test]
 async fn runtime_call_memo_refuses_below_the_kept_history() {
     let (_directory, store, client, below) = runtime_client_at_fork();
-    crate::tests::closing_commit(&store, &below).unwrap();
+    shukuzo_store::testing::commit_empty(&store, &below).unwrap();
     while store.close().unwrap().is_some() {}
     let below = below.header().clone();
     let kept = finalized_child(&store, &below);
@@ -1570,35 +1570,14 @@ async fn runtime_version_answers_without_compiling() {
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = shukuzo_store::Store::open(
-        directory.path(),
-        chain,
-        Vec::new(),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+    let store = shukuzo_store::testing::open(directory.path(), chain, None, crate::tests::pools());
     let genesis = store
         .authority_set()
         .advance(core::slice::from_ref(store.chain().genesis()), None)
         .unwrap()
         .unwrap();
-    {
-        let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                shukuzo_store::genesis::rows(storage.clone(), sp_storage::StateVersion::V1).map(Ok),
-                &genesis,
-                None,
-            )
-            .unwrap();
-    }
+    let rows = shukuzo_store::genesis::rows(storage.clone(), sp_storage::StateVersion::V1);
+    shukuzo_store::testing::bootstrap(&store, rows, &genesis);
     let first = finalized_child(&store, store.chain().genesis());
     let second = finalized_child(&store, &first);
     let builder = sc_service::GenesisBlockBuilder::new_with_storage(
@@ -2767,7 +2746,7 @@ async fn storage_diff_matches_sdk_for_overlapping_items() {
         let (_directory, store, client, fork) = runtime_client_at_fork();
         let genesis = store.chain().genesis().clone();
         let base = if finalized {
-            crate::tests::closing_commit(&store, &fork).unwrap();
+            shukuzo_store::testing::commit_empty(&store, &fork).unwrap();
             fork.header().clone()
         } else {
             genesis.clone()
@@ -2915,7 +2894,7 @@ async fn storage_diff_matches_sdk_for_overlapping_items() {
 #[test]
 fn common_ancestor_answers_finalized_displaced_and_unfinalized() {
     let (_directory, store, client, fork) = runtime_client_at_fork();
-    crate::tests::closing_commit(&store, &fork).unwrap();
+    shukuzo_store::testing::commit_empty(&store, &fork).unwrap();
     let commit =
         |parent: &shukuzo_core::block::Header, tag: Option<&[u8]>, state: NewBlockState| {
             let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
@@ -3062,7 +3041,7 @@ async fn code_errors_match_sdk_without_replay() {
 #[tokio::test]
 async fn archive_body_matches_sdk() {
     let (_directory, store, client, fork) = runtime_client_at_fork();
-    crate::tests::closing_commit(&store, &fork).unwrap();
+    shukuzo_store::testing::commit_empty(&store, &fork).unwrap();
     let genesis = store.chain().genesis().clone();
     let extrinsics = vec![
         sp_runtime::OpaqueExtrinsic::from_bytes(&vec![1_u8, 2, 3, 4].encode()).unwrap(),

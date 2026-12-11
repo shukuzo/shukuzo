@@ -20,44 +20,36 @@ use crate::rpc::{Node, configured};
 const ANSWER: Duration = Duration::from_secs(3);
 
 fn document(seed: Option<&str>, fail: bool) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut put = |bytes: &[u8]| {
-        let packed = sp_runtime_interface::pack_ptr_and_len(data.len() as u32, bytes.len() as u32);
-        data.extend_from_slice(bytes);
-        packed
-    };
-    let version = put(&runtime::version(
-        "session",
-        1,
-        1,
-        &[("Core", 5), ("Metadata", 1), ("AuraApi", 1), ("SessionKeys", 1)],
-    )
-    .encode());
-    let metadata = put(&runtime::empty_metadata().encode().encode());
-    let slot = put(&6000_u64.encode());
-    let babe = put(b"babe") as u32;
-    let grandpa = put(b"gran") as u32;
-    let seed = put(&seed.map(|seed| seed.as_bytes().to_vec()).encode());
-    let generated = put(&vec![0_u8; 64].encode());
-    let decoded = put(&Some(vec![
-        (vec![0_u8; 32], KeyTypeId(*b"babe")),
-        (vec![0_u8; 32], KeyTypeId(*b"gran")),
-    ])
-    .encode());
+    let mut data = runtime::Segment::default();
+    let version = data.put(
+        &runtime::version(
+            "session",
+            1,
+            1,
+            &[("Core", 5), ("Metadata", 1), ("AuraApi", 1), ("SessionKeys", 1)],
+        )
+        .encode(),
+    );
+    let metadata = data.put(&runtime::empty_metadata().encode().encode());
+    let slot = data.put(&6000_u64.encode());
+    let babe = data.place(b"babe");
+    let grandpa = data.place(b"gran");
+    let seed = data.put(&seed.map(|seed| seed.as_bytes().to_vec()).encode());
+    let generated = data.put(&vec![0_u8; 64].encode());
+    let decoded = data.put(
+        &Some(vec![(vec![0_u8; 32], KeyTypeId(*b"babe")), (vec![0_u8; 32], KeyTypeId(*b"gran"))])
+            .encode(),
+    );
     // reason: SCALE Vec<u8> with 64 bytes starts with two compact length bytes; the decoded
     // Some<Vec<(Vec<u8>, KeyTypeId)>> starts with Some, two entries and a compact key length.
     let public = generated as u32 + 2;
     let first = decoded as u32 + 3;
     let second = first + 32 + 4 + 1;
-    let data: String = data.iter().map(|byte| format!("\\{byte:02x}")).collect();
-    let code = wat::parse_str(format!(
-        r#"(module
-        (import "env" "ext_crypto_sr25519_generate_version_1" (func $sr (param i32 i64) (result i32)))
-        (import "env" "ext_crypto_ed25519_generate_version_1" (func $ed (param i32 i64) (result i32)))
-        (memory (export "memory") 2)
-        (global (export "__heap_base") i32 (i32.const 65536))
-        (data (i32.const 0) "{data}")
-        (func $copy32 (param $target i32) (param $source i32)
+    let code = data.module(
+        r#"(import "env" "ext_crypto_sr25519_generate_version_1" (func $sr (param i32 i64) (result i32)))
+        (import "env" "ext_crypto_ed25519_generate_version_1" (func $ed (param i32 i64) (result i32)))"#,
+        &format!(
+            r#"(func $copy32 (param $target i32) (param $source i32)
             (local $i i32)
             (loop $copy
                 (i32.store8 (i32.add (local.get $target) (local.get $i))
@@ -78,11 +70,11 @@ fn document(seed: Option<&str>, fail: bool) -> Vec<u8> {
         (func (export "SessionKeys_decode_session_keys") (param $input i32) (param i32) (result i64)
             (call $copy32 (i32.const {first}) (i32.add (local.get $input) (i32.const 2)))
             (call $copy32 (i32.const {second}) (i32.add (local.get $input) (i32.const 34)))
-            i64.const {decoded}))"#,
-        next = public + 32,
-        trap = if fail { "unreachable" } else { "" },
-    ))
-    .unwrap();
+            i64.const {decoded})"#,
+            next = public + 32,
+            trap = if fail { "unreachable" } else { "" },
+        ),
+    );
     let top = vec![(CODE.to_vec(), code)];
     let root = BlakeTwo256::trie_root(top.clone(), StateVersion::V1);
     let genesis = history::header(0, H256::zero(), root);

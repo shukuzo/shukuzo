@@ -433,20 +433,12 @@ mod tests {
         )
         .unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
+        let store = shukuzo_store::testing::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(shukuzo_store::pruning::Pruning { states: None, blocks: None }),
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: crate::tests::pools(),
-                budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-            },
-            None,
-            &crate::tests::RANDOMNESS,
-        )
-        .unwrap();
+            crate::tests::pools(),
+        );
         let observe = || {
             let at = Moment::now();
             let mut status = sample_status(&store, &at, None);
@@ -456,13 +448,8 @@ mod tests {
         };
         let empty = observe();
         let target = store.authority_set().advance(&headers[3..4], None).unwrap().unwrap();
-        let _ = store
-            .bootstrap(
-                shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1).map(Ok),
-                &target,
-                None,
-            )
-            .unwrap();
+        let rows = shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1);
+        shukuzo_store::testing::bootstrap(&store, rows, &target);
         assert_eq!(store.window().start, 0);
         let warped = observe();
         assert_eq!(

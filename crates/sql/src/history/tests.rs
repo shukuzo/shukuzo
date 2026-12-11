@@ -1,8 +1,4 @@
 mod kept_order;
-/// Values provided when the SQL library fixtures create a store.
-pub(crate) const RANDOMNESS: shukuzo_store::Randomness =
-    shukuzo_store::Randomness { identity: [0x72; 32] };
-
 mod ordering;
 mod session;
 use crate::history;
@@ -40,7 +36,7 @@ use shukuzo_store::chain::Request;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::verify::Proven;
-use shukuzo_store::{ErrorKind, Store, Unfinalized};
+use shukuzo_store::{ErrorKind, Store};
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::generic::UncheckedExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -425,7 +421,7 @@ fn reopen_overriding(
             budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
         },
         None,
-        &RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap()
 }
@@ -630,40 +626,22 @@ fn bootstrapped<const N: usize>(
     let document = serde_json::to_vec(&document).unwrap();
     let chain = Request::new(&document, &executor(), core::num::NonZeroU32::new(32)).unwrap().0;
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
-        directory.path(),
-        chain,
-        Vec::new(),
-        Some(Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &RANDOMNESS,
-    )
-    .unwrap();
+    let store =
+        shukuzo_store::testing::open(directory.path(), chain, Some(Pruning::default()), pools());
     let mut authority = store.authority_set();
     let mut rows = Vec::new();
     for (index, header) in headers.iter().enumerate() {
         let finalized = authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
         if index == 0 {
-            let _ = {
-                let _import = store.import_lock().write();
-                store.bootstrap(
-                    states[0].iter().map(|(key, value)| {
-                        Ok(shukuzo_store::Row {
-                            child: None,
-                            key: key.clone(),
-                            value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                        })
-                    }),
-                    &finalized,
-                    None,
-                )
-            }
-            .unwrap();
+            shukuzo_store::testing::bootstrap(
+                &store,
+                states[0].iter().map(|(key, value)| shukuzo_store::Row {
+                    child: None,
+                    key: key.clone(),
+                    value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+                }),
+                &finalized,
+            );
             assert_eq!(tests::close(&store), Some(4092..=4092));
         } else {
             let mut writes: BTreeMap<_, _> =
@@ -678,22 +656,14 @@ fn bootstrapped<const N: usize>(
             if store.chain().is_file_range_end(header.number) {
                 while tests::close(&store).is_some() {}
             }
-            let _ = {
-                let _import = store.import_lock().write();
-                store.commit(
-                    shukuzo_store::Candidate {
-                        changes: Unfinalized::new(
-                            header.clone(),
-                            writes.into_iter().collect(),
-                            Vec::new(),
-                            StateVersion::V1,
-                        ),
-                        body: bodies[index].encode(),
-                        version: StateVersion::V1,
-                    },
-                    &finalized,
-                )
-            }
+            let _ = shukuzo_store::testing::commit(
+                &store,
+                header.clone(),
+                writes.into_iter().collect(),
+                Vec::new(),
+                bodies[index].encode(),
+                &finalized,
+            )
             .unwrap();
             if index == 1 {
                 assert_eq!(tests::close(&store), Some(4093..=4093));
@@ -750,58 +720,31 @@ pub(crate) fn peer(
     .unwrap()
     .0;
     let pruning = pruning(chain.extension());
-    let store = Store::open(
-        directory.path(),
-        chain,
-        Vec::new(),
-        Some(pruning),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &RANDOMNESS,
-    )
-    .unwrap();
+    let store = shukuzo_store::testing::open(directory.path(), chain, Some(pruning), pools());
     let mut authority = store.authority_set();
     let finalized = authority.advance(core::slice::from_ref(&headers[at]), None).unwrap().unwrap();
-    let _ = {
-        let _import = store.import_lock().write();
-        store.bootstrap(
-            states[at].iter().map(|(key, value)| {
-                Ok(shukuzo_store::Row {
-                    child: None,
-                    key: key.clone(),
-                    value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                })
-            }),
-            &finalized,
-            None,
-        )
-    }
-    .unwrap();
+    shukuzo_store::testing::bootstrap(
+        &store,
+        states[at].iter().map(|(key, value)| shukuzo_store::Row {
+            child: None,
+            key: key.clone(),
+            value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+        }),
+        &finalized,
+    );
     for index in at + 1..headers.len() {
         let finalized =
             authority.advance(core::slice::from_ref(&headers[index]), None).unwrap().unwrap();
         while close(&store).is_some() {}
         let writes = shukuzo_test_support::history::changes(&states[index - 1], &states[index]);
-        let _ = {
-            let _import = store.import_lock().write();
-            store.commit(
-                shukuzo_store::Candidate {
-                    changes: Unfinalized::new(
-                        headers[index].clone(),
-                        writes,
-                        Vec::new(),
-                        StateVersion::V1,
-                    ),
-                    body: bodies[index].encode(),
-                    version: StateVersion::V1,
-                },
-                &finalized,
-            )
-        }
+        let _ = shukuzo_store::testing::commit(
+            &store,
+            headers[index].clone(),
+            writes,
+            Vec::new(),
+            bodies[index].encode(),
+            &finalized,
+        )
         .unwrap();
     }
     while close(&store).is_some() {}

@@ -2,7 +2,6 @@
 //! not joins push their dynamic filters into the history scans, and decodes no more blocks with
 //! them: a scan only skips blocks its filters reject and the parent applies every filter. Hashing
 //! joins and aggregations out to many partitions answers the same rows too.
-use crate::history::tests::RANDOMNESS;
 use crate::session::{Head, Session};
 use core::sync::atomic::Ordering;
 use core::time::Duration;
@@ -13,6 +12,7 @@ use frame_metadata::v14;
 use futures::StreamExt as _;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::meta_type;
+use shukuzo_store::testing::RANDOMNESS;
 use sp_storage::well_known_keys::CODE;
 use std::collections::BTreeMap;
 use std::sync::Arc;

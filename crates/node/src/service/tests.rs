@@ -179,9 +179,9 @@ fn closing_task_reports_its_final_error_to_commits() {
         };
         core::ptr::addr_eq(Arc::as_ptr(&held), Arc::as_ptr(&failure))
     };
-    assert!(held(crate::tests::closing_commit(&store, &finalized).unwrap_err()));
+    assert!(held(shukuzo_store::testing::commit_empty(&store, &finalized).unwrap_err()));
     drop(task);
-    assert!(held(crate::tests::closing_commit(&store, &finalized).unwrap_err()));
+    assert!(held(shukuzo_store::testing::commit_empty(&store, &finalized).unwrap_err()));
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn closing_task_cancellation_fails_waiting_commits() {
             matches!(futures::FutureExt::now_or_never(changed), Some(Err(_))),
             "a cancelled worker must wake waiting commits with its failure"
         );
-        let error = crate::tests::closing_commit(&store, &finalized).unwrap_err();
+        let error = shukuzo_store::testing::commit_empty(&store, &finalized).unwrap_err();
         assert_eq!(error.kind(), shukuzo_store::ErrorKind::Backend);
         assert!(matches!(error, shukuzo_store::StoreError::MissingWorker), "{error:?}");
         let Some(End::Failed(failure)) = store.ended() else {
@@ -235,7 +235,7 @@ fn closing_task_shutdown_releases_a_queued_store() {
     let registry = tasks.into_task_registry();
     assert!(registry.running_tasks().is_empty());
     assert!(
-        matches!(crate::tests::closing_commit(&caller, &finalized), Err(error) if error.kind() == shukuzo_store::ErrorKind::Backend),
+        matches!(shukuzo_store::testing::commit_empty(&caller, &finalized), Err(error) if error.kind() == shukuzo_store::ErrorKind::Backend),
         "shutdown must fail commits before queued closing starts"
     );
     drop(caller);
@@ -255,7 +255,7 @@ fn closing_task_shutdown_releases_a_queued_store() {
 #[test]
 fn a_stop_releases_waiting_commits_without_a_closing_failure() {
     let stopped = |store: &shukuzo_store::Store, finalized: &shukuzo_store::finality::Finalized| {
-        crate::tests::closing_commit(store, finalized).unwrap();
+        shukuzo_store::testing::commit_empty(store, finalized).unwrap();
         assert!(
             matches!(store.ended(), Some(End::Stopping(Cause::Interrupt))),
             "{:?}",
@@ -427,20 +427,7 @@ pub(crate) fn open(
         core::num::NonZeroU32::new(32),
     )
     .unwrap();
-    let store = shukuzo_store::Store::open(
-        directory,
-        chain,
-        Vec::new(),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+    let store = shukuzo_store::testing::open(directory, chain, None, crate::tests::pools());
     (store, storage)
 }
 
@@ -760,7 +747,7 @@ fn started_over(
         chain,
         shukuzo_store::pruning::Request::default(),
         crate::service::resources(pools, shukuzo_store::SeedableRandomState::fixed()),
-        &crate::tests::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .map(|(store, _)| store)
     .map_err(|refused| refused.to_string())
@@ -956,7 +943,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
                 crate::tests::pools(),
                 shukuzo_store::SeedableRandomState::fixed(),
             ),
-            &crate::tests::RANDOMNESS,
+            &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap();
         let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
@@ -989,7 +976,7 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
                 crate::tests::pools(),
                 shukuzo_store::SeedableRandomState::fixed(),
             ),
-            &crate::tests::RANDOMNESS,
+            &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap();
         let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();

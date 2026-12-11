@@ -25,27 +25,19 @@ fn code() -> Vec<u8> {
         runtime::version("prepared", 1, 1, &[("Core", 5), ("Metadata", 1), ("GrandpaApi", 3)]);
     let authority: sp_consensus_grandpa::AuthorityId =
         sp_core::ed25519::Public::from_raw([1; 32]).into();
-    let mut data = Vec::new();
-    let mut put = |bytes: &[u8]| {
-        let packed = sp_runtime_interface::pack_ptr_and_len(data.len() as u32, bytes.len() as u32);
-        data.extend_from_slice(bytes);
-        packed
-    };
-    let version = put(&version.encode());
-    let metadata = put(&runtime::empty_metadata().encode().encode());
-    let authorities = put(&vec![(authority, 1_u64)].encode());
-    let key = put(MARKER);
-    let unrelated = put(b"unrelated");
+    let mut data = runtime::Segment::default();
+    let version = data.put(&version.encode());
+    let metadata = data.put(&runtime::empty_metadata().encode().encode());
+    let authorities = data.put(&vec![(authority, 1_u64)].encode());
+    let key = data.put(MARKER);
+    let unrelated = data.put(b"unrelated");
     // The refused block is the second with a one-byte digest, whose number encodes as 8.
     let refused = unrooted(H256::zero(), 2, 1).encoded_size();
-    let data: String = data.iter().map(|byte| format!("\\{byte:02x}")).collect();
-    wat::parse_str(format!(r#"(module
-        (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
-        (import "env" "ext_storage_root_version_2" (func $root (param i32) (result i64)))
-        (memory (export "memory") 2)
-        (global (export "__heap_base") i32 (i32.const 65536))
-        (data (i32.const 0) "{data}")
-        (func (export "Core_version") (param i32 i32) (result i64) i64.const {version})
+    data.module(
+        r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
+        (import "env" "ext_storage_root_version_2" (func $root (param i32) (result i64)))"#,
+        &format!(
+            r#"(func (export "Core_version") (param i32 i32) (result i64) i64.const {version})
         (func (export "Metadata_metadata") (param i32 i32) (result i64) i64.const {metadata})
         (func (export "GrandpaApi_grandpa_authorities") (param i32 i32) (result i64) i64.const {authorities})
         (func (export "Core_execute_block") (param $input i32) (param $length i32) (result i64)
@@ -59,8 +51,10 @@ fn code() -> Vec<u8> {
             i64.const 0)
         (func (export "Test_root") (param i32 i32) (result i64)
             (call $set (i64.const {key}) (i64.const {unrelated}))
-            (call $root (i32.const 1))))"#,
-        written=sp_runtime_interface::pack_ptr_and_len(65500, 4))).unwrap()
+            (call $root (i32.const 1)))"#,
+            written = sp_runtime_interface::pack_ptr_and_len(65500, 4)
+        ),
+    )
 }
 
 fn start(path: &std::path::Path) -> (sc_service::Configuration, Arc<Store>, service::Service) {

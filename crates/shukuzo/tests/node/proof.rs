@@ -10,7 +10,7 @@ use shukuzo_node::cli::proof::{ProofError, Verify};
 use shukuzo_node::cli::{self, Cli, Command};
 use shukuzo_store::proof::kind::{Kind, Merkle};
 use shukuzo_store::proof::{Proof, VERIFY_BYTES};
-use shukuzo_store::{ErrorKind, Store, Unfinalized};
+use shukuzo_store::{ErrorKind, Store};
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::wait;
 use sp_core::H256;
@@ -226,24 +226,16 @@ async fn proof_export_selects_kept_files() {
             budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },
         None,
-        &crate::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     let finalized = store.authority_set().advance(&[header], None).unwrap().unwrap();
-    {
-        let _lock = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                core::iter::once(Ok(shukuzo_store::Row {
-                    child: None,
-                    key: key.clone(),
-                    value: StorageBytes::inline(value.clone()),
-                })),
-                &finalized,
-                None,
-            )
-            .unwrap();
-    }
+    let row = shukuzo_store::Row {
+        child: None,
+        key: key.clone(),
+        value: StorageBytes::inline(value.clone()),
+    };
+    shukuzo_store::testing::bootstrap(&store, [row], &finalized);
     let path = directory.path().join("point.scale");
     let chain_path = directory.path().join("chain.json");
     let parse = |block: &str, keys: &[&[u8]]| {
@@ -419,7 +411,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
             budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
         },
         None,
-        &crate::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )
     .unwrap();
     let mut authorities = store.authority_set();
@@ -427,36 +419,21 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
         .iter()
         .map(|header| authorities.advance(core::slice::from_ref(header), None).unwrap().unwrap())
         .collect::<Vec<_>>();
-    {
-        let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                shukuzo_store::genesis::rows(storage, StateVersion::V1).map(Ok),
-                &finalized[0],
-                None,
-            )
-            .unwrap();
-    }
+    let rows = shukuzo_store::genesis::rows(storage, StateVersion::V1);
+    shukuzo_store::testing::bootstrap(&store, rows, &finalized[0]);
     store.close_all().unwrap();
     for (index, (main, children)) in writes.into_iter().enumerate() {
-        {
-            let _import = store.import_lock().write();
-            let _ = store
-                .commit(
-                    shukuzo_store::Candidate {
-                        changes: Unfinalized::new(
-                            headers[index + 1].clone(),
-                            main,
-                            children,
-                            StateVersion::V1,
-                        ),
-                        body: history::empty_body(),
-                        version: StateVersion::V1,
-                    },
-                    &finalized[index + 1],
-                )
-                .unwrap();
-        }
+        let header = headers[index + 1].clone();
+        let body = history::empty_body();
+        let _ = shukuzo_store::testing::commit(
+            &store,
+            header,
+            main,
+            children,
+            body,
+            &finalized[index + 1],
+        )
+        .unwrap();
         if index == 0 {
             store.close_all().unwrap();
         }

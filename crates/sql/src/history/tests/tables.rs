@@ -1670,7 +1670,7 @@ async fn head_tables_follow_state_import() {
     ))
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
+    let store = shukuzo_store::testing::open(
         directory.path(),
         shukuzo_store::chain::Request::new(
             &document,
@@ -1679,21 +1679,13 @@ async fn head_tables_follow_state_import() {
         )
         .unwrap()
         .0,
-        Vec::new(),
         Some(Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools {
-                state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-                closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
-                effects: shukuzo_store::sync::testing::observed,
-            },
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
+        shukuzo_store::Pools {
+            state: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
+            closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()),
+            effects: shukuzo_store::sync::testing::observed,
         },
-        None,
-        &tests::RANDOMNESS,
-    )
-    .unwrap();
+    );
     let mut operation = store.begin_operation().unwrap();
     let _ = operation
         .reset_storage(

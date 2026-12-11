@@ -343,16 +343,8 @@ fn warp_proof_encoding_preserves_opaque_justification_bytes() {
     let (store, storage) = opened(directory.path(), &document);
     let finalized =
         store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
-    {
-        let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1).map(Ok),
-                &finalized,
-                None,
-            )
-            .unwrap();
-    }
+    let rows = shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1);
+    shukuzo_store::testing::bootstrap(&store, rows, &finalized);
     let proof =
         (0_u64, header.hash(), header.number, parity_scale_codec::Compact(u32::MAX)).encode();
     let _ = GrandpaJustification::<Block>::decode_all(&mut proof.as_slice()).unwrap_err();
@@ -794,20 +786,7 @@ fn opened(
         core::num::NonZeroU32::new(32),
     )
     .unwrap();
-    let store = shukuzo_store::Store::open(
-        directory,
-        chain,
-        Vec::new(),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+    let store = shukuzo_store::testing::open(directory, chain, None, crate::tests::pools());
     (store, storage)
 }
 

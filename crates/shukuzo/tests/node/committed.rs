@@ -77,20 +77,16 @@ pub(crate) fn state_version() -> StateVersion {
 }
 
 /// The slice's first state as the store's bootstrap rows.
-fn rows(
-    tries: &Tries,
-) -> impl Iterator<Item = Result<shukuzo_store::Row, shukuzo_store::StoreError>> {
+fn rows(tries: &Tries) -> impl Iterator<Item = shukuzo_store::Row> {
     let threshold = state_version().state_value_threshold();
     tries.iter().flat_map(move |(child, trie)| {
-        trie.iter().map(move |(key, value)| {
-            Ok(shukuzo_store::Row {
-                child: child.as_deref().map(ChildInfo::new_default),
-                key: key.clone(),
-                value: StorageBytes {
-                    hashed: threshold.is_some_and(|threshold| value.len() >= threshold as usize),
-                    bytes: value.clone(),
-                },
-            })
+        trie.iter().map(move |(key, value)| shukuzo_store::Row {
+            child: child.as_deref().map(ChildInfo::new_default),
+            key: key.clone(),
+            value: StorageBytes {
+                hashed: threshold.is_some_and(|threshold| value.len() >= threshold as usize),
+                bytes: value.clone(),
+            },
         })
     })
 }
@@ -148,10 +144,7 @@ pub(crate) fn build(blocks_per_file: u32) -> Built {
     let (first, proof) = &slice.first;
     let finalized =
         authorities.advance(core::slice::from_ref(first), Some(proof)).unwrap().unwrap();
-    {
-        let _import = store.import_lock().write();
-        let _ = store.bootstrap(rows(&slice.state), &finalized, None).unwrap();
-    }
+    shukuzo_store::testing::bootstrap(&store, rows(&slice.state), &finalized);
     let mut closed = Vec::new();
     close(&store, &mut closed);
     let (mut unjustified, mut pending) = (Vec::new(), Vec::new());
@@ -739,7 +732,7 @@ fn slice_refuses_tampering() {
     value.push(0);
     {
         let _import = store.import_lock().write();
-        let _ = store.bootstrap(rows(&changed), &finalized, None).unwrap_err();
+        let _ = store.bootstrap(rows(&changed).map(Ok), &finalized, None).unwrap_err();
     }
     drop(store);
 
@@ -748,10 +741,7 @@ fn slice_refuses_tampering() {
     let mut authorities = store.authority_set();
     let finalized =
         authorities.advance(core::slice::from_ref(first), Some(proof)).unwrap().unwrap();
-    {
-        let _import = store.import_lock().write();
-        let _ = store.bootstrap(rows(&slice.state), &finalized, None).unwrap();
-    }
+    shukuzo_store::testing::bootstrap(&store, rows(&slice.state), &finalized);
     store.close_all().unwrap();
     let block = &slice.blocks[0];
     assert!(

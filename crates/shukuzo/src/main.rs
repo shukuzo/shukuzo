@@ -1190,13 +1190,12 @@ mod tests {
     use core::time::Duration;
     use redb::{ReadableDatabase as _, ReadableTable as _};
     use shukuzo_node::{cli, service};
+    use shukuzo_store::testing::RANDOMNESS;
     use shukuzo_test_support::generated;
     use std::ffi::OsString;
     use std::fs;
 
     const ANSWER: Duration = Duration::from_secs(30);
-    const RANDOMNESS: shukuzo_store::Randomness =
-        shukuzo_store::Randomness { identity: [0xD3; 32] };
     const PARALLELISM: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
     /// The command line `arguments`, after the program name, as the node parses it.
@@ -1428,7 +1427,7 @@ mod tests {
         assert!(created);
         assert!(first_cached);
         let store_directory = service::store_directory(&data);
-        assert_eq!(store_identity(&store_directory), [0xD3; 32]);
+        assert_eq!(store_identity(&store_directory), RANDOMNESS.identity);
 
         let (_, config) = startup_service(&chain_path, directory.path(), &key);
         let mut randomness = RANDOMNESS;
@@ -1451,7 +1450,7 @@ mod tests {
         stop_service(manager, store, shutdown).await;
         assert_eq!(fs::read(&key).unwrap(), key_bytes);
         assert!(cached);
-        assert_eq!(store_identity(&store_directory), [0xD3; 32]);
+        assert_eq!(store_identity(&store_directory), RANDOMNESS.identity);
     }
 
     fn store_identity(directory: &std::path::Path) -> [u8; 32] {

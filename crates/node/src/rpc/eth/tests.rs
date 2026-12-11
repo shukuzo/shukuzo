@@ -178,7 +178,7 @@ impl Native {
 
 pub(crate) fn native(listening: bool) -> Native {
     let (directory, store, client, finalized) = runtime_client_at_fork();
-    crate::tests::closing_commit(&store, &finalized).unwrap();
+    shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let peer = if listening {
         peer(&store.chain().genesis_hash())
     } else {

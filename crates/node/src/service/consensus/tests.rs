@@ -72,20 +72,12 @@ async fn crossed_consensus_has_zero_sdk_writers() {
                 .unwrap(),
         )
         .unwrap();
-        let store = shukuzo_store::Store::open(
+        let store = shukuzo_store::testing::open(
             &crate::service::store_directory(&config.data_path),
             chain,
-            Vec::new(),
             None,
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: crate::tests::pools(),
-                budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-            },
-            None,
-            &crate::tests::RANDOMNESS,
-        )
-        .unwrap();
+            crate::tests::pools(),
+        );
         let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
         let (link, serving, imports, registration) = (
             partial.parts.link,
@@ -408,20 +400,12 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         std::path::Path::new(&crate::service::store_directory(&config.data_path)).parent().unwrap(),
     )
     .unwrap();
-    let store = shukuzo_store::Store::open(
+    let store = shukuzo_store::testing::open(
         &crate::service::store_directory(&config.data_path),
         chain,
-        Vec::new(),
         None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+        crate::tests::pools(),
+    );
     let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let rpc = babe_rpc::module(&partial, &store);
     let engines = &partial.parts.consensus;
@@ -561,20 +545,12 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
 
     let (chain, storage) = crate::service::chain(&config, &document, None, None).unwrap();
-    let store = shukuzo_store::Store::open(
+    let store = shukuzo_store::testing::open(
         &crate::service::store_directory(&config.data_path),
         chain,
-        Vec::new(),
         None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+        crate::tests::pools(),
+    );
     let partial = crate::service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let rpc = babe_rpc::module(&partial, &store);
     assert_eq!(babe_rpc::unchanged(&rpc, &partial.parts.consensus).await, before_import);

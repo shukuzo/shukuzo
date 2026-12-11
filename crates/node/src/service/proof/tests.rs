@@ -891,7 +891,7 @@ fn store_forks(
 #[test]
 fn warp_checkpoint_context_follows_its_source() {
     let (_directory, store, finalized) = crate::tests::closing_store();
-    crate::tests::closing_commit(&store, &finalized).unwrap();
+    shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let forks = store.chain().extension().hard_forks();
     let cached = [OnceLock::new(), OnceLock::new()];
     assert!(cached.iter().all(|cell| cell.get().is_none()));

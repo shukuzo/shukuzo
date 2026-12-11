@@ -1186,23 +1186,15 @@ fn an_invalid_node_key_preserves_the_stored_window_and_its_readable_history() {
 /// A store of `document` under `base` that keeps 101 states and 101 bodies.
 fn windowed(base: &Path, document: &[u8]) -> Arc<shukuzo_store::Store> {
     fs::create_dir_all(Path::new(&store_directory(base, document)).parent().unwrap()).unwrap();
-    shukuzo_store::Store::open(
+    shukuzo_store::testing::open(
         &store_directory(base, document),
         setup::chain(document, 32),
-        Vec::new(),
         Some(shukuzo_store::pruning::Pruning {
             states: core::num::NonZeroU32::new(101),
             blocks: core::num::NonZeroU32::new(101),
         }),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: shukuzo_node::service::CACHE_BYTES },
-        },
-        None,
-        &crate::RANDOMNESS,
+        crate::support::pools(),
     )
-    .unwrap()
 }
 
 #[derive(Clone, Copy)]

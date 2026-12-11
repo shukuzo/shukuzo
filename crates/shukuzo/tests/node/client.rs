@@ -168,7 +168,7 @@ impl GeneratedHistory {
                 budgets: shukuzo_store::Budgets { cache_bytes: 8 << 20 },
             },
             None,
-            &crate::RANDOMNESS,
+            &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap()
     }
@@ -1065,23 +1065,15 @@ fn upgrade_image() -> &'static Upgrade {
         )
         .unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
+        let store = shukuzo_store::testing::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(shukuzo_store::pruning::Pruning {
                 states: Some(shukuzo_node::cli::pruning::sdk_window()),
                 blocks: Some(shukuzo_node::cli::pruning::sdk_window()),
             }),
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: crate::support::pools(),
-                budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
-            },
-            None,
-            &crate::RANDOMNESS,
-        )
-        .unwrap();
+            crate::support::pools(),
+        );
         let mut operation = store.begin_operation().unwrap();
         assert_eq!(operation.reset_storage(storage, *version).unwrap(), genesis.state_root);
         operation
@@ -1609,7 +1601,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
                 crate::support::pools(),
                 shukuzo_store::SeedableRandomState::fixed(),
             ),
-            &crate::RANDOMNESS,
+            &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap();
         let partial = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
@@ -1654,7 +1646,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
                 crate::support::pools(),
                 shukuzo_store::SeedableRandomState::fixed(),
             ),
-            &crate::RANDOMNESS,
+            &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap();
         for code in core::iter::once(store.chain().code())
@@ -2475,20 +2467,9 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
     let store = crate::setup::store(directory.path(), &document, 32);
     let finalized =
         store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
-    {
-        let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                core::iter::once(Ok(shukuzo_store::Row {
-                    child: None,
-                    key: CODE.to_vec(),
-                    value: StorageBytes::hashed(code),
-                })),
-                &finalized,
-                None,
-            )
-            .unwrap();
-    }
+    let code_row =
+        shukuzo_store::Row { child: None, key: CODE.to_vec(), value: StorageBytes::hashed(code) };
+    shukuzo_store::testing::bootstrap(&store, [code_row], &finalized);
     let wasm = runtime::executor();
     let executor = Arc::new(
         sc_service::LocalCallExecutor::new(
@@ -2646,20 +2627,9 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
     let store = crate::setup::store(directory.path(), &document, 32);
     let finalized =
         store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
-    {
-        let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                core::iter::once(Ok(shukuzo_store::Row {
-                    child: None,
-                    key: CODE.to_vec(),
-                    value: StorageBytes::hashed(code),
-                })),
-                &finalized,
-                None,
-            )
-            .unwrap();
-    }
+    let code_row =
+        shukuzo_store::Row { child: None, key: CODE.to_vec(), value: StorageBytes::hashed(code) };
+    shukuzo_store::testing::bootstrap(&store, [code_row], &finalized);
     let wasm = runtime::executor().for_state_machine();
     let executor = Arc::new(
         sc_service::LocalCallExecutor::new(
@@ -2805,27 +2775,18 @@ fn series_store<const N: usize>(
     let mut authority = store.authority_set();
     for (header, state) in headers.iter().zip(states) {
         let at = authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
-        let _import = store.import_lock().write();
         if header.number == 0 {
-            let rows = state.into_iter().map(|(key, value)| {
-                Ok(shukuzo_store::Row { child: None, key, value: StorageBytes::hashed(value) })
+            let rows = state.into_iter().map(|(key, value)| shukuzo_store::Row {
+                child: None,
+                key,
+                value: StorageBytes::hashed(value),
             });
-            let _ = store.bootstrap(rows, &at, None).unwrap();
+            shukuzo_store::testing::bootstrap(&store, rows, &at);
         } else {
-            let _ = store
-                .commit(
-                    shukuzo_store::Candidate {
-                        changes: Unfinalized::new(
-                            header.clone(),
-                            state.into_iter().map(|(key, value)| (key, Some(value))).collect(),
-                            Vec::new(),
-                            StateVersion::V1,
-                        ),
-                        body: history::empty_body(),
-                        version: StateVersion::V1,
-                    },
-                    &at,
-                )
+            let main = state.into_iter().map(|(key, value)| (key, Some(value))).collect();
+            let header = header.clone();
+            let body = history::empty_body();
+            let _ = shukuzo_store::testing::commit(&store, header, main, Vec::new(), body, &at)
                 .unwrap();
         }
     }

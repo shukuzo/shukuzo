@@ -230,23 +230,18 @@ fn execution_runtime(
             Ok::<_, DispatchError>((reason, value, (gas, gas), None::<()>, logs)).encode()
         }
     };
-    let mut data = Vec::new();
-    let mut put = |bytes: &[u8]| {
-        let packed =
-            (u64::try_from(bytes.len()).unwrap() << 32) | u64::try_from(data.len()).unwrap();
-        data.extend_from_slice(bytes);
-        packed
-    };
-    let marker = put(b"pending:ready-write");
-    let one = put(&[1]);
-    let current = put(&CURRENT_BLOCK);
-    let pending_block = put(&block(pending_gas));
-    let applied = put(&ApplyExtrinsicResult::Ok(Ok(())).encode());
+    let mut data = runtime::Segment::default();
+    let marker = data.put(b"pending:ready-write");
+    let one = data.put(&[1]);
+    let current = data.put(&CURRENT_BLOCK);
+    let pending_block = data.put(&block(pending_gas));
+    let applied = data.put(&ApplyExtrinsicResult::Ok(Ok(())).encode());
     let mut reject = String::new();
     let mut reject_leaked_write = String::new();
     if rejects_provider {
-        let invalid_key = put(b"pending:rejected-write");
-        let invalid = put(&ApplyExtrinsicResult::Err(InvalidTransaction::Stale.into()).encode());
+        let invalid_key = data.put(b"pending:rejected-write");
+        let invalid =
+            data.put(&ApplyExtrinsicResult::Err(InvalidTransaction::Stale.into()).encode());
         reject = format!(
             "(if (i32.eq (i32.load8_u offset=2 (local.get $input)) (i32.const 37))
             (then (call $set (i64.const {invalid_key}) (i64.const {one}))
@@ -265,29 +260,23 @@ fn execution_runtime(
         })
         .encode()
     };
-    let provider = put(&validation(37, Vec::new()));
-    let dependent = put(&validation(38, vec![vec![37]]));
+    let provider = data.put(&validation(37, Vec::new()));
+    let dependent = data.put(&validation(38, vec![vec![37]]));
     let address = H160::repeat_byte(1);
-    let override_key = put(&[
-        sp_core::hashing::twox_128(b"EVM").as_slice(),
-        sp_core::hashing::twox_128(b"AccountCodes").as_slice(),
-        sp_core::hashing::blake2_128(address.as_bytes()).as_slice(),
-        address.as_bytes(),
-    ]
-    .concat());
-    let override_call = put(&call(0x33, 29_000));
-    let override_creation = put(&vec![0x44_u8].encode());
-    let mut functions = String::new();
+    let override_key = data.put(
+        &[
+            sp_core::hashing::twox_128(b"EVM").as_slice(),
+            sp_core::hashing::twox_128(b"AccountCodes").as_slice(),
+            sp_core::hashing::blake2_128(address.as_bytes()).as_slice(),
+            address.as_bytes(),
+        ]
+        .concat(),
+    );
+    let override_call = data.put(&call(0x33, 29_000));
+    let override_creation = data.put(&vec![0x44_u8].encode());
     let mut fixed = exports(version, 3, inherents).to_vec();
     fixed.push(("EthereumRuntimeRPCApi_create", create.encode()));
-    for (method, value) in fixed {
-        let packed = put(&value);
-        write!(
-            functions,
-            r#"(func (export "{method}") (param i32 i32) (result i64) (i64.const {packed}))"#
-        )
-        .unwrap();
-    }
+    let mut functions = data.exports(&fixed);
     for (method, best, pending) in [
         ("EthereumRuntimeRPCApi_account_code_at", vec![0x11_u8].encode(), vec![0x22_u8].encode()),
         ("EthereumRuntimeRPCApi_call", call(0x11, 29_000), call(0x22, 38_000)),
@@ -297,8 +286,8 @@ fn execution_runtime(
             (U256::from(42_001), U256::zero()).encode(),
         ),
     ] {
-        let best = put(&best);
-        let pending = put(&pending);
+        let best = data.put(&best);
+        let pending = data.put(&pending);
         write!(functions, r#"(func (export "{method}") (param i32 i32) (result i64)"#).unwrap();
         if method == "EthereumRuntimeRPCApi_account_basic" {
             functions.push_str(&reject_leaked_write);
@@ -328,14 +317,11 @@ fn execution_runtime(
         }
         write!(functions, "(i64.const {best}))").unwrap();
     }
-    let data: String = data.iter().map(|byte| format!(r"\{byte:02x}")).collect();
-    let code = wat::parse_str(format!(
-        r#"(module
-            (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
-            (import "env" "ext_storage_exists_version_1" (func $exists (param i64) (result i32)))
-            (memory (export "memory") 2)
-            (global (export "__heap_base") i32 (i32.const 65536))
-            (data (i32.const 0) "{data}") {functions}
+    let code = data.module(
+        r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
+            (import "env" "ext_storage_exists_version_1" (func $exists (param i64) (result i32)))"#,
+        &format!(
+            r#"{functions}
             (func (export "EthereumRuntimeRPCApi_gas_limit_multiplier_support")
                 (param i32 i32) (result i64)
                 (if (call $exists (i64.const {marker})) (then (return (i64.const 0))))
@@ -350,9 +336,9 @@ fn execution_runtime(
                 {reject}
                 (call $set (i64.const {marker}) (i64.const {one}))
                 (call $set (i64.const {current}) (i64.const {pending_block}))
-                (i64.const {applied})))"#
-    ))
-    .unwrap();
+                (i64.const {applied}))"#
+        ),
+    );
     committing(code, &[(CURRENT_BLOCK, Some(block(best_gas)))])
 }
 
@@ -556,55 +542,38 @@ fn stored_block(code: Vec<u8>) -> StorageCollection {
 }
 
 fn midpoint_runtime(targets: [&str; 2], sufficient: u32) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mut put = |bytes: &[u8]| {
-        let pointer = sp_runtime_interface::pack_ptr_and_len(
-            u32::try_from(data.len()).unwrap(),
-            u32::try_from(bytes.len()).unwrap(),
-        );
-        data.extend_from_slice(bytes);
-        pointer
-    };
-    let mut functions = String::new();
-    for (method, bytes) in exports(4, 2, &[]) {
-        let packed = put(&bytes);
-        write!(
-            functions,
-            r#"(func (export "{method}") (param i32 i32) (result i64) (i64.const {packed}))"#
-        )
-        .unwrap();
-    }
-    let [passed, failed] = targets.map(|target| put(target.as_bytes()));
+    let mut data = runtime::Segment::default();
+    let functions = data.exports(&exports(4, 2, &[]));
+    let [passed, failed] = targets.map(|target| data.put(target.as_bytes()));
     let used = U256::from(26_000);
     let [success, failure] =
         [ExitReason::Succeed(ExitSucceed::Returned), ExitReason::Error(ExitError::OutOfGas)].map(
             |reason| {
-                put(&Ok::<_, DispatchError>((
-                    reason,
-                    Vec::<u8>::new(),
-                    used,
-                    Vec::<ethereum::Log>::new(),
-                ))
-                .encode())
+                data.put(
+                    &Ok::<_, DispatchError>((
+                        reason,
+                        Vec::<u8>::new(),
+                        used,
+                        Vec::<ethereum::Log>::new(),
+                    ))
+                    .encode(),
+                )
             },
         );
     let gas_offset = (H160::zero(), H160::zero(), Vec::<u8>::new(), U256::zero()).encoded_size();
-    let data: String = data.iter().map(|byte| format!(r"\{byte:02x}")).collect();
-    wat::parse_str(format!(
-        r#"(module
-            (import "env" "ext_logging_log_version_1" (func $log (param i32 i64 i64)))
-            (memory (export "memory") 2)
-            (global (export "__heap_base") i32 (i32.const 65536))
-            (data (i32.const 0) "{data}") {functions}
+    data.module(
+        r#"(import "env" "ext_logging_log_version_1" (func $log (param i32 i64 i64)))"#,
+        &format!(
+            r#"{functions}
             (func (export "EthereumRuntimeRPCApi_call") (param $input i32) (param i32) (result i64)
                 (if (i32.ge_u (i32.load offset={gas_offset} (local.get $input)) (i32.const {sufficient}))
                     (then
                         (call $log (i32.const 2) (i64.const {passed}) (i64.const {passed}))
                         (return (i64.const {success}))))
                 (call $log (i32.const 2) (i64.const {failed}) (i64.const {failed}))
-                (i64.const {failure})))"#
-    ))
-    .unwrap()
+                (i64.const {failure}))"#
+        ),
+    )
 }
 
 #[test]

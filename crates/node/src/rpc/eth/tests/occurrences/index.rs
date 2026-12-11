@@ -122,7 +122,7 @@ fn lookup(complete: &Arc<Index>, target: H256) -> (BTreeSet<Located>, usize) {
 async fn typed_hash_index_counts_preparation_lookup_and_event_positions() {
     for count in [1, 16, 256] {
         let (_directory, store, client, finalized) = runtime_client_at_fork();
-        crate::tests::closing_commit(&store, &finalized).unwrap();
+        shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
         let mut parent =
             append(&store, finalized.header(), vec![(CODE.to_vec(), Some(code()))], Vec::new());
         let first = parent.number + 1;

@@ -39,13 +39,12 @@ use shukuzo_sql::flight::{
     MAX_TICKETS, Server,
 };
 use shukuzo_sql::session::{Head, Session};
+use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Store, Unfinalized};
 use shukuzo_test_support::{history, runtime, spec};
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 use tokio::io::AsyncReadExt as _;
@@ -112,47 +111,29 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
     )
     .unwrap()
     .0;
-    let store = Store::open(
+    let store = shukuzo_store::testing::open(
         path,
         chain.clone(),
-        Vec::new(),
         Some(Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+        crate::support::pools(),
+    );
     let mut authorities = store.authority_set();
     let mut heads = headers
         .into_iter()
         .map(|header| authorities.advance(&[header], None).unwrap().unwrap())
         .collect::<Vec<_>>();
-    {
-        let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                state.into_iter().map(|(key, value)| {
-                    Ok(shukuzo_store::Row {
-                        child: None,
-                        key,
-                        value: StorageBytes { hashed: value.len() >= 33, bytes: value },
-                    })
-                }),
-                &heads[0],
-                None,
-            )
-            .unwrap();
-    }
+    let rows = state.into_iter().map(|(key, value)| shukuzo_store::Row {
+        child: None,
+        key,
+        value: StorageBytes { hashed: value.len() >= 33, bytes: value },
+    });
+    shukuzo_store::testing::bootstrap(&store, rows, &heads[0]);
     {
         let _closing = store.import_lock().upgradable_read();
         assert_eq!(store.close().unwrap(), Some(99..=99));
     }
     let _ = heads.remove(0);
-    commit(&store, &heads[0]);
+    shukuzo_store::testing::commit_empty(&store, &heads[0]).unwrap();
     {
         let _closing = store.import_lock().upgradable_read();
         store.close().map(|closed| assert_eq!(closed, Some(100..=100)))
@@ -191,20 +172,12 @@ fn image() -> &'static Image {
 fn restored(path: &Path) -> (Arc<Store>, Vec<Finalized>) {
     let image = image();
     crate::setup::copy_store(path, &image.files);
-    let store = Store::open(
+    let store = shukuzo_store::testing::open(
         path,
         image.chain.clone(),
-        Vec::new(),
         Some(Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+        crate::support::pools(),
+    );
     assert_eq!(store.head(), Some((100, image.heads[0].header().hash())));
     (store, image.heads.clone())
 }
@@ -380,25 +353,6 @@ async fn released(store: &Arc<Store>, owners: usize, serving: &Serving) {
         async || Arc::strong_count(store) == owners,
     )
     .await;
-}
-
-fn commit(store: &Store, head: &Finalized) {
-    let _import = store.import_lock().write();
-    let _ = store
-        .commit(
-            shukuzo_store::Candidate {
-                changes: Unfinalized::new(
-                    head.header().clone(),
-                    Vec::new(),
-                    Vec::new(),
-                    StateVersion::V1,
-                ),
-                body: history::empty_body(),
-                version: StateVersion::V1,
-            },
-            head,
-        )
-        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -623,7 +577,7 @@ async fn flight_sql() {
         .wait("the Flight query executes", client.execute("SELECT 7 AS value".into(), None))
         .await
         .unwrap();
-    commit(&store, &heads[1]);
+    shukuzo_store::testing::commit_empty(&store, &heads[1]).unwrap();
     let old = rows(&mut client, old, &task).await;
     let status: serde_json::Value =
         serde_json::from_str(&old[0].schema().metadata()["shukuzo.status"]).unwrap();
@@ -1081,7 +1035,7 @@ async fn flight_selects_authenticated_heads() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, heads) = restored(directory.path());
     for head in &heads[1..] {
-        commit(&store, head);
+        shukuzo_store::testing::commit_empty(&store, head).unwrap();
     }
     let (uri, task) = start(store, 64 << 20, Duration::from_secs(60)).await;
     for head in &heads {

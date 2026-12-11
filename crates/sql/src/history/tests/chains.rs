@@ -8,9 +8,9 @@ use rayon::ThreadPoolBuilder;
 use serde_json::{Value, json};
 use shukuzo_core::merkle::StorageBytes;
 
+use shukuzo_store::StoreError;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Store, StoreError};
 use std::sync::Arc;
 
 #[tokio::test]
@@ -36,36 +36,23 @@ async fn preserve_accepted_input() {
         );
         assert_eq!(chain.fork_id(), present.then_some("fork-1"));
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
+        let store = shukuzo_store::testing::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(Pruning::default()),
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: shukuzo_store::Pools {
-                    state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
-                    effects: shukuzo_store::sync::testing::observed,
-                },
-                budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
+            shukuzo_store::Pools {
+                state: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                closing: Arc::new(ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
+                effects: shukuzo_store::sync::testing::observed,
             },
-            None,
-            &tests::RANDOMNESS,
-        )
-        .unwrap();
+        );
         let head = proven.blocks()[0].1.clone();
-        {
-            let rows = storage.top.iter().map(|(key, value)| {
-                Ok(shukuzo_store::Row {
-                    child: None,
-                    key: key.clone(),
-                    value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                })
-            });
-            let _import = store.import_lock().write();
-            let _ = store.bootstrap(rows, &head, None).unwrap();
-        }
+        let rows = storage.top.iter().map(|(key, value)| shukuzo_store::Row {
+            child: None,
+            key: key.clone(),
+            value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+        });
+        shukuzo_store::testing::bootstrap(&store, rows, &head);
         let session =
             Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).await.unwrap();
         let context = tests::context(&session);

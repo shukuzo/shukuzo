@@ -20,20 +20,7 @@ fn chain_with_blocks_per_file(blocks_per_file: u32) -> Arc<Chain> {
     )
     .unwrap()
     .0;
-    let store = shukuzo_store::Store::open(
-        directory.path(),
-        input,
-        Vec::new(),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+    let store = shukuzo_store::testing::open(directory.path(), input, None, crate::tests::pools());
     Arc::clone(store.chain())
 }
 

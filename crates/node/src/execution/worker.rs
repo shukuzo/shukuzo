@@ -34,7 +34,7 @@ pub fn import(store: &Arc<Store>, recording: &Import, number: u32) -> Result<boo
         return Ok(false);
     };
     let Some(body) = recording.backend().body(number)? else { return Ok(false) };
-    recording.import(point.header(), &point.hash(), body)?;
+    recording.import(point.header(), &point.hash(), &body)?;
     Ok(true)
 }
 

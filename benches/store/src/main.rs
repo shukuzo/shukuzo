@@ -37,9 +37,7 @@ mod value;
 mod walk;
 mod warp;
 
-/// The caller-drawn randomness of every store a benchmark creates.
-pub(crate) const RANDOMNESS: shukuzo_store::Randomness =
-    shukuzo_store::Randomness { identity: [1; 32] };
+use shukuzo_store::testing::RANDOMNESS;
 
 fn main() -> std::process::ExitCode {
     #[expect(

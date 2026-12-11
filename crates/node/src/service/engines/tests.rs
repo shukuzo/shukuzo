@@ -30,20 +30,12 @@ async fn historical_worker_records_its_terminal_partial_range() {
         std::path::Path::new(&crate::service::store_directory(&config.data_path)).parent().unwrap(),
     )
     .unwrap();
-    let store = shukuzo_store::Store::open(
+    let store = shukuzo_store::testing::open(
         &crate::service::store_directory(&config.data_path),
         chain,
-        Vec::new(),
         None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+        crate::tests::pools(),
+    );
     let mut headers = vec![store.chain().genesis().clone()];
     let signer = sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED);
     for number in 1u64..=2 {

@@ -104,20 +104,12 @@ fn fill_buffers_justifications_until_checkpoint_ancestry() {
         )
         .unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
+        let store = shukuzo_store::testing::open(
             directory.path(),
             chain,
-            Vec::new(),
             Some(shukuzo_store::pruning::Pruning::default()),
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: crate::support::pools(),
-                budgets: shukuzo_store::Budgets { cache_bytes: shukuzo_node::service::CACHE_BYTES },
-            },
-            None,
-            &crate::RANDOMNESS,
-        )
-        .unwrap();
+            crate::support::pools(),
+        );
         let key =
             sp_consensus_grandpa::AuthorityPair::from_seed(&shukuzo_test_support::generated::SEED);
         let fragment = |header: &Header| WarpSyncFragment {

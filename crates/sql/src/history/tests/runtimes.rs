@@ -144,37 +144,19 @@ fn setup_keeping_blocks_per_file(
         assert_eq!(chain.genesis(), &headers[0]);
     }
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
-        directory.path(),
-        chain,
-        Vec::new(),
-        Some(pruning),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &tests::RANDOMNESS,
-    )
-    .unwrap();
+    let store =
+        shukuzo_store::testing::open(directory.path(), chain, Some(pruning), tests::pools());
     let mut authority = store.authority_set();
     let finalized = authority.advance(&headers[..1], None).unwrap().unwrap();
-    let _ = {
-        let _import = store.import_lock().write();
-        store.bootstrap(
-            states[0].iter().map(|(key, bytes)| {
-                Ok(shukuzo_store::Row {
-                    child: None,
-                    key: key.clone(),
-                    value: StorageBytes { hashed: bytes.len() >= 33, bytes: bytes.clone() },
-                })
-            }),
-            &finalized,
-            None,
-        )
-    }
-    .unwrap();
+    shukuzo_store::testing::bootstrap(
+        &store,
+        states[0].iter().map(|(key, bytes)| shukuzo_store::Row {
+            child: None,
+            key: key.clone(),
+            value: StorageBytes { hashed: bytes.len() >= 33, bytes: bytes.clone() },
+        }),
+        &finalized,
+    );
     if bootstrap == 1 {
         assert_eq!(tests::close(&store), Some(first - 1..=first - 1));
         let finalized = authority.advance(&headers[1..2], None).unwrap().unwrap();
@@ -215,18 +197,10 @@ pub(crate) fn append(
     let writes = history::changes(before, after);
     let finalized = authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
     let _ = tests::close(store);
-    let _ = {
-        let _import = store.import_lock().write();
-        store.commit(
-            shukuzo_store::Candidate {
-                changes: Unfinalized::new(header.clone(), writes, Vec::new(), StateVersion::V1),
-                body: history::empty_body(),
-                version: StateVersion::V1,
-            },
-            &finalized,
-        )
-    }
-    .unwrap();
+    let body = history::empty_body();
+    let _ =
+        shukuzo_store::testing::commit(store, header.clone(), writes, Vec::new(), body, &finalized)
+            .unwrap();
 }
 
 pub(crate) fn append_remaining(

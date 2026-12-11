@@ -614,31 +614,19 @@ fn slow_execute_code() -> Vec<u8> {
         runtime::version("executing", 1, 1, &[("Core", 5), ("Metadata", 1), ("GrandpaApi", 3)]);
     let authority: sp_consensus_grandpa::AuthorityId =
         sp_core::ed25519::Public::from_raw([1; 32]).into();
-    let mut data = Vec::new();
-    let mut put = |bytes: &[u8]| {
-        let packed = sp_runtime_interface::pack_ptr_and_len(
-            u32::try_from(data.len()).unwrap(),
-            u32::try_from(bytes.len()).unwrap(),
-        );
-        data.extend_from_slice(bytes);
-        packed
-    };
-    let version = put(&version.encode());
-    let metadata = put(&runtime::empty_metadata().encode().encode());
-    let authorities = put(&vec![(authority, 1_u64)].encode());
-    let key = put(b"executing");
-    let value = put(b"done");
-    let data: String = data.iter().map(|byte| format!("\\{byte:02x}")).collect();
-    wat::parse_str(format!(
-        r#"(module
-        (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
+    let mut data = runtime::Segment::default();
+    let version = data.put(&version.encode());
+    let metadata = data.put(&runtime::empty_metadata().encode().encode());
+    let authorities = data.put(&vec![(authority, 1_u64)].encode());
+    let key = data.put(b"executing");
+    let value = data.put(b"done");
+    data.module(
+        r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
         (import "env" "ext_storage_root_version_2" (func $root (param i32) (result i64)))
         (import "env" "ext_benchmarking_current_time_version_1" (func $now (result i32)))
-        (import "env" "ext_allocator_free_version_1" (func $free (param i32)))
-        (memory (export "memory") 2)
-        (global (export "__heap_base") i32 (i32.const 65536))
-        (data (i32.const 0) "{data}")
-        (func (export "Core_version") (param i32 i32) (result i64) i64.const {version})
+        (import "env" "ext_allocator_free_version_1" (func $free (param i32)))"#,
+        &format!(
+            r#"(func (export "Core_version") (param i32 i32) (result i64) i64.const {version})
         (func (export "Metadata_metadata") (param i32 i32) (result i64) i64.const {metadata})
         (func (export "GrandpaApi_grandpa_authorities") (param i32 i32) (result i64) i64.const {authorities})
         (func $nanos (result i64)
@@ -663,9 +651,9 @@ fn slow_execute_code() -> Vec<u8> {
                 (then unreachable))
             (call $set (i64.const {key}) (i64.const {value}))
             (drop (call $root (i32.const 1)))
-            i64.const 0))"#
-    ))
-    .unwrap()
+            i64.const 0)"#
+        ),
+    )
 }
 
 fn gauge_samples(registry: &Registry, name: &str) -> Vec<f64> {
@@ -1720,16 +1708,13 @@ async fn point_reads_answer_as_the_sdk() {
 
 /// Waits until the node has read more state values than `before`.
 async fn started(node: &Node, idle: usize, registry: &Registry, before: u64) {
-    assert!(
-        until(
-            "the query reads a state value",
-            || reads(registry),
-            |reads| *reads > before,
-            node.ended.clone()
-        )
-        .await,
-        "the call never read a state value"
-    );
+    until(
+        "the query reads a state value",
+        || reads(registry),
+        |reads| *reads > before,
+        node.ended.clone(),
+    )
+    .await;
     assert!(
         Arc::strong_count(&node.client) > idle,
         "the active blocking query did not retain its client"
@@ -1745,16 +1730,13 @@ async fn stopped(
     total: u64,
     connection: &str,
 ) {
-    assert!(
-        until(
-            "the query releases its client",
-            || Arc::strong_count(&node.client),
-            |owners| *owners == idle,
-            node.ended.clone()
-        )
-        .await,
-        "{connection}: blocking query kept its client after the connection closed"
-    );
+    until(
+        "the query releases its client",
+        || Arc::strong_count(&node.client),
+        |owners| *owners == idle,
+        node.ended.clone(),
+    )
+    .await;
     let consumed = reads(registry) - before;
     assert!(
         consumed < total / 2,
@@ -2016,7 +1998,7 @@ async fn closed_connections_stop_state_queries() {
     let sessions_before = closed_sessions();
     drop(request);
     drop(connection);
-    let observed = until(
+    until(
         "the closed WebSocket session is counted",
         closed_sessions,
         |closed| *closed > sessions_before,
@@ -2028,7 +2010,6 @@ async fn closed_connections_stop_state_queries() {
     parking.await.unwrap();
     released.unwrap();
     assert!(active, "the parked query must retain its actual Client before transport close");
-    assert!(observed, "the native WebSocket session close metric was not observed");
     stopped(&node, idle, &registry, before, total, "WebSocket transport close").await;
     assert!(
         reads(&registry) - completed <= 1,
@@ -2060,16 +2041,13 @@ async fn closed_connections_stop_state_queries() {
         Ok(_) => panic!("the long request completed before its local timeout"),
     }
     assert!(connection.is_connected(), "a local timeout must leave transport open");
-    assert!(
-        until(
-            "the query releases its client",
-            || Arc::strong_count(&node.client),
-            |owners| *owners == idle,
-            node.ended.clone()
-        )
-        .await,
-        "the live-connection worker did not finish"
-    );
+    until(
+        "the query releases its client",
+        || Arc::strong_count(&node.client),
+        |owners| *owners == idle,
+        node.ended.clone(),
+    )
+    .await;
     let empty: Value = connection
         .request("state_queryStorage", rpc_params![Vec::<String>::new(), from])
         .await
@@ -2094,16 +2072,13 @@ async fn closed_connections_stop_state_queries() {
         .unwrap()
         .into_inner();
     let shutdown = tokio::spawn(shukuzo_test_support::service::shutdown(tasks));
-    assert!(
-        until(
-            "RPC shutdown releases its client",
-            || Arc::strong_count(&client),
-            |owners| *owners == 1,
-            core::future::pending()
-        )
-        .await,
-        "server shutdown left an actual query worker or RPC owner holding its client"
-    );
+    until(
+        "RPC shutdown releases its client",
+        || Arc::strong_count(&client),
+        |owners| *owners == 1,
+        core::future::pending(),
+    )
+    .await;
     assert!(
         reads(&registry) - before < total / 2,
         "server shutdown must not wait for the full range"
@@ -2766,21 +2741,16 @@ async fn until<T: core::fmt::Debug>(
     read: impl Fn() -> T,
     ready: impl Fn(&T) -> bool,
     failed: impl Future<Output = String>,
-) -> bool {
-    wait::value(
+) {
+    wait::eventually(
         what,
         shukuzo_test_utils::process::PROGRESS,
         || format!("{:?}", read()),
         failed,
-        async {
-            // reason: query metrics, Arc counts and channel length have no change notification.
-            while !ready(&read()) {
-                tokio::time::sleep(shukuzo_test_utils::process::INTERVAL).await;
-            }
-            true
-        },
+        // reason: query metrics, Arc counts and channel length have no change notification.
+        async || ready(&read()),
     )
-    .await
+    .await;
 }
 
 /// The keys of each block measuring the storage diff's blocking work.
@@ -2831,27 +2801,21 @@ async fn storage_diff_workers_end_with_their_subscriptions() {
         .wait("the node JSON-RPC response", node.rpc.rpc_query(&request(b3.hash(), b1.hash())))
         .await
         .unwrap();
-    assert!(
-        until(
-            "the subscription reads a state value",
-            || reads(&registry),
-            |reads| *reads > before,
-            node.ended.clone()
-        )
-        .await,
-        "the scan never read a value"
-    );
+    until(
+        "the subscription reads a state value",
+        || reads(&registry),
+        |reads| *reads > before,
+        node.ended.clone(),
+    )
+    .await;
     drop(events);
-    assert!(
-        until(
-            "the query releases its client",
-            || Arc::strong_count(&node.client),
-            |owners| *owners == idle,
-            node.ended.clone()
-        )
-        .await,
-        "the equal-value scan kept running after its subscription closed"
-    );
+    until(
+        "the query releases its client",
+        || Arc::strong_count(&node.client),
+        |owners| *owners == idle,
+        node.ended.clone(),
+    )
+    .await;
     assert!(reads(&registry) - before < u64::from(DIFF_KEYS));
 
     let (_, events) = node
@@ -2861,36 +2825,28 @@ async fn storage_diff_workers_end_with_their_subscriptions() {
         )
         .await
         .unwrap();
-    assert!(
-        until(
-            "the query retains its client",
-            || Arc::strong_count(&node.client),
-            |owners| *owners > idle,
-            node.ended.clone()
-        )
-        .await
-    );
-    assert!(
-        until(
-            "the subscription fills its outer channel",
-            || events.len(),
-            |events| *events == 1,
-            node.ended.clone()
-        )
-        .await,
-        "the outer consumer never filled"
-    );
+    until(
+        "the query retains its client",
+        || Arc::strong_count(&node.client),
+        |owners| *owners > idle,
+        node.ended.clone(),
+    )
+    .await;
+    until(
+        "the subscription fills its outer channel",
+        || events.len(),
+        |events| *events == 1,
+        node.ended.clone(),
+    )
+    .await;
     drop(events);
-    assert!(
-        until(
-            "the query releases its client",
-            || Arc::strong_count(&node.client),
-            |owners| *owners == idle,
-            node.ended.clone()
-        )
-        .await,
-        "the worker blocked on a full channel outlived its subscription"
-    );
+    until(
+        "the query releases its client",
+        || Arc::strong_count(&node.client),
+        |owners| *owners == idle,
+        node.ended.clone(),
+    )
+    .await;
     // reason: keeping events until after the worker ends distinguishes transport close from
     // dropping a subscription, which the upstream client turns into an unsubscribe request.
     for unsubscribe in [false, true] {
@@ -3063,28 +3019,16 @@ async fn archive_methods_answer_after_history_completes_without_restart() {
     .to_string();
     let (expected_before, _) = sdk.raw_json_request(&request, 1).await.unwrap();
     let (actual_before, _) = node.rpc.rpc_query(&request).await.unwrap();
-    {
-        let _import = node.store.import_lock().write();
-        let finalized =
-            node.store.authority_set().advance(&[generated::genesis()], None).unwrap().unwrap();
-        let _ = node
-            .store
-            .bootstrap(
-                shukuzo_store::genesis::rows(
-                    sc_service::GenericChainSpec::<sc_service::NoExtension>::from_json_bytes(
-                        document(genesis()),
-                    )
-                    .unwrap()
-                    .build_storage()
-                    .unwrap(),
-                    StateVersion::V1,
-                )
-                .map(Ok),
-                &finalized,
-                None,
-            )
-            .unwrap();
-    }
+    let finalized =
+        node.store.authority_set().advance(&[generated::genesis()], None).unwrap().unwrap();
+    let storage = sc_service::GenericChainSpec::<sc_service::NoExtension>::from_json_bytes(
+        document(genesis()),
+    )
+    .unwrap()
+    .build_storage()
+    .unwrap();
+    let rows = shukuzo_store::genesis::rows(storage, StateVersion::V1);
+    shukuzo_store::testing::bootstrap(&node.store, rows, &finalized);
     assert!(shukuzo_store::testing::archive_history_complete(&node.store).unwrap());
     let after = archive_methods(&node).await;
     let (expected_after, _) = sdk.raw_json_request(&request, 1).await.unwrap();

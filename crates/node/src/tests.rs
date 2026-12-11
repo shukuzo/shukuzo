@@ -3,9 +3,6 @@
 use shukuzo_store::chain::Request;
 use std::sync::Arc;
 
-pub(crate) const RANDOMNESS: shukuzo_store::Randomness =
-    shukuzo_store::Randomness { identity: [0x70; 32] };
-
 pub(crate) fn chain(
     hard_forks: &[sc_consensus_grandpa::AuthoritySetHardFork<shukuzo_core::block::Block>],
 ) -> Request {
@@ -94,34 +91,13 @@ pub(crate) fn closing_store_over(
     )
     .unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = shukuzo_store::Store::open(
-        directory.path(),
-        chain,
-        Vec::new(),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools,
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &RANDOMNESS,
-    )
-    .unwrap();
+    let store = shukuzo_store::testing::open(directory.path(), chain, None, pools);
     let mut authorities = store.authority_set();
     let genesis =
         authorities.advance(core::slice::from_ref(store.chain().genesis()), None).unwrap().unwrap();
     let finalized = authorities.advance(&[next], None).unwrap().unwrap();
-    {
-        let _import_guard = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1).map(Ok),
-                &genesis,
-                None,
-            )
-            .unwrap();
-    }
+    let rows = shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1);
+    shukuzo_store::testing::bootstrap(&store, rows, &genesis);
     (directory, store, finalized)
 }
 
@@ -130,28 +106,6 @@ pub(crate) fn closing_store_over(
 pub(crate) fn store_mode(directory: &std::path::Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
-}
-
-pub(crate) fn closing_commit(
-    store: &shukuzo_store::Store,
-    finalized: &shukuzo_store::finality::Finalized,
-) -> Result<(), shukuzo_store::StoreError> {
-    let _import_guard = store.import_lock().write();
-    store
-        .commit(
-            shukuzo_store::Candidate {
-                changes: shukuzo_store::Unfinalized::new(
-                    finalized.header().clone(),
-                    Vec::new(),
-                    Vec::new(),
-                    sp_storage::StateVersion::V1,
-                ),
-                body: shukuzo_test_support::history::empty_body(),
-                version: sp_storage::StateVersion::V1,
-            },
-            finalized,
-        )
-        .map(|_| ())
 }
 
 /// The IPv4 and IPv6 wildcard listeners `--rpc-external` and `--flight-external` bind hold one

@@ -1,13 +1,16 @@
 //! Preparation precedes GRANDPA; its checked result stays owned until the Client commits.
-use crate::service::{Client, GrandpaBlockImport, RuntimeApi};
+use crate::service::{Client, GrandpaBlockImport};
+use parity_scale_codec::Encode as _;
 use sc_client_api::{CallExecutor as _, execution_extensions::ExecutionExtensions};
 use sc_consensus::{BlockCheckParams, BlockImport, BlockImportParams, ImportResult, StateAction};
 use sc_service::{ClientConfig, client::LocalCallExecutor};
-use shukuzo_core::block::Block;
+use shukuzo_core::block::{Block, Header};
 use shukuzo_store::{Store, prepare};
-use sp_api::{ApiExt as _, CallApiAt, CallApiAtParams, ConstructRuntimeApi, Core as _};
+use sp_api::{CallApiAt, CallApiAtParams};
 use sp_consensus::BlockStatus;
 use sp_core::{H256, traits::CallContext};
+use sp_runtime::{OpaqueExtrinsic, StateVersion, traits::BlakeTwo256};
+use sp_state_machine::OverlayedChanges;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::watch;
@@ -145,23 +148,39 @@ pub(crate) fn api_error(failure: PrepareError) -> sp_api::ApiError {
     }
 }
 
-/// The same SDK runtime API preparation supplies the live head and each historical execution.
-pub(crate) fn execute<C: CallApiAt<Block> + Sync + 'static>(
+/// `Core_execute_block` at the parent as sp-api calls it, less its version lookup; `collect` reads
+/// the changes over the parent state while `scope` is live, so `scope` keeps the root it requests.
+#[expect(clippy::disallowed_types, reason = "the SDK's `CallApiAtParams` takes `RefCell`s")]
+pub(crate) fn execute<C: CallApiAt<Block>, T>(
     call: &C,
-    block: Block,
+    header: &Header,
+    body: &[OpaqueExtrinsic],
     scope: prepare::Scope<'_>,
-) -> Result<
-    (sp_state_machine::StorageChanges<sp_runtime::traits::BlakeTwo256>, prepare::Prepared),
-    PrepareError,
-> {
-    let parent = block.header.parent_hash;
-    let mut api = <RuntimeApi as ConstructRuntimeApi<Block, C>>::construct_runtime_api(call);
-    api.set_call_context(CallContext::Onchain);
-    api.execute_block(parent, block).map_err(Box::new)?;
+    collect: impl FnOnce(
+        &mut OverlayedChanges<BlakeTwo256>,
+        &C::StateBackend,
+        StateVersion,
+    ) -> Result<T, PrepareError>,
+) -> Result<(T, prepare::Prepared), PrepareError> {
+    let parent = header.parent_hash;
+    let mut extensions = sp_externalities::Extensions::new();
+    call.initialize_extensions(parent, &mut extensions).map_err(Box::new)?;
+    let mut changes = core::cell::RefCell::new(OverlayedChanges::default());
+    let _ = call
+        .call_api_at(CallApiAtParams {
+            at: parent,
+            function: "Core_execute_block",
+            arguments: (header, body).encode(),
+            overlayed_changes: &changes,
+            call_context: CallContext::Onchain,
+            recorder: &None,
+            extensions: &core::cell::RefCell::new(extensions),
+        })
+        .map_err(Box::new)?;
     let state = call.state_at(parent).map_err(Box::new)?;
-    let changes = api.into_storage_changes(&state, parent).map_err(PrepareError::ReadChanges)?;
-    let result = scope.finish().map_err(PrepareError::Finish)?;
-    Ok((changes, result))
+    let version = call.runtime_version_at(parent).map_err(Box::new)?.state_version();
+    let collected = collect(changes.get_mut(), &state, version)?;
+    Ok((collected, scope.finish().map_err(PrepareError::Finish)?))
 }
 /// Refuses a reception that completed another block than `hash`.
 fn check_received(
@@ -260,8 +279,12 @@ impl BlockImport<Block> for Import {
             .send_replace(Some((block.header.number, crate::informant::Moment::now().instant)));
         let executed = execute(
             &*self.context,
-            Block { header: block.header.clone(), extrinsics: body.clone() },
+            &block.header,
+            body,
             self.context.backend.scope(),
+            |changes, state, version| {
+                changes.drain_storage_changes(state, version).map_err(PrepareError::ReadChanges)
+            },
         );
         let _ = self.context.executing.send_replace(None);
         let (changes, result) = executed.map_err(|failure| {

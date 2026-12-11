@@ -121,7 +121,6 @@ sp-crypto-hashing.workspace = true
 redb = { workspace = true }
 prost.workspace = true
 scale-info = { workspace = true, features = ["derive"] }
-sp-runtime-interface.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }
 
 [lints]

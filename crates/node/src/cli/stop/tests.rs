@@ -297,20 +297,7 @@ fn reopened(directory: &std::path::Path) -> Arc<shukuzo_store::Store> {
         core::num::NonZeroU32::new(32),
     )
     .unwrap();
-    shukuzo_store::Store::open(
-        directory,
-        chain,
-        Vec::new(),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap()
+    shukuzo_store::testing::open(directory, chain, None, crate::tests::pools())
 }
 
 /// A failed start's or essential failure's teardown, as a running node's ends: blocking work
@@ -321,7 +308,7 @@ fn reopened(directory: &std::path::Path) -> Arc<shukuzo_store::Store> {
 fn teardown_waits_for_the_database_close_of_a_surviving_capture() {
     shukuzo_test_utils::process::alone(|| {
         let (directory, store, finalized) = crate::tests::closing_store();
-        crate::tests::closing_commit(&store, &finalized).unwrap();
+        shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
         let capture = store
             .history(
                 &finalized,
@@ -393,7 +380,7 @@ fn teardown_waits_for_the_database_close_of_a_surviving_capture() {
 fn second_signal_names_a_stalled_voter_and_waits_for_the_close() {
     shukuzo_test_utils::process::alone(|| {
         let (directory, store, finalized) = crate::tests::closing_store();
-        crate::tests::closing_commit(&store, &finalized).unwrap();
+        shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
         let capture = store
             .history(
                 &finalized,
@@ -478,7 +465,7 @@ fn stopped_head_is_the_last_commit_before_the_close() {
             )]
             shukuzo_test_utils::wait::receive("the test releases the retained store", &released)
                 .unwrap_or_default();
-            crate::tests::closing_commit(&writer, &finalized).unwrap();
+            shukuzo_store::testing::commit_empty(&writer, &finalized).unwrap();
         });
         raise(Signal::SIGINT).unwrap();
         #[expect(
@@ -553,7 +540,7 @@ fn second_signal_during_the_join_ends_it() {
 #[test]
 fn stalled_database_close_is_named_at_the_deadline() {
     let (directory, store, finalized) = crate::tests::closing_store();
-    crate::tests::closing_commit(&store, &finalized).unwrap();
+    shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let runtime = runtime();
     let signals = runtime.block_on(async { Signals::capture() }).unwrap();
     let (release, released) = std::sync::mpsc::sync_channel::<()>(0);
@@ -602,7 +589,7 @@ fn stalled_database_close_is_named_at_the_deadline() {
 #[test]
 fn failed_shutdown_waits_for_the_database_close() {
     let (_directory, store, finalized) = crate::tests::closing_store();
-    crate::tests::closing_commit(&store, &finalized).unwrap();
+    shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let capture = store
         .history(
             &finalized,
@@ -662,7 +649,7 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
     const CAUSE: &str = "close the file range 0 to 3599: disk full";
     const WAITING: &str = "WARN shukuzo::node: Waiting held=\"closing\"\n";
     let (_directory, store, finalized) = crate::tests::closing_store();
-    crate::tests::closing_commit(&store, &finalized).unwrap();
+    shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let capture = store
         .history(
             &finalized,
@@ -779,7 +766,7 @@ fn failed_start_reports_its_cause_before_the_teardown() {
     const CAUSE: &str = "the client did not build";
     const WAITING: &str = "WARN shukuzo::node: Waiting held=\"\"\n";
     let (_directory, store, finalized) = crate::tests::closing_store();
-    crate::tests::closing_commit(&store, &finalized).unwrap();
+    shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let runtime = runtime();
     let signals = runtime.block_on(async { Signals::capture() }).unwrap();
     let (release, released) = std::sync::mpsc::sync_channel::<()>(0);
@@ -857,7 +844,7 @@ fn precedes(written: &str, first: &str, second: &str) -> bool {
 #[test]
 fn failed_start_after_the_open_waits_for_a_surviving_capture() {
     let (directory, store, finalized) = crate::tests::closing_store();
-    crate::tests::closing_commit(&store, &finalized).unwrap();
+    shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let runtime = runtime();
     let signals = runtime.block_on(async { Signals::capture() }).unwrap();
     let (release, released) = std::sync::mpsc::sync_channel::<()>(0);
@@ -970,7 +957,7 @@ fn a_worker_failure_ends_store_waits_and_the_stop_with_its_own_error() {
 #[test]
 fn a_close_failing_during_the_stop_is_its_end() {
     let (directory, store, finalized) = crate::tests::closing_store();
-    crate::tests::closing_commit(&store, &finalized).unwrap();
+    shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let runtime = runtime();
     let signals = runtime.block_on(async { Signals::capture() }).unwrap();
     let (paused, pause) = std::sync::mpsc::sync_channel::<()>(0);

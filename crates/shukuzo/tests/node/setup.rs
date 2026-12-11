@@ -31,20 +31,7 @@ pub(crate) fn store(path: &Path, document: &[u8], blocks_per_file: u32) -> Arc<S
 
 pub(crate) fn store_chain(path: &Path, chain: Request) -> Arc<Store> {
     fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
-    Store::open(
-        path,
-        chain,
-        Vec::new(),
-        None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: shukuzo_node::service::CACHE_BYTES },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap()
+    shukuzo_store::testing::open(path, chain, None, crate::support::pools())
 }
 
 /// `base`'s store directory, sc-cli's configuration directory of `document`'s chain id under it.
@@ -174,22 +161,12 @@ pub(crate) fn native(
         assert!(storage.children_default.is_empty());
         let mut authorities = store.authority_set();
         let finalized = authorities.advance(&generated.headers[..1], None).unwrap().unwrap();
-        {
-            let _import = store.import_lock().write();
-            let _ = store
-                .bootstrap(
-                    storage.top.into_iter().map(|(key, value)| {
-                        Ok(shukuzo_store::Row {
-                            child: None,
-                            key,
-                            value: StorageBytes::inline(value),
-                        })
-                    }),
-                    &finalized,
-                    None,
-                )
-                .unwrap();
-        }
+        let rows = storage.top.into_iter().map(|(key, value)| shukuzo_store::Row {
+            child: None,
+            key,
+            value: StorageBytes::inline(value),
+        });
+        shukuzo_store::testing::bootstrap(&store, rows, &finalized);
         store.close_all().unwrap();
         let (state_version, body_version) = {
             let state = store.state().unwrap();

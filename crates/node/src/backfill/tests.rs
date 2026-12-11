@@ -188,20 +188,7 @@ fn open_with_blocks_per_file(
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
     )
     .unwrap();
-    let store = Store::open(
-        directory,
-        chain,
-        Vec::new(),
-        pruning,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::tests::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-        },
-        None,
-        &crate::tests::RANDOMNESS,
-    )
-    .unwrap();
+    let store = shukuzo_store::testing::open(directory, chain, pruning, crate::tests::pools());
     (store, storage)
 }
 
@@ -663,17 +650,13 @@ async fn progressed<T: core::fmt::Debug>(
     read: impl Fn() -> T,
     ready: impl Fn(&T) -> bool,
 ) {
-    wait::value(
+    wait::eventually(
         what,
         shukuzo_test_utils::process::PROGRESS,
         || format!("{:?}", read()),
         async { format!("backfill ended before {what}: {:?}", driver.await) },
-        async {
-            // reason: decoded response counts and file locks have no change notification.
-            while !ready(&read()) {
-                tokio::time::sleep(shukuzo_test_utils::process::INTERVAL).await;
-            }
-        },
+        // reason: decoded response counts and file locks have no change notification.
+        async || ready(&read()),
     )
     .await;
 }
@@ -1000,17 +983,13 @@ async fn backfill_driver_restarts_from_its_authenticated_frontier() {
         assert!(pending.answer.is_canceled());
         drop((pending, received, peers));
         // reason: store work the dropped driver started ends on its blocking thread.
-        wait::value(
+        wait::eventually(
             "backfill releases its store owners",
             shukuzo_test_utils::process::PROGRESS,
             || format!("{} store owners", Arc::strong_count(&store)),
             core::future::pending(),
-            async {
-                // reason: Arc has no notification for its reference count changing.
-                while Arc::strong_count(&store) > 1 {
-                    tokio::time::sleep(shukuzo_test_utils::process::INTERVAL).await;
-                }
-            },
+            // reason: Arc has no notification for its reference count changing.
+            async || Arc::strong_count(&store) == 1,
         )
         .await;
         drop(store);
@@ -3272,7 +3251,7 @@ async fn backfill_retries_required_enactment_proofs_with_another_peer() {
         }));
         let (chain, storage) = Request::new(&serde_json::to_vec(&document).unwrap(), &shukuzo_test_support::runtime::executor(), core::num::NonZeroU32::new(32)).unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(directory.path(), chain, Vec::new(), None, shukuzo_store::Resources { hasher: shukuzo_store::SeedableRandomState::fixed(), pools: crate::tests::pools(), budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES } }, None, &crate::tests::RANDOMNESS).unwrap();
+        let store = shukuzo_store::testing::open(directory.path(), chain, None, crate::tests::pools());
         let fragment = |number: usize| WarpSyncFragment { header: headers[number].clone(), justification: shukuzo_test_support::justification::justification(&headers[number], core::slice::from_ref(&key), 1, 1) };
         store.warp(&[fragment(4), fragment(8)]).unwrap();
         let mut operation = store.begin_operation().unwrap();
@@ -3392,7 +3371,7 @@ async fn ancestry_enactment_proof(set: u64) {
         }));
         let (chain, storage) = Request::new(&serde_json::to_vec(&document).unwrap(), &shukuzo_test_support::runtime::executor(), Some(core::num::NonZeroU32::new(FILE_BLOCKS).unwrap())).unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(directory.path(), chain, Vec::new(), None, shukuzo_store::Resources { hasher: shukuzo_store::SeedableRandomState::fixed(), pools: crate::tests::pools(), budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES } }, None, &crate::tests::RANDOMNESS).unwrap();
+        let store = shukuzo_store::testing::open(directory.path(), chain, None, crate::tests::pools());
         let fragment = |number: usize| WarpSyncFragment { header: headers[number].clone(), justification: shukuzo_test_support::justification::justification(&headers[number], core::slice::from_ref(&key), 1, 1) };
         store.warp(&[fragment(4), fragment(target as usize)]).unwrap();
         let mut operation = store.begin_operation().unwrap();
@@ -3539,20 +3518,8 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
         )
         .unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
-            directory.path(),
-            chain,
-            Vec::new(),
-            None,
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                pools: crate::tests::pools(),
-                budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES },
-            },
-            None,
-            &crate::tests::RANDOMNESS,
-        )
-        .unwrap();
+        let store =
+            shukuzo_store::testing::open(directory.path(), chain, None, crate::tests::pools());
         let fragment = |number: u32| WarpSyncFragment {
             header: headers[number as usize].clone(),
             justification: shukuzo_test_support::justification::justification(

@@ -128,7 +128,7 @@ pub(crate) fn store(
             },
             shukuzo_store::SeedableRandomState::fixed(),
         ),
-        &crate::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     )?;
     Ok((store, genesis))
 }

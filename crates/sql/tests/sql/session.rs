@@ -7,9 +7,8 @@ use shukuzo_core::merkle::StorageBytes;
 use shukuzo_test_support::spec;
 
 use shukuzo_sql::session::{Head, Session};
+use shukuzo_store::Store;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{Store, Unfinalized};
-use sp_storage::StateVersion;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -41,34 +40,19 @@ fn store(path: &Path) -> (Arc<Store>, [Header; 2]) {
         .enumerate()
         .map(|(set_id, header)| spec::fork(set_id as u64, (header.hash(), header.number)))
         .collect();
-    let store = Store::open(
-        path,
-        chain(&forks),
-        Vec::new(),
-        Some(Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: crate::support::pools(),
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+    let pools = crate::support::pools();
+    let store = shukuzo_store::testing::open(path, chain(&forks), Some(Pruning::default()), pools);
     (store, [first, second])
 }
 
 fn bootstrap(store: &Store, head: &shukuzo_store::finality::Finalized) {
     let top = top();
-    let rows = top.iter().map(|(key, value)| {
-        Ok(shukuzo_store::Row {
-            child: None,
-            key: key.clone(),
-            value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-        })
+    let rows = top.iter().map(|(key, value)| shukuzo_store::Row {
+        child: None,
+        key: key.clone(),
+        value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
     });
-    let _import = store.import_lock().write();
-    let _ = store.bootstrap(rows, head, None).unwrap();
+    shukuzo_store::testing::bootstrap(store, rows, head);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -85,23 +69,7 @@ async fn session_pins_one_head() {
         store.close().map(|closed| assert_eq!(closed, Some(100..=100)))
     }
     .unwrap();
-    let _ = {
-        let _import = store.import_lock().write();
-        store.commit(
-            shukuzo_store::Candidate {
-                changes: Unfinalized::new(
-                    second.header().clone(),
-                    Vec::new(),
-                    Vec::new(),
-                    StateVersion::V1,
-                ),
-                body: shukuzo_test_support::history::empty_body(),
-                version: StateVersion::V1,
-            },
-            &second,
-        )
-    }
-    .unwrap();
+    shukuzo_store::testing::commit_empty(&store, &second).unwrap();
     assert_eq!(store.head(), Some((101, second.header().hash())));
     let reader = session
         .execute("SELECT max(number) FROM blocks WHERE number>=100", ParamValues::List(Vec::new()))

@@ -55,45 +55,30 @@ pub fn code() -> Vec<u8> {
         propagate: true,
     });
     exports.push(("TaggedTransactionQueue_validate_transaction", validity.encode()));
-    let mut data = Vec::new();
-    let mut put = |bytes: &[u8]| {
-        let result = sp_runtime_interface::pack_ptr_and_len(data.len() as u32, bytes.len() as u32);
-        data.extend_from_slice(bytes);
-        result
-    };
-    let mut functions = String::new();
-    for (name, bytes) in exports {
-        let result = put(&bytes);
-        functions.push_str(&format!(
-            r#"(func (export "{name}") (param i32 i32) (result i64) i64.const {result})"#
-        ));
-    }
-    let value = put(VALUE);
-    let timestamp = put(TIMESTAMP);
-    let header = put(b":development:header");
-    let body = put(b":development:body");
-    let empty = put(&[0]);
-    let applied = put(&[0, 0]);
-    let initialize = put(INITIALIZE.as_bytes());
-    let inherents = put(INHERENTS.as_bytes());
-    let apply_timestamp = put(APPLY_TIMESTAMP.as_bytes());
-    let apply_value = put(APPLY_VALUE.as_bytes());
-    let finalize = put(FINALIZE.as_bytes());
-    let execute = put(EXECUTE.as_bytes());
+    let mut data = runtime::Segment::default();
+    let functions = data.exports(&exports);
+    let value = data.put(VALUE);
+    let timestamp = data.put(TIMESTAMP);
+    let header = data.put(b":development:header");
+    let body = data.put(b":development:body");
+    let empty = data.put(&[0]);
+    let applied = data.put(&[0, 0]);
+    let initialize = data.put(INITIALIZE.as_bytes());
+    let inherents = data.put(INHERENTS.as_bytes());
+    let apply_timestamp = data.put(APPLY_TIMESTAMP.as_bytes());
+    let apply_value = data.put(APPLY_VALUE.as_bytes());
+    let finalize = data.put(FINALIZE.as_bytes());
+    let execute = data.put(EXECUTE.as_bytes());
     let timestamp_id = u64::from_le_bytes(*b"timstap0");
-    let data: String = data.iter().map(|byte| format!("\\{byte:02x}")).collect();
-    let code = wat::parse_str(format!(
-        r#"(module
-        (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
+    let code = data.module(
+        r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
         (import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))
         (import "env" "ext_storage_clear_version_1" (func $clear (param i64)))
         (import "env" "ext_storage_root_version_2" (func $root (param i32) (result i64)))
         (import "env" "ext_trie_blake2_256_ordered_root_version_2" (func $ordered (param i64 i32) (result i32)))
-        (import "env" "ext_logging_log_version_1" (func $log (param i32 i64 i64)))
-        (memory (export "memory") 2)
-        (global (export "__heap_base") i32 (i32.const 65536))
-        (data (i32.const 0) "{data}")
-        {functions}
+        (import "env" "ext_logging_log_version_1" (func $log (param i32 i64 i64)))"#,
+        &format!(
+            r#"{functions}
         (func $pack (param $ptr i32) (param $len i32) (result i64)
             (i64.or (i64.extend_i32_u (local.get $ptr))
                 (i64.shl (i64.extend_i32_u (local.get $len)) (i64.const 32))))
@@ -175,8 +160,8 @@ pub fn code() -> Vec<u8> {
             (call $pack (i32.const 4096) (i32.const 98)))
         (func (export "Core_execute_block") (param i32 i32) (result i64)
             (call $log (i32.const 2) (i64.const {execute}) (i64.const {execute}))
-            unreachable))"#,
-    ))
-    .unwrap();
+            unreachable)"#
+        ),
+    );
     runtime::embedded(code, &version)
 }

@@ -2293,6 +2293,17 @@ pub(crate) async fn connected(
     .await;
 }
 
+/// The best block `sync` last learned from `peer`, once it lists the peer.
+async fn peer_best(sync: &SyncingService<Block>, peer: sc_network::PeerId) -> (H256, u32) {
+    loop {
+        let peers = sync.peers_info().await.unwrap();
+        if let Some((_, info)) = peers.into_iter().find(|(id, _)| *id == peer) {
+            return (info.best_hash, info.best_number);
+        }
+        tokio::time::sleep(shukuzo_test_utils::process::INTERVAL).await;
+    }
+}
+
 /// Starts an `SdkNode` in `role` over the chain `input`, whose database lives in `directory`,
 /// under the node flags `args`, on the current runtime.
 pub(crate) fn sdk_node<Net: NetworkBackend<Block, H256>>(
@@ -2791,24 +2802,17 @@ async fn sdk_sync_progresses_through_repeated_multi_range_finality_backpressure(
         Path::new(&service::store_directory(&config.data_path)).parent().unwrap(),
     )
     .unwrap();
-    let store = Store::open(
+    let pools = shukuzo_store::Pools {
+        state,
+        closing: Arc::clone(&closing),
+        effects: shukuzo_store::sync::testing::observed,
+    };
+    let store = shukuzo_store::testing::open(
         &service::store_directory(&config.data_path),
         chain,
-        Vec::new(),
         Some(shukuzo_store::pruning::Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            pools: shukuzo_store::Pools {
-                state,
-                closing: Arc::clone(&closing),
-                effects: shukuzo_store::sync::testing::observed,
-            },
-            budgets: shukuzo_store::Budgets { cache_bytes: service::CACHE_BYTES },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+        pools,
+    );
     let partial = service::new_partial(&config, Arc::clone(&store), storage).unwrap();
     let client = Arc::clone(&partial.parts.client);
     let mut imports = partial.parts.import_queue.service();
@@ -4039,15 +4043,7 @@ fn warp_state_import_updates_block_announce_handshake() {
         let observed = alive(
             "the SDK observer learns the node's best block",
             &mut [("SDK observer", &mut follower.tasks), ("node", &mut tasks)],
-            async {
-                loop {
-                    let peers = sync.peers_info().await.unwrap();
-                    if let Some((_, peer)) = peers.into_iter().find(|(id, _)| *id == only.peer_id) {
-                        break (peer.best_hash, peer.best_number);
-                    }
-                    tokio::time::sleep(shukuzo_test_utils::process::INTERVAL).await;
-                }
-            },
+            peer_best(&sync, only.peer_id),
         )
         .await;
         assert_eq!(observed, (target.hash(), target.number));
@@ -4094,15 +4090,7 @@ fn initial_sync_imports_update_block_announce_handshake() {
         let observed = alive(
             "the SDK observer learns the node's best block",
             &mut [("SDK observer", &mut follower.tasks), ("node", &mut tasks)],
-            async {
-                loop {
-                    let peers = sync.peers_info().await.unwrap();
-                    if let Some((_, peer)) = peers.into_iter().find(|(id, _)| *id == only.peer_id) {
-                        break (peer.best_hash, peer.best_number);
-                    }
-                    tokio::time::sleep(shukuzo_test_utils::process::INTERVAL).await;
-                }
-            },
+            peer_best(&sync, only.peer_id),
         )
         .await;
         assert_eq!(observed, (parent.hash(), parent.number));
@@ -4561,7 +4549,7 @@ async fn service_open_preserves_the_typed_store_cause() {
         chain,
         shukuzo_store::pruning::Request::default(),
         service::resources(crate::support::pools(), shukuzo_store::SeedableRandomState::fixed()),
-        &crate::RANDOMNESS,
+        &shukuzo_store::testing::RANDOMNESS,
     ) {
         Ok(_) => panic!("a regular file cannot hold the store"),
         Err(error) => error,

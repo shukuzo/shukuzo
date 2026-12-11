@@ -27,5 +27,3 @@ mod sync;
 mod light;
 mod pool;
 mod prepared;
-
-const RANDOMNESS: shukuzo_store::Randomness = shukuzo_store::Randomness { identity: [0x71; 32] };

@@ -58,7 +58,7 @@ fn scan(
 async fn retained_digest_scan_counts_headers_hashes_and_duplicate() {
     for count in [1, 16, 256] {
         let (_directory, store, client, finalized) = runtime_client_at_fork();
-        crate::tests::closing_commit(&store, &finalized).unwrap();
+        shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
         let repeated = H256::repeat_byte(0x99);
         let first = finalized.header().number + 1;
         let mut parent = finalized.header().clone();

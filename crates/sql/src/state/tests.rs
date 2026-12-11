@@ -230,7 +230,7 @@ fn closed_difference_repeats_its_read_count() {
                 budgets: Budgets { cache_bytes: 8 << 20 },
             },
             None,
-            &tests::RANDOMNESS,
+            &shukuzo_store::testing::RANDOMNESS,
         )
         .unwrap();
         let head = store.finalized(None).unwrap().unwrap();

@@ -234,20 +234,13 @@ async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
     let applied_quote = U256::from(200);
     let extrinsic = shukuzo_test_support::generated::development::extrinsic(37);
     let block = (Some(populated(11, 0)), Some(Vec::<()>::new()));
-    let mut data = Vec::new();
-    let mut put = |bytes: &[u8]| {
-        let packed =
-            (u64::try_from(bytes.len()).unwrap() << 32) | u64::try_from(data.len()).unwrap();
-        data.extend_from_slice(bytes);
-        packed
-    };
-    let key = put(b"pending:fee-changed");
-    let value = put(&[1]);
-    let expected = put(&expected_quote.encode());
-    let applied = put(&applied_quote.encode());
-    let pending_block = put(&block.encode());
-    let mut functions = String::new();
-    for (name, bytes) in [
+    let mut data = runtime::Segment::default();
+    let key = data.put(b"pending:fee-changed");
+    let value = data.put(&[1]);
+    let expected = data.put(&expected_quote.encode());
+    let applied = data.put(&applied_quote.encode());
+    let pending_block = data.put(&block.encode());
+    let functions = data.exports(&[
         (
             "Core_version",
             runtime::version(
@@ -274,20 +267,12 @@ async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
             })
             .encode(),
         ),
-    ] {
-        let packed = put(&bytes);
-        functions.push_str(&format!(
-            r#"(func (export "{name}") (param i32 i32) (result i64) i64.const {packed})"#
-        ));
-    }
-    let data: String = data.iter().map(|byte| format!(r"\{byte:02x}")).collect();
-    let code = wat::parse_str(format!(
-        r#"(module
-        (import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
-        (import "env" "ext_storage_exists_version_1" (func $exists (param i64) (result i32)))
-        (memory (export "memory") 2)
-        (global (export "__heap_base") i32 (i32.const 65536))
-        (data (i32.const 0) "{data}") {functions}
+    ]);
+    let code = data.module(
+        r#"(import "env" "ext_storage_set_version_1" (func $set (param i64 i64)))
+        (import "env" "ext_storage_exists_version_1" (func $exists (param i64) (result i32)))"#,
+        &format!(
+            r#"{functions}
         (func $price (export "EthereumRuntimeRPCApi_gas_price") (param i32 i32) (result i64)
             (if (result i64) (call $exists (i64.const {key}))
                 (then (i64.const {applied}))
@@ -297,9 +282,9 @@ async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
             (call $set (i64.const {key}) (i64.const {value}))
             (if (i64.ne (call $price (i32.const 0) (i32.const 0)) (i64.const {applied}))
                 (then unreachable))
-            i64.const {pending_block}))"#
-    ))
-    .unwrap();
+            i64.const {pending_block})"#
+        ),
+    );
     let best = import_storage(&node, vec![(CODE.to_vec(), Some(code))]);
     simulation
         .pool
