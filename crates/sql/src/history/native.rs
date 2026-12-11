@@ -365,9 +365,11 @@ fn file_rows(
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
     if let Some(typed) = typed
         && typed.aligned.is_none()
-        && (typed.storage.is_some() || typed.extrinsics.is_some())
+        && (typed.declared.storage.is_some() || typed.declared.extrinsics.is_some())
     {
-        let _ = view.declaration(entry, &typed.metadata, &blocks).map_err(external("history"))?;
+        let _ = view
+            .declaration(entry, &typed.declared.metadata, &blocks)
+            .map_err(external("history"))?;
     }
     let memory = MemoryConsumer::new("history input").register(context.memory_pool());
     let mut cursor =
@@ -386,7 +388,7 @@ fn file_rows(
     });
     let storage_input = matches!(entry, Entry::Main(_) | Entry::Child(_))
         && typed.as_ref().is_some_and(|typed| {
-            typed.storage.is_some() && typed.runs.is_empty() && typed.removed.is_none()
+            typed.declared.storage.is_some() && typed.runs.is_empty() && typed.removed.is_none()
         });
     let countable =
         storage_input && scan.is_none_or(|scan| scan.fetch.is_none()) && admitting.is_empty();

@@ -1,5 +1,6 @@
 use super::{Function, Request};
 use crate::error::{SqlError, external};
+use crate::storage::{self, Disagreement};
 use crate::{arguments, tables};
 use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, Field};
@@ -295,7 +296,7 @@ fn align(
     match Domain::new_projected_charged(&types, paths, charge) {
         Ok(domain) => Ok(domain),
         Err(error) if error.is_incompatible() => {
-            Err(disagreement(request, member, signatures, schemas, &types, paths, &mut workspace)?)
+            Err(disagreement(request, member, signatures, &types, paths, &mut workspace)?)
         }
         Err(error) => Err(declaration_error(error)),
     }
@@ -305,49 +306,30 @@ fn disagreement(
     request: &Request,
     member: &str,
     signatures: &[Signature],
-    schemas: &[&Schema],
     types: &[Declaration],
     paths: &[Vec<String>],
     charge: &mut Charge,
 ) -> Result<DataFusionError> {
-    for (after, later) in types.iter().enumerate().skip(1) {
-        for (before, earlier) in types.iter().take(after).enumerate().rev() {
-            let Err(error) = Domain::compare_projected(earlier, later, paths, charge) else {
-                continue;
-            };
-            if !error.is_incompatible() {
-                return Err(declaration_error(error));
-            }
-            // reason: each signature contributes one schema at the same position.
-            let prior = signatures.get(before).zip(schemas.get(before));
-            // reason: each signature contributes one schema at the same position.
-            let current = signatures.get(after).zip(schemas.get(after));
-            let (Some((old, old_schema)), Some((new, new_schema))) = (prior, current) else {
-                return Err(DataFusionError::Internal(String::from(
-                    "call alignment lacks a declaration described by its codecs",
-                )));
-            };
-            let old = (old.spec, old_schema.columns().first());
-            let new_field = new_schema.columns().first();
-            return Ok(DataFusionError::Plan(format!(
-                "cannot read {request}.{member} over blocks {} to {}: at block {} {error}; \
-                 declaration {:?} (spec {}) changes to {new_field:?} (spec {}). \
-                 This change is absent on each side of block {}.",
-                request.blocks.start(),
-                request.blocks.end(),
-                new.blocks.start(),
-                old.1,
-                old.0,
-                new.spec,
-                new.blocks.start()
-            )));
-        }
-    }
-    Ok(DataFusionError::Plan(format!(
-        "cannot align {request}.{member} over blocks {} to {}",
-        request.blocks.start(),
-        request.blocks.end()
-    )))
+    let Some(Disagreement { before, after, member: path }) =
+        storage::disagreement(types, paths, charge)?
+    else {
+        return Ok(DataFusionError::Plan(format!(
+            "cannot align {request}.{member} over blocks {} to {}",
+            request.blocks.start(),
+            request.blocks.end()
+        )));
+    };
+    // reason: each signature contributes one declaration at the same position.
+    let old = signatures.get(before).expect("the index names a signature");
+    let new = signatures.get(after).expect("the index names a signature");
+    Ok(storage::changed(
+        &format!("{request}.{member}"),
+        &path,
+        Some(&request.blocks),
+        *new.blocks.start(),
+        (old.spec, storage::describe(types, before, &path, charge)?),
+        (new.spec, storage::describe(types, after, &path, charge)?),
+    ))
 }
 
 fn encode(

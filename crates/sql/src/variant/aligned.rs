@@ -1,5 +1,5 @@
 use crate::error::external;
-use crate::storage::Disagreement;
+use crate::storage::{self, Disagreement};
 use crate::tables::FieldOwners;
 use crate::variant::{Named, Run, Selection, refuse};
 use arrow::array::{Array as _, ArrayRef, AsArray as _, StructArray, new_null_array};
@@ -130,13 +130,13 @@ fn check_members(declarations: &[(&Run, Arc<Selection>)], named: &Named<'_>) -> 
             || positional_count_changes
             || old.1.members.is_empty() != new.1.members.is_empty()
         {
-            return Err(changed(
-                named,
-                "",
-                old.0,
-                new.0,
-                old.1.field.data_type(),
-                new.1.field.data_type(),
+            return Err(storage::changed(
+                &format!("{}.{}", named.pallet, named.name),
+                &[],
+                None,
+                new.0.start,
+                (old.0.spec, storage::describe_field(&old.1.field, &[])),
+                (new.0.spec, storage::describe_field(&new.1.field, &[])),
             ));
         }
     }
@@ -152,46 +152,18 @@ fn disagreement(
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<DataFusionError> {
     let Some(Disagreement { before, after, member: path }) =
-        crate::storage::disagreement(types, paths, charge)?
+        storage::disagreement(types, paths, charge)?
     else {
         return Ok(refuse("incompatible variant members"));
     };
     let earlier = runs.get(before).expect("the index names a declared variant");
     let later = runs.get(after).expect("the index names a declared variant");
-    let old = types.get(before).expect("the index names a declaration");
-    let next = types.get(after).expect("the index names a declaration");
-    let old_domain = Domain::new_charged(core::slice::from_ref(old), charge)
-        .map_err(external("variant alignment"))?;
-    let new_domain = Domain::new_charged(core::slice::from_ref(next), charge)
-        .map_err(external("variant alignment"))?;
-    let name =
-        if path.is_empty() { String::from(member) } else { format!("{member}.{}", path.join(".")) };
-    Ok(changed(
-        named,
-        &name,
-        earlier,
-        later,
-        old_domain.field().data_type(),
-        new_domain.field().data_type(),
-    ))
-}
-
-fn changed(
-    named: &Named<'_>,
-    member: &str,
-    old: &Run,
-    new: &Run,
-    before: &DataType,
-    after: &DataType,
-) -> DataFusionError {
-    let name = if member.is_empty() {
-        format!("{}.{}", named.pallet, named.name)
-    } else {
-        format!("{}.{}.{}", named.pallet, named.name, member)
-    };
-    let previous = new.start.saturating_sub(1);
-    DataFusionError::Plan(format!(
-        "cannot read {name}: at block {} the declaration changes from {before} (spec {}) to {after} (spec {}). This change is absent from blocks up to {previous} and from blocks {} on.",
-        new.start, old.spec, new.spec, new.start
+    Ok(storage::changed(
+        &format!("{}.{}.{member}", named.pallet, named.name),
+        &path,
+        None,
+        later.start,
+        (earlier.spec, storage::describe(types, before, &path, charge)?),
+        (later.spec, storage::describe(types, after, &path, charge)?),
     ))
 }

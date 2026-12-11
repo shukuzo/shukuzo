@@ -30,6 +30,7 @@ fn output_refuses_before_constructing_binary_builders() {
     let mut batches = crate::state::Batches {
         output: &output,
         schema: &schema,
+        columns: &output.columns(),
         rows: 1,
         open: None,
         memory: &memory,
@@ -282,6 +283,7 @@ fn assert_window_refund(
                 counters: Arc::new(crate::state::Counters::new(&ExecutionPlanMetricsSet::new(), 0)),
             },
             Arc::clone(prefix),
+            &[crate::state::Column::Value],
             reserve.new_empty(),
             Arc::clone(active),
         )

@@ -2780,38 +2780,12 @@ fn series_code(
     )
 }
 
-#[tokio::test]
-async fn call_series_uses_post_state_and_maps_arguments_by_name() {
-    #[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
-    struct Before {
-        shared: u16,
-        earlier: u32,
-    }
-    #[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
-    struct After {
-        added: bool,
-        shared: u32,
-    }
-    let parameter = |name, ty| v15::RuntimeApiMethodParamMetadata { name, ty };
-    let first = series_code(
-        1,
-        vec![parameter("block", meta_type::<u16>()), parameter("flag", meta_type::<bool>())],
-        meta_type::<Before>(),
-        ((9_u16, true).encode(), Before { shared: 10, earlier: 11 }.encode()),
-    );
-    let second = series_code(
-        2,
-        vec![parameter("flag", meta_type::<bool>()), parameter("block", meta_type::<u32>())],
-        meta_type::<After>(),
-        ((true, 9_u32).encode(), After { added: true, shared: 70_000 }.encode()),
-    );
-    let third = series_code(
-        3,
-        vec![parameter("flag", meta_type::<bool>()), parameter("different", meta_type::<u32>())],
-        meta_type::<After>(),
-        ((true, 9_u32).encode(), vec![1_u8]),
-    );
-    let states = [first, second, third].map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+/// A store finalized through one block per code of `codes`, each block's state holding only that
+/// code.
+fn series_store<const N: usize>(
+    codes: [Vec<u8>; N],
+) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Vec<Header>) {
+    let states = codes.map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
     let headers = history::headers(
         0,
         H256::zero(),
@@ -2855,6 +2829,41 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
                 .unwrap();
         }
     }
+    (directory, store, headers)
+}
+
+#[tokio::test]
+async fn call_series_uses_post_state_and_maps_arguments_by_name() {
+    #[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
+    struct Before {
+        shared: u16,
+        earlier: u32,
+    }
+    #[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
+    struct After {
+        added: bool,
+        shared: u32,
+    }
+    let parameter = |name, ty| v15::RuntimeApiMethodParamMetadata { name, ty };
+    let first = series_code(
+        1,
+        vec![parameter("block", meta_type::<u16>()), parameter("flag", meta_type::<bool>())],
+        meta_type::<Before>(),
+        ((9_u16, true).encode(), Before { shared: 10, earlier: 11 }.encode()),
+    );
+    let second = series_code(
+        2,
+        vec![parameter("flag", meta_type::<bool>()), parameter("block", meta_type::<u32>())],
+        meta_type::<After>(),
+        ((true, 9_u32).encode(), After { added: true, shared: 70_000 }.encode()),
+    );
+    let third = series_code(
+        3,
+        vec![parameter("flag", meta_type::<bool>()), parameter("different", meta_type::<u32>())],
+        meta_type::<After>(),
+        ((true, 9_u32).encode(), vec![1_u8]),
+    );
+    let (_directory, store, headers) = series_store([first, second, third]);
     let wasm = runtime::executor();
     let executor = Arc::new(
         sc_service::LocalCallExecutor::new(
@@ -2931,6 +2940,45 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
         "{error}"
     );
     assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()), before);
+}
+
+#[tokio::test]
+async fn call_series_names_a_changed_result_declaration() {
+    let first = series_code(1, Vec::new(), meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
+    let second = series_code(2, Vec::new(), meta_type::<bool>(), (Vec::new(), true.encode()));
+    let (_directory, store, _) = series_store([first, second]);
+    let wasm = runtime::executor();
+    let executor = Arc::new(
+        sc_service::LocalCallExecutor::new(
+            Arc::clone(&store),
+            wasm.clone(),
+            sc_service::ClientConfig::default(),
+            sc_client_api::execution_extensions::ExecutionExtensions::new(None, Arc::new(wasm)),
+        )
+        .unwrap(),
+    );
+    let head = Head::new(Arc::clone(&store));
+    let at = store.finalized(None).unwrap().unwrap();
+    let error = Session::new(&head, at, 64 << 20)
+        .await
+        .unwrap()
+        .with_executor(executor)
+        .execute(
+            "SELECT * FROM runtime_call('Example', 'read', block_start => 0)",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .err()
+        .unwrap();
+    let error = shukuzo_core::error::report(&error);
+    assert!(
+        error.contains(
+            "cannot read runtime API Example.read.value over blocks 0 to 1: at block 1 the \
+             declaration changes from UInt32 (spec 1) to Boolean (spec 2). This change is absent \
+             from blocks up to 0 and from blocks 1 on."
+        ),
+        "{error}"
+    );
 }
 
 #[tokio::test]

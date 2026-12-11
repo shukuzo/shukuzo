@@ -269,8 +269,8 @@ fn point_schema(
     let Some(storage) = storage else {
         return Ok((shukuzo_store::schema::raw("key", "value"), None));
     };
-    let (state, context) = shukuzo_store::code::state(block);
-    let metadata = statement.metadata(state, context)?;
+    let (state, _) = shukuzo_store::code::state(block);
+    let metadata = statement.metadata(state)?;
     // The block's own metadata decodes its values; the supplied storage, compatible
     // with it, types the result.
     let Some(own) =
@@ -287,14 +287,11 @@ fn point_schema(
     Ok((
         table::views(&fields),
         Some(Typed {
-            metadata,
-            storage: Some(own),
-            extrinsics: None,
+            declared: Declared { metadata, storage: Some(own), extrinsics: None, projection: None },
             prefix: Vec::new(),
             aligned,
             removed: None,
             columns: None,
-            projection: None,
             runs: Arc::from([]),
         }),
     ))
@@ -397,8 +394,8 @@ fn typed(
     if !typed || matches!(entry, Entry::Index(_)) {
         return Ok(None);
     }
-    let (state, context) = shukuzo_store::code::state(*blocks.end());
-    let metadata = statement.metadata(state, context)?;
+    let (state, _) = shukuzo_store::code::state(*blocks.end());
+    let metadata = statement.metadata(state)?;
     let Declaration { storage, extrinsics } = declared(statement, entry, point, &metadata)?;
     // Each row decodes under the metadata of the code that typed its block, one decode per
     // run of rows under one metadata; a point read is one block.
@@ -409,10 +406,10 @@ fn typed(
         .map(|preparation| preparation.entry(entry, blocks.clone()))
         .transpose()
         .map_err(external("history"))?;
-    for (run, run_state, run_context) in typed_runs.into_iter().flatten() {
-        let run_metadata = statement.metadata(run_state, run_context)?;
+    for (run, run_state, _) in typed_runs.into_iter().flatten() {
+        let run_metadata = statement.metadata(run_state)?;
         match runs.last_mut() {
-            Some(last) if last.metadata.identity() == run_metadata.identity() => {
+            Some(last) if last.declared.metadata.identity() == run_metadata.identity() => {
                 last.blocks = *last.blocks.start()..=*run.end();
             }
             Some(_) | None => {
@@ -420,10 +417,12 @@ fn typed(
                     declared(statement, entry, point, &run_metadata)?;
                 runs.push(Run {
                     blocks: run,
-                    metadata: run_metadata,
-                    storage: run_storage,
-                    extrinsics: run_extrinsics,
-                    projection: None,
+                    declared: Declared {
+                        metadata: run_metadata,
+                        storage: run_storage,
+                        extrinsics: run_extrinsics,
+                        projection: None,
+                    },
                 });
             }
         }
@@ -446,14 +445,11 @@ fn typed(
         Relation::Raw | Relation::Typed(_) => None,
     };
     Ok(Some(Typed {
-        metadata,
-        storage,
-        extrinsics,
+        declared: Declared { metadata, storage, extrinsics, projection: None },
         prefix,
         aligned,
         removed,
         columns: None,
-        projection: None,
         runs: Arc::from(runs),
     }))
 }
@@ -780,10 +776,7 @@ const _: () = assert!(size_of::<Input>() <= 512, "an input is copied into every 
 
 #[derive(Clone)]
 struct Typed {
-    metadata: shukuzo_store::runtime::Metadata,
-    /// The declared storage of a storage read, which encodes its key prefix.
-    storage: Option<Arc<shukuzo_store::schema::Storage>>,
-    extrinsics: Option<Arc<shukuzo_core::extrinsic::table::Table>>,
+    declared: Declared,
     /// The key suffix prefix that equalities on leading key parts fix.
     prefix: Vec<u8>,
     aligned: Option<Arc<crate::storage::Aligned>>,
@@ -791,19 +784,25 @@ struct Typed {
     removed: Option<Arc<str>>,
     /// The selected fields; none selected counts rows without decoding.
     columns: Option<Arc<[usize]>>,
-    projection: Option<decode::Recipe>,
     /// The range's code runs in block order where it holds more than one metadata.
     runs: Arc<[Run]>,
 }
 
-/// One run of blocks typed by one metadata, with what that metadata declares for the entry.
+/// What one metadata declares for the entry, and how its rows decode.
 #[derive(Clone)]
-struct Run {
-    blocks: RangeInclusive<u32>,
+struct Declared {
     metadata: shukuzo_store::runtime::Metadata,
+    /// The declared storage of a storage read, which encodes its key prefix.
     storage: Option<Arc<shukuzo_store::schema::Storage>>,
     extrinsics: Option<Arc<shukuzo_core::extrinsic::table::Table>>,
     projection: Option<decode::Recipe>,
+}
+
+/// One run of blocks typed by one metadata.
+#[derive(Clone)]
+struct Run {
+    blocks: RangeInclusive<u32>,
+    declared: Declared,
 }
 
 fn decoder_declaration(
@@ -964,7 +963,7 @@ impl HistoryTable {
         }
         if let Some(typed) = &mut input.typed {
             typed.columns = if let (Some(columns), Some(storage)) =
-                (typed_columns, typed.storage.as_ref())
+                (typed_columns, typed.declared.storage.as_ref())
                 && typed.aligned.is_some()
             {
                 Some(self.storage_columns(columns, &storage.fields(), memory)?)
@@ -988,13 +987,14 @@ impl HistoryTable {
         }
         let programs = self.selection.as_ref().map(|selection| &selection.programs);
         if typed.runs.is_empty() {
+            let declared = &mut typed.declared;
             let declaration =
-                decoder_declaration(typed.storage.as_ref(), typed.extrinsics.as_ref());
+                decoder_declaration(declared.storage.as_ref(), declared.extrinsics.as_ref());
             if let Some(declaration) = declaration {
-                typed.projection = Some(shapes.recipe(
+                declared.projection = Some(shapes.recipe(
                     declaration,
                     typed.columns.as_ref(),
-                    &typed.metadata,
+                    &declared.metadata,
                     programs,
                 )?);
             }
@@ -1002,21 +1002,21 @@ impl HistoryTable {
         }
         memory.try_grow(2 * size_of_val(typed.runs.as_ref()))?;
         let mut runs = Vec::from(typed.runs.as_ref());
-        for run in &mut runs {
+        for Run { blocks: _, declared } in &mut runs {
             let Some(declaration) =
-                decoder_declaration(run.storage.as_ref(), run.extrinsics.as_ref())
+                decoder_declaration(declared.storage.as_ref(), declared.extrinsics.as_ref())
             else {
                 continue;
             };
-            let chosen = match (&run.storage, columns) {
+            let chosen = match (&declared.storage, columns) {
                 (Some(storage), Some(columns)) => {
                     Some(self.storage_columns(columns, &storage.fields(), memory)?)
                 }
                 (None, Some(columns)) => Some(Arc::clone(columns)),
                 (_, None) => None,
             };
-            run.projection =
-                Some(shapes.recipe(declaration, chosen.as_ref(), &run.metadata, programs)?);
+            declared.projection =
+                Some(shapes.recipe(declaration, chosen.as_ref(), &declared.metadata, programs)?);
         }
         typed.runs = Arc::from(runs);
         Ok(())
@@ -1124,7 +1124,7 @@ impl HistoryTable {
         self.inputs
             .first()
             .and_then(|input| input.typed.as_ref())
-            .and_then(|typed| typed.storage.as_ref())
+            .and_then(|typed| typed.declared.storage.as_ref())
             .is_some_and(|storage| {
                 storage.fields().fields().iter().all(|field| {
                     field.data_type().primitive_width().is_some()
@@ -1228,7 +1228,9 @@ fn outcome_output(output: &Arc<MemoryReservation>) -> Result<(Charge, Charge)> {
 
 /// Whether `input` decodes its values under a declared storage or extrinsic table.
 fn declares_value(input: &Input) -> bool {
-    input.typed.as_ref().is_some_and(|typed| typed.storage.is_some() || typed.extrinsics.is_some())
+    input.typed.as_ref().is_some_and(|typed| {
+        typed.declared.storage.is_some() || typed.declared.extrinsics.is_some()
+    })
 }
 
 /// Narrows a file input to the blocks `filters` select; true when none are left.
@@ -1280,11 +1282,11 @@ fn programs(
         let typed_alignment = typed.aligned.as_deref();
         // reason: rows of a range holding more than one metadata decode under their run's.
         let typed = if typed.runs.is_empty() {
-            vec![(&typed.metadata, &typed.storage, &typed.extrinsics)]
+            vec![&typed.declared]
         } else {
-            typed.runs.iter().map(|run| (&run.metadata, &run.storage, &run.extrinsics)).collect()
+            typed.runs.iter().map(|run| &run.declared).collect()
         };
-        for (metadata, storage, extrinsics) in typed {
+        for Declared { metadata, storage, extrinsics, projection: _ } in typed {
             if programs.iter().any(|(identity, _)| *identity == metadata.identity()) {
                 continue;
             }

@@ -593,26 +593,16 @@ impl BodyTypes {
         };
         let (_, old) = self.locations.get(before).expect("the earlier declaration has a location");
         let (at, new) = self.locations.get(after).expect("the later declaration has a location");
-        let previous = at.saturating_sub(1);
-        let from = blocks.start();
-        let to = blocks.end();
-        let name = if member.is_empty() {
-            String::from(name)
-        } else {
-            format!("{name}.{}", member.join("."))
-        };
-        let before = self.describe(before, &member, charge)?;
-        let after = self.describe(after, &member, charge)?;
-        Ok(DataFusionError::Plan(format!(
-            "cannot read extrinsics.{name} over blocks {from} to {to}: at block {at} the declaration changes from {before} (spec {old}) to {after} (spec {new}). This change is absent from blocks up to {previous} and from blocks {at} on."
-        )))
-    }
-
-    fn describe(&self, index: usize, member: &[String], charge: &mut Charge) -> Result<String> {
-        let declaration = self.types.get(index).expect("the declaration index exists");
-        let domain = Domain::new_charged(core::slice::from_ref(declaration), charge)
-            .map_err(external("extrinsics declaration"))?;
-        Ok(describe_field(domain.field(), member))
+        let earlier = describe(&self.types, before, &member, charge)?;
+        let later = describe(&self.types, after, &member, charge)?;
+        Ok(changed(
+            &format!("extrinsics.{name}"),
+            &member,
+            Some(blocks),
+            *at,
+            (*old, earlier),
+            (*new, later),
+        ))
     }
 }
 
@@ -693,17 +683,46 @@ fn storage_disagreement(
             "the declarations of {name}.{root} do not align"
         )));
     };
-    let (_, old_spec, before) = declarations.get(before).expect("the index names a declaration");
-    let (at, new_spec, after) = declarations.get(after).expect("the index names a declaration");
-    let full =
-        if path.is_empty() { String::from(root) } else { format!("{root}.{}", path.join(".")) };
-    let (from, to) = (blocks.start(), blocks.end());
-    let previous = at.saturating_sub(1);
+    let (_, old, before) = declarations.get(before).expect("the index names a declaration");
+    let (at, new, after) = declarations.get(after).expect("the index names a declaration");
     let before = describe_storage(before, root, &path);
     let after = describe_storage(after, root, &path);
-    Ok(DataFusionError::Plan(format!(
-        "cannot read {name}.{full} over blocks {from} to {to}: at block {at} the declaration changes from {before} (spec {old_spec}) to {after} (spec {new_spec}). This change is absent from blocks up to {previous} and from blocks {at} on."
-    )))
+    Ok(changed(&format!("{name}.{root}"), &path, Some(blocks), *at, (*old, before), (*new, after)))
+}
+
+/// The refusal of `name`, or of its `member`, whose declaration changes at block `at`. `earlier`
+/// and `later` each pair a spec version with the declaration it describes.
+pub(crate) fn changed(
+    name: &str,
+    member: &[String],
+    blocks: Option<&RangeInclusive<u32>>,
+    at: u32,
+    earlier: (u32, String),
+    later: (u32, String),
+) -> DataFusionError {
+    let ((old, before), (new, after)) = (earlier, later);
+    let member: String = member.iter().flat_map(|segment| [".", segment.as_str()]).collect();
+    let over = match blocks {
+        Some(blocks) => format!(" over blocks {} to {}", blocks.start(), blocks.end()),
+        None => String::new(),
+    };
+    let previous = at.saturating_sub(1);
+    DataFusionError::Plan(format!(
+        "cannot read {name}{member}{over}: at block {at} the declaration changes from {before} (spec {old}) to {after} (spec {new}). This change is absent from blocks up to {previous} and from blocks {at} on."
+    ))
+}
+
+/// The declaration at `index` of `types`, as its `member` reads.
+pub(crate) fn describe(
+    types: &[Declaration],
+    index: usize,
+    member: &[String],
+    charge: &mut Charge,
+) -> Result<String> {
+    let declaration = types.get(index).expect("the index names a declaration");
+    let domain = Domain::new_charged(core::slice::from_ref(declaration), charge)
+        .map_err(external("declarations"))?;
+    Ok(describe_field(domain.field(), member))
 }
 
 fn describe_storage(storage: &Storage, name: &str, path: &[String]) -> String {
@@ -712,7 +731,7 @@ fn describe_storage(storage: &Storage, name: &str, path: &[String]) -> String {
     describe_field(field, path)
 }
 
-fn describe_field(mut field: &FieldRef, path: &[String]) -> String {
+pub(crate) fn describe_field(mut field: &FieldRef, path: &[String]) -> String {
     for segment in path {
         let DataType::Struct(children) = field.data_type() else { break };
         let Some((_, member)) = children.find(segment) else { return String::from("absent") };
@@ -742,11 +761,8 @@ fn refuse(
         if before == after {
             continue;
         }
-        let (from, to) = (blocks.start(), blocks.end());
-        let previous = block.saturating_sub(1);
-        return DataFusionError::Plan(format!(
-            "cannot read {name}.{path} over blocks {from} to {to}: at block {block} the declaration changes from {before} (spec {old}) to {after} (spec {new}). This change is absent from blocks up to {previous} and from blocks {block} on."
-        ));
+        let name = format!("{name}.{path}");
+        return changed(&name, &[], Some(blocks), *block, (*old, before), (*new, after));
     }
     DataFusionError::Plan(format!("the declarations of {name}.{path} do not align"))
 }

@@ -1,4 +1,5 @@
 use crate::error::{SqlError, external};
+use crate::preparation::overlap;
 use crate::relation::{self, Exact, Span};
 use crate::session::Depth;
 use crate::table;
@@ -956,10 +957,10 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         blocks: RangeInclusive<u32>,
     ) -> Result<RecordBatch, SqlError> {
         if self.context.state_needed {
-            self.prepare_state(headers)?;
+            self.prepare_state(&blocks)?;
         }
         if self.context.execution_needed {
-            self.prepare_execution(headers)?;
+            self.prepare_execution(&blocks)?;
         }
         let mut timestamp_charge =
             self.context.reading.charge(0).map_err(shukuzo_store::StoreError::from)?;
@@ -993,11 +994,10 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         .map_err(SqlError::from)
     }
 
-    fn prepare_state(&mut self, headers: &[Input]) -> Result<(), SqlError> {
+    fn prepare_state(&mut self, blocks: &RangeInclusive<u32>) -> Result<(), SqlError> {
         let direction = self.context.table.direction();
         let runs = self.context.table.state.sources().filter(|(range, _)| {
-            beyond(&self.state, range, direction)
-                && headers.iter().any(|input| range.contains(&input.row.header.number))
+            beyond(&self.state, range, direction) && overlap(range.clone(), blocks).is_some()
         });
         let runs = match direction {
             Direction::Descending => Either::Left(runs.rev()),
@@ -1007,19 +1007,16 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         append_runs(&mut self.state, runs, direction, &mut self.code)
     }
 
-    fn prepare_execution(&mut self, headers: &[Input]) -> Result<(), SqlError> {
+    fn prepare_execution(&mut self, blocks: &RangeInclusive<u32>) -> Result<(), SqlError> {
         let Some(captured) = &self.context.table.execution else { return Ok(()) };
+        // reason: genesis executes nothing.
+        if *blocks.end() == 0 {
+            return Ok(());
+        }
         let direction = self.context.table.direction();
+        let parents = code::parents(blocks);
         let runs = captured.sources().filter(|(range, _)| {
-            beyond(&self.execution, range, direction)
-                && headers.iter().any(|input| {
-                    input
-                        .row
-                        .header
-                        .number
-                        .checked_sub(1)
-                        .is_some_and(|parent| range.contains(&parent))
-                })
+            beyond(&self.execution, range, direction) && overlap(range.clone(), &parents).is_some()
         });
         let runs = match direction {
             Direction::Descending => Either::Left(runs.rev()),
@@ -1244,7 +1241,7 @@ fn timestamp_inputs(
         let parents = code::parents(&blocks);
         code::prepare(
             codes.sources().filter_map(|(range, source)| {
-                crate::preparation::overlap(range, &parents).map(|range| (range, source))
+                overlap(range, &parents).map(|range| (range, source))
             }),
             CallContext::Onchain,
             charge,
@@ -1402,5 +1399,5 @@ fn selected(runs: &[code::Run], block: Option<u32>) -> Option<&code::Selection> 
 }
 
 fn hash(capture: Option<&code::Capture>, block: u32) -> Option<H256> {
-    capture?.hashes().find(|(range, _)| range.contains(&block)).and_then(|(_, hash)| hash)
+    capture?.source(block)?.1.map(code::Source::stored_hash)
 }

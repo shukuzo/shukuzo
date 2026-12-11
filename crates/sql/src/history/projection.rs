@@ -150,10 +150,9 @@ fn narrow(
     if raw.selection.is_some()
         || scan.projection.as_ref().is_some_and(|columns| !columns.contains(&value))
         || raw.inputs.iter().any(|input| {
-            input
-                .typed
-                .as_ref()
-                .is_none_or(|typed| typed.storage.is_none() && typed.extrinsics.is_none())
+            input.typed.as_ref().is_none_or(|typed| {
+                typed.declared.storage.is_none() && typed.declared.extrinsics.is_none()
+            })
         })
     {
         return Ok(None);
@@ -174,7 +173,7 @@ fn narrow(
     )?;
     let paths: Arc<[Vec<usize>]> = Arc::from(paths);
     let programs = crate::history::programs(&raw.inputs, &paths, &memory)?;
-    let selected = crate::history::compiled(&programs, &first.metadata)?;
+    let selected = crate::history::compiled(&programs, &first.declared.metadata)?;
     let fields = schema(first, &selected, &paths, &memory)?;
     if fields == raw.schema && first.aligned.is_none() {
         return Ok(None);
@@ -211,9 +210,9 @@ fn schema(
         memory.try_grow(bytes)?;
         return Ok(table::views(&fields));
     }
-    let fields = if let Some(storage) = &typed.storage {
+    let fields = if let Some(storage) = &typed.declared.storage {
         storage.selected_fields(typed.columns.as_deref(), Some(selected))
-    } else if let Some(table) = &typed.extrinsics {
+    } else if let Some(table) = &typed.declared.extrinsics {
         shukuzo_store::schema::extrinsics_selected_fields(
             table,
             typed.columns.as_deref(),

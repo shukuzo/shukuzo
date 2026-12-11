@@ -31,7 +31,6 @@ use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{History, LookupSource, Requested};
 use shukuzo_store::{BlockTimes, ReadView, Store, code, schema};
 use sp_core::storage::well_known_keys::CODE;
-use sp_core::traits::CallContext;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -777,10 +776,9 @@ impl SchemaProvider for PalletSchema {
 }
 
 impl Statement {
-    /// The metadata of the code typing `state` under `context`, refused when none is kept.
-    pub(crate) fn metadata(&self, state: u32, context: CallContext) -> Result<Metadata> {
-        let Some(metadata) =
-            self.preparation()?.metadata(state, context).map_err(external("metadata"))?
+    /// The metadata of the code typing `state`, refused when none is kept.
+    pub(crate) fn metadata(&self, state: u32) -> Result<Metadata> {
+        let Some(metadata) = self.preparation()?.metadata(state).map_err(external("metadata"))?
         else {
             return Err(DataFusionError::Plan(format!(
                 "runtime metadata is unavailable at block {state}"
@@ -812,8 +810,8 @@ impl Statement {
         name: &TableReference,
         block: u32,
     ) -> Result<(Entry, Arc<schema::Storage>)> {
-        let (state, context) = code::state(block);
-        let metadata = self.metadata(state, context)?;
+        let (state, _) = code::state(block);
+        let metadata = self.metadata(state)?;
         let Some(found) = self.tables.named_storage(&metadata, name)? else {
             return Err(DataFusionError::Plan(format!(
                 "storage entry {name} not found at block {block}"
@@ -833,9 +831,9 @@ impl Statement {
         let spans = preparation.typed(blocks.clone()).map_err(external("table_changes"))?;
         let mut runs = Vec::new();
         let mut specs = BTreeSet::new();
-        for (span, state, context) in spans {
+        for (span, state, _) in spans {
             let Some((metadata, spec)) =
-                preparation.metadata_spec(state, context).map_err(external("table_changes"))?
+                preparation.metadata_spec(state).map_err(external("table_changes"))?
             else {
                 return Err(DataFusionError::Plan(format!(
                     "cannot read {name} at block {}: runtime metadata for state {state} is unavailable",
@@ -890,13 +888,13 @@ impl Statement {
         let preparation = self.preparation()?;
         let runs = preparation.typed(0..=last).map_err(external("table_changes"))?;
         let mut next = 0;
-        for (span, state, context) in runs {
+        for (span, state, _) in runs {
             if *span.start() > next {
                 uncertain_prefixes(&mut prefixes, next);
             }
             next = span.end().saturating_add(1);
             let Some((metadata, spec)) =
-                preparation.metadata_spec(state, context).map_err(external("table_changes"))?
+                preparation.metadata_spec(state).map_err(external("table_changes"))?
             else {
                 uncertain_prefixes(&mut prefixes, *span.start());
                 continue;
@@ -963,9 +961,9 @@ impl Statement {
         let mut declared = BTreeMap::new();
         for &(first, last) in requested {
             let runs = preparation.typed(first..=last).map_err(external("variant"))?;
-            for (span, state, context) in runs {
+            for (span, state, _) in runs {
                 let Some((metadata, spec)) =
-                    preparation.metadata_spec(state, context).map_err(external("variant"))?
+                    preparation.metadata_spec(state).map_err(external("variant"))?
                 else {
                     continue;
                 };
@@ -1068,9 +1066,9 @@ impl Statement {
             .entry(&Entry::Extrinsics, blocks.clone())
             .map_err(external("extrinsics"))?;
         let mut selected = Vec::new();
-        for (span, state, context) in runs {
+        for (span, state, _) in runs {
             let Some((metadata, spec)) =
-                preparation.metadata_spec(state, context).map_err(external("extrinsics"))?
+                preparation.metadata_spec(state).map_err(external("extrinsics"))?
             else {
                 return Err(DataFusionError::Plan(format!(
                     "extrinsic metadata is unavailable at block {}",

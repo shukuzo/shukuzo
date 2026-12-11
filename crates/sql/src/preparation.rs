@@ -135,27 +135,14 @@ impl Preparation {
             .filter(move |(_, _, context)| !extrinsics || *context == CallContext::Onchain))
     }
 
-    pub(crate) fn metadata(
-        &self,
-        block: u32,
-        context: CallContext,
-    ) -> Result<Option<Metadata>, StoreError> {
-        Ok(self.metadata_spec(block, context)?.map(|(metadata, _)| metadata))
+    pub(crate) fn metadata(&self, block: u32) -> Result<Option<Metadata>, StoreError> {
+        Ok(self.metadata_spec(block)?.map(|(metadata, _)| metadata))
     }
 
-    pub(crate) fn metadata_spec(
-        &self,
-        block: u32,
-        context: CallContext,
-    ) -> Result<Option<(Metadata, u32)>, StoreError> {
-        let Some((_, Some(source))) =
-            self.source.sources().find(|(range, _)| range.contains(&block))
-        else {
-            return Ok(None);
-        };
-        let Some(selected) = source.prepare(context)? else { return Ok(None) };
-        let code = selected.code();
-        Ok(Some((code.metadata()?, code.version().spec_version)))
+    /// The metadata and spec version state `block` declares (see `code::Source::declared`).
+    pub(crate) fn metadata_spec(&self, block: u32) -> Result<Option<(Metadata, u32)>, StoreError> {
+        let Some((_, Some(source))) = self.source.source(block) else { return Ok(None) };
+        source.declared()
     }
 }
 

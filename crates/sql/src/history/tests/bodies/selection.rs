@@ -113,14 +113,14 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
                             observations.push((sql.clone(), !has_call && !calls));
                             continue;
                         };
-                        let table = typed.extrinsics.as_ref().unwrap();
+                        let table = typed.declared.extrinsics.as_ref().unwrap();
                         let empty;
                         let held;
                         let selection = if typed.columns.as_ref().is_some_and(|columns| !columns.contains(&3)) {
                             empty = table.selection(&[]).unwrap();
                             Some(&empty)
                         } else if let Some(selection) = scan.source.selection.as_ref() {
-                            held = crate::history::compiled(&selection.programs, &typed.metadata).unwrap();
+                            held = crate::history::compiled(&selection.programs, &typed.declared.metadata).unwrap();
                             let Selected::Extrinsics { selection } = &*held else {
                                 panic!("an extrinsic scan selects extrinsic programs");
                             };

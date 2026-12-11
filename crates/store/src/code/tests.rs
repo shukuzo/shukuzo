@@ -24,7 +24,7 @@ use crate::availability::Provenance;
 use crate::chain::Request;
 use crate::close::testing::{Sourced, publish};
 use crate::code::history::{CodeHash, Content, Family, HeapPages, Table};
-use crate::code::select;
+use crate::code::{Capture, Source, select};
 use crate::file::{Kind, Storage};
 use crate::import::tests::kept;
 use crate::pruning::Pruning;
@@ -34,6 +34,19 @@ use shukuzo_core::memory::Budget;
 /// The chain of causes beneath `error`.
 fn causes(error: &StoreError) -> impl Iterator<Item = &(dyn core::error::Error + 'static)> {
     core::iter::successors(core::error::Error::source(error), |cause| cause.source())
+}
+
+/// The capture's code-entry hashes, each run of one hash as one interval.
+pub(crate) fn hashes(capture: &Capture) -> Vec<(RangeInclusive<u32>, Option<H256>)> {
+    let mut runs: Vec<(RangeInclusive<u32>, Option<H256>)> = Vec::new();
+    for (range, source) in capture.sources() {
+        let hash = source.map(Source::stored_hash);
+        match runs.last_mut() {
+            Some((run, last)) if *last == hash => *run = *run.start()..=*range.end(),
+            Some(_) | None => runs.push((range, hash)),
+        }
+    }
+    runs
 }
 
 #[test]
@@ -345,6 +358,78 @@ fn statement_reads_no_cached_code() {
     drop(cached);
 }
 
+/// A source declares what `prepare` selects under an override and a substitute, read from
+/// `runtimes/2` by the stored code's hash, so typing a recorded runtime loads no code.
+#[test]
+fn declared_sources_load_no_recorded_code() {
+    let runtime = |spec_version, entry| {
+        shukuzo_test_support::runtime::metadata_code(
+            spec_version,
+            1,
+            shukuzo_test_support::runtime::storage_metadata(
+                ("Example", 0),
+                "Example",
+                entry,
+                frame_metadata::v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
+            ),
+        )
+    };
+    let substitute = runtime(3, "Substitute");
+    let input = Input {
+        first: 0,
+        codes: [runtime(1, "Stored"), runtime(2, "Overridden"), runtime(3, "Substituted")],
+        substitutes: serde_json::json!({"30": format!("0x{}", hex::encode(substitute))}),
+        overrides: vec![runtime(2, "Override")],
+    };
+    let code = |number| {
+        Some(match number {
+            0..10 => 0,
+            10..20 => 1,
+            _ => 2,
+        })
+    };
+    let (_directory, store, codes) = coded(input, code, &[], |_| None, 40, None, 32);
+    let head = store.authority_set().head().unwrap().clone();
+    let capture =
+        store.code_history(&head, 0..=head.header().number, CallContext::Offchain, None).unwrap();
+    let sources: Vec<_> = capture.sources().filter_map(|(_, source)| source).collect();
+    let selections: Vec<_> = sources
+        .iter()
+        .map(|source| source.prepare(CallContext::Offchain).unwrap().unwrap())
+        .collect();
+    let kinds: BTreeSet<_> = selections
+        .iter()
+        .map(|selection| (selection.is_override(), selection.substitute()))
+        .collect();
+    assert_eq!(kinds, BTreeSet::from([(false, None), (true, None), (false, Some(30))]));
+    let selected: Vec<_> = selections
+        .iter()
+        .map(|selection| {
+            let code = selection.code();
+            (code.metadata().unwrap().identity(), code.version().spec_version)
+        })
+        .collect();
+    let declared = || {
+        sources
+            .iter()
+            .map(|source| {
+                let (metadata, spec_version) = source.declared().unwrap().unwrap();
+                (metadata.identity(), spec_version)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(declared(), selected);
+    let hashes = codes.each_ref().map(|code| crate::code::history::hash(code).0);
+    for hash in &hashes {
+        let _ = store.metadata_identity(hash).unwrap();
+        store.runtimes().forget_code(*hash);
+    }
+    crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
+    assert_eq!(declared(), selected);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeValueRead), 0);
+    assert!(hashes.iter().all(|hash| store.runtimes().cached(hash).is_none()));
+}
+
 /// `state_getMetadata` selects the head's executed code by its committed hash and returns the
 /// same metadata on cold and warm calls.
 #[test]
@@ -390,7 +475,7 @@ fn alternating_from_with_blocks_per_file(
     blocks_per_file: u32,
 ) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, [Vec<u8>; 2]) {
     coded(
-        first,
+        Input::kept(first),
         |number| Some(upgrades.iter().filter(|upgrade| **upgrade <= number).count() % 2),
         &[],
         |_| None,
@@ -400,19 +485,40 @@ fn alternating_from_with_blocks_per_file(
     )
 }
 
+/// The runtimes a `coded` store's blocks hold from `first`, under the chain input's
+/// `substitutes` and the operator's `overrides`.
+struct Input<const N: usize> {
+    first: u32,
+    codes: [Vec<u8>; N],
+    substitutes: serde_json::Value,
+    overrides: Vec<Vec<u8>>,
+}
+
+impl Input<2> {
+    /// The two kept runtimes, neither substituted nor overridden.
+    fn kept(first: u32) -> Self {
+        Self {
+            first,
+            codes: [kept::runtime(false), kept::runtime(true)],
+            substitutes: serde_json::json!({}),
+            overrides: Vec::new(),
+        }
+    }
+}
+
 /// A store over `first..=head` whose `:code` at each block is the runtime `code` names, or
 /// none, and whose heap pages are the value `heap_pages` names, or none, committed and closed
 /// block by block; each `rewritten` block writes its unchanged code.
-fn coded(
-    first: u32,
+fn coded<const N: usize>(
+    input: Input<N>,
     code: impl Fn(u32) -> Option<usize>,
     rewritten: &[u32],
     heap_pages: impl Fn(u32) -> Option<Vec<u8>>,
     head: u32,
     blocks: Option<u32>,
     blocks_per_file: u32,
-) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, [Vec<u8>; 2]) {
-    let codes = [kept::runtime(false), kept::runtime(true)];
+) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, [Vec<u8>; N]) {
+    let Input { first, codes, substitutes, overrides } = input;
     let state = |number: u32| {
         let mut state = BTreeMap::from([(b"raw".to_vec(), number.encode())]);
         if let Some(code) = code(number) {
@@ -430,14 +536,10 @@ fn coded(
         (first..=head).map(|number| LayoutV1::<BlakeTwo256>::trie_root(state(number))),
     );
     let (forks, finalized) = crate::finality::tests::signed(&headers);
-    let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
-        "generated",
-        state(first),
-        &forks,
-    ))
-    .unwrap();
+    let mut document = shukuzo_test_support::spec::document("generated", state(first), &forks);
+    document["codeSubstitutes"] = substitutes;
     let chain = Request::new(
-        &document,
+        &serde_json::to_vec(&document).unwrap(),
         &shukuzo_test_support::runtime::executor(),
         Some(NonZeroU32::new(blocks_per_file).unwrap()),
     )
@@ -447,7 +549,7 @@ fn coded(
     let store = Store::open(
         directory.path(),
         chain,
-        Vec::new(),
+        overrides,
         Some(Pruning {
             states: blocks.and_then(NonZeroU32::new),
             blocks: blocks.and_then(NonZeroU32::new),
@@ -533,7 +635,7 @@ fn closing_hashes_written_code_without_reading_it_back() {
     let (deleted, restored, head) = (blocks_per_file / 4, blocks_per_file / 2, blocks_per_file + 4);
     let (_watch, written) = crate::file::raw::tests::watch_written();
     let (_directory, store, codes) = coded(
-        0,
+        Input::kept(0),
         |number| match number {
             number if number < deleted => Some(0),
             number if number < restored => None,
@@ -550,7 +652,7 @@ fn closing_hashes_written_code_without_reading_it_back() {
     let header = store.authority_set().head().unwrap().clone();
     let capture = store.code_history(&header, 0..=head, CallContext::Offchain, None).unwrap();
     assert_eq!(
-        capture.hashes().collect::<Vec<_>>(),
+        hashes(&capture),
         [
             (0..=deleted - 1, Some(crate::code::history::hash(&codes[0]))),
             (deleted..=restored - 1, None),
@@ -659,7 +761,7 @@ fn code_identity_reads_code_history_only() {
     }
     let capture = store.code_history(&head, 4091..=4092, CallContext::Offchain, None).unwrap();
     assert_eq!(
-        capture.hashes().collect::<Vec<_>>(),
+        hashes(&capture),
         [
             (4091..=4091, Some(crate::code::history::hash(&codes[0]))),
             (4092..=4092, Some(crate::code::history::hash(&codes[1]))),
@@ -714,7 +816,7 @@ fn code_history_keeps_an_open_tail_after_three_closed_ranges() {
     let head = store.authority_set().head().unwrap().clone();
     let capture = store.code_history(&head, first..=end, CallContext::Offchain, None).unwrap();
     assert_eq!(
-        capture.hashes().collect::<Vec<_>>(),
+        hashes(&capture),
         [
             (first..=upgrade - 1, Some(crate::code::history::hash(&codes[0]))),
             (upgrade..=end, Some(crate::code::history::hash(&codes[1]))),
@@ -803,7 +905,7 @@ fn native_code_history_is_kept_code_history() {
     let history = |states: RangeInclusive<u32>| {
         store
             .code_history(&finalized, states, CallContext::Offchain, None)
-            .map(|capture| capture.hashes().collect::<Vec<_>>())
+            .map(|capture| hashes(&capture))
     };
     assert_eq!(
         history(BLOCKS_PER_FILE - 4..=head).unwrap(),
@@ -907,7 +1009,7 @@ fn unchanged_code_crosses_adjacent_segments() {
     let history = || {
         store
             .code_history(&finalized, point..=point, CallContext::Offchain, None)
-            .map(|capture| capture.hashes().collect::<Vec<_>>())
+            .map(|capture| hashes(&capture))
     };
     assert_eq!(history().unwrap(), [(point..=point, expected)]);
 
@@ -935,8 +1037,8 @@ fn capture_outlives_replaced_sources() {
     let head = store.authority_set().head().unwrap().clone();
     let states = 4091..=head.header().number;
     let held = store.code_history(&head, states.clone(), CallContext::Offchain, None).unwrap();
-    let hashes = held.hashes().collect::<Vec<_>>();
-    assert_eq!(hashes.len(), 2);
+    let runs = hashes(&held);
+    assert_eq!(runs.len(), 2);
     assert_eq!(store.core().leased(), Some(4091));
     {
         let _closing = store.import_lock().upgradable_read();
@@ -944,9 +1046,9 @@ fn capture_outlives_replaced_sources() {
     }
     assert!(store.core().published.load().published.generations.is_empty());
     assert!(crate::store::tests::only_published(&store));
-    assert_eq!(held.hashes().collect::<Vec<_>>(), hashes);
+    assert_eq!(hashes(&held), runs);
     let latest = store.code_history(&head, states, CallContext::Offchain, None).unwrap();
-    assert_eq!(latest.hashes().collect::<Vec<_>>(), hashes);
+    assert_eq!(hashes(&latest), runs);
     let source = held.sources().next_back().unwrap().1.unwrap().clone();
     drop(held);
     assert_eq!(store.core().leased(), Some(4091));
@@ -1264,7 +1366,7 @@ fn code_identities_survive_reopen_and_pruning() {
     ];
     let rewritten = [180, 184];
     let (directory, store, codes) = coded(
-        0,
+        Input::kept(0),
         |number| writes[writes.partition_point(|(block, _)| *block <= number) - 1].1,
         &rewritten,
         |_| None,
@@ -1305,11 +1407,7 @@ fn code_identities_survive_reopen_and_pruning() {
     let rows = |opened: &Arc<Store>| crate::code::history::tests::identities(opened, 0..=head);
     let hashes = |store: &Arc<Store>, states| {
         let head = store.authority_set().head().unwrap().clone();
-        store
-            .code_history(&head, states, CallContext::Offchain, None)
-            .unwrap()
-            .hashes()
-            .collect::<Vec<_>>()
+        hashes(&store.code_history(&head, states, CallContext::Offchain, None).unwrap())
     };
     let expected = changes
         .iter()
@@ -1478,7 +1576,7 @@ fn heap_history(window: u32, writes: &[(u32, Option<Vec<u8>>)]) -> (usize, usize
     let value =
         |number: u32| writes[writes.partition_point(|(block, _)| *block <= number) - 1].1.clone();
     let (directory, store, _codes) =
-        coded(0, |_| Some(0), &[], value, head, Some(window), blocks_per_file);
+        coded(Input::kept(0), |_| Some(0), &[], value, head, Some(window), blocks_per_file);
     let identity = |bytes: &Option<Vec<u8>>| bytes.as_deref().and_then(HeapPages::identity);
     let written = writes.iter().map(|(block, bytes)| (*block, identity(bytes))).collect::<Vec<_>>();
     let rows = |store: &Arc<Store>| {

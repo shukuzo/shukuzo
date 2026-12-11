@@ -113,6 +113,19 @@ fn event<T: Encode>(phase: Phase, value: T) -> Vec<u8> {
         .encode()
 }
 
+/// The capture's code-entry hashes, each run of one hash as one interval.
+fn hashes(capture: &code::Capture) -> Vec<(core::ops::RangeInclusive<u32>, Option<H256>)> {
+    let mut runs: Vec<(core::ops::RangeInclusive<u32>, Option<H256>)> = Vec::new();
+    for (range, source) in capture.sources() {
+        let hash = source.map(code::Source::stored_hash);
+        match runs.last_mut() {
+            Some((run, last)) if *last == hash => *run = *run.start()..=*range.end(),
+            Some(_) | None => runs.push((range, hash)),
+        }
+    }
+    runs
+}
+
 fn runtime(spec: u32, name: &'static str) -> Vec<u8> {
     module(&[("Core_version", version(name, spec, 1, &[("Core", 4)]).encode())])
 }
@@ -1323,8 +1336,8 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
                         expected_blobs
                     );
                 }
-                let actual: Vec<_> = history
-                    .hashes()
+                let actual: Vec<_> = hashes(&history)
+                    .into_iter()
                     .flat_map(|(range, selected)| range.map(move |number| (number, selected)))
                     .collect();
                 let expected: Vec<_> = states
@@ -1553,10 +1566,7 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
         for call in [CallContext::Offchain, CallContext::Onchain] {
             let kept =
                 store.code_history(&head, range.clone(), call, Some(&crate::budget())).unwrap();
-            assert_eq!(
-                kept.hashes().collect::<Vec<_>>(),
-                [(range.clone(), Some(BlakeTwo256::hash(&old)))]
-            );
+            assert_eq!(hashes(&kept), [(range.clone(), Some(BlakeTwo256::hash(&old)))]);
             let kept =
                 code::prepare(kept.sources(), kept.context(), &mut kept.charge().unwrap()).unwrap();
             assert!(kept.iter().all(|run| run.selection.is_some()));
@@ -2913,7 +2923,7 @@ fn kept_code_hashes_do_not_execute_runtime() {
     for context in [CallContext::Offchain, CallContext::Onchain] {
         let source = store.code_history(&head, 1..=2, context, Some(&crate::budget())).unwrap();
         assert_eq!(
-            source.hashes().collect::<Vec<_>>(),
+            hashes(&source),
             vec![(1..=1, Some(BlakeTwo256::hash(&old))), (2..=2, Some(BlakeTwo256::hash(&new)))]
         );
         assert_eq!(made(), before, "{context:?}");

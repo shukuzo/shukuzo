@@ -1,6 +1,6 @@
 use crate::state::differences::Changes;
 use crate::state::intervals::{Intervals, Ranges};
-use crate::state::{Batches, Counters, Output, StateTable, trie};
+use crate::state::{Batches, Column, Counters, Output, StateTable, trie};
 use arrow::array::RecordBatch;
 use core::ops::{Range, RangeBounds};
 use datafusion::common::Result;
@@ -28,6 +28,8 @@ pub(crate) struct Execution {
     pub working: MemoryReservation,
     /// What the execution counts.
     pub counters: Arc<Counters>,
+    /// The columns the execution outputs.
+    pub columns: Arc<[Column]>,
 }
 
 pub(crate) fn batches(
@@ -55,6 +57,7 @@ pub(crate) fn batches(
             let mut batches = Batches {
                 output: &execution.source.output,
                 schema: &execution.source.schema,
+                columns: &execution.columns,
                 rows: match remaining {
                     Some(remaining) => batch_size.min(remaining),
                     None => batch_size,
@@ -183,6 +186,7 @@ fn select(
                         counters: Arc::clone(&execution.counters),
                     },
                     prefix,
+                    &execution.columns,
                     input_memory,
                     Arc::clone(active),
                 )?))

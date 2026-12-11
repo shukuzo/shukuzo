@@ -152,7 +152,7 @@ fn recipes(
         for (kind, physical) in recipes {
             if let Some(window) = window_typed {
                 let _ = history
-                    .declaration(entry, &window.metadata, physical)
+                    .declaration(entry, &window.declared.metadata, physical)
                     .map_err(external("latest history"))?;
             }
             sources.push(LatestSource {

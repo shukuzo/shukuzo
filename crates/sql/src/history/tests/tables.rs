@@ -761,6 +761,44 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
 }
 
 #[tokio::test]
+async fn changes_over_three_runtime_runs_keep_every_row_in_either_order() {
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let [first, second, third] = [1, 2, 3].map(|index| {
+        let mut other = pallet("Other", meta_type::<u8>());
+        other.storage = None;
+        other.index = index;
+        code(vec![pallet("Visible", meta_type::<u32>()), other])
+    });
+    // reason: block n is typed by the code of state n-1, so blocks 4094 to 4096 fall in three runs.
+    let states = [(&first, 1_u32), (&first, 2), (&second, 3), (&third, 4)]
+        .map(|(code, value)| {
+            BTreeMap::from([(CODE.to_vec(), code.clone()), (key.clone(), value.encode())])
+        })
+        .to_vec();
+    let setup =
+        tests::Setup { format: None, equal: false, snapshots: &[], aliases: &[], close: true };
+    let (_directory, store, _, _) =
+        tests::bootstrapped::<4>(first.clone(), states, Default::default(), &setup);
+    let mut session = tests::session(&store, 64 << 20).await;
+    for order in ["", " DESC", " DESC LIMIT 3"] {
+        let rows = tests::rows(
+            &mut session,
+            &format!(
+                "SELECT block, value FROM table_changes('Visible.Value', 4094, 4096) ORDER BY block{order}"
+            ),
+        )
+        .await;
+        let mut expected = vec![(4094, 2), (4095, 3), (4096, 4)];
+        if !order.is_empty() {
+            expected.reverse();
+        }
+        let blocks = rows.column(0).as_primitive::<UInt32Type>().values().iter().copied();
+        let values = rows.column(1).as_primitive::<UInt32Type>().values().iter().copied();
+        assert_eq!(blocks.zip(values).collect::<Vec<_>>(), expected, "{order}");
+    }
+}
+
+#[tokio::test]
 async fn storage_point_interprets_carried_bytes_under_its_current_declaration() {
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
     let before = code(vec![pallet("Visible", meta_type::<u16>())]);

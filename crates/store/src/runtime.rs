@@ -443,6 +443,10 @@ impl Prepared {
         self.typed.get().map(|(metadata, _)| metadata)
     }
 
+    pub(crate) const fn version(&self) -> &RuntimeVersion {
+        &self.version
+    }
+
     #[inline]
     fn requested(&self, call: Call) -> Requested<'_> {
         match call.0 {
@@ -950,9 +954,15 @@ impl Cache {
         hash: &[u8; DIGEST_BYTES],
         blob: impl FnOnce() -> Result<B, StoreError>,
     ) -> Result<Arc<Code>, StoreError> {
-        self.code_with(hash, blob, || {
-            self.store.upgrade().map(|store| stored(&store, hash)).transpose().map(Option::flatten)
-        })
+        self.code_with(hash, blob, || self.stored(hash))
+    }
+
+    /// What `runtimes/2` records for the code `hash` names.
+    pub(crate) fn stored(
+        &self,
+        hash: &[u8; DIGEST_BYTES],
+    ) -> Result<Option<Arc<Prepared>>, StoreError> {
+        self.store.upgrade().map(|store| stored(&store, hash)).transpose().map(Option::flatten)
     }
 
     /// A cache miss uses the caller's one lookup of prepared facts.

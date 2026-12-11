@@ -3,6 +3,7 @@
 use crate::arguments::Columns;
 use crate::error::external;
 use crate::events::Reader;
+use crate::storage;
 use crate::tables::Statement;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use core::ops::RangeInclusive;
@@ -317,35 +318,31 @@ fn aligned(
     match Domain::new_projected_charged(declarations, paths, charge) {
         Ok(domain) => Ok(domain),
         Err(error) if error.is_incompatible() => {
-            let Some(change) = crate::storage::disagreement(declarations, paths, charge)? else {
+            let Some(change) = storage::disagreement(declarations, paths, charge)? else {
                 return Err(external("dispatch error alignment")(error));
             };
             let before =
                 runs.get(change.before).expect("alignment compares its declarations").first;
-            let after = runs.get(change.after).expect("alignment compares its declarations").first;
-            let (early, late) = (spec(statement, before)?, spec(statement, after)?);
-            let member = change.member.join(".");
-            let path = if member.is_empty() {
-                String::from("error.value")
-            } else {
-                format!("error.value.{member}")
-            };
-            Err(DataFusionError::Plan(format!(
-                "cannot read extrinsics.{path} over blocks {} to {}: at block {after} the declaration changes from spec {early} to spec {late}",
-                blocks.start(),
-                blocks.end(),
-            )))
+            let at = runs.get(change.after).expect("alignment compares its declarations").first;
+            let earlier = storage::describe(declarations, change.before, &change.member, charge)?;
+            let later = storage::describe(declarations, change.after, &change.member, charge)?;
+            Err(storage::changed(
+                "extrinsics.error.value",
+                &change.member,
+                Some(blocks),
+                at,
+                (spec(statement, before)?, earlier),
+                (spec(statement, at)?, later),
+            ))
         }
         Err(error) => Err(external("dispatch error alignment")(error)),
     }
 }
 
 fn spec(statement: &Statement, block: u32) -> Result<u32> {
-    let (state, context) = shukuzo_store::code::state(block);
-    let found = statement
-        .preparation()?
-        .metadata_spec(state, context)
-        .map_err(external("extrinsic outcomes"))?;
+    let (state, _) = shukuzo_store::code::state(block);
+    let found =
+        statement.preparation()?.metadata_spec(state).map_err(external("extrinsic outcomes"))?;
     let Some((_, spec)) = found else {
         return Err(DataFusionError::Internal(format!("no outcome metadata at block {block}")));
     };

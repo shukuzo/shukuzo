@@ -9,6 +9,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursio
 use datafusion::common::{ParamValues, ScalarValue};
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool as _, PeakRecordingPool};
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties as _, SendableRecordBatchStream,
@@ -138,7 +139,6 @@ fn key(name: &str) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_index_batches_refuse_and_release_query_memory() {
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool as _};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::execution::session_state::SessionStateBuilder;
     use futures::StreamExt as _;
@@ -1768,6 +1768,35 @@ async fn remaining_state_intervals_follow_storage_keys() {
     .await;
     let actual: Vec<_> = batch.column(0).as_binary::<i32>().iter().map(Option::unwrap).collect();
     assert_eq!(actual, expected);
+}
+
+/// `key` alone and no column return the rows of the full state scan without holding its values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_projections_hold_only_their_columns() {
+    let value = vec![5_u8; 1 << 20];
+    let mut state = BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]);
+    state.extend((0..4_u8).map(|suffix| ([[7; 32].as_slice(), &[suffix]].concat(), value.clone())));
+    let states = vec![state.clone(), state.clone(), state];
+    let (_directory, store, headers, mut authority, _) =
+        tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    let head = Head::new(store);
+    let declared = head.declared(None, Vec::new()).await.unwrap().unwrap();
+    let scan = async |sql: &str| {
+        let pool = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(64 << 20))));
+        let memory = Arc::clone(&pool);
+        let mut session = head.served(&declared, memory, Vec::new()).unwrap();
+        (tests::rows(&mut session, sql).await, pool.peak_reserved())
+    };
+    let (full, full_peak) = scan("SELECT * FROM state").await;
+    let (keys, key_peak) = scan("SELECT key FROM state").await;
+    let (counted, _) = scan("SELECT count(*) FROM state").await;
+    assert_eq!(keys.column(0), full.column_by_name("key").unwrap());
+    assert_eq!(
+        counted.column(0).as_primitive::<arrow::datatypes::Int64Type>().values().as_ref(),
+        [i64::try_from(full.num_rows()).unwrap()]
+    );
+    assert!(key_peak + value.len() / 2 < full_peak, "{key_peak} against {full_peak}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

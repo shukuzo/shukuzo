@@ -329,11 +329,11 @@ async fn check_held_programs(relation: ProgramSource) {
     let typed = &source.inputs.first().unwrap().typed;
     let typed = typed.as_ref().unwrap();
     let full = if relation == ProgramSource::Storage {
-        typed.storage.as_ref().unwrap().value().field()
+        typed.declared.storage.as_ref().unwrap().value().field()
     } else {
-        typed.extrinsics.as_ref().unwrap().field()
+        typed.declared.extrinsics.as_ref().unwrap().field()
     };
-    let narrowed = crate::history::compiled(programs, &typed.metadata).unwrap();
+    let narrowed = crate::history::compiled(programs, &typed.declared.metadata).unwrap();
     let mut paths = Vec::new();
     selected_paths(full.data_type(), narrowed.field().data_type(), &mut Vec::new(), &mut paths);
     let held: usize = programs

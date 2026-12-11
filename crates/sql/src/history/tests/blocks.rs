@@ -1489,6 +1489,69 @@ async fn block_gather_bounds_four_oversized_native_bodies() {
     }
 }
 
+#[tokio::test]
+async fn code_hashes_follow_three_runtimes_both_ways() {
+    let codes = [1, 2, 3].map(|spec| {
+        metadata_code(
+            spec,
+            1,
+            metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new()).into(),
+        )
+    });
+    let states =
+        [0, 0, 1, 1, 2, 2].map(|code| BTreeMap::from([(CODE.to_vec(), codes[code].clone())]));
+    let (_directory, store, headers, mut authority, _document) =
+        setup(&states, json!({}), json!({}), 0);
+    for point in 1..states.len() {
+        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+    }
+    let stored = |block: usize| Some(BlakeTwo256::hash(&states[block][CODE]).0);
+    let hashes = |column: &ArrayRef| {
+        let column = column.as_fixed_size_binary();
+        (0..column.len())
+            .map(|row| {
+                column.is_valid(row).then(|| <[u8; 32]>::try_from(column.value(row)).unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    for batch_size in [1, 2, 4] {
+        let mut session = tests::session(&store, 64 << 20).await;
+        let config = session.state().config().clone().with_batch_size(batch_size);
+        *session.state_mut().config_mut() = config;
+        let context = tests::context(&session);
+        register(&context, &session, "blocks", 0..=5);
+        for direction in ["ASC", "DESC"] {
+            let mut blocks = (0..states.len()).collect::<Vec<_>>();
+            if direction == "DESC" {
+                blocks.reverse();
+            }
+            let rows = collect(
+                &context,
+                &format!(
+                    "SELECT number, stored_code_hash, state_code_hash, execution_code_hash FROM blocks ORDER BY number {direction}"
+                ),
+            )
+            .await;
+            let actual = (
+                rows.column(0).as_primitive::<UInt32Type>().values().to_vec(),
+                hashes(rows.column(1)),
+                hashes(rows.column(2)),
+                hashes(rows.column(3)),
+            );
+            let expected = (
+                blocks.iter().map(|block| u32::try_from(*block).unwrap()).collect::<Vec<_>>(),
+                blocks.iter().map(|block| stored(*block)).collect::<Vec<_>>(),
+                blocks.iter().map(|block| stored(*block)).collect::<Vec<_>>(),
+                blocks
+                    .iter()
+                    .map(|block| block.checked_sub(1).and_then(stored))
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(actual, expected, "batch size {batch_size}, {direction}");
+        }
+    }
+}
+
 fn register(context: &SessionContext, session: &Session, name: &str, blocks: RangeInclusive<u32>) {
     let prepared = tests::prepared(&session.tables().store, &session.tables().head);
     let _ =

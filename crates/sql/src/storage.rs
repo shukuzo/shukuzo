@@ -162,7 +162,9 @@ fn declaration(run: &Run) -> (u32, u32, Arc<Storage>) {
     (*run.span.start(), run.spec, Arc::clone(&run.storage))
 }
 
-pub(crate) use alignment::{BodyDeclaration, Disagreement, bodies, disagreement};
+pub(crate) use alignment::{
+    BodyDeclaration, Disagreement, bodies, changed, describe, describe_field, disagreement,
+};
 
 pub(crate) fn point_shape(
     statement: Option<&Statement>,

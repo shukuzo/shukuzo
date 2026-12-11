@@ -6,10 +6,11 @@ use std::sync::{Arc, OnceLock};
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
+use sp_version::RuntimeVersion;
 
 use crate::chain::Chain;
 use crate::finality::Finalized;
-use crate::runtime::Code;
+use crate::runtime::{Code, Metadata};
 use crate::state::FlatStorage;
 use crate::store::Lease;
 use crate::{Store, StoreError, runtime};
@@ -21,7 +22,7 @@ const HASH_BYTES: usize = 32;
 pub(crate) mod history;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Clone)]
 enum Kind {
@@ -150,6 +151,31 @@ impl Source {
             code,
         )))
     }
+
+    /// The metadata and spec version of the code this source selects, as `prepare` selects it
+    /// under any context, without its header; none where its code is absent. `runtimes/2`
+    /// answers by the stored code's hash, so code is read only where it records too little, and
+    /// only the selected code's metadata is derived.
+    pub fn declared(&self) -> Result<Option<(Metadata, u32)>, StoreError> {
+        let Reader { core, runtimes, charge, _lease: _ } = &*self.reader;
+        let hash = self.value.hash();
+        if let Some(facts) = runtimes.stored(&hash.0)? {
+            if let Some((_, code)) = replaced(&core.chain, runtimes, self.state, facts.version()) {
+                return declaration(&runtimes.attach(code)).map(Some);
+            }
+            if let Some(metadata) = facts.metadata() {
+                return Ok(Some((metadata.clone(), facts.version().spec_version)));
+            }
+        }
+        let Some(content) = self.content(charge.budget())? else { return Ok(None) };
+        let code = content.code(&hash, runtimes)?;
+        declaration(Kind::new(&core.chain, runtimes, self.state, code).code()).map(Some)
+    }
+}
+
+/// The metadata and spec version `code` declares.
+fn declaration(code: &Code) -> Result<(Metadata, u32), StoreError> {
+    Ok((code.metadata()?, code.version().spec_version))
 }
 
 /// Prepares all source intervals, coalescing equal selected runtimes after substitution; each run's
@@ -244,15 +270,15 @@ impl Capture {
         &self.reader.core.chain
     }
 
-    /// Committed code-entry hashes without compiling or substituting their contents, each run of
-    /// one hash as one interval, read from the captured sources without copying them.
-    pub fn hashes(&self) -> Hashes<'_> {
-        Hashes { pending: None, sources: self.sources.iter() }
-    }
-
     /// The captured sources, borrowed.
     pub fn sources(&self) -> Sources<'_> {
         Sources { sources: self.sources.iter() }
+    }
+
+    /// The captured source whose states hold `block`, with those states.
+    pub fn source(&self, block: u32) -> Option<(RangeInclusive<u32>, Option<&Source>)> {
+        let index = self.sources.partition_point(|(range, _)| *range.end() < block);
+        self.sources.get(index).filter(|(range, _)| range.contains(&block)).map(borrowed)
     }
 
     /// Opens the distinct runtime blobs in hash order. It sorts only their locations and
@@ -309,45 +335,12 @@ impl DoubleEndedIterator for Sources<'_> {
     }
 }
 
-/// Iterator over the code-entry hashes of a [`Capture`], returned by [`Capture::hashes`].
-#[derive(Debug, Clone)]
-pub struct Hashes<'capture> {
-    /// The run read past the end of the one returned last, whose hash differs from it.
-    pending: Option<(RangeInclusive<u32>, Option<H256>)>,
-    /// Captured sources not yet read.
-    sources: slice::Iter<'capture, (RangeInclusive<u32>, Option<Source>)>,
-}
-
-impl Iterator for Hashes<'_> {
-    type Item = (RangeInclusive<u32>, Option<H256>);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (mut range, hash) = self.pending.take().or_else(|| self.sources.next().map(hashed))?;
-        // Bound: every pass takes one source from `sources`.
-        for source in self.sources.by_ref() {
-            let (next, next_hash) = hashed(source);
-            if next_hash != hash {
-                self.pending = Some((next, next_hash));
-                break;
-            }
-            range = *range.start()..=*next.end();
-        }
-        Some((range, hash))
-    }
-}
-
 /// A captured source's states and the source, borrowed.
 fn borrowed(
     captured: &(RangeInclusive<u32>, Option<Source>),
 ) -> (RangeInclusive<u32>, Option<&Source>) {
     let (range, source) = captured;
     (range.clone(), source.as_ref())
-}
-
-/// A captured source's states and the hash of its code entry.
-fn hashed(captured: &(RangeInclusive<u32>, Option<Source>)) -> (RangeInclusive<u32>, Option<H256>) {
-    let (range, source) = captured;
-    (range.clone(), source.as_ref().map(|source| source.value.hash()))
 }
 
 /// Logical code-history facts, whose state lease survives physical file replacement.
@@ -693,18 +686,12 @@ impl Kind {
         number: u32,
         code: Arc<Code>,
     ) -> Self {
-        if let Some(replacement) = runtimes
-            .overrides()
-            .get(&code.version().spec_version)
-            .filter(|replacement| replacement.version().spec_name == code.version().spec_name)
-        {
-            return Self::Override(runtimes.attach(replacement));
-        }
-        match substitute(chain, number, &code) {
-            Some((from, substitute)) => {
-                Self::Substitute { from, code: runtimes.attach(substitute) }
-            }
+        match replaced(chain, runtimes, number, code.version()) {
             None => Self::Storage(code),
+            Some((None, replacement)) => Self::Override(runtimes.attach(replacement)),
+            Some((Some(from), replacement)) => {
+                Self::Substitute { from, code: runtimes.attach(replacement) }
+            }
         }
     }
 
@@ -729,16 +716,27 @@ impl Kind {
     }
 }
 
-pub(crate) fn substitute<'chain>(
-    chain: &'chain Chain,
+/// The code that replaces stored code of `version` at source state `number`: the operator's
+/// override of its spec, else the chain input's substitute, with the block it replaces from;
+/// `None` where the stored code runs.
+fn replaced<'input>(
+    chain: &'input Chain,
+    runtimes: &'input runtime::Cache,
     number: u32,
-    code: &Code,
-) -> Option<(u32, &'chain Arc<Code>)> {
+    version: &RuntimeVersion,
+) -> Option<(Option<u32>, &'input Arc<Code>)> {
+    if let Some(replacement) = runtimes
+        .overrides()
+        .get(&version.spec_version)
+        .filter(|replacement| replacement.version().spec_name == version.spec_name)
+    {
+        return Some((None, replacement));
+    }
     chain
         .substitutes()
-        .get(&code.version().spec_version)
+        .get(&version.spec_version)
         .filter(|(from, _)| number >= *from)
-        .map(|(from, code)| (*from, code))
+        .map(|(from, code)| (Some(*from), code))
 }
 
 /// The code selected at `head` for `context`: Offchain reads the head's own state; Onchain is the

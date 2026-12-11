@@ -266,9 +266,8 @@ fn unindexed(statement: &Statement, entry: &Entry, block: u32) -> Result<DataFus
         .typed(block..=preparation.head().header().number)
         .map_err(external("lookup"))?;
     let mut start = None;
-    for (run, state, context) in runs {
-        let Some(metadata) = preparation.metadata(state, context).map_err(external("lookup"))?
-        else {
+    for (run, state, _) in runs {
+        let Some(metadata) = preparation.metadata(state).map_err(external("lookup"))? else {
             start = None;
             continue;
         };

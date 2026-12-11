@@ -202,7 +202,7 @@ async fn a_batch_spanning_two_metadata_decodes_each_run_under_its_own() {
                     let typed = &input.typed;
                     let typed = typed.as_ref().unwrap();
                     assert!(
-                        typed.extrinsics.is_some(),
+                        typed.declared.extrinsics.is_some(),
                         "the range is typed by its newest metadata"
                     );
                     runs.extend(typed.runs.iter().map(|run| run.blocks.clone()));
@@ -412,6 +412,32 @@ async fn a_shadowing_cte_binds_each_scope_to_its_own_ranges() {
         assert_eq!(second.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 2);
         assert!(second.column(1).as_boolean().value(0));
     }
+}
+
+#[tokio::test]
+async fn a_nested_cte_binds_the_ranges_of_an_earlier_sibling() {
+    let (_directory, store, _, _) = upgraded_ledger();
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "WITH earlier AS (SELECT call FROM extrinsics WHERE block = 4094), \
+              wrapped AS ( \
+                  WITH calls AS (SELECT call FROM earlier) \
+                  SELECT variant(call, 'Ledger', 'Store') AS first_call FROM calls \
+              ), \
+              later AS (SELECT call FROM extrinsics WHERE block = 4095) \
+         SELECT wrapped.first_call, variant(later.call, 'Ledger', 'Store') AS second_call \
+         FROM wrapped CROSS JOIN later",
+    )
+    .await;
+    assert_eq!(rows.num_rows(), 1);
+    let first = rows.column(0).as_struct();
+    let second = rows.column(1).as_struct();
+    assert_eq!(first.num_columns(), 1);
+    assert_eq!(first.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 1);
+    assert_eq!(second.num_columns(), 2);
+    assert_eq!(second.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 2);
+    assert!(second.column(1).as_boolean().value(0));
 }
 
 #[tokio::test]

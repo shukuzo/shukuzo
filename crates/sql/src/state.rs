@@ -3,7 +3,7 @@ use crate::session::Depth;
 use crate::tables::Statement;
 use crate::{error::external, status, table};
 use arrow::array::{
-    ArrayBuilder as _, ArrayRef, BinaryBuilder, FixedSizeBinaryArray, RecordBatch, UInt64Array,
+    ArrayRef, BinaryBuilder, FixedSizeBinaryArray, RecordBatch, RecordBatchOptions, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use core::hash::{BuildHasher, Hash};
@@ -23,11 +23,9 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricsSet,
 };
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
-use futures::StreamExt as _;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_store::SeedableRandomState;
 use shukuzo_store::import::History;
@@ -182,6 +180,35 @@ enum Output {
     Diff,
 }
 
+/// A column of a state relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Genesis(H256),
+    Trie,
+    Key,
+    From,
+    To,
+    Old,
+    Value,
+}
+
+impl Output {
+    /// The relation's columns, in the order of its schema.
+    fn columns(&self) -> Vec<Column> {
+        match self {
+            Self::Intervals(genesis) => vec![
+                Column::Genesis(*genesis),
+                Column::Trie,
+                Column::Key,
+                Column::From,
+                Column::To,
+                Column::Value,
+            ],
+            Self::Diff => vec![Column::Trie, Column::Key, Column::Old, Column::Value],
+        }
+    }
+}
+
 impl fmt::Debug for StateTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StateTable").field("entries", &self.entries.len()).finish_non_exhaustive()
@@ -217,6 +244,14 @@ impl TableProvider for StateTable {
             MemoryConsumer::new("state selection").register(&state.runtime_env().memory_pool),
         );
         let child = child_spans(filters, prefix.len(), &selection)?;
+        let columns = self.output.columns();
+        let (schema, columns): (_, Arc<[Column]>) = match projection {
+            Some(projection) => (
+                Arc::new(self.schema.project(projection)?),
+                projection.iter().filter_map(|index| columns.get(*index).copied()).collect(),
+            ),
+            None => (Arc::clone(&self.schema), Arc::from(columns)),
+        };
         let source = Self {
             hasher: self.hasher,
             prefix: Arc::from(prefix),
@@ -231,12 +266,8 @@ impl TableProvider for StateTable {
             entries: Arc::clone(&self.entries),
             allocation: Arc::clone(&self.allocation),
             output: self.output.clone(),
-            schema: Arc::clone(&self.schema),
+            schema: Arc::clone(&schema),
             fetch: limit,
-        };
-        let schema = match projection {
-            Some(projection) => Arc::new(self.schema.project(projection)?),
-            None => Arc::clone(&self.schema),
         };
         let blocks =
             source.entries.first().map(|(_, span)| *span.start()..=(*span.end()).min(source.until));
@@ -253,7 +284,7 @@ impl TableProvider for StateTable {
         };
         Ok(Arc::new(Scan {
             fold: source,
-            projection: projection.cloned(),
+            columns,
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema),
                 Partitioning::UnknownPartitioning(partitions),
@@ -410,8 +441,10 @@ impl Counters {
 /// The plan of a fold, with a disjoint range of entries per partition.
 #[derive(Debug)]
 struct Scan {
+    /// The fold, whose schema is the projected one.
     fold: StateTable,
-    projection: Option<Vec<usize>>,
+    /// The projected columns, in the order of that schema.
+    columns: Arc<[Column]>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -480,6 +513,7 @@ impl ExecutionPlan for Scan {
             entries: first..end,
             working: MemoryConsumer::new("state").register(context.memory_pool()),
             counters: Arc::new(Counters::new(&self.metrics, partition)),
+            columns: Arc::clone(&self.columns),
         };
         let stream = table::stream(
             "state output",
@@ -489,19 +523,8 @@ impl ExecutionPlan for Scan {
                 Ok(batches::batches(execution, batch_size, Arc::clone(output), active))
             },
         );
-        let Some(projection) = self.projection.clone() else {
-            return Ok(make_cooperative(stream));
-        };
-        Ok(make_cooperative(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
-            stream.map(move |batch| projected(batch, &projection)),
-        ))))
+        Ok(make_cooperative(stream))
     }
-}
-
-/// `batch` with only the columns of `projection`.
-fn projected(batch: Result<RecordBatch>, projection: &[usize]) -> Result<RecordBatch> {
-    Ok(batch?.project(projection)?)
 }
 
 // reason: growth admission keeps conservative DataFusion table estimates until the fold ends.
@@ -607,7 +630,30 @@ pub(crate) fn payload_len(value: Option<&[u8]>) -> usize {
     }
 }
 
-/// Output columns accumulated until a batch is full.
+/// One output row; a batch keeps the columns its scan projects.
+struct Row<'row> {
+    trie: &'row [u8],
+    key: &'row [u8],
+    from: u64,
+    to: u64,
+    old: Option<&'row [u8]>,
+    value: Option<&'row [u8]>,
+}
+
+impl Row<'_> {
+    /// The bytes the row holds in `column`; none for a deletion and for the columns of other types.
+    const fn bytes(&self, column: &Column) -> Option<&[u8]> {
+        match column {
+            Column::Trie => Some(self.trie),
+            Column::Key => Some(self.key),
+            Column::Old => self.old,
+            Column::Value => self.value,
+            Column::Genesis(_) | Column::From | Column::To => None,
+        }
+    }
+}
+
+/// Output columns accumulated until a batch is full; a scan fills only the columns it projects.
 struct Columns {
     tries: BinaryBuilder,
     keys: BinaryBuilder,
@@ -615,12 +661,46 @@ struct Columns {
     stops: Vec<u64>,
     olds: BinaryBuilder,
     values: BinaryBuilder,
+    rows: usize,
     bytes: usize,
+}
+
+impl Columns {
+    fn append(&mut self, column: &Column, row: &Row<'_>) {
+        match column {
+            Column::Genesis(_) => {}
+            Column::Trie => self.tries.append_value(row.trie),
+            Column::Key => self.keys.append_value(row.key),
+            Column::From => self.starts.push(row.from),
+            Column::To => self.stops.push(row.to),
+            Column::Old => self.olds.append_option(row.old),
+            Column::Value => self.values.append_option(row.value),
+        }
+    }
+
+    /// The array of `column` over the rows appended so far.
+    fn finish(&mut self, column: &Column) -> Result<ArrayRef> {
+        Ok(match column {
+            Column::Genesis(genesis) => {
+                Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                    core::iter::repeat_n(Some(genesis.as_bytes()), self.rows),
+                    32,
+                )?)
+            }
+            Column::Trie => Arc::new(self.tries.finish()),
+            Column::Key => Arc::new(self.keys.finish()),
+            Column::From => Arc::new(UInt64Array::from(core::mem::take(&mut self.starts))),
+            Column::To => Arc::new(UInt64Array::from(core::mem::take(&mut self.stops))),
+            Column::Old => Arc::new(self.olds.finish()),
+            Column::Value => Arc::new(self.values.finish()),
+        })
+    }
 }
 
 struct Batches<'borrowed> {
     output: &'borrowed Output,
     schema: &'borrowed SchemaRef,
+    columns: &'borrowed [Column],
     rows: usize,
     open: Option<Columns>,
     memory: &'borrowed MemoryReservation,
@@ -666,8 +746,22 @@ impl Batches<'_> {
             stops: Vec::new(),
             olds: BinaryBuilder::with_capacity(0, 0),
             values: BinaryBuilder::with_capacity(0, 0),
+            rows: 0,
             bytes: 0,
         }))
+    }
+
+    /// Appends the projected columns of `row`, charging only the bytes they hold.
+    fn push(&mut self, row: &Row<'_>) -> Result<()> {
+        let projected = self.columns;
+        let size = projected.iter().map(|column| payload_len(row.bytes(column))).sum();
+        let columns = self.admit(size)?;
+        for column in projected {
+            columns.append(column, row);
+        }
+        columns.rows += 1;
+        columns.bytes += size;
+        Ok(())
     }
 
     /// Appends the interval `from..to` of `key` clamped to the range from `first`, where it
@@ -684,23 +778,8 @@ impl Batches<'_> {
         if !matches!(self.output, Output::Intervals(_)) || to <= u64::from(first) {
             return Ok(());
         }
-        let value_bytes = match value {
-            Some(value) => value.len(),
-            None => 0,
-        };
-        let columns = self.admit(trie.len() + key.len() + value_bytes)?;
-        columns.tries.append_value(trie);
-        columns.keys.append_value(key);
-        columns.starts.push(u64::from(from.max(first)));
-        columns.stops.push(to);
-        columns.values.append_option(value);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a deletion or absent value occupies no bytes"
-        )]
-        let size = key.len() + value.map_or(0, <[u8]>::len);
-        columns.bytes += size;
-        Ok(())
+        let from = u64::from(from.max(first));
+        self.push(&Row { trie, key, from, to, old: None, value })
     }
 
     fn change(
@@ -708,66 +787,35 @@ impl Batches<'_> {
         trie: &[u8],
         key: &[u8],
         old: Option<&[u8]>,
-        new: Option<&[u8]>,
+        value: Option<&[u8]>,
     ) -> Result<()> {
-        let old_bytes = match old {
-            Some(value) => value.len(),
-            None => 0,
-        };
-        let new_bytes = match new {
-            Some(value) => value.len(),
-            None => 0,
-        };
-        let columns = self.admit(trie.len() + key.len() + old_bytes + new_bytes)?;
-        columns.tries.append_value(trie);
-        columns.keys.append_value(key);
-        columns.olds.append_option(old);
-        columns.values.append_option(new);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a deletion or absent value occupies no bytes"
-        )]
-        let size = key.len() + old.map_or(0, <[u8]>::len) + new.map_or(0, <[u8]>::len);
-        columns.bytes += size;
-        Ok(())
+        self.push(&Row { trie, key, from: 0, to: 0, old, value })
     }
 
     fn remaining(&self) -> usize {
         match &self.open {
-            Some(columns) => self.rows.saturating_sub(columns.keys.len()),
+            Some(columns) => self.rows.saturating_sub(columns.rows),
             None => self.rows,
         }
     }
 
     fn ready(&self) -> bool {
-        self.open.as_ref().is_some_and(|columns| {
-            columns.keys.len() >= self.rows || columns.bytes >= table::BATCH_BYTES
-        })
+        self.open
+            .as_ref()
+            .is_some_and(|columns| columns.rows >= self.rows || columns.bytes >= table::BATCH_BYTES)
     }
 
     fn flush(&mut self) -> Result<Option<RecordBatch>> {
         let Some(mut columns) = self.open.take() else { return Ok(None) };
-        let count = columns.keys.len();
-        let arrays: Vec<ArrayRef> = match self.output {
-            Output::Intervals(genesis) => vec![
-                Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-                    core::iter::repeat_n(Some(genesis.as_bytes()), count),
-                    32,
-                )?),
-                Arc::new(columns.tries.finish()),
-                Arc::new(columns.keys.finish()),
-                Arc::new(UInt64Array::from(columns.starts)),
-                Arc::new(UInt64Array::from(columns.stops)),
-                Arc::new(columns.values.finish()),
-            ],
-            Output::Diff => vec![
-                Arc::new(columns.tries.finish()),
-                Arc::new(columns.keys.finish()),
-                Arc::new(columns.olds.finish()),
-                Arc::new(columns.values.finish()),
-            ],
-        };
-        let batch = RecordBatch::try_new(Arc::clone(self.schema), arrays)?;
+        let mut arrays = Vec::with_capacity(self.columns.len());
+        for column in self.columns {
+            arrays.push(columns.finish(column)?);
+        }
+        let batch = RecordBatch::try_new_with_options(
+            Arc::clone(self.schema),
+            arrays,
+            &RecordBatchOptions::new().with_row_count(Some(columns.rows)),
+        )?;
         self.memory.try_resize(batch.get_array_memory_size())?;
         Ok(Some(batch))
     }

@@ -33,7 +33,7 @@ pub(crate) fn bind(
     let mut binding = Binding {
         statement,
         prepared,
-        ctes: Vec::new(),
+        ctes: Ctes::new(),
         scopes: Vec::new(),
         variants,
         inputs: Vec::new(),
@@ -53,7 +53,8 @@ pub(crate) fn bind(
 struct Binding<'query> {
     statement: &'query Statement,
     prepared: &'query PreparedStatement,
-    ctes: Vec<Ctes>,
+    /// The columns of every CTE definition bound so far.
+    ctes: Ctes,
     scopes: Vec<Vec<Relation>>,
     variants: Variants,
     inputs: Vec<super::Input>,
@@ -61,38 +62,42 @@ struct Binding<'query> {
 }
 
 impl Binding<'_> {
-    fn ctes(&self, query: &Query, mut ctes: Ctes, depth: Depth) -> Result<Ctes> {
-        let Some(below) = depth.descend() else { return Ok(ctes) };
+    /// Binds the columns of each CTE `query` defines that `ctes` does not hold yet.
+    fn define(&self, query: &Query, ctes: &mut Ctes, depth: Depth) -> Result<()> {
+        let Some(below) = depth.descend() else { return Ok(()) };
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
-                let mut columns = self.query(&cte.query, &ctes, below)?;
+                let definition = core::ptr::from_ref::<Query>(cte.query.as_ref()).addr();
+                if ctes.contains_key(&definition) {
+                    continue;
+                }
+                let mut columns = self.query(&cte.query, ctes, below)?;
                 rename(&mut columns, &cte.alias);
-                let _ =
-                    ctes.insert(core::ptr::from_ref::<Query>(cte.query.as_ref()).addr(), columns);
+                let _ = ctes.insert(definition, columns);
             }
         }
-        Ok(ctes)
+        Ok(())
     }
 
-    fn query(&self, query: &Query, ctes: &Ctes, depth: Depth) -> Result<Columns> {
+    fn query(&self, query: &Query, ctes: &mut Ctes, depth: Depth) -> Result<Columns> {
         self.query_with_outer(query, ctes, depth, &[])
     }
 
     fn query_with_outer(
         &self,
         query: &Query,
-        ctes: &Ctes,
+        ctes: &mut Ctes,
         depth: Depth,
         outer: &[Relation],
     ) -> Result<Columns> {
-        let ctes = self.ctes(query, ctes.clone(), depth)?;
-        self.output(&query.body, &ctes, depth, outer)
+        self.define(query, ctes, depth)?;
+        self.output(&query.body, ctes, depth, outer)
     }
 
     fn output(
         &self,
         body: &SetExpr,
-        ctes: &Ctes,
+        ctes: &mut Ctes,
         depth: Depth,
         outer: &[Relation],
     ) -> Result<Columns> {
@@ -119,7 +124,7 @@ impl Binding<'_> {
         }
     }
 
-    fn sources(&self, select: &Select, ctes: &Ctes, depth: Depth) -> Result<Vec<Relation>> {
+    fn sources(&self, select: &Select, ctes: &mut Ctes, depth: Depth) -> Result<Vec<Relation>> {
         let mut sources = Vec::new();
         for factor in arguments::select_sources(select) {
             self.push_relation(factor, ctes, depth, &mut sources)?;
@@ -130,7 +135,7 @@ impl Binding<'_> {
     fn push_relation(
         &self,
         factor: &TableFactor,
-        ctes: &Ctes,
+        ctes: &mut Ctes,
         depth: Depth,
         sources: &mut Vec<Relation>,
     ) -> Result<()> {
@@ -160,7 +165,7 @@ impl Binding<'_> {
     fn relation(
         &self,
         factor: &TableFactor,
-        ctes: &Ctes,
+        ctes: &mut Ctes,
         depth: Depth,
     ) -> Result<Option<Relation>> {
         let Some(below) = depth.descend() else { return Ok(None) };
@@ -222,14 +227,15 @@ impl Binding<'_> {
                 "variant requires three positional arguments",
             )));
         };
-        let Some(ctes) = self.ctes.last() else { return Ok(()) };
+        let mut ctes = core::mem::take(&mut self.ctes);
         let mut blocks = Ranges::new();
         for sources in self.scopes.iter().rev() {
-            blocks = ranges(self, input, sources, &[], ctes, Depth::ROOT)?;
+            blocks = ranges(self, input, sources, &[], &mut ctes, Depth::ROOT)?;
             if !blocks.is_empty() {
                 break;
             }
         }
+        self.ctes = ctes;
         let runs = if let Some(runs) = self.runs.get(&blocks) {
             Arc::clone(runs)
         } else {
@@ -249,35 +255,35 @@ impl VisitorMut for Binding<'_> {
     type Break = DataFusionError;
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        let parent = self.ctes.last().cloned().unwrap_or(Ctes::new());
-        let ctes = match self.ctes(query, parent, Depth::ROOT) {
-            Ok(ctes) => ctes,
-            Err(error) => return ControlFlow::Break(error),
-        };
+        let mut ctes = core::mem::take(&mut self.ctes);
+        if let Err(error) = self.define(query, &mut ctes, Depth::ROOT) {
+            return ControlFlow::Break(error);
+        }
         let ordering = if query.order_by.is_some()
             && let SetExpr::Select(select) = query.body.as_ref()
         {
-            match self.sources(select, &ctes, Depth::ROOT) {
+            match self.sources(select, &mut ctes, Depth::ROOT) {
                 Ok(sources) => sources,
                 Err(error) => return ControlFlow::Break(error),
             }
         } else {
             Vec::new()
         };
-        self.ctes.push(ctes);
+        self.ctes = ctes;
         self.scopes.push(ordering);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<Self::Break> {
-        let _ = self.ctes.pop();
         let _ = self.scopes.pop();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
-        let ctes = self.ctes.last().expect("the containing query has a scope");
-        match self.sources(select, ctes, Depth::ROOT) {
+        let mut ctes = core::mem::take(&mut self.ctes);
+        let sources = self.sources(select, &mut ctes, Depth::ROOT);
+        self.ctes = ctes;
+        match sources {
             Ok(sources) => {
                 self.scopes.push(sources);
                 ControlFlow::Continue(())
@@ -304,7 +310,7 @@ fn project(
     select: &Select,
     sources: &[Relation],
     outer: &[Relation],
-    ctes: &Ctes,
+    ctes: &mut Ctes,
     depth: Depth,
 ) -> Result<Columns> {
     let mut columns = Vec::new();
@@ -396,7 +402,7 @@ fn ranges(
     expr: &Expr,
     sources: &[Relation],
     outer: &[Relation],
-    ctes: &Ctes,
+    ctes: &mut Ctes,
     depth: Depth,
 ) -> Result<Ranges> {
     let mut used = Used { binding, sources, outer, ctes, ranges: Ranges::new(), depth, skip: 0 };
@@ -410,7 +416,7 @@ struct Used<'query, 'prepared> {
     binding: &'query Binding<'prepared>,
     sources: &'query [Relation],
     outer: &'query [Relation],
-    ctes: &'query Ctes,
+    ctes: &'query mut Ctes,
     ranges: Ranges,
     depth: Depth,
     skip: usize,

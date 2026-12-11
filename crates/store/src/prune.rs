@@ -114,9 +114,9 @@ pub(crate) fn kept(
 }
 
 /// Holds closing for at most two catalogue selections, each with one preparation per distinct
-/// typed interval, followed by one selected-file read/commit/unlink pass, and returns the window's first
-/// block. A second revision change returns `None`, pruning nothing, so finality cannot keep the
-/// closing slot indefinitely; the next closing prunes again.
+/// typed interval and one read of the files it removes, followed by one commit/unlink pass, and
+/// returns the window's first block. A second revision change returns `None`, pruning nothing, so
+/// finality cannot keep the closing slot indefinitely; the next closing prunes again.
 ///
 /// Every removal commits under the removal claim over the leases of the blocks whose history it
 /// removes, the blocks below the window's first block. A fresh such lease waits out the pass's
@@ -325,15 +325,8 @@ fn derive_points(
             derived.push(None);
             continue;
         };
-        let record = files.get(&(kind.clone(), *from)).expect("the selection read this file");
-        let pin = crate::pin::open_row(
-            store.core(),
-            &store.chain().genesis_hash(),
-            kind,
-            *from,
-            record.record(),
-        )?;
-        let reader = pin.into_sized()?;
+        let row = files.get(&(kind.clone(), *from)).expect("the selection read this file");
+        let reader = row.held(&store.chain().genesis_hash(), kind).owned().into_sized()?;
         derived.push(crate::point::derive(reader, storage, *from, None)?);
     }
     Ok(derived)
@@ -648,6 +641,9 @@ fn selected(
     // reason: only records outside every public window and prerequisite can become replay-only.
     let replay = separate_replay(store, &published, &mut remove, start, closing, &runtime_code)?;
     drop(published);
+    // reason: the captured catalogue owns the removed files' identities, so their keys are read
+    // before readers are excluded; a selection gone stale derives in vain and selects again.
+    let derived = derive_points(store, &files, &remove)?;
     let files_guard = store.core().files.write();
     if store.core().published.load().published.revision != revision {
         return retired(store, &files_guard).map(|()| None);
@@ -655,7 +651,6 @@ fn selected(
     if remove.is_empty() && !abandons && replay.hidden.is_empty() {
         return retired(store, &files_guard).map(|()| Some(start));
     }
-    let derived = derive_points(store, &files, &remove)?;
     // reason: the captured catalogue owns the selected identities, which retire only once the
     // last publication naming them drops, before this run's unlink pass.
     drop(files);
@@ -1115,11 +1110,15 @@ fn ends_below(joined: &[RangeInclusive<u32>], record: &file::Record, start: u32)
 /// a kept file leaves the directory, whether pruning abandoned a pending record, its identity
 /// retired or a crash left it unreferenced. A packed file holds
 /// the regions of several rows, so it leaves only with the last row naming it. Only a removal
-/// changes the directory's names, so only a removal syncs it.
+/// changes the directory's names, so only a removal syncs it. No files, no read.
 pub(crate) fn unlink(
     store: &Store,
     files: impl IntoIterator<Item = sp_core::H256>,
 ) -> Result<(), StoreError> {
+    let mut files = files.into_iter().peekable();
+    if files.peek().is_none() {
+        return Ok(());
+    }
     let read = store.core().db.begin_read()?;
     let mut referenced = BTreeSet::new();
     for table in [FILES, crate::store::PENDING] {

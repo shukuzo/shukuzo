@@ -482,8 +482,8 @@ fn fields(
         None,
     )
     .unwrap();
-    let (state, context) = shukuzo_store::code::state(*blocks.end());
-    let metadata = preparation.metadata(state, context).unwrap().unwrap();
+    let (state, _) = shukuzo_store::code::state(*blocks.end());
+    let metadata = preparation.metadata(state).unwrap().unwrap();
     match entry {
         Entry::Main(_) => match tables.store.storage(&metadata, &entry).unwrap() {
             Some(storage) => storage.fields(),
@@ -2067,14 +2067,16 @@ async fn typed_output_releases_finished_decoder_workspace() {
     );
     let fields = crate::table::views(&storage.fields());
     let typed = Some(history::Typed {
-        metadata,
-        storage: Some(storage),
-        extrinsics: None,
+        declared: history::Declared {
+            metadata,
+            storage: Some(storage),
+            extrinsics: None,
+            projection: None,
+        },
         prefix: Vec::new(),
         aligned: None,
         removed: None,
         columns: None,
-        projection: None,
         runs: Arc::from([]),
     });
     let values: Vec<_> = (0..4).map(|_| Wide::Eight([3; 512])).collect();

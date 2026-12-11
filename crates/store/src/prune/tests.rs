@@ -1,5 +1,6 @@
 use core::num::NonZeroU32;
 use core::ops::RangeInclusive;
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
@@ -626,7 +627,17 @@ fn pruning_refuses_an_unreadable_file() {
         }
         let published = store.core().published.load_full();
         let database = fs::read(directory.path().join("store.redb")).unwrap();
-        let result = store.prune();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let received = thread::scope(|scope| {
+            let reading = store.core().files.read();
+            let _ = scope.spawn(|| sender.send(store.prune()).unwrap());
+            let received = receiver.recv_timeout(Duration::from_secs(30));
+            drop(reading);
+            received
+        });
+        let Ok(result) = received else {
+            panic!("{damage}: pruning must refuse while a reader holds the files");
+        };
         assert!(
             matches!(
                 result,
@@ -1230,6 +1241,17 @@ fn empty_retirement_queue_needs_no_catalogue_transaction() {
     let _ = transaction.delete_table(FILES).unwrap();
     transaction.commit().unwrap();
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
+}
+
+/// An unlink of no files has no references to read.
+#[test]
+fn an_empty_unlink_reads_no_catalogue() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = open(directory.path(), None);
+    let transaction = store.core().db.begin_write().unwrap();
+    let _ = transaction.delete_table(FILES).unwrap();
+    transaction.commit().unwrap();
+    crate::prune::unlink(&store, []).unwrap();
 }
 
 /// Every flat row's key and row.

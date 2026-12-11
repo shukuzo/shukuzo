@@ -1,7 +1,7 @@
 use crate::error::{SqlError, external};
 use crate::history;
 use crate::state::read::{Read, Window};
-use crate::state::{Counters, Keys, Latest, payload_len};
+use crate::state::{Column, Counters, Keys, Latest, payload_len};
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result};
@@ -57,6 +57,8 @@ pub(crate) struct Intervals {
 
 struct Fold {
     keys: Keys,
+    /// Whether the scan outputs values; without them the fold keeps only their presence.
+    values: bool,
     first: u32,
     pending: VecDeque<Interval>,
     slots: MemoryReservation,
@@ -87,6 +89,7 @@ impl Intervals {
         entry: Entry,
         ranges: Ranges,
         prefix: Arc<[u8]>,
+        columns: &[Column],
         working: MemoryReservation,
         active: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Self> {
@@ -111,6 +114,7 @@ impl Intervals {
             input: Input::Read(Box::new(input)),
             fold: Fold {
                 keys: Keys { latest, absent },
+                values: columns.contains(&Column::Value),
                 first,
                 pending: VecDeque::new(),
                 slots: working.new_empty(),
@@ -228,7 +232,7 @@ impl Fold {
     }
 
     fn write(&mut self, version: &Version<'_>) -> Result<()> {
-        let value = version.value.map(|value| value.bytes);
+        let value = version.value.map(|value| if self.values { value.bytes } else { &[][..] });
         self.keys.admit(1, version.key.len() + payload_len(value), &self.payload, &self.working)?;
         Self::reserve_intervals(&mut self.pending, &self.slots)?;
         let unused = self.keys.step(version.key, version.block, value, |key, from, to, held| {

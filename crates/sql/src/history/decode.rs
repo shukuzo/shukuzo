@@ -1,5 +1,5 @@
 use crate::history::native::exhausted;
-use crate::history::{Programs, Typed, compiled};
+use crate::history::{Declared, Programs, Typed, compiled};
 use crate::{error::external, table};
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
@@ -148,10 +148,13 @@ fn after_range(block: u32) -> DataFusionError {
 
 fn value_selection(
     value_paths: Option<&Programs>,
-    typed: Option<&Typed>,
+    declared: Option<&Declared>,
 ) -> Result<Option<Arc<schema::Selected>>> {
     // reason: a value selection compiles only for a typed input; without either side there is none.
-    value_paths.zip(typed).map(|(programs, typed)| compiled(programs, &typed.metadata)).transpose()
+    value_paths
+        .zip(declared)
+        .map(|(programs, declared)| compiled(programs, &declared.metadata))
+        .transpose()
 }
 
 /// Decodes one delivery of `entry`'s versions into batches of at most the decoding's size.
@@ -173,37 +176,29 @@ fn decode(
     decoding: &mut Decoding<'_>,
     out: &mut Vec<RecordBatch>,
 ) -> Result<()> {
-    let Some(typed) = typed.filter(|typed| !typed.runs.is_empty()) else {
-        return run(rows, entry, typed, decoding, out);
-    };
+    let Some(typed) = typed else { return run(rows, entry, None, decoding, out) };
+    if typed.runs.is_empty() {
+        return run(rows, entry, Some((typed, &typed.declared)), decoding, out);
+    }
     let mut rest = rows;
     while let Some(first) = rest.first() {
         let index = run_of(typed, first.block)?;
-        let mut length = 1;
-        for row in rest.get(1..).unwrap_or(&[]) {
-            if run_of(typed, row.block)? != index {
-                break;
-            }
-            length += 1;
-        }
-        let Some((group, after)) = rest.split_at_checked(length) else {
-            unreachable!("a run holds rows of the rest")
-        };
         let Some(selected) = typed.runs.get(index) else {
             unreachable!("a run index comes from a position in the runs")
         };
-        let typed = Typed {
-            metadata: selected.metadata.clone(),
-            storage: selected.storage.clone(),
-            extrinsics: selected.extrinsics.clone(),
-            prefix: typed.prefix.clone(),
-            aligned: typed.aligned.clone(),
-            removed: typed.removed.clone(),
-            columns: typed.columns.clone(),
-            projection: selected.projection.clone(),
-            runs: Arc::from([]),
+        // reason: a run types the blocks after the previous run's end through its own.
+        let previous = index.checked_sub(1).and_then(|previous| typed.runs.get(previous));
+        let length = rest
+            .iter()
+            .take_while(|row| {
+                row.block <= *selected.blocks.end()
+                    && previous.is_none_or(|previous| row.block > *previous.blocks.end())
+            })
+            .count();
+        let Some((group, after)) = rest.split_at_checked(length) else {
+            unreachable!("a run holds rows of the rest")
         };
-        run(group, entry, Some(&typed), decoding, out)?;
+        run(group, entry, Some((typed, &selected.declared)), decoding, out)?;
         rest = after;
     }
     Ok(())
@@ -213,14 +208,14 @@ fn decode(
 fn run(
     rows: &[Version<'_>],
     entry: &Entry,
-    typed: Option<&Typed>,
+    typed: Option<(&Typed, &Declared)>,
     decoding: &mut Decoding<'_>,
     out: &mut Vec<RecordBatch>,
 ) -> Result<()> {
-    if let Some(typed) = typed
-        && let Some(storage) = typed.storage.as_ref()
+    if let Some((typed, declared)) = typed
+        && let Some(storage) = declared.storage.as_ref()
     {
-        return stored(rows, entry, typed, storage, decoding, out);
+        return stored(rows, entry, (typed, declared), storage, decoding, out);
     }
     imported(rows, entry, typed, decoding, out)
 }
@@ -228,26 +223,28 @@ fn run(
 /// The run that types a version of `block`.
 fn run_of(typed: &Typed, block: u32) -> Result<usize> {
     // reason: the range's first run types a retained value written before the range.
-    let Some(found) = typed.runs.iter().position(|run| block <= *run.blocks.end()) else {
+    let found = typed.runs.partition_point(|run| *run.blocks.end() < block);
+    if found == typed.runs.len() {
         return Err(after_range(block));
-    };
+    }
     Ok(found)
 }
 
 fn stored(
     rows: &[Version<'_>],
     entry: &Entry,
-    typed: &Typed,
+    typing: (&Typed, &Declared),
     storage: &Arc<schema::Storage>,
     decoding: &mut Decoding<'_>,
     out: &mut Vec<RecordBatch>,
 ) -> Result<()> {
+    let (typed, declared) = typing;
     if typed.columns.as_ref().is_some_and(|columns| columns.is_empty()) {
         return push_counted(rows.len(), decoding, out);
     }
     let mut charge = decoding.decoded.split(0);
     let limit = Some(decoding.batch_size);
-    let mut batches = match &typed.projection {
+    let mut batches = match &declared.projection {
         Some(Recipe::Storage(projection)) => {
             projection.versions(rows, entry, limit, charge.split(0))
         }
@@ -255,7 +252,7 @@ fn stored(
             rows,
             entry,
             typed.columns.as_deref(),
-            value_selection(decoding.value_paths, Some(typed))?,
+            value_selection(decoding.value_paths, Some(declared))?,
             limit,
             charge.split(0),
         ),
@@ -271,7 +268,7 @@ fn stored(
 fn imported(
     rows: &[Version<'_>],
     entry: &Entry,
-    typed: Option<&Typed>,
+    typed: Option<(&Typed, &Declared)>,
     decoding: &mut Decoding<'_>,
     out: &mut Vec<RecordBatch>,
 ) -> Result<()> {
@@ -280,18 +277,18 @@ fn imported(
     } else {
         shukuzo_store::import::Empty::Include
     };
-    let columns = typed.and_then(|typed| typed.columns.as_ref());
+    let columns = typed.and_then(|(typed, _)| typed.columns.as_ref());
     if columns.is_some_and(|columns| columns.is_empty()) {
         let count = shukuzo_store::import::count(entry, rows, mode).map_err(external("history"))?;
         return push_counted(count, decoding, out);
     }
     let mut raw = decoding.decoded.split(0);
-    if let Some(typed) = typed
-        && let Some(Recipe::Body(projection)) = &typed.projection
+    if let Some((typed, declared)) = typed
+        && let Some(Recipe::Body(projection)) = &declared.projection
     {
         let charge = raw.split(0);
         let batches = projection.versions(rows, mode, raw).map_err(external("history"))?;
-        return push_bodies(batches, Some(typed), decoding, charge, out);
+        return push_bodies(batches, typed, decoding, charge, out);
     }
     let bytes = shukuzo_store::import::batch_bytes(entry, rows).map_err(external("history"))?;
     raw.grow(bytes).map_err(StoreError::from).map_err(external("history"))?;
@@ -302,9 +299,11 @@ fn imported(
     };
     let batch =
         shukuzo_store::import::batch(entry, rows, keys, mode).map_err(external("history"))?;
-    if let Some(extrinsics) = typed.and_then(|typed| typed.extrinsics.as_ref()) {
+    if let Some((typed, declared)) = typed
+        && let Some(extrinsics) = declared.extrinsics.as_ref()
+    {
         let charge = raw.split(0);
-        let selected = value_selection(decoding.value_paths, typed)?;
+        let selected = value_selection(decoding.value_paths, Some(declared))?;
         let batches =
             schema::decode_extrinsics_selected(batch, extrinsics, columns.cloned(), selected, raw)
                 .map_err(external("history"))?;
@@ -317,12 +316,12 @@ fn imported(
 /// Decodes every window of `batches` into `out`, each charged to its own part of `charge`.
 fn push_bodies(
     mut batches: schema::ExtrinsicBatches<'_>,
-    typed: Option<&Typed>,
+    typed: &Typed,
     decoding: &Decoding<'_>,
     mut charge: Charge,
     out: &mut Vec<RecordBatch>,
 ) -> Result<()> {
-    let aligned = typed.and_then(|typed| typed.aligned.as_deref());
+    let aligned = typed.aligned.as_deref();
     loop {
         let mut window = charge.split(0);
         let Some(batch) = batches.read(&mut window).map_err(external("history"))? else {

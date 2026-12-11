@@ -3950,7 +3950,7 @@ pub(crate) mod tests {
                 )
                 .expect("code history copies only its requested entry");
             assert_eq!(
-                captured.hashes().collect::<Vec<_>>(),
+                crate::code::tests::hashes(&captured),
                 [(number..=number, Some(H256(store.chain().code().hash())))],
             );
         }
