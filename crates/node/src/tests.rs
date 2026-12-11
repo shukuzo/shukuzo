@@ -6,22 +6,12 @@ use std::sync::Arc;
 pub(crate) const RANDOMNESS: shukuzo_store::Randomness =
     shukuzo_store::Randomness { identity: [0x70; 32] };
 
-/// One process-owned executor; clones share the SDK runtime cache and the build's compiled artifacts.
-pub(crate) fn executor() -> shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions> {
-    static EXECUTOR: std::sync::LazyLock<
-        shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions>,
-    > = std::sync::LazyLock::new(|| {
-        shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES)
-    });
-    EXECUTOR.clone()
-}
-
 pub(crate) fn chain(
     hard_forks: &[sc_consensus_grandpa::AuthoritySetHardFork<shukuzo_core::block::Block>],
 ) -> Request {
     Request::new(
         &shukuzo_test_support::spec::small(hard_forks),
-        &executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap()
@@ -99,7 +89,7 @@ pub(crate) fn closing_store_over(
     let next = history::child(initial.genesis(), initial.genesis().state_root);
     let (chain, storage) = Request::new(
         &spec::small(&[spec::small_genesis(), spec::fork(1, (next.hash(), 1))]),
-        &executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();

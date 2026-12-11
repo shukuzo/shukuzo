@@ -400,7 +400,7 @@ mod tests {
         if store.head().is_none() {
             let (_, storage) = crate::chain::Request::new(
                 &spec::small(&forks),
-                &crate::chain::tests::executor(),
+                &runtime::executor(),
                 core::num::NonZeroU32::new(32),
             )
             .unwrap();

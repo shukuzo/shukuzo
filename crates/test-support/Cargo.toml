@@ -23,6 +23,7 @@ frame-metadata = { workspace = true, features = ["current", "decode"] }
 hex.workspace = true
 parity-scale-codec.workspace = true
 sc-consensus-grandpa.workspace = true
+sc-executor-common.workspace = true
 sc-network = { workspace = true, optional = true }
 sc-service = { workspace = true, optional = true }
 scale-info = { workspace = true, features = ["derive"] }
@@ -42,7 +43,6 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"], optiona
 tracing = { workspace = true, features = ["std"] }
 tracing-log = { workspace = true, features = ["log-tracer", "std"] }
 tracing-subscriber = { workspace = true, features = ["registry", "env-filter", "std"] }
-sp-wasm-interface = { workspace = true, features = ["std"] }
 wat.workspace = true
 zstd.workspace = true
 

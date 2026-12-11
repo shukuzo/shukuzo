@@ -2,7 +2,7 @@
 //! memory sizes. The direct Wasmtime call uses the same heap, input allocation and output copy.
 
 use crate::runtime::call;
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, compiled, host, runtime};
+use crate::{HEAP_PAGES, KEPT, LIVE, compiled, host, runtime};
 use sc_allocator::FreeingBumpHeapAllocator;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use sc_executor_common::wasm_runtime::HeapAllocStrategy;
@@ -17,7 +17,7 @@ const PAGE: usize = 65536;
 const CALLS: u32 = 1024;
 
 pub(crate) fn run() {
-    let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     let engine = compiled::engine(None);
     let mut ext = BasicExternalities::new_empty();

@@ -1,4 +1,4 @@
-use crate::support::executor;
+use shukuzo_test_support::runtime::executor;
 
 use frame_metadata::RuntimeMetadataPrefixed;
 use parity_scale_codec::{DecodeAll as _, Encode as _};

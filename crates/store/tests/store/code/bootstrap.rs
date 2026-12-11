@@ -1,7 +1,7 @@
 use crate::code::metadata_code;
 use crate::code::written::open;
-use crate::support::executor;
 use core::assert_matches;
+use shukuzo_test_support::runtime::executor;
 use std::sync::Arc;
 
 use frame_decode::storage::encode_storage_key_prefix;

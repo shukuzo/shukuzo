@@ -1,4 +1,3 @@
-use crate::support::executor;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use rayon::ThreadPoolBuilder;
 use sc_consensus_grandpa::AuthoritySetHardFork;
@@ -13,7 +12,7 @@ use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::chain::{Request, Spec};
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{ErrorKind, Store, StoreError};
-use shukuzo_test_support::runtime::{module, version};
+use shukuzo_test_support::runtime::{executor, module, version};
 use sp_consensus_grandpa::AuthorityList;
 use sp_core::{H256, ed25519};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};

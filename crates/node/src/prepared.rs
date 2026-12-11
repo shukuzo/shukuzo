@@ -4,7 +4,6 @@ use sc_client_api::{CallExecutor as _, execution_extensions::ExecutionExtensions
 use sc_consensus::{BlockCheckParams, BlockImport, BlockImportParams, ImportResult, StateAction};
 use sc_service::{ClientConfig, client::LocalCallExecutor};
 use shukuzo_core::block::Block;
-use shukuzo_store::runtime::HostFunctions;
 use shukuzo_store::{Store, prepare};
 use sp_api::{ApiExt as _, CallApiAt, CallApiAtParams, ConstructRuntimeApi, Core as _};
 use sp_consensus::BlockStatus;
@@ -13,8 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::watch;
 
-type Executor =
-    LocalCallExecutor<Block, prepare::Backend, shukuzo_executor::Executor<HostFunctions>>;
+type Executor = LocalCallExecutor<Block, prepare::Backend, shukuzo_executor::Executor>;
 /// The head block currently executing and when execution started, absent when idle.
 pub type HeadExecuting = watch::Receiver<Option<(u32, Instant)>>;
 pub(crate) struct RuntimeCalls {

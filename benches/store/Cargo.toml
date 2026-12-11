@@ -19,7 +19,6 @@ rayon.workspace = true
 redb.workspace = true
 sc-client-api.workspace = true
 sc-client-db = { workspace = true, features = ["test-helpers"] }
-sc-executor.workspace = true
 scale-info = { workspace = true, features = ["derive", "serde"] }
 serde_json = { workspace = true, features = ["raw_value", "std"] }
 shukuzo-allocator.workspace = true

@@ -10,15 +10,13 @@ use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::Requested;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::runtime::{HostFunctions, Metadata};
+use shukuzo_store::runtime::Metadata;
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::directory::Scratch;
 use sp_core::traits::CallContext;
 
 pub(crate) fn store() -> (Scratch, Arc<Store>) {
-    let executor = shukuzo_test_support::runtime::executor::<HostFunctions>(
-        sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
-    );
+    let executor = shukuzo_test_support::runtime::executor();
     let files = NonZeroU32::new(32).unwrap();
     let (genesis, storage) =
         Request::new(&spec::small(&[spec::small_genesis()]), &executor, Some(files)).unwrap();

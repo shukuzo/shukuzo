@@ -1332,7 +1332,7 @@ fn execution_refuses_a_changed_scratch_input_before_recording() {
         };
         {
             let mut ext = Ext::new(&mut overlay, &state, None);
-            let _ = crate::chain::tests::executor()
+            let _ = shukuzo_test_support::runtime::executor()
                 .call(
                     &mut ext,
                     &runtime,

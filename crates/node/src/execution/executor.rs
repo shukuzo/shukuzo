@@ -1,21 +1,18 @@
 use parking_lot::Mutex;
 use sc_executor::RuntimeVersionOf;
-use shukuzo_store::{execution::Errors, runtime::HostFunctions};
+use shukuzo_store::execution::Errors;
 use sp_core::traits::{CallContext, CodeExecutor, Externalities, ReadRuntimeVersion, RuntimeCode};
 use std::sync::Arc;
 
 /// Preserves the native executor error before the SDK erases it at its runtime API boundary.
 #[derive(Clone)]
 pub(crate) struct Executor {
-    wasm: shukuzo_executor::Executor<HostFunctions>,
+    wasm: shukuzo_executor::Executor,
     errors: Arc<Mutex<Errors>>,
 }
 
 impl Executor {
-    pub(crate) fn new(
-        wasm: shukuzo_executor::Executor<HostFunctions>,
-        errors: Arc<Mutex<Errors>>,
-    ) -> Self {
+    pub(crate) fn new(wasm: shukuzo_executor::Executor, errors: Arc<Mutex<Errors>>) -> Self {
         Self { wasm, errors }
     }
 

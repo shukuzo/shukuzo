@@ -73,7 +73,6 @@ use shukuzo_core::block::Block;
 use shukuzo_executor::Executor;
 use shukuzo_sql::session::control::{PLANNING_STACK_BYTES, PlanningWorker};
 use shukuzo_store::chain::{Chain, Request};
-use shukuzo_store::runtime::HostFunctions;
 use shukuzo_store::{End, Randomness, SeedableRandomState, Store};
 use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
 use sp_core::H256;
@@ -94,7 +93,7 @@ mod proof;
 pub type ClientOf<B, E> =
     sc_service::client::Client<B, LocalCallExecutor<Block, B, E>, Block, RuntimeApi>;
 
-pub type Client = ClientOf<Store, Executor<HostFunctions>>;
+pub type Client = ClientOf<Store, Executor>;
 
 /// Runs `task`, one of the node's own tasks, as an ordinary task that ends `store` with its failure.
 ///
@@ -360,7 +359,7 @@ fn phase(
 fn executor(
     config: &ExecutorConfiguration,
     cache_path: Option<&Path>,
-) -> Result<Executor<HostFunctions>, WasmError> {
+) -> Result<Executor, WasmError> {
     let Ok(instances) = u32::try_from(config.max_runtime_instances) else {
         return Err(refused(config));
     };
@@ -759,7 +758,7 @@ fn client<
     backend: Arc<B>,
     genesis: G,
     spawn: Box<dyn SpawnNamed>,
-) -> Result<Arc<ClientOf<B, Executor<HostFunctions>>>, sc_service::Error> {
+) -> Result<Arc<ClientOf<B, Executor>>, sc_service::Error> {
     let chain = store.chain();
     let wasm = chain.executor().for_state_machine();
     let client_config = client_config(config, chain);

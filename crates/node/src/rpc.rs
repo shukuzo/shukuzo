@@ -40,7 +40,6 @@ use shukuzo_core::block::{Block, Header};
 use shukuzo_core::memory::MemoryError;
 use shukuzo_executor::Executor;
 use shukuzo_store::code::Selection;
-use shukuzo_store::runtime::HostFunctions;
 use shukuzo_store::{BlockTrie, Store};
 use sp_blockchain::{CachedHeaderMetadata, HeaderMetadata as _};
 use sp_core::H256;
@@ -1046,7 +1045,7 @@ fn fact(
 /// `key`'s call executed over `state` with the code the store selects there.
 fn answer(
     client: &Client,
-    executor: &Executor<HostFunctions>,
+    executor: &Executor,
     state: &BlockTrie,
     key: &memo::Key,
 ) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> {
@@ -1068,7 +1067,7 @@ fn answer(
 /// holds in place of its code provider's, which the store selects as that provider does.
 fn call_at(
     client: &Client,
-    executor: &Executor<HostFunctions>,
+    executor: &Executor,
     state: &BlockTrie,
     selection: &Selection,
     call: &(&str, &[u8]),

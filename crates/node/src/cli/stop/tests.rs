@@ -293,7 +293,7 @@ fn reopened(directory: &std::path::Path) -> Arc<shukuzo_store::Store> {
     }
     let (chain, _) = shukuzo_store::chain::Request::new(
         &spec::small(&[spec::small_genesis(), spec::fork(1, (next.hash(), 1))]),
-        &crate::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();

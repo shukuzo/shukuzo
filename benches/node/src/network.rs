@@ -11,7 +11,6 @@ use shukuzo_executor::Executor;
 use shukuzo_node::{cli, service};
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::runtime::HostFunctions;
 use shukuzo_store::{Store, Unfinalized};
 use shukuzo_test_support::justification::justification;
 use shukuzo_test_support::{history, runtime, spec};
@@ -38,8 +37,7 @@ pub(crate) const CODES: usize = (LAST / BLOCKS_PER_FILE + 1) as usize;
 
 pub(crate) struct Serving {
     pub client: Arc<service::Client>,
-    pub memory:
-        Arc<service::ClientOf<sc_client_api::in_mem::Backend<Block>, Executor<HostFunctions>>>,
+    pub memory: Arc<service::ClientOf<sc_client_api::in_mem::Backend<Block>, Executor>>,
     pub store: Arc<Store>,
     pub headers: Vec<Header>,
     pub bodies: Vec<Vec<OpaqueExtrinsic>>,
@@ -217,7 +215,7 @@ fn build(
         document["genesis"]["raw"]["childrenDefault"][name] = rows.into();
     }
     let document = serde_json::to_vec(&document).unwrap();
-    let executor = runtime::executor::<HostFunctions>(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = runtime::executor();
     let (chain, storage) =
         Request::new(&document, &executor, Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()))
             .unwrap();
@@ -388,8 +386,8 @@ fn build(
 fn client<B: LocalBackend<Block> + 'static>(
     backend: Arc<B>,
     storage: Storage,
-) -> Arc<service::ClientOf<B, Executor<HostFunctions>>> {
-    let executor = runtime::executor::<HostFunctions>(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+) -> Arc<service::ClientOf<B, Executor>> {
+    let executor = runtime::executor();
     let genesis = sc_service::GenesisBlockBuilder::new_with_storage(
         storage,
         false,

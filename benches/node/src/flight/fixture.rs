@@ -5,7 +5,6 @@ use shukuzo_core::merkle::StorageBytes;
 use shukuzo_node::service;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::runtime::HostFunctions;
 use shukuzo_store::{Candidate, SeedableRandomState, Store, Unfinalized};
 use shukuzo_test_support::{history, runtime, spec};
 use shukuzo_test_utils::directory::Scratch;
@@ -48,7 +47,7 @@ pub(crate) fn complete(blocks_per_file: u32) -> (Scratch, Arc<Store>) {
         .map(|header| spec::fork(u64::from(header.number), (header.hash(), header.number)))
         .collect::<Vec<_>>();
     let document = serde_json::to_vec(&spec::document("flight-state", top, &forks)).unwrap();
-    let executor = runtime::executor::<HostFunctions>(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = runtime::executor();
     let (chain, storage) =
         Request::new(&document, &executor, NonZeroU32::new(blocks_per_file)).unwrap();
     assert_eq!(chain.genesis(), &headers[0]);

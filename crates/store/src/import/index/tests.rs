@@ -2053,7 +2053,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
     .unwrap();
     let chain = crate::chain::Request::new(
         &document,
-        &crate::chain::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         Some(core::num::NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
     )
     .unwrap()

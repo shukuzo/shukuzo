@@ -2,7 +2,7 @@
 
 use crate::runtime::call;
 use crate::versions::Code;
-use crate::{HEAP_PAGES, HostFunctions, LIVE, versions};
+use crate::{HEAP_PAGES, LIVE, versions};
 use core::num::NonZeroU32;
 use parity_scale_codec::Encode;
 use shukuzo_executor::Executor;
@@ -43,13 +43,9 @@ pub(crate) fn run() {
                     })
                     .collect();
                 let codes: Vec<_> = fetchers.iter().map(Code::runtime).collect();
-                let executor = Executor::<HostFunctions>::new(
-                    HEAP_PAGES,
-                    LIVE,
-                    NonZeroU32::new(kept as u32).unwrap(),
-                    None,
-                )
-                .unwrap();
+                let executor =
+                    Executor::new(HEAP_PAGES, LIVE, NonZeroU32::new(kept as u32).unwrap(), None)
+                        .unwrap();
                 let sdk = versions::sdk(kept);
                 let mut ext = BasicExternalities::new_empty();
                 let misses = if working > kept { working } else { 0 };

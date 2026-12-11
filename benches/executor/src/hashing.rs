@@ -2,7 +2,7 @@
 //! identical SDK runtime call and the native primitive on the same bytes.
 
 use crate::runtime::call;
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, compiled, host, runtime};
+use crate::{HEAP_PAGES, KEPT, LIVE, compiled, host, runtime};
 use core::hint::black_box;
 use shukuzo_executor::Executor;
 use shukuzo_test_utils::bench::bench;
@@ -56,7 +56,7 @@ pub(crate) fn run() {
     let counted = linker.instantiate_pre(&module).unwrap();
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     let mut ext = BasicExternalities::new_empty();
     for bytes in [0, 32, 4096] {

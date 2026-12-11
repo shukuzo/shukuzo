@@ -790,7 +790,7 @@ fn opened(
 ) -> (Arc<shukuzo_store::Store>, sp_storage::Storage) {
     let (chain, storage) = shukuzo_store::chain::Request::new(
         document,
-        &crate::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();

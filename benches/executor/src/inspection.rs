@@ -1,6 +1,6 @@
 //! Direct runtime-version inspection of plain and Zstd code blobs.
 
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, versions};
+use crate::{HEAP_PAGES, KEPT, LIVE, versions};
 use parity_scale_codec::Encode as _;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use shukuzo_executor::Executor;
@@ -13,7 +13,7 @@ const CALLS: u32 = 16;
 const ZSTD_PREFIX: [u8; 8] = [82, 188, 83, 118, 70, 219, 142, 5];
 
 pub(crate) fn run() {
-    let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = versions::sdk(KEPT.get() as usize);
     for (name_bytes, apis, padding) in versions::CASES {
         let version = versions::version(name_bytes, apis, 2468, 11);

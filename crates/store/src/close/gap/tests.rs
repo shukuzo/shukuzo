@@ -765,7 +765,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
     let open = || {
         let (chain, storage) = crate::chain::Request::new(
             &document,
-            &crate::chain::tests::executor(),
+            &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
         )
         .unwrap();

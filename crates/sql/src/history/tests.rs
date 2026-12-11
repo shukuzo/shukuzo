@@ -31,9 +31,7 @@ use parity_scale_codec::Encode;
 use scale_info::{TypeDef, meta_type};
 use serde_json::json;
 use shukuzo_core::block::Header;
-use shukuzo_executor::Executor;
-use shukuzo_store::runtime::HostFunctions;
-use shukuzo_test_support::runtime::metadata_code;
+use shukuzo_test_support::runtime::{executor, metadata_code};
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::directory::Scratch;
 
@@ -52,16 +50,6 @@ use sp_trie::{LayoutV1, TrieConfiguration as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-
-/// The process's executor: its clones share its runtime cache, and its compiled runtimes persist
-/// in the SDK's on-disk cache.
-pub(crate) fn executor() -> Executor<HostFunctions> {
-    static EXECUTOR: std::sync::LazyLock<Executor<HostFunctions>> =
-        std::sync::LazyLock::new(|| {
-            shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES)
-        });
-    EXECUTOR.clone()
-}
 
 pub(crate) const FILES: redb::TableDefinition<'_, (Kind, u32), file::Record> =
     redb::TableDefinition::new("files");

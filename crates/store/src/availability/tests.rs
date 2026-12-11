@@ -862,7 +862,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
         let directory = shukuzo_test_utils::directory::scratch();
         let (chain, lower) = crate::chain::Request::new(
             &generated::document(&[(generated::genesis().hash(), 0)]),
-            &crate::chain::tests::executor(),
+            &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
         )
         .unwrap();

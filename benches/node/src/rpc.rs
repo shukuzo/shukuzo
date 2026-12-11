@@ -25,7 +25,6 @@ use jsonrpsee::rpc_params;
 use serde_json::{Value, json};
 use shukuzo_node::service;
 use shukuzo_store::chain::Request;
-use shukuzo_store::runtime::HostFunctions;
 use shukuzo_test_utils::bench::bench;
 use std::sync::Arc;
 use tokio::net::TcpStream;
@@ -40,9 +39,7 @@ pub(crate) fn run() {
     let document = shukuzo_test_support::slice::document();
     let (_, genesis) = Request::new(
         &document,
-        &shukuzo_test_support::runtime::executor::<HostFunctions>(
-            sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
-        ),
+        &shukuzo_test_support::runtime::executor(),
         Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
     )
     .unwrap();

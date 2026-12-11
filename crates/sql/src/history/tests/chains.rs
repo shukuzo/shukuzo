@@ -26,7 +26,7 @@ async fn preserve_accepted_input() {
         }
         let (chain, storage) = Request::new(
             &serde_json::to_vec(&document).unwrap(),
-            &tests::executor(),
+            &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
         )
         .unwrap();
@@ -101,7 +101,7 @@ async fn preserve_accepted_input() {
         assert!(matches!(
             Request::new(
                 &serde_json::to_vec(&document).unwrap(),
-                &tests::executor(),
+                &shukuzo_test_support::runtime::executor(),
                 core::num::NonZeroU32::new(32),
             ),
             Err(StoreError::ParseChainSpec(source)) if source.to_string().contains("invalid type: integer `42`, expected a string")

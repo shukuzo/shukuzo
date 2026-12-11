@@ -22,7 +22,7 @@ pub(crate) fn run() {
     );
     let closing = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
     let directory = shukuzo_test_utils::directory::scratch();
-    let executor = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = shukuzo_test_support::runtime::executor();
     let (chain, _) = Request::new(&slice::document(), &executor, NonZeroU32::new(32)).unwrap();
     let store = Store::open(
         directory.path(),

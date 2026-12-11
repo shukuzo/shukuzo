@@ -3516,7 +3516,7 @@ pub(crate) mod tests {
         drop(store);
         let chain = crate::chain::Request::new(
             &document,
-            &crate::chain::tests::executor(),
+            &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
         )
         .unwrap()

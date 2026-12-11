@@ -30,10 +30,6 @@ sp-database = { workspace = true }
 finality-grandpa = { workspace = true, features = ["derive-codec"] }
 sc-executor = { workspace = true }
 sc-executor-common = { workspace = true }
-sp-io = { workspace = true }
-sp-crypto-ec-utils = { workspace = true, features = ["bls12-381", "std"] }
-cumulus-primitives-proof-size-hostfunction = { workspace = true, features = ["std"] }
-sp-runtime-interface = { workspace = true, features = ["std"] }
 sp-externalities = { workspace = true, features = ["std"] }
 sp-version = { workspace = true }
 sp-crypto-hashing = { workspace = true }
@@ -77,10 +73,11 @@ shukuzo-test-utils.workspace = true
 sc-chain-spec = { workspace = true }
 sc-client-db = { workspace = true, features = ["test-helpers"] }
 sc-consensus-grandpa = { workspace = true }
+sp-io = { workspace = true }
+sp-runtime-interface = { workspace = true, features = ["std"] }
 sp-wasm-interface = { workspace = true }
 wat = { workspace = true }
 wasmparser = { workspace = true }
-frame-benchmarking = { workspace = true, features = ["std"] }
 frame-metadata = { workspace = true, features = ["legacy"] }
 scale-info = { workspace = true, features = ["derive"] }
 sp-runtime = { workspace = true, features = ["serde"] }

@@ -31,7 +31,7 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
 
 use crate::support::chain::chain;
-use crate::support::executor;
+use shukuzo_test_support::runtime::executor;
 
 /// The caller-drawn values of every store these tests create.
 pub(crate) const RANDOMNESS: shukuzo_store::Randomness =

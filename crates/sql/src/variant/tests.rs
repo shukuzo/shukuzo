@@ -332,10 +332,11 @@ fn conformance_v14_calls_match_frame_decode() {
 #[test]
 fn conformance_finney_calls_and_events_match_their_registry() {
     let blob = shukuzo_test_utils::vectors::protected("shapes/finney/runtime.code");
-    let metadata = shukuzo_store::runtime::Code::new(&blob, &crate::history::tests::executor())
-        .unwrap()
-        .metadata()
-        .unwrap();
+    let metadata =
+        shukuzo_store::runtime::Code::new(&blob, &shukuzo_test_support::runtime::executor())
+            .unwrap()
+            .metadata()
+            .unwrap();
     let RuntimeMetadata::V16(portable) = &metadata.original().1 else {
         panic!("kept metadata version")
     };

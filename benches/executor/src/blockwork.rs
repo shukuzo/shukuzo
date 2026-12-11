@@ -1,6 +1,6 @@
 //! Recorded Finney blocks over their parent proofs and code substitutes beside the SDK executor.
 
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, recordings, stateapi, versions};
+use crate::{HEAP_PAGES, KEPT, LIVE, recordings, stateapi, versions};
 use parity_scale_codec::Encode;
 use sc_executor::RuntimeVersionOf as _;
 use shukuzo_executor::Executor;
@@ -23,7 +23,7 @@ pub(crate) fn run() {
             substitute.spec == recorded.spec && recorded.parent.number >= substitute.first
         })
     }));
-    let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = versions::sdk(KEPT.get() as usize);
     for recorded in recorded {
         let nodes = recorded.proof.iter_nodes().count();

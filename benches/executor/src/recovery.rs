@@ -2,7 +2,7 @@
 //! executors and the SDK's native body. The input and final encoded result are identical.
 
 use crate::runtime::call;
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, compiled, host, runtime};
+use crate::{HEAP_PAGES, KEPT, LIVE, compiled, host, runtime};
 use core::hint::black_box;
 use parity_scale_codec::Encode as _;
 use shukuzo_executor::Executor;
@@ -86,7 +86,7 @@ pub(crate) fn run() {
     let checked = &host::Counted { engine: &engine, pre: &counted };
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     measure::<64>(
         "uncompressed",

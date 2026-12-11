@@ -2170,7 +2170,7 @@ pub(crate) mod tests {
     const BLOCKS_PER_FILE: u32 = 32;
 
     use super::*;
-    use crate::chain::tests::{chain, executor};
+    use crate::chain::tests::chain;
     use crate::pruning::Pruning;
     use crate::state::backend::tests::{choice, value};
     use crate::store::drain::tests::{History, drain_frozen};
@@ -2178,6 +2178,7 @@ pub(crate) mod tests {
     use core::sync::atomic::{AtomicBool, Ordering};
     use core::time::Duration;
     use rayon::ThreadPoolBuilder;
+    use shukuzo_test_support::runtime::executor;
     // claim(imports): the file's own import of this module does not carry the name, which only the tests use.
     use sc_client_api::backend::Backend;
     use sc_consensus_grandpa::AuthoritySetHardFork;

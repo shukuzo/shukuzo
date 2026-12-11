@@ -296,7 +296,7 @@ fn open() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Storage) {
     let document = shukuzo_test_support::spec::document("execution-state", top, &[fork]);
     let (chain, storage) = Request::new(
         &serde_json::to_vec(&document).unwrap(),
-        &crate::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();

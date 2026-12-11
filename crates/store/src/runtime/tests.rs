@@ -40,7 +40,7 @@ fn aura_slot_duration_keeps_exact_bytes_and_counts_warm_allocations() {
         ("Core_version", version.encode()),
         ("AuraApi_slot_duration", duration.clone()),
     ]);
-    let executor = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = shukuzo_test_support::runtime::executor();
     let code = crate::runtime::Code::new(&blob, &executor).unwrap();
     assert_eq!(code.aura_slot_duration().unwrap().as_millis(), 6000);
     let encoded = code.record().unwrap().encode();
@@ -197,7 +197,7 @@ fn metadata_state_call_serializes_only_on_rpc() {
         1,
         shukuzo_test_support::runtime::empty_metadata(),
     );
-    let executor = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = shukuzo_test_support::runtime::executor();
     let code = crate::runtime::Code::new(&blob, &executor).unwrap();
     let _ = code.metadata().unwrap();
     let facts = code.record().unwrap();
@@ -267,7 +267,7 @@ fn metadata_calls(versions: Option<&[u8]>) -> Vec<u8> {
 fn metadata_state_call_retains_the_codes_list() {
     let versions: Vec<u32> = (100..132).chain([u32::MAX, 0, u32::MAX]).collect();
     let blob = metadata_calls(Some(&versions.encode()));
-    let executor = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = shukuzo_test_support::runtime::executor();
     let code = crate::runtime::Code::new(&blob, &executor).unwrap();
     let responses: Vec<_> = versions
         .iter()
@@ -789,7 +789,7 @@ fn code_this_binary_cannot_prepare_is_refused_typed_at_every_call() {
         r#"(module (import "env" "ext_probe_missing_version_1" (func)) (memory (export "memory") 2) (global (export "__heap_base") i32 (i32.const 1024)))"#,
     )
     .unwrap();
-    let executor = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = shukuzo_test_support::runtime::executor();
     let refused = crate::runtime::Code::new(&blob, &executor).err();
     let Some(StoreError::Unpreparable(code)) = refused else { panic!("{refused:?}") };
     assert_eq!(code.imports(), ["env:ext_probe_missing_version_1"]);

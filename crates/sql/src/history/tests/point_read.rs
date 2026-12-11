@@ -231,7 +231,10 @@ async fn version_read_deduplicates_authenticated_overlapping_changes() {
     }]);
     let code = metadata_code(1, 1, declaration);
     let metadata =
-        shukuzo_store::runtime::Code::new(&code, &tests::executor()).unwrap().metadata().unwrap();
+        shukuzo_store::runtime::Code::new(&code, &shukuzo_test_support::runtime::executor())
+            .unwrap()
+            .metadata()
+            .unwrap();
     let identity = metadata.identity();
     let states: Vec<_> = [4093_u32, 4094, 4095]
         .into_iter()

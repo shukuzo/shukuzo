@@ -28,7 +28,7 @@ use crate::code::{
     EventRecord, Phase, advance_bodies_through, advance_body, advance_through, event, file,
     history, history_keeping, history_with_bodies, metadata_code, written,
 };
-use crate::support::executor;
+use shukuzo_test_support::runtime::executor;
 
 type Row = (Vec<u8>, Entry, Vec<u8>, u32, bool);
 

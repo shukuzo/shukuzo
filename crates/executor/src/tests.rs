@@ -14,7 +14,7 @@ use sp_core::traits::{
 };
 use sp_core::{Pair as _, ecdsa, ed25519, sr25519};
 use sp_state_machine::BasicExternalities;
-use sp_wasm_interface::FunctionContext as _;
+use sp_wasm_interface::{FunctionContext as _, HostFunctions as _};
 use std::alloc::System;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -138,7 +138,7 @@ const MODULE: &str = r#"(module
             (br $next)))
         (i64.const 0)))"#;
 
-fn executor() -> Executor<sp_io::SubstrateHostFunctions> {
+fn executor() -> Executor {
     let one = NonZeroU32::new(1).expect("one instance and runtime");
     Executor::new(2, one, one, None).expect("executor")
 }
@@ -266,7 +266,7 @@ fn readers_never_make_an_importer_prepare_its_runtime_again() {
     let reader = executor();
     let importer = reader.importing();
     let [old, new, first, second, third] = [1, 2, 3, 4, 5].map(tagged);
-    let run = |executor: &Executor<sp_io::SubstrateHostFunctions>, wasm: &[u8]| {
+    let run = |executor: &Executor, wasm: &[u8]| {
         let fetcher = WrappedRuntimeCode(Cow::Borrowed(wasm));
         drop(
             executor
@@ -1115,4 +1115,25 @@ fn preparation_failures_release_waiters_and_allow_later_calls() {
         completion.recv_timeout(DEADLINE).expect("later caller completed").expect("later call"),
         Vec::<u8>::new()
     );
+}
+
+/// The executing tuple is Subtensor's, function for function: the executor declares the
+/// `frame-benchmarking` interface itself, and every name and signature equals the SDK crate's.
+#[test]
+fn executing_tuple_is_subtensors() {
+    type Subtensor = (
+        sp_io::SubstrateHostFunctions,
+        frame_benchmarking::benchmarking::HostFunctions,
+        sp_crypto_ec_utils::bls12_381::host_calls::HostFunctions,
+        cumulus_primitives_proof_size_hostfunction::storage_proof_size::HostFunctions,
+    );
+    let signatures = |functions: Vec<&'static dyn sp_wasm_interface::Function>| {
+        functions
+            .into_iter()
+            .map(|function| (function.name(), function.signature()))
+            .collect::<Vec<_>>()
+    };
+    let subtensor = signatures(Subtensor::host_functions());
+    assert!(subtensor.iter().any(|(name, _)| name.starts_with("ext_benchmarking_")));
+    assert_eq!(signatures(crate::HostFunctions::host_functions()), subtensor);
 }

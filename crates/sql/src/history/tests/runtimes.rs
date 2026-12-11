@@ -135,7 +135,7 @@ fn setup_keeping_blocks_per_file(
     let document = serde_json::to_vec(&document).unwrap();
     let chain = Request::new(
         &document,
-        &tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
     )
     .unwrap()

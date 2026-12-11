@@ -2157,7 +2157,7 @@ fn warped_node_follows_boot_and_reserved_peers() {
 /// `node/src/command.rs:369`), for an SDK node standing in for it.
 fn sdk_executor(
     config: &sc_service::config::ExecutorConfiguration,
-) -> WasmExecutor<shukuzo_store::runtime::HostFunctions> {
+) -> WasmExecutor<shukuzo_executor::HostFunctions> {
     let heap = sc_executor::HeapAllocStrategy::Static { extra_pages: service::HEAP_PAGES };
     WasmExecutor::builder()
         .with_execution_method(config.wasm_method)
@@ -2178,7 +2178,7 @@ pub(crate) struct SdkNode {
         sc_service::TFullClient<
             Block,
             service::RuntimeApi,
-            WasmExecutor<shukuzo_store::runtime::HostFunctions>,
+            WasmExecutor<shukuzo_executor::HostFunctions>,
         >,
     >,
     pub backend: Arc<sc_service::TFullBackend<Block>>,
@@ -4548,7 +4548,7 @@ async fn service_open_preserves_the_typed_store_cause() {
     let (config, _) = node::configuration(&input, directory.path(), &["--sync=full"], 32);
     let chain = shukuzo_store::chain::Request::new(
         &input,
-        &crate::support::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap()
@@ -4679,7 +4679,7 @@ async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justif
     let service = service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
     let ours = Arc::clone(&service.parts.client);
     let sdk_backend = Arc::new(sc_client_db::Backend::<Block>::new_test(256, 0));
-    let executor = crate::support::executor();
+    let executor = shukuzo_test_support::runtime::executor();
     let sdk = Arc::new(
         sc_service::client::new_with_backend::<_, _, _, _, ()>(
             Arc::clone(&sdk_backend),

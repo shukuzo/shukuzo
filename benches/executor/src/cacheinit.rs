@@ -54,13 +54,8 @@ pub(crate) fn run() {
                 match route {
                     "the executor" => {
                         let mut create = || {
-                            Executor::<HostFunctions>::new(
-                                HEAP_PAGES,
-                                LIVE,
-                                KEPT,
-                                Some(remaining.next().unwrap()),
-                            )
-                            .unwrap()
+                            Executor::new(HEAP_PAGES, LIVE, KEPT, Some(remaining.next().unwrap()))
+                                .unwrap()
                         };
                         check(&create(), &code);
                         bench(&name, CALLS, create);

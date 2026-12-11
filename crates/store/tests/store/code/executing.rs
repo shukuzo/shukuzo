@@ -20,7 +20,7 @@ use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 
 use crate::code::{advance_through, history};
-use crate::support::executor;
+use shukuzo_test_support::runtime::executor;
 
 /// The old runtime stores `Physical.Stable` as `u32`; the upgrade stores it as `u64`.
 fn runtimes() -> ([Vec<u8>; 2], [[u8; 32]; 2], Vec<u8>) {

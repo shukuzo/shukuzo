@@ -1138,7 +1138,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     }
     let chain = Request::new(
         &serde_json::to_vec(&document).unwrap(),
-        &tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
     )
     .unwrap()

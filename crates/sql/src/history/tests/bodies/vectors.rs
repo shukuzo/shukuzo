@@ -21,7 +21,8 @@ use std::sync::Arc;
 #[tokio::test]
 async fn kept_events_and_extrinsics_reencode_from_sql() {
     let blob = protected("shapes/finney/runtime.code");
-    let metadata = Code::new(&blob, &tests::executor()).unwrap().metadata().unwrap();
+    let metadata =
+        Code::new(&blob, &shukuzo_test_support::runtime::executor()).unwrap().metadata().unwrap();
     let RuntimeMetadata::V16(portable) = &metadata.original().1 else {
         panic!("kept metadata version")
     };

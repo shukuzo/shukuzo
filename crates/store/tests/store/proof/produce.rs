@@ -1,4 +1,3 @@
-use crate::support::executor;
 use core::assert_matches;
 use core::num::NonZeroU32;
 use core::ops::ControlFlow;
@@ -18,7 +17,7 @@ use shukuzo_store::proof::kind::Kind;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{ErrorKind, Store, StoreError, Unfinalized, proof};
 use shukuzo_test_support::justification;
-use shukuzo_test_support::runtime::{metadata_code, storage_metadata};
+use shukuzo_test_support::runtime::{executor, metadata_code, storage_metadata};
 use sp_consensus_grandpa::AuthorityPair;
 use sp_core::{H256, Pair as _};
 use sp_runtime::traits::BlakeTwo256;

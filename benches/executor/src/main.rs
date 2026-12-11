@@ -35,7 +35,7 @@ mod versions;
 
 use core::num::NonZeroU32;
 use parity_scale_codec::Encode as _;
-use shukuzo_executor::Executor;
+use shukuzo_executor::{Executor, HostFunctions};
 use shukuzo_test_utils::bench::bench;
 use sp_core::traits::{CallContext, ReadRuntimeVersionExt, RuntimeCode, WrappedRuntimeCode};
 use sp_externalities::Extensions;
@@ -44,14 +44,6 @@ use sp_state_machine::backend::BackendRuntimeCode;
 use sp_state_machine::{OverlayedChanges, StateMachine, TrieBackend};
 use sp_trie::MemoryDB;
 use std::borrow::Cow;
-
-/// Subtensor's host functions, as `shukuzo_store::runtime::HostFunctions` registers them.
-type HostFunctions = (
-    sp_io::SubstrateHostFunctions,
-    frame_benchmarking::benchmarking::HostFunctions,
-    sp_crypto_ec_utils::bls12_381::host_calls::HostFunctions,
-    cumulus_primitives_proof_size_hostfunction::storage_proof_size::HostFunctions,
-);
 
 type Header = sp_runtime::generic::Header<u32, BlakeTwo256>;
 type Block = sp_runtime::generic::Block<Header, sp_runtime::OpaqueExtrinsic>;
@@ -145,8 +137,7 @@ impl tracing::Subscriber for Information {
 /// Each recorded block, under the chain spec's substitute where it applies and without its seal.
 fn execute() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, Some(directory.path()))
-        .expect("executor");
+    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, Some(directory.path())).expect("executor");
     let substitutes = recordings::substitutes();
     for recorded in recordings::recordings() {
         let backend: TrieBackend<MemoryDB<BlakeTwo256>, BlakeTwo256> =

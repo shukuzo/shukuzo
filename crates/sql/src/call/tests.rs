@@ -96,7 +96,7 @@ fn store(path: &std::path::Path, document: &[u8], pruning: Option<Pruning>) -> A
         path,
         shukuzo_store::chain::Request::new(
             document,
-            &crate::history::tests::executor(),
+            &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
         )
         .unwrap()

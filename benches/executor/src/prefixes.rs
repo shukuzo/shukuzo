@@ -2,7 +2,7 @@
 //! An immutable backend is shared; each call owns a fresh deletion overlay.
 
 use crate::runtime::call;
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, host, runtime};
+use crate::{HEAP_PAGES, KEPT, LIVE, host, runtime};
 use parity_scale_codec::Encode as _;
 use shukuzo_executor::Executor;
 use shukuzo_test_utils::bench::bench;
@@ -59,7 +59,7 @@ pub(crate) fn run() {
     ));
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     for (count, width, bytes) in
         [(0, 4, 32), (1, 4, 32), (16, 4, 32), (256, 4, 32), (16, 4, 0), (16, 4, 4096), (16, 32, 32)]

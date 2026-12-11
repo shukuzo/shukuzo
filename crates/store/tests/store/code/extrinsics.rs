@@ -22,7 +22,7 @@ use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 
 use crate::code::{advance_body, file, history_with_bodies, metadata_code, written};
-use crate::support::executor;
+use shukuzo_test_support::runtime::executor;
 
 #[expect(trivial_numeric_casts, reason = "the derived encoder casts each variant index")]
 mod shapes;

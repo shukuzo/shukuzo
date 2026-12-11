@@ -132,7 +132,7 @@ pub(crate) fn inputs_at(
     fork.authorities = vec![(pair.public(), 1)];
     let document =
         serde_json::to_vec(&spec::document("generated", initial.clone(), &[fork])).unwrap();
-    let executor = runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = runtime::executor();
     let (chain, _) =
         Request::new(&document, &executor, Some(NonZeroU32::new(width).unwrap())).unwrap();
     let directory = shukuzo_test_utils::directory::scratch();

@@ -67,11 +67,12 @@ async fn query_arguments_reencode_exactly() {
             .id;
         let code = metadata_code(1, 1, metadata.into());
         // reason: a recursive key is opaque and names the metadata it was read under.
-        let identity = shukuzo_store::runtime::Code::new(&code, &tests::executor())
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .identity();
+        let identity =
+            shukuzo_store::runtime::Code::new(&code, &shukuzo_test_support::runtime::executor())
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .identity();
         let index_types = Schema::new(
             Arc::new(shukuzo_test_support::runtime::registry_metadata(registry)),
             &identity,

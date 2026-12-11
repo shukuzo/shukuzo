@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub(crate) fn chain(document: &[u8], blocks_per_file: u32) -> Request {
     Request::new(
         document,
-        &crate::support::executor(),
+        &runtime::executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
     )
     .unwrap()
@@ -104,7 +104,7 @@ pub(crate) fn blocks(first: u32, last: u32) -> Generated {
     let mut document = spec::document("generated", top, &[spec::fork(0, (H256::zero(), first))]);
     let (initial, storage) = Request::new(
         &serde_json::to_vec(&document).unwrap(),
-        &crate::support::executor(),
+        &runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();

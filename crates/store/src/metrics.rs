@@ -633,7 +633,7 @@ mod tests {
         let registry = Registry::new();
         let (chain, storage) = crate::chain::Request::new(
             &shukuzo_test_support::spec::small(&[shukuzo_test_support::spec::small_genesis()]),
-            &crate::chain::tests::executor(),
+            &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
         )
         .unwrap();

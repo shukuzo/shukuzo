@@ -97,9 +97,12 @@ fn fill_buffers_justifications_until_checkpoint_ancestry() {
     let document = shukuzo_test_support::generated::document(&[(checkpoint.hash(), CHECKPOINT)]);
     let mut observations = Vec::new();
     for below in [TARGET, TARGET - 128] {
-        let (chain, storage) =
-            Request::new(&document, &crate::support::executor(), core::num::NonZeroU32::new(32))
-                .unwrap();
+        let (chain, storage) = Request::new(
+            &document,
+            &shukuzo_test_support::runtime::executor(),
+            core::num::NonZeroU32::new(32),
+        )
+        .unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = Store::open(
             directory.path(),

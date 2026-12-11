@@ -1,6 +1,6 @@
 //! Concurrent first version reads join preparation before every caller returns.
 
-use crate::{HEAP_PAGES, HostFunctions, LIVE, versions};
+use crate::{HEAP_PAGES, LIVE, versions};
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use sc_executor::RuntimeVersionOf;
@@ -71,7 +71,7 @@ pub(crate) fn run() {
                 );
                 let states: Vec<_> = (0..CALLS + 2)
                     .map(|_| {
-                        Executor::<HostFunctions>::new(
+                        Executor::new(
                             HEAP_PAGES,
                             LIVE,
                             NonZeroU32::new(identities as u32).unwrap(),

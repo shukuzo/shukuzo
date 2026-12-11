@@ -4,17 +4,15 @@ use sc_executor::read_embedded_version;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 
 use shukuzo_executor::Executor;
-use shukuzo_store::runtime::{Code, HostFunctions};
+use shukuzo_store::runtime::Code;
 use shukuzo_store::{ErrorKind, StoreError};
-use shukuzo_test_support::runtime::{empty_metadata, trapping};
+use shukuzo_test_support::runtime::{empty_metadata, executor, trapping};
 use sp_core::traits::{CallContext, CodeExecutor as _, RuntimeCode, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
 use std::path::Path;
 
 mod metadata;
-
-use crate::support::executor;
 
 #[test]
 fn runtime_code_has_one_identity_and_blob_limit() {
@@ -108,7 +106,13 @@ fn blob_without_version_section_falls_back() {
 
 #[test]
 fn runtime_heap_refuses_oversized_allocation() {
-    let executor = shukuzo_test_support::runtime::executor(0);
+    let executor = Executor::new(
+        0,
+        core::num::NonZeroU32::new(64).unwrap(),
+        core::num::NonZeroU32::new(4).unwrap(),
+        Some(&shukuzo_test_support::runtime::executor_cache()),
+    )
+    .unwrap();
     let wasm = metadata::module(
         1,
         &[],
@@ -159,6 +163,6 @@ fn aura_slot_duration_preserves_missing_and_malformed_results() {
     }
 }
 
-fn new(blob: &[u8], executor: &Executor<HostFunctions>) -> Result<Code, StoreError> {
+fn new(blob: &[u8], executor: &Executor) -> Result<Code, StoreError> {
     Code::new(blob, executor)
 }

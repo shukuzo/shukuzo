@@ -1211,11 +1211,12 @@ async fn history_preserves_authenticated_absence() {
         error: None,
         index: 0,
     }]);
-    let identity = shukuzo_store::runtime::Code::new(&runtime, &tests::executor())
-        .unwrap()
-        .metadata()
-        .unwrap()
-        .identity();
+    let identity =
+        shukuzo_store::runtime::Code::new(&runtime, &shukuzo_test_support::runtime::executor())
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .identity();
     let first = [key("Trees"), Tree::Next(Box::new(Tree::Leaf(1))).encode()].concat();
     let second = [key("Trees"), Tree::Next(Box::new(Tree::Leaf(2))).encode()].concat();
     let before = BTreeMap::from([
@@ -1437,7 +1438,7 @@ async fn history_preserves_child_tries() {
     spec::extension(&mut document, &forks);
     let chain = Request::new(
         &serde_json::to_vec(&document).unwrap(),
-        &tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap()

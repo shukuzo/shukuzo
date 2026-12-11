@@ -43,7 +43,7 @@ pub(crate) fn starting_pruned_at(
 ) -> (Arc<Store>, Arc<Backend>) {
     let (chain, storage) = Request::new(
         &spec::small(&[spec::small_genesis()]),
-        &crate::chain::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();
@@ -760,7 +760,7 @@ fn closing_completes_at_width_one_beside_backfill_and_execution() {
         let directory = shukuzo_test_utils::directory::scratch();
         let (chain, storage) = Request::new(
             &generated::document(&[(generated::genesis().hash(), 0)]),
-            &crate::chain::tests::executor(),
+            &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
         )
         .unwrap();
@@ -2034,7 +2034,7 @@ fn missing_execution_node_is_not_a_refusal() {
     let mut overlay = OverlayedChanges::default();
     let mut ext = Ext::new(&mut overlay, &state, None);
     let _unwind = sp_panic_handler::AbortGuard::force_unwind();
-    let result = crate::chain::tests::executor()
+    let result = shukuzo_test_support::runtime::executor()
         .call(&mut ext, &runtime, "read", &[], CallContext::Onchain)
         .0
         .unwrap_err();
@@ -2251,7 +2251,7 @@ fn second_execution_root_continues_the_first() {
     );
     let (_, genesis) = Request::new(
         &spec::small(&[spec::small_genesis()]),
-        &crate::chain::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();
@@ -2782,7 +2782,7 @@ fn generated_store(
 ) -> (Arc<Store>, sp_storage::Storage) {
     let (chain, storage) = Request::new(
         &generated::document(&[(generated::genesis().hash(), 0)]),
-        &crate::chain::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();

@@ -244,10 +244,13 @@ pub(crate) fn history_with_child_values(
         &forks,
     ))
     .unwrap();
-    let chain =
-        Request::new(&document, &crate::chain::tests::executor(), core::num::NonZeroU32::new(32))
-            .unwrap()
-            .0;
+    let chain = Request::new(
+        &document,
+        &shukuzo_test_support::runtime::executor(),
+        core::num::NonZeroU32::new(32),
+    )
+    .unwrap()
+    .0;
     let mut authority = chain.authority_set();
     let directory = scratch();
     let pruning = Pruning::default();

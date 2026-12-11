@@ -21,7 +21,6 @@ use shukuzo_store::availability::Provenance;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::BATCH_BYTES;
-use shukuzo_store::runtime::HostFunctions;
 use shukuzo_store::schema::Storage;
 use shukuzo_store::{Store, Unfinalized};
 use shukuzo_test_support::spec;
@@ -122,9 +121,7 @@ fn build(
         .collect::<Vec<_>>();
     let document =
         serde_json::to_vec(&spec::document("generated", initial.clone(), &forks)).unwrap();
-    let executor = shukuzo_test_support::runtime::executor::<HostFunctions>(
-        sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
-    );
+    let executor = shukuzo_test_support::runtime::executor();
     let (chain, _) =
         Request::new(&document, &executor, Some(NonZeroU32::new(BLOCKS_PER_FILE).unwrap()))
             .unwrap();

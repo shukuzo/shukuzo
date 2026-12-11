@@ -54,7 +54,7 @@ pub(crate) fn run() {
     let document = serde_json::to_vec(&spec::document("historical", top.clone(), &[fork])).unwrap();
     let (chain, storage) = Request::new(
         &document,
-        &shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES),
+        &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(BLOCKS_PER_FILE),
     )
     .unwrap();
@@ -320,10 +320,7 @@ fn floor(
     client_config: &sc_service::ClientConfig<Block>,
     store: &Store,
     backend: &Arc<shukuzo_store::execution::Backend>,
-) -> service::ClientOf<
-    shukuzo_store::execution::Backend,
-    shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions>,
-> {
+) -> service::ClientOf<shukuzo_store::execution::Backend, shukuzo_executor::Executor> {
     let genesis = sc_service::GenesisBlockBuilder::new_with_storage(
         sp_storage::Storage::default(),
         false,

@@ -13,7 +13,6 @@ use shukuzo_core::block::Block;
 use shukuzo_executor::Executor;
 use shukuzo_node::cli::stop;
 use shukuzo_node::service;
-use shukuzo_store::runtime::HostFunctions;
 use shukuzo_store::{Cause, End};
 use shukuzo_test_utils::bench::bench;
 use sp_storage::ChildInfo;
@@ -27,7 +26,7 @@ pub(crate) fn executor() -> sc_rpc::SubscriptionTaskExecutor {
     Arc::new(sp_core::testing::TaskExecutor::new())
 }
 
-type BenchClient<B> = service::ClientOf<B, Executor<HostFunctions>>;
+type BenchClient<B> = service::ClientOf<B, Executor>;
 
 type StateApis<B> =
     (sc_rpc::state::State<Block, BenchClient<B>>, sc_rpc::state::ChildState<Block, BenchClient<B>>);

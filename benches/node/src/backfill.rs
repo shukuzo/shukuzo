@@ -66,7 +66,7 @@ pub(crate) fn run() {
         closing: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()),
         effects: shukuzo_store::sync::issue,
     };
-    let executor = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = shukuzo_test_support::runtime::executor();
     let (chain, storage) = Request::new(
         &generated::document(&[(generated::genesis().hash(), 0)]),
         &executor,

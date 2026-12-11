@@ -66,7 +66,7 @@ pub(crate) struct Followed {
 /// nearly as wide as over Finney's state, regenerated under its runtime's state version.
 pub(crate) fn deep() -> Slice {
     let slice = slice::slice();
-    let executor = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = shukuzo_test_support::runtime::executor();
     let code = shukuzo_store::runtime::Code::new(&slice.state[&None][CODE], &executor).unwrap();
     slice.deep(code.version().state_version())
 }
@@ -78,7 +78,7 @@ pub(crate) fn bootstrapped(slice: &Slice) -> (Bootstrapped, Vec<Block>) {
 }
 
 pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrapped, Vec<Block>) {
-    let executor = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = shukuzo_test_support::runtime::executor();
     let code = shukuzo_store::runtime::Code::new(&slice.state[&None][CODE], &executor).unwrap();
     let version = code.version();
     let (state_version, extrinsics_version) =

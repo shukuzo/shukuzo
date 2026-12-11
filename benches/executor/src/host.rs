@@ -4,7 +4,7 @@
 //! the externalities or the SDK's allocator directly, so the difference is the host functions'.
 
 use crate::runtime::{self, call};
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, compiled};
+use crate::{HEAP_PAGES, KEPT, LIVE, compiled};
 use core::hint::black_box;
 use parity_scale_codec::Encode as _;
 use sc_allocator::FreeingBumpHeapAllocator;
@@ -132,7 +132,7 @@ pub(crate) fn run() {
     let wasm = runtime(MODULE);
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None).expect("executor");
+    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).expect("executor");
     check_writes(&executor, &code);
     let mut ext = BasicExternalities::new_empty();
     for index in 0..WORK {

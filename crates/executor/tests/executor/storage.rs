@@ -7,8 +7,6 @@ use std::borrow::Cow;
 
 use crate::wasm::{MEMORY, code, runtime};
 
-mod overlay;
-
 fn module(heap_base: u32, body: &str) -> Vec<u8> {
     runtime(&[
         r#"(import "env" "ext_storage_get_version_1" (func $get (param i64) (result i64)))"#,
@@ -150,49 +148,4 @@ fn storage_get_allocation_refusals_answer_as_the_sdk() {
 fn storage_reads_panicking_in_externalities_answer_as_the_sdk() {
     let sdk = crate::host_panic::check(&crate::sdk());
     assert_eq!(crate::host_panic::check(&crate::ours()), sdk);
-}
-
-#[test]
-fn storage_get_overrides_answer_as_the_sdk() {
-    type HostFunctions = sp_wasm_interface::ExtendedHostFunctions<
-        sp_io::SubstrateHostFunctions,
-        overlay::storage::HostFunctions,
-    >;
-    let wasm = module(1024, "(call $get (i64.const 0x600000000))");
-    let mut storage = Storage::default();
-    let _ = storage.top.insert(b"abcdef".to_vec(), b"value".to_vec());
-    let native =
-        BasicExternalities::execute_with_storage(&mut storage, || overlay::storage::get(b"abcdef"));
-    assert_eq!(native, None);
-    let sdk = answer(&crate::sdk_with::<HostFunctions>(0), &wasm, storage.clone());
-    assert_eq!(sdk.0.as_ref().expect("overridden get"), &[0]);
-    assert_eq!(sdk.1.top, storage.top);
-    let ours =
-        answer(&crate::ours_with::<HostFunctions>(0, crate::LIVE, crate::KEPT), &wasm, storage);
-    assert_eq!(ours.0.expect("overridden get"), sdk.0.expect("SDK get"));
-    assert_eq!(ours.1.top, sdk.1.top);
-}
-
-#[test]
-fn storage_set_overrides_answer_as_the_sdk() {
-    type HostFunctions = sp_wasm_interface::ExtendedHostFunctions<
-        sp_io::SubstrateHostFunctions,
-        overlay::storage::HostFunctions,
-    >;
-    let wasm =
-        module(1024, "(call $set (i64.const 0x600000000) (i64.const 0x300000000)) (i64.const 0)");
-    let mut storage = Storage::default();
-    let _ = storage.top.insert(b"abcdef".to_vec(), b"value".to_vec());
-    let unchanged = storage.top.clone();
-    BasicExternalities::execute_with_storage(&mut storage, || {
-        overlay::storage::set(b"abcdef", b"abc");
-    });
-    assert_eq!(storage.top, unchanged);
-    let sdk = answer(&crate::sdk_with::<HostFunctions>(0), &wasm, storage.clone());
-    assert_eq!(sdk.0.as_ref().expect("overridden set"), &[0_u8; 0]);
-    assert_eq!(sdk.1.top, storage.top);
-    let ours =
-        answer(&crate::ours_with::<HostFunctions>(0, crate::LIVE, crate::KEPT), &wasm, storage);
-    assert_eq!(ours.0.expect("overridden set"), sdk.0.expect("SDK set"));
-    assert_eq!(ours.1.top, sdk.1.top);
 }

@@ -3197,7 +3197,7 @@ pub(crate) mod tests {
         let state = store.state().unwrap();
         let _ = state.flat().merkle().unwrap();
         crate::nodes::tests::clear(&state.flat().cache);
-        let executor = crate::chain::tests::executor();
+        let executor = shukuzo_test_support::runtime::executor();
         let fetcher = WrappedRuntimeCode(code.as_slice().into());
         let runtime = RuntimeCode {
             code_fetcher: &fetcher,
@@ -3369,7 +3369,7 @@ pub(crate) mod tests {
         let directory = shukuzo_test_utils::directory::scratch();
         let (chain, storage) = crate::chain::Request::new(
             &spec::small(&[spec::small_genesis()]),
-            &crate::chain::tests::executor(),
+            &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(4096),
         )
         .unwrap();
@@ -3539,7 +3539,7 @@ pub(crate) mod tests {
     fn execute(state: &BlockTrie, code: &[u8], method: &str) -> Result<Vec<u8>, StoreError> {
         let mut overlay = OverlayedChanges::<BlakeTwo256>::default();
         let mut ext = Ext::new(&mut overlay, state, None);
-        crate::chain::tests::executor()
+        shukuzo_test_support::runtime::executor()
             .call(
                 &mut ext,
                 &RuntimeCode {
@@ -3732,9 +3732,9 @@ pub(crate) mod tests {
             hash: BlakeTwo256::hash(&wasm).as_bytes().to_vec(),
             heap_pages: None,
         };
-        let executor = crate::chain::tests::executor();
+        let executor = shukuzo_test_support::runtime::executor();
         let sdk_executor =
-            sc_executor::WasmExecutor::<crate::runtime::HostFunctions>::builder().build();
+            sc_executor::WasmExecutor::<shukuzo_executor::HostFunctions>::builder().build();
         for version in [StateVersion::V0, StateVersion::V1] {
             for methods in [
                 &["child"][..],

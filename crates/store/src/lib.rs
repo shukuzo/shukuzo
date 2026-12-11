@@ -20,9 +20,7 @@
 //! use std::sync::Arc;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let executor = shukuzo_test_support::runtime::executor::<shukuzo_store::runtime::HostFunctions>(
-//!     sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
-//! );
+//! let executor = shukuzo_test_support::runtime::executor();
 //! let files = NonZeroU32::new(32);
 //! let (genesis, storage) = Request::new(&spec::small(&[spec::small_genesis()]), &executor, files)?;
 //! let header = Header {

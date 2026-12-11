@@ -403,7 +403,7 @@ async fn proof_export_covers_child_state_and_closed_intervals() {
     });
     let (chain, storage) = Request::new(
         &serde_json::to_vec(&document).unwrap(),
-        &crate::support::executor(),
+        &runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();

@@ -179,7 +179,7 @@ pub(crate) fn runtime_client_at_fork() -> (
     let forks = [spec::small_genesis(), spec::fork(1, (next.hash(), 1))];
     let (_, storage) = shukuzo_store::chain::Request::new(
         &spec::small(&forks),
-        &crate::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();

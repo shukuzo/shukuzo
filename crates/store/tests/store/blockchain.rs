@@ -115,7 +115,7 @@ impl History {
             path,
             shukuzo_store::chain::Request::new(
                 &shukuzo_test_support::spec::small(forks),
-                &crate::executor(),
+                &shukuzo_test_support::runtime::executor(),
                 Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
             )
             .unwrap()

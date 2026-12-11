@@ -121,7 +121,7 @@ async fn block_requests_match_the_sdk(bodies: Option<u32>, below: [Vec<u32>; 3])
         .set_block_data(genesis.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();
     sdk.commit_operation(operation).unwrap();
-    let executor = crate::support::executor();
+    let executor = shukuzo_test_support::runtime::executor();
     let theirs = Arc::new(
         sc_service::client::new_with_backend::<_, _, _, _, ()>(
             Arc::clone(&sdk),

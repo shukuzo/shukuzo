@@ -2,7 +2,7 @@
 //! and each native digest primitive. One prepared module contains all seven exports.
 
 use crate::runtime::call;
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, compiled, host, runtime};
+use crate::{HEAP_PAGES, KEPT, LIVE, compiled, host, runtime};
 use core::hint::black_box;
 use shukuzo_executor::Executor;
 use shukuzo_test_utils::bench::bench;
@@ -85,7 +85,7 @@ pub(crate) fn run() {
     let checked = &host::Counted { engine: &engine, pre: &counted };
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     measure("keccak_256", sp_crypto_hashing::keccak_256, &code, &executor, &sdk, checked);
     measure("keccak_512", sp_crypto_hashing::keccak_512, &code, &executor, &sdk, checked);

@@ -1,6 +1,6 @@
 use crate::code::written::storage;
 use crate::code::{advance, file, history};
-use crate::support::executor;
+use shukuzo_test_support::runtime::executor;
 use shukuzo_test_utils::vectors::protected;
 
 use arrow::array::AsArray as _;

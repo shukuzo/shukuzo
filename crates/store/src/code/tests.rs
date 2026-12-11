@@ -41,7 +41,7 @@ fn captures_without_files_keep_core() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (chain, storage) = Request::new(
         &shukuzo_test_support::spec::small(&[shukuzo_test_support::spec::small_genesis()]),
-        &crate::chain::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
     )
     .unwrap();
@@ -162,9 +162,13 @@ fn code_read_failure_is_not_absence() {
             &forks,
         ))
         .unwrap();
-        let chain = Request::new(&document, &crate::chain::tests::executor(), NonZeroU32::new(32))
-            .unwrap()
-            .0;
+        let chain = Request::new(
+            &document,
+            &shukuzo_test_support::runtime::executor(),
+            NonZeroU32::new(32),
+        )
+        .unwrap()
+        .0;
         let directory = shukuzo_test_utils::directory::scratch();
         let store = Store::open(
             directory.path(),
@@ -434,7 +438,7 @@ fn coded(
     .unwrap();
     let chain = Request::new(
         &document,
-        &crate::chain::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         Some(NonZeroU32::new(blocks_per_file).unwrap()),
     )
     .unwrap()

@@ -2,7 +2,7 @@
 //! the SDK host functions and direct externalities. Every write call starts with empty storage.
 
 use crate::runtime::call;
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, compiled, host, runtime};
+use crate::{HEAP_PAGES, KEPT, LIVE, compiled, host, runtime};
 use core::hint::black_box;
 use parity_scale_codec::Encode as _;
 use shukuzo_executor::Executor;
@@ -91,7 +91,7 @@ pub(crate) fn run() {
     let counted = linker.instantiate_pre(&module).unwrap();
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     for (width, bytes) in [
         (4, Some(32)),

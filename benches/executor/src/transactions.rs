@@ -2,7 +2,7 @@
 //! Each measured operation owns its overlay above the same immutable backend.
 
 use crate::runtime::call;
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, host, runtime};
+use crate::{HEAP_PAGES, KEPT, LIVE, host, runtime};
 use shukuzo_executor::Executor;
 use shukuzo_test_utils::bench::bench;
 use sp_core::storage::StateVersion;
@@ -68,7 +68,7 @@ pub(crate) fn run() {
     ));
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     for (count, bytes) in [(0, 32), (1, 32), (16, 32), (256, 32), (16, 0), (16, 4096)] {
         let keys: Vec<_> = (0..count)

@@ -1,9 +1,8 @@
 //! The host functions every kept `:code` blob imports, which the executing tuple must provide.
 
-use crate::support::executor;
 use sc_executor_common::runtime_blob::RuntimeBlob;
-use shukuzo_executor::MissingImports;
-use shukuzo_store::runtime::HostFunctions;
+use shukuzo_executor::{HostFunctions, MissingImports};
+use shukuzo_test_support::runtime::executor;
 use shukuzo_test_utils::vectors::protected;
 use sp_state_machine::BasicExternalities;
 use sp_wasm_interface::HostFunctions as _;
@@ -90,25 +89,4 @@ fn executing_tuple_runs_every_kept_runtime() {
     .unwrap();
     let refused = call(&synthetic, "Core_version").unwrap_err();
     assert!(refused.to_string().contains("'env:ext_absent_version_1'"), "{refused}");
-}
-
-/// The executing tuple is Subtensor's, function for function: the store declares the
-/// `frame-benchmarking` interface itself, and every name and signature equals the SDK crate's.
-#[test]
-fn executing_tuple_is_subtensors() {
-    type Subtensor = (
-        sp_io::SubstrateHostFunctions,
-        frame_benchmarking::benchmarking::HostFunctions,
-        sp_crypto_ec_utils::bls12_381::host_calls::HostFunctions,
-        cumulus_primitives_proof_size_hostfunction::storage_proof_size::HostFunctions,
-    );
-    let signatures = |functions: Vec<&'static dyn sp_wasm_interface::Function>| {
-        functions
-            .into_iter()
-            .map(|function| (function.name(), function.signature()))
-            .collect::<Vec<_>>()
-    };
-    let subtensor = signatures(Subtensor::host_functions());
-    assert!(subtensor.iter().any(|(name, _)| name.starts_with("ext_benchmarking_")));
-    assert_eq!(signatures(HostFunctions::host_functions()), subtensor);
 }

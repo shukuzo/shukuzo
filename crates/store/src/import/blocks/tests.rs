@@ -42,7 +42,7 @@ fn setup(timestamp: Option<H256>, end: u32) -> (Scratch, Arc<Store>, Finalized) 
         document["shukuzo"]["timestamp"] = json!([key, TypeDefPrimitive::U64]);
         Request::new(
             &serde_json::to_vec(&document).unwrap(),
-            &crate::chain::tests::executor(),
+            &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
         )
         .unwrap()

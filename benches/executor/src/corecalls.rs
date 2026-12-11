@@ -1,7 +1,7 @@
 //! Warm recorded version and metadata exports beside SDK execution and codec components.
 
 use crate::runtime::call;
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, historical, versions};
+use crate::{HEAP_PAGES, KEPT, LIVE, historical, versions};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_executor::RuntimeVersionOf as _;
 use shukuzo_executor::Executor;
@@ -17,7 +17,7 @@ pub(crate) fn run() {
         let code_bytes = recorded.bytes.len();
         let source = versions::Code::new(recorded.bytes);
         let code = source.runtime();
-        let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+        let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
         let sdk = versions::sdk(KEPT.get() as usize);
         let mut ext = BasicExternalities::new_empty();
         let version = sdk.runtime_version(&mut ext, &code).unwrap();

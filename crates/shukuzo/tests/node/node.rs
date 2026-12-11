@@ -142,7 +142,7 @@ fn blocks_per_file_keeps_sdk_chain_identity() {
     let chain = |length| {
         shukuzo_store::chain::Request::new(
             &document,
-            &crate::support::executor(),
+            &shukuzo_test_support::runtime::executor(),
             Some(NonZeroU32::new(length).unwrap()),
         )
         .unwrap()

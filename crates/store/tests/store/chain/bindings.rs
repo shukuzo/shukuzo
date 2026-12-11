@@ -1,4 +1,3 @@
-use crate::support::executor;
 use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14, v15};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
@@ -9,6 +8,7 @@ use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::{Code, Metadata};
 use shukuzo_store::schema::timestamp;
 use shukuzo_store::{ErrorKind, Store, StoreError};
+use shukuzo_test_support::runtime::executor;
 use shukuzo_test_utils::vectors::protected;
 use std::collections::BTreeMap;
 use std::sync::Arc;

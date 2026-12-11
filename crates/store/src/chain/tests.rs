@@ -1,20 +1,9 @@
 use crate::StoreError;
 use crate::chain::Request;
-use crate::runtime::HostFunctions;
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use serde_json::json;
-use shukuzo_executor::Executor;
+use shukuzo_test_support::runtime::executor;
 use shukuzo_test_support::{generated, spec};
-use std::sync::LazyLock;
-
-/// The process's executor, which tests hand to `Request::new` and `Code::new`: its clones share
-/// its runtime cache, and its compiled runtimes persist in the SDK's on-disk cache.
-pub(crate) fn executor() -> Executor<HostFunctions> {
-    static EXECUTOR: LazyLock<Executor<HostFunctions>> = LazyLock::new(|| {
-        shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES)
-    });
-    EXECUTOR.clone()
-}
 
 /// The SDK's descriptors of a chain's `forks`, which the test documents are built from.
 pub(crate) fn sdk_forks(

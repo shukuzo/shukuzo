@@ -41,7 +41,7 @@ async fn reception_keeps_worker_events_live(saved: bool) {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let (chain, storage) = shukuzo_store::chain::Request::new(
         &document,
-        &crate::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
     )
     .unwrap();
@@ -651,7 +651,7 @@ fn joining_scratch_survives_twenty_kills() {
         let document = generated::document(&[(generated::genesis().hash(), 0)]);
         let (chain, _) = shukuzo_store::chain::Request::new(
             &document,
-            &crate::tests::executor(),
+            &shukuzo_test_support::runtime::executor(),
             NonZeroU32::new(32),
         )
         .unwrap();
@@ -1066,7 +1066,7 @@ fn a_scan_after_backfill_reads_the_ancestry_recorded_since() {
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let (chain, storage) = shukuzo_store::chain::Request::new(
         &document,
-        &crate::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
     )
     .unwrap();

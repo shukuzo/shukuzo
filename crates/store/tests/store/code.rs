@@ -1,7 +1,7 @@
 const BLOCKS_PER_FILE: u32 = 32;
 const FILES: redb::TableDefinition<'_, (Kind, u32), shukuzo_store::file::Record> =
     redb::TableDefinition::new("files");
-use crate::support::{executor, gap};
+use crate::support::gap;
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use core::assert_matches;
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
@@ -21,7 +21,7 @@ use shukuzo_store::finality::AuthoritySet;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::Code;
 use shukuzo_store::{ErrorKind, Store, StoreError, Unfinalized, code, verify};
-use shukuzo_test_support::runtime::{metadata_code, module, version};
+use shukuzo_test_support::runtime::{executor, metadata_code, module, version};
 use sp_core::traits::CallContext;
 use sp_core::{H256, Pair as _};
 use sp_crypto_hashing::twox_128;
@@ -513,7 +513,7 @@ fn open_over(
     path: &Path,
     document: &[u8],
     pruning: Option<Pruning>,
-    executor: &shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions>,
+    executor: &shukuzo_executor::Executor,
     cache_bytes: u64,
 ) -> Arc<Store> {
     Store::open(
@@ -2834,7 +2834,7 @@ fn cleared(cache: &Path) {
 }
 
 /// An executor holding no runtime whose compiled runtimes persist in `cache`, empty at first.
-fn compiling(cache: &Path) -> shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions> {
+fn compiling(cache: &Path) -> shukuzo_executor::Executor {
     shukuzo_executor::Executor::new(
         sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
         core::num::NonZeroU32::new(64).unwrap(),

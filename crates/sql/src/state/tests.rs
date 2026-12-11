@@ -180,8 +180,13 @@ fn closed_difference_repeats_its_read_count() {
     let active: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
     let mut reads = [0; 2];
     for calls in &mut reads {
-        let chain =
-            Request::new(&document, &tests::executor(), core::num::NonZeroU32::new(32)).unwrap().0;
+        let chain = Request::new(
+            &document,
+            &shukuzo_test_support::runtime::executor(),
+            core::num::NonZeroU32::new(32),
+        )
+        .unwrap()
+        .0;
         let store = Store::open(
             directory.path(),
             chain,

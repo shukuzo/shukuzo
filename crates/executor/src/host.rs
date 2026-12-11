@@ -1,4 +1,4 @@
-//! The host interfaces store declares itself: `frame-benchmarking`'s
+//! The host interfaces the executor declares itself: `frame-benchmarking`'s
 //! (`substrate/frame/benchmarking/src/utils.rs` at the pinned revision), which Finney's genesis-era
 //! code imports and only its `Benchmark_*` runtime APIs call, with the SDK's methods, versions and
 //! bodies, so the host functions take no FRAME crate.

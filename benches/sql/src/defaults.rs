@@ -14,7 +14,6 @@ use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::meta_type;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::runtime::HostFunctions;
 use shukuzo_store::schema::Storage;
 use shukuzo_store::{Store, Unfinalized};
 use shukuzo_test_support::spec;
@@ -131,9 +130,7 @@ fn build() -> (Scratch, Arc<Store>, BTreeMap<Vec<u8>, Vec<u8>>) {
         .enumerate()
         .map(|(set, header)| spec::fork(set as u64, (header.hash(), header.number)))
         .collect::<Vec<_>>();
-    let executor = shukuzo_test_support::runtime::executor::<HostFunctions>(
-        sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
-    );
+    let executor = shukuzo_test_support::runtime::executor();
     let (chain, _) = shukuzo_store::chain::Request::new(
         &serde_json::to_vec(&spec::document("generated", initial.clone(), &forks)).unwrap(),
         &executor,

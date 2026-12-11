@@ -51,7 +51,7 @@ pub(crate) fn chain(
             .map(|blocks| {
                 let chain = shukuzo_store::chain::Request::new(
                     &slice::document(),
-                    &crate::support::executor(),
+                    &shukuzo_test_support::runtime::executor(),
                     Some(core::num::NonZeroU32::new(blocks).unwrap()),
                 )
                 .unwrap();
@@ -67,7 +67,7 @@ pub(crate) fn state_version() -> StateVersion {
     static VERSION: std::sync::LazyLock<StateVersion> = std::sync::LazyLock::new(|| {
         shukuzo_store::runtime::Code::new(
             &slice::slice().state[&None][CODE],
-            &crate::support::executor(),
+            &shukuzo_test_support::runtime::executor(),
         )
         .unwrap()
         .version()

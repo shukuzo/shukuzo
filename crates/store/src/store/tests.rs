@@ -481,7 +481,7 @@ fn opening_uses_only_the_recorded_file_range_length() {
         Arc::new(
             crate::chain::Request::new(
                 &document,
-                &crate::chain::tests::executor(),
+                &shukuzo_test_support::runtime::executor(),
                 core::num::NonZeroU32::new(64),
             )
             .unwrap()
@@ -491,7 +491,9 @@ fn opening_uses_only_the_recorded_file_range_length() {
     assert_eq!(created.chain().blocks_per_file(), 64);
     drop(created);
     let request = Arc::new(
-        crate::chain::Request::new(&document, &crate::chain::tests::executor(), None).unwrap().0,
+        crate::chain::Request::new(&document, &shukuzo_test_support::runtime::executor(), None)
+            .unwrap()
+            .0,
     );
     assert_eq!(request.requested_blocks_per_file(), None);
     let opened = open_arc(directory.path(), Arc::clone(&request));
@@ -1522,7 +1524,7 @@ fn incompatible_chain_preserves_pending_and_unreferenced_files() {
         serde_json::json!([H256::repeat_byte(3), scale_info::TypeDefPrimitive::U64]);
     let (changed, _) = crate::chain::Request::new(
         &serde_json::to_vec(&document).unwrap(),
-        &crate::chain::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();
@@ -1809,7 +1811,7 @@ fn scheduled_change(next: &sp_consensus_grandpa::AuthorityPair) -> sp_runtime::D
 fn chain_of(document: &serde_json::Value) -> (crate::chain::Request, sp_storage::Storage) {
     crate::chain::Request::new(
         &serde_json::to_vec(document).unwrap(),
-        &crate::chain::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap()
@@ -2490,7 +2492,7 @@ fn flat_state_serves_backend() {
 fn slice_chain() -> crate::chain::Request {
     crate::chain::Request::new(
         &shukuzo_test_support::slice::document(),
-        &crate::chain::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(4096),
     )
     .unwrap()
@@ -5363,7 +5365,7 @@ pub(crate) fn keyed_through(path: &Path, last: u32) -> Arc<Store> {
     let store = open(path, &forks);
     let (_, storage) = crate::chain::Request::new(
         &spec::small(&forks),
-        &crate::chain::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();

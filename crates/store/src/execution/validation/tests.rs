@@ -291,7 +291,7 @@ fn a_range_the_fold_has_not_passed_waits_whole() {
     .unwrap();
     let (chain, storage) = crate::chain::Request::new(
         &document,
-        &crate::chain::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap();

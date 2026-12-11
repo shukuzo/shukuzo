@@ -15,7 +15,7 @@ fn chain_with_blocks_per_file(blocks_per_file: u32) -> Arc<Chain> {
         shukuzo_test_support::spec::small(&[shukuzo_test_support::spec::small_genesis()]);
     let input = Request::new(
         &document,
-        &crate::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(blocks_per_file),
     )
     .unwrap()

@@ -11,7 +11,7 @@ use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::runtime::{Code, HostFunctions};
+use shukuzo_store::runtime::Code;
 use shukuzo_store::{Randomness, Store, Unfinalized};
 use shukuzo_test_support::recorded::Changes;
 use shukuzo_test_support::slice;
@@ -38,9 +38,7 @@ pub(crate) fn build(blocks_per_file: u32, randomness: &Randomness) -> Built {
 /// Commits the slice, optionally stopping at a finalized block before closing its range.
 pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>, randomness: &Randomness) -> Built {
     let slice = slice::slice();
-    let executor = shukuzo_test_support::runtime::executor::<HostFunctions>(
-        sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
-    );
+    let executor = shukuzo_test_support::runtime::executor();
     let code = slice
         .state
         .get(&None)

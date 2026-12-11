@@ -1659,7 +1659,7 @@ fn concurrent_runtime_reads_exceed_the_read_cache() {
         )
         .unwrap();
         let wasm = Arc::new(wasm);
-        let executor = shukuzo_executor::Executor::<shukuzo_store::runtime::HostFunctions>::new(
+        let executor = shukuzo_executor::Executor::new(
             sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
             NonZeroU32::new(CALLERS).unwrap(),
             NonZeroU32::new(1).unwrap(),

@@ -15,7 +15,6 @@ use shukuzo_store::availability::Provenance;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::BATCH_BYTES;
-use shukuzo_store::runtime::HostFunctions;
 use shukuzo_store::{Store, Unfinalized, file};
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::directory::Scratch;
@@ -131,9 +130,7 @@ pub(crate) fn build(count: u32, child: bool) -> Built {
         document["genesis"]["raw"]["childrenDefault"][format!("0x{}", hex::encode(CHILD))] =
             serde_json::Value::Object(values);
     }
-    let executor = shukuzo_test_support::runtime::executor::<HostFunctions>(
-        sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
-    );
+    let executor = shukuzo_test_support::runtime::executor();
     let (chain, _) =
         Request::new(&serde_json::to_vec(&document).unwrap(), &executor, NonZeroU32::new(32))
             .unwrap();

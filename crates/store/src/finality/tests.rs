@@ -1952,7 +1952,7 @@ fn warp_before_checkpoint_preserves_live_checkpoint_check() {
     });
     let (chain, storage) = crate::chain::Request::new(
         &serde_json::to_vec(&document).unwrap(),
-        &crate::chain::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
     )
     .unwrap();

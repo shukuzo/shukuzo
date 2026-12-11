@@ -81,7 +81,7 @@ pub(crate) fn store(last: u32) -> (Scratch, Arc<Store>, Vec<Header>) {
         .map(|(header, set)| spec::fork(set, (header.hash(), header.number)))
         .collect();
     let document = spec::document("generated", bootstrap.clone(), &forks);
-    let executor = runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = runtime::executor();
     let blocks_per_file = NonZeroU32::new(BLOCKS_PER_FILE).expect("a file holds some blocks");
     let chain = Request::new(
         &serde_json::to_vec(&document).expect("a document encodes"),

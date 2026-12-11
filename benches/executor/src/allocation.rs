@@ -2,7 +2,7 @@
 //! SDK module and `FreeingBumpHeapAllocator` sequence over reusable linear memory.
 
 use crate::runtime::call;
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, compiled, host, runtime};
+use crate::{HEAP_PAGES, KEPT, LIVE, compiled, host, runtime};
 use core::hint::black_box;
 use sc_allocator::FreeingBumpHeapAllocator;
 use shukuzo_executor::Executor;
@@ -75,7 +75,7 @@ pub(crate) fn run() {
     let counted = linker.instantiate_pre(&module).unwrap();
     let fetcher = WrappedRuntimeCode(Cow::Borrowed(&wasm));
     let code = runtime::runtime(&fetcher);
-    let executor = Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
+    let executor = Executor::new(HEAP_PAGES, LIVE, KEPT, None).unwrap();
     let sdk = runtime::sdk();
     let mut ext = BasicExternalities::new_empty();
     let mut memory = host::Plain(vec![0; 32 * 65536]);

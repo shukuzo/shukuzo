@@ -184,7 +184,7 @@ fn open_with_blocks_per_file(
 ) -> (Arc<Store>, sp_storage::Storage) {
     let (chain, storage) = Request::new(
         &generated::document(forks),
-        &crate::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
     )
     .unwrap();
@@ -3270,7 +3270,7 @@ async fn backfill_retries_required_enactment_proofs_with_another_peer() {
         document["shukuzo"]["hardForks"].as_array_mut().unwrap().push(serde_json::json!({
             "setId": 1, "block": [headers[4].hash(), 4], "authorities": [[key.public(), 1]], "lastFinalized": null,
         }));
-        let (chain, storage) = Request::new(&serde_json::to_vec(&document).unwrap(), &crate::tests::executor(), core::num::NonZeroU32::new(32)).unwrap();
+        let (chain, storage) = Request::new(&serde_json::to_vec(&document).unwrap(), &shukuzo_test_support::runtime::executor(), core::num::NonZeroU32::new(32)).unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = Store::open(directory.path(), chain, Vec::new(), None, shukuzo_store::Resources { hasher: shukuzo_store::SeedableRandomState::fixed(), pools: crate::tests::pools(), budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES } }, None, &crate::tests::RANDOMNESS).unwrap();
         let fragment = |number: usize| WarpSyncFragment { header: headers[number].clone(), justification: shukuzo_test_support::justification::justification(&headers[number], core::slice::from_ref(&key), 1, 1) };
@@ -3390,7 +3390,7 @@ async fn ancestry_enactment_proof(set: u64) {
         document["shukuzo"]["hardForks"].as_array_mut().unwrap().push(serde_json::json!({
             "setId": 1, "block": [headers[4].hash(), 4], "authorities": [[key.public(), 1]], "lastFinalized": null,
         }));
-        let (chain, storage) = Request::new(&serde_json::to_vec(&document).unwrap(), &crate::tests::executor(), Some(core::num::NonZeroU32::new(FILE_BLOCKS).unwrap())).unwrap();
+        let (chain, storage) = Request::new(&serde_json::to_vec(&document).unwrap(), &shukuzo_test_support::runtime::executor(), Some(core::num::NonZeroU32::new(FILE_BLOCKS).unwrap())).unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = Store::open(directory.path(), chain, Vec::new(), None, shukuzo_store::Resources { hasher: shukuzo_store::SeedableRandomState::fixed(), pools: crate::tests::pools(), budgets: shukuzo_store::Budgets { cache_bytes: crate::service::CACHE_BYTES } }, None, &crate::tests::RANDOMNESS).unwrap();
         let fragment = |number: usize| WarpSyncFragment { header: headers[number].clone(), justification: shukuzo_test_support::justification::justification(&headers[number], core::slice::from_ref(&key), 1, 1) };
@@ -3476,7 +3476,7 @@ fn execution_blockchain_has_no_gap_over_a_warped_store() {
     assert!(head.best_number > 0);
     let (_, storage) = Request::new(
         &generated::document(&[(generated::genesis().hash(), 0)]),
-        &crate::tests::executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(store.chain().blocks_per_file()),
     )
     .unwrap();
@@ -3534,7 +3534,7 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
             serde_json::json!([fork(0, SIGNAL - 4), fork(1, SIGNAL + 2)]);
         let (chain, storage) = Request::new(
             &serde_json::to_vec(&document).unwrap(),
-            &crate::tests::executor(),
+            &shukuzo_test_support::runtime::executor(),
             Some(core::num::NonZeroU32::new(FILE_BLOCKS).unwrap()),
         )
         .unwrap();

@@ -107,7 +107,7 @@ fn build_store(path: &Path) -> (Arc<Store>, shukuzo_store::chain::Request, Vec<F
         .collect();
     let chain = shukuzo_store::chain::Request::new(
         &serde_json::to_vec(&spec::document("generated", state.clone(), &forks)).unwrap(),
-        &crate::support::executor(),
+        &runtime::executor(),
         core::num::NonZeroU32::new(32),
     )
     .unwrap()

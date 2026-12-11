@@ -45,10 +45,7 @@ use crate::support::subtensor;
 
 /// Exercises the SDK client and isolated provider, independently of the historical worker.
 pub(crate) fn execute_client(
-    client: &service::ClientOf<
-        shukuzo_store::execution::Backend,
-        shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions>,
-    >,
+    client: &service::ClientOf<shukuzo_store::execution::Backend, shukuzo_executor::Executor>,
     backend: &shukuzo_store::execution::Backend,
     mut block: sc_consensus::BlockImportParams<Block>,
 ) -> Result<(), Box<sp_blockchain::Error>> {
@@ -83,12 +80,7 @@ pub(crate) fn execution_client(
     store: &Store,
     backend: Arc<shukuzo_store::execution::Backend>,
     spawn: Box<dyn sp_core::traits::SpawnNamed>,
-) -> Arc<
-    service::ClientOf<
-        shukuzo_store::execution::Backend,
-        shukuzo_executor::Executor<shukuzo_store::runtime::HostFunctions>,
-    >,
-> {
+) -> Arc<service::ClientOf<shukuzo_store::execution::Backend, shukuzo_executor::Executor>> {
     let executor = store.chain().executor().importing();
     let genesis = sc_service::GenesisBlockBuilder::new_with_storage(
         sp_storage::Storage::default(),
@@ -266,7 +258,7 @@ fn generated_history_from(base: StateVersion, replay: &Replay) -> GeneratedHisto
             .unwrap();
     let (chain, genesis_storage) = shukuzo_store::chain::Request::new(
         &document,
-        &crate::support::executor(),
+        &runtime::executor(),
         Some(core::num::NonZeroU32::new(number + 2).unwrap()),
     )
     .unwrap();
@@ -933,7 +925,7 @@ fn client_apis_exist_in_the_finney_runtime() {
         hex::encode(sp_crypto_hashing::blake2_256(blob)),
         "2cd343bec81ad88125ebc68a76e176fb566da800dabc0c2421a10bd6ff90f189"
     );
-    let version = crate::support::executor()
+    let version = runtime::executor()
         .uncached_call(
             RuntimeBlob::uncompress_if_needed(blob).unwrap(),
             &mut BasicExternalities::new_empty(),
@@ -961,7 +953,7 @@ fn upgrade(
     first: &[u8],
     second: &[u8],
 ) -> (Arc<Store>, Arc<service::Client>, TaskManager, [H256; 2]) {
-    let executor = crate::support::executor();
+    let executor = runtime::executor();
     let version = Code::new(first, &executor).unwrap().version().state_version();
     let genesis = Header {
         number: 0,
@@ -1045,7 +1037,7 @@ fn upgrade_image() -> &'static Upgrade {
         let first = crate::support::runtime_143().0.clone();
         let (second, version, root) = subtensor();
         assert_eq!(
-            Code::new(&first, &crate::support::executor()).unwrap().version().state_version(),
+            Code::new(&first, &runtime::executor()).unwrap().version().state_version(),
             *version
         );
         let genesis = Header {
@@ -1068,7 +1060,7 @@ fn upgrade_image() -> &'static Upgrade {
                 .unwrap();
         let (chain, storage) = shukuzo_store::chain::Request::new(
             &document,
-            &crate::support::executor(),
+            &runtime::executor(),
             core::num::NonZeroU32::new(32),
         )
         .unwrap();
@@ -1184,7 +1176,7 @@ fn text(batch: &RecordBatch, column: usize) -> String {
 /// A constant of Proxy's `ProxyType`, the input of the `is_superset` view function `code`
 /// declares: its first variant, built from the declared variant names.
 fn any_proxy_type(code: &[u8]) -> String {
-    let executor = crate::support::executor();
+    let executor = runtime::executor();
     let metadata = Code::new(code, &executor).unwrap().metadata().unwrap();
     let frame_metadata::RuntimeMetadata::V16(declared) = &metadata.original().1 else {
         panic!("spec 447 declares metadata V16")
@@ -2302,10 +2294,15 @@ fn closing_compiles_no_executed_runtime() {
                     for code in [&second, &third] {
                         assert!(store.prepared(&hash(code)).unwrap().is_some());
                     }
+                    let fresh = shukuzo_executor::Executor::new(
+                        sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
+                        core::num::NonZeroU32::new(64).unwrap(),
+                        core::num::NonZeroU32::new(4).unwrap(),
+                        Some(&runtime::executor_cache()),
+                    )
+                    .unwrap();
                     let _ = sp_core::traits::CodeExecutor::call(
-                        &runtime::executor::<shukuzo_store::runtime::HostFunctions>(
-                            sc_executor::DEFAULT_HEAP_ALLOC_PAGES,
-                        ),
+                        &fresh,
                         &mut BasicExternalities::new_empty(),
                         &sp_core::traits::RuntimeCode {
                             code_fetcher: &sp_core::traits::WrappedRuntimeCode(
@@ -2492,7 +2489,7 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
             )
             .unwrap();
     }
-    let wasm = crate::support::executor();
+    let wasm = runtime::executor();
     let executor = Arc::new(
         sc_service::LocalCallExecutor::new(
             Arc::clone(&store),
@@ -2663,7 +2660,7 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
             )
             .unwrap();
     }
-    let wasm = crate::support::executor().for_state_machine();
+    let wasm = runtime::executor().for_state_machine();
     let executor = Arc::new(
         sc_service::LocalCallExecutor::new(
             Arc::clone(&store),
@@ -2858,7 +2855,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
                 .unwrap();
         }
     }
-    let wasm = crate::support::executor();
+    let wasm = runtime::executor();
     let executor = Arc::new(
         sc_service::LocalCallExecutor::new(
             Arc::clone(&store),
@@ -2975,7 +2972,7 @@ async fn call_series_refuses_an_interior_state_gap_before_execution() {
         vec![(headers[1].clone(), Vec::new()), (headers[0].clone(), Vec::new())],
     )
     .unwrap();
-    let wasm = crate::support::executor();
+    let wasm = runtime::executor();
     let executor = Arc::new(
         sc_service::LocalCallExecutor::new(
             Arc::clone(&store),

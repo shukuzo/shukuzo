@@ -39,7 +39,7 @@ pub(crate) fn answering(answer: &[u8]) -> String {
 /// The SDK's executor and Shukuzo's, as the node builds them.
 struct Pair {
     sdk: WasmExecutor<crate::HostFunctions>,
-    ours: Executor<crate::HostFunctions>,
+    ours: Executor,
 }
 
 impl Pair {

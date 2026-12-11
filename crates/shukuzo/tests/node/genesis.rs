@@ -145,7 +145,7 @@ async fn chain_child_roots_match_sdk_genesis_with_wrong_or_absent_supplied_roots
             &sdk_spec,
             true,
             sdk_backend,
-            crate::support::executor(),
+            shukuzo_test_support::runtime::executor(),
         )
         .unwrap()
         .build_genesis_block()
@@ -208,7 +208,7 @@ fn development_genesis_matches_node_subtensor() {
     let raw = build(&expected.top[CODE], patch.clone()).unwrap();
     let (chain, storage) = shukuzo_store::chain::Request::new(
         raw.as_bytes(),
-        &crate::support::executor(),
+        &shukuzo_test_support::runtime::executor(),
         NonZeroU32::new(32),
     )
     .unwrap();
@@ -225,8 +225,7 @@ fn development_genesis_matches_node_subtensor() {
     assert_eq!(actual.properties(), recorded.properties());
     assert_eq!(actual.boot_nodes(), recorded.boot_nodes());
 
-    let executor =
-        sc_executor::WasmExecutor::<shukuzo_store::runtime::HostFunctions>::builder().build();
+    let executor = sc_executor::WasmExecutor::<shukuzo_executor::HostFunctions>::builder().build();
     let version =
         sc_chain_spec::resolve_state_version_from_wasm::<_, BlakeTwo256>(expected, &executor)
             .unwrap();

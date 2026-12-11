@@ -151,7 +151,8 @@ async fn refuse_collisions_without_partial_registration() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/shapes/finney/runtime.code"),
     )
     .unwrap();
-    let metadata = Code::new(&code, &tests::executor()).unwrap().metadata().unwrap();
+    let metadata =
+        Code::new(&code, &shukuzo_test_support::runtime::executor()).unwrap().metadata().unwrap();
     let RuntimeMetadata::V16(metadata) = &metadata.original().1 else {
         panic!("unexpected metadata version")
     };
@@ -1043,7 +1044,11 @@ async fn table_columns_do_not_read_history() {
 #[tokio::test]
 async fn recursive_values_read_as_their_bytes_at_each_block() {
     let code = code(vec![pallet("Visible", meta_type::<Tree>())]);
-    let identity = Code::new(&code, &tests::executor()).unwrap().metadata().unwrap().identity();
+    let identity = Code::new(&code, &shukuzo_test_support::runtime::executor())
+        .unwrap()
+        .metadata()
+        .unwrap()
+        .identity();
     let upgraded = tests::code(vec![pallet("Visible", meta_type::<bool>())]);
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     for case in ["all", "absent", "deleted", "upgraded", "open"] {
@@ -1433,7 +1438,8 @@ async fn saved_examples_execute() {
         error: None,
         index: 8,
     }]);
-    let metadata = Code::new(&code, &tests::executor()).unwrap().metadata().unwrap();
+    let metadata =
+        Code::new(&code, &shukuzo_test_support::runtime::executor()).unwrap().metadata().unwrap();
     let identity = metadata.identity();
     let nodes = frame_decode::storage::encode_storage_key_prefix("Types", "Nodes");
     let options = frame_decode::storage::encode_storage_key_prefix("Types", "Options");
@@ -1630,7 +1636,7 @@ async fn head_tables_follow_state_import() {
         directory.path(),
         shukuzo_store::chain::Request::new(
             &document,
-            &tests::executor(),
+            &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
         )
         .unwrap()

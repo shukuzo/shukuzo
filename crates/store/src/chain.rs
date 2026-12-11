@@ -1,7 +1,7 @@
 use crate::StoreError;
 use crate::chain::extension::Extension;
 use crate::finality::AuthoritySet;
-use crate::runtime::{Code, HostFunctions};
+use crate::runtime::Code;
 use crate::store::CHAIN;
 use core::fmt;
 use core::num::NonZeroU32;
@@ -195,7 +195,7 @@ pub struct Spec<N> {
     ethereum: crate::ethereum::Genesis,
     genesis_hash: H256,
     code: Arc<Code>,
-    executor: Executor<HostFunctions>,
+    executor: Executor,
     substitutes: BTreeMap<u32, (u32, Arc<Code>)>,
     fork_blocks: ForkBlocks<shukuzo_core::block::Block>,
     bad_blocks: BadBlocks<shukuzo_core::block::Block>,
@@ -312,7 +312,7 @@ fn genesis_storage(genesis: &RawValue) -> Result<Storage, StoreError> {
 
 fn code_substitutes(
     declared: BTreeMap<String, Bytes>,
-    executor: &Executor<HostFunctions>,
+    executor: &Executor,
 ) -> Result<BTreeMap<u32, (u32, Arc<Code>)>, StoreError> {
     let mut numbers = BTreeSet::new();
     let mut substitutes = BTreeMap::new();
@@ -425,7 +425,7 @@ impl Request {
     /// Parses a raw chain spec document and returns the request with its genesis storage.
     pub fn new(
         document: &[u8],
-        executor: &Executor<HostFunctions>,
+        executor: &Executor,
         blocks_per_file: Option<NonZeroU32>,
     ) -> Result<(Self, Storage), StoreError> {
         let spec: Document<'_> = serde_json::from_slice(document)?;
@@ -641,7 +641,7 @@ impl<N> Spec<N> {
     }
 
     /// The executor that runs this chain's runtime code.
-    pub fn executor(&self) -> &Executor<HostFunctions> {
+    pub fn executor(&self) -> &Executor {
         &self.executor
     }
 

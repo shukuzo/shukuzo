@@ -1,5 +1,5 @@
 use crate::code::{advance_through, file, history, metadata_runtime, written};
-use crate::support::executor;
+use shukuzo_test_support::runtime::executor;
 
 use arrow::array::{Array as _, AsArray as _, BinaryArray, BooleanArray, RecordBatch, UInt32Array};
 use arrow::datatypes::{DataType, SchemaRef};

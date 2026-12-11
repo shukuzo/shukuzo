@@ -150,17 +150,6 @@ impl Metadata {
     }
 }
 
-/// The host functions every runtime runs with: Subtensor's tuple (`node/src/client.rs`), including
-/// the `frame-benchmarking` interface, which Finney's genesis code imports.
-// plainstyle-allow(type-alias): the SDK registers host functions as a tuple type, which no struct can stand in for.
-pub type HostFunctions = (
-    (sp_io::SubstrateHostFunctions, host::benchmarking::HostFunctions),
-    (
-        sp_crypto_ec_utils::bls12_381::host_calls::HostFunctions,
-        cumulus_primitives_proof_size_hostfunction::storage_proof_size::HostFunctions,
-    ),
-);
-
 // blake2_64(b"Metadata"), the SDK runtime API identity.
 const METADATA_API: [u8; 8] = [0x37, 0xE3, 0x97, 0xFC, 0x7C, 0x91, 0xF5, 0xE4];
 
@@ -245,7 +234,7 @@ pub struct Code {
     blob: Arc<[u8]>,
     hash: [u8; DIGEST_BYTES],
     version: RuntimeVersion,
-    executor: Executor<HostFunctions>,
+    executor: Executor,
     facts: OnceLock<Arc<Prepared>>,
     store: Weak<Store>,
 }
@@ -805,7 +794,7 @@ pub(crate) struct Cache {
         reason = "a metadata identity and an entry's canonical bytes key one declared schema"
     )]
     schemas: Mutex<Map<([u8; DIGEST_BYTES], Vec<u8>), Option<Arc<Storage>>>>,
-    executor: Executor<HostFunctions>,
+    executor: Executor,
     #[expect(
         clippy::disallowed_types,
         reason = "the cache is owned by the store it points back to, so the store is held weakly"
@@ -1034,7 +1023,7 @@ const OVERRIDE_HEAP_PAGES: u64 = 128;
 )]
 pub(crate) fn overrides(
     blobs: Vec<Vec<u8>>,
-    executor: &Executor<HostFunctions>,
+    executor: &Executor,
 ) -> Result<BTreeMap<u32, Arc<Code>>, StoreError> {
     let mut overrides = BTreeMap::new();
     for blob in blobs {
@@ -1067,7 +1056,7 @@ pub(crate) fn overrides(
 impl Code {
     /// The runtime `blob`, with the version it embeds or reports, attached to no store.
     #[expect(clippy::disallowed_types, reason = "code made here is attached to no store")]
-    pub fn new(blob: &[u8], executor: &Executor<HostFunctions>) -> Result<Self, StoreError> {
+    pub fn new(blob: &[u8], executor: &Executor) -> Result<Self, StoreError> {
         Self::authenticated(blob, &crate::code::history::hash(blob).0, None, executor, Weak::new())
     }
 
@@ -1095,7 +1084,7 @@ impl Code {
         blob: &[u8],
         hash: &[u8; DIGEST_BYTES],
         facts: Option<Arc<Prepared>>,
-        executor: &Executor<HostFunctions>,
+        executor: &Executor,
         store: Weak<Store>,
     ) -> Result<Self, StoreError> {
         if let Some(facts) = facts {
@@ -1554,7 +1543,7 @@ impl Code {
 /// binary cannot prepare is refused as [`StoreError::Unpreparable`], the refusal the executor
 /// holds in place of its runtime.
 pub(crate) fn call(
-    executor: &Executor<HostFunctions>,
+    executor: &Executor,
     ext: &mut dyn sp_externalities::Externalities,
     code: &RuntimeCode<'_>,
     method: &str,
@@ -1566,7 +1555,7 @@ pub(crate) fn call(
 
 /// The version of the runtime `code`, refused as [`call`] refuses.
 fn version_of(
-    executor: &Executor<HostFunctions>,
+    executor: &Executor,
     ext: &mut dyn sp_externalities::Externalities,
     code: &RuntimeCode<'_>,
 ) -> Result<RuntimeVersion, StoreError> {
@@ -1611,12 +1600,6 @@ fn shared<K: core::hash::Hash + PartialEq, V: Clone>(
     let shared = map.get_or_insert(key, || value).expect("bounded runtime cache entry");
     Ok(shared.clone())
 }
-
-#[expect(
-    dead_code,
-    reason = "runtimes call the interface through `HostFunctions`; its native functions have no caller"
-)]
-mod host;
 
 #[cfg(test)]
 mod tests;

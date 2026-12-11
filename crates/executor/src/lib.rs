@@ -7,13 +7,17 @@
 #![forbid(unsafe_code)]
 
 mod allocator;
+#[expect(
+    dead_code,
+    reason = "runtimes call the interface through `HostFunctions`; its native functions have no caller"
+)]
+mod host;
 mod wide_multiply;
 
 use allocator::HeapAllocator;
 use core::any::TypeId;
 use core::fmt;
 use core::hash::BuildHasherDefault;
-use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::panic::AssertUnwindSafe;
 use parity_scale_codec::{Decode as _, Encode as _};
@@ -31,7 +35,7 @@ use sp_core::traits::{
 };
 use sp_version::RuntimeVersion;
 use sp_wasm_interface::{
-    Function, FunctionContext, HostFunctions, Pointer, Value, ValueType, WordSize,
+    Function, FunctionContext, HostFunctions as _, Pointer, Value, ValueType, WordSize,
 };
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
@@ -108,13 +112,24 @@ const PROBE: [u8; 35] = [
 ];
 const PROBE_BYTE: u8 = 0x2A;
 
-/// Runs runtimes of one chain. Generic over the host functions, as `sc_executor::WasmExecutor` is.
-pub struct Executor<H> {
+/// The host functions every runtime runs with: Subtensor's tuple (`node/src/client.rs`), including
+/// the `frame-benchmarking` interface, which Finney's genesis code imports.
+// plainstyle-allow(type-alias): the SDK registers host functions as a tuple type, which no struct can stand in for.
+pub type HostFunctions = (
+    (sp_io::SubstrateHostFunctions, host::benchmarking::HostFunctions),
+    (
+        sp_crypto_ec_utils::bls12_381::host_calls::HostFunctions,
+        cumulus_primitives_proof_size_hostfunction::storage_proof_size::HostFunctions,
+    ),
+);
+
+/// Runs runtimes of one chain with [`HostFunctions`].
+#[derive(Clone)]
+pub struct Executor {
     shared: Arc<Shared>,
     output_admission: bool,
     /// An importer's hold on the runtime it ran last, which it runs again without the cache.
     importer: Option<Arc<Held>>,
-    host_functions: PhantomData<fn() -> H>,
 }
 
 /// The runtime one importer ran last. The importer finds it here first, so a reader's preparation
@@ -463,18 +478,7 @@ struct HostCall<'caller> {
     panic_message: &'caller mut Option<String>,
 }
 
-impl<H> Clone for Executor<H> {
-    fn clone(&self) -> Self {
-        Self {
-            shared: Arc::clone(&self.shared),
-            output_admission: self.output_admission,
-            importer: self.importer.as_ref().map(Arc::clone),
-            host_functions: PhantomData,
-        }
-    }
-}
-
-impl<H: HostFunctions> Executor<H> {
+impl Executor {
     /// An executor whose runtimes have `heap_pages` beyond their own, `instances` running at once and
     /// `runtimes` kept compiled, compiled code cached under `cache_path`.
     pub fn new(
@@ -515,7 +519,6 @@ impl<H: HostFunctions> Executor<H> {
             }),
             output_admission: false,
             importer: None,
-            host_functions: PhantomData,
         })
     }
 
@@ -664,9 +667,8 @@ impl<H: HostFunctions> Executor<H> {
         call_data: &[u8],
     ) -> Result<Vec<u8>, CallError> {
         let engine = engine(&self.shared.uncached).map_err(CallError::CreateModule)?;
-        let instance_pre =
-            instance_pre::<H>(&engine, runtime_blob, self.shared.heap_pages, missing)
-                .map_err(|refused| CallError::CreateModule(refused.wasm()))?;
+        let instance_pre = instance_pre(&engine, runtime_blob, self.shared.heap_pages, missing)
+            .map_err(|refused| CallError::CreateModule(refused.wasm()))?;
         match sc_executor::with_externalities_safe(
             ext,
             AssertUnwindSafe(|| invoke(&instance_pre, export_name, call_data, None)),
@@ -744,7 +746,7 @@ impl<H: HostFunctions> Executor<H> {
             reason = "the SDK's preparation event states its duration (`wasm_runtime.rs:247-267`)"
         )]
         let time = std::time::Instant::now();
-        let result = Runtime::prepare::<H>(&self.shared, ext, code, heap_pages).map(Arc::new);
+        let result = Runtime::prepare(&self.shared, ext, code, heap_pages).map(Arc::new);
         #[expect(
             clippy::disallowed_methods,
             reason = "the SDK's preparation event states its duration (`wasm_runtime.rs:247-267`)"
@@ -809,7 +811,7 @@ impl<H: HostFunctions> Executor<H> {
 impl Runtime {
     /// `create_versioned_wasm_runtime` (`wasm_runtime.rs:384-440`): the version the blob embeds, else
     /// what its `Core_version` answers.
-    fn prepare<H: HostFunctions>(
+    fn prepare(
         shared: &Shared,
         ext: &mut dyn Externalities,
         code: &RuntimeCode<'_>,
@@ -819,12 +821,7 @@ impl Runtime {
         let blob = RuntimeBlob::uncompress_if_needed(&code)?;
         let version = sc_executor::read_embedded_version(&blob)?;
         let mut runtime = Self {
-            instance_pre: instance_pre::<H>(
-                &shared.engine,
-                blob,
-                heap_pages,
-                MissingImports::Reject,
-            )?,
+            instance_pre: instance_pre(&shared.engine, blob, heap_pages, MissingImports::Reject)?,
             version,
         };
         if runtime.version.is_none() {
@@ -1091,9 +1088,9 @@ fn sized(mut blob: RuntimeBlob, heap_pages: u32) -> Result<Vec<u8>, WasmError> {
     Ok(blob.serialize())
 }
 
-/// `blob` compiled for a static heap of `heap_pages` and linked to the host functions `H`
+/// `blob` compiled for a static heap of `heap_pages` and linked to [`HostFunctions`]
 /// (`runtime.rs:567-658`); with `Stub`, an import the host lacks traps only when called.
-fn instance_pre<H: HostFunctions>(
+fn instance_pre(
     engine: &Engine,
     blob: RuntimeBlob,
     heap_pages: u32,
@@ -1105,21 +1102,15 @@ fn instance_pre<H: HostFunctions>(
     let module = Module::new(engine, binary).map_err(|error| format_module_error(&error))?;
     let mut linker = Linker::new(engine);
     let mut pending = function_imports(&module)?;
-    let sdk = sdk_specialized();
-    for function in H::host_functions() {
+    for function in HostFunctions::host_functions() {
         let name = function.name();
         if pending.remove(name).is_none() {
             continue;
         }
-        // reason: `sdk_specialized` returns one slot for each entry of `SPECIALIZED`.
         let own = SPECIALIZED
             .iter()
-            .zip(sdk)
-            .find(|((specialized, _), _)| *specialized == name)
-            .filter(|(_, expected)| {
-                expected.is_some_and(|sdk_function| same_function(function, sdk_function))
-            })
-            .map(|((_, register), _)| register);
+            .find(|(specialized, _)| *specialized == name)
+            .map(|(_, register)| register);
         let registered = match own {
             Some(register) => register(&mut linker, name),
             None => register_dynamic(engine, &mut linker, function),
@@ -1172,7 +1163,7 @@ fn format_module_error(error: &wasmtime::Error) -> WasmError {
 }
 
 /// The SDK host functions this executor specializes, each with the registration of its own
-/// implementation, which replaces the SDK's where the SDK's is the one registered.
+/// implementation.
 type Register = fn(&mut Linker<Bound<Guest>>, &str) -> wasmtime::Result<()>;
 
 const SPECIALIZED: [(&str, Register); 19] = [
@@ -1237,32 +1228,6 @@ fn register_error(fn_name: &str, error: &wasmtime::Error) -> WasmError {
     WasmError::Other(format!(
         "failed to register host function '{fn_name}' with the WASM linker: {error:#}"
     ))
-}
-
-/// The SDK implementations of [`SPECIALIZED`], used to tell un-overridden SDK host functions from
-/// caller overrides in [`instance_pre`].
-fn sdk_specialized() -> [Option<&'static dyn Function>; SPECIALIZED.len()] {
-    let mut sdk = [None; SPECIALIZED.len()];
-    // plainstyle-allow(wide-tuple): the SDK registers its host functions as one tuple of interfaces
-    let functions = <(
-        sp_io::allocator::HostFunctions,
-        sp_io::hashing::HostFunctions,
-        sp_io::crypto::HostFunctions,
-        sp_io::storage::HostFunctions,
-    )>::host_functions();
-    for function in functions {
-        let name = function.name();
-        if let Some(slot) = SPECIALIZED.iter().position(|(specialized, _)| *specialized == name)
-            && let Some(entry) = sdk.get_mut(slot)
-        {
-            let _ = entry.get_or_insert(function);
-        }
-    }
-    sdk
-}
-
-fn same_function(left: &'static dyn Function, right: &'static dyn Function) -> bool {
-    core::ptr::eq(left, right)
 }
 
 fn val_type(value_type: ValueType) -> ValType {
@@ -1838,7 +1803,7 @@ impl FunctionContext for HostCall<'_> {
     }
 }
 
-impl<H: HostFunctions> CodeExecutor for Executor<H> {
+impl CodeExecutor for Executor {
     type Error = Error;
 
     /// `WasmExecutor::call` (`executor.rs:497-535`).
@@ -1854,7 +1819,7 @@ impl<H: HostFunctions> CodeExecutor for Executor<H> {
     }
 }
 
-impl<H: HostFunctions> RuntimeVersionOf for Executor<H> {
+impl RuntimeVersionOf for Executor {
     /// `WasmExecutor::runtime_version` (`executor.rs:538-565`).
     fn runtime_version(
         &self,
@@ -1865,7 +1830,7 @@ impl<H: HostFunctions> RuntimeVersionOf for Executor<H> {
     }
 }
 
-impl<H: HostFunctions> ReadRuntimeVersion for Executor<H> {
+impl ReadRuntimeVersion for Executor {
     /// `WasmExecutor::read_runtime_version` (`executor.rs:453-489`): the embedded version, else
     /// `Core_version` of a module prepared for this one call in an engine of its own, whose instance
     /// takes no shared slot: `sp_io::misc::runtime_version` reaches here from a live call.

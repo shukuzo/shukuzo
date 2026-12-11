@@ -17,7 +17,6 @@ use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use shukuzo_core::block::Block;
 use shukuzo_executor::Executor;
 use shukuzo_store::Store;
-use shukuzo_store::runtime::HostFunctions;
 use sp_api::{ApiExt as _, ProvideRuntimeApi as _};
 use sp_consensus_aura::sr25519;
 use sp_consensus_babe::{BABE_ENGINE_ID, BabeApi, BabeConfiguration};
@@ -44,7 +43,7 @@ pub(crate) enum Selection {
 #[derive(Clone)]
 pub struct Engines {
     client: Arc<Client>,
-    executor: Executor<HostFunctions>,
+    executor: Executor,
     select_chain: LongestChain<Store, Block>,
     grandpa: Import,
     offchain_tx_pool_factory: OffchainTransactionPoolFactory<Block>,

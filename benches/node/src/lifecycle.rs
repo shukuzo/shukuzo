@@ -62,7 +62,7 @@ pub(crate) fn run() {
     };
     let genesis = generated::genesis();
     let document = generated::document(&[(genesis.hash(), 0)]);
-    let executor = shukuzo_test_support::runtime::executor(sc_executor::DEFAULT_HEAP_ALLOC_PAGES);
+    let executor = shukuzo_test_support::runtime::executor();
     let (chain, storage) =
         Request::new(&document, &executor, core::num::NonZeroU32::new(64)).unwrap();
     let headers = history::chain(

@@ -16,7 +16,7 @@ use sp_consensus_grandpa::{AuthorityList, GRANDPA_ENGINE_ID};
 use sp_runtime::generic::DigestItem;
 use sp_runtime::traits::Header as _;
 
-use crate::support::executor;
+use shukuzo_test_support::runtime::executor;
 
 #[test]
 fn finney_vectors_fold() {

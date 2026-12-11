@@ -1,7 +1,7 @@
 //! Cold runtime preparation of runtimes with an embedded version and of runtimes without one,
 //! whose version the SDK reads by calling `Core_version`.
 
-use crate::{HEAP_PAGES, HostFunctions, KEPT, LIVE, versions};
+use crate::{HEAP_PAGES, KEPT, LIVE, versions};
 use sc_executor::RuntimeVersionOf as _;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use shukuzo_executor::Executor;
@@ -42,7 +42,7 @@ pub(crate) fn run() {
                 );
                 let mut ext = BasicExternalities::new_empty();
                 let mut ours = || {
-                    Executor::<HostFunctions>::new(HEAP_PAGES, LIVE, KEPT, None)
+                    Executor::new(HEAP_PAGES, LIVE, KEPT, None)
                         .unwrap()
                         .runtime_version(&mut ext, &code)
                         .unwrap()
