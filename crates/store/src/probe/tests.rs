@@ -444,6 +444,13 @@ pub(crate) fn here() -> Table {
     CURRENT.with(|current| current.lock().clone())
 }
 
+/// Builds the calling thread's probe table and its arc-swap debt node, which the thread's first
+/// load of any ArcSwap allocates unless an exited thread left one.
+pub(crate) fn prepare() {
+    drop(here());
+    drop(EVERYWHERE.load());
+}
+
 /// Makes the calling thread count into `table`.
 pub(crate) fn enter(table: &Table) {
     CURRENT.with(|current| *current.lock() = table.clone());

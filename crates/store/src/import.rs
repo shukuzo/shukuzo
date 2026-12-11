@@ -288,7 +288,8 @@ impl Changes {
 
     /// Reader metadata ownership admitted before cloning the bound entry or allocating its declaration.
     pub fn read_bytes(&self) -> Result<usize, StoreError> {
-        self.pin.read_bytes()
+        let (region, _) = self.pin.region()?;
+        self.pin.region_bytes(&region)
     }
 
     /// Opens a bounded key-ordered cursor over this captured file.

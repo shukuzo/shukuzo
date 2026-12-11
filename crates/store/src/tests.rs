@@ -26,9 +26,9 @@ static ALLOCATOR: Hooked<System, Probe> = Hooked(Counting(System), Probe);
 /// Measures the calling thread while `work` runs, from an empty account, and returns its heap peak.
 pub(crate) fn allocated<T>(work: impl FnOnce() -> T) -> (T, usize) {
     assert!(!MEASURED.get());
-    // reason: the thread's probe table is built before the measurement, which then sees no
+    // reason: the thread's probes are built before the measurement, which then sees no
     // allocation of the probes.
-    drop(crate::probe::tests::here());
+    crate::probe::tests::prepare();
     LIVE.set(0);
     PEAK.set(0);
     ALLOCATED.set(0);
@@ -137,7 +137,7 @@ pub(crate) fn allocations_of_each<T, const N: usize>(
     work: impl FnOnce() -> T,
 ) -> (T, [usize; N]) {
     assert!(!MEASURED.get());
-    drop(crate::probe::tests::here());
+    crate::probe::tests::prepare();
     let mut measured = [0; 3];
     measured[..N].copy_from_slice(&sizes);
     ALLOCATIONS.set([0; 3]);
@@ -161,13 +161,17 @@ pub(crate) fn write_rows(
     bytes: usize,
 ) -> Result<(crate::file::raw::Claim, crate::file::packed::Region), crate::StoreError> {
     let pending = shukuzo_test_utils::directory::scratch();
-    let (claim, _, mut finished) =
-        crate::file::packed::Packed::new(output, pending.path(), binding, domain, bytes)?
-            .push(key, domain, rows)?
-            .finish()?;
-    let (region, _) =
-        finished.next().expect("the writer yields facts for the region it finished")?;
-    Ok((claim, region))
+    let (writer, facts) =
+        crate::file::packed::Packed::new(output, pending.path(), binding, domain, bytes)?.append(
+            key,
+            domain,
+            crate::file::packed::Arrays::Absent,
+            crate::file::raw::paged::Source::Rows(&mut |sink| {
+                rows.iter().cloned().try_for_each(&mut *sink)
+            }),
+        )?;
+    let (claim, _, _) = writer.finish()?;
+    Ok((claim, facts.region))
 }
 
 pub(crate) trait RowReader {

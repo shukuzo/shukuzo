@@ -504,12 +504,6 @@ impl<'publication> Pin<'publication> {
         Ok(bytes.max(row).max(bounds.page))
     }
 
-    /// The reader workspace of this pin's region, found through its file's checked directory.
-    pub(crate) fn read_bytes(&self) -> Result<usize, StoreError> {
-        let (region, _) = self.region()?;
-        workspace_bytes(self.kind(), &self.binding.range, &region)
-    }
-
     /// The reader workspace of `region`, this pin's region its hold found.
     pub(crate) fn region_bytes(&self, region: &CheckedRegion) -> Result<usize, StoreError> {
         workspace_bytes(self.kind(), &self.binding.range, region)
@@ -1606,7 +1600,7 @@ pub(crate) mod tests {
         };
         fs::remove_file(directory.path().join(file.name())).unwrap();
         assert!(matches!(
-            pin.read_bytes(),
+            pin.region().and_then(|(region, _)| pin.region_bytes(&region)),
             Err(StoreError::MissingFile { file: missing }) if missing == file
         ));
     }

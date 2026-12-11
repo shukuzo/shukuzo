@@ -333,8 +333,7 @@ fn derive_points(
             *from,
             record.record(),
         )?;
-        let bytes = pin.read_bytes()?;
-        let reader = pin.into_raw(bytes)?;
+        let reader = pin.into_sized()?;
         derived.push(crate::point::derive(reader, storage, *from, None)?);
     }
     Ok(derived)

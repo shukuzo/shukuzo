@@ -461,7 +461,8 @@ fn ranged_reads_are_admitted_and_counted() {
         let published = receiver.core().published.load_full();
         let pin = published.published.catalogue[&(changes.clone(), 2)]
             .held(&receiver.chain().genesis_hash(), &changes);
-        pin.read_bytes().unwrap()
+        let (region, _) = pin.region().unwrap();
+        pin.region_bytes(&region).unwrap()
     };
     let exact = |key: &[u8], refused: usize| {
         let admitted = Arc::new(std::sync::Mutex::new(Vec::new()));

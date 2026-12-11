@@ -5,7 +5,7 @@ use core::mem::discriminant;
 pub(crate) use crate::file::packed::directory::PACKED_FOOTER;
 use crate::file::packed::directory::{DIRECTORY_CHILD_BYTES, DIRECTORY_PAGE_HEADER};
 use crate::file::packed::{
-    Arrays, Binding, Directory, Kind, Packed, Region, RegionKey, RegionRole,
+    Arrays, Binding, Directory, Format, Kind, Packed, Region, RegionKey, RegionRole,
 };
 use crate::file::raw::paged::rows::KeyRows;
 use crate::file::raw::paged::{Sink, Source};
@@ -472,6 +472,7 @@ fn packed_writer_streams_each_source_and_returns_exact_rows() {
         Packed::new(&mut output, pending.path(), BINDING, Domain { first: 1, last: 2 }, BUDGET)
             .unwrap();
     let mut expected = Vec::new();
+    let mut facts = Vec::new();
     let mut consumed = 0;
     for entry in 0_u8..3 {
         let value = vec![entry; 100_000];
@@ -485,7 +486,7 @@ fn packed_writer_streams_each_source_and_returns_exact_rows() {
             role: RegionRole::Changes,
             from: 1,
         };
-        writer = writer
+        let (next, fact) = writer
             .append(
                 key,
                 Domain { first: 1, last: 2 },
@@ -497,11 +498,12 @@ fn packed_writer_streams_each_source_and_returns_exact_rows() {
                     })
                 }),
             )
-            .unwrap()
-            .0;
+            .unwrap();
+        writer = next;
+        facts.push(fact);
         expected.push(rows);
     }
-    let (claim, directory, facts) = writer.finish().unwrap();
+    let (claim, directory, finished) = writer.finish().unwrap();
     assert_eq!(consumed, 9);
     assert_eq!(directory.len(), 3);
     output.rewind().unwrap();
@@ -518,16 +520,16 @@ fn packed_writer_streams_each_source_and_returns_exact_rows() {
         })
         .unwrap();
     assert_eq!(count, 3);
-    for (result, rows) in facts.zip(expected) {
-        let (region, facts) = result.unwrap();
-        assert_eq!(region.rows(), 3);
-        assert_eq!(facts.blocks, BTreeMap::from([(1, 2), (2, 1)]));
+    for (fact, rows) in facts.into_iter().zip(expected) {
+        assert_eq!(fact.region.rows(), 3);
+        assert_eq!(fact.blocks, BTreeMap::from([(1, 2), (2, 1)]));
+        let reader = finished.reader(&fact.region).unwrap();
         assert_eq!(
-            facts.reader.reads().span_requests,
+            reader.reads().span_requests,
             1,
             "a written region's reader reads only its PageIndex"
         );
-        let read = KeyRows::new(facts.reader, 1..=2, None);
+        let read = KeyRows::new(reader, 1..=2, None);
         assert_eq!(read_rows(read).unwrap(), rows);
     }
 }
@@ -632,7 +634,7 @@ fn packed_large_file_preserves_rows_with_bounded_workspace() {
                 )?)
             })
         };
-        let writer = Packed::new(
+        let (writer, facts) = Packed::new(
             &mut output,
             pending.path(),
             BINDING,
@@ -655,13 +657,11 @@ fn packed_large_file_preserves_rows_with_bounded_workspace() {
             Domain { first: 1, last: 1 },
             Arrays::Absent,
             Source::Rows(&mut source),
-        )?
-        .0;
-        writer.finish()
+        )?;
+        let (claim, directory, finished) = writer.finish()?;
+        Ok((claim, directory, finished, facts))
     });
-    let (claim, _, mut finished) = result.unwrap();
-    let (_, facts) = finished.next().unwrap().unwrap();
-    assert!(finished.next().is_none());
+    let (claim, _, finished, facts) = result.unwrap();
     // The region exceeds its dictionary sample, so its source is read twice.
     assert_eq!(consumed, 2 * ROWS);
     assert!(claim.file.bytes() > 8 * WORKSPACE as u64);
@@ -691,7 +691,7 @@ fn packed_large_file_preserves_rows_with_bounded_workspace() {
         })
         .unwrap();
     assert_eq!(regions, [(RegionRole::Dictionary, 0), (RegionRole::Changes, u64::from(ROWS))]);
-    let mut rows = KeyRows::new(facts.reader, 1..=1, None);
+    let mut rows = KeyRows::new(finished.reader(&facts.region).unwrap(), 1..=1, None);
     let mut ordinal = 0_u32;
     while let Some(required) = rows.required().unwrap() {
         assert!(required <= 32 << 20, "row workspace={required}");
@@ -935,7 +935,7 @@ fn writer_counts_logical_writes_as_a_kept_file_does() {
         }
         let domain = Domain { first, last };
         let mut output = tempfile::tempfile().unwrap();
-        let (writer, appended) = Packed::new(&mut output, pending.path(), BINDING, domain, BUDGET)
+        let (writer, facts) = Packed::new(&mut output, pending.path(), BINDING, domain, BUDGET)
             .unwrap()
             .append(
                 key.clone(),
@@ -944,18 +944,16 @@ fn writer_counts_logical_writes_as_a_kept_file_does() {
                 Source::Rows(&mut |sink| rows.iter().cloned().try_for_each(&mut *sink)),
             )
             .unwrap();
-        let (claim, _, mut finished) = writer.finish().unwrap();
-        let (region, mut facts) = finished.next().unwrap().unwrap();
-        assert!(finished.next().is_none());
-        assert_eq!(facts.reader.descriptor().rows(), rows.len() as u64, "{:?}", key.role);
+        let (claim, _, finished) = writer.finish().unwrap();
+        let mut reader = finished.reader(&facts.region).unwrap();
+        assert_eq!(reader.descriptor().rows(), rows.len() as u64, "{:?}", key.role);
         assert_eq!(
-            region.descriptor().unwrap().counts.arrays,
+            facts.region.descriptor().unwrap().counts.arrays,
             u64::from(arrays == Arrays::Formed),
             "the full key's versions form the one array"
         );
-        assert_eq!(appended, expected, "{:?}", key.role);
         assert_eq!(facts.blocks, expected, "{:?}", key.role);
-        assert_eq!(counted(&mut facts.reader), expected, "{:?}", key.role);
+        assert_eq!(counted(&mut reader), expected, "{:?}", key.role);
         let mut directory =
             Directory::open(&output, claim.file, claim.footer_crc, BINDING, BUDGET).unwrap();
         let found = directory.get(&output, &key).unwrap().unwrap();
@@ -1106,5 +1104,69 @@ fn packed_directory_refuses_invalid_tree_structure() {
     }
     for (count, largest) in [(3, largest), (2, largest + 1)] {
         refuse(assemble(&leaves, |_| {}, count, largest), StoreError::MalformedPage);
+    }
+}
+
+#[test]
+fn packed_dictionary_compresses_every_region_with_one_context() {
+    let domain = Domain { first: 1, last: 1 };
+    let mut random = Random(97);
+    let sources: Vec<Vec<Row>> = (0_u32..3)
+        .map(|_| {
+            (0_u32..512)
+                .map(|key| {
+                    let value = random.letters(2_048);
+                    storage(&key.to_be_bytes(), 1, Some(StorageBytes::inline(&value)), BUDGET)
+                        .unwrap()
+                })
+                .collect()
+        })
+        .collect();
+    let pending = scratch();
+    let mut output = tempfile::tempfile().unwrap();
+    let mut writer = Packed::new(&mut output, pending.path(), BINDING, domain, BUDGET)
+        .unwrap()
+        .train_keys(|sampling| {
+            for rows in &sources {
+                sampling.region(
+                    PayloadKind::Storage,
+                    domain,
+                    Source::Rows(&mut |sink| rows.iter().cloned().try_for_each(&mut *sink)),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    for (ordinal, rows) in sources.iter().enumerate() {
+        writer = writer.push(child(u32::try_from(ordinal).unwrap()), domain, rows).unwrap();
+    }
+    let (claim, _, _) = writer.finish().unwrap();
+    let mut directory =
+        Directory::open(&output, claim.file, claim.footer_crc, BINDING, BUDGET).unwrap();
+    assert_eq!(directory.len(), 4);
+    let mut regions = Vec::new();
+    directory
+        .visit(&output, |region| {
+            regions.push(region);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(regions.len(), 4);
+    let Format::Dictionary { domain: _, sections: [binding] } = regions[0].format() else {
+        panic!("expected dictionary region first");
+    };
+    assert_eq!(regions[0].key().role, RegionRole::Dictionary);
+    assert_ne!(binding.0, 0);
+    let dictionary_at = Some(regions[0].base());
+    for (region, expected) in regions[1..].iter().zip(&sources) {
+        assert_eq!(region.descriptor().unwrap().dictionary, *binding);
+        let reader = Pages::from_checked_region(
+            Input::Shared(std::sync::Arc::new(output.try_clone().unwrap())),
+            region,
+            dictionary_at,
+            BUDGET,
+        )
+        .unwrap();
+        assert_eq!(read_rows(KeyRows::new(reader, 1..=1, None)).unwrap(), *expected);
     }
 }

@@ -660,7 +660,8 @@ fn native_headers_materialize_only_the_requested_candidate() {
         4,
     );
     let pin = held.unwrap();
-    let workspace = pin.read_bytes().unwrap();
+    let (region, _) = pin.region().unwrap();
+    let workspace = pin.region_bytes(&region).unwrap();
     let hold = budget.charge(budget.remaining() - (workspace - 1)).unwrap();
     let opened = crate::file::raw::tests::reads::Sink::new(1);
     opened.count();

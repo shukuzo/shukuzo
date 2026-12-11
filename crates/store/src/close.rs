@@ -58,7 +58,7 @@ impl<'store> Writing<'store> {
     pub(crate) fn new(store: &'store Store) -> Result<Self, StoreError> {
         Ok(Self {
             directory: &store.core().directory,
-            // The samples and writer facts are unnamed files, so parallel outputs share scratch.
+            // Directory spills and staged array pages are unnamed files, so parallel outputs share scratch.
             pending: store.pending()?,
             writes: &store.core().writes,
             checked: &store.core().checked,
@@ -876,13 +876,7 @@ fn leaving_entries<'latest>(
         {
             let ((source_kind, source_from), held) = file.row();
             let pin = held.held(&store.chain().genesis_hash(), source_kind);
-            let bytes = pin.read_bytes()?;
-            segments.extend(crate::point::derive(
-                pin.into_raw(bytes)?,
-                &storage,
-                *source_from,
-                None,
-            )?);
+            segments.extend(crate::point::derive(pin.into_sized()?, &storage, *source_from, None)?);
         }
         leaving.push((entry, segments));
     }
@@ -1370,7 +1364,7 @@ impl<
             )?
             .append(Some(&rows), packed, None)?;
             packed = next;
-            if let Some(mut file) = file {
+            if let Some(file) = file {
                 let _ = current.insert((kind, *range.start()), file.current(Some(runs)));
                 encoded.push(file);
             }
@@ -1578,31 +1572,24 @@ fn snapshots<
 struct Encoded {
     kind: Kind,
     range: file::Range,
+    region: file::packed::Region,
     counts: snapshot::Counts,
 }
 
 impl Encoded {
-    fn current(&mut self, runs: Option<Arc<index::Runs>>) -> snapshot::Current {
-        snapshot::Current {
-            range: self.range.clone(),
-            blocks: core::mem::take(&mut self.counts),
-            runs,
-        }
+    fn current(&self, runs: Option<Arc<index::Runs>>) -> snapshot::Current {
+        snapshot::Current { range: self.range.clone(), blocks: self.counts.clone(), runs }
     }
 
-    fn finish(self, facts: file::packed::Facts) -> Outcome {
+    fn finish(self, finished: &file::packed::Finished) -> Result<Outcome, StoreError> {
         let points = match &self.kind {
-            Kind::Storage(storage) => {
-                crate::point::written(facts.reader, storage, *self.range.blocks().start(), None)
+            Kind::Storage(storage) if crate::point::keyed(storage) => {
+                let reader = finished.reader(&self.region)?;
+                Some(crate::point::ChangesKeys::new(reader, *self.range.blocks().start(), None))
             }
-            Kind::Chain(_) => None,
+            Kind::Storage(_) | Kind::Chain(_) => None,
         };
-        let counts = if matches!(self.kind, Kind::Storage(_)) {
-            facts.blocks
-        } else {
-            snapshot::Counts::new()
-        };
-        Outcome { counts, points }
+        Ok(Outcome { counts: self.counts, points })
     }
 }
 
@@ -1860,8 +1847,7 @@ impl Written {
             Kind::Storage(storage @ file::Storage::Changes(Entry::Main(_) | Entry::Child(_))) => {
                 let pin =
                     crate::pin::open_row(core, &core.chain.genesis_hash(), &kind, from, &record)?;
-                let bytes = pin.read_bytes()?;
-                crate::point::derive(pin.into_raw(bytes)?, storage, from, None)?
+                crate::point::derive(pin.into_sized()?, storage, from, None)?
             }
             Kind::Storage(_) | Kind::Chain(_) => None,
         };
@@ -1986,14 +1972,12 @@ fn finished(
     output: Option<(file::raw::Claim, file::packed::Directory, file::packed::Finished)>,
     encoded: Vec<Encoded>,
 ) -> Result<Vec<Written>, StoreError> {
-    let Some((claim, _, facts)) = output else { return Ok(Vec::new()) };
+    let Some((claim, _, finished)) = output else { return Ok(Vec::new()) };
     let mut written = Vec::with_capacity(encoded.len());
-    // reason: the facts iterator yields one entry for each region the file holds, in order.
-    for (region, row) in encoded.into_iter().zip(facts) {
-        let (_, region_facts) = row?;
+    for region in encoded {
         let kind = region.kind.clone();
         let range = region.range.clone();
-        written.push(Written::new(kind, range, &claim, region.finish(region_facts))?);
+        written.push(Written::new(kind, range, &claim, region.finish(&finished)?)?);
     }
     Ok(written)
 }
@@ -2658,16 +2642,13 @@ impl<
         };
         let (packed, encoded) = self.append(index_rows, packed, observer)?;
         let Some(encoded) = encoded else { return Ok(None) };
-        let (claim, directory, mut finished) = packed.finish()?;
+        let (claim, directory, finished) = packed.finish()?;
         writing.checked.lock().record_directory(
             &claim.file.hash(),
             directory.footer,
             Arc::<[u8]>::from(bytes),
         );
-        let (_, facts) = finished.next().transpose()?.expect(
-            "the writer yields one facts row for every region it finished, and the region was just finished",
-        );
-        Ok(Some((claim, encoded.finish(facts))))
+        Ok(Some((claim, encoded.finish(&finished)?)))
     }
 
     /// Samples this trie region's Keys pages for its file's Keys dictionary.
@@ -2800,11 +2781,11 @@ impl<
             Some((entry, segments)) => segments.is_empty(entry)?,
             None => false,
         };
-        let (packed, blocks) = if keyless {
+        let (packed, facts) = if keyless {
             (packed, None)
         } else {
             let watching = observer.as_deref_mut().filter(|index| index.observes(kind));
-            let (packed, blocks) = if let Some(index) = watching {
+            let (packed, facts) = if let Some(index) = watching {
                 self.source(index_rows, Some(&mut |row| index.row(kind, row)), |source| {
                     packed.append(key, domain, file::packed::Arrays::Absent, source)
                 })?
@@ -2814,19 +2795,19 @@ impl<
                 })?
             };
             // A block file of no block writes no file.
-            if blocks.is_empty() && matches!(kind, Kind::Chain(file::Chain::Block)) {
+            if facts.blocks.is_empty() && matches!(kind, Kind::Chain(file::Chain::Block)) {
                 (packed, None)
             } else {
-                (packed, Some(blocks))
+                (packed, Some(facts))
             }
         };
         if let Some(index) = observer {
             index.end(kind)?;
         }
-        let Some(blocks) = blocks else { return Ok((packed, None)) };
+        let Some(facts) = facts else { return Ok((packed, None)) };
         let counts =
-            if matches!(kind, Kind::Storage(_)) { blocks } else { snapshot::Counts::new() };
-        Ok((packed, Some(Encoded { kind: kind.clone(), range, counts })))
+            if matches!(kind, Kind::Storage(_)) { facts.blocks } else { snapshot::Counts::new() };
+        Ok((packed, Some(Encoded { kind: kind.clone(), range, region: facts.region, counts })))
     }
 
     fn file(

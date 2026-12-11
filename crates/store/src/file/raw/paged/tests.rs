@@ -13,7 +13,7 @@ use zstd::zstd_safe::{CParameter, DCtx, DDict};
 use crate::cache::{Cache, Role};
 use crate::file::packed::{Format, Region, RegionKey};
 use crate::file::raw::paged::rows::{BlockRows, KeyRows};
-use crate::file::raw::paged::write::Writing;
+use crate::file::raw::paged::write::{Compression, Writing};
 use crate::file::raw::paged::{
     ARRAY_INDEX, ARRAY_PAGE, ARRAY_ROW, ARRAYS, Array, ArrayIndex, At, Cached, Choice, Counts,
     DICTIONARY_FROM, Descriptor, INDEX, Layout, Maxima, PAGE, PAGES, PageIndex, PageRow, Pages,
@@ -170,9 +170,15 @@ fn region(
 ) -> (std::fs::File, Descriptor) {
     let mut file = tempfile::tempfile().unwrap();
     let scratch = shukuzo_test_utils::directory::scratch();
-    let (descriptor, _) =
-        write(&mut file, scratch.path(), &Writing { kind, domain, arrays, dictionary }, source)
-            .unwrap();
+    let mut compression = Compression::new(dictionary).unwrap();
+    let (descriptor, _) = write(
+        &mut file,
+        scratch.path(),
+        &mut compression,
+        &Writing { kind, domain, arrays },
+        source,
+    )
+    .unwrap();
     std::io::Write::write_all(&mut file, dictionary).unwrap();
     (file, descriptor)
 }
@@ -2590,11 +2596,13 @@ fn passed_runs_load_no_entry() {
 #[test]
 fn paged_writer_refuses_invalid_rows_and_layouts() {
     let scratch = shukuzo_test_utils::directory::scratch();
-    let attempt = |layout: &Writing<'_>, rows: &[Row]| {
+    let attempt = |dictionary: &[u8], layout: &Writing, rows: &[Row]| {
         let mut output = Vec::new();
+        let mut compression = Compression::new(dictionary).unwrap();
         let result = write(
             &mut output,
             scratch.path(),
+            &mut compression,
             layout,
             Source::Rows(&mut |sink| rows.iter().cloned().try_for_each(&mut *sink)),
         );
@@ -2640,22 +2648,24 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
         ),
     ] {
         let domain = Domain { first, last };
-        let (result, output) =
-            attempt(&Writing { kind, domain, arrays: false, dictionary: &[] }, &rows);
+        let (result, output) = attempt(&[], &Writing { kind, domain, arrays: false }, &rows);
         let error = result.expect_err("invalid rows must refuse writing");
         assert_eq!(error.kind(), ErrorKind::Source);
         assert_eq!(discriminant(&error), discriminant(&reason));
         assert_eq!(output, Vec::<u8>::new());
     }
     let oversized = vec![0; super::DICTIONARY + 1];
+    let oversized_error =
+        Compression::new(&oversized).err().expect("an oversized dictionary must refuse");
+    assert_eq!(oversized_error.kind(), ErrorKind::Source);
+    assert_eq!(discriminant(&oversized_error), discriminant(&StoreError::InvalidExtent));
     for ((first, last), arrays, dictionary, reason) in [
         ((super::SEGMENT - 1, super::SEGMENT), true, &[][..], StoreError::MalformedPage),
         ((7, 9), true, &[0][..], StoreError::MalformedPage),
-        ((7, 9), false, oversized.as_slice(), StoreError::InvalidExtent),
     ] {
         let domain = Domain { first, last };
         let (result, output) =
-            attempt(&Writing { kind: PayloadKind::Storage, domain, arrays, dictionary }, &[]);
+            attempt(dictionary, &Writing { kind: PayloadKind::Storage, domain, arrays }, &[]);
         let error = result.expect_err("an invalid layout must refuse writing");
         assert_eq!(error.kind(), ErrorKind::Source);
         assert_eq!(discriminant(&error), discriminant(&reason));
@@ -2675,7 +2685,8 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
         (PayloadKind::Block, vec![block]),
     ] {
         let (result, output) = attempt(
-            &Writing { kind, domain: Domain { first: 7, last: 9 }, arrays: false, dictionary: &[] },
+            &[],
+            &Writing { kind, domain: Domain { first: 7, last: 9 }, arrays: false },
             &rows,
         );
         assert_eq!(result.unwrap().0.counts.rows, rows.len() as u64);

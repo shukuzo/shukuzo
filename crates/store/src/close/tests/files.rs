@@ -507,7 +507,7 @@ fn closing_writer_propagates_empty_file_output_failure() {
     let key = file::packed::RegionKey::of(&kind, &file::Range::Snapshot(1));
     let mut complete = tempfile::NamedTempFile::new().unwrap();
     let pending = shukuzo_test_utils::directory::scratch();
-    let (_, _, mut finished) = file::packed::Packed::new(
+    let (writer, facts) = file::packed::Packed::new(
         complete.as_file_mut(),
         pending.path(),
         &binding,
@@ -515,18 +515,21 @@ fn closing_writer_propagates_empty_file_output_failure() {
         64 << 20,
     )
     .unwrap()
-    .push(key.clone(), file::Domain { first: 1, last: 1 }, &[])
-    .unwrap()
-    .finish()
+    .append(
+        key.clone(),
+        file::Domain { first: 1, last: 1 },
+        file::packed::Arrays::Absent,
+        raw::paged::Source::Rows(&mut |_| Ok(())),
+    )
     .unwrap();
-    let (region, facts) = finished.next().unwrap().unwrap();
+    let _ = writer.finish().unwrap();
     assert_eq!(facts.blocks.values().sum::<u32>(), 0);
     let bytes = std::fs::read(complete.path()).unwrap();
     assert!(bytes.len() > 4 && bytes.len() <= 64 << 10);
     // reason: the writer's own output is one region read through its directory's descriptor.
     let reader = raw::Pages::from_checked_region(
         file::Input::Shared(Arc::new(complete.reopen().unwrap())),
-        &region,
+        &facts.region,
         None,
         64 << 20,
     )

@@ -239,7 +239,7 @@ fn region<'packed>(
     range: &Range,
     domain: file::Domain,
     runs: &[Run<'_>],
-) -> Result<(file::packed::Packed<'packed>, u64), StoreError> {
+) -> Result<(file::packed::Packed<'packed>, file::packed::Facts, u64), StoreError> {
     let count = runs
         .iter()
         .map(|run| u64::try_from(run.rows.len()).expect("a row count fits in 64 bits"))
@@ -255,7 +255,7 @@ fn region<'packed>(
     } else {
         file::packed::Arrays::Absent
     };
-    let (packed, _) = packed.append(
+    let (packed, facts) = packed.append(
         key,
         domain,
         arrays,
@@ -266,7 +266,7 @@ fn region<'packed>(
             Ok(())
         }),
     )?;
-    Ok((packed, count))
+    Ok((packed, facts, count))
 }
 
 /// Writes the segments of `blocks` into `directory`: one packed Changes file holding a region of
@@ -303,36 +303,44 @@ pub(crate) fn write(
                 let kind = Kind::Storage(Storage::Changes(entry.clone()));
                 let segment = Range::Segment(first..=last);
                 let domain = file::Domain { first, last };
-                let (packed, count) = region(packed, &kind, &range, domain, runs)?;
-                encoded.push(Encoded { kind, range: segment, counts: snapshot::Counts::new() });
+                let (packed, facts, count) = region(packed, &kind, &range, domain, runs)?;
+                encoded.push(Encoded {
+                    kind,
+                    range: segment,
+                    region: facts.region,
+                    counts: facts.blocks,
+                });
                 logical.push((entry, count));
                 Ok(packed)
             })
         },
     )?;
     let mut written = super::finished(changes_output, encoded)?;
-    let kind = Kind::Chain(Chain::Merkle);
-    let segment = Range::Segment(first..=last);
+    let mut merkle_encoded = Vec::new();
     let merkle_output = super::write_kind_in(
         &writing,
         directory,
         flush,
         &file::packed::Binding { chain, kind: file::packed::Kind::Merkle, range: range.clone() },
         |packed| {
+            let kind = Kind::Chain(Chain::Merkle);
             let key = file::packed::RegionKey::of(&kind, &range);
-            let (packed, _) = packed.append(
+            let (packed, facts) = packed.append(
                 key,
                 file::Domain { first: before, last },
                 file::packed::Arrays::Absent,
                 raw::paged::Source::Rows(&mut |sink| merkle_region(sink, blocks, parent, before)),
             )?;
+            merkle_encoded.push(Encoded {
+                kind,
+                range: Range::Segment(first..=last),
+                region: facts.region,
+                counts: snapshot::Counts::new(),
+            });
             Ok(packed)
         },
     )?;
-    let mut segment = super::finished(
-        merkle_output,
-        vec![Encoded { kind, range: segment, counts: snapshot::Counts::new() }],
-    )?;
+    let mut segment = super::finished(merkle_output, merkle_encoded)?;
     // reason: the range merge finds the entries its segments hold through their Merkle records.
     let logical = file::LogicalWrites::new(logical)?;
     for merkle in &mut segment {

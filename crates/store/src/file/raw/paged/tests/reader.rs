@@ -94,12 +94,12 @@ impl<'file> Pages<'file> {
 
     /// The identity of the reader's file, which the read counters tell readers apart by.
     pub(crate) fn hash(&self) -> Option<sp_core::H256> {
-        self.hash
+        self.written.or_else(|| self.cached.as_ref().map(|cached| cached.file.hash()))
     }
 
     /// Whether the writer returned this reader over the region it just wrote.
     pub(crate) fn writer_returned(&self) -> bool {
-        self.written
+        self.written.is_some()
     }
 
     pub(crate) fn domain(&self) -> crate::file::Domain {

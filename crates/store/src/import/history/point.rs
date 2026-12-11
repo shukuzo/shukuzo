@@ -2474,11 +2474,12 @@ fn indexed<'catalogue>(
     let source = Catalogued { key: identity, held: kept };
     crate::probe::count(crate::probe::Site::PositionedCandidate, 1);
     let pin = kept.held(&core.chain.genesis_hash(), kind);
-    let bytes = pin.read_bytes()?;
+    let (region, opening) = pin.region()?;
+    let bytes = pin.region_bytes(&region)?;
     let sum = bytes.checked_add(READ_ROW_BYTES);
     let retained = sum.ok_or(StoreError::SizeOverflow)?;
     crate::finality::admission(admit, retained)?;
-    let mut reader = pin.into_raw(bytes)?;
+    let mut reader = pin.into_region(&region, opening, bytes)?;
     crate::probe::count(crate::probe::Site::ReaderOpen, 1);
     let chosen = indexed_version(&mut reader, place, block)?;
     Ok((source, chosen.block(), Reader { pages: reader, chosen: Some(chosen) }))

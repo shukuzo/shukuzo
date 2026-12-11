@@ -460,7 +460,7 @@ pub(crate) fn write_rows<I: Iterator<Item = Result<file::raw::Row, StoreError>>>
             let pending = directory.join("pending");
             let packed =
                 file::packed::Packed::new(output, &pending, &binding, declaration.domain(), 0)?;
-            let (packed, block_counts) = packed.append(
+            let (packed, facts) = packed.append(
                 file::packed::RegionKey::of(&kind, &range),
                 file::domain(&kind, &range),
                 file::packed::Arrays::Absent,
@@ -478,7 +478,7 @@ pub(crate) fn write_rows<I: Iterator<Item = Result<file::raw::Row, StoreError>>>
                 std::sync::Arc::<[u8]>::from(binding.clone()),
             );
             let counts = if matches!(kind, Kind::Storage(_)) {
-                block_counts
+                facts.blocks
             } else {
                 crate::close::snapshot::Counts::new()
             };

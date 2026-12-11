@@ -2591,23 +2591,27 @@ fn packed_index_keeps_disconnected_declaration_domains() {
         64 << 20,
     )
     .unwrap();
+    let mut facts = Vec::new();
     for range in ranges {
-        writer = writer
-            .push(
+        let (next, fact) = writer
+            .append(
                 RegionKey {
                     entry: Some(kept_account_index()),
                     role: RegionRole::IndexChanges,
                     from: *range.start(),
                 },
                 file::Domain { first: *range.start(), last: *range.end() },
-                &[],
+                file::packed::Arrays::Absent,
+                file::raw::paged::Source::Rows(&mut |_| Ok(())),
             )
             .expect("each separate Index domain fits one physical file");
+        writer = next;
+        facts.push(fact);
     }
-    let (_, directory, facts) = writer.finish().unwrap();
+    let (_, directory, _) = writer.finish().unwrap();
     assert_eq!(directory.len(), 2);
     assert_eq!(
-        facts.map(|fact| fact.unwrap().0.domain()).collect::<Vec<_>>(),
+        facts.into_iter().map(|fact| fact.region.domain()).collect::<Vec<_>>(),
         [file::Domain { first: 32, last: 39 }, file::Domain { first: 48, last: 63 }],
     );
 }

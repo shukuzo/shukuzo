@@ -145,8 +145,7 @@ fn pages<'published>(
         return Err(StoreError::MissingSegment { block: segment });
     };
     let pin = kept.held(chain, kind);
-    let bytes = pin.read_bytes()?;
-    pin.into_raw(bytes)
+    pin.into_sized()
 }
 
 #[cfg(test)]

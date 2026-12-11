@@ -1628,9 +1628,14 @@ fn read_merkle(
     values: &mut Versions,
     charge: &mut Charge,
 ) -> Result<(), StoreError> {
-    let workspace = pin.read_bytes()?;
+    let (region, opening) = pin.region()?;
+    let workspace = pin.region_bytes(&region)?;
     let _working_guard = crate::import::charge(charge.budget(), workspace)?;
-    let mut rows = pin.scan_keys(workspace, 0..=at, None)?;
+    let mut rows = file::raw::paged::rows::KeyRows::new(
+        pin.opened(&region, opening, workspace)?,
+        0..=at,
+        None,
+    );
     rows.latest();
     while let Some(required) = rows.required()? {
         let _row_guard = crate::import::charge(charge.budget(), required)?;
@@ -2046,7 +2051,11 @@ pub(crate) mod tests {
         // reason: a paged region's workspace holds its largest value, which a reader assembles
         // from its pages; `read_merkle` charges the region's workspace and its rows' reader, each
         // bounded by it, and the earlier value is skipped when it is not kept beyond them.
-        let workspace = held().read_bytes().unwrap();
+        let workspace = {
+            let pin = held();
+            let (region, _) = pin.region().unwrap();
+            pin.region_bytes(&region).unwrap()
+        };
         let budget = Arc::new(Budget::new(2 * workspace + file::READ_BYTES).unwrap());
         let mut charge = budget.charge(0).unwrap();
         let mut values = Vec::new();

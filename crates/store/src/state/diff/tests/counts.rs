@@ -47,14 +47,13 @@ fn apply(state: &mut BTreeMap<Vec<u8>, Vec<u8>>, rows: &[(Vec<u8>, Option<Vec<u8
 }
 
 fn admitted_bytes(store: &Store, published: &crate::store::Published, kind: &Kind) -> usize {
-    published
-        .catalogue
-        .iter()
-        .filter(|((held, _), _)| held == kind)
-        .map(|((held, _), kept)| {
-            kept.held(&store.chain().genesis_hash(), held).read_bytes().unwrap()
-        })
-        .sum::<usize>()
+    let mut bytes = 0;
+    for ((held, _), kept) in published.catalogue.iter().filter(|((held, _), _)| held == kind) {
+        let pin = kept.held(&store.chain().genesis_hash(), held);
+        let (region, _) = pin.region().unwrap();
+        bytes += pin.region_bytes(&region).unwrap();
+    }
+    bytes
 }
 
 #[test]

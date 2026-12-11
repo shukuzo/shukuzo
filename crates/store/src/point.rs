@@ -15,10 +15,25 @@ pub(crate) struct ChangesKeys<'pages> {
 }
 
 impl<'pages> ChangesKeys<'pages> {
+    /// Wraps `keys`, the reader of a main or child changes region starting at `from`, releasing
+    /// its workspace until walked.
+    pub(crate) fn new(
+        keys: file::raw::Pages<'pages>,
+        from: u32,
+        budget: Option<&Arc<Budget>>,
+    ) -> Self {
+        Self { from, keys: keys.release_workspace(), budget: budget.cloned() }
+    }
+
     /// The region's Keys reader.
     pub(crate) fn keys(&mut self) -> &mut file::raw::paged::Pages<'pages> {
         &mut self.keys
     }
+}
+
+/// Whether `kind` is a main or child changes file, whose Keys join their flat rows' ranges.
+pub(crate) const fn keyed(kind: &file::Storage) -> bool {
+    matches!(kind, file::Storage::Changes(Entry::Main(_) | Entry::Child(_)))
 }
 
 /// Derives successors from authenticated run metadata without decoding a payload again.
@@ -28,28 +43,14 @@ pub(crate) fn derive<'pages>(
     from: u32,
     budget: Option<&Arc<Budget>>,
 ) -> Result<Option<ChangesKeys<'pages>>, StoreError> {
-    if !matches!(kind, file::Storage::Changes(Entry::Main(_) | Entry::Child(_))) {
+    if !keyed(kind) {
         return Ok(None);
     }
     let _working_guard = crate::import::charge(budget, pages.row_required()?)?;
     // reason: pruning must refuse damaged runs before opening its write transaction.
     let mut runs = pages.runs(&core::ops::Bound::Unbounded);
     while runs.next()?.is_some() {}
-    Ok(written(pages, kind, from, budget))
-}
-
-/// Successor recording reads one file at a time under the caller's resource.
-pub(crate) fn written<'pages>(
-    keys: file::raw::Pages<'pages>,
-    kind: &file::Storage,
-    from: u32,
-    budget: Option<&Arc<Budget>>,
-) -> Option<ChangesKeys<'pages>> {
-    if matches!(kind, file::Storage::Changes(Entry::Main(_) | Entry::Child(_))) {
-        Some(ChangesKeys { from, keys: keys.release_workspace(), budget: budget.cloned() })
-    } else {
-        None
-    }
+    Ok(Some(ChangesKeys::new(pages, from, budget)))
 }
 
 /// Drops the file range of `removed`, changes files of `entry` in one file range that leave the

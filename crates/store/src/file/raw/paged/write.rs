@@ -1226,52 +1226,67 @@ impl Sample {
     }
 }
 
-/// A paged region's writing: its payload kind and domain, whether it forms arrays and the file's
-/// Keys dictionary its pages compress with, empty for none.
-pub(crate) struct Writing<'dictionary> {
+/// A paged region's writing: its payload kind and domain, and whether it forms arrays.
+pub(crate) struct Writing {
     pub kind: PayloadKind,
     pub domain: Domain,
     pub arrays: bool,
-    pub dictionary: &'dictionary [u8],
 }
 
-/// The writer's compression context with the region's dictionary loaded.
-fn encoder(layout: &Writing<'_>) -> Result<Encoder, StoreError> {
-    let mut encoder = Encoder::allocate()?;
-    // reason: the logs are small positive constants.
-    let window_log = u32::try_from(super::WINDOW_LOG).expect("the window log is positive");
-    // reason: the logs are small positive constants.
-    let table_log = u32::try_from(super::TABLE_LOG).expect("the table log is positive");
-    for parameter in [
-        zstd::zstd_safe::CParameter::WindowLog(window_log),
-        zstd::zstd_safe::CParameter::HashLog(table_log),
-        zstd::zstd_safe::CParameter::ChainLog(table_log),
-    ] {
-        let _ = encoder.context.set_parameter(parameter).map_err(StoreError::Compress)?;
+/// A paged writer's compression context and loaded Keys dictionary binding.
+///
+/// Carries the window and table logs of every paged region with the file's Keys dictionary loaded
+/// and its `(length, CRC32C)` (`(0, 0)` for none): one per packed file, reused by each region.
+pub(crate) struct Compression {
+    encoder: Encoder,
+    dictionary: (u64, u32),
+}
+
+impl Compression {
+    /// Allocates one compression context with `dictionary` loaded, empty for none.
+    pub(crate) fn new(dictionary: &[u8]) -> Result<Self, StoreError> {
+        if dictionary.len() > DICTIONARY {
+            return Err(StoreError::InvalidExtent);
+        }
+        let mut encoder = Encoder::allocate()?;
+        // reason: the logs are small positive constants.
+        let window_log = u32::try_from(super::WINDOW_LOG).expect("the window log is positive");
+        // reason: the logs are small positive constants.
+        let table_log = u32::try_from(super::TABLE_LOG).expect("the table log is positive");
+        for parameter in [
+            zstd::zstd_safe::CParameter::WindowLog(window_log),
+            zstd::zstd_safe::CParameter::HashLog(table_log),
+            zstd::zstd_safe::CParameter::ChainLog(table_log),
+        ] {
+            let _ = encoder.context.set_parameter(parameter).map_err(StoreError::Compress)?;
+        }
+        let binding = if dictionary.is_empty() {
+            (0, 0)
+        } else {
+            let _ = encoder.context.load_dictionary(dictionary).map_err(StoreError::Compress)?;
+            (wide(dictionary.len()), checksum(dictionary))
+        };
+        Ok(Self { encoder, dictionary: binding })
     }
-    if !layout.dictionary.is_empty() {
-        let _ = encoder.context.load_dictionary(layout.dictionary).map_err(StoreError::Compress)?;
+
+    /// The loaded dictionary's `(length, CRC32C)`, or `(0, 0)` when none is loaded.
+    pub(crate) const fn dictionary(&self) -> (u64, u32) {
+        self.dictionary
     }
-    Ok(encoder)
 }
 
 /// The number of sections of a region: Pages, `PageIndex`, Array pages and `ArrayIndex`.
 const SECTIONS: usize = 4;
 
-/// Refuses a layout whose domain is reversed, whose array region leaves one segment or holds a
-/// dictionary, or whose dictionary exceeds its bound.
-fn check(layout: &Writing<'_>) -> Result<(), StoreError> {
+/// Refuses a layout whose domain is reversed, or whose array region leaves one segment or holds a
+/// dictionary.
+fn check(layout: &Writing, dictionary: (u64, u32)) -> Result<(), StoreError> {
     let domain = layout.domain;
     if domain.first > domain.last {
         return Err(StoreError::InvalidOrder);
     }
-    if layout.arrays
-        && (domain.first / SEGMENT != domain.last / SEGMENT || !layout.dictionary.is_empty())
-    {
+    if layout.arrays && (domain.first / SEGMENT != domain.last / SEGMENT || dictionary.0 != 0) {
         return Err(StoreError::MalformedPage);
-    }
-    if layout.dictionary.len() > DICTIONARY {
-        return Err(StoreError::InvalidExtent);
     }
     Ok(())
 }
@@ -1343,15 +1358,15 @@ fn replay(
 pub(crate) fn write(
     out: &mut dyn Write,
     scratch: &std::path::Path,
-    layout: &Writing<'_>,
+    compression: &mut Compression,
+    layout: &Writing,
     mut source: Source<'_, '_>,
 ) -> Result<(Descriptor, BTreeMap<u32, u32>), StoreError> {
-    check(layout)?;
+    check(layout, compression.dictionary)?;
     let domain = layout.domain;
-    let mut encoder = encoder(layout)?;
     let mut output = Output { out, at: 0, crc: 0 };
     let mut compressor = Compressor {
-        encoder: &mut encoder,
+        encoder: &mut compression.encoder,
         output: &mut output,
         rows: Rows::default(),
         scratch,
@@ -1390,17 +1405,12 @@ pub(crate) fn write(
     sections[INDEX] = index_section;
     sections[ARRAYS] = arrays_section;
     sections[ARRAY_INDEX] = array_index_section;
-    drop(encoder);
     let descriptor = Descriptor {
         kind: layout.kind,
         domain,
         counts,
         maxima,
-        dictionary: if layout.dictionary.is_empty() || counts.rows == 0 {
-            (0, 0)
-        } else {
-            (wide(layout.dictionary.len()), checksum(layout.dictionary))
-        },
+        dictionary: if counts.rows == 0 { (0, 0) } else { compression.dictionary },
         sections,
     };
     descriptor.validate(sections.iter().map(|section| section.0).sum())?;

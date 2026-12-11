@@ -17,7 +17,7 @@ pub(crate) mod write;
 pub(crate) mod tests;
 
 pub(crate) use rows::BlockScan;
-pub(crate) use write::{Copying, Merging, Sample, Sink, Source, write};
+pub(crate) use write::{Compression, Copying, Merging, Sample, Sink, Source, write};
 
 use core::num::NonZero;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
@@ -1485,10 +1485,8 @@ pub(crate) struct Pages<'file> {
     /// The stored frame of the page being decoded, its buffer kept across misses.
     frame: Vec<u8>,
     reads: Reads,
-    /// Whether the writer returned this reader over the region it just wrote.
-    written: bool,
-    /// The identity of the reader's file, which the read counters tell readers apart by.
-    hash: Option<sp_core::H256>,
+    /// The identity of the file whose writer returned this reader over the region it just wrote.
+    written: Option<sp_core::H256>,
 }
 
 /// The file identity a reader's pages and sections are cached under, the store cache, and the
@@ -1807,7 +1805,6 @@ impl<'file> Pages<'file> {
             Self::read_region(&file, base, &descriptor, dictionary, budget, cached.as_ref(), kept);
         match result {
             Ok(opened) => {
-                let hash = cached.as_ref().map(|identity| identity.file.hash());
                 let pages = Self {
                     file,
                     cached,
@@ -1822,8 +1819,7 @@ impl<'file> Pages<'file> {
                     last_array: None,
                     frame: Vec::new(),
                     reads: opened.reads,
-                    written: false,
-                    hash,
+                    written: None,
                 };
                 crate::probe::reach(crate::probe::Site::PagesOpened(crate::probe::Seen(&pages)));
                 Ok(pages)
@@ -1871,8 +1867,7 @@ impl<'file> Pages<'file> {
 
     /// Marks this reader as the one the writer returned over the region it just wrote.
     pub(crate) fn mark_written(&mut self, hash: &sp_core::H256) {
-        self.written = true;
-        self.hash = Some(*hash);
+        self.written = Some(*hash);
     }
 
     /// The read counters of this reader.
