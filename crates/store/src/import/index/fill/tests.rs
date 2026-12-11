@@ -1,5 +1,11 @@
-use crate::store::backend::tests::{Signed, committed::past_the_bound, finalize, settle};
+use scale_info::TypeInfo as _;
+use shukuzo_core::merkle::Entry;
+use sp_core::crypto::AccountId32;
 use sp_storage::well_known_keys::CODE;
+
+use crate::import::index::identity::Occurrence;
+use crate::store::backend::tests::committed::past_the_bound;
+use crate::store::backend::tests::{Signed, finalize, settle};
 
 #[test]
 fn index_gaps_end_at_the_configured_last_file_range() {
@@ -36,8 +42,11 @@ fn a_fill_ends_at_the_finalized_head_below_the_closed_history() {
     let origin =
         store.core().published.load_full().history_start(chain.blocks_per_file).unwrap().unwrap();
     assert_eq!(origin.changes() - 1, headers[2].number);
+    let index = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
     let (_, missing) =
-        super::discover(&store, &(0..=chain.blocks_per_file - 1), None).unwrap().unwrap();
+        super::discover(&store, &index, Occurrence::Events, &(0..=chain.blocks_per_file - 1), None)
+            .unwrap()
+            .unwrap();
     let ends: Vec<_> = missing.iter().map(|one| *one.blocks.end()).collect();
     assert_eq!(ends.iter().max(), Some(&finalized), "{ends:?}");
 }

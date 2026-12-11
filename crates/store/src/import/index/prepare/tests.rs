@@ -81,10 +81,16 @@ fn account(number: u32) -> Vec<u8> {
     account
 }
 
-fn prepared(
-    first: u32,
-    count: u32,
-) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>, super::Index, Arc<Budget>) {
+struct Captured {
+    directory: shukuzo_test_utils::directory::Scratch,
+    store: Arc<crate::Store>,
+    history: Arc<crate::import::History>,
+    entry: Entry,
+    blocks: core::ops::RangeInclusive<u32>,
+    budget: Arc<Budget>,
+}
+
+fn captured(first: u32, count: u32) -> Captured {
     use frame_decode::storage::encode_storage_key_prefix;
     use sc_client_api::backend::{Backend as _, NewBlockState, TrieCacheContext};
     use sp_state_machine::Backend as _;
@@ -141,6 +147,14 @@ fn prepared(
             )
             .unwrap(),
     );
+    Captured { directory, store, history, entry, blocks, budget }
+}
+
+fn prepared(
+    first: u32,
+    count: u32,
+) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>, super::Index, Arc<Budget>) {
+    let Captured { directory, store, history, entry, blocks, budget } = captured(first, count);
     let index = store
         .prepare_lookup(history, entry, super::Occurrence::Keys, blocks, &[&[]], &budget, &|| true)
         .unwrap();
@@ -149,15 +163,52 @@ fn prepared(
 
 #[test]
 fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
-    let (_directory, store, complete, budget) = prepared(33, 256);
+    let Captured { directory: _directory, store, history, entry, blocks: _, budget } =
+        captured(33, 256);
+    let reads = crate::file::raw::tests::reads::reset(
+        [crate::store::tests::pool(&store), store.closing_pool()],
+        16,
+    );
+    let descriptors = store.core().open_files.get();
+    let length_checks = crate::probe::tests::counted(crate::probe::Site::LengthChecked);
+    let closed = store
+        .prepare_lookup(
+            Arc::clone(&history),
+            entry.clone(),
+            super::Occurrence::Keys,
+            33..=287,
+            &[&[]],
+            &budget,
+            &|| true,
+        )
+        .unwrap();
+    let closed_hashes = closed
+        .files()
+        .map(|(kind, range)| {
+            let kind = crate::file::Kind::Storage(kind.clone());
+            closed.source(&kind, *range.start()).unwrap().0.record().file.hash()
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(closed_hashes.len(), 8);
+    for &hash in &closed_hashes {
+        assert_eq!(reads.of(hash).opens, 0, "file {hash}");
+    }
+    assert_eq!(store.core().open_files.get(), descriptors);
+    assert_eq!(crate::probe::tests::counted(crate::probe::Site::LengthChecked), length_checks);
+    drop((reads, closed));
+
     let mut admit = Charge::default();
     let active = || true;
     // The eight closed file ranges through block 287; block 288 is open and held in memory.
     for (count, files) in [(1, 1), (16, 1), (256, 8)] {
+        let reads = crate::file::raw::tests::reads::reset(
+            [crate::store::tests::pool(&store), store.closing_pool()],
+            16,
+        );
         let index = store
             .prepare_lookup(
-                complete.history(),
-                complete.entry().clone(),
+                Arc::clone(&history),
+                entry.clone(),
                 super::Occurrence::Keys,
                 33..=33 + count - 1,
                 &[&[]],
@@ -165,6 +216,17 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
                 &|| true,
             )
             .unwrap();
+        let hashes = index
+            .files()
+            .map(|(kind, range)| {
+                let kind = crate::file::Kind::Storage(kind.clone());
+                index.source(&kind, *range.start()).unwrap().0.record().file.hash()
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        for &hash in &hashes {
+            assert_eq!(reads.of(hash).opens, 0, "blocks={count}, file={hash}");
+        }
+        drop(reads);
         let source = Entry::Main(
             Entry::of(&frame_decode::storage::encode_storage_key_prefix("Kept", "Written"))
                 .into_owned(),
@@ -188,16 +250,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
                 allocations, expected,
                 "one native candidate buffer per hit, blocks={count}"
             );
-            let considered = index
-                .files()
-                .map(|(kind, range)| {
-                    let kind = crate::file::Kind::Storage(kind.clone());
-                    index.source(&kind, *range.start()).unwrap().0.record().file.hash()
-                })
-                .collect::<std::collections::BTreeSet<_>>()
-                .iter()
-                .map(|hash| reads.of(*hash).opens)
-                .sum::<usize>();
+            let considered = hashes.iter().map(|hash| reads.of(*hash).opens).sum::<usize>();
             assert_eq!(considered, files, "blocks={count}, hit={expected}");
             if let Some(row) = rows.first() {
                 assert_eq!(row.key(), key);
@@ -205,7 +258,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
                 assert_eq!(row.payload(), [1, 0, 0, 0, 0]);
             }
         }
-        assert!(Arc::ptr_eq(&index.history(), &complete.history()));
+        assert!(Arc::ptr_eq(&index.history(), &history));
     }
 }
 

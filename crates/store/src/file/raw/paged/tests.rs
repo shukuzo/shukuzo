@@ -170,13 +170,9 @@ fn region(
 ) -> (std::fs::File, Descriptor) {
     let mut file = tempfile::tempfile().unwrap();
     let scratch = shukuzo_test_utils::directory::scratch();
-    let (descriptor, _) = write(
-        &mut file,
-        scratch.path(),
-        &Writing { kind, domain, arrays, dictionary, active: None },
-        source,
-    )
-    .unwrap();
+    let (descriptor, _) =
+        write(&mut file, scratch.path(), &Writing { kind, domain, arrays, dictionary }, source)
+            .unwrap();
     std::io::Write::write_all(&mut file, dictionary).unwrap();
     (file, descriptor)
 }
@@ -2645,7 +2641,7 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
     ] {
         let domain = Domain { first, last };
         let (result, output) =
-            attempt(&Writing { kind, domain, arrays: false, dictionary: &[], active: None }, &rows);
+            attempt(&Writing { kind, domain, arrays: false, dictionary: &[] }, &rows);
         let error = result.expect_err("invalid rows must refuse writing");
         assert_eq!(error.kind(), ErrorKind::Source);
         assert_eq!(discriminant(&error), discriminant(&reason));
@@ -2658,10 +2654,8 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
         ((7, 9), false, oversized.as_slice(), StoreError::InvalidExtent),
     ] {
         let domain = Domain { first, last };
-        let (result, output) = attempt(
-            &Writing { kind: PayloadKind::Storage, domain, arrays, dictionary, active: None },
-            &[],
-        );
+        let (result, output) =
+            attempt(&Writing { kind: PayloadKind::Storage, domain, arrays, dictionary }, &[]);
         let error = result.expect_err("an invalid layout must refuse writing");
         assert_eq!(error.kind(), ErrorKind::Source);
         assert_eq!(discriminant(&error), discriminant(&reason));
@@ -2681,13 +2675,7 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
         (PayloadKind::Block, vec![block]),
     ] {
         let (result, output) = attempt(
-            &Writing {
-                kind,
-                domain: Domain { first: 7, last: 9 },
-                arrays: false,
-                dictionary: &[],
-                active: None,
-            },
+            &Writing { kind, domain: Domain { first: 7, last: 9 }, arrays: false, dictionary: &[] },
             &rows,
         );
         assert_eq!(result.unwrap().0.counts.rows, rows.len() as u64);
@@ -2858,57 +2846,6 @@ fn array_headers_refuse_offsets_and_inline_overlap() {
         assert_eq!(error.kind(), ErrorKind::Source);
         assert_eq!(discriminant(&error), discriminant(&reason));
     }
-}
-
-#[test]
-fn staged_index_page_index_has_the_same_bytes_and_stops_when_cancelled() {
-    use core::cell::Cell;
-
-    let scratch = shukuzo_test_utils::directory::scratch();
-    let mut rows = Vec::new();
-    for number in 0_u32..2048 {
-        let key = number.to_be_bytes();
-        rows.push(storage(&key, 1, Some(StorageBytes::inline(&[])), BUDGET).unwrap());
-        rows.push(storage(&key, 5, None, BUDGET).unwrap());
-    }
-    let long = vec![u8::MAX; 2 * PAGE + 3];
-    rows.push(storage(&long, 1, Some(StorageBytes::inline(&[])), BUDGET).unwrap());
-    rows.push(storage(&long, 5, None, BUDGET).unwrap());
-    let attempt = |active: Option<&dyn Fn() -> bool>| {
-        let mut output = Vec::new();
-        let result = write(
-            &mut output,
-            scratch.path(),
-            &Writing {
-                kind: PayloadKind::Index,
-                domain: Domain { first: 1, last: 5 },
-                arrays: false,
-                dictionary: &[],
-                active,
-            },
-            Source::Rows(&mut |sink| rows.iter().cloned().try_for_each(&mut *sink)),
-        );
-        (result, output)
-    };
-    let (memory, memory_bytes) = attempt(None);
-    let (staged, staged_bytes) = attempt(Some(&|| true));
-    let (memory, counts) = memory.unwrap();
-    let (staged, staged_counts) = staged.unwrap();
-    let (mut memory_descriptor, mut staged_descriptor) = (Vec::new(), Vec::new());
-    memory.encode_to(&mut memory_descriptor);
-    staged.encode_to(&mut staged_descriptor);
-    assert_eq!(memory_descriptor, staged_descriptor);
-    assert_eq!(counts, staged_counts);
-    assert_eq!(memory_bytes, staged_bytes);
-    let left = Cell::new(2_u32);
-    let active = || {
-        let before = left.get();
-        left.set(before.saturating_sub(1));
-        before != 0
-    };
-    let (cancelled, bytes) = attempt(Some(&active));
-    assert!(matches!(cancelled, Err(StoreError::QueryClosed)));
-    assert!(!bytes.is_empty() && bytes.len() < staged_bytes.len());
 }
 
 /// A selected inline value lends the original page until the position is dropped.

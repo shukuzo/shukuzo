@@ -323,11 +323,10 @@ fn membership(
 }
 
 pub(crate) fn live_members(snapshot: &crate::import::index::Snapshot) -> Result<usize, StoreError> {
-    membership(snapshot.indexed_rows(
-        snapshot.maximum(),
-        None,
-        crate::import::index::snapshot::Removals::Included,
-    )?)
+    membership(
+        snapshot
+            .indexed_rows(snapshot.maximum(), crate::import::index::snapshot::Removals::Included)?,
+    )
 }
 
 /// The live members of the snapshot `derived`, as the index trigger counts them.
@@ -834,19 +833,18 @@ mod tests {
                     )
                 },
                 |entry, rows| {
-                    let rows =
-                        crate::import::index::Rows::Snapshot { snapshot: &rows, active: None }
-                            .native(crate::file::READ_BYTES)?
-                            .map(|row| {
-                                let row = row?;
-                                assert_eq!(row.payload(), [1, 0, 0, 0, 0]);
-                                Ok(crate::import::Row {
-                                    key: row.key().to_vec(),
-                                    block: row.block,
-                                    value: Some(StorageBytes::inline(Vec::new())),
-                                })
+                    let rows = crate::import::index::Rows::Snapshot { snapshot: &rows }
+                        .native(crate::file::READ_BYTES)?
+                        .map(|row| {
+                            let row = row?;
+                            assert_eq!(row.payload(), [1, 0, 0, 0, 0]);
+                            Ok(crate::import::Row {
+                                key: row.key().to_vec(),
+                                block: row.block,
+                                value: Some(StorageBytes::inline(Vec::new())),
                             })
-                            .collect::<Result<Vec<crate::import::Row>, StoreError>>()?;
+                        })
+                        .collect::<Result<Vec<crate::import::Row>, StoreError>>()?;
                     written.push((entry.clone(), rows));
                     Ok(())
                 },
@@ -1046,7 +1044,7 @@ mod tests {
             },
             |entry, rows| {
                 assert_eq!(
-                    crate::import::index::Rows::Snapshot { snapshot: &rows, active: None }
+                    crate::import::index::Rows::Snapshot { snapshot: &rows }
                         .native(crate::file::READ_BYTES)?
                         .count(),
                     0

@@ -296,7 +296,6 @@ impl Index {
     ) -> Result<Candidates<'index>, StoreError> {
         require_active(Some(active))?;
         let charge = self.workspace(admission, prefix.len())?;
-        require_active(Some(active))?;
         Ok(Candidates {
             index: self,
             prefix: Vec::from(prefix),
@@ -371,7 +370,6 @@ impl<'index> Candidates<'index> {
         let mut page = rows.read(required)?.expect("a selected row is sized");
         // reason: a sized key-order read returns its selected row.
         let row = page.pop().expect("a sized read returns one row");
-        require_active(Some(self.active))?;
         self.left -= 1;
         Ok((row, held.output))
     }
@@ -546,7 +544,6 @@ pub(crate) fn prepare(
                 return Err(StoreError::MissingHistory { block: from });
             };
             let _ = public.row(binding)?;
-            check_region(store, &binding.0, held, budget)?;
             next = held.record().range.blocks().end().checked_add(1);
         }
         if let Some(open) = open {
@@ -606,20 +603,6 @@ pub(crate) fn covered<'catalogue>(
         .range((kind.clone(), 0)..=(kind.clone(), from))
         .next_back()
         .filter(|(_, held)| held.record().range.blocks().contains(&from))
-}
-
-/// Verifies the exact directory member while its catalogue keeps the physical file.
-fn check_region(
-    store: &Store,
-    binding: &file::Kind,
-    kept: &crate::pin::Kept,
-    budget: &Arc<Budget>,
-) -> Result<(), StoreError> {
-    let _finding_guard =
-        budget.charge(crate::pin::finding_bytes(binding, &kept.record().range)?)?;
-    let pin = kept.held(&store.chain().genesis_hash(), binding);
-    let _ = pin.region()?;
-    Ok(())
 }
 
 /// The rows under `prefixes` of the open `blocks` of one occurrence, derived from the captured

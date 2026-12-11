@@ -519,7 +519,6 @@ impl Snapshot {
                         fan_in.min(count - first),
                         &excluded.0,
                         budget,
-                        None,
                     )?,
                     budget,
                 )?);
@@ -540,7 +539,6 @@ impl Snapshot {
     pub(crate) fn indexed_rows<'snapshot>(
         &'snapshot self,
         allowance: usize,
-        active: Option<&'snapshot dyn Fn() -> bool>,
         removals: Removals,
     ) -> Result<Box<dyn Iterator<Item = Result<IndexedRow, StoreError>> + 'snapshot>, StoreError>
     {
@@ -552,11 +550,11 @@ impl Snapshot {
                     (Box::new(merged_runs(runs, budget)?), Some(self.point))
                 }
                 Source::Files { inputs, excluded } => (
-                    file_terms(parts(inputs), parts(inputs).count(), &excluded.0, budget, active)?,
+                    file_terms(parts(inputs), parts(inputs).count(), &excluded.0, budget)?,
                     Some(self.point),
                 ),
             };
-        Ok(terms_to_rows(rows, point, allowance, active, removals))
+        Ok(terms_to_rows(rows, point, allowance, removals))
     }
 }
 
@@ -736,13 +734,11 @@ impl Runs {
     pub(crate) fn indexed_rows<'runs>(
         &'runs self,
         allowance: usize,
-        active: Option<&'runs dyn Fn() -> bool>,
     ) -> Result<Box<dyn Iterator<Item = Result<IndexedRow, StoreError>> + 'runs>, StoreError> {
         Ok(terms_to_rows(
             self.source.terms(self.charge.budget())?,
             None,
             allowance,
-            active,
             Removals::Included,
         ))
     }
@@ -771,15 +767,11 @@ fn terms_to_rows<'rows>(
     rows: Box<dyn Iterator<Item = Result<Term<'rows>, StoreError>> + 'rows>,
     point: Option<u32>,
     allowance: usize,
-    active: Option<&'rows dyn Fn() -> bool>,
     removals: Removals,
 ) -> Box<dyn Iterator<Item = Result<IndexedRow, StoreError>> + 'rows> {
     let mut rows = rows.peekable();
     Box::new(iter::from_fn(move || {
         loop {
-            if active.is_some_and(|active| !active()) {
-                return Some(Err(StoreError::QueryClosed));
-            }
             let next = rows.next()?;
             let term = match next {
                 Ok(term) => term,
@@ -839,15 +831,11 @@ fn file_terms<'call, 'parts: 'call>(
     count: usize,
     excluded: &'call BTreeSet<Entry>,
     budget: Option<&Arc<Budget>>,
-    active: Option<&'call dyn Fn() -> bool>,
 ) -> Result<Box<dyn Iterator<Item = Result<Term<'parts>, StoreError>> + 'call>, StoreError> {
     let (mut rows, changes) = merged(parts, count, budget)?;
     let budget = budget.cloned();
     Ok(Box::new(iter::from_fn(move || {
         loop {
-            if active.is_some_and(|active| !active()) {
-                return Some(Err(StoreError::QueryClosed));
-            }
             let next = rows.next()?;
             let row = match next {
                 Ok(row) => row,
@@ -941,29 +929,26 @@ impl<'file> Leaf<'file> {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum Rows<'rows> {
     #[cfg(test)]
     Slice(&'rows [crate::import::Row]),
     Snapshot {
         snapshot: &'rows Snapshot,
-        active: Option<&'rows dyn Fn() -> bool>,
     },
     Runs {
         runs: &'rows Runs,
-        active: Option<&'rows dyn Fn() -> bool>,
     },
 }
 
 impl<'rows> Rows<'rows> {
     pub(crate) fn native(
-        self,
+        &self,
         allowance: usize,
     ) -> Result<Box<dyn Iterator<Item = Result<raw::Row, StoreError>> + 'rows>, StoreError> {
         match self {
             #[cfg(test)]
             Self::Slice(rows) => {
-                Ok(Box::new(rows.iter().map(move |crate::import::Row { key, block, value }| {
+                Ok(Box::new((*rows).iter().map(move |crate::import::Row { key, block, value }| {
                     raw::storage(
                         key,
                         *block,
@@ -972,12 +957,12 @@ impl<'rows> Rows<'rows> {
                     )
                 })))
             }
-            Self::Snapshot { snapshot, active } => {
-                let rows = snapshot.indexed_rows(allowance, active, Removals::Dropped)?;
+            Self::Snapshot { snapshot } => {
+                let rows = (*snapshot).indexed_rows(allowance, Removals::Dropped)?;
                 Ok(Box::new(rows.map(|row| row.map(|row| row.row))))
             }
-            Self::Runs { runs, active } => {
-                let rows = runs.indexed_rows(allowance, active)?;
+            Self::Runs { runs } => {
+                let rows = (*runs).indexed_rows(allowance)?;
                 Ok(Box::new(rows.map(|row| row.map(|row| row.row))))
             }
         }
@@ -995,7 +980,6 @@ pub(crate) mod tests {
         pub(crate) const IO_BUFFER: usize = snapshot::IO_BUFFER;
     }
 
-    use core::cell::Cell;
     use core::sync::atomic;
 
     use scale_info::TypeInfo as _;
@@ -1211,7 +1195,6 @@ pub(crate) mod tests {
                 1,
                 &excluded,
                 None,
-                None,
             )
             .unwrap();
             let (actual, allocated) =
@@ -1252,7 +1235,7 @@ pub(crate) mod tests {
         assert!(path.exists());
         assert!(budget.remaining() < budget.limit());
         let excluded = Default::default();
-        let rows = file_terms(parts(&inputs), 1, &excluded, Some(&budget), None)
+        let rows = file_terms(parts(&inputs), 1, &excluded, Some(&budget))
             .unwrap()
             .map(|term| {
                 let term = term.unwrap();
@@ -1302,7 +1285,7 @@ pub(crate) mod tests {
             let ordered = ordered.finish().unwrap();
             let input = [Input::Runs { source: Arc::new(ordered), blocks: 1..=1 }];
             let excluded = Default::default();
-            let mut rows = file_terms(parts(&input), 1, &excluded, None, None).unwrap();
+            let mut rows = file_terms(parts(&input), 1, &excluded, None).unwrap();
             match rows.next().unwrap() {
                 Ok(term) => {
                     assert!(valid);
@@ -1351,7 +1334,7 @@ pub(crate) mod tests {
         let budget = Arc::new(Budget::new(64 << 20).unwrap());
         let snapshot = merged_files(&store, &budget, 9, 2);
         let actual = snapshot
-            .indexed_rows(BATCH_BYTES, None, Removals::Included)
+            .indexed_rows(BATCH_BYTES, Removals::Included)
             .unwrap()
             .map(|row| row.map(|row| row.row))
             .collect::<Result<Vec<_>, _>>()
@@ -1374,7 +1357,7 @@ pub(crate) mod tests {
             Source::MergedRuns(runs) if runs.len() <= 2
         ));
         let actual = snapshot
-            .indexed_rows(BATCH_BYTES, None, Removals::Included)
+            .indexed_rows(BATCH_BYTES, Removals::Included)
             .unwrap()
             .map(|row| row.map(|row| row.row))
             .collect::<Result<Vec<_>, _>>()
@@ -1413,23 +1396,12 @@ pub(crate) mod tests {
         assert!(ordered.runs.len() <= 1);
         let ordered = ordered.finish().unwrap();
         let actual = ordered
-            .indexed_rows(BATCH_BYTES, None)
+            .indexed_rows(BATCH_BYTES)
             .unwrap()
             .map(|row| row.map(|row| row.row))
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(actual, expected);
-        let active = Cell::new(true);
-        let requested = || active.get();
-        let mut rows =
-            Rows::Runs { runs: &ordered, active: Some(&requested) }.native(BATCH_BYTES).unwrap();
-        assert_eq!(rows.next().unwrap().unwrap(), expected[0]);
-        active.set(false);
-        let error = rows
-            .next()
-            .unwrap()
-            .expect_err("cancelled Index output must refuse before another row is copied");
-        assert_eq!(error.kind(), crate::ErrorKind::Request);
     }
 
     #[test]
@@ -1491,7 +1463,7 @@ pub(crate) mod tests {
         assert!(ordered.source.runs.len() <= 2);
         assert_eq!(ordered.charge.bytes(), ordered.source.runs.capacity() * size_of::<Run>());
         let actual = ordered
-            .indexed_rows(BATCH_BYTES, None)
+            .indexed_rows(BATCH_BYTES)
             .unwrap()
             .map(|row| row.map(|row| row.row))
             .collect::<Result<Vec<_>, _>>()
@@ -1538,7 +1510,7 @@ pub(crate) mod tests {
         let actual = ordered
             .finish()
             .unwrap()
-            .indexed_rows(BATCH_BYTES, None)
+            .indexed_rows(BATCH_BYTES)
             .unwrap()
             .map(|row| row.map(|row| row.row))
             .collect::<Result<Vec<_>, _>>()

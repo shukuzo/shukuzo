@@ -16,16 +16,12 @@ use crate::{Store, StoreError};
 
 /// One index file to write.
 pub(crate) struct Missing {
-    index: Entry,
-    occurrence: Occurrence,
     blocks: RangeInclusive<u32>,
     snapshot: bool,
 }
 
-const _: () = assert!(
-    size_of::<Missing>() <= size_of::<Entry>() + 16,
-    "a missing file is its entry, its blocks and two flags",
-);
+const _: () =
+    assert!(size_of::<Missing>() <= 16, "a missing file is its blocks and a snapshot flag",);
 
 /// Whether `blocks` meet the blocks validation has not reached.
 fn unreached(unvalidated: Option<&RangeInclusive<u32>>, blocks: &RangeInclusive<u32>) -> bool {
@@ -44,21 +40,23 @@ pub(crate) fn derive(
     let range = from / blocks_per_file * blocks_per_file;
     let span = range..=range.saturating_add(blocks_per_file - 1);
     let unvalidated = store.core().published.load().published.unvalidated.clone();
-    let Some((indices, missing)) = discover(store, &span, unvalidated.as_ref())? else {
+    let Some((indices, missing)) = discover(store, index, occurrence, &span, unvalidated.as_ref())?
+    else {
         return Ok(());
     };
-    match missing.iter().find(|one| {
-        one.index == *index && one.occurrence == occurrence && one.blocks.contains(&from)
-    }) {
-        Some(one) => write(store, &indices, one),
+    match missing.iter().find(|one| one.blocks.contains(&from)) {
+        Some(one) => write(store, index, occurrence, &indices, one),
         None => Ok(()),
     }
 }
 
-/// The files the closed history lacks within `span`, with the declarations of their indices,
-/// leaving out the blocks of `unvalidated`, or `None` before the store has a history point.
+/// The files the closed history lacks for `index`'s `occurrence` within `span`, with its
+/// declarations, leaving out the blocks of `unvalidated`, or `None` before the store has a
+/// history point.
 fn discover(
     store: &Store,
+    index: &Entry,
+    occurrence: Occurrence,
     span: &RangeInclusive<u32>,
     unvalidated: Option<&RangeInclusive<u32>>,
 ) -> Result<Option<(Indices, Vec<Missing>)>, StoreError> {
@@ -78,50 +76,43 @@ fn discover(
         return Ok(Some((Indices::new(), Vec::new())));
     }
     let bodies = BTreeSet::from([Entry::Extrinsics]);
-    let typing = crate::close::changes::Typing { entries: &bodies, indices: None };
+    let selected = BTreeSet::from([index.clone()]);
+    let typing = crate::close::changes::Typing { entries: &bodies, indices: Some(&selected) };
     let (_, indices, _charge) =
         crate::close::changes::schemas(store, &published, typing, first..=closed, None)?;
     let interpretation = &store.core().interpretation;
     let catalogue = &published.published.catalogue;
     let floor = published.published.first_kept;
     let mut wanted = Vec::new();
-    for occurrence in Occurrence::ALL {
+    if let Some((index, sources)) = indices.get_key_value(index) {
         let from = if occurrence == Occurrence::Keys {
             first.max(crate::import::keys_after(history))
         } else {
             first
         };
-        for (index, sources) in &indices {
-            crate::close::wanted_ranges(
-                &mut wanted,
-                index,
-                sources,
-                &super::ranges(sources),
-                from..=closed,
-                occurrence,
-                store.chain().extension(),
-            )?;
-        }
+        crate::close::wanted_ranges(
+            &mut wanted,
+            index,
+            sources,
+            &super::ranges(sources),
+            from..=closed,
+            occurrence,
+            store.chain().extension(),
+        )?;
     }
     let mut missing = Vec::new();
-    if first == 0 && !unreached(unvalidated, &(0..=0)) {
-        genesis_snapshots(&indices, interpretation, catalogue, &mut missing)?;
+    if occurrence == Occurrence::Keys && first == 0 && !unreached(unvalidated, &(0..=0)) {
+        genesis_snapshots(index, &indices, interpretation, catalogue, &mut missing)?;
     }
     let blocks_per_file = store.chain().blocks_per_file();
     let requests = crate::close::missing_indices(wanted, interpretation, catalogue)?;
     for request in requests {
-        let occurrence = request.occurrence();
         let mut next = Some(*request.blocks().start());
         while let Some(from) = next.filter(|from| request.blocks().contains(from)) {
             let through =
                 if from == 0 { 0 } else { gap_end(from, *request.blocks().end(), blocks_per_file) };
             if from >= floor && !unreached(unvalidated, &(from..=through)) {
-                missing.push(Missing {
-                    index: request.index().clone(),
-                    occurrence,
-                    blocks: from..=through,
-                    snapshot: false,
-                });
+                missing.push(Missing { blocks: from..=through, snapshot: false });
             }
             next = through.checked_add(1);
         }
@@ -129,45 +120,46 @@ fn discover(
     Ok(Some((indices, missing)))
 }
 
-/// Queues the genesis Keys snapshot of every index whose sources are declared at block 0 and
-/// whose snapshot the catalogue lacks.
+/// Queues the genesis Keys snapshot of `index` when its sources are declared at block 0 and
+/// the catalogue lacks the snapshot.
 fn genesis_snapshots(
+    index: &Entry,
     indices: &Indices,
     interpretation: &Interpretation,
     catalogue: &crate::store::Catalogue,
     missing: &mut Vec<Missing>,
 ) -> Result<(), StoreError> {
-    for (index, sources) in indices {
-        let physical = interpretation.entry(Occurrence::Keys, index)?;
-        let genesis = Kind::Storage(file::Storage::Snapshot(physical));
-        if super::ranges(sources).first().is_some_and(|range| range.contains(&0))
-            && catalogue.get(&(genesis, 0)).is_none()
-        {
-            missing.push(Missing {
-                index: index.clone(),
-                occurrence: Occurrence::Keys,
-                blocks: 0..=0,
-                snapshot: true,
-            });
-        }
+    let Some(sources) = indices.get(index) else { return Ok(()) };
+    let physical = interpretation.entry(Occurrence::Keys, index)?;
+    let genesis = Kind::Storage(file::Storage::Snapshot(physical));
+    if super::ranges(sources).first().is_some_and(|range| range.contains(&0))
+        && catalogue.get(&(genesis, 0)).is_none()
+    {
+        missing.push(Missing { blocks: 0..=0, snapshot: true });
     }
     Ok(())
 }
 
 /// Derives `one` from the closed history, as a query captures it, and publishes it.
-fn write(store: &Arc<Store>, indices: &Indices, one: &Missing) -> Result<(), StoreError> {
+fn write(
+    store: &Arc<Store>,
+    index: &Entry,
+    occurrence: Occurrence,
+    indices: &Indices,
+    one: &Missing,
+) -> Result<(), StoreError> {
     if let Some(error) = store.core().failure(crate::store::Site::Derive) {
         return Err(error);
     }
-    let Missing { index, occurrence, blocks, snapshot } = one;
+    let Missing { blocks, snapshot } = one;
     let start = *blocks.start();
-    let physical = store.core().interpretation.entry(*occurrence, index)?;
+    let physical = store.core().interpretation.entry(occurrence, index)?;
     let state = store.state()?;
     let mut staged = None;
     let record = if *snapshot {
         let declarations = indices.get(index).ok_or(StoreError::UnknownIndex { block: start })?;
         let derived = super::snapshot(store, None, index, declarations, start, None, None)?;
-        let rows = Rows::Snapshot { snapshot: &derived, active: None };
+        let rows = Rows::Snapshot { snapshot: &derived };
         super::record(
             store,
             &state,
@@ -183,16 +175,16 @@ fn write(store: &Arc<Store>, indices: &Indices, one: &Missing) -> Result<(), Sto
             blocks: blocks.clone(),
         };
         let history = store.history(&head, &[requested], None)?;
-        history.lookup_sources(store, index, *occurrence, blocks, None)?;
+        history.lookup_sources(store, index, occurrence, blocks, None)?;
         let lease = {
             let _files_guard = store.core().files.read();
             store.core().lease(start.saturating_sub(1))
         };
         let mut ordered = RunBuilder::new(store, start, None, Arc::new(lease))?;
-        let wanted = history.wanted(index, blocks.clone(), *occurrence)?;
+        let wanted = history.wanted(index, blocks.clone(), occurrence)?;
         super::prepare::derive(&history, wanted, &[&[]], &mut ordered, None, None)?;
         let runs = ordered.finish()?;
-        let rows = Rows::Runs { runs: &runs, active: None };
+        let rows = Rows::Runs { runs: &runs };
         super::record(
             store,
             &state,

@@ -1360,7 +1360,7 @@ impl<
             }
             let runs = Arc::new(builder.finish()?);
             let kind = Kind::Storage(file::Storage::Changes(physical.clone()));
-            let rows = index::Rows::Runs { runs: &runs, active: None };
+            let rows = index::Rows::Runs { runs: &runs };
             let (next, file) = Writer::prepare(
                 writing,
                 published,
@@ -1387,7 +1387,7 @@ impl<
             return Ok(packed);
         };
         let kind = Kind::Storage(file::Storage::Snapshot(physical));
-        let rows = index::Rows::Snapshot { snapshot: &source, active: None };
+        let rows = index::Rows::Snapshot { snapshot: &source };
         let range = file::Range::Snapshot(*closing.blocks().end());
         let (next, region) = Writer::prepare(writing, published, backing, &kind, range)?.append(
             Some(&rows),
@@ -2651,13 +2651,6 @@ impl<
         let bytes = binding.bytes(writing.blocks_per_file);
         let packed =
             file::packed::Packed::new(output, writing.pending.path(), &bytes, binding.domain(), 0)?;
-        let packed = match index_rows {
-            Some(
-                index::Rows::Snapshot { snapshot: _, active: Some(active) }
-                | index::Rows::Runs { runs: _, active: Some(active) },
-            ) => packed.writing_index(*active),
-            _ => packed,
-        };
         let packed = if file::trie(&kind) {
             packed.train_keys(|sampling| self.sample(sampling))?
         } else {

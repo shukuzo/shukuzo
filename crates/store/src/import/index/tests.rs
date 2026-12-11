@@ -83,7 +83,7 @@ pub(crate) fn emitted(builders: Vec<parking_lot::Mutex<index::RunBuilder>>) -> V
         .map(|builder| {
             let source = builder.into_inner().finish().unwrap();
             source
-                .indexed_rows(source.maximum(), None)
+                .indexed_rows(source.maximum())
                 .unwrap()
                 .map(|row| {
                     let row = row.unwrap();
@@ -1219,7 +1219,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     let budget = Arc::new(Budget::new(32 << 20).unwrap());
     let snapshot =
         index::snapshot(&store, Some(&state), &index, &schemas, 10, Some(&budget), None).unwrap();
-    let actual = index::Rows::Snapshot { snapshot: &snapshot, active: None }
+    let actual = index::Rows::Snapshot { snapshot: &snapshot }
         .native(crate::file::READ_BYTES)
         .unwrap()
         .map(|row| {
@@ -1277,7 +1277,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
             .unwrap();
     });
     let held = index::snapshot(&store, None, &index, &schemas, 10, Some(&budget), None).unwrap();
-    let from_files = index::Rows::Snapshot { snapshot: &held, active: None }
+    let from_files = index::Rows::Snapshot { snapshot: &held }
         .native(crate::file::READ_BYTES)
         .unwrap()
         .map(|row| {
@@ -1320,8 +1320,8 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
         .collect::<Vec<_>>();
     for (rows, output) in [
         (index::Rows::Slice(&slice), original.as_file_mut()),
-        (index::Rows::Snapshot { snapshot: &snapshot, active: None }, bounded.as_file_mut()),
-        (index::Rows::Snapshot { snapshot: &held, active: None }, reconstructed.as_file_mut()),
+        (index::Rows::Snapshot { snapshot: &snapshot }, bounded.as_file_mut()),
+        (index::Rows::Snapshot { snapshot: &held }, reconstructed.as_file_mut()),
     ] {
         assert!(
             crate::close::write(
@@ -1864,7 +1864,7 @@ fn earlier_declaration_change_rederives_snapshot() {
             )
             .unwrap();
         let actual = snapshot
-            .indexed_rows(snapshot.maximum(), None, index::snapshot::Removals::Included)
+            .indexed_rows(snapshot.maximum(), index::snapshot::Removals::Included)
             .unwrap()
             .map(|row| {
                 let row = row.unwrap();
