@@ -2624,17 +2624,18 @@ fn flat_answer(
     let EntryKey { entry, key } = *point;
     let Some(found) = flat(published, point, admit)? else { return Ok(None) };
     let (wrote, value) = (found.history().block, found.value());
-    let snapshot = crate::state::kept::source(
-        &published.published,
-        &published.published.catalogue,
-        entry,
-        block,
-        None,
-    )
-    .snapshot()
-    .map(|catalogued| catalogued.key.1);
     // reason: a snapshot at or after a deletion holds the key's absence.
-    if value.is_none() && snapshot.is_some_and(|at| at >= wrote) {
+    if value.is_none()
+        && crate::state::kept::source(
+            &published.published,
+            &published.published.catalogue,
+            entry,
+            block,
+            None,
+        )
+        .snapshot()
+        .is_some_and(|catalogued| catalogued.key.1 >= wrote)
+    {
         return Ok(None);
     }
     // reason: a value-only read never reads `block`, left at the flat state's applied block; a
@@ -5182,5 +5183,79 @@ pub(crate) mod tests {
             );
             assert!(actual.iter().all(|row| row.block == 1 && row.payload() == [1, 1, 0, 0, 0, 1]));
         }
+    }
+
+    /// A present flat row answers without looking up a snapshot, while a deleted row still checks
+    /// for a snapshot at or after the deletion.
+    #[test]
+    fn present_flat_answer_skips_snapshot_lookup() {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let prefix = [8_u8; 32];
+        let live = [prefix.as_slice(), &[1]].concat();
+        let gone = [prefix.as_slice(), &[2]].concat();
+        let entry = Entry::Main(Entry::of(&prefix).into_owned());
+        crate::store::tests::stated(&store, |write| {
+            let mut flat =
+                crate::state::flat::Trie::open(write, &crate::state::flat::MAIN).unwrap();
+            crate::state::flat::tests::set(
+                &mut flat,
+                &live.as_slice(),
+                Some(StorageBytes::inline(&[7_u8][..])),
+                crate::state::flat::History::at(1),
+            );
+            crate::state::flat::tests::set(
+                &mut flat,
+                &gone.as_slice(),
+                None,
+                crate::state::flat::History::at(1),
+            );
+            drop(flat);
+            crate::store::tests::applied(write, 2);
+        });
+        let write = store.core().db.begin_write().unwrap();
+        let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (2, [2; 32])).unwrap();
+        write.commit().unwrap();
+        let empty = crate::File::import(&mut &[][..]).unwrap();
+        let mut published = store.core().facts();
+        published.committed = Some(crate::store::CommittedHead::new(2, &H256([2; 32])));
+        published.held = crate::state::held::tests::over(2);
+        published
+            .insert(
+                store.core(),
+                &(Kind::Storage(Storage::Snapshot(entry.clone())), 2),
+                &file::Record {
+                    file: empty,
+                    range: file::Range::Snapshot(2),
+                    crc: 0,
+                    writes: file::LogicalWrites::default(),
+                },
+            )
+            .unwrap();
+        store.core().install(store.core().opened(published).unwrap());
+        let point = |key: &[u8]| {
+            crate::probe::tests::clear(crate::probe::Site::SnapshotLookup);
+            let (row, _) = exact(
+                store.core(),
+                &store.chain().genesis_hash(),
+                &entry,
+                key,
+                2,
+                &crate::store::Hold::Work(store.core().lease(2)),
+                Absent::Captured(None),
+                Provenance::Reported,
+                &mut shukuzo_core::memory::Charge::default(),
+            );
+            (row.unwrap(), crate::probe::tests::counted(crate::probe::Site::SnapshotLookup))
+        };
+        let (row, lookups) = point(&live);
+        assert_eq!(row.unwrap().block, 1);
+        assert_eq!(lookups, 0, "a present flat row answers without looking up a snapshot");
+        let (row, lookups) = point(&gone);
+        assert!(row.is_none(), "a snapshot at or after a deletion hides the deleted row");
+        assert_eq!(lookups, 1);
     }
 }

@@ -272,7 +272,11 @@ pub struct FlatStorage {
     cache: Arc<SharedCache>,
     runtimes: Arc<runtime::Cache>,
     reads: crate::metrics::ReadTiming,
-    cursor: ThreadLocal<CursorSlot>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "each slot belongs to one reader thread inside ThreadLocal and keeps a nested step's position"
+    )]
+    cursor: ThreadLocal<core::cell::Cell<Option<Box<ReadCursor>>>>,
 }
 
 /// Reusable rows of one captured state. Each iterator owns its inputs independently of this
@@ -302,61 +306,6 @@ impl core::fmt::Debug for FlatStorage {
             .field("at", &self.at)
             .field("root", &self.root)
             .finish_non_exhaustive()
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum CursorStatus {
-    #[default]
-    Empty,
-    Positioned,
-    Lent,
-}
-
-#[derive(Default)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "each slot belongs to one reader thread inside ThreadLocal and keeps a nested step's position"
-)]
-struct CursorSlot {
-    cursor: core::cell::Cell<Option<Box<ReadCursor>>>,
-    status: core::cell::Cell<CursorStatus>,
-}
-
-impl CursorSlot {
-    fn withdraw(&self) -> Option<Box<ReadCursor>> {
-        self.status.set(CursorStatus::Empty);
-        self.cursor.take()
-    }
-
-    fn store(&self, cursor: Box<ReadCursor>) {
-        self.cursor.set(Some(cursor));
-        self.status.set(CursorStatus::Positioned);
-    }
-
-    fn lend(&self) -> Option<CursorLoan<'_>> {
-        if self.status.get() != CursorStatus::Positioned {
-            return None;
-        }
-        let cursor = self.cursor.take()?;
-        self.status.set(CursorStatus::Lent);
-        Some(CursorLoan { slot: self, cursor: Some(cursor) })
-    }
-}
-
-#[clippy::has_significant_drop]
-struct CursorLoan<'slot> {
-    slot: &'slot CursorSlot,
-    cursor: Option<Box<ReadCursor>>,
-}
-
-impl Drop for CursorLoan<'_> {
-    fn drop(&mut self) {
-        if self.slot.status.get() == CursorStatus::Lent
-            && let Some(cursor) = self.cursor.take()
-        {
-            self.slot.store(cursor);
-        }
     }
 }
 
@@ -1286,8 +1235,21 @@ impl FlatStorage {
         key: &[u8],
         receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
     ) -> Option<Result<T, StoreError>> {
-        let loan = self.cursor.get()?.lend()?;
-        let cursor = loan.cursor.as_ref()?;
+        let slot = self.cursor.get()?;
+        let cursor = slot.take()?;
+        let answer = Self::positioned(&cursor, child, key, receive);
+        if let Some(newer) = slot.replace(Some(cursor)) {
+            slot.set(Some(newer));
+        }
+        answer
+    }
+
+    fn positioned<T>(
+        cursor: &ReadCursor,
+        child: Option<&ChildInfo>,
+        key: &[u8],
+        receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+    ) -> Option<Result<T, StoreError>> {
         let flat;
         let value = match cursor.at(child, key)? {
             kept::PositionedRow::Held(place) => cursor.rows.held_value(*place),
@@ -1313,11 +1275,8 @@ impl FlatStorage {
         child: Option<&ChildInfo>,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let prev = self
-            .cursor
-            .get_or_default()
-            .withdraw()
-            .filter(|cursor| cursor.at(child, key).is_some());
+        let prev =
+            self.cursor.get_or_default().take().filter(|cursor| cursor.at(child, key).is_some());
         if let Some(head) = self.head() {
             return match prev {
                 Some(cursor) if cursor.rows.has_live_buffered() => self.advance_cursor(cursor),
@@ -1397,7 +1356,7 @@ impl FlatStorage {
     fn advance_cursor(&self, mut cursor: Box<ReadCursor>) -> Result<Option<Vec<u8>>, StoreError> {
         let next = cursor.advance(|| Ok(self.held()?.clone()))?;
         if next.is_some() {
-            self.cursor.get_or_default().store(cursor);
+            self.cursor.get_or_default().set(Some(cursor));
         }
         Ok(next)
     }

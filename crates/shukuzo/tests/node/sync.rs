@@ -3992,54 +3992,39 @@ async fn warp_through_queue(service: &mut Service, storage: Storage, fragments: 
 /// Initial-sync state import must update the SDK handshake before another block arrives.
 #[test]
 fn warp_state_import_updates_block_announce_handshake() {
-    run(async |[directory, observer]| {
+    run(async |[source, directory, observer]| {
         let target = aura(&genesis(), 1, Vec::new());
         let input = document(&[(genesis().hash(), 0)]);
-        let (config, command) =
-            node::configuration(&input, directory.path(), &["--sync=warp"], BLOCKS_PER_FILE);
-        let (store, storage) = node::store(&config, &command, &input, 1).unwrap();
-        let service = service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();
-        let client = Arc::clone(&service.parts.client);
-        let mut importing = service.parts.import_queue.service();
-        let key = sp_consensus_grandpa::AuthorityPair::from_seed(&SEED);
-        let fragment = shukuzo_store::finality::WarpSyncFragment {
-            header: target.clone(),
-            justification: justification(&target, core::slice::from_ref(&key), 1, 0),
-        };
-        let provider = sc_consensus_grandpa::warp_proof::NetworkProvider::new(
-            Arc::clone(&store),
-            service.parts.link.shared_authority_set().clone(),
-            sc_consensus_grandpa::warp_proof::HardForks::new_hard_forked_authorities(Vec::new()),
-        );
-        let _ = sc_network_sync::strategy::warp::WarpSyncProvider::verify(
-            &provider,
-            &sc_network_sync::strategy::warp::EncodedProof(
-                (core::slice::from_ref(&fragment), true).encode(),
-            ),
-            0,
-            vec![(key.public(), 1)],
+        let mut serving = generated(
+            source.path(),
+            &[(genesis().hash(), 0)],
+            &[(target.clone(), Some(justify(&target, &SEED, 0)))],
         )
-        .unwrap();
-        store.warp(&[fragment]).unwrap();
-        let (mut tasks, network, _, _) = Running::start(config, service);
-        let mut blocks = incoming(&[(target.clone(), None)]);
-        // reason: SDK state sync reimports authenticated headers without parent state (strategy/state.rs:222-233).
-        blocks[0].import_existing = true;
-        blocks[0].allow_missing_state = true;
-        blocks[0].state = Some(sc_consensus::ImportedState {
-            block: target.hash(),
-            state: sp_state_machine::KeyValueStates(vec![sp_state_machine::KeyValueStorageLevel {
-                state_root: Vec::new(),
-                parent_storage_keys: Vec::new(),
-                key_values: storage.top.into_iter().collect(),
-            }]),
-        });
-        importing.import_blocks(BlockOrigin::NetworkInitialSync, blocks);
+        .await;
+        let peer = format!("--bootnodes={}", serving.address);
+        let (config, service) = open(directory.path(), &input, &["--sync=warp", &peer]);
+        let client = Arc::clone(&service.parts.client);
+        let (mut tasks, network, rpc, _) = Running::start(config, service);
         until(
             "the node imports the warp target's state",
-            &mut [("node", &mut tasks)],
+            &mut [("serving", &mut serving.running), ("node", &mut tasks)],
             &client,
-            |info| info.best_hash == target.hash(),
+            |info| info.finalized_state == Some((target.hash(), target.number)),
+        )
+        .await;
+        let Generated { running, client: _, address: _, imports: _ } = serving;
+        running.stop().await;
+        holds(
+            "the node's sync engine records the warped best block",
+            &mut [("node", &mut tasks)],
+            async || {
+                let (answer, _) = rpc
+                    .rpc_query(r#"{"jsonrpc":"2.0","id":1,"method":"system_health","params":[]}"#)
+                    .await
+                    .unwrap();
+                let value: serde_json::Value = serde_json::from_str(&answer).unwrap();
+                value["result"]["isSyncing"] == false
+            },
         )
         .await;
         let only = address(&network);
@@ -4066,7 +4051,7 @@ fn warp_state_import_updates_block_announce_handshake() {
         )
         .await;
         assert_eq!(observed, (target.hash(), target.number));
-        drop(sync);
+        drop((sync, rpc, network, client));
         shukuzo_test_support::service::shutdown(follower.tasks.tasks).await;
         tasks.stop().await;
     });

@@ -91,28 +91,34 @@ impl Store {
         })
     }
 
+    /// Whether the store holds genesis, from its first finalized block on or while the tree holds
+    /// it.
+    fn holds_genesis(tree: &Tree, published: &Committed) -> bool {
+        published.published.authorities.head().is_some() || tree.genesis()
+    }
+
     /// The chain's genesis header, held from the store's first finalized block on; an empty store
     /// holds no block, as the SDK's empty blockchain holds none until its client writes genesis.
     fn genesis(&self) -> Option<&Header> {
-        let held = self.core.published.load().published.authorities.head().is_some()
-            || self.tree.read().genesis();
+        let held = Self::holds_genesis(&self.tree.read(), &self.core.published.load());
         if held { Some(self.chain().genesis()) } else { None }
     }
 
     /// The number of block `hash`, finalized or unfinalized.
     fn number_of(&self, published: &Committed, hash: &H256) -> Result<Option<u32>, StoreError> {
-        if let Some(number) = self.unfinalized_number(hash) {
+        let unfinalized = self.unfinalized_number(&self.tree.read(), published, hash);
+        if let Some(number) = unfinalized {
             return Ok(Some(number));
         }
         published.finalized_number(hash)
     }
 
     /// The number of the unfinalized block `hash`, or genesis's, which no `KEY_LOOKUP` row names.
-    fn unfinalized_number(&self, hash: &H256) -> Option<u32> {
-        if let Some(block) = self.tree.read().unfinalized(hash) {
+    fn unfinalized_number(&self, tree: &Tree, published: &Committed, hash: &H256) -> Option<u32> {
+        if let Some(block) = tree.unfinalized(hash) {
             return Some(block.header.number);
         }
-        if self.chain().genesis_hash() == *hash && self.genesis().is_some() {
+        if self.chain().genesis_hash() == *hash && Self::holds_genesis(tree, published) {
             Some(0)
         } else {
             None
@@ -480,7 +486,8 @@ impl Read<'_> {
                 .finalized_header(&published, number, hash)?
                 .map(|header| Header::clone(&header)));
         }
-        let Some(unfinalized) = self.store.unfinalized_number(hash) else {
+        let unfinalized = self.store.unfinalized_number(&self.store.tree.read(), &published, hash);
+        let Some(unfinalized) = unfinalized else {
             return Store::displaced(&published.read, hash);
         };
         self.header_at(&published, unfinalized)
@@ -621,11 +628,18 @@ impl HeaderBackend<Block> for Store {
     }
 
     fn number(&self, hash: H256) -> sp_blockchain::Result<Option<u32>> {
-        if let Some(block) = self.tree.read().get(&hash) {
-            return Ok(Some(block.header.number));
-        }
-        let published = self.core.published.load_full();
-        if let Some(number) = self.number_of(&published, &hash)? {
+        let published = {
+            let tree = self.tree.read();
+            if let Some(block) = tree.get(&hash) {
+                return Ok(Some(block.header.number));
+            }
+            let published = self.core.published.load_full();
+            if self.chain().genesis_hash() == hash && Self::holds_genesis(&tree, &published) {
+                return Ok(Some(0));
+            }
+            published
+        };
+        if let Some(number) = published.finalized_number(&hash)? {
             return Ok(Some(number));
         }
         Ok(Self::displaced(&published.read, &hash)?.map(|header| header.number))
@@ -681,11 +695,12 @@ impl sp_blockchain::Backend<Block> for Store {
     }
 
     fn leaves(&self) -> sp_blockchain::Result<Vec<H256>> {
-        let info = self.chain_info();
-        if info.number_leaves == 0 {
+        let tree = self.tree.read();
+        let published = self.core.published.load();
+        if self.info_in(&tree, &published).number_leaves == 0 {
             return Ok(Vec::new());
         }
-        Ok(self.tree.read().leaves().hashes())
+        Ok(tree.leaves().hashes())
     }
 
     /// A kept block's kept child, then the unfinalized children of the finalized head or of an
