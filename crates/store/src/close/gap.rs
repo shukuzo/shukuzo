@@ -151,7 +151,7 @@ pub(crate) fn bodies(store: &Store, blocks: RangeInclusive<u32>) -> Result<(), S
         let range = first.zip(end).map(|(first, end)| first..=end);
         let kind = Kind::Storage(file::Storage::Changes(Entry::Extrinsics));
         let files = read.open_table(FILES)?;
-        let range = widened(&files, &kind, &blocks, range)?;
+        let range = widened(&files, &kind, &blocks, store.chain().blocks_per_file(), range)?;
         let covered = match &range {
             Some(range) => holds(&files, &kind, &file::Range::Changes(range.clone()))?,
             None => true,
@@ -190,14 +190,18 @@ pub(crate) fn bodies(store: &Store, blocks: RangeInclusive<u32>) -> Result<(), S
     }
 }
 
-/// `range` widened over the files of `kind` that touch `blocks`, where there is a range.
+/// `range` widened over the files of `kind` that touch `blocks`, where there is a range. Every
+/// writer of `kind` keeps a file inside one file range, so only files from `blocks`' first file
+/// range on can touch it.
 fn widened(
     files: &impl redb::ReadableTable<(Kind, u32), file::Record>,
     kind: &Kind,
     blocks: &RangeInclusive<u32>,
+    blocks_per_file: u32,
     mut range: Option<RangeInclusive<u32>>,
 ) -> Result<Option<RangeInclusive<u32>>, StoreError> {
-    for row in files.range((kind.clone(), 0)..=(kind.clone(), *blocks.end()))? {
+    let first = *blocks.start() / blocks_per_file * blocks_per_file;
+    for row in files.range((kind.clone(), first)..=(kind.clone(), *blocks.end()))? {
         let (_, row) = row?;
         let held = row.value().range.blocks();
         if held.end() >= blocks.start()
@@ -219,7 +223,8 @@ fn header_span(
     let kind = Kind::Chain(file::Chain::Block);
     let mut span = blocks.clone();
     let blocks_per_file = store.chain().blocks_per_file();
-    for row in files.range((kind.clone(), 0)..=(kind, *blocks.end()))? {
+    let first = *blocks.start() / blocks_per_file * blocks_per_file;
+    for row in files.range((kind.clone(), first)..=(kind, *blocks.end()))? {
         let (_, row) = row?;
         let held = row.value().range.blocks();
         // reason: a Block file's range lies inside one file range, so only a held file of

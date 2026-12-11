@@ -716,6 +716,20 @@ impl Kind {
     }
 }
 
+/// The hash of the code that runs for stored `code` at source state `number`, with the block a
+/// chain input's substitute replaces it from: what [`Selection::new`] selects there.
+pub(crate) fn identity(
+    chain: &Chain,
+    runtimes: &runtime::Cache,
+    number: u32,
+    code: &Code,
+) -> ([u8; HASH_BYTES], Option<u32>) {
+    match replaced(chain, runtimes, number, code.version()) {
+        None => (code.hash(), None),
+        Some((from, replacement)) => (replacement.hash(), from),
+    }
+}
+
 /// The code that replaces stored code of `version` at source state `number`: the operator's
 /// override of its spec, else the chain input's substitute, with the block it replaces from;
 /// `None` where the stored code runs.

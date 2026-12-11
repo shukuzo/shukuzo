@@ -748,7 +748,7 @@ fn pruning_forgets_ranges_before_unlinking() {
             view.head().unwrap().get(CODE).unwrap().unwrap().value().history.runs().collect();
         let children = [b"first".as_slice(), b"second", b"third"].map(|name| {
             let child = [DEFAULT_CHILD_STORAGE_KEY_PREFIX, name].concat();
-            let found = crate::state::flat::find(
+            let found = crate::state::flat::find::<crate::state::flat::Found, _>(
                 view.child_head().unwrap(),
                 view.child_values().unwrap(),
                 view.child_graves().unwrap(),

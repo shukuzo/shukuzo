@@ -17,7 +17,7 @@ use std::sync::Arc;
 mod holding;
 
 pub(crate) use holding::{
-    FiledBody, HistoryAnchor, Holding, MerkleSource, base, bounded, flat_available, history,
+    FiledBody, HistoryAnchor, Holding, MerkleSource, base, bounded, flat_available, floor, history,
     latest, merkle_source, source, start,
 };
 

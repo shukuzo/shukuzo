@@ -695,19 +695,27 @@ pub(crate) fn merkle(
 ) -> Result<(), StoreError> {
     use crate::state::kept::MerkleSource;
 
-    for block in blocks {
-        let permitted = match crate::state::kept::merkle_source(published, block) {
-            Some(MerkleSource::Flat) => true,
-            Some(MerkleSource::File(row)) => {
-                let kind = Kind::Chain(file::Chain::Merkle);
-                let from = *row.record().range.blocks().start();
-                catalogue.permits(&(kind, from), row)
+    let kind = Kind::Chain(file::Chain::Merkle);
+    let (mut block, end) = blocks.into_inner();
+    while block <= end {
+        let last = match crate::state::kept::merkle_source(published, block) {
+            Some(MerkleSource::Flat) => {
+                published.committed.map(|head| head.number()).unwrap_or(end)
             }
-            None => false,
+            Some(MerkleSource::File(row)) => {
+                let (from, to) = row.record().range.blocks().into_inner();
+                if !catalogue.permits(&(kind.clone(), from), row) {
+                    return Err(StoreError::MissingHistory { block });
+                }
+                // reason: a row starting inside this one answers its own blocks from there.
+                let after = (core::ops::Bound::Excluded(block), core::ops::Bound::Unbounded);
+                let next = published.catalogue.range(&kind, after).next();
+                next.map(|((_, first), _)| to.min(first - 1)).unwrap_or(to)
+            }
+            None => return Err(StoreError::MissingHistory { block }),
         };
-        if !permitted {
-            return Err(StoreError::MissingHistory { block });
-        }
+        let Some(next) = last.checked_add(1) else { return Ok(()) };
+        block = next;
     }
     Ok(())
 }
@@ -728,17 +736,20 @@ fn filed(
     entry: &Entry,
     blocks: &RangeInclusive<u32>,
 ) -> Option<u32> {
-    let end = *blocks.end();
+    let (start, end) = (*blocks.start(), *blocks.end());
+    // The walk from the latest snapshot this reader sees, where the entry is available, answers as
+    // the walk from block 0.
+    let span = catalogue.latest(entry, start).map(|snapshot| snapshot.key.1).unwrap_or(start)..=end;
     let snapshot = Kind::Storage(file::Storage::Snapshot(entry.clone()));
     let mut snapshots = BTreeSet::new();
-    for (key, row) in catalogue.candidates().range(&snapshot, ..=end) {
+    for (key, row) in catalogue.candidates().overlapping(&snapshot, &span) {
         if catalogue.permits(key, row) {
             let _ = snapshots.insert(*row.record().range.blocks().start());
         }
     }
     let delta = Kind::Storage(file::Storage::Changes(entry.clone()));
     let mut changes = Vec::new();
-    for (key, row) in catalogue.candidates().range(&delta, ..=end) {
+    for (key, row) in catalogue.candidates().overlapping(&delta, &span) {
         if catalogue.permits(key, row) {
             changes.push(row.record().range.blocks());
         }
@@ -754,29 +765,31 @@ fn filed(
     }
     let body = matches!(entry, Entry::Extrinsics);
     let mut available = false;
-    let mut points = points.into_iter().peekable();
+    let (mut points, mut sweep, mut reach) =
+        (points.into_iter().peekable(), changes.iter().peekable(), None);
     while let Some(from) = points.next() {
-        let changed = changes.iter().any(|range| range.contains(&from));
+        while let Some(range) = sweep.next_if(|range| *range.start() <= from) {
+            reach = reach.max(Some(*range.end()));
+        }
+        let changed = reach >= Some(from);
         let continued = changed && (body || available);
         available = snapshots.contains(&from) || continued;
         let through = points.peek().map(|next| next - 1);
-        if !available
-            && through.is_none_or(|through| through >= *blocks.start())
-            && from <= *blocks.end()
-        {
-            return Some(from.max(*blocks.start()));
+        if !available && through.is_none_or(|through| through >= start) && from <= end {
+            return Some(from.max(start));
         }
     }
     None
 }
 
-fn filed_ranges_from(
-    catalogue: &crate::store::Catalogue,
+/// The block ranges of the `storage` files overlapping `blocks`, in file order.
+fn filed_ranges<'map>(
+    catalogue: &'map crate::store::Catalogue,
     storage: file::Storage,
-    end: u32,
-) -> impl Iterator<Item = RangeInclusive<u32>> {
+    blocks: &RangeInclusive<u32>,
+) -> impl Iterator<Item = RangeInclusive<u32>> + use<'map> {
     let kind = Kind::Storage(storage);
-    catalogue.range(&kind, ..=end).map(|(_, record)| record.record().range.blocks())
+    catalogue.overlapping(&kind, blocks).map(|(_, record)| record.record().range.blocks())
 }
 
 /// The last block the closed files of `published` hold: the open rows' first history point.
@@ -844,17 +857,20 @@ pub(crate) fn code(
     states: &RangeInclusive<u32>,
 ) -> Result<Vec<RangeInclusive<u32>>, StoreError> {
     let entry = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
+    let catalogue = &published.published.catalogue;
+    // Earlier snapshots hold blocks this one holds or blocks before it.
+    let floor = crate::state::kept::floor(catalogue, &entry, *states.start());
     let mut kept = Vec::new();
     let changes = Kind::Storage(file::Storage::Changes(entry.clone()));
     let mut written = Vec::new();
-    for (_, record) in published.published.catalogue.range(&changes, ..) {
+    for (_, record) in catalogue.overlapping(&changes, &(floor..=u32::MAX)) {
         let file::Domain { first, last } = file::domain(&changes, &record.record().range);
         written.push(first..=last);
     }
     let snapshot = Kind::Storage(file::Storage::Snapshot(entry));
     let identities = published.identities()?;
     let mut held = Vec::new();
-    for ((_, from), _) in published.published.catalogue.range(&snapshot, ..=*states.end()) {
+    for ((_, from), _) in catalogue.range(&snapshot, floor..=*states.end()) {
         let to = match from.checked_add(1) {
             Some(after) => unwritten_before(identities, &written, after)?.unwrap_or(u32::MAX),
             None => u32::MAX,
@@ -943,19 +959,20 @@ pub(crate) fn bodies(
         crate::import::charge(budget, 0)?,
         crate::import::charge(budget, 0)?,
     )?;
-    let closed = filed_bodies(catalogue, *blocks.end());
+    let closed = filed_bodies(catalogue, &blocks);
     let request = Request { requested: &requested, report: Report::Requested };
     native_bodies(&mut rows, table, head, closed, &blocks, request)?;
     Ok(rows)
 }
 
-fn filed_bodies(
-    catalogue: &crate::store::Catalogue,
-    end: u32,
-) -> impl Iterator<Item = RangeInclusive<u32>> {
+fn filed_bodies<'map>(
+    catalogue: &'map crate::store::Catalogue,
+    blocks: &RangeInclusive<u32>,
+) -> impl Iterator<Item = RangeInclusive<u32>> + use<'map> {
+    let blocks = blocks.clone();
     [file::Storage::Snapshot(Entry::Extrinsics), file::Storage::Changes(Entry::Extrinsics)]
         .into_iter()
-        .flat_map(move |storage| filed_ranges_from(catalogue, storage, end))
+        .flat_map(move |storage| filed_ranges(catalogue, storage, &blocks))
 }
 
 /// Gives `rows` the bodies named by their committed file records and open rows.
@@ -966,7 +983,7 @@ fn add_closed_bodies(
     blocks: &RangeInclusive<u32>,
     request: Request<'_>,
 ) -> Result<(), StoreError> {
-    let closed = filed_bodies(&tables.published.catalogue, *blocks.end());
+    let closed = filed_bodies(&tables.published.catalogue, blocks);
     native_bodies(rows, tables.blocks, head, closed, blocks, request)
 }
 

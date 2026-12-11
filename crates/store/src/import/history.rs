@@ -28,6 +28,9 @@ pub struct History {
     budget: Option<Arc<shukuzo_core::memory::Budget>>,
     head: Finalized,
     blocks: RangeInclusive<u32>,
+    /// The first block the capture was asked for. `blocks` starts at or before it, at the earliest
+    /// snapshot a requested entry reads from.
+    asked: u32,
     entries: Vec<Entry>,
     all: bool,
     origin: Option<close::HistoryStart>,
@@ -229,6 +232,7 @@ struct Pinned {
     entries: Vec<Entry>,
     all: bool,
     blocks: RangeInclusive<u32>,
+    asked: u32,
     sources: Arc<crate::store::Committed>,
     inventory: availability::selection::Files,
     hold: crate::store::Hold,
@@ -284,7 +288,7 @@ fn pin(
     }
     charge.absorb(schema_charge);
     charge.absorb(file_charge);
-    let Selection { entries, all, blocks: _ } = selection;
+    let Selection { entries, all, blocks: requested } = selection;
     let blocks = from..=end;
     let names = if all {
         None
@@ -300,6 +304,7 @@ fn pin(
         entries,
         all,
         blocks,
+        asked: *requested.start(),
         sources,
         inventory,
         hold: crate::store::Hold::Captured(from),
@@ -435,8 +440,18 @@ fn finish(
     let Capture { view, head, budget, lookups: _ } = *capture;
     let store = view.store();
     let published = view.committed();
-    let Pinned { entries, all, blocks, sources, inventory, hold, origin, indices, declarations } =
-        pinned;
+    let Pinned {
+        entries,
+        all,
+        blocks,
+        asked,
+        sources,
+        inventory,
+        hold,
+        origin,
+        indices,
+        declarations,
+    } = pinned;
     let metadata = published.metadata()?;
     let window = view.window();
     let states = published.published.states(head.header().number);
@@ -467,6 +482,7 @@ fn finish(
         budget: budget.cloned(),
         head: head.clone(),
         blocks,
+        asked,
         entries,
         all,
         origin,
@@ -504,7 +520,8 @@ impl History {
         Arc::clone(&self.body_source)
     }
 
-    /// Projects storage availability once, using only the immutable sources bound at capture.
+    /// Projects storage availability once over the blocks the capture was asked for, using only
+    /// the immutable sources bound at capture.
     fn projected(&self) -> Result<Arc<Rows>, StoreError> {
         let mut cached = self.rows.lock();
         if let Some(rows) = cached.as_ref() {
@@ -516,7 +533,7 @@ impl History {
         let requested = availability::entries(&self.entries, &mut working)?;
         let rows = Arc::new(self.project(
             availability::Request { requested: &requested, report },
-            &self.blocks,
+            &(self.asked..=*self.blocks.end()),
             self.budget.as_ref(),
         )?);
         *cached = Some(Arc::clone(&rows));
@@ -629,9 +646,7 @@ impl History {
             // The snapshot completely describes this point, including keys it omits.
             return Ok(None);
         }
-        let mut working = crate::import::charge(self.budget.as_ref(), 0)?;
-        let ranges = self.empty_ranges(entry, &(*self.blocks.start()..=block), &mut working)?;
-        Ok(self.empty_anchor(&ranges, entry, block))
+        Ok(self.empty_anchor(&self.empty(entry, block)?.blocks, entry, block))
     }
 
     /// The start of the latest empty range in the component serving this block, else the kept
@@ -649,19 +664,6 @@ impl History {
             .find(|range| *range.end() >= *component.start() && *range.start() <= block);
         empty
             .map(|range| (*range.start()).max(*component.start()))
-            .or_else(|| crate::state::kept::baseline(&self.sources.published, block, entry))
-    }
-
-    /// The latest captured empty point in the component serving this block, else the kept
-    /// baseline.
-    fn empty_before(&self, rows: &Rows, entry: &Entry, block: u32) -> Option<u32> {
-        let component = self.states.iter().find(|range| range.contains(&block))?;
-        let through = rows.as_slice().partition_point(|row| row.at <= block);
-        let predecessors = rows.iter().take(through).rev();
-        predecessors
-            .take_while(|row| row.at >= *component.start())
-            .find(|row| row.absent.contains(entry))
-            .map(|row| row.at)
             .or_else(|| crate::state::kept::baseline(&self.sources.published, block, entry))
     }
 
@@ -769,8 +771,7 @@ impl History {
             {
                 return Err(StoreError::InvalidPrefix);
             }
-            let projected = self.projected()?;
-            Ok(self.empty_before(&projected, entry, block))
+            self.point_empty(entry, block)
         })();
         match checked {
             Ok(absent) => point::exact_in(
@@ -1280,13 +1281,11 @@ impl History {
             base
         };
         let changes = Kind::Storage(Storage::Changes(entry.clone()));
-        for ((kind, _), record) in catalogue.range(&changes, ..=served) {
+        for ((kind, _), record) in catalogue.overlapping(&changes, &(first.unwrap_or(0)..=served)) {
             let held = *record.record().range.blocks().start()
                 ..=served.min(*record.record().range.blocks().end());
-            if first.is_none_or(|first| *held.end() >= first) {
-                let Kind::Storage(kind) = kind else { unreachable!("storage kind range") };
-                emit(kind, held)?;
-            }
+            let Kind::Storage(kind) = kind else { unreachable!("storage kind range") };
+            emit(kind, held)?;
         }
         Ok(())
     }
@@ -1648,7 +1647,10 @@ impl History {
                 budget,
             );
         }
-        // reason: capture emits its start at or before every supported rows range.
+        if *blocks.start() < self.asked {
+            return Err(StoreError::MissingHistory { block: *blocks.start() });
+        }
+        // reason: the projection starts at `asked`.
         let projected = self.projected()?;
         let first = projected.as_slice().partition_point(|row| row.at <= *blocks.start()) - 1;
         let tail =
@@ -1825,25 +1827,18 @@ fn within(kept: RangeInclusive<u32>, blocks: &RangeInclusive<u32>) -> Option<Ran
     if !kept.is_empty() { Some(kept) } else { None }
 }
 
-/// The first block of `from..=to` that a file of `changes` in `catalogue` holds.
+/// The first block of `from..=to` that a file of `changes` in `catalogue` holds. Rows come in
+/// start order, so the first overlapping one holds it.
 fn first_held(
     catalogue: &crate::store::Catalogue,
     changes: &Kind,
     from: u32,
     to: u32,
 ) -> Option<u32> {
-    let mut earliest: Option<u32> = None;
-    for (_, record) in catalogue.range(changes, ..=to) {
-        let range = record.record().range.blocks();
-        let begin = (*range.start()).max(from);
-        if begin <= (*range.end()).min(to) {
-            earliest = match earliest {
-                Some(previous) => Some(previous.min(begin)),
-                None => Some(begin),
-            };
-        }
-    }
-    earliest
+    catalogue
+        .overlapping(changes, &(from..=to))
+        .next()
+        .map(|(_, record)| (*record.record().range.blocks().start()).max(from))
 }
 
 /// The first block above genesis whose Keys a store with first history point `history` types.
@@ -1902,5 +1897,35 @@ mod tests {
             .unwrap();
         assert_eq!(emitted, vec![(Storage::Snapshot(Entry::Extrinsics), 4072..=4072)]);
         drop(rows);
+    }
+
+    /// Every entry's latest snapshot is the first history point's, at 4092, so a capture of 4095
+    /// binds its sources from there; its storage report still covers only the blocks it was asked
+    /// for.
+    #[test]
+    fn all_entry_capture_projects_the_asked_blocks() {
+        let code = crate::import::tests::kept::runtime(false);
+        let (_directory, store, _) =
+            crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
+        let head = store.authority_set().head().unwrap().clone();
+        let window = 4095..=4095;
+        let captured = store
+            .history(
+                &head,
+                &[crate::import::Requested { entries: None, blocks: window.clone() }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(*captured.blocks.start(), 4092);
+        let projected = captured.projected().unwrap();
+        assert_eq!(
+            projected.as_slice().first().map(|row| row.at),
+            Some(4094),
+            "the window's parent"
+        );
+        assert_eq!(
+            captured.rows(&BTreeSet::new(), window.clone(), None).unwrap(),
+            store.availability(window).unwrap()
+        );
     }
 }

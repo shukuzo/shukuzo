@@ -379,9 +379,56 @@ pub(crate) struct Found {
 }
 
 /// The row a key's flat state is kept in.
-enum Kept {
+pub(crate) enum Kept {
     Head(redb::AccessGuard<'static, Row<'static>>),
     Grave(redb::AccessGuard<'static, History<'static>>),
+}
+
+impl Kept {
+    pub(crate) fn history(&self) -> History<'_> {
+        match self {
+            Self::Head(head) => head.value().history,
+            Self::Grave(grave) => grave.value(),
+        }
+    }
+}
+
+/// What a lookup of a key's flat state reads from its row: the row, or with [`Found`] also a live
+/// key's long value.
+pub(crate) trait Lookup: Sized {
+    fn read<K: redb::Key + 'static>(
+        row: Kept,
+        values: &redb::ReadOnlyTable<K, &'static [u8]>,
+        key: &K::SelfType<'_>,
+    ) -> Result<Self, StoreError>;
+}
+
+impl Lookup for Kept {
+    fn read<K: redb::Key + 'static>(
+        row: Kept,
+        _: &redb::ReadOnlyTable<K, &'static [u8]>,
+        _: &K::SelfType<'_>,
+    ) -> Result<Self, StoreError> {
+        Ok(row)
+    }
+}
+
+impl Lookup for Found {
+    /// `row`, with the `values` row of a long value.
+    fn read<K: redb::Key + 'static>(
+        row: Kept,
+        values: &redb::ReadOnlyTable<K, &'static [u8]>,
+        key: &K::SelfType<'_>,
+    ) -> Result<Self, StoreError> {
+        let out = match &row {
+            Kept::Head(head) if matches!(head.value().held, Held::Out(_)) => {
+                crate::probe::count(crate::probe::Site::FlatValueGot, 1);
+                Some(values.get(key)?.ok_or(StoreError::MissingRecord)?)
+            }
+            Kept::Head(_) | Kept::Grave(_) => None,
+        };
+        Ok(Self { row, out })
+    }
 }
 
 impl Found {
@@ -391,10 +438,7 @@ impl Found {
     }
 
     pub(crate) fn history(&self) -> History<'_> {
-        match &self.row {
-            Kept::Head(head) => head.value().history,
-            Kept::Grave(grave) => grave.value(),
-        }
+        self.row.history()
     }
 
     /// The value, `None` for a dead key.
@@ -403,7 +447,7 @@ impl Found {
         let row = head.value();
         Some(match &self.out {
             Some(out) => StorageBytes { hashed: row.hashed, bytes: out.value() },
-            // reason: `live` reads the `values` row of every row that does not hold its value.
+            // reason: `read` reads the `values` row of every row that does not hold its value.
             None => row.inline().expect("a head row without a read long value holds its value"),
         })
     }
@@ -415,25 +459,20 @@ pub(crate) fn live<K: redb::Key + 'static>(
     values: &redb::ReadOnlyTable<K, &'static [u8]>,
     key: &K::SelfType<'_>,
 ) -> Result<Option<Found>, StoreError> {
-    let Some(row) = head.get(key)? else { return Ok(None) };
-    let out = match row.value().held {
-        Held::Inline(_) => None,
-        Held::Out(_) => Some(values.get(key)?.ok_or(StoreError::MissingRecord)?),
-    };
-    Ok(Some(Found { row: Kept::Head(row), out }))
+    head.get(key)?.map(|row| Found::read(Kept::Head(row), values, key)).transpose()
 }
 
-/// [`live`], or else `key`'s grave in `graves`.
-pub(crate) fn find<K: redb::Key + 'static>(
+/// `key`'s head row in `head`, or else its grave in `graves`, read as `T`.
+pub(crate) fn find<T: Lookup, K: redb::Key + 'static>(
     head: &redb::ReadOnlyTable<K, Row<'static>>,
     values: &redb::ReadOnlyTable<K, &'static [u8]>,
     graves: &redb::ReadOnlyTable<K, History<'static>>,
     key: &K::SelfType<'_>,
-) -> Result<Option<Found>, StoreError> {
-    if let Some(found) = live(head, values, key)? {
-        return Ok(Some(found));
+) -> Result<Option<T>, StoreError> {
+    if let Some(row) = head.get(key)? {
+        return T::read(Kept::Head(row), values, key).map(Some);
     }
-    Ok(graves.get(key)?.map(Found::dead))
+    graves.get(key)?.map(|grave| T::read(Kept::Grave(grave), values, key)).transpose()
 }
 
 /// A live key's value: in its head row, or in `values`.
@@ -797,7 +836,7 @@ pub(crate) mod tests {
         tables: super::Definitions<K>,
         key: K::SelfType<'_>,
     ) -> Option<Fact> {
-        let found = super::find(
+        let found = super::find::<super::Found, _>(
             &read.open_table(tables.head).unwrap(),
             &read.open_table(tables.values).unwrap(),
             &read.open_table(tables.graves).unwrap(),

@@ -50,7 +50,7 @@ pub(crate) fn unwritten(
     let Entry::Main(key) = entry else { return Ok(false) };
     let merkle = Kind::Chain(Chain::Merkle);
     let (mut next, end) = (*blocks.start(), *blocks.end());
-    for ((kind, _), record) in catalogue.range(&merkle, ..=end) {
+    for ((kind, _), record) in catalogue.overlapping(&merkle, &blocks) {
         let domain = file::domain(kind, &record.record().range);
         if domain.first == domain.last || domain.last < next {
             continue;
@@ -297,14 +297,15 @@ fn unreserved(_: usize) -> Result<(), StoreError> {
 /// transition. These are candidate-completeness ranges, never complete raw-write history.
 /// Streams one source's rows of the entry at a time in source order. Constant intervals are
 /// released once no later source can precede them; expired known states are discarded.
+/// Exact for every block of `blocks`; a range can start below them.
 pub(crate) fn entry_constant<'inputs>(
     chain: &sp_core::H256,
     published: &'inputs Published,
     entry: &Entry,
-    end: u32,
+    blocks: RangeInclusive<u32>,
     cancelled: &'inputs dyn Fn() -> bool,
 ) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
-    entry_constant_counting(chain, published, entry, end, cancelled, || {})
+    entry_constant_counting(chain, published, entry, blocks, cancelled, || {})
 }
 
 /// As [`entry_constant`], and calls `examined` for each catalogue row it takes up as a source.
@@ -312,11 +313,11 @@ fn entry_constant_counting<'inputs>(
     chain: &sp_core::H256,
     published: &'inputs Published,
     entry: &Entry,
-    end: u32,
+    blocks: RangeInclusive<u32>,
     cancelled: &'inputs dyn Fn() -> bool,
     examined: impl Fn() + Copy,
 ) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
-    entry_ranges(chain, &published.catalogue, entry, end, cancelled, examined, Read::Constant)
+    entry_ranges(chain, &published.catalogue, entry, blocks, cancelled, examined, Read::Constant)
 }
 
 /// Known empty ranges of one entry, established by exact Merkle and child-root key seeks.
@@ -324,31 +325,50 @@ pub(crate) fn absent_ranges(
     chain: &sp_core::H256,
     catalogue: &crate::store::Catalogue,
     entry: &Entry,
-    end: u32,
+    blocks: RangeInclusive<u32>,
 ) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
-    entry_ranges(chain, catalogue, entry, end, &|| false, || {}, Read::Absent)
+    entry_ranges(chain, catalogue, entry, blocks, &|| false, || {}, Read::Absent)
 }
 
 /// Gaps between authenticated states whose selected entry has the same value at both
 /// endpoints. The caller needs a materialized earlier endpoint and no intervening file writes.
+/// Every gap ending in `blocks` is reported.
 pub(crate) fn regained(
     chain: &sp_core::H256,
     catalogue: &crate::store::Catalogue,
     entry: &Entry,
-    end: u32,
+    blocks: RangeInclusive<u32>,
 ) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
-    entry_ranges(chain, catalogue, entry, end, &|| false, || {}, Read::Regained)
+    entry_ranges(chain, catalogue, entry, blocks, &|| false, || {}, Read::Regained)
 }
 
+/// One entry's ranges of `read`, exact for every block of `blocks`. The sources read start at
+/// the block before them: a Constant there compares with its predecessor. A Merkle source is
+/// complete, so the walk lowers only across a Merkle gap, to the known value Regained compares.
+/// A child's partial changes carry the value known from the latest `ChildRoots` snapshot before
+/// them; changes merge only between consecutive snapshots and a gap holds none, so the walk
+/// starts at that snapshot.
 fn entry_ranges<'inputs>(
     chain: &sp_core::H256,
     catalogue: &'inputs crate::store::Catalogue,
     entry: &Entry,
-    end: u32,
+    blocks: RangeInclusive<u32>,
     cancelled: &'inputs dyn Fn() -> bool,
     examined: impl Fn() + Copy,
     read: Read,
 ) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
+    let end = *blocks.end();
+    let from = blocks.start().saturating_sub(1);
+    let roots = Entry::Main(Key::ChildRoots);
+    let low = match entry {
+        Entry::Main(_) => {
+            catalogue.last_block(&Kind::Chain(Chain::Merkle), from).unwrap_or(from).min(from)
+        }
+        Entry::Child(_) => crate::state::kept::latest(catalogue, &roots, from)
+            .map(|snapshot| snapshot.key.1)
+            .unwrap_or(0),
+        Entry::Extrinsics | Entry::Index(_) => from,
+    };
     let key = match entry {
         Entry::Main(key) => Vec::from(key.bytes()),
         Entry::Child(key) => [DEFAULT_CHILD_STORAGE_KEY_PREFIX, key.as_ref()].concat(),
@@ -357,8 +377,8 @@ fn entry_ranges<'inputs>(
     let kinds = match entry {
         Entry::Main(_) => [Some(Kind::Chain(Chain::Merkle)), None],
         Entry::Child(_) => [
-            Some(Kind::Storage(Storage::Snapshot(Entry::Main(Key::ChildRoots)))),
-            Some(Kind::Storage(Storage::Changes(Entry::Main(Key::ChildRoots)))),
+            Some(Kind::Storage(Storage::Snapshot(roots.clone()))),
+            Some(Kind::Storage(Storage::Changes(roots))),
         ],
         Entry::Extrinsics | Entry::Index(_) => [None, None],
     };
@@ -369,7 +389,7 @@ fn entry_ranges<'inputs>(
     let heads = kinds.map(|kind| {
         kind.map(|kind| {
             catalogue
-                .range(&kind, ..)
+                .overlapping(&kind, &(low..=end))
                 .inspect(move |_| examined())
                 .map_while(move |(row_key, record)| source_head(end, row_key, record))
                 .fuse()
@@ -748,7 +768,7 @@ pub(crate) mod tests {
             assert!(!unwritten(&chain, &published.catalogue, &wanted, 1..=3).unwrap());
             assert!(!unwritten(&chain, &published.catalogue, &wanted, 3..=4).unwrap());
             let before = budget.remaining();
-            let constant = entry_constant(&chain, &published, &wanted, 3, &|| false)
+            let constant = entry_constant(&chain, &published, &wanted, 0..=3, &|| false)
                 .map(|range| range.unwrap().continue_value().unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(
@@ -789,7 +809,7 @@ pub(crate) mod tests {
                 published.insert(store.core(), &(kind.clone(), from), &record).unwrap();
             }
             let constant =
-                entry_constant(&store.chain().genesis_hash(), &published, &child, 3, &|| false)
+                entry_constant(&store.chain().genesis_hash(), &published, &child, 0..=3, &|| false)
                     .map(|range| range.unwrap().continue_value().unwrap())
                     .collect::<Vec<_>>();
             assert_eq!(
@@ -824,14 +844,21 @@ pub(crate) mod tests {
         let examined = core::cell::Cell::new(0);
         let count = || examined.set(examined.get() + 1);
         let historical =
-            entry_constant_counting(&chain, &published, &wanted, 12, &|| false, &count)
+            entry_constant_counting(&chain, &published, &wanted, 0..=12, &|| false, &count)
                 .map(|next| next.unwrap().continue_value().unwrap())
                 .collect::<Vec<_>>();
         assert_eq!(historical, vec![9..=12]);
+        assert_eq!(examined.get(), 1, "a historical head examines only its source");
+        examined.set(0);
+        let last =
+            entry_constant_counting(&chain, &published, &wanted, 2033..=2040, &|| false, &count)
+                .map(|next| next.unwrap().continue_value().unwrap())
+                .collect::<Vec<_>>();
+        assert!(last.iter().any(|range| range.contains(&2040)));
         assert_eq!(
             examined.get(),
             2,
-            "a historical head examines its source and one end sentinel, not the future catalogue"
+            "a query in the last file examines the two sources overlapping it, not the 126 before"
         );
         assert_eq!(bounded.remaining(), before);
         let polls = core::cell::Cell::new(0);
@@ -844,7 +871,7 @@ pub(crate) mod tests {
             &chain,
             &published,
             &wanted,
-            12,
+            0..=12,
             &stopped_before_source,
             &count,
         );
@@ -859,10 +886,11 @@ pub(crate) mod tests {
             &chain,
             &published,
             &wanted,
-            64 * crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()])
-                .requested_blocks_per_file()
-                .unwrap()
-                .get()
+            0..=64
+                * crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()])
+                    .requested_blocks_per_file()
+                    .unwrap()
+                    .get()
                 - 1,
             &|| false,
         ) {
@@ -889,10 +917,11 @@ pub(crate) mod tests {
             &chain,
             &published,
             &wanted,
-            64 * crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()])
-                .requested_blocks_per_file()
-                .unwrap()
-                .get()
+            0..=64
+                * crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()])
+                    .requested_blocks_per_file()
+                    .unwrap()
+                    .get()
                 - 1,
             &stopped,
         );
@@ -900,6 +929,100 @@ pub(crate) mod tests {
         assert_eq!(polls.get(), 7);
         drop(constants);
         assert_eq!(bounded.remaining(), before);
+    }
+
+    /// For every start S, a walk over S..=E answers each block of S..=E as the walk from genesis
+    /// does: Absent and Constant membership, and every Regained gap ending at or after S. The main
+    /// entry's Merkle sources leave gaps; the child's ChildRoots changes merge between snapshots.
+    #[test]
+    fn bounded_walks_answer_as_the_walk_from_genesis() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
+        let merkle = Kind::Chain(Chain::Merkle);
+        let snapshot = Kind::Storage(Storage::Snapshot(Entry::Main(Key::ChildRoots)));
+        let changes = Kind::Storage(Storage::Changes(Entry::Main(Key::ChildRoots)));
+        let mut published = store.core().facts();
+        let mut add =
+            |key: &[u8], kind: &Kind, range: file::Range, versions: &[(u32, Option<u8>)]| {
+                let rows: Vec<Written<'_>> = versions
+                    .iter()
+                    .map(|(block, value)| (key, *block, value.as_ref().map(core::slice::from_ref)))
+                    .collect();
+                let from = *range.blocks().start();
+                let record = written(&store, kind, range, &rows);
+                published.insert(store.core(), &(kind.clone(), from), &record).unwrap();
+            };
+        // Merkle gaps at 15..=19, 29..=31 and 41; equal values across the first and the last.
+        let main = b"k".as_slice();
+        add(
+            main,
+            &merkle,
+            file::Range::Changes(1..=10),
+            &[(0, Some(1)), (2, None), (5, Some(1)), (8, Some(2))],
+        );
+        add(main, &merkle, file::Range::Changes(11..=14), &[(10, Some(2)), (12, None)]);
+        add(main, &merkle, file::Range::Changes(21..=28), &[(22, Some(2)), (25, None)]);
+        add(main, &merkle, file::Range::Changes(33..=40), &[(32, Some(3))]);
+        add(main, &merkle, file::Range::Changes(43..=50), &[(42, Some(3)), (46, Some(3))]);
+        // ChildRoots snapshots at 1, 14, 20 and 28, changes between them, a gap at 15..=19.
+        let child = [DEFAULT_CHILD_STORAGE_KEY_PREFIX, b"c"].concat();
+        add(&child, &snapshot, file::Range::Snapshot(1), &[(1, Some(1))]);
+        add(
+            &child,
+            &changes,
+            file::Range::Changes(2..=10),
+            &[(3, None), (6, Some(1)), (9, Some(2))],
+        );
+        add(&child, &changes, file::Range::Changes(11..=14), &[(12, Some(3))]);
+        add(&child, &snapshot, file::Range::Snapshot(14), &[(14, Some(3))]);
+        add(&child, &snapshot, file::Range::Snapshot(20), &[(20, Some(3))]);
+        add(&child, &changes, file::Range::Changes(21..=28), &[(22, None), (25, Some(4))]);
+        add(&child, &snapshot, file::Range::Snapshot(28), &[(28, Some(4))]);
+        add(&child, &changes, file::Range::Changes(29..=31), &[(30, Some(5))]);
+        let chain = store.chain().genesis_hash();
+        let end = 50;
+        let walk = |entry: &Entry, blocks: RangeInclusive<u32>, read: Read| {
+            entry_ranges(&chain, &published.catalogue, entry, blocks, &|| false, || {}, read)
+                .map(|range| range.unwrap().continue_value().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let reads =
+            [("Constant", Read::Constant), ("Absent", Read::Absent), ("Regained", Read::Regained)];
+        for entry in [
+            Entry::Main(Key::Short(b"k".to_vec().into_boxed_slice())),
+            Entry::Child(b"c".to_vec().into_boxed_slice()),
+        ] {
+            let full = reads.map(|(_, read)| walk(&entry, 0..=end, read));
+            assert!(full.iter().all(|ranges| !ranges.is_empty()), "{entry:?}: {full:?}");
+            for start in 0..=end {
+                for ((name, read), full) in reads.into_iter().zip(&full) {
+                    let bounded = walk(&entry, start..=end, read);
+                    if read == Read::Regained {
+                        let ending = |gaps: &[RangeInclusive<u32>]| {
+                            gaps.iter()
+                                .filter(|gap| *gap.end() >= start)
+                                .map(|gap| (*gap.start(), *gap.end()))
+                                .collect::<std::collections::BTreeSet<_>>()
+                        };
+                        assert_eq!(ending(&bounded), ending(full), "{entry:?} {name} from {start}");
+                        continue;
+                    }
+                    for block in start..=end {
+                        let held = |ranges: &[RangeInclusive<u32>]| {
+                            ranges.iter().any(|range| range.contains(&block))
+                        };
+                        assert_eq!(
+                            held(&bounded),
+                            held(full),
+                            "{entry:?} {name} from {start} at {block}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn child_membership_changes(store: &crate::Store) {
@@ -922,7 +1045,7 @@ pub(crate) mod tests {
         let mut published = store.core().facts();
         published.insert(store.core(), &(kind, 1), &record).unwrap();
         let chain = store.chain().genesis_hash();
-        let empty = absent_ranges(&chain, &published.catalogue, &child, 6)
+        let empty = absent_ranges(&chain, &published.catalogue, &child, 0..=6)
             .map(|range| range.unwrap().continue_value().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(empty, vec![3..=4]);

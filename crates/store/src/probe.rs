@@ -98,6 +98,10 @@ pub(crate) enum Site<'at> {
     FlatProbe,
     /// A flat row got by a point read or a version walk.
     FlatRowGot,
+    /// A long value's `values` row got by a flat read.
+    FlatValueGot,
+    /// A block's hash looked up by its number.
+    HashByNumber,
     /// A point read answered by a held block.
     HeldAnswer,
     /// A point read that probed the held blocks.

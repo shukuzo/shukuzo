@@ -425,12 +425,9 @@ impl Blocks {
         let Some(bodies) = &self.bodies else { return Ok(()) };
         let catalogue = &bodies.catalogue;
         let changes = Kind::Storage(Storage::Changes(Entry::Extrinsics));
-        for ((kind, _), record) in catalogue.range(&changes, ..=served) {
+        for ((kind, _), record) in catalogue.overlapping(&changes, &(*blocks.start()..=served)) {
             let held = *record.record().range.blocks().start()
                 ..=served.min(*record.record().range.blocks().end());
-            if *held.end() < *blocks.start() {
-                continue;
-            }
             let Kind::Storage(kind) = kind else { unreachable!("storage kind range") };
             emit(kind, held)?;
         }
@@ -440,10 +437,7 @@ impl Blocks {
             .take_while(|((_, from), _)| *from <= served)
         {
             // A body snapshot supplies only its own block, unless a changes file has it.
-            if catalogue
-                .range(&changes, ..=*from)
-                .any(|(_, candidate)| candidate.record().range.blocks().contains(from))
-            {
+            if catalogue.overlapping(&changes, &(*from..=*from)).next().is_some() {
                 continue;
             }
             let Kind::Storage(kind) = kind else { unreachable!("storage kind range") };

@@ -232,13 +232,8 @@ fn merged_inputs(
     let changes = Kind::Storage(Storage::Changes(entry.clone()));
     let blocks = since + 1..=boundary;
     let mut records = Vec::new();
-    for ((_, from), kept) in files.range(&changes, ..=boundary) {
-        let (from, record) = (*from, kept.record());
-        let domain = record.range.blocks();
-        if *domain.end() > since
-            && *domain.start() <= boundary
-            && !current.contains_key(&(changes.clone(), from))
-        {
+    for (&(_, from), kept) in files.overlapping(&changes, &blocks) {
+        if !current.contains_key(&(changes.clone(), from)) {
             admitted.reserve(&mut records, 1)?;
             let (opened, opened_bytes) = crate::import::index::Cursor::new(
                 kept.held(chain, &changes).owned(),

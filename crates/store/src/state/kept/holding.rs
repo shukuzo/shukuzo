@@ -172,6 +172,12 @@ pub(crate) fn latest<'catalogue>(
         .map(|(key, held)| Catalogued { key, held })
 }
 
+/// The block a walk over `entry` up from `block` starts at: the entry's latest snapshot at or
+/// before `block`, or else `block`.
+pub(crate) fn floor(catalogue: &crate::store::Catalogue, entry: &Entry, block: u32) -> u32 {
+    latest(catalogue, entry, block).map(|snapshot| snapshot.key.1).unwrap_or(block)
+}
+
 /// The sources [`source`] selects at `block` from `latest`, the entry's latest snapshot at or
 /// before it.
 pub(crate) fn bounded<'catalogue>(

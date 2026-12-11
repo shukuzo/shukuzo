@@ -1855,4 +1855,131 @@ pub(crate) mod tests {
                 ))
         );
     }
+
+    /// A run of states holds the blocks whose running code, and the block a substitute replaces
+    /// the stored code from, match its first block's; only that block's hash is looked up. The
+    /// substitute is another blob of the stored code's version.
+    #[test]
+    fn code_runs_look_up_one_hash_each() {
+        let runtime =
+            |spec, metadata| shukuzo_test_support::runtime::metadata_code(spec, 1, metadata);
+        let empty = shukuzo_test_support::runtime::empty_metadata;
+        let other =
+            shukuzo_test_support::runtime::registry_metadata(scale_info::Registry::new().into());
+        let (code, substituted, upgraded) =
+            (runtime(1, empty()), runtime(1, other), runtime(2, empty()));
+        let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
+            None,
+            vec![(well_known_keys::CODE.to_vec(), Some(code.clone()))],
+        )]);
+        // reason: no block of the run ends a file range, whose recording would move its parent.
+        chain.blocks_per_file = 2 * crate::store::SEGMENT_BLOCKS;
+        let start = chain.headers[0].number;
+        let (substitute, upgrade, end) = (start + 3, start + 6, start + 9);
+        let fork = sc_consensus_grandpa::AuthoritySetHardFork {
+            set_id: 0,
+            block: (chain.headers[0].hash(), start),
+            authorities: vec![(sp_core::Pair::public(&chain.key), 1)],
+            last_finalized: None,
+        };
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&shukuzo_test_support::spec::small(&[fork])).unwrap();
+        let blob = format!("0x{}", hex::encode(&substituted));
+        document["codeSubstitutes"] = serde_json::json!({ substitute.to_string(): blob });
+        let request = crate::chain::Request::new(
+            &serde_json::to_vec(&document).unwrap(),
+            &shukuzo_test_support::runtime::executor(),
+            core::num::NonZeroU32::new(chain.blocks_per_file),
+        )
+        .unwrap()
+        .0;
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = crate::testing::open(
+            directory.path(),
+            request,
+            Some(crate::pruning::Pruning { states: None, blocks: None }),
+            crate::store::tests::pools(),
+        );
+        chain.bootstrap(&store);
+        let mut pool = sp_trie::MemoryDB::<BlakeTwo256>::default();
+        let mut root = sp_core::H256::zero();
+        {
+            let mut trie = sp_trie::TrieDBMutBuilder::<sp_trie::LayoutV1<BlakeTwo256>>::new(
+                &mut pool, &mut root,
+            )
+            .build();
+            for (key, value) in chain.storage().top {
+                let _ = trie.insert(&key, &value).unwrap();
+            }
+        }
+        let backend = crate::execution::Backend::received(Arc::clone(&store), start)
+            .unwrap()
+            .unwrap()
+            .position_nodes(&pool)
+            .unwrap();
+        let mut run = Run::new(Arc::clone(&backend), 1 << 20).unwrap();
+        let mut parent = chain.headers[0].clone();
+        let mut hashes = vec![parent.hash()];
+        for number in start + 1..=end {
+            let mut changes = vec![(b"block".to_vec(), Some(number.encode()))];
+            if number == upgrade {
+                changes.push((well_known_keys::CODE.to_vec(), Some(upgraded.clone())));
+            }
+            let state = backend.state_at(parent.hash(), TrieCacheContext::Trusted).unwrap();
+            let (root, transaction) = state.storage_root(
+                changes.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+                StateVersion::V1,
+            );
+            drop(state);
+            let header = shukuzo_test_support::history::child(&parent, root);
+            crate::store::tests::import(
+                &store,
+                &header,
+                changes.clone(),
+                Vec::new(),
+                NewBlockState::Final,
+            )
+            .unwrap();
+            run.apply_raw(
+                header.hash(),
+                sp_state_machine::StorageChanges {
+                    main_storage_changes: changes,
+                    child_storage_changes: Vec::new(),
+                    offchain_storage_changes: Default::default(),
+                    transaction,
+                    transaction_storage_root: root,
+                    transaction_index_changes: Vec::new(),
+                },
+                StateVersion::V1,
+            )
+            .unwrap();
+            hashes.push(header.hash());
+            parent = header;
+        }
+        crate::probe::tests::clear(crate::probe::Site::HashByNumber);
+        let runs = run.codes(end, CallContext::Offchain).unwrap();
+        let looked = crate::probe::tests::counted(crate::probe::Site::HashByNumber);
+        let at = |number: u32| (number, hashes[(number - start) as usize]);
+        let [code, substituted, upgraded] =
+            [code, substituted, upgraded].map(|blob| sp_core::blake2_256(&blob));
+        assert_eq!(
+            runs.iter()
+                .map(|crate::code::Run { states, selection }| {
+                    let selection = selection.as_ref().unwrap();
+                    (
+                        states.clone(),
+                        selection.at(),
+                        selection.code().hash(),
+                        selection.substitute(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (start..=substitute - 1, at(start), code, None),
+                (substitute..=upgrade - 1, at(substitute), substituted, Some(substitute)),
+                (upgrade..=end, at(upgrade), upgraded, None),
+            ]
+        );
+        assert_eq!(looked, 3, "one hash for each run");
+    }
 }

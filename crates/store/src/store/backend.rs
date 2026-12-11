@@ -5122,7 +5122,7 @@ pub(crate) mod tests {
                         &chain,
                         &published.published.catalogue,
                         &entry,
-                        *range.end(),
+                        0..=*range.end(),
                     );
                     assert!(!empty.map(Result::unwrap).any(|range_proof| {
                         range_proof.continue_value().unwrap().contains(range.end())

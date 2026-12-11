@@ -198,7 +198,7 @@ fn chosen(
     }
     let delta = file::Storage::Changes(entry.clone());
     let kind = Kind::Storage(delta.clone());
-    for (key, row) in catalogue.candidates().range(&kind, ..=*span.end()) {
+    for (key, row) in catalogue.candidates().overlapping(&kind, &(start..=*span.end())) {
         let end = *row.record().range.blocks().end();
         let covers = end > start || body && end == start;
         if covers && catalogue.permits(key, row) {

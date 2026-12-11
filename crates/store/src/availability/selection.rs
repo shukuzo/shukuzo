@@ -265,7 +265,7 @@ fn windows(
     open_code: Option<&RangeInclusive<u32>>,
     working: &mut Charge,
 ) -> Result<Windows, StoreError> {
-    let end = *blocks.end();
+    let (start, end) = (*blocks.start(), *blocks.end());
     let facts = &published.published;
     let mut held = Vec::new();
     if matches!(entry, Entry::Extrinsics) {
@@ -279,12 +279,13 @@ fn windows(
     } else {
         entry
     };
-    for range in super::filed_ranges_from(&facts.catalogue, Storage::Snapshot(filed.clone()), end) {
+    let floor = crate::state::kept::floor(&facts.catalogue, filed, start);
+    let span = floor..=end;
+    for range in super::filed_ranges(&facts.catalogue, Storage::Snapshot(filed.clone()), &span) {
         append(&mut held, range, working)?;
     }
     if index {
-        let changes =
-            super::filed_ranges_from(&facts.catalogue, Storage::Changes(filed.clone()), end);
+        let changes = super::filed_ranges(&facts.catalogue, Storage::Changes(filed.clone()), &span);
         return Ok(Windows { held: connected(held, changes), empty: Vec::new() });
     }
     let empty = empty_windows(core, published, entry, blocks, working)?;
@@ -308,16 +309,8 @@ fn windows(
             append(&mut held, range, working)?;
         }
     }
-    let changes = super::filed_ranges_from(&facts.catalogue, Storage::Changes(entry.clone()), end);
-    let mut transitions = Vec::new();
-    for range in changes {
-        append(&mut transitions, range, working)?;
-    }
-    held = connected(held, transitions.iter().cloned());
-    if covers(&held, blocks) {
-        return Ok(Windows { held, empty });
-    }
-    infer_windows(&chain, facts, entry, blocks, Windows { held, empty }, transitions, working)
+    let held = infer_windows(&chain, facts, entry, blocks, &span, held, working)?;
+    Ok(Windows { held, empty })
 }
 
 /// Whether a native snapshot, adjoining changes files and unchanged Merkle spans
@@ -336,8 +329,8 @@ pub(crate) fn filed_covers(
     if facts.unvalidated.as_ref().is_some_and(|gap| *gap.start() <= last && through <= *gap.end()) {
         return Ok(false);
     }
-    let changes = super::filed_ranges_from(&facts.catalogue, Storage::Changes(entry.clone()), last);
-    for range in changes {
+    let changes = Storage::Changes(entry.clone());
+    for range in super::filed_ranges(&facts.catalogue, changes, &(through..=last)) {
         if *range.start() > through.saturating_add(1)
             && !crate::inventory::unwritten(
                 chain,
@@ -359,27 +352,35 @@ pub(crate) fn filed_covers(
     crate::inventory::unwritten(chain, &facts.catalogue, entry, through + 1..=last)
 }
 
+/// Extends `held` over `blocks` by the entry's changes files, then by unchanged intervals and
+/// regained gaps, each read from `span`, which starts at the entry's anchor.
 fn infer_windows(
     chain: &sp_core::H256,
     facts: &Published,
     entry: &Entry,
     blocks: &RangeInclusive<u32>,
-    windows: Windows,
-    mut transitions: Ranges,
+    span: &RangeInclusive<u32>,
+    mut held: Ranges,
     working: &mut Charge,
-) -> Result<Windows, StoreError> {
-    let Windows { mut held, empty } = windows;
-    let end = *blocks.end();
-    for next in crate::inventory::entry_constant(chain, facts, entry, end, &|| false) {
+) -> Result<Ranges, StoreError> {
+    let mut transitions = Vec::new();
+    for range in super::filed_ranges(&facts.catalogue, Storage::Changes(entry.clone()), span) {
+        append(&mut transitions, range, working)?;
+    }
+    held = connected(held, transitions.iter().cloned());
+    if covers(&held, blocks) {
+        return Ok(held);
+    }
+    for next in crate::inventory::entry_constant(chain, facts, entry, span.clone(), &|| false) {
         let ControlFlow::Continue(range) = next? else { break };
         append(&mut transitions, range, working)?;
     }
     transitions.sort_unstable_by_key(|range| *range.start());
     held = connected(held, transitions.iter().cloned());
     if covers(&held, blocks) {
-        return Ok(Windows { held, empty });
+        return Ok(held);
     }
-    for next in crate::inventory::regained(chain, &facts.catalogue, entry, end) {
+    for next in crate::inventory::regained(chain, &facts.catalogue, entry, span.clone()) {
         let ControlFlow::Continue(gap) = next? else { break };
         if contains(&held, *gap.start()) && untouched(facts, entry, &gap) {
             let at = *gap.end();
@@ -390,7 +391,7 @@ fn infer_windows(
             }
         }
     }
-    Ok(Windows { held, empty })
+    Ok(held)
 }
 
 pub(crate) fn empty_windows(
@@ -408,7 +409,8 @@ pub(crate) fn empty_windows(
         && facts.complete.is_some_and(|from| from <= facts.drained());
     let native = if flat { facts.drained().checked_sub(1) } else { Some(end) };
     if let Some(last) = native.filter(|last| last >= blocks.start()) {
-        native_for(&chain, &facts.catalogue, entry, last, &mut empty, working)?;
+        let span = *blocks.start()..=last;
+        native_for(&chain, &facts.catalogue, entry, &span, &mut empty, working)?;
     }
     if flat {
         let mut admitted = crate::import::charge(working.budget(), 0)?;
@@ -423,18 +425,18 @@ fn native_for(
     chain: &sp_core::H256,
     catalogue: &crate::store::Catalogue,
     entry: &Entry,
-    end: u32,
+    blocks: &RangeInclusive<u32>,
     empty: &mut Ranges,
     working: &mut Charge,
 ) -> Result<(), StoreError> {
-    native_empty(chain, catalogue, entry, end, empty, working)?;
+    native_empty(chain, catalogue, entry, blocks, empty, working)?;
     if matches!(entry, Entry::Child(_)) {
         let merkle = Kind::Chain(crate::file::Chain::Merkle);
-        if let Some(((kind, _), record)) = catalogue.range(&merkle, ..=end).next() {
+        if let Some(((kind, _), record)) = catalogue.overlapping(&merkle, blocks).next() {
             let first = crate::file::domain(kind, &record.record().range).first;
             let roots = Entry::Main(Key::ChildRoots);
-            if !child_roots_cover(catalogue, &roots, first..=end) {
-                native_empty(chain, catalogue, &roots, end, empty, working)?;
+            if !child_roots_cover(catalogue, &roots, first..=*blocks.end()) {
+                native_empty(chain, catalogue, &roots, blocks, empty, working)?;
             }
         }
     }
@@ -453,7 +455,7 @@ fn child_roots_cover(
     let first = snapshot.key.1;
     let end = *blocks.end();
     let mut through = first;
-    for range in super::filed_ranges_from(catalogue, Storage::Changes(roots.clone()), end) {
+    for range in super::filed_ranges(catalogue, Storage::Changes(roots.clone()), &(first..=end)) {
         if through >= end {
             return true;
         }
@@ -548,11 +550,11 @@ fn native_empty(
     chain: &sp_core::H256,
     catalogue: &crate::store::Catalogue,
     entry: &Entry,
-    end: u32,
+    blocks: &RangeInclusive<u32>,
     empty: &mut Ranges,
     working: &mut Charge,
 ) -> Result<(), StoreError> {
-    for next in crate::inventory::absent_ranges(chain, catalogue, entry, end) {
+    for next in crate::inventory::absent_ranges(chain, catalogue, entry, blocks.clone()) {
         let ControlFlow::Continue(range) = next? else { break };
         append(empty, range, working)?;
     }
@@ -561,15 +563,10 @@ fn native_empty(
 
 /// Equality across a gap does not reconnect an entry with a newer snapshot or a write there.
 fn untouched(facts: &Published, entry: &Entry, gap: &RangeInclusive<u32>) -> bool {
-    let first = gap.start().saturating_add(1);
-    let end = *gap.end();
-    for kind in [Storage::Snapshot(entry.clone()), Storage::Changes(entry.clone())] {
-        if super::filed_ranges_from(&facts.catalogue, kind, end).any(|range| *range.end() >= first)
-        {
-            return false;
-        }
-    }
-    true
+    let after = gap.start().saturating_add(1)..=*gap.end();
+    [Storage::Snapshot(entry.clone()), Storage::Changes(entry.clone())]
+        .into_iter()
+        .all(|kind| super::filed_ranges(&facts.catalogue, kind, &after).next().is_none())
 }
 
 /// A snapshot or proved empty state starts a history. A written or unchanged interval can

@@ -11,14 +11,17 @@ use crate::{BlockTrie, StoreError};
 /// block deleted it.
 type Answer = Option<Option<Vec<u8>>>;
 
-/// The blocks of each kept segment interval: its Merkle segment lists every entry the interval
+/// The blocks of each kept segment interval overlapping `blocks`: its Merkle segment lists every entry the interval
 /// writes, and each written entry has a Changes segment of the same blocks, so every other entry
 /// is unchanged there.
-fn drained(published: &crate::store::Published) -> impl Iterator<Item = RangeInclusive<u32>> {
+fn drained<'map>(
+    published: &'map crate::store::Published,
+    blocks: &RangeInclusive<u32>,
+) -> impl Iterator<Item = RangeInclusive<u32>> + use<'map> {
     let merkle = Kind::Chain(file::Chain::Merkle);
     published
         .catalogue
-        .range(&merkle, ..)
+        .overlapping(&merkle, blocks)
         .filter_map(|(_, record)| segment_blocks(&record.record().range))
 }
 
@@ -42,10 +45,10 @@ fn covered(
     let kind = Kind::Storage(Storage::Changes(entry.clone()));
     let mut changed = published
         .catalogue
-        .range(&kind, ..)
+        .overlapping(&kind, persisted)
         .map(|(_, record)| record.record().range.blocks())
         .peekable();
-    let mut intervals = drained(published).peekable();
+    let mut intervals = drained(published, persisted).peekable();
     let mut generations = published
         .generations
         .iter()
@@ -99,7 +102,7 @@ fn gap(
         return Ok(ControlFlow::Continue(()));
     }
     let mut constants =
-        crate::inventory::entry_constant(chain, published, entry, persisted_end, stop);
+        crate::inventory::entry_constant(chain, published, entry, persisted.clone(), stop);
     let mut closed = match next_constant(&mut constants)? {
         ControlFlow::Continue(range) => range,
         ControlFlow::Break(()) => return Ok(ControlFlow::Break(None)),
@@ -107,10 +110,10 @@ fn gap(
     let kind = Kind::Storage(Storage::Changes(entry.clone()));
     let mut changed = published
         .catalogue
-        .range(&kind, ..)
+        .overlapping(&kind, &persisted)
         .map(|(_, record)| record.record().range.blocks())
         .peekable();
-    let mut intervals = drained(published).peekable();
+    let mut intervals = drained(published, &persisted).peekable();
     let mut generations = published
         .generations
         .iter()
@@ -352,7 +355,7 @@ impl<F: FnMut() -> bool> Iterator for Versions<'_, F> {
 struct VersionCursor {
     catalogue: crate::store::Catalogue,
     indexes: crate::state::index::Indexes,
-    flat: Option<crate::state::flat::Found>,
+    flat: Option<crate::state::flat::Kept>,
     entry: Entry,
     key: Vec<u8>,
     chain: sp_core::H256,

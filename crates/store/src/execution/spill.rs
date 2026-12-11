@@ -345,24 +345,25 @@ impl Run {
                 .range(..=number)
                 .next_back()
                 .expect("initialization captures the starting code");
+            let (chain, runtimes) = (self.store.chain(), self.store.runtimes());
+            if let Some(crate::code::Run { states, selection: Some(previous) }) = runs.last_mut()
+                && (previous.code().hash(), previous.substitute())
+                    == crate::code::identity(chain, runtimes, number, code)
+            {
+                *states = *states.start()..=number;
+                continue;
+            }
             let Some(hash) = self.store.hash(number).map_err(StoreError::from)? else {
                 return Err(StoreError::MissingHeader { block: number });
             };
             let selected = crate::code::Selection::new(
-                self.store.chain(),
-                self.store.runtimes(),
+                chain,
+                runtimes,
                 &(number, hash),
                 call,
                 Arc::clone(code),
             );
-            if let Some(crate::code::Run { states, selection: Some(previous) }) = runs.last_mut()
-                && previous.code().hash() == selected.code().hash()
-                && previous.substitute() == selected.substitute()
-            {
-                *states = *states.start()..=number;
-            } else {
-                runs.push(crate::code::Run { states: number..=number, selection: Some(selected) });
-            }
+            runs.push(crate::code::Run { states: number..=number, selection: Some(selected) });
         }
         Ok(runs)
     }

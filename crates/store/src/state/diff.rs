@@ -70,10 +70,7 @@ impl<'state> TransitionKeys<'state> {
             return Ok(ControlFlow::Continue(None));
         };
         let first = u64::from(ancestor) + 1;
-        let end = [flat.resolved().0, earlier.resolved().0]
-            .into_iter()
-            .flatten()
-            .fold(at.number.max(before.number), u32::max);
+        let end = at.number.max(before.number);
         let hold = flat.publication.hold(ancestor).captured();
         let lowest = numbers.0.min(numbers.1).min(ancestor.saturating_add(1));
         let published = newest(flat, earlier);
@@ -186,7 +183,6 @@ impl DiffCursor {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<ControlFlow<(), Self>, StoreError> {
         let facts = &published.published;
-        let blocks_per_file = chain.blocks_per_file();
         let Scan { child, prefix, after } = *scan;
         let mut cursor = Self {
             child: child.cloned(),
@@ -202,12 +198,10 @@ impl DiffCursor {
             let blocks = u32::try_from(first).expect("the first block is at most the end")..=end;
             let entries = match child {
                 Some(child) => vec![Entry::Child(Box::from(child.storage_key()))],
-                None => {
-                    match catalogue_entries(facts, prefix, &blocks, blocks_per_file, cancelled) {
-                        ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
-                        ControlFlow::Continue(found) => found,
-                    }
-                }
+                None => match catalogue_entries(facts, prefix, &blocks, cancelled) {
+                    ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
+                    ControlFlow::Continue(found) => found,
+                },
             };
             if cursor.open_files(facts, entries, &blocks, chain, cancelled)?.is_break() {
                 return Ok(ControlFlow::Break(()));
@@ -275,16 +269,14 @@ impl DiffCursor {
         chain: &crate::chain::Chain,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<ControlFlow<()>, StoreError> {
-        let blocks_per_file = chain.blocks_per_file();
         let chain = chain.genesis_hash();
         for entry in entries {
             if cancelled() {
                 return Ok(ControlFlow::Break(()));
             }
             crate::probe::count(crate::probe::Site::DiffEntryOpened, 1);
-            for (kind, kept) in
-                recorded_files(&published.catalogue, &entry, blocks, blocks_per_file)
-            {
+            let changes = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
+            for ((kind, _), kept) in published.catalogue.overlapping(&changes, blocks) {
                 if cancelled() {
                     return Ok(ControlFlow::Break(()));
                 }
@@ -416,7 +408,6 @@ fn catalogue_entries(
     published: &crate::store::Published,
     prefix: &[u8],
     blocks: &RangeInclusive<u32>,
-    blocks_per_file: u32,
     cancelled: &dyn Fn() -> bool,
 ) -> ControlFlow<(), Vec<Entry>> {
     crate::probe::count(crate::probe::Site::CatalogueWalked, 1);
@@ -434,40 +425,12 @@ fn catalogue_entries(
                     shukuzo_core::merkle::Key::Prefix(_)
                     | shukuzo_core::merkle::Key::ChildRoots => prefix.starts_with(region.bytes()),
                 })
-            && overlapping(&published.catalogue, entry, blocks, blocks_per_file)
+            && published.catalogue.overlapping(held, blocks).next().is_some()
         {
             entries.push(entry.clone());
         }
     }
     ControlFlow::Continue(entries)
-}
-
-/// Whether a recorded changes file of `entry` holds a block of `blocks`. A changes range lies
-/// inside one file range, so such a file starts in the file range of `blocks`' start or later;
-/// accepted overlapping files there end in any order.
-fn overlapping(
-    catalogue: &crate::store::Catalogue,
-    entry: &Entry,
-    blocks: &RangeInclusive<u32>,
-    blocks_per_file: u32,
-) -> bool {
-    recorded_files(catalogue, entry, blocks, blocks_per_file).next().is_some()
-}
-
-/// The recorded changes files of `entry` holding a block of `blocks`, by [`overlapping`]'s bound.
-fn recorded_files<'catalogue>(
-    catalogue: &'catalogue crate::store::Catalogue,
-    entry: &Entry,
-    blocks: &'catalogue RangeInclusive<u32>,
-    blocks_per_file: u32,
-) -> impl Iterator<Item = (&'catalogue crate::file::Kind, &'catalogue crate::pin::Kept)> {
-    let changes = crate::file::Kind::Storage(crate::file::Storage::Changes(entry.clone()));
-    catalogue
-        .range(&changes, *blocks.start() / blocks_per_file * blocks_per_file..=*blocks.end())
-        .filter(|((kind, _), kept)| {
-            crate::file::domain(kind, &kept.record().range).last >= *blocks.start()
-        })
-        .map(|((kind, _), kept)| (kind, kept))
 }
 
 #[cfg(test)]

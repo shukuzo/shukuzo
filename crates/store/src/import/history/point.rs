@@ -2290,11 +2290,11 @@ fn chosen<'catalogue, 'selection>(
 }
 
 /// The flat state of `key` in `entry`, admitting a child entry's prefixed storage key first.
-pub(crate) fn flat(
+pub(crate) fn flat<T: crate::state::flat::Lookup>(
     tables: &Committed,
     point: &EntryKey<'_>,
     admit: &mut shukuzo_core::memory::Charge,
-) -> Result<Option<crate::state::flat::Found>, StoreError> {
+) -> Result<Option<T>, StoreError> {
     let EntryKey { entry, key } = *point;
     crate::probe::count(crate::probe::Site::FlatProbe, 1);
     crate::probe::count(crate::probe::Site::FlatRowGot, 1);
@@ -2614,7 +2614,9 @@ fn flat_answer(
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Option<file::Row>, StoreError> {
     let EntryKey { entry, key } = *point;
-    let Some(found) = flat(published, point, admit)? else { return Ok(None) };
+    let Some(found) = flat::<crate::state::flat::Found>(published, point, admit)? else {
+        return Ok(None);
+    };
     let (wrote, value) = (found.history().block, found.value());
     // reason: a snapshot at or after a deletion holds the key's absence.
     if value.is_none()

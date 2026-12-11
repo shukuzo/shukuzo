@@ -300,3 +300,48 @@ fn key_changes_merge_overlapping_regions_in_block_order() {
     assert_eq!(cursor.next(&mut || false).unwrap(), ControlFlow::Continue(None));
     assert!(cursor.rows.is_empty());
 }
+
+#[test]
+fn late_versions_take_only_their_span() {
+    use crate::probe::Site;
+    let directory = tempfile::tempdir().unwrap();
+    let key = sp_storage::well_known_keys::CODE.to_vec();
+    let sources = 8_u32;
+    let interval = crate::store::SEGMENT_BLOCKS;
+    let first = sources * interval;
+    let last = first + sources * interval - 1;
+    let store =
+        crate::state::kept::tests::segments(directory.path(), sources, Vec::new(), |_, _| {
+            Vec::new()
+        });
+    let published = store.core().published.load_full();
+    let late = last - 2..=last;
+    assert_eq!(
+        super::drained(&published.published, &late)
+            .map(core::ops::RangeInclusive::into_inner)
+            .collect::<Vec<_>>(),
+        [(last + 1 - interval, last)],
+        "a late span takes only its own segment"
+    );
+    let entry = Entry::Main(Entry::of(&key).into_owned());
+    let point = crate::import::history::point::EntryKey { entry: &entry, key: &key };
+    crate::probe::tests::clear(Site::FlatValueGot);
+    let found = crate::import::history::point::flat::<crate::state::flat::Found>(
+        &published,
+        &point,
+        &mut shukuzo_core::memory::Charge::default(),
+    )
+    .unwrap();
+    assert!(found.unwrap().value().is_some());
+    assert_eq!(crate::probe::tests::counted(Site::FlatValueGot), 1, "a value lookup reads it");
+    crate::probe::tests::clear(Site::FlatValueGot);
+    let genesis = store.chain().genesis_hash();
+    let _cursor =
+        crate::state::versions::VersionCursor::new(&published, &genesis, first, &entry, &key, late)
+            .unwrap();
+    assert_eq!(
+        crate::probe::tests::counted(Site::FlatValueGot),
+        0,
+        "the versions cursor reads no long value"
+    );
+}

@@ -163,6 +163,7 @@ impl Store {
         number: u32,
         finalized: impl FnOnce() -> Result<Option<H256>, StoreError>,
     ) -> Result<Option<H256>, StoreError> {
+        crate::probe::count(crate::probe::Site::HashByNumber, 1);
         if number == 0 {
             return Ok(self.genesis().map(|_| self.chain().genesis_hash()));
         }
