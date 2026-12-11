@@ -357,14 +357,10 @@ fn indexed_empty_values_are_distinct() {
     );
     for (bytes, blocks, expected) in [
         (snapshot.clone(), first + 1..=first + 1, vec![(first + 1, Some(false), Some(0))]),
-        (changes.clone(), first + 2..=first + 2, vec![(first + 2, Some(false), Some(0))]),
+        (changes.clone(), first + 2..=first + 2, vec![]),
         (changes.clone(), first + 3..=first + 3, vec![]),
         (changes.clone(), first + 6..=first + 6, vec![(first + 6, None, None)]),
-        (
-            changes.clone(),
-            first + 8..=first + 9,
-            vec![(first + 8, Some(false), Some(0)), (first + 9, Some(false), Some(0))],
-        ),
+        (changes.clone(), first + 8..=first + 9, vec![(first + 8, Some(false), Some(0))]),
         (latest, first + 9..=first + 9, vec![(first + 9, Some(false), Some(0))]),
     ] {
         let mut actual = Vec::new();
@@ -388,17 +384,17 @@ fn indexed_empty_values_are_distinct() {
     let rows = batches(&source, &changes);
     assert_eq!(rows.len(), 1);
     let batch = &rows[0];
-    assert_eq!(batch.num_rows(), 6);
+    assert_eq!(batch.num_rows(), 4);
     let blocks = batch.column(0).as_any().downcast_ref::<UInt32Array>().unwrap();
-    assert_eq!(blocks.values().as_ref(), [2, 4, 5, 6, 8, 9].map(|block| first + block));
+    assert_eq!(blocks.values().as_ref(), [4, 5, 6, 8].map(|block| first + block));
     let values = batch.column(2).as_any().downcast_ref::<ListArray>().unwrap();
-    assert_eq!(values.value_offsets(), &[0, 0, 2, 2, 2, 2, 2]);
-    assert!(values.is_null(3));
+    assert_eq!(values.value_offsets(), &[0, 2, 2, 2, 2]);
+    assert!(values.is_null(2));
     let metadata = crate::code::declaration(&source, first + 4).unwrap().unwrap();
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let storage = source.storage(&metadata, &entry).unwrap().unwrap();
     let encode = shukuzo_core::encode::rows(storage.types(), 0, values).unwrap();
-    assert_eq!(encode.row(1).unwrap(), vec![None, Some(7_u32)].encode());
+    assert_eq!(encode.row(0).unwrap(), vec![None, Some(7_u32)].encode());
     let received = written::held(&source, &changes);
     let imported = crate::code::typed_batches(&source, &received).unwrap();
     assert_eq!(imported[0], *batch);

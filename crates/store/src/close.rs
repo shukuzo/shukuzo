@@ -390,7 +390,6 @@ struct Opened {
 /// The files a closing wrote, with what their recording needs from the work before.
 struct Outputs {
     written: Vec<Written>,
-    segmented: BTreeSet<Entry>,
     view: Arc<crate::store::view::View>,
     revisions: Revisions,
 }
@@ -428,7 +427,7 @@ fn write_files(
     let opened = applied_state(store, &published, closing, head)?;
     let Captured { published: captured, revisions, state_pending, execution_pending } =
         captures(store, origin, closing)?;
-    let (segmented, mut entries) = merkle_entries(&published, &opened.state, origin, closing)?;
+    let mut entries = merkle_entries(&published, &opened.state, origin, closing)?;
     drop((published, counting));
     settled_entries(&opened.state, origin, closing, &mut entries)?;
     let (schemas, indices) = typed_schemas(
@@ -450,7 +449,7 @@ fn write_files(
         Typed { state, captured, entries, schemas, indices },
     )?;
     synced(&store.core().directory, &store.core().writes);
-    Ok(Outputs { written, segmented, view, revisions })
+    Ok(Outputs { written, view, revisions })
 }
 
 /// The first unclosed point, the head to close through and the range to close, when one awaits.
@@ -575,10 +574,10 @@ fn merkle_entries(
     state: &BlockTrie,
     origin: HistoryStart,
     closing: &file::Range,
-) -> Result<(BTreeSet<Entry>, BTreeSet<Entry>), StoreError> {
+) -> Result<BTreeSet<Entry>, StoreError> {
     let end = *closing.blocks().end();
     // reason: each Merkle segment names the entries its Changes segments hold.
-    let mut segmented = BTreeSet::new();
+    let mut entries = BTreeSet::new();
     if let file::Range::Changes(_) = closing {
         let merkle = Kind::Chain(file::Chain::Merkle);
         let records = published
@@ -588,10 +587,9 @@ fn merkle_entries(
             .map(|(_, record)| record)
             .filter(|record| matches!(record.record().range, file::Range::Segment(_)));
         for record in records {
-            segmented.extend(record.record().writes.iter().map(|(entry, _)| entry.clone()));
+            entries.extend(record.record().writes.iter().map(|(entry, _)| entry.clone()));
         }
     }
-    let mut entries = segmented.clone();
     for element in state.merkle()?.elements() {
         let entry = Entry::Main(Entry::of(element.key()).into_owned());
         if matches!(closing, file::Range::Snapshot(_))
@@ -600,7 +598,7 @@ fn merkle_entries(
             let _ = entries.insert(entry);
         }
     }
-    Ok((segmented, entries))
+    Ok(entries)
 }
 
 fn settled_entries(
@@ -873,42 +871,6 @@ fn finish_tasks(
     Ok(())
 }
 
-fn leaving_entries<'latest>(
-    store: &Store,
-    latest: &'latest crate::store::Published,
-    origin: HistoryStart,
-    end: u32,
-    segmented: BTreeSet<Entry>,
-    written: &[Written],
-) -> Result<(Vec<Removed>, Leaving<'latest>), StoreError> {
-    let blocks_per_file = store.chain().blocks_per_file();
-    // reason: an entry this closing writes no changes file for keeps no segment either.
-    let replaced: BTreeSet<_> = written.iter().map(|file| file.kind.clone()).collect();
-    let mut dropped = Vec::new();
-    // reason: the apply gave the keys of an entry's segments their range; an entry whose
-    // segments this closing drops without a replacement leaves that range, so their keys,
-    // read here before the record, forget it in the state database's transaction there.
-    let mut leaving = Vec::new();
-    for entry in segmented {
-        let kind = Kind::Storage(file::Storage::Changes(entry.clone()));
-        if replaced.contains(&kind) {
-            continue;
-        }
-        dropped.push(removed(store.core(), &kind, origin.changes()..=end)?);
-        let storage = file::Storage::Changes(entry.clone());
-        let mut segments = Vec::new();
-        for file in
-            crate::import::history::point::sources(&latest.catalogue, &entry, end / blocks_per_file)
-        {
-            let ((source_kind, source_from), held) = file.row();
-            let pin = held.held(&store.chain().genesis_hash(), source_kind);
-            segments.extend(crate::point::derive(pin.into_sized()?, &storage, *source_from, None)?);
-        }
-        leaving.push((entry, segments));
-    }
-    Ok((dropped, leaving))
-}
-
 fn replaced_identities(
     store: &Store,
     written: &[Written],
@@ -934,17 +896,13 @@ fn record_files(
     closing: &file::Range,
     outputs: Outputs,
 ) -> Result<bool, StoreError> {
-    let Outputs { written, segmented, view, revisions } = outputs;
-    let end = *closing.blocks().end();
-    let latest = store.core().published.load_full();
-    let (mut dropped, leaving) =
-        leaving_entries(store, &latest.published, origin, end, segmented, &written)?;
+    let Outputs { written, view, revisions } = outputs;
     let (removed, generated) = replaced_identities(store, &written)?;
     store.core().reach(crate::probe::Site::Fault(crate::store::Site::Written));
     let files_guard = store.core().files.write();
     let writing_guard = store.core().writing.lock();
     let transaction = store.core().db.begin_write()?;
-    if outdated(&transaction, &revisions, &removed, &dropped)? {
+    if outdated(&transaction, &revisions, &removed)? {
         drop(transaction);
         drop(writing_guard);
         for identity in generated {
@@ -961,11 +919,8 @@ fn record_files(
         closing,
         written,
         removed,
-        Recording { view: &view, leaving, revisions: &revisions, dropped: &mut dropped },
+        Recording { view: &view, revisions: &revisions },
     )?;
-    for old in dropped {
-        old.retire();
-    }
     parking_lot::MutexGuard::unlock_fair(writing_guard);
     drop(files_guard);
     if matches!(closing, file::Range::Changes(_)) {
@@ -975,28 +930,26 @@ fn record_files(
 }
 
 /// Whether the catalogue or the blocks the closing captured changed before its write, or the
-/// files it replaces, `removed`, or drops, `dropped`, left the catalogue.
+/// files it replaces, `removed`, left the catalogue.
 fn outdated(
     transaction: &redb::WriteTransaction,
     revisions: &Revisions,
     removed: &[Removed],
-    dropped: &[Removed],
 ) -> Result<bool, StoreError> {
     let file_rows = transaction.open_table(FILES)?;
     let stored_rows = transaction.open_table(crate::block::BLOCKS)?;
     let mut stale = !revisions.matches(&stored_rows)?;
-    for old in removed.iter().chain(dropped) {
+    for old in removed {
         stale = stale || !old.matches(&file_rows)?;
     }
     Ok(stale)
 }
 
 /// What recording a closing needs from the work before it.
+#[derive(Clone, Copy)]
 struct Recording<'recording> {
     view: &'recording Arc<crate::store::view::View>,
-    leaving: Leaving<'recording>,
     revisions: &'recording Revisions,
-    dropped: &'recording mut [Removed],
 }
 
 /// Records `written` in place of `removed`, the files `closing` replaces.
@@ -1009,7 +962,7 @@ fn recorded(
     removed: Vec<Removed>,
     recording: Recording<'_>,
 ) -> Result<(), StoreError> {
-    let Recording { view, leaving, revisions, dropped } = recording;
+    let Recording { view, revisions } = recording;
     let blocks_per_file = store.chain().blocks_per_file();
     let end = *closing.blocks().end();
     let range = matches!(closing, file::Range::Changes(_));
@@ -1019,11 +972,11 @@ fn recorded(
         written,
         removed,
         if range {
-            Some((end / blocks_per_file * blocks_per_file, Arc::clone(view), leaving))
+            Some((end / blocks_per_file * blocks_per_file, Arc::clone(view)))
         } else {
             None
         },
-        |transaction, next, files, metadata| {
+        |transaction, _, files, metadata| {
             let mut block_table = transaction.open_table(crate::block::BLOCKS)?;
             match closing {
                 file::Range::Snapshot(point) if *point < origin.history => {
@@ -1033,10 +986,6 @@ fn recorded(
                     let _ = metadata.remove(crate::store::SNAPSHOT)?;
                 }
                 file::Range::Changes(_) | file::Range::Segment(_) => {}
-            }
-            // reason: only a changes closing drops segments, so `dropped` is empty otherwise.
-            for old in dropped {
-                old.forget(files, next)?;
             }
             if range {
                 let frontier = (end / blocks_per_file)
@@ -1629,10 +1578,6 @@ pub(crate) fn checked(core: &crate::store::Core, file: &crate::File) {
     core.checked.lock().insert(&file.hash());
 }
 
-/// The entries whose segments a range's close drops without a changes file, each with the keys
-/// of those segments, whose rows leave the range.
-pub(crate) type Leaving<'keys> = Vec<(Entry, Vec<crate::point::ChangesKeys<'keys>>)>;
-
 /// The catalogue row for a finished file with its native writer's per-block counts.
 fn file_record(
     kind: &Kind,
@@ -1687,17 +1632,17 @@ impl Replacement {
 }
 
 /// The shared recording transaction; callers add only their own progress inside it. A range's
-/// close passes the range's first block, the view its apply committed, which the publication
-/// takes before the range's files are recorded, and its leaving entries: the range leaves the
-/// key indexes, and its files index nothing. [`Removed::forget`] checks each capture in turn,
-/// as the earlier replacements leave the catalogue, and refuses a stale one with
-/// [`StoreError::CatalogueMismatch`], aborting the transaction.
+/// close passes the range's first block and the view its apply committed, which the publication
+/// takes before the range's files are recorded: the range leaves the key indexes, and its files
+/// index nothing. [`Removed::forget`] checks each capture in turn, as the earlier replacements
+/// leave the catalogue, and refuses a stale one with [`StoreError::CatalogueMismatch`], aborting
+/// the transaction.
 pub(crate) fn record(
     store: &Store,
     transaction: redb::WriteTransaction,
     written: Vec<Written>,
     mut removed: Vec<Removed>,
-    applied: Option<(u32, Arc<crate::store::view::View>, Leaving<'_>)>,
+    applied: Option<(u32, Arc<crate::store::view::View>)>,
     progress: impl FnOnce(
         &redb::WriteTransaction,
         &mut crate::store::Published,
@@ -1710,14 +1655,10 @@ pub(crate) fn record(
     let mut revisions = transaction.open_table(crate::store::CATALOGUE_REVISION)?;
     crate::store::files_changed(&mut metadata, &mut revisions)?;
     let mut next = store.core().facts();
-    let leaving = match applied {
-        Some((range, view, leaving)) => {
-            let _ = next.indexes.remove(&range);
-            next.view = view;
-            leaving
-        }
-        None => Vec::new(),
-    };
+    if let Some((range, view)) = applied {
+        let _ = next.indexes.remove(&range);
+        next.view = view;
+    }
     crate::code::history::written::<crate::code::history::CodeHash>(
         &transaction,
         written_starts(&written),
@@ -1727,31 +1668,18 @@ pub(crate) fn record(
         written_starts(&written),
     )?;
     let head = metadata.get(crate::store::HISTORY_HEAD)?.map(|head| head.value());
-    // reason: executed history joins the flat rows, and a close's leaving entries forget its
-    // range, in the state database first, and the publication takes its view: a join a failed
-    // record leaves names a range whose files are not held, below the warp target's snapshot,
-    // which every read of the range meets first; a forget it leaves is repeated by the open
-    // that completes the range's close.
+    // reason: executed history joins the flat rows in the state database first, and the
+    // publication takes its view: a join a failed record leaves names a range whose files are
+    // not held, below the warp target's snapshot, which every read of the range meets first.
     let joining = written.iter().any(|file| file.joins(head));
-    let state = (if joining || !leaving.is_empty() {
-        Some(store.core().state.begin_write())
-    } else {
-        None
-    })
-    .transpose()?;
+    let state =
+        (if joining { Some(store.core().state.begin_write()) } else { None }).transpose()?;
     let mut flat = state.as_ref().map(crate::state::flat::Tables::open).transpose()?;
     // reason: every written file replaces one removal, so the two lists have one length.
     for (file, old) in written.into_iter().zip(&mut removed) {
         record_file(store.core(), &mut files, &mut next, flat.as_mut(), head, file, old)?;
     }
     let obsolete = progress(&transaction, &mut next, &mut files, &mut metadata)?;
-    // reason: the progress drops the leaving segments from the catalogue, so no kept file of
-    // the range holds their keys.
-    if let Some(flat) = flat.as_mut() {
-        for (entry, segments) in leaving {
-            crate::point::forget(store.core(), flat, &next.catalogue, &entry, segments)?;
-        }
-    }
     drop(flat);
     if let Some(state) = state {
         crate::sync::commit(state, &store.core().state_writes)?;

@@ -3,9 +3,11 @@
 //! its segment.
 
 use crate::file::{Kind, Storage};
+use crate::state::index::KeyIndex;
+use crate::store::Published;
 use crate::store::view::{APPLIED, View};
 use crate::{Store, StoreError};
-use shukuzo_core::merkle::Entry;
+use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
 use sp_storage::ChildInfo;
 use std::collections::BTreeMap;
@@ -70,44 +72,50 @@ fn fill(
                 unreachable!("a key index holds main and child entries")
             }
         };
-        let kind = Kind::Storage(Storage::Changes(entry.clone()));
-        let mut readers = BTreeMap::new();
+        let child = child.as_ref().map(|child| child.as_slice());
         let mut delta = 0_i64;
-        for (key, places) in keys.iter() {
-            // reason: an index holds a key only with a place.
-            let place = places.last().expect("an indexed key's place");
-            let pages = crate::close::merge::reader(&mut readers, place.segment, || {
-                pages(published, &chain, &kind, place.segment)
-            })?;
-            let selected = match place.array {
-                Some(array) => pages.select_array(array, place.last)?,
-                None => pages.select_at(place.at, place.last)?,
-            };
-            let selected = selected.ok_or(StoreError::MissingVersion { block: place.first })?;
-            let row: crate::file::Row =
-                pages.row(key, &selected, key.len() + selected.payload())?;
-            let value = crate::file::storage(row.payload())?;
-            let child = child.as_ref().map(|child| child.as_slice());
-            let block = selected.block();
+        latest(&published.published, &chain, entry, keys, end, |key, value, block| {
             let before = match child {
-                None => crate::state::flat::write(
-                    &mut flat.main,
-                    &&**key,
-                    value.as_ref(),
-                    block,
-                    range,
-                )?,
+                None => {
+                    crate::state::flat::write(&mut flat.main, &key, value.as_ref(), block, range)?
+                }
                 Some(child) => crate::state::flat::write(
                     &mut flat.children,
-                    &(child, &**key),
+                    &(child, key),
                     value.as_ref(),
                     block,
                     range,
                 )?,
             };
             delta += i64::from(value.is_some()) - i64::from(before);
-        }
+            Ok(())
+        })?;
         crate::store::counts::add(&mut live, entry, delta)?;
+    }
+    Ok(())
+}
+
+/// Calls `each` with every key of `keys`, `entry`'s key index in one file range, that holds a
+/// version at or before `through`, with the key's last such version and that version's block,
+/// reading each segment through one reader.
+pub(crate) fn latest(
+    published: &Published,
+    chain: &H256,
+    entry: &Entry,
+    keys: &KeyIndex,
+    through: u32,
+    mut each: impl FnMut(&[u8], Option<StorageBytes<&[u8]>>, u32) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let kind = Kind::Storage(Storage::Changes(entry.clone()));
+    let mut readers = BTreeMap::new();
+    for (key, places) in keys.iter() {
+        let Some(place) = crate::state::index::latest(places, through) else { continue };
+        let pages = crate::close::merge::reader(&mut readers, place.segment, || {
+            pages(published, chain, &kind, place.segment)
+        })?;
+        let selected = crate::import::history::point::indexed_version(pages, place, through)?;
+        let row: crate::file::Row = pages.row(key, &selected, key.len() + selected.payload())?;
+        each(key, crate::file::storage(row.payload())?, selected.block())?;
     }
     Ok(())
 }
@@ -115,13 +123,13 @@ fn fill(
 /// A reader of the segment of `kind` starting at block `segment`, from the file the catalogue
 /// holds.
 fn pages<'published>(
-    published: &'published crate::store::Committed,
+    published: &'published Published,
     chain: &H256,
     kind: &Kind,
     segment: u32,
 ) -> Result<crate::file::raw::Pages<'published>, StoreError> {
     let file = (kind.clone(), segment);
-    let Some(kept) = published.published.catalogue.get(&file) else {
+    let Some(kept) = published.catalogue.get(&file) else {
         return Err(StoreError::MissingSegment { block: segment });
     };
     let pin = kept.held(chain, kind);

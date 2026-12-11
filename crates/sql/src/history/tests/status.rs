@@ -388,7 +388,7 @@ async fn empty_history_preserves_status_inputs() {
     let code_hash = format!("{:x}", BlakeTwo256::hash(&code));
     let state = BTreeMap::from([(CODE.to_vec(), code)]);
     let (_directory, store, _, _document) =
-        tests::closed(vec![state; 3], Default::default(), None, true, &[], &[]);
+        tests::closed(vec![state; 3], Default::default(), None, &[], &[]);
     let head = store.authority_set().head().unwrap().clone();
     let key = encode_storage_key_prefix("Values", "Count");
     let entry = Entry::Main(Entry::of(&key).into_owned());

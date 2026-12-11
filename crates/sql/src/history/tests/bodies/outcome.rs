@@ -184,7 +184,6 @@ async fn open(
         states,
         [Vec::new(), vec![body(); count], Vec::new()],
         None,
-        true,
         &[],
         &[],
         false,
@@ -312,7 +311,6 @@ async fn dispatch_error_uses_the_executing_declaration() {
         vec![parent, changed, later],
         [Vec::new(), vec![body()], vec![body()]],
         None,
-        true,
         &[],
         &[],
         false,
@@ -579,7 +577,6 @@ async fn a_batch_joins_the_outcomes_of_its_blocks() {
                 vec![signed_body(6), signed_body(7)],
             ],
             None,
-            true,
             &[],
             &[],
             close,
@@ -815,7 +812,6 @@ async fn signer_outcomes_use_indexed_body_positions_and_the_unindexed_run() {
         vec![prior, indexed, plain],
         [Vec::new(), vec![signed_body(4), signed_body(3)], vec![signed_body(3)]],
         None,
-        true,
         &[],
         &[],
         false,
@@ -840,14 +836,8 @@ async fn signer_outcomes_keep_the_statement_publication_during_backfill() {
     let states = [unwritten.clone(), unwritten, written.clone(), written];
     let indexed = vec![signed_body(4), signed_body(3)];
     let bodies = [Vec::new(), Vec::new(), indexed.clone(), Vec::new()];
-    let (_source, sender, proven, document) = tests::closed(
-        Vec::from(&states[1..]),
-        [Vec::new(), indexed, Vec::new()],
-        None,
-        false,
-        &[],
-        &[],
-    );
+    let (_source, sender, proven, document) =
+        tests::closed(Vec::from(&states[1..]), [Vec::new(), indexed, Vec::new()], None, &[], &[]);
     let headers =
         proven.blocks().iter().map(|(_, block)| block.header().clone()).collect::<Vec<_>>();
     let (_target, receiver) =

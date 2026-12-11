@@ -351,7 +351,13 @@ impl Segments<'_> {
     pub(crate) fn is_empty(&self, entry: &Entry) -> Result<bool, StoreError> {
         match &self.index {
             SegmentIndex::Kept(index) => {
-                Ok(index.keys(entry).is_none_or(rpds::RedBlackTreeMap::is_empty))
+                let keyless = index.keys(entry).is_none_or(rpds::RedBlackTreeMap::is_empty);
+                // reason: the key index names every kept segment's keys; a kept segment it names
+                // none of would write no region and stay in the catalogue.
+                if keyless && !self.pins.is_empty() {
+                    return Err(StoreError::MissingRecord);
+                }
+                Ok(keyless)
             }
             SegmentIndex::Spilled(None) => Ok(true),
             SegmentIndex::Spilled(Some(index)) => {

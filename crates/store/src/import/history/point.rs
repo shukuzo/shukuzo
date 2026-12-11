@@ -2493,7 +2493,7 @@ fn reader_wanted(
     Ok(false)
 }
 
-fn indexed_version(
+pub(crate) fn indexed_version(
     reader: &mut file::raw::paged::Pages<'_>,
     place: &crate::state::index::KeyLocation,
     block: u32,

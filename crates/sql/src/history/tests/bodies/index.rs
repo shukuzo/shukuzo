@@ -113,7 +113,6 @@ fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
         vec![before, middle, after],
         [Vec::new(), vec![body(3)], vec![body(5)]],
         None,
-        true,
         &[],
         &[vec![path(AccountId32::type_info()).segments, path(Alias::type_info()).segments]],
     );
@@ -620,7 +619,7 @@ async fn indexed_events_read_the_certified_pinned_source() {
         .collect();
     for closed in [false, true] {
         let (directory, store, _, document) =
-            tests::imported(states.clone(), Default::default(), None, true, &[], &[], closed);
+            tests::imported(states.clone(), Default::default(), None, &[], &[], closed);
         let entry = Entry::Main(Entry::of(&events).into_owned());
         let lookup = "SELECT block, index FROM events('sp_core::crypto::AccountId32',
             X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095) ORDER BY block, index";
@@ -1230,7 +1229,6 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
                 vec![body(if malformed { invalid.clone() } else { raw.clone() })],
             ],
             None,
-            true,
             &[],
             &[],
             false,
@@ -1282,7 +1280,6 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
             vec![initial.clone(), initial.clone(), initial],
             Default::default(),
             None,
-            true,
             &[],
             &[],
             false,

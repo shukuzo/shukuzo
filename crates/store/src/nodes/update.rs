@@ -32,13 +32,6 @@ impl Key {
     }
 }
 
-/// Whether the writes an update reports are kept beside the transition they made.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Writes {
-    Dropped,
-    Kept,
-}
-
 /// Owns only the update's output; no backend, state or read guard survives the call.
 pub(crate) struct TrieUpdate {
     pub root: H256,
@@ -51,7 +44,8 @@ pub(crate) struct TrieUpdate {
     pub taken: (Taken, Vec<Taken>),
     /// The children, sorted, whose root row a main removal took, each with that root: the SDK
     /// reads a child through its root, so the committed state holds none of its rows, though the
-    /// trie changed none of its nodes. `finish` derives their removed rows and retired records.
+    /// trie changed none of its nodes. `canonicalized_with` derives their removed rows and retired
+    /// records.
     pub lost: Vec<(Vec<u8>, H256)>,
     /// The tries of the updated state, where the update was computed over its parent's in memory.
     pub head: Option<Head>,
@@ -84,8 +78,9 @@ pub(crate) fn normalized(
 }
 
 impl TrieUpdate {
-    /// SDK import records the canonical transition; the store's own commit keeps its supplied
-    /// writes.
+    /// The update's effective change over the parent `read` serves: its rows are the parent's
+    /// state difference. A write of the value and form the parent holds, and a removal of a key it
+    /// lacks, change no state and leave no row.
     pub(crate) fn canonicalized<
         F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
     >(
@@ -96,37 +91,15 @@ impl TrieUpdate {
         self.canonicalized_with(version, read, |_, _, _, _| {})
     }
 
-    pub(crate) fn recorded<
-        F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
-    >(
-        self,
-        version: StateVersion,
-        read: &F,
-    ) -> Result<Self, StoreError> {
-        self.finish(version, Writes::Kept, read, &mut |_, _, _, _| {})
-    }
-
+    /// [`Self::canonicalized`], reporting each changed row to `changed`; each lost child's rows are
+    /// derived.
     pub(crate) fn canonicalized_with<
-        F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
-    >(
-        self,
-        version: StateVersion,
-        read: &F,
-        mut changed: impl FnMut(Option<&[u8]>, &[u8], bool, Option<&[u8]>),
-    ) -> Result<Self, StoreError> {
-        self.finish(version, Writes::Dropped, read, &mut changed)
-    }
-
-    /// The update's effective change over the parent `read` serves: its rows and records, with
-    /// each lost child's derived.
-    fn finish<
         F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
     >(
         mut self,
         version: StateVersion,
-        writes: Writes,
         read: &F,
-        changed: &mut impl FnMut(Option<&[u8]>, &[u8], bool, Option<&[u8]>),
+        mut changed: impl FnMut(Option<&[u8]>, &[u8], bool, Option<&[u8]>),
     ) -> Result<Self, StoreError> {
         let (main, children) = core::mem::take(&mut self.old);
         let (taken, children_taken) = core::mem::take(&mut self.taken);
@@ -142,13 +115,10 @@ impl TrieUpdate {
                 rows,
                 PriorRows { old, taken: child_taken },
                 version,
-                writes,
                 &mut |key, was, value| changed(Some(child), key, was, value),
             )?;
         }
-        if writes == Writes::Dropped {
-            self.children.retain(|(_, rows)| !rows.is_empty());
-        }
+        self.children.retain(|(_, rows)| !rows.is_empty());
         for (child, root) in &self.lost {
             let rows = lost(read, &ChildInfo::new_default(child), root, &mut self.transaction)?;
             let mut removed = Vec::with_capacity(rows.len());
@@ -163,7 +133,6 @@ impl TrieUpdate {
             &mut self.main,
             PriorRows { old: main, taken },
             version,
-            writes,
             &mut |key, was, value| changed(None, key, was, value),
         )?;
         Ok(self)
@@ -1150,7 +1119,6 @@ fn transition(
     rows: &mut StorageCollection,
     captured: PriorRows,
     version: StateVersion,
-    writes: Writes,
     changed: &mut impl FnMut(&[u8], bool, Option<&[u8]>),
 ) -> Result<(), StoreError> {
     let PriorRows { old, taken } = captured;
@@ -1170,9 +1138,6 @@ fn transition(
     // reason: `held` has one form per old value, and the check above made those as many as the rows.
     for ((key, value), was) in core::mem::take(rows).into_iter().zip(held) {
         if same(was.as_ref(), value.as_deref(), version) {
-            if writes == Writes::Kept {
-                kept.push((key, value));
-            }
             continue;
         }
         changed(&key, was.is_some(), value.as_deref());

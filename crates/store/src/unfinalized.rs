@@ -62,7 +62,7 @@ impl Unfinalized {
         Self { header, changes, children, version }
     }
 
-    /// The block's update over its parent's `state`, with every write it recorded. The root of
+    /// The block's update over its parent's `state`, its rows the state difference. The root of
     /// each supplied child group, an empty one included, replaces or joins the block's child-root
     /// row, as the SDK's `full_storage_root` computes it. The parent's merkle values are not read,
     /// so a block held above others costs the same as one above the finalized head.
@@ -81,7 +81,7 @@ impl Unfinalized {
                 core::mem::take(&mut self.children),
                 self.version,
             )?
-            .recorded(self.version, &|hash, prefix| state.flat().node(None, hash, &prefix))
+            .canonicalized(self.version, &|hash, prefix| state.flat().node(None, hash, &prefix))
     }
 }
 
@@ -273,14 +273,11 @@ impl Materialized {
         Self::build(state, header, hash, version, update)
     }
 
-    /// Replays the recorded storage rows of `changes` over `parent`, checks the header root and
-    /// derives the merkle delta and tries from that update, as import built them from the same
-    /// transition: no block's nodes are stored, and the recorded merkle rows are not read. The
-    /// storage rows stay as recorded: they are the rows import wrote, which the root binds. They
-    /// keep every write, as import recorded them: rows SDK import canonicalized hold no write of
-    /// an unchanged value, and a committed block's unchanged writes keep their merkle delta rows.
-    /// Its code is prepared as [`Self::build`] prepares it, so a binary that cannot prepare it
-    /// loads no state of the block.
+    /// Replays the stored rows of `changes` over `parent`, checks the header root and derives the
+    /// merkle delta and tries from that update, as import built them from the same transition: no
+    /// block's nodes are stored, and the recorded merkle rows are not read. The stored rows are a
+    /// state difference, which canonicalizing leaves as they are. Its code is prepared as
+    /// [`Self::build`] prepares it, so a binary that cannot prepare it loads no state of the block.
     pub(crate) fn reloaded(
         parent: &BlockTrie,
         header: Header,
@@ -290,7 +287,9 @@ impl Materialized {
         // them, never the recorded rows read back alone.
         let update = parent
             .compute_root(None, changes.main().to_vec(), changes.children_vec(), changes.version())?
-            .recorded(changes.version(), &|hash, prefix| parent.flat().node(None, hash, &prefix))?;
+            .canonicalized(changes.version(), &|hash, prefix| {
+                parent.flat().node(None, hash, &prefix)
+            })?;
         let hash = header.hash();
         // reason: the rows are the store's own record, so a root other than the header's is the
         // record's fault, not the block's.
@@ -1066,7 +1065,6 @@ mod tests {
     use std::sync::Arc;
 
     /// `block`'s merkle values: its merkle delta over `state`, its parent, applied to the parent's.
-    /// The block keeps the rows its update recorded.
     fn values(block: &mut Unfinalized, state: &BlockTrie) -> shukuzo_core::merkle::MerkleValues {
         let version = block.version;
         let updated = block.materialize(state).unwrap();
@@ -2276,7 +2274,7 @@ mod tests {
     /// A block's changes keep only its state transition: a write of the value and form the parent
     /// holds, in the main trie or a child trie, and a removal of a key the parent lacks are
     /// dropped from SDK import; a write of a value in another hashed form is kept, because it
-    /// changes the root. The store's own commit separately preserves its supplied logical writes.
+    /// changes the root.
     #[test]
     fn materialization_keeps_only_the_transition() {
         let directory = shukuzo_test_utils::directory::scratch();

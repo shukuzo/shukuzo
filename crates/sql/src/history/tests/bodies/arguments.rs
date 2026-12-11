@@ -111,7 +111,6 @@ async fn query_arguments_reencode_exactly() {
             vec![state.clone(), state.clone(), state],
             [Vec::new(), vec![body(3), body(5)], Vec::new()],
             None,
-            true,
             &[],
             &[],
         );
@@ -124,7 +123,7 @@ async fn query_arguments_reencode_exactly() {
             } else {
                 None
             };
-            let query = "SELECT * FROM \"Ledger\".\"Keys\" ORDER BY value";
+            let query = "SELECT key_0, value FROM \"Ledger\".\"Keys\" ORDER BY value";
             let values = tests::rows(&mut session, query).await;
             assert_eq!(values.num_rows(), 2);
             let value = values.column_by_name("key_0").unwrap();
@@ -195,7 +194,6 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
         vec![state.clone(), state.clone(), state],
         [Vec::new(), Vec::new(), Vec::new()],
         None,
-        true,
         &[],
         &[],
     );

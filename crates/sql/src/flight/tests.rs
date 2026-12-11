@@ -1050,7 +1050,7 @@ async fn declarations_reuse_across_blocks() {
     );
     let states = vec![BTreeMap::from([(Vec::from(CODE), code)]); 3];
     let (_scratch, store, _, _) =
-        crate::history::tests::imported(states, Default::default(), None, true, &[], &[], false);
+        crate::history::tests::imported(states, Default::default(), None, &[], &[], false);
     let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, 2, None);
     let connection = Arc::new(Connection::new(16 << 20));
     let start = || server.session(&connection, None, Vec::new());
@@ -1120,7 +1120,7 @@ async fn declarations_change_with_metadata() {
     let states =
         Vec::from([old, new.clone(), new].map(|code| BTreeMap::from([(Vec::from(CODE), code)])));
     let (_scratch, store, _, _) =
-        crate::history::tests::imported(states, Default::default(), None, false, &[], &[], true);
+        crate::history::tests::imported(states, Default::default(), None, &[], &[], true);
     let server = Server::new(Arc::new(Head::new(store)), 64 << 20, 2, None);
     let declared = async |block| {
         server
@@ -2028,7 +2028,6 @@ fn backfill_fixture() -> BackfillFixture {
         Vec::from(&states[1..]),
         [bodies[1].clone(), bodies[2].clone(), bodies[3].clone()],
         None,
-        false,
         &[],
         &[],
     );

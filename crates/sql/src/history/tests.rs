@@ -266,7 +266,7 @@ async fn sessions_share_the_declarations_of_their_metadata() {
     );
     let states =
         [old, new.clone(), new].map(|code| BTreeMap::from([(CODE.to_vec(), code)])).to_vec();
-    let (_scratch, store, _, _) = imported(states, Default::default(), None, false, &[], &[], true);
+    let (_scratch, store, _, _) = imported(states, Default::default(), None, &[], &[], true);
     let owner = Head::new(Arc::clone(&store));
     let published = store.finalized(None).unwrap().unwrap();
     let start =
@@ -516,7 +516,7 @@ fn stored(
     format: Option<u16>,
     snapshots: &[(Entry, u32)],
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
-    closed(raw_states(count, 2), Default::default(), format, true, snapshots, &[])
+    closed(raw_states(count, 2), Default::default(), format, snapshots, &[])
 }
 
 fn raw_states(count: u32, last: u32) -> Vec<BTreeMap<Vec<u8>, Vec<u8>>> {
@@ -553,32 +553,28 @@ pub(crate) fn closed(
     states: Vec<BTreeMap<Vec<u8>, Vec<u8>>>,
     bodies: [Vec<OpaqueExtrinsic>; 3],
     format: Option<u16>,
-    equal: bool,
     snapshots: &[(Entry, u32)],
     aliases: &[Vec<Vec<String>>],
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
-    imported(states, bodies, format, equal, snapshots, aliases, true)
+    imported(states, bodies, format, snapshots, aliases, true)
 }
 
 pub(crate) fn imported(
     states: Vec<BTreeMap<Vec<u8>, Vec<u8>>>,
     bodies: [Vec<OpaqueExtrinsic>; 3],
     format: Option<u16>,
-    equal: bool,
     snapshots: &[(Entry, u32)],
     aliases: &[Vec<Vec<String>>],
     close: bool,
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
     let parent = states[0][CODE].clone();
-    bootstrapped(parent, states, bodies, &Setup { format, equal, snapshots, aliases, close })
+    bootstrapped(parent, states, bodies, &Setup { format, snapshots, aliases, close })
 }
 
 /// How [`bootstrapped`] declares its chain and imports its blocks.
 struct Setup<'input> {
     /// The SS58 format the chain spec declares, where it declares one.
     format: Option<u16>,
-    /// Whether a block writes again the values its parent already holds.
-    equal: bool,
     /// The entries written as snapshot files, each at its block.
     snapshots: &'input [(Entry, u32)],
     /// The index aliases the chain spec declares.
@@ -594,7 +590,7 @@ fn bootstrapped<const N: usize>(
     bodies: [Vec<OpaqueExtrinsic>; N],
     setup: &Setup<'_>,
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
-    let &Setup { format, equal, snapshots, aliases, close } = setup;
+    let &Setup { format, snapshots, aliases, close } = setup;
     assert_eq!(states.len(), bodies.len());
     assert_eq!(bodies[0], []);
     // reason: history begins after the bootstrap block, so 4092 bootstraps the state 4093 keeps.
@@ -649,9 +645,6 @@ fn bootstrapped<const N: usize>(
             writes.extend(
                 states[index].iter().map(|(key, value)| (key.clone(), Some(value.clone()))),
             );
-            if !equal {
-                writes.retain(|key, value| value.as_ref() != states[index - 1].get(key));
-            }
             // reason: a file range's last block commits once every complete range before it closed.
             if store.chain().is_file_range_end(header.number) {
                 while tests::close(&store).is_some() {}
@@ -964,22 +957,26 @@ async fn history_reads_hold_bounded_native_batches() {
     // values, so reading it whole would exceed the pool.
     let keys = ((POOL + shukuzo_store::import::BATCH_BYTES) >> 10) as u32;
     let mut random = 0x9E37_79B9_7F4A_7C15_u64;
-    let state: BTreeMap<_, _> = (0..keys)
-        .map(|key| {
-            let value: Vec<u8> = (0..128)
-                .flat_map(|_| {
-                    random ^= random << 13;
-                    random ^= random >> 7;
-                    random ^= random << 17;
-                    random.to_le_bytes()
+    let code = code(Vec::new());
+    let states = (0..3)
+        .map(|_| {
+            (0..keys)
+                .map(|key| {
+                    let value: Vec<u8> = (0..128)
+                        .flat_map(|_| {
+                            random ^= random << 13;
+                            random ^= random >> 7;
+                            random ^= random << 17;
+                            random.to_le_bytes()
+                        })
+                        .collect();
+                    ([&[7; 32][..], &key.encode()].concat(), value.encode())
                 })
-                .collect();
-            ([&[7; 32][..], &key.encode()].concat(), value.encode())
+                .chain([(CODE.to_vec(), code.clone())])
+                .collect()
         })
-        .chain([(CODE.to_vec(), code(Vec::new()))])
         .collect();
-    let (_directory, store, _, _) =
-        closed(vec![state; 3], Default::default(), None, true, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
     let session = session(&store, POOL).await;
     let (_, table) = table(
@@ -1092,13 +1089,14 @@ async fn open_typed_reads_hold_bounded_batches() {
 #[tokio::test]
 async fn storage_points_apply_writes_and_tombstones() {
     let (_directory, store, _, _document) =
-        closed(write_states(), [const { Vec::new() }; 3], None, true, &[], &[]);
+        closed(write_states(), [const { Vec::new() }; 3], None, &[], &[]);
     let session = session(&store, 64 << 20).await;
     let context = context(&session);
+    // reason: a key's row names the block that last changed it, the bootstrap block 4092 included.
     for (block, expected) in [
-        (4093, vec![(0_u32, 11_u32), (1, 21), (2, 31), (3, 41)]),
-        (4094, vec![(0, 12), (1, 21), (2, 32), (3, 41)]),
-        (4095, vec![(1, 21), (2, 33), (3, 41)]),
+        (4093, vec![(0_u32, 11_u32, 4092_u32), (1, 21, 4092), (2, 31, 4092), (3, 41, 4092)]),
+        (4094, vec![(0, 12, 4094), (1, 21, 4092), (2, 32, 4094), (3, 41, 4092)]),
+        (4095, vec![(1, 21, 4092), (2, 33, 4095), (3, 41, 4092)]),
     ] {
         let plan = history::point(
             &statement(&session),
@@ -1119,10 +1117,10 @@ async fn storage_points_apply_writes_and_tombstones() {
         .await;
         let expected: Vec<_> = expected
             .into_iter()
-            .map(|(key, value)| {
+            .map(|(key, value, written)| {
                 (
                     hex::encode([&[7; 32][..], &key.encode()].concat()),
-                    block,
+                    written,
                     Some(false),
                     Some(hex::encode(value.encode())),
                 )
@@ -1149,8 +1147,7 @@ async fn an_entry_before_its_first_file_reads_absent() {
             state
         })
         .collect();
-    let (_directory, store, _, _document) =
-        closed(states, Default::default(), None, true, &[], &[]);
+    let (_directory, store, _, _document) = closed(states, Default::default(), None, &[], &[]);
     let session = session(&store, 64 << 20).await;
     let context = context(&session);
     let entry = Entry::Main(Entry::of(&later).into_owned());
@@ -1272,14 +1269,8 @@ async fn ss58_display_uses_selected_prefix_and_preserves_account_bytes() {
 #[tokio::test]
 async fn history_keeps_writes_at_snapshot_point() {
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let (_directory, store, _proven, _document) = closed(
-        write_states(),
-        [const { Vec::new() }; 3],
-        None,
-        true,
-        &[(entry.clone(), 4095)],
-        &[],
-    );
+    let (_directory, store, _proven, _document) =
+        closed(write_states(), [const { Vec::new() }; 3], None, &[(entry.clone(), 4095)], &[]);
     let session = session(&store, 64 << 20).await;
     let (_, table) = table(
         &statement(&session),
@@ -1295,7 +1286,7 @@ async fn history_keeps_writes_at_snapshot_point() {
         "SELECT encode(suffix, 'hex'), block, hashed, encode(value, 'hex') FROM rows ORDER BY suffix",
     )
     .await;
-    let expected: Vec<_> = [(0_u32, None), (1, Some(21_u32)), (2, Some(33)), (3, Some(41))]
+    let expected: Vec<_> = [(0_u32, None), (2, Some(33_u32))]
         .into_iter()
         .map(|(key, value)| {
             (
@@ -1484,7 +1475,6 @@ async fn typed_points_preserve_values() {
         states,
         Default::default(),
         None,
-        false,
         &[(Entry::Main(Entry::of(&recursive_keys).into_owned()), 4094)],
         &[],
     );
@@ -1762,14 +1752,8 @@ async fn typed_extremes_survive_native_sql() {
         }
         let _ = state.insert([choices.as_slice(), &variants.encode()].concat(), vec![0]);
         let _ = state.insert([choices.as_slice(), &(variants + 1).encode()].concat(), vec![1, 0]);
-        let (_directory, store, _, _document) = closed(
-            vec![state.clone(), state.clone(), state],
-            Default::default(),
-            None,
-            true,
-            &[],
-            &[],
-        );
+        let (_directory, store, _, _document) =
+            closed(vec![state.clone(), state.clone(), state], Default::default(), None, &[], &[]);
         let session = session(&store, 64 << 20).await;
         let context = context(&session);
         let (_, table) = typed_point(&session, Entry::Main(Entry::of(&amounts).into_owned()), 4095)
@@ -1838,9 +1822,11 @@ async fn typed_extremes_survive_native_sql() {
         )
         .unwrap();
         let _ = context.register_table("choice_history", Arc::new(table)).unwrap();
+        // reason: the first history point reads its state; 4094 and 4095 write it again and
+        // leave no row.
         assert_eq!(
             count(&context, "SELECT count(*) FROM choice_history").await,
-            i64::from(3 * (variants + 2))
+            i64::from(variants + 2)
         );
     }
 }
@@ -1885,8 +1871,7 @@ async fn open_diff_replacements_fit_the_retained_working_set() {
             state
         })
         .collect();
-    let (directory, store, _, _) =
-        imported(states, Default::default(), None, true, &[], &[], false);
+    let (directory, store, _, _) = imported(states, Default::default(), None, &[], &[], false);
     let payload_bytes = usize::try_from(DIFF_KEYS).unwrap() * DIFF_VALUE_BYTES;
     // reason: one version of each value plus workspace fits; two versions cannot fit.
     let batches = bounded_diff(&store, payload_bytes * 25 / 16).await.unwrap();
@@ -1909,7 +1894,7 @@ async fn closed_diff_predecessors_are_charged_to_the_query_pool() {
             state
         })
         .collect();
-    let (directory, store, _, _) = closed(states, Default::default(), None, true, &[], &[]);
+    let (directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let payload_bytes = usize::try_from(DIFF_KEYS).unwrap() * DIFF_VALUE_BYTES;
     let error = bounded_diff(&store, payload_bytes * 25 / 16).await.unwrap_err();
     assert!(matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)), "{error}");

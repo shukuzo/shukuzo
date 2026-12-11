@@ -337,14 +337,8 @@ fn closed_bodies(
             .collect(),
         Vec::new(),
     ];
-    let (directory, store, proven, _) = closed(
-        vec![BTreeMap::from([(CODE.to_vec(), runtime)]); 3],
-        bodies.clone(),
-        None,
-        false,
-        &[],
-        &[],
-    );
+    let (directory, store, proven, _) =
+        closed(vec![BTreeMap::from([(CODE.to_vec(), runtime)]); 3], bodies.clone(), None, &[], &[]);
     (directory, store, proven, bodies)
 }
 
@@ -480,7 +474,6 @@ async fn block_batches_stay_within_batch_bytes() {
         vec![BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]); 3],
         [Vec::new(), body(), body()],
         None,
-        false,
         &[],
         &[],
     );
@@ -982,7 +975,7 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
     let body = vec![OpaqueExtrinsic::from_bytes(&vec![4_u8, 1, 2, 3].encode()).unwrap()];
     let bodies = [Vec::new(), Vec::new(), body.clone()];
     let (_sender_directory, sender, proven, document) =
-        closed(states.clone(), bodies.clone(), None, false, &[], &[]);
+        closed(states.clone(), bodies.clone(), None, &[], &[]);
     let headers = proven.blocks().iter().map(|(_, head)| head.header().clone()).collect::<Vec<_>>();
     let states = core::iter::once(states[0].clone()).chain(states).collect::<Vec<_>>();
     let bodies = core::iter::once(Vec::new()).chain(bodies).collect::<Vec<_>>();
@@ -1121,7 +1114,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
 
     let state = BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]);
     let (_source_directory, source, proven, document) =
-        closed(vec![state.clone(); 3], [Vec::new(), Vec::new(), Vec::new()], None, false, &[], &[]);
+        closed(vec![state.clone(); 3], [Vec::new(), Vec::new(), Vec::new()], None, &[], &[]);
     let headers = proven.blocks().iter().map(|(_, head)| head.header().clone()).collect::<Vec<_>>();
     assert_eq!(headers.len(), 4);
     let key = AuthorityPair::from_seed(&[1; 32]);
@@ -1286,7 +1279,6 @@ async fn block_gather_emits_oversized_bodies_before_reading_the_range() {
         vec![BTreeMap::from([(CODE.to_vec(), code(Vec::new()))]); 3],
         [Vec::new(), body(), body()],
         None,
-        false,
         &[],
         &[],
     );

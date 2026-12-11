@@ -112,8 +112,7 @@ async fn generated_storage_names_preserve_metadata() {
             BTreeMap::from([(CODE.to_vec(), code.clone()), (key.to_vec(), value.encode())])
         })
         .collect();
-    let (_directory, store, _, _document) =
-        closed(states, Default::default(), None, true, &[], &[]);
+    let (_directory, store, _, _document) = closed(states, Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     for sql in [
         "SELECT value FROM \"Visible\".\"value.dot\"",
@@ -310,7 +309,7 @@ async fn versioned_reads_use_the_queried_declaration() {
         states[1][CODE].clone(),
         states,
         Default::default(),
-        &tests::Setup { format: None, equal: true, snapshots: &[], aliases: &[], close: true },
+        &tests::Setup { format: None, snapshots: &[], aliases: &[], close: true },
     );
     let mut session = tests::session(&store, 64 << 20).await;
     for (block, datatype) in
@@ -371,7 +370,7 @@ async fn typed_points_keep_unwritten_rows_after_upgrade() {
         states[1][CODE].clone(),
         states,
         Default::default(),
-        &tests::Setup { format: None, equal: false, snapshots: &[], aliases: &[], close: true },
+        &tests::Setup { format: None, snapshots: &[], aliases: &[], close: true },
     );
     let mut session = tests::session(&store, 64 << 20).await;
     for relation in ["Visible.Value", "Visible.Value VERSION AS OF 4095"] {
@@ -420,7 +419,7 @@ async fn typed_points_report_the_selected_version() {
         runtime.clone(),
         states,
         Default::default(),
-        &tests::Setup { format: None, equal: false, snapshots: &[], aliases: &[], close: true },
+        &tests::Setup { format: None, snapshots: &[], aliases: &[], close: true },
     );
     let mut session = tests::session(&store, 64 << 20).await;
     for (relation, expected) in [
@@ -482,8 +481,7 @@ async fn changes_preserve_compatible_metadata() {
             (key, After { nested: NestedAfter { amount: 12 } }.encode()),
         ]),
     ];
-    let (_directory, store, _, _document) =
-        closed(states, Default::default(), None, true, &[], &[]);
+    let (_directory, store, _, _document) = closed(states, Default::default(), None, &[], &[]);
     let session = tests::session(&store, 64 << 20).await;
     for (relation, expected) in [
         ("table_changes('Visible.Value', 4094, 4095)", vec![11, 12]),
@@ -556,7 +554,7 @@ async fn a_member_projection_ignores_a_changed_sibling() {
             (key, After { amount: 70_000, other: true }.encode()),
         ]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     for projection in ["value.amount", "value['amount']", "get_field(value, 'amount')"] {
         let sql = format!(
@@ -640,7 +638,7 @@ async fn an_enum_tag_does_not_require_its_payloads_to_align() {
         BTreeMap::from([(CODE.to_vec(), after.clone()), (key.clone(), (0_u8, 11_u16).encode())]),
         BTreeMap::from([(CODE.to_vec(), after), (key, (0_u8, true).encode())]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
@@ -682,7 +680,7 @@ async fn value_projection_does_not_use_the_changed_key_arity() {
         BTreeMap::from([(CODE.to_vec(), after.clone()), (second.clone(), 8_u16.encode())]),
         BTreeMap::from([(CODE.to_vec(), after), (second, 9_u16.encode())]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let row = tests::rows(
         &mut session,
@@ -731,7 +729,7 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
             (key(vec![1_u8]), 4_u32.encode()),
         ]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let keys = tests::rows(
         &mut session,
@@ -775,8 +773,7 @@ async fn changes_over_three_runtime_runs_keep_every_row_in_either_order() {
             BTreeMap::from([(CODE.to_vec(), code.clone()), (key.clone(), value.encode())])
         })
         .to_vec();
-    let setup =
-        tests::Setup { format: None, equal: false, snapshots: &[], aliases: &[], close: true };
+    let setup = tests::Setup { format: None, snapshots: &[], aliases: &[], close: true };
     let (_directory, store, _, _) =
         tests::bootstrapped::<4>(first.clone(), states, Default::default(), &setup);
     let mut session = tests::session(&store, 64 << 20).await;
@@ -808,7 +805,7 @@ async fn storage_point_interprets_carried_bytes_under_its_current_declaration() 
         BTreeMap::from([(CODE.to_vec(), after.clone()), (key.clone(), u16::MAX.encode())]),
         BTreeMap::from([(CODE.to_vec(), after), (key, u16::MAX.encode())]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let rows =
         tests::rows(&mut session, "SELECT block, value FROM Visible.Value VERSION AS OF 4095")
@@ -832,7 +829,7 @@ async fn only_deletes_belong_to_the_last_declaration_of_a_removed_prefix() {
             BTreeMap::from([(CODE.to_vec(), after.clone()), (key.clone(), 8_u32.encode())]),
             end,
         ];
-        let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+        let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
         let mut session = tests::session(&store, 64 << 20).await;
         let sql = "SELECT block, hashed, value FROM table_changes('Visible.Value', 4095, 4095)";
         if delete {
@@ -866,7 +863,7 @@ async fn a_delete_under_the_previous_prefix_belongs_to_the_same_exact_name() {
         BTreeMap::from([(CODE.to_vec(), after.clone()), (old_key, 8_u32.encode())]),
         BTreeMap::from([(CODE.to_vec(), after), (new_key, true.encode())]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
@@ -897,7 +894,7 @@ async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
         ]),
         BTreeMap::from([(CODE.to_vec(), runtime), (key, vec![Item { amount: 12 }].encode())]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let sql = "SELECT value FROM table_changes('Visible.Value', 4094, 4095)";
 
     let session = tests::session(&store, 64 << 20).await;
@@ -1113,9 +1110,9 @@ async fn recursive_values_read_as_their_bytes_at_each_block() {
             let _ = states[2].insert(key.to_vec(), true.encode());
         }
         let (_directory, store, _, _document) = if case == "open" {
-            tests::imported(states.into(), Default::default(), None, true, &[], &[], false)
+            tests::imported(states.into(), Default::default(), None, &[], &[], false)
         } else {
-            closed(states.into(), Default::default(), None, true, &[], &[])
+            closed(states.into(), Default::default(), None, &[], &[])
         };
         let mut session = tests::session(&store, 64 << 20).await;
         for block in [4093, 4094, 4095] {
@@ -1165,7 +1162,7 @@ async fn blocks_after_the_head_refuse_points_and_ranges() {
         BTreeMap::from([(CODE.to_vec(), code.clone()), (key.to_vec(), value.encode())])
     });
     let (_directory, store, _, _document) =
-        closed(states.into(), Default::default(), None, true, &[], &[]);
+        closed(states.into(), Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let row =
         tests::rows(&mut session, "SELECT value FROM \"Visible\".\"Value\" VERSION AS OF 4093")
@@ -1219,7 +1216,7 @@ async fn empty_declared_entry_is_absent() {
         shukuzo_core::merkle::Entry::Main(shukuzo_core::merkle::Entry::of(&prefix).into_owned());
     let state = BTreeMap::from([(CODE.to_vec(), code)]);
     let (_directory, store, _, _document) =
-        closed(vec![state; 3], Default::default(), None, true, &[], &[]);
+        closed(vec![state; 3], Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let captured = store
         .history(
@@ -1263,8 +1260,7 @@ async fn schema_bindings_use_parameters() {
             BTreeMap::from([(CODE.to_vec(), code.clone()), (key.to_vec(), value.encode())])
         })
         .collect();
-    let (_directory, store, _, _document) =
-        closed(states, Default::default(), None, true, &[], &[]);
+    let (_directory, store, _, _document) = closed(states, Default::default(), None, &[], &[]);
     let session = tests::session(&store, 64 << 20).await;
     let parameters: ParamValues = vec![ScalarValue::UInt32(Some(2))].into();
     let sql = r#"WITH selected AS (SELECT value FROM Visible.Value VERSION AS OF 4095), again AS (SELECT value FROM selected) SELECT a.value FROM again a JOIN "Visible"."Value" VERSION AS OF 4093 b ON a.value = b.value + $1"#;
@@ -1488,6 +1484,7 @@ async fn saved_examples_execute() {
     let leaf = |value| Node { value, next: None };
     let chain = |parent, child| Node { value: parent, next: Some(Box::new(leaf(child))) };
     let states = [
+        (chain(7, 9), chain(5, 6), Some(Some(0))),
         (chain(7, 9), chain(5, 6), None::<Option<u64>>),
         (chain(7, 9), chain(5, 8), Some(None)),
         (chain(7, 10), leaf(5), Some(Some(u64::MAX))),
@@ -1500,11 +1497,16 @@ async fn saved_examples_execute() {
             (options.to_vec(), value.encode()),
         ])
     });
-    let (_directory, store, _, _) = closed(states.into(), Default::default(), None, true, &[], &[]);
+    let (_directory, store, _, _) = tests::bootstrapped(
+        code,
+        states.into(),
+        [const { Vec::new() }; 4],
+        &tests::Setup { format: None, snapshots: &[], aliases: &[], close: true },
+    );
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
-        "SELECT key_0, block, value FROM table_changes('Types.Nodes', 4094, 4095) ORDER BY block, key_0",
+        "SELECT key_0, block, value FROM table_changes('Types.Nodes', 4094, 4096) ORDER BY block, key_0",
     )
     .await;
     let values = tests::opaque(rows.column(2));
@@ -1516,13 +1518,8 @@ async fn saved_examples_execute() {
                 values[row].clone(),
             ))
             .collect::<Vec<_>>(),
-        [
-            (1, 4094, chain(7, 9)),
-            (2, 4094, chain(5, 8)),
-            (1, 4095, chain(7, 10)),
-            (2, 4095, leaf(5)),
-        ]
-        .map(|(key, block, node)| (key, block, (node.encode(), identity)))
+        [(2, 4095, chain(5, 8)), (1, 4096, chain(7, 10)), (2, 4096, leaf(5))]
+            .map(|(key, block, node)| (key, block, (node.encode(), identity)))
     );
     let rows =
         tests::rows(&mut session, include_str!("../../../../../docs/types/options.sql")).await;
@@ -1541,9 +1538,9 @@ async fn saved_examples_execute() {
             ))
             .collect::<Vec<_>>(),
         [
-            (4093, true, None, None, None),
-            (4094, false, Some("None"), Some(true), None),
-            (4095, false, Some("Some"), None, Some(u64::MAX)),
+            (4094, true, None, None, None),
+            (4095, false, Some("None"), Some(true), None),
+            (4096, false, Some("Some"), None, Some(u64::MAX)),
         ]
     );
 }
@@ -1552,8 +1549,7 @@ async fn saved_examples_execute() {
 async fn heads_before_the_first_history_point_have_no_typed_relations() {
     let state =
         BTreeMap::from([(CODE.to_vec(), code(vec![pallet("Visible", meta_type::<u32>())]))]);
-    let (_directory, store, _, _) =
-        closed(vec![state; 3], Default::default(), None, true, &[], &[]);
+    let (_directory, store, _, _) = closed(vec![state; 3], Default::default(), None, &[], &[]);
     for (number, typed) in [(4092, false), (4093, true)] {
         let head =
             store.finalized(Some(&sp_runtime::generic::BlockId::Number(number))).unwrap().unwrap();
@@ -1587,7 +1583,7 @@ async fn history_code_sources_start_at_first_history_point() {
     let state =
         BTreeMap::from([(CODE.to_vec(), code(vec![pallet("Visible", meta_type::<u32>())]))]);
     let (_directory, store, _, _document) =
-        closed(vec![state; 3], Default::default(), None, true, &[], &[]);
+        closed(vec![state; 3], Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let rows =
         tests::rows(&mut session, "SELECT * FROM table_changes('Visible.Value', 4094, 4095)").await;
@@ -1613,7 +1609,7 @@ async fn open_storage_diff_reads_the_first_history_point() {
         parent,
         states,
         Default::default(),
-        &tests::Setup { format: None, equal: false, snapshots: &[], aliases: &[], close: false },
+        &tests::Setup { format: None, snapshots: &[], aliases: &[], close: false },
     );
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
@@ -1743,7 +1739,7 @@ async fn whole_rows_check_key_arity_even_when_the_last_entry_is_keyless() {
             (prefix.to_vec(), 9_u16.encode()),
         ]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let error = session
         .prepare(
@@ -1775,7 +1771,7 @@ async fn aligned_schema_drops_registry_local_type_numbers() {
         BTreeMap::from([(CODE.to_vec(), after.clone()), (prefix.clone(), 8_u32.encode())]),
         BTreeMap::from([(CODE.to_vec(), after), (prefix, 9_u32.encode())]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let point = tests::rows(&mut session, "SELECT value FROM Visible.Value").await;
     assert!(point.schema().field(0).metadata().contains_key("scale_type"));
@@ -1806,7 +1802,7 @@ async fn a_missing_runtime_leaves_an_old_prefix_owner_uncertain() {
         before,
         states,
         [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-        &tests::Setup { format: None, equal: false, snapshots: &[], aliases: &[], close: false },
+        &tests::Setup { format: None, snapshots: &[], aliases: &[], close: false },
     );
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT value FROM table_changes('Visible.Value', 4096, 4096)";
@@ -1831,7 +1827,7 @@ async fn an_unused_positional_member_does_not_participate_in_alignment() {
         BTreeMap::from([(CODE.to_vec(), after.clone()), (prefix.clone(), (8_u16, 2_u16).encode())]),
         BTreeMap::from([(CODE.to_vec(), after), (prefix, (70_000_u32, true).encode())]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,

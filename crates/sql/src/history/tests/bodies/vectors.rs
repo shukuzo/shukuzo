@@ -80,7 +80,6 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
                 Vec::new(),
             ],
             None,
-            true,
             &[],
             &[],
         );

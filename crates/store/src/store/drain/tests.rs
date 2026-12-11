@@ -1069,6 +1069,60 @@ fn indexed_misses_fall_to_the_row() {
     history.verify(&[key, other], &[]);
 }
 
+/// An open over two indexed ranges, the first drained whole and left unclosed and the second
+/// drained past it, builds the drained tries from both key indexes, the later range's version
+/// winning: a key the applied state holds that the second range removes, a key the first range
+/// writes and the second removes, and a key the second writes and then removes leave the root
+/// the header's, which the open checks, and every block reads as before the reopen.
+#[test]
+fn an_open_builds_the_drained_tries_from_two_unapplied_ranges() {
+    let blocks_per_file = 64;
+    let (gone, transient) = (b"gone".to_vec(), b"transient".to_vec());
+    let writes = |number: u32| {
+        let mut main = vec![(b"n".to_vec(), Some(number.to_le_bytes().repeat(10)))];
+        if number == blocks_per_file + 5 {
+            main.push((gone.clone(), Some(vec![5; 40])));
+        }
+        if number == 2 * blocks_per_file + 5 {
+            main.extend([(b"early".to_vec(), None), (gone.clone(), None)]);
+        }
+        if number == 2 * blocks_per_file + 7 {
+            main.push((transient.clone(), Some(vec![7; 40])));
+        }
+        if number == 2 * blocks_per_file + 10 {
+            main.push((transient.clone(), None));
+        }
+        main.sort();
+        main
+    };
+    let mut history =
+        History::new(blocks_per_file, vec![(None, vec![(b"early".to_vec(), Some(vec![0; 40]))])]);
+    // reason: the closing thread drains no further than a range awaiting its close; draining
+    // here past the unclosed range leaves both ranges indexed above the applied state.
+    for number in blocks_per_file..2 * blocks_per_file + 40 {
+        let _ = history.commit(writes(number), Vec::new());
+        if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
+            crate::store::tests::drain(&history.store);
+        }
+    }
+    let published = history.store.core.published.load();
+    assert_eq!(published.published.view.applied, blocks_per_file - 1);
+    assert_eq!(
+        published.published.indexes.keys().copied().collect::<Vec<_>>(),
+        [blocks_per_file, 2 * blocks_per_file]
+    );
+    drop(published);
+    let keys =
+        [b"n".as_slice(), b"early", gone.as_slice(), transient.as_slice()].map(<[u8]>::to_vec);
+    history.verify(&keys, &[]);
+    let history = history.reopened();
+    assert_eq!(
+        history.store.core.published.load().published.drained(),
+        2 * blocks_per_file + crate::store::SEGMENT_BLOCKS - 1
+    );
+    history.verify(&keys, &[]);
+}
+
 /// States captured before a drain, before an index extension and before the recording of a
 /// range's file each read their own versions after all three.
 #[test]

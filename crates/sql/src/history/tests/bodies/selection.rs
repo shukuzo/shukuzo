@@ -63,7 +63,6 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
             Vec::new(),
         ],
         None,
-        true,
         &[],
         &[],
         false,
@@ -205,7 +204,7 @@ fn ledger<const N: usize>(
         parent,
         states,
         bodies,
-        &tests::Setup { format: None, equal: true, snapshots: &[], aliases: &[], close: false },
+        &tests::Setup { format: None, snapshots: &[], aliases: &[], close: false },
     );
     // reason: every complete file range closes, so the scans read closed files and open blocks.
     while tests::close(&store).is_some() {}

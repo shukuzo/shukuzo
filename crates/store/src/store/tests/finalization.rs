@@ -402,11 +402,7 @@ fn commits_in_one_transaction() {
             Some((place.number(), value.map(StorageBytes::into_owned)))
         };
         assert_eq!(change(&[2; 33]), Some((header1.number, None)));
-        assert_eq!(
-            change(&[4; 33]),
-            Some((header1.number, Some(StorageBytes::inline(vec![14; 8])))),
-            "native history preserves equal source writes"
-        );
+        assert_eq!(change(&[4; 33]), None, "an equal source write leaves no row");
         assert_eq!(
             change(b"short"),
             Some((header1.number, Some(StorageBytes::hashed(vec![7; 48]))))

@@ -247,7 +247,6 @@ fn closed_history(
         vec![first, written.clone(), written],
         [Vec::new(), Vec::new(), Vec::new()],
         None,
-        false,
         &[],
         &[],
     );

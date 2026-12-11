@@ -179,7 +179,7 @@ fn store() -> (Scratch, Arc<Store>) {
         runtime,
         states,
         bodies,
-        &tests::Setup { format: None, equal: false, snapshots: &[], aliases: &[], close: false },
+        &tests::Setup { format: None, snapshots: &[], aliases: &[], close: false },
     );
     while tests::close(&store).is_some() {}
     (directory, store)

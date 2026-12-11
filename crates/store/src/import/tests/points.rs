@@ -761,7 +761,7 @@ fn point_reads_below_the_finalized_head_stay_at_their_block() {
         sp_blockchain::HeaderBackend::header(&*store, store.head().unwrap().1).unwrap().unwrap();
     let commit = |parent: &shukuzo_core::block::Header, written: bool| {
         let (header, changes) = if written {
-            chain.child(&store, parent, (&key, b"equal".to_vec()), &[])
+            chain.child(&store, parent, (&key, parent.number.to_le_bytes().to_vec()), &[])
         } else {
             (shukuzo_test_support::history::child(parent, parent.state_root), Vec::new())
         };

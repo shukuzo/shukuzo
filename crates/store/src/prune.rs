@@ -856,7 +856,7 @@ fn forget_removals<'removal>(
             if let (Kind::Storage(file::Storage::Changes(entry)), Some(point), Some(flat)) =
                 (kind, point, flat.as_mut())
             {
-                crate::point::forget(store.core(), flat, &next.catalogue, entry, vec![point])?;
+                crate::point::forget(store.core(), flat, &next.catalogue, entry, point)?;
             }
         }
     }

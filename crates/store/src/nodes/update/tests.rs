@@ -1,6 +1,6 @@
 use crate::nodes::head::Payload;
 use crate::nodes::head::tests::Table;
-use crate::nodes::update::{Key, PriorRows, TrieUpdate, Writes, normalized, transition};
+use crate::nodes::update::{Key, PriorRows, TrieUpdate, normalized, transition};
 use core::assert_matches;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -99,7 +99,7 @@ fn updates_preserve_sdk_records_and_old_value_forms() {
 }
 
 #[test]
-fn archive_writes_and_sdk_transitions_share_native_records() {
+fn unchanged_writes_leave_no_rows_and_the_sdk_records() {
     let mut parent = sp_state_machine::new_in_mem::<BlakeTwo256>();
     parent.insert(vec![(None, vec![(b"key".to_vec(), Some(vec![3; 64]))])], StateVersion::V1);
     let (main, children) = normalized(
@@ -115,30 +115,14 @@ fn archive_writes_and_sdk_transitions_share_native_records() {
     let read = |hash: &H256, prefix: hash_db::Prefix<'_>| {
         Ok(hash_db::HashDB::get(parent.as_trie_backend().backend_storage(), hash, prefix))
     };
-    for archive in [false, true] {
-        let computed = TrieUpdate::compute(
-            parent.root(),
-            None,
-            main.clone(),
-            children.clone(),
-            StateVersion::V1,
-            &read,
-        )
-        .unwrap();
-        let mut computed = if archive {
-            computed.recorded(StateVersion::V1, &read)
-        } else {
-            computed.canonicalized(StateVersion::V1, &read)
-        }
-        .unwrap();
-        assert_eq!(computed.root, root);
-        assert_eq!(computed.transaction.drain(), expected);
-        if archive {
-            assert_eq!(computed.main, main);
-        } else {
-            assert_eq!(computed.main, []);
-        }
-    }
+    let mut computed =
+        TrieUpdate::compute(parent.root(), None, main, children, StateVersion::V1, &read)
+            .unwrap()
+            .canonicalized(StateVersion::V1, &read)
+            .unwrap();
+    assert_eq!(computed.root, root);
+    assert_eq!(computed.transaction.drain(), expected);
+    assert_eq!(computed.main, []);
 }
 
 #[test]
@@ -149,7 +133,6 @@ fn missing_old_capture_is_not_authenticated_absence() {
             &mut rows,
             PriorRows { old: Vec::new(), taken: Vec::new() },
             StateVersion::V1,
-            Writes::Dropped,
             &mut |_, _, _| {},
         )
         .is_err_and(|error| matches!(error, crate::StoreError::MissingRecord))
@@ -159,7 +142,6 @@ fn missing_old_capture_is_not_authenticated_absence() {
         &mut rows,
         PriorRows { old: vec![None], taken: Vec::new() },
         StateVersion::V1,
-        Writes::Dropped,
         &mut |_, _, _| {},
     )
     .unwrap();
@@ -189,7 +171,6 @@ fn transition_drops_rows_that_write_the_held_form_again() {
         &mut kept,
         PriorRows { old, taken: Vec::new() },
         StateVersion::V1,
-        Writes::Dropped,
         &mut |key, was, value| changes.push((key.to_vec(), was, value.map(<[u8]>::to_vec))),
     )
     .unwrap();
@@ -832,7 +813,11 @@ fn shared_rows(random: &mut Random, size: usize) -> sp_state_machine::StorageCol
 /// SDK's trie after the SDK's update of the same delta, main and every child's, and the roots
 /// agree; so does the update of those rows over the parent, as a restart reloads a held block,
 /// with the same record counts: each node and value the committed trie no longer reaches is
-/// retired, under the key that held it. An
+/// retired, under the key that held it. The rows are the state difference exactly: a key has a
+/// row where its value changed, or where a write stores the held value in another form, as after
+/// a state version change; a write of the held value and form, bare or after another write of the
+/// key, and a removal of an absent key leave none. A chain's blocks keep one state version or
+/// take either, so held values keep both forms. An
 /// update walks a child only where a removal took that child's root, once, as it records the
 /// change, and never to compute a root. A block also continues an update of a part of
 /// its delta, which equals the direct update. A delta the SDK's update panics writing (trie-db's
@@ -843,12 +828,15 @@ fn update_rows_follow_the_sdk_trie() {
     let mut random = Random(0x7A3E_11D0_5EED_0001);
     let names = [b"a".to_vec(), b"a0".to_vec(), b"ap".to_vec()];
     let infos: Vec<_> = names.iter().map(|name| ChildInfo::new_default(name)).collect();
-    let (mut taken, mut refusals, mut vanished) = (0, 0, 0);
-    for version in [StateVersion::V0, StateVersion::V1] {
+    let (mut taken, mut refusals, mut vanished, mut noops, mut reformed) = (0, 0, 0, 0, 0);
+    let (v0, v1) = (StateVersion::V0, StateVersion::V1);
+    for versions in [[v0, v0], [v1, v1], [v0, v1]] {
         for _ in 0..150 {
             let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
             let mut flat = Pairs::new();
+            let mut hashed = std::collections::BTreeSet::new();
             for block in 0..8 {
+                let version = versions[random.below(2)];
                 let mut generated = Vec::new();
                 for name in &names {
                     if block != 0 && random.below(3) != 0 {
@@ -865,6 +853,27 @@ fn update_rows_follow_the_sdk_trie() {
                     main.push((b":code".to_vec(), Some(random.value())));
                 } else if random.below(3) == 0 {
                     main.push((b":ch".to_vec(), None));
+                }
+                for _ in 0..random.below(3) {
+                    let Some(((name, key), value)) =
+                        flat.iter().nth(random.below(flat.len().max(1)))
+                    else {
+                        continue;
+                    };
+                    if name.is_none() && key.starts_with(b":child_storage:") {
+                        continue;
+                    }
+                    let mut rows = vec![(key.clone(), Some(value.clone()))];
+                    if random.below(2) == 0 {
+                        rows.insert(0, (key.clone(), Some([value.as_slice(), &[0]].concat())));
+                    }
+                    match name {
+                        None => main.extend(rows),
+                        Some(name) => match generated.iter_mut().find(|(other, _)| other == name) {
+                            Some((_, delta)) => delta.extend(rows),
+                            None => generated.push((name.clone(), rows)),
+                        },
+                    }
                 }
                 let (main, children) = normalized(main, generated);
                 let expected = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
@@ -957,7 +966,7 @@ fn update_rows_follow_the_sdk_trie() {
                     &read,
                 )
                 .unwrap()
-                .recorded(version, &read)
+                .canonicalized(version, &read)
                 .unwrap();
                 assert_eq!(reloaded.root, root, "reloaded root");
                 assert!(reloaded.main == update.main, "reloaded rows");
@@ -997,12 +1006,32 @@ fn update_rows_follow_the_sdk_trie() {
                         (Some(name.clone()), row, requested)
                     }));
                 }
+                let asked = keyed(&main, &children);
+                let before = flat.clone();
+                let mut expected: Rows = asked
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        let value = value.as_ref()?;
+                        let form = crate::state::hashed(version, value.len());
+                        (before.get(key) == Some(value) && hashed.contains(key) != form)
+                            .then(|| (key.clone(), Some(value.clone())))
+                    })
+                    .collect();
+                reformed += expected.len();
                 for (name, (key, value), requested) in changed {
                     let key = (name, key.clone());
                     let _ = match value {
-                        Some(value) => flat.insert(key, value.clone()),
+                        Some(value) => {
+                            let _ = if crate::state::hashed(version, value.len()) {
+                                hashed.insert(key.clone())
+                            } else {
+                                hashed.remove(&key)
+                            };
+                            flat.insert(key, value.clone())
+                        }
                         None => {
                             taken += usize::from(!requested && flat.contains_key(&key));
+                            let _ = hashed.remove(&key);
                             flat.remove(&key)
                         }
                     };
@@ -1024,13 +1053,48 @@ fn update_rows_follow_the_sdk_trie() {
                     }
                 }
                 assert_eq!(flat, pairs);
+                let rows = keyed(&update.main, &update.children);
+                for key in before.keys().chain(pairs.keys()) {
+                    if before.get(key) != pairs.get(key) {
+                        let _ = expected.insert(key.clone(), pairs.get(key).cloned());
+                    }
+                }
+                assert_eq!(rows, expected, "the rows are the state difference");
+                noops += asked
+                    .iter()
+                    .filter(|(key, value)| value.is_some() && !rows.contains_key(*key))
+                    .count();
             }
         }
     }
-    let counts = format!("{taken} taken, {refusals} refused, {vanished} vanished");
+    let counts = format!(
+        "{taken} taken, {refusals} refused, {vanished} vanished, {noops} unchanged, \
+         {reformed} reformed"
+    );
     assert!(taken > 0, "no removal took another key's value: {counts}");
     assert!(refusals > 0, "no delta the SDK's trie cannot write: {counts}");
     assert!(vanished > 0, "no removal took a child's root: {counts}");
+    assert!(noops > 0, "no write left a key's value and form unchanged: {counts}");
+    assert!(reformed > 0, "no write changed only a value's form: {counts}");
+}
+
+/// Rows by child and key, each key once.
+type Rows = std::collections::BTreeMap<(Option<Vec<u8>>, Vec<u8>), Option<Vec<u8>>>;
+
+/// `main` and `children` as [`Rows`].
+fn keyed(
+    main: &sp_state_machine::StorageCollection,
+    children: &sp_state_machine::ChildStorageCollection,
+) -> Rows {
+    let rows = main.iter().map(|(key, value)| ((None, key.clone()), value.clone())).chain(
+        children.iter().flat_map(|(name, rows)| {
+            rows.iter().map(|(key, value)| ((Some(name.clone()), key.clone()), value.clone()))
+        }),
+    );
+    let count = main.len() + children.iter().map(|(_, rows)| rows.len()).sum::<usize>();
+    let keyed: Rows = rows.collect();
+    assert_eq!(keyed.len(), count, "one row per key");
+    keyed
 }
 
 /// A panic that begins in the store's own reader, while the trie writes, unwinds through the

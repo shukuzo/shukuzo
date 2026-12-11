@@ -508,7 +508,7 @@ impl Input<2> {
 
 /// A store over `first..=head` whose `:code` at each block is the runtime `code` names, or
 /// none, and whose heap pages are the value `heap_pages` names, or none, committed and closed
-/// block by block; each `rewritten` block writes its unchanged code.
+/// block by block; each `rewritten` block writes its unchanged code again, which leaves no row.
 fn coded<const N: usize>(
     input: Input<N>,
     code: impl Fn(u32) -> Option<usize>,
@@ -1343,9 +1343,9 @@ fn code_sources_leave_with_pruned_blocks() {
 }
 
 /// `:code` identities are their own derived family, not a section of key history: reopening reads
-/// no `:code` value back and keeps an upgrade, its revert, an absence, the code's return and its
-/// identical rewrites exact, beside each closed `:code` snapshot's own row. Blocks pruning then
-/// drops every row only pruned sources named, and a reopen keeps the rest.
+/// no `:code` value back and keeps an upgrade, its revert, an absence and the code's return exact,
+/// beside each closed `:code` snapshot's own row; an identical rewrite records no identity. Blocks
+/// pruning then drops every row only pruned sources named, and a reopen keeps the rest.
 #[test]
 fn code_identities_survive_reopen_and_pruning() {
     let (blocks_per_file, head, window) = (32, 200, 20);
@@ -1376,9 +1376,7 @@ fn code_identities_survive_reopen_and_pruning() {
     );
     let identified = codes.each_ref().map(|code| crate::code::history::hash(code));
     let changes = writes.map(|(block, code)| (block, code.map(|code| identified[code])));
-    let original = Some(identified[0]);
     let mut identities = changes.to_vec();
-    identities.extend(rewritten.map(|block| (block, original)));
     // reason: closing names each `:code` snapshot it writes at its block.
     let snapshots = store
         .core()

@@ -53,20 +53,18 @@ pub(crate) fn derive<'pages>(
     Ok(Some(ChangesKeys::new(pages, from, budget)))
 }
 
-/// Drops the file range of `removed`, changes files of `entry` in one file range that leave the
-/// catalogue in order, from the flat rows of the keys their Keys hold, except where a file of
-/// the range that `ranges` keeps, or a later file of `removed`, holds the key: the last file
-/// of the range to leave holding a key drops the range once.
+/// Drops the file range of `removed`, a changes file of `entry` leaving the catalogue, from the
+/// flat rows of the keys its Keys hold, except where a file of that range `catalogue` keeps
+/// holds the key.
 pub(crate) fn forget(
     core: &crate::store::Core,
     tables: &mut crate::state::flat::Tables<'_>,
     catalogue: &crate::store::Catalogue,
     entry: &Entry,
-    mut removed: Vec<ChangesKeys<'_>>,
+    mut removed: ChangesKeys<'_>,
 ) -> Result<(), StoreError> {
     let crate::state::flat::Tables { main: state, children } = tables;
-    let Some(first) = removed.first() else { return Ok(()) };
-    let range = first.from / core.chain.blocks_per_file();
+    let range = removed.from / core.chain.blocks_per_file();
     let mut kept = Vec::new();
     for file in crate::import::history::point::sources(catalogue, entry, range) {
         let ((kind, _), held) = file.row();
@@ -80,36 +78,24 @@ pub(crate) fn forget(
         ),
         Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => None,
     };
-    for index in 0..removed.len() {
-        // reason: `index` is below the length, so the split after it is in range.
-        let (leaving, later) =
-            removed.split_at_mut_checked(index + 1).expect("an index below the length");
-        // reason: the split holds `index + 1` files before it.
-        let leaving = leaving.last_mut().expect("a leaving file at the index");
-        let _working_guard =
-            crate::import::charge(leaving.budget.as_ref(), leaving.keys.row_required()?)?;
-        let mut runs = leaving.keys.runs(&core::ops::Bound::Unbounded);
-        while let Some(run) = runs.next()? {
-            let key = run.key();
-            if held(&mut kept, key)? || held(later.iter_mut().map(|later| &mut later.keys), key)? {
-                continue;
-            }
-            match &child {
-                None => crate::state::flat::forget(state, &key, range)?,
-                Some(child) => {
-                    crate::state::flat::forget(children, &(child.as_slice(), key), range)?
-                }
-            }
+    let _working_guard =
+        crate::import::charge(removed.budget.as_ref(), removed.keys.row_required()?)?;
+    let mut runs = removed.keys.runs(&core::ops::Bound::Unbounded);
+    while let Some(run) = runs.next()? {
+        let key = run.key();
+        if held(&mut kept, key)? {
+            continue;
+        }
+        match &child {
+            None => crate::state::flat::forget(state, &key, range)?,
+            Some(child) => crate::state::flat::forget(children, &(child.as_slice(), key), range)?,
         }
     }
     Ok(())
 }
 
 /// Whether any of `files` holds a run of `key`.
-fn held<'files, 'pages: 'files>(
-    files: impl IntoIterator<Item = &'files mut file::raw::paged::Pages<'pages>>,
-    key: &[u8],
-) -> Result<bool, StoreError> {
+fn held(files: &mut [file::raw::Pages<'_>], key: &[u8]) -> Result<bool, StoreError> {
     for pages in files {
         if pages.run_of(key)?.is_some() {
             return Ok(true);

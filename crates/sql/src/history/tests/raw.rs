@@ -717,7 +717,7 @@ async fn storage_diff_holds_one_value_read_at_a_time() {
         let _ = after.insert(map(number), vec![2]);
     }
     let (_directory, store, _proven, _document) =
-        closed(vec![before, after.clone(), after], Default::default(), None, true, &[], &[]);
+        closed(vec![before, after.clone(), after], Default::default(), None, &[], &[]);
     let mut session = tests::session(&store, 2 << 20).await;
     let batch = tests::rows(&mut session, "SELECT count(*) FROM storage_diff(4093, 4094)").await;
     assert_eq!(batch.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 1024);
@@ -733,7 +733,7 @@ async fn an_entry_read_selects_its_own_availability() {
         .chain([(CODE.to_vec(), code(Vec::new()))])
         .collect();
     let (_directory, store, _proven, _document) =
-        closed(vec![state.clone(), state.clone(), state], Default::default(), None, true, &[], &[]);
+        closed(vec![state.clone(), state.clone(), state], Default::default(), None, &[], &[]);
     let session = tests::session(&store, 64 << 20).await;
     let captured = store
         .history(
@@ -821,14 +821,8 @@ async fn storage_diff_reads_change_rows_only() {
                 (key, values)
             })
             .collect();
-    let (_directory, store, proven, _document) = closed(
-        vec![before.clone(), middle, after.clone()],
-        Default::default(),
-        None,
-        true,
-        &[],
-        &[],
-    );
+    let (_directory, store, proven, _document) =
+        closed(vec![before.clone(), middle, after.clone()], Default::default(), None, &[], &[]);
     let session = tests::session(&store, 64 << 20).await;
     let (availability, table) = state::diff(&tests::statement(&session), 4093..=4095).unwrap();
     let context = tests::context(&session);
@@ -860,9 +854,9 @@ async fn storage_diff_reads_change_rows_only() {
     }
     assert_eq!(actual, expected);
     {
-        // reason: equal=true writes every entry at each block, including equal-valued keys;
-        // the 4094..=4095 changes are this store's writes, read once from the first block
-        // after the range's first. Predecessors are point reads, so no snapshot is scanned.
+        // reason: the 4094..=4095 changes are the rows of the entries those blocks changed,
+        // read once from the first block after the range's first. Predecessors are point
+        // reads, so no snapshot is scanned.
         let entries: BTreeSet<_> = before
             .keys()
             .chain(after.keys())
@@ -951,24 +945,19 @@ async fn storage_diff_reads_change_rows_only() {
         .unwrap();
     let rows = collect(frame, &executions).await;
     let rows = arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap();
-    // reason: the bootstrap block 4092 keeps the key, and 4093 rewrites it with an equal value.
-    assert_eq!(rows.num_rows(), 4);
+    // reason: the bootstrap block 4092 keeps the key, unchanged until 4094.
+    assert_eq!(rows.num_rows(), 3);
     assert_eq!(
         rows.column(3).as_primitive::<arrow::datatypes::UInt64Type>().values().as_ref(),
-        [4092, 4093, 4094, 4095]
+        [4092, 4094, 4095]
     );
     assert_eq!(
         rows.column(4).as_primitive::<arrow::datatypes::UInt64Type>().values().as_ref(),
-        [4093, 4094, 4095, 4096]
+        [4094, 4095, 4096]
     );
     assert_eq!(
         rows.column(5).as_binary::<i32>().iter().collect::<Vec<_>>(),
-        [
-            Some(None::<u32>.encode().as_slice()),
-            Some(None::<u32>.encode().as_slice()),
-            Some(Some(11_u32).encode().as_slice()),
-            None
-        ]
+        [Some(None::<u32>.encode().as_slice()), Some(Some(11_u32).encode().as_slice()), None]
     );
     assert_eq!(tests::count(&context, "SELECT count(*) FROM difference a JOIN difference b ON a.child_trie_key = b.child_trie_key AND a.key = b.key").await, 6);
     // reason: the proof's first block is the bootstrap block 4092.
@@ -1229,14 +1218,8 @@ async fn history_preserves_authenticated_absence() {
     let _ = after.remove(b"deleted".as_slice());
     let _ = after.remove(&first);
     let _ = after.remove(&second);
-    let (directory, store, _, document) = closed(
-        vec![before.clone(), after.clone(), after],
-        Default::default(),
-        None,
-        false,
-        &[],
-        &[],
-    );
+    let (directory, store, _, document) =
+        closed(vec![before.clone(), after.clone(), after], Default::default(), None, &[], &[]);
     let head = store.authority_set().head().unwrap().clone();
     drop(store);
     let kinds = [b"deleted".to_vec(), key("Trees")].map(|key| {
@@ -1648,7 +1631,7 @@ async fn state_and_diff_complete_in_pool() {
             state
         })
         .collect();
-    let (_directory, store, _, _) = closed(states, Default::default(), None, false, &[], &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[], &[]);
     let session = tests::session(&store, 8 << 20).await;
     let context = tests::context(&session);
     let (_, table) =
@@ -1839,7 +1822,7 @@ async fn relations_match_sdk_trie_reads() {
             runtime.clone(),
             states.clone(),
             [const { Vec::new() }; 4],
-            &tests::Setup { format: None, equal: false, snapshots: &[], aliases: &[], close },
+            &tests::Setup { format: None, snapshots: &[], aliases: &[], close },
         );
         let session = tests::session(&store, 64 << 20).await;
         let context = tests::context(&session);

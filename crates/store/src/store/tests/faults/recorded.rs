@@ -14,6 +14,7 @@ use sc_client_api::backend::{Backend as _, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
 use sp_storage::StateVersion;
 
@@ -609,8 +610,17 @@ fn history_snapshot(store: &Store) -> Vec<Vec<u8>> {
     result
 }
 
+/// Checks the state `store` recovered at `head`: the bootstrap state with the Accounts value the
+/// head holds, 7 where its root is the bootstrap's and 8, the one other value written, otherwise.
 fn history_state(chain: &Signed, store: &Store, head: &Header) {
-    use sp_runtime::traits::{BlakeTwo256, Hash as _};
+    let accounts = [
+        frame_decode::storage::encode_storage_key_prefix("Generated", "Accounts").as_slice(),
+        &[3; 32],
+    ]
+    .concat();
+    let mut expected = chain.storage().top;
+    let value = if head.state_root == chain.headers[0].state_root { 7_u32 } else { 8 };
+    let _ = expected.insert(accounts, value.encode());
     let state = store.state().unwrap();
     let pairs = state
         .flat()
@@ -621,7 +631,7 @@ fn history_state(chain: &Signed, store: &Store, head: &Header) {
             (key, value.bytes)
         })
         .collect::<BTreeMap<_, _>>();
-    assert_eq!(pairs, chain.storage().top, "recovered logical state before replay");
+    assert_eq!(pairs, expected, "recovered logical state before replay");
     assert_eq!(
         BlakeTwo256::trie_root(pairs.into_iter().collect(), StateVersion::V1),
         head.state_root
@@ -797,7 +807,7 @@ fn history(
                     crate::Candidate {
                         changes: crate::Unfinalized::new(
                             header.clone(),
-                            vec![(key.clone(), Some(7_u32.encode()))],
+                            vec![(key.clone(), Some(alternating(chain, header.number).encode()))],
                             Vec::new(),
                             StateVersion::V1,
                         ),
@@ -861,6 +871,13 @@ fn history(
     assert!(
         files.iter().any(|(kind, _, _)| *kind == Kind::Chain(file::Chain::Merkle)),
         "the workload must transfer retained merkle commitments"
+    );
+    assert!(
+        files.iter().any(|(kind, _, _)| matches!(
+            kind,
+            Kind::Storage(file::Storage::Changes(Entry::Main(_)))
+        )),
+        "the workload must transfer storage changes"
     );
     let code = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
     files.sort_by_key(|(kind, from, _)| {
@@ -966,7 +983,9 @@ fn prepared_index(
 #[test]
 fn history_sites_survive_power_loss() {
     let chain = Arc::new(indexed_chain());
-    let headers = Arc::new(range_headers(&chain, first_range_end(&chain) + 11));
+    // reason: the last block lies at an even distance from the bootstrap block, so it holds the
+    // bootstrap state the receiver's warp imports.
+    let headers = Arc::new(alternating_headers(&chain, first_range_end(&chain) + 12));
 
     let directory = shukuzo_test_utils::directory::scratch();
     let reached = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
@@ -1078,9 +1097,37 @@ fn range_headers(chain: &Signed, last: u32) -> Vec<Header> {
     headers
 }
 
-/// A store at `path` holding `headers`, each block finalized and closed up to the first file
-/// range's end, and the blocks after it frozen and not yet drained: each block its own
-/// generation when `apart`, all of them one generation otherwise.
+/// The Accounts value [`open_range`] and [`history`] write at block `number`: 8 at an odd distance
+/// from the bootstrap block and the bootstrap's 7 at an even one, so each block changes the state.
+fn alternating(chain: &Signed, number: u32) -> u32 {
+    if (number - chain.headers[0].number) % 2 == 1 { 8 } else { 7 }
+}
+
+/// [`range_headers`] with the state roots of the blocks writing [`alternating`].
+fn alternating_headers(chain: &Signed, last: u32) -> Vec<Header> {
+    let key = [
+        frame_decode::storage::encode_storage_key_prefix("Generated", "Accounts").as_slice(),
+        &[3; 32],
+    ]
+    .concat();
+    let mut state = chain.storage().top;
+    let _ = state.insert(key, 8_u32.encode());
+    let changed = BlakeTwo256::trie_root(state.into_iter().collect(), StateVersion::V1);
+    let mut headers = range_headers(chain, last);
+    for index in 1..headers.len() {
+        let parent = headers[index - 1].hash();
+        let header = &mut headers[index];
+        header.parent_hash = parent;
+        if alternating(chain, header.number) == 8 {
+            header.state_root = changed;
+        }
+    }
+    headers
+}
+
+/// A store at `path` holding [`alternating_headers`] `headers`, each block finalized and closed
+/// up to the first file range's end, and the blocks after it frozen and not yet drained: each
+/// block its own generation when `apart`, all of them one generation otherwise.
 fn open_range(chain: &Signed, headers: &[Header], path: &Path, apart: bool) -> Arc<Store> {
     let end = first_range_end(chain);
     let store = open_gap(chain.chain(), path);
@@ -1114,7 +1161,7 @@ fn open_range(chain: &Signed, headers: &[Header], path: &Path, apart: bool) -> A
                     crate::Candidate {
                         changes: crate::Unfinalized::new(
                             header.clone(),
-                            vec![(key.clone(), Some(7_u32.encode()))],
+                            vec![(key.clone(), Some(alternating(chain, header.number).encode()))],
                             Vec::new(),
                             StateVersion::V1,
                         ),
@@ -1149,7 +1196,7 @@ fn open_range(chain: &Signed, headers: &[Header], path: &Path, apart: bool) -> A
 fn drain_publications_are_atomic() {
     const GENERATIONS: u32 = 2;
     let chain = Arc::new(indexed_chain());
-    let headers = Arc::new(range_headers(&chain, first_range_end(&chain) + GENERATIONS));
+    let headers = Arc::new(alternating_headers(&chain, first_range_end(&chain) + GENERATIONS));
     let prepare = |path: &Path| open_range(&chain, &headers, path, true);
     let project = indexed_history;
     let reference = shukuzo_test_utils::directory::scratch();
@@ -1585,7 +1632,7 @@ fn closing_drops_the_key_index_atomically() {
     let chain = Arc::new(indexed_chain());
     let first = first_range_end(&chain) + 1;
     let blocks_per_file = chain.chain().requested_blocks_per_file().unwrap().get();
-    let headers = Arc::new(range_headers(&chain, first + blocks_per_file - 1));
+    let headers = Arc::new(alternating_headers(&chain, first + blocks_per_file - 1));
     let prepare = |path: &Path| {
         let store = open_range(&chain, &headers, path, false);
         // The range's blocks form one generation, so one drain keeps all of them.
@@ -1808,7 +1855,7 @@ fn pruning_reads_match_the_sdk_before_retry() {
             let state =
                 store.state_at(headers[(number - 31) as usize].hash(), TrieCacheContext::Untrusted);
             if admitted {
-                let mut sdk = sp_state_machine::new_in_mem::<sp_runtime::traits::BlakeTwo256>();
+                let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
                 sdk.insert([(None, vec![(key.to_vec(), Some(value.to_vec()))])], StateVersion::V1);
                 let expected = sdk.storage(key).unwrap();
                 let (row, _) = point.unwrap().row(

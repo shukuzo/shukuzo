@@ -1,8 +1,9 @@
 //! The tries of the drained state, built at open: from the dense head rows at the applied block,
-//! then updated by every key the indexed segments after it wrote, read at the drained block.
+//! then updated by every key the indexed segments after it wrote, with its last version at or
+//! before the drained block.
 
 use core::ops::Bound;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use redb::{AccessGuard, ReadableTable as _, TableDefinition, TableHandle as _};
@@ -14,10 +15,9 @@ use sp_storage::{ChildInfo, StateVersion};
 
 use crate::StoreError;
 use crate::nodes::head::{Head, Payload, Rows, Trie, Write, Written};
-use crate::state::FlatStorage;
 use crate::state::flat::{self, ChildKey, Held, MainKey, Row};
-use crate::store::Stored;
 use crate::store::view::{ValueTable, View};
+use crate::store::{Published, Stored};
 
 /// The row's value as the trie holds it when the head row answers alone: a stored value hash for
 /// a hashed long value, or an inline value. Returns `None` only for a long value the trie keeps
@@ -160,41 +160,44 @@ pub(crate) fn dense(read: &redb::ReadTransaction) -> Result<Head, StoreError> {
     Ok(Head { main, children: Arc::new(children) })
 }
 
-/// The tries of `state`, the drained state, and its Merkle values: `dense`, the tries of the
-/// dense head `view` holds at the applied block, with every key the segments `indexes` indexes
-/// after it wrote.
+/// The tries of the drained state at `block` and its Merkle values: `dense`, the tries of the
+/// dense head `published`'s view holds at the applied block, with each key the key indexes of
+/// `published` hold set to its last version at or before `block`, a later range's replacing an
+/// earlier one's.
 pub(crate) fn drained(
     dense: Head,
-    view: &View,
-    indexes: &crate::state::index::Indexes,
-    state: &FlatStorage,
+    published: &Published,
+    chain: &H256,
+    block: u32,
 ) -> Result<(Head, MerkleValues), StoreError> {
-    let mut written = BTreeMap::<Option<Vec<u8>>, BTreeSet<Vec<u8>>>::new();
-    for index in indexes.values() {
+    let mut written = BTreeMap::<Option<Vec<u8>>, BTreeMap<_, _>>::new();
+    for index in published.indexes.values() {
         for (entry, keys) in index.entries() {
             let trie = match entry {
                 Entry::Main(_) => None,
                 Entry::Child(child) => Some(Vec::from(&**child)),
                 Entry::Extrinsics | Entry::Index(_) => continue,
             };
-            written
-                .entry(trie)
-                .or_insert(BTreeSet::new())
-                .extend(keys.keys().map(|key| Vec::from(&**key)));
+            let versions = written.entry(trie).or_insert(BTreeMap::new());
+            crate::close::apply::latest(published, chain, entry, keys, block, |key, value, _| {
+                let _ = versions.insert(Vec::from(key), value.map(StorageBytes::into_owned));
+                Ok(())
+            })?;
         }
     }
+    let view = &*published.view;
     let Head { mut main, children } = dense;
     let mut children = Arc::unwrap_or_clone(children);
     let mut writes = Vec::new();
-    for (child, keys) in written {
+    for (child, versions) in written {
         match child {
-            None => (main, writes) = applied(&main, keys, &MainRows(view), state, None)?,
+            None => (main, writes) = applied(&main, versions, &MainRows(view))?,
             Some(child) => {
                 let info = ChildInfo::new_default(&child);
                 let trie = children.remove(&child).unwrap_or(Trie::EMPTY);
                 let prefixed = info.prefixed_storage_key().into_inner();
                 let rows = ChildRows { view, child: &prefixed };
-                let (trie, _) = applied(&trie, keys, &rows, state, Some(&info))?;
+                let (trie, _) = applied(&trie, versions, &rows)?;
                 if *trie.root() != shukuzo_core::merkle::EMPTY_TRIE_ROOT {
                     let _ = children.insert(child, trie);
                 }
@@ -210,24 +213,16 @@ pub(crate) fn drained(
 /// Keys with the values written to them, `None` for a removal, as a state stores each value.
 type Writes = Vec<(Vec<u8>, Option<StorageBytes<Vec<u8>>>)>;
 
-/// `trie`, whose rows `rows` holds, with each of `keys` set to its value in `state`; with those
+/// `trie`, whose rows `rows` holds, with each key of `versions` set to its version; with those
 /// writes. A key absent from both is no write: trie-db's removal of an absent key may take
 /// another key's value.
 fn applied<R: Rows>(
     trie: &Trie,
-    keys: BTreeSet<Vec<u8>>,
+    versions: BTreeMap<Vec<u8>, Option<StorageBytes<Vec<u8>>>>,
     rows: &R,
-    state: &FlatStorage,
-    child: Option<&ChildInfo>,
 ) -> Result<(Trie, Writes), StoreError> {
-    let mut values = Vec::with_capacity(keys.len());
-    for key in keys {
-        let value = state.with_storage(child, &key, &mut |value| {
-            Ok(value.map(|value| StorageBytes {
-                hashed: value.hashed,
-                bytes: value.bytes.into_owned(),
-            }))
-        })?;
+    let mut values = Vec::with_capacity(versions.len());
+    for (key, value) in versions {
         if value.is_none()
             && rows
                 .first(&key, key.len() * 2, None)?

@@ -4183,9 +4183,9 @@ impl Store {
         next.generations = Arc::default();
         let (tries, merkle) = crate::state::tries::drained(
             crate::state::tries::dense(&next.view.read)?,
-            &next.view,
-            &next.indexes,
-            self.imported_state(&next, finalized, &proven)?.flat(),
+            &next,
+            &self.chain.genesis_hash(),
+            finalized.header().number,
         )?;
         if *tries.main.root() != finalized.header().state_root {
             return Err(StoreError::RecordMismatch);
@@ -5221,13 +5221,13 @@ impl Store {
         .filter(|row| row.header.hash() == base_hash) else {
             return Err(StoreError::MissingRecord);
         };
-        let (tries, drained_merkle) = self.drained_tries(published, dense, &base, &at)?;
+        let (tries, drained_merkle) = self.drained_tries(published, dense, &base)?;
         let mut merkle = drained_merkle.clone();
         let mut held = HeldBlocks::new(&at, Some(tries));
         let Some(first) = first else {
             return Ok(Undrained { overlay, drained: drained_merkle, merkle, held });
         };
-        let mut state = self.drained_state(published, Some(&merkle), &base, &held)?;
+        let mut state = self.drained_state(published, &merkle, &base, &held)?;
         for row in iter::once(Ok(first)).chain(rows) {
             let (header, row_changes) = row?;
             let number = header.number;
@@ -5244,19 +5244,20 @@ impl Store {
         Ok(Undrained { overlay, drained: drained_merkle, merkle, held })
     }
 
-    /// The tries and Merkle values of the drained state, whose header is `header` and whose key
-    /// is `at`, built from its rows. A root other than the header's is a damaged head, which
-    /// refuses the open.
+    /// The tries and Merkle values of the drained state, whose header is `header`, built from its
+    /// rows. A root other than the header's is a damaged head, which refuses the open.
     fn drained_tries(
         &self,
         published: &Published,
         dense: crate::nodes::head::Head,
         header: &Header,
-        at: &crate::block::Key,
     ) -> Result<(crate::nodes::head::Head, MerkleValues), StoreError> {
-        let state = self.drained_state(published, None, header, &HeldBlocks::new(at, None))?;
-        let (tries, merkle) =
-            crate::state::tries::drained(dense, &published.view, &published.indexes, state.flat())?;
+        let (tries, merkle) = crate::state::tries::drained(
+            dense,
+            published,
+            &self.chain.genesis_hash(),
+            header.number,
+        )?;
         if *tries.main.root() != header.state_root {
             return Err(StoreError::RebuiltRootMismatch {
                 block: header.number,
@@ -5267,11 +5268,11 @@ impl Store {
     }
 
     /// The state of `published` at the drained block whose header is `header`, with `merkle`
-    /// where known and with `held` above it.
+    /// and with `held` above it.
     fn drained_state(
         &self,
         published: &Published,
-        merkle: Option<&MerkleValues>,
+        merkle: &MerkleValues,
         header: &Header,
         held: &HeldBlocks,
     ) -> Result<BlockTrie, StoreError> {
@@ -5291,7 +5292,7 @@ impl Store {
                 hold: None,
                 at: Some(crate::block::Key { number, hash: hash.0 }),
                 root: header.state_root,
-                merkle: merkle.cloned(),
+                merkle: Some(merkle.clone()),
                 code: None,
             },
             Arc::clone(&self.chain),
