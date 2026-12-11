@@ -207,14 +207,13 @@ pub(crate) async fn header(
             Some(Either::Right(block)) => block.header,
             Some(Either::Left(_)) | None => stored_header(calls, native)?,
         };
-        Ok(header_json(&header))
+        let encoded = rlp::encode(&header);
+        Ok(header_json(&header, &H256::from(sp_core::keccak_256(&encoded)), encoded.len()))
     })
     .await
 }
 
-fn header_json(header: &ethereum::Header) -> serde_json::Value {
-    let encoded = rlp::encode(header);
-    let hash = H256::from(sp_core::keccak_256(&encoded));
+fn header_json(header: &ethereum::Header, hash: &H256, size: usize) -> serde_json::Value {
     serde_json::json!({
         "hash":hash, "parentHash":header.parent_hash, "sha3Uncles":header.ommers_hash,
         "author":header.beneficiary,"miner":header.beneficiary,"stateRoot":header.state_root,
@@ -222,7 +221,7 @@ fn header_json(header: &ethereum::Header) -> serde_json::Value {
         "number":header.number,"gasUsed":header.gas_used,"gasLimit":header.gas_limit,
         "extraData":sp_core::bytes::to_hex(&header.extra_data,false),"logsBloom":header.logs_bloom,
         "timestamp":U256::from(header.timestamp/1000),"difficulty":header.difficulty,"nonce":header.nonce,
-        "size":U256::from(encoded.len())
+        "size":U256::from(size)
     })
 }
 

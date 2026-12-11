@@ -118,7 +118,7 @@ pub(crate) fn timing(
             None => return Err(RpcError::from(EthError::PendingState)),
         }
     } else if state.api(b"AuraApi").is_some() {
-        state.execute::<SlotDuration>("AuraApi_slot_duration", &[])?.as_millis()
+        state.selection().code().aura_slot_duration().map_err(error)?.as_millis()
     } else {
         return Err(RpcError::from(EthError::PendingState));
     };

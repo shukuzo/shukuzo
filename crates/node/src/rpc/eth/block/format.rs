@@ -45,8 +45,8 @@ pub(crate) async fn included(
             block
         }
     };
-    let mut answer = fields(&block);
     let block_hash = block.header.hash();
+    let mut answer = fields(&block, &block_hash);
     let prices = fee::at(calls, extensions, native).await?;
     let transactions = if matches!(detail, Transactions::Full) && !block.transactions.is_empty() {
         let statuses = stored::statuses(calls, native)?;
@@ -78,17 +78,13 @@ pub(crate) async fn included(
     Ok(Some(Value::Object(answer)))
 }
 
-fn fields(block: &BlockV3) -> Map<String, Value> {
-    let Value::Object(mut answer) = header_json(&block.header) else {
+fn fields(block: &BlockV3, hash: &H256) -> Map<String, Value> {
+    let Value::Object(mut answer) = header_json(&block.header, hash, rlp::encode(block).len())
+    else {
         unreachable!("the header fields are an object");
     };
-    answer.extend([
-        (
-            String::from("uncles"),
-            json!(block.ommers.iter().map(ethereum::Header::hash).collect::<Vec<_>>()),
-        ),
-        (String::from("size"), json!(U256::from(rlp::encode(block).len()))),
-    ]);
+    let uncles: Vec<_> = block.ommers.iter().map(ethereum::Header::hash).collect();
+    drop(answer.insert(String::from("uncles"), json!(uncles)));
     answer
 }
 
@@ -173,7 +169,8 @@ fn pending_fields(
     quote: Option<&U256>,
     detail: Transactions,
 ) -> Result<Value, RpcError> {
-    let mut answer = fields(block);
+    let hash = block.header.hash();
+    let mut answer = fields(block, &hash);
     for key in ["hash", "miner", "nonce", "totalDifficulty"] {
         drop(answer.insert(String::from(key), Value::Null));
     }
@@ -184,7 +181,6 @@ fn pending_fields(
                 "Ethereum status count does not match the pending block",
             )));
         }
-        let hash = block.header.hash();
         let mut transactions = Vec::with_capacity(statuses.len());
         // reason: the runtime returns one status per transaction, in block order.
         for (index, (transaction, status)) in block.transactions.iter().zip(statuses).enumerate() {

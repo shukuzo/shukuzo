@@ -1119,6 +1119,21 @@ fn form(old: Option<&Value<LayoutV1<BlakeTwo256>>>) -> Option<Form<'_>> {
     }
 }
 
+/// Whether `value` writes the form `was` the trie holds again under `version`; the value is
+/// hashed only where both forms are hashed.
+fn same(was: Option<&Form<'_>>, value: Option<&[u8]>, version: StateVersion) -> bool {
+    match (was, value) {
+        (None, None) => true,
+        (Some(&Form::Inline(old)), Some(new)) => {
+            !crate::state::hashed(version, new.len()) && old == new
+        }
+        (Some(&Form::Hashed(old)), Some(new)) => {
+            crate::state::hashed(version, new.len()) && old == BlakeTwo256::hash(new)
+        }
+        (Some(_), None) | (None, Some(_)) => false,
+    }
+}
+
 /// What a trie's difference captured of the rows it was asked to write.
 struct PriorRows {
     /// The old values the trie returned for the rows.
@@ -1154,14 +1169,7 @@ fn transition(
     let mut kept = Vec::with_capacity(rows.len() + below.len());
     // reason: `held` has one form per old value, and the check above made those as many as the rows.
     for ((key, value), was) in core::mem::take(rows).into_iter().zip(held) {
-        let new = match value.as_deref() {
-            Some(bytes) if crate::state::hashed(version, bytes.len()) => {
-                Some(Form::Hashed(BlakeTwo256::hash(bytes)))
-            }
-            Some(bytes) => Some(Form::Inline(bytes)),
-            None => None,
-        };
-        if was == new {
+        if same(was.as_ref(), value.as_deref(), version) {
             if writes == Writes::Kept {
                 kept.push((key, value));
             }

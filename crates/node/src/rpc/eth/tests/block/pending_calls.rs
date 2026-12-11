@@ -1,6 +1,7 @@
 use crate::rpc::eth::simulation::Simulation;
 use crate::rpc::eth::tests::read::{committing, import, import_storage};
 use crate::rpc::eth::tests::{Native, native, response, result};
+use crate::warp::syncing::{Activity, Syncing};
 use core::fmt::Write as _;
 use evm_core::{ExitError, ExitReason, ExitRevert, ExitSucceed};
 use frame_metadata::v14::{PalletConstantMetadata, PalletMetadata};
@@ -8,7 +9,7 @@ use parity_scale_codec::Encode as _;
 use sc_transaction_pool_api::{
     ChainEvent, InPoolTransaction as _, MaintainedTransactionPool as _, TransactionPool as _,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use shukuzo_core::block::ethereum::CURRENT_BLOCK;
 use shukuzo_test_support::{generated::development::extrinsic, levels::logged_calls, runtime};
 use shukuzo_test_utils::process::alone;
@@ -716,5 +717,60 @@ async fn a_pending_transaction_poll_filters_the_waiting_extrinsics_of_a_block_in
     }
     let hashes: Vec<_> = found.iter().map(ethereum::TransactionV3::hash).collect();
     assert_eq!(result(&filters, "eth_getFilterChanges", json!([id])).await, json!(hashes));
+    assert_eq!(node.memo.executions(), 1);
+}
+
+#[tokio::test]
+async fn pending_transaction_subscribers_share_one_filter_execution() {
+    let node = native(false);
+    let simulation = node.simulation();
+    let transaction = extrinsic(7);
+    let found = super::raw::typed(1).transactions;
+    let calls = [
+        ("EthereumRuntimeRPCApi_extrinsic_filter", vec![&transaction].encode(), found.encode()),
+        (
+            "TaggedTransactionQueue_validate_transaction",
+            (TransactionSource::Local, &transaction).encode(),
+            TransactionValidity::Ok(ValidTransaction {
+                provides: vec![vec![7]],
+                ..ValidTransaction::default()
+            })
+            .encode(),
+        ),
+    ];
+    let best = import(&node, runtime::checking(&exports(6, 2, &[]), &calls)).hash();
+    simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
+    let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
+    let module = crate::rpc::eth::subscriptions::module(
+        node.calls(),
+        Arc::clone(&simulation.pool),
+        Arc::new(tasks.spawn_handle()),
+        Arc::clone(&node.synchronizer),
+        Arc::new(Syncing::new(Activity::Idle)),
+        crate::rpc::eth::filters::Owner {
+            maximum: 4,
+            budget: crate::rpc::server::input().unwrap(),
+        },
+        crate::rpc::tests::clock,
+    )
+    .unwrap();
+    let mut subscribers = Vec::new();
+    for _ in 0..3 {
+        subscribers
+            .push(module.subscribe("eth_subscribe", ["newPendingTransactions"], 2).await.unwrap());
+    }
+    submit(&simulation, best, transaction).await;
+    for subscriber in &mut subscribers {
+        for expected in &found {
+            let (sent, _) = shukuzo_test_utils::wait::completed(
+                "the pending Ethereum transaction",
+                subscriber.next::<Value>(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(sent, json!(expected.hash()));
+        }
+    }
     assert_eq!(node.memo.executions(), 1);
 }

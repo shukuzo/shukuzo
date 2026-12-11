@@ -3,7 +3,7 @@ use crate::nodes::head::tests::Table;
 use crate::nodes::update::{Key, PriorRows, TrieUpdate, Writes, normalized, transition};
 use core::assert_matches;
 use sp_core::H256;
-use sp_runtime::traits::BlakeTwo256;
+use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, backend::AsTrieBackend as _};
 use sp_storage::{ChildInfo, StateVersion};
 
@@ -164,6 +164,44 @@ fn missing_old_capture_is_not_authenticated_absence() {
     )
     .unwrap();
     assert_eq!(rows, []);
+}
+
+#[test]
+fn transition_drops_rows_that_write_the_held_form_again() {
+    use trie_db::triedbmut::Value;
+    let rows = vec![
+        (b"absent".to_vec(), None),
+        (b"changed".to_vec(), Some(vec![2; 40])),
+        (b"inline".to_vec(), Some(vec![3; 40])),
+        (b"new".to_vec(), Some(vec![4; 40])),
+        (b"same".to_vec(), Some(vec![1; 40])),
+    ];
+    let old = vec![
+        None,
+        Some(Value::Node(BlakeTwo256::hash(&[5; 40]))),
+        Some(Value::Inline(vec![3; 40].into())),
+        None,
+        Some(Value::Node(BlakeTwo256::hash(&[1; 40]))),
+    ];
+    let mut kept = rows.clone();
+    let mut changes = Vec::new();
+    transition(
+        &mut kept,
+        PriorRows { old, taken: Vec::new() },
+        StateVersion::V1,
+        Writes::Dropped,
+        &mut |key, was, value| changes.push((key.to_vec(), was, value.map(<[u8]>::to_vec))),
+    )
+    .unwrap();
+    assert_eq!(kept, rows[1..4]);
+    assert_eq!(
+        changes,
+        [
+            (b"changed".to_vec(), true, Some(vec![2; 40])),
+            (b"inline".to_vec(), true, Some(vec![3; 40])),
+            (b"new".to_vec(), false, Some(vec![4; 40])),
+        ]
+    );
 }
 
 type Delta = (sp_state_machine::StorageCollection, sp_state_machine::ChildStorageCollection);
